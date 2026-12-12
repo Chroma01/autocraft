@@ -1,6 +1,8 @@
 // Tracked repos: the admin-chosen subset of the org that sync, the pipeline and
 // the dashboard work on. `repos` holds every org repo; `tracked_repos` selects.
 import { execFile } from "node:child_process";
+import { readSecrets } from "./dash/server/config.ts";
+import { envVar } from "./env.ts";
 import { HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
 import { appCoverage, githubIdentity, setGithubIdentityChecked } from "./github/identity.ts";
 import { listRepoOwner, ownerAllowed } from "./github/allowed-owners.ts";
@@ -234,9 +236,13 @@ export const commands = {
       const db = await openDb();
       if (args[0] === undefined) { console.log(await githubIdentity(db)); return; }
       try {
-        let registered = false;
-        registered = readAppSecrets() !== null;
-        const changed = await setGithubIdentityChecked(db, "cli", args[0], { registered: () => registered });
+        const file = envVar("SECRETS_FILE");
+        // Dev auth signs in to the dashboard without an OAuth App; otherwise box sign-in needs the secrets file's OAuth pair.
+        const devAuth = envVar("DEV_AUTH") === "1";
+        const changed = await setGithubIdentityChecked(db, "cli", args[0], {
+          registered: () => readAppSecrets() !== null,
+          boxConfigured: () => devAuth || (!!file && readSecrets(file).oauth !== null),
+        });
         console.log(changed ? `identity ${args[0]} (dashboard sessions end; everyone signs in again)` : `identity was already ${args[0]}`);
       } catch (e) {
         console.error((e as Error).message);

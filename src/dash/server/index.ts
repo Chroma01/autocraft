@@ -33,7 +33,7 @@ import { mergedCheck } from "../../discord/role-panel.ts";
 import { discordOAuthFromEnv, isVerifyPath, verifyRoute, VERIFY_START_PATH, VERIFY_STATUS_PATH, type VerifyDeps } from "./verify.ts";
 import { LiveHub, type LiveOptions } from "./live.ts";
 import { finishRegistration, githubAppRoutes, startRegistration } from "./github-app.ts";
-import { OrgSetup } from "./github-setup.ts";
+import { installedElsewhere, OrgSetup } from "./github-setup.ts";
 import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
@@ -259,16 +259,20 @@ function cookie(name: string, value: string, maxAgeSec: number): string {
 
 export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const { config, db } = opts;
+  if (!config.secrets.oauth && await githubIdentity(db) !== "app") {
+    throw new ConfigError(t("Configure the OAuth App or select GitHub App identity with autocraft-server identity app."));
+  }
   const rdb = opts.remoteDb ?? db;
   const provider = opts.provider ?? providerFor(config, async () => await githubIdentity(db));
   // The org setup link signs in with the OAuth App even when dashboard sign-in uses the GitHub App.
-  const setupProvider = opts.provider ?? (config.devAuth ? provider : oauthProviderFor(config));
+  const setupProvider = config.secrets.oauth ? opts.provider ?? (config.devAuth ? provider : oauthProviderFor(config)) : null;
   const box = new TokenBox(config.secrets.sessionKey);
+  // The GitHub App's keys live in the database, imported once from the secrets file; `config.secrets.app` reads them.
+  const dbAppKeys = await new AppKeys(db, box, config.secretsFile).load();
+  if (!config.secrets.oauth && !dbAppKeys.current()) throw new ConfigError(t("GitHub App keys are required for sign-in. Restore the app's keys and session_key."));
   const resealed = await resealLegacyValues(db, box);
   const resealedTotal = Object.values(resealed).reduce((a, b) => a + b, 0);
   if (resealedTotal) console.log(`re-sealed ${resealedTotal} stored token values under the current key (${Object.entries(resealed).map(([t, n]) => `${t} ${n}`).join(", ")})`);
-  // The GitHub App's keys live in the database, imported once from the secrets file; `config.secrets.app` reads them.
-  const dbAppKeys = await new AppKeys(db, box, config.secretsFile).load();
   bindSecrets(config.secrets, dbAppKeys);
   useAppKeys(dbAppKeys);
   useTranscriptSealer(box);
@@ -522,9 +526,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     await live.add(res, async () => await loadSession(db, cookieId) !== null, session.idHash);
   }
 
-  /** Under the app identity with no app keys, sign-in has nothing to go through: it is refused, never sent to the OAuth App. */
-  const signInBlocked = async (): Promise<boolean> => await githubIdentity(db) === "app" && !opts.provider && !config.devAuth && !config.secrets.app;
-  const noAppPage = (nonce: string): Res => errorPage(nonce, 503, "Sign-in unavailable", "GitHub sign-in is set to the GitHub App, but no app keys are available. An operator must restore the app's keys or switch the GitHub identity back to the box account.");
+  const signInProblem = async (): Promise<string | null> => {
+    if (opts.provider || config.devAuth) return null;
+    if (await githubIdentity(db) === "box") {
+      return config.secrets.oauth ? null : t("Configure the OAuth App or restore GitHub App identity.");
+    }
+    if (config.secrets.app) return null;
+    return config.secrets.oauth
+      ? t("GitHub sign-in is set to the GitHub App, but no app keys are available. An operator must restore the app's keys or switch the GitHub identity back to the box account.")
+      : t("An operator must restore the GitHub App keys.");
+  };
 
   async function startOAuth(returnTo: string, selectAccount: boolean, scopes?: string[], p: Provider = provider): Promise<{ r: Res; cookies: string[] }> {
     const state = randomToken(24), verifier = randomToken(48);
@@ -535,18 +546,24 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     };
   }
 
-  const setup = new OrgSetup({
+  const setup = setupProvider ? new OrgSetup({
     db, config, deps: appDeps, provider: setupProvider,
     startOAuth: async (returnTo, scopes) => await startOAuth(returnTo, true, scopes, setupProvider),
     sameOrigin: (req) => sameOrigin(req),
     readForm: readBody,
-  });
+  }) : null;
+  const noSetup = (nonce: string): Res => errorPage(nonce, 503, t("Organization setup unavailable"), t("Organization setup links require an OAuth App."));
 
   async function auth(req: IncomingMessage, url: URL, nonce: string, cookies: Map<string, string>): Promise<{ r: Res; cookies?: string[] }> {
     const ip = clientIp(req);
     const path = url.pathname;
-    if (path.startsWith("/auth/setup") || path === "/auth/github-app/setup" || (path === "/auth/github-app/callback" && await setup.ownsState(url.searchParams.get("state") ?? ""))) {
+    if (path.startsWith("/auth/setup") || path === "/auth/github-app/setup" || (path === "/auth/github-app/callback" && await setup?.ownsState(url.searchParams.get("state") ?? ""))) {
       if (!signinLimit.allow(ip)) return { r: errorPage(nonce, 429, "Too many attempts", "Wait a few minutes and try again.") };
+      if (!setup) {
+        // GitHub returns here after every install of the app; only setup links need the OAuth App.
+        if (req.method === "GET" && path === "/auth/github-app/setup") return installedElsewhere(nonce, (await loadSession(db, cookies.get(SESSION_COOKIE)))?.role === "operator");
+        return { r: noSetup(nonce) };
+      }
       const out = await setup.handle(req, url, nonce, cookies, (await loadSession(db, cookies.get(SESSION_COOKIE)))?.role === "operator");
       if (out) return out;
     }
@@ -554,7 +571,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!signinLimit.allow(ip)) return { r: errorPage(nonce, 429, "Too many attempts", "Wait a few minutes and try again.") };
       const returnTo = safeReturnTo(url.searchParams.get("return_to"));
       if (await loadSession(db, cookies.get(SESSION_COOKIE))) return { r: { redirect: returnTo } };
-      if (await signInBlocked()) return { r: noAppPage(nonce) };
+      const problem = await signInProblem();
+      if (problem) return { r: errorPage(nonce, 503, "Sign-in unavailable", problem) };
       return await startOAuth(returnTo, url.searchParams.get("select") === "1");
     }
     if (req.method === "GET" && path === "/auth/authorize-app") {
@@ -582,15 +600,18 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!row || !code || !stateOk || Date.now() - Date.parse(row.created_at) > 600_000) {
         return { r: errorPage(nonce, 400, "Sign-in expired", "Start again from the sign-in link."), cookies: clear };
       }
-      const plainSignIn = !row.return_to?.startsWith("setup:") && !row.return_to?.startsWith(AUTHORIZE_PREFIX);
+      const setupReturn = row.return_to?.startsWith("setup:") ? row.return_to : null;
+      const plainSignIn = !setupReturn && !row.return_to?.startsWith(AUTHORIZE_PREFIX);
       // A sign-in finishes under the identity it started with; if that is no longer the current one, it starts again.
       const startedAs: "box" | "app" = row.identity === "app" ? "app" : row.identity === "box" ? "box" : await githubIdentity(db);
       const changed = async (): Promise<boolean> => plainSignIn && startedAs !== await githubIdentity(db);
-      if (plainSignIn && await signInBlocked()) return { r: noAppPage(nonce), cookies: clear };
+      const problem = plainSignIn ? await signInProblem() : null;
+      if (problem) return { r: errorPage(nonce, 503, "Sign-in unavailable", problem), cookies: clear };
       if (await changed()) return { r: errorPage(nonce, 400, "Sign-in failed", "The GitHub identity changed during sign-in. Start again."), cookies: clear };
       let tokens: Tokens | null, who: GithubUser | null;
       try {
-        const p = row.return_to?.startsWith("setup:") ? setupProvider : row.return_to?.startsWith(AUTHORIZE_PREFIX) ? (appProviderNow() ?? provider) : opts.provider || config.devAuth ? provider : providerFor(config, async () => startedAs);
+        const p = setupReturn ? setupProvider : row.return_to?.startsWith(AUTHORIZE_PREFIX) ? (appProviderNow() ?? provider) : opts.provider || config.devAuth ? provider : providerFor(config, async () => startedAs);
+        if (!p) return { r: noSetup(nonce), cookies: clear };
         tokens = await p.exchange(code, row.verifier, callbackUrl);
         who = tokens ? await p.identity(tokens.access) : null;
       } catch (e) {
@@ -600,8 +621,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!tokens || !who) {
         return { r: errorPage(nonce, 400, "Sign-in failed", "GitHub did not accept the sign-in. Start again."), cookies: clear };
       }
-      if (row.return_to?.startsWith("setup:")) {
-        const out = await setup.signedIn(row.return_to, tokens, who, nonce, cookies);
+      if (setupReturn && setup) {
+        const out = await setup.signedIn(setupReturn, tokens, who, nonce, cookies);
         return { r: out.r, cookies: [...clear, ...(out.cookies ?? [])] };
       }
       if (row.return_to?.startsWith(AUTHORIZE_PREFIX)) {
