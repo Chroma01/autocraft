@@ -303,6 +303,9 @@ test("an answered fruitless CI wait (spent) is exempt from the age bound, while 
   assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [checks("success")] }), ["ci-wait:app"], "spent wait whose stored checks completed is stale");
   assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [checks("none", "CONFLICTING")] }), ["ci-wait:app"], "spent wait whose PR conflicts is stale");
   assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [{ ...checks("none"), head: "def5678" }] }), ["ci-wait:app"], "spent wait whose stored checks are at a new head is stale");
+  const early = { fetchedAt: iso(NOW - 4 * H + 2 * M) };
+  assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [{ ...checks("success"), ...early }] }), ["ci-wait:app"], "spent wait whose completed checks were read just after it started and not since is stale past the bound");
+  assert.deepEqual(keys({ ...noMonitor(), items: [aged(true)], prChecks: [{ ...checks("none", "CONFLICTING"), ...early }] }), ["ci-wait:app"], "spent wait whose conflict was read just after it started and not since is stale past the bound");
 });
 
 test("questions of one kind asked again and again on one item flip-flop; one asked twice does not", () => {
