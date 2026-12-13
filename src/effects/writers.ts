@@ -8,7 +8,7 @@ import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
 import { effectMarker, FOLLOW_UP_CAPPED, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
 import { clearEffectError } from "../data/effects/index.ts";
-import { comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
+import { comparedDigest, comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
 import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
@@ -44,7 +44,7 @@ import { claimForWork, issueInfo, pullRequestInfo, releaseItem } from "../github
 import { pipelineMe } from "../github/pipeline-account.ts";
 import { ownerOf } from "../owners.ts";
 import { forPerson, worked } from "./assignment.ts";
-import { COMPARE_MAX_MS, modelFollowUpDupeJudge, sameDefect, sameFileIssues, type FollowUpDupeJudge } from "./followup-dupes.ts";
+import { COMPARE_MAX_MS, modelFollowUpDupeJudge, sameDefectReading, sameFileIssues, type FollowUpDupeJudge } from "./followup-dupes.ts";
 import { FOLLOWUP_LABEL } from "./followup-template.ts";
 import { scoped } from "../runner/job-scope.ts";
 
@@ -353,15 +353,20 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
   }
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
-  const compared = new Set(comparedIssuesOf(row.result));
+  const compared = comparedIssuesOf(row.result);
   if (e.file && !e.regression) {
     const until = Date.now() + COMPARE_MAX_MS;
     for (const open of await sameFileIssues(db, repo, e.file)) {
-      if (compared.has(open.number)) continue;
+      // Skipped only while unchanged since it was read as a different defect: an edited issue is compared again.
+      const digest = comparedDigest(open);
+      if (compared.get(open.number) === digest) continue;
+      compared.delete(open.number);
       if (Date.now() >= until) break;
-      const same = await sameDefect(db, { repo, followup: { title: e.title, body: e.body, file: e.file, line: e.line ?? null }, issue: open }, d.followUpJudge, until);
-      if (!same) {
-        if (Date.now() < until) compared.add(open.number);
+      const same = await sameDefectReading(db, { repo, followup: { title: e.title, body: e.body, file: e.file, line: e.line ?? null }, issue: open }, d.followUpJudge, until);
+      if (same !== true) {
+        // Kept only for a clear "different defect": an inconclusive reading (no judge, an error, an unread answer, time
+        // up) is asked again on a later pass.
+        if (same === false) compared.set(open.number, digest);
         continue;
       }
       // From here the comment may reach GitHub, so a claim lost during it is looked up.
@@ -371,7 +376,7 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
       return { number: open.number, url: r.stdout.trim().split("\n").pop() ?? "", repo, commented: true };
     }
     const capUntil = await followUpCapHold(db, row, batch?.now ?? new Date().toISOString());
-    if (capUntil !== null) throw new FollowUpCapError(capUntil, [...compared]);
+    if (capUntil !== null) throw new FollowUpCapError(capUntil, [...compared].map(([number, digest]) => ({ number, digest })));
     // The cap lets a held row go: from here its send may reach GitHub, so a claim lost during it is looked up.
     if (row.error === FOLLOW_UP_CAPPED) await clearEffectError(db, row.id);
   }
