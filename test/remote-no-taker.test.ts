@@ -20,6 +20,7 @@ import { setUserInteractiveSlots } from "../src/remote/interactive-slots.ts";
 import { claimCall } from "../src/remote/calls.ts";
 import { pickCall } from "../src/remote/picks.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
+import { queueView } from "../src/remote/queue-view.ts";
 import { OWNER_GONE_MS } from "../src/remote/started.ts";
 import { freeTakerTestIn, NO_TAKER_MS, sweepTakers, takerTest, tierTaker } from "../src/remote/takers.ts";
 import { loadView } from "../src/remote/view.ts";
@@ -332,6 +333,9 @@ test("a ready non-claude runner is no taker for a bound workspace call, so the s
     return await sweepTakers(db, at);
   };
   const row = async (id: number) => (await db.get(db.k.selectFrom("remote_calls").select(["state", "error", "no_taker_since"]).where("id", "=", id)))!;
+  const why = async (id: number) => (await queueView(db, t0, true)).calls.find((c) => c.id === id)?.why.text ?? "";
+  assert.doesNotMatch(await why(wsCall), /Next on/, "the queue view does not name codex as next for the bound workspace call");
+  assert.match(await why(plainCall), /Next on dave's Task Runner/, "the queue view still names codex as next for the bound call without workspace tools");
 
   assert.equal(await sweep(t0), 0);
   assert.notEqual((await row(wsCall)).no_taker_since, null, "the bound workspace call has no taker");
