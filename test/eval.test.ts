@@ -211,6 +211,35 @@ test("ci-slow labels a requeued build's claim span as queued → last claim and 
   assert.doesNotMatch(note, /queued → claimed/);
 });
 
+test("ci-slow does not call a build requeued when Kubernetes' whole-second creation time of its pod falls before a claim in the same second", () => {
+  const M = 60_000, S = 1000;
+  const PLAN = ["check", "test"];
+  const build = (id: number, min: number, agoH: number): EvalFacts["builds"][number] => {
+    const end = NOW - agoH * H;
+    return { id, step: AUTOCRAFT_CI_STEP, repo: "app", number: 42, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + M), endedAt: iso(end), plan: PLAN, steps: [{ step: "test", durationMs: 8 * M }] };
+  };
+  const slow = build(4, 45, 1);
+  // Claimed 300 ms into a second; the launcher makes the pod 100 ms later, and Kubernetes records its creation in whole seconds.
+  const second = Math.floor(Date.parse(slow.claimedAt!) / S) * S;
+  slow.claimedAt = iso(second + 300);
+  const launched = iso(second + 400);
+  const podPhases: EvalFacts["podPhases"] = [
+    { kind: "build", refId: 4, pod: "build-4", podCreatedAt: launched, stage: 0, phase: "created", startedAt: iso(second), endedAt: null },
+    { kind: "build", refId: 4, pod: "build-4", podCreatedAt: launched, stage: 0, phase: "scheduled", startedAt: iso(second + 5 * S), endedAt: null },
+  ];
+  const facts: EvalFacts = {
+    queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [],
+    builds: [build(1, 10, 30), build(2, 11, 50), build(3, 12, 70), slow],
+    taskRuns: [], firstCalls: [], podPhases,
+  };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow");
+  assert.equal(groups.length, 1);
+  const note = groups[0]!.evidence[0]!.note;
+  assert.match(note, /queued → claimed/);
+  assert.match(note, /claimed → first pod scheduled/);
+  assert.doesNotMatch(note, /last claim/);
+});
+
 test("the eval facts carry the planned step names of every build in the window, and step times only of the recent ones", async () => {
   const w = current = await (await world()).repo();
   const now = Date.now(), DAY = 24 * H, q = queryDb(w.db);

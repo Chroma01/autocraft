@@ -195,15 +195,19 @@ export function dur(ms: number): string {
   return m < 90 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
-/** One pod as its phase rows show it: when it was made, scheduled, had its sandbox and was ready, and its containers in start order. */
-type Pod = { pod: string; createdAt: number; stage: number | null; scheduled: number | null; sandbox: number | null; ready: number | null; seeded: number[]; containers: { name: string; start: number; end: number | null }[] };
+/**
+ * One pod as its phase rows show it: when it was made, scheduled, had its sandbox and was ready, and its containers in start order.
+ * `createdAt` is Kubernetes' creation time once recorded (whole seconds); `launched` is when the launcher made it, in its own clock
+ * with milliseconds, so it orders the pod against the claim.
+ */
+type Pod = { pod: string; createdAt: number; launched: number; stage: number | null; scheduled: number | null; sandbox: number | null; ready: number | null; seeded: number[]; containers: { name: string; start: number; end: number | null }[] };
 
 /** The pods of one build task or workspace, in creation order. */
 function podsOf(phases: readonly Phase[]): Pod[] {
   const by = new Map<string, Pod>();
   for (const p of phases) {
     const k = `${p.pod}\u0000${p.podCreatedAt}`;
-    const pod = by.get(k) ?? by.set(k, { pod: p.pod, createdAt: Date.parse(p.podCreatedAt), stage: p.stage, scheduled: null, sandbox: null, ready: null, seeded: [], containers: [] }).get(k)!;
+    const pod = by.get(k) ?? by.set(k, { pod: p.pod, createdAt: Date.parse(p.podCreatedAt), launched: Date.parse(p.podCreatedAt), stage: p.stage, scheduled: null, sandbox: null, ready: null, seeded: [], containers: [] }).get(k)!;
     const at = Date.parse(p.startedAt);
     if (p.phase === "created") pod.createdAt = at;
     else if (p.phase === "scheduled") pod.scheduled = at;
@@ -333,11 +337,12 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
       if (Date.parse(b.endedAt!) < day || t <= L.ciSlowMinMs || t <= L.ciSlowFactor * med) continue;
       const claimed = Date.parse(b.claimedAt!);
       const pods = podsOf(phasesOf(phases, b.id));
-      const requeued = pods.some((p) => p.createdAt < claimed);
+      // Ordered by the launcher's own time: Kubernetes' whole-second creation time puts a pod made in its claim's second before it.
+      const requeued = pods.some((p) => p.launched < claimed);
       const claimLabel = requeued ? "last claim" : "claimed";
       const parts = [`queued → ${claimLabel} ${dur(claimed - Date.parse(b.queuedAt))}`];
       if (pods.length) {
-        const first = requeued ? pods.find((p) => p.createdAt >= claimed) : pods[0];
+        const first = requeued ? pods.find((p) => p.launched >= claimed) : pods[0];
         if (first && first.scheduled !== null) parts.push(`${claimLabel} → first pod scheduled ${dur(first.scheduled - claimed)}`);
         const nodeWait = pods.reduce((n, p) => n + (p.scheduled === null ? 0 : Math.max(0, p.scheduled - p.createdAt)), 0);
         const pulls = pods.reduce((n, p) => n + startWaits(p).reduce((m, w) => m + w.ms, 0), 0);
