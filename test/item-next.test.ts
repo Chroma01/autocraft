@@ -1017,6 +1017,27 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(updateQ, moved), false, "a new head ends the update failed-twice question");
   });
 
+  test("a failed-twice update question holds on a standing review only while its takeover still wants the update", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const review = { id: "PRR_1", login: "dana", at: "2026-11-20T09:00:00.000Z" };
+    const cr = (over: Partial<NonNullable<PrFacts["merge"]["changesRequested"]>> = {}) => ({
+      by: ["dana"], reviews: [review], clock: review.at, takeoverAt: "2026-11-21T09:00:00.000Z", takeover: { updated: false, ran: false }, ...over,
+    });
+    const facts = (changesRequested: PrFacts["merge"]["changesRequested"], question: Question | null = null) => pr({
+      row: approved(), review: covered, github: { ...pr().github, defaultHead: "fff0000" }, merge: { ...pr().merge, mergeable: "mergeable", changesRequested }, question,
+      tries: { update: { head: "aaa1111", since: null, work: 2, infra: 0, lastTaskId: 73, updatedFor: [] } },
+    });
+    const q: Question = {
+      id: 14, item: { repo: REPO, number: 7 }, kind: "failed-twice", text: "x", recommendation: [], options: [], taskId: 73, askedAt: NOW, inbox: ["mira"], state: "open",
+      cause: { kind: "failed-twice", head: "aaa1111", task: "update" } as Question["cause"],
+    };
+    assert.equal(causeHolds(q, facts(cr())), true, "a takeover that still wants its update keeps the question");
+    assert.equal(causeHolds(q, facts(cr({ takeover: { updated: true, ran: false } }))), false, "the takeover's update ended: the question ends");
+    assert.equal(causeHolds(q, facts(cr({ takeover: { updated: true, ran: true } }))), false, "the takeover ran: the question ends");
+    assert.equal(causeHolds(q, facts(cr({ takeoverAt: null }))), false, "no takeover due: the question ends");
+    assert.equal(causeHolds(q, facts(null)), false, "no review: the question ends");
+  });
+
   test("a PR that depends on another PR, through the stored links: waits, is repinned once, asks on a cycle, and goes on past failed reads", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
     const { computeLinks } = await import("../src/deps/links.ts");

@@ -1367,12 +1367,14 @@ function uncleanAtDefault(f: PrFacts): boolean {
  * Whether none of what starts an `update` is left (the question does not say which started it): the conflict that asks for it
  * (not settled mergeable, a refused conflict or an unclean update at the default branch), the CI fix's not-ours failures that
  * still fail with the PR's own (green CI, no new failures, or the default branch's failures end that one), or a standing
- * changes-requested review whose takeover merges the default branch first.
+ * changes-requested review whose takeover is due or scheduled and still wants its update first (neither its update nor the
+ * takeover itself has ended).
  */
 function updateTriggerGone(f: PrFacts): boolean {
   if (f.merge.mergeable !== "mergeable" || f.merge.refused?.conflict || uncleanAtDefault(f)) return false;
   if ((f.tries["ci-fix"]?.notOurs?.length ?? 0) > 0 && !noOwnFailures(f.ci)) return false;
-  return !f.merge.changesRequested;
+  const cr = f.merge.changesRequested;
+  return !(cr && cr.takeoverAt && cr.clock && (cr.reviews ?? []).length && !cr.takeover?.updated && !cr.takeover?.ran);
 }
 
 /**
