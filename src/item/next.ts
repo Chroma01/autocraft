@@ -900,10 +900,10 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const id = "id" in task ? task.id : task.taskId;
   const key = triesKey({ kind: task.kind, id, trigger: task.trigger });
   const tries: Tries | undefined = key ? f.tries[key] : undefined;
-  // paused: the switches and the surge breaker pause only automatic work, never a task a person asked for (owner, 11-28).
+  // paused: the switches pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
-  if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
+  if (pause && !(asked && pause.by === "switch")) return pausedWait(f, pause);
   // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since; an
   // incomplete clone: the last run found AutoCraft's clone lacks objects of the commit after a repair, and the head has not moved;
   // missing packages: the last run's toolchain image lacks packages the CI gate installs, and that image has not changed.

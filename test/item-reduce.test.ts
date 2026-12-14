@@ -17,7 +17,6 @@ import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check
 import type { AheadView } from "../src/runner/core-route.ts";
 import type { RunnerRow } from "../src/data/runners/types.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
-import { OUTSIDE_SURGE_KEY } from "../src/data/control/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
@@ -1508,7 +1507,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   const autoPod = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
   const podOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, pods: full, live: liveOf([queued]), ...o });
   assert.equal(agrees(podOf({}), podOf({}), { kind: "pod", pods: full, ...holdsOf }), true);
-  const podOff = podOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) });
+  const podOff = podOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
   assert.equal(agrees(podOf({}), podOff, { kind: "pod", pods: full, ...holdsOf, pipelineOn: false }), false);
   const layerFailed = { [triesKey(queued)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
   assert.equal(agrees(podOf({}), podOf({ tries: layerFailed, infra: { runner: T0 } }), { kind: "pod", pods: full, ...holdsOf, tries: layerFailed }), false);
@@ -1552,7 +1551,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   for (const pods of [noSlot, noEnvironment]) assert.equal(agrees(busy.f, { ...busy.f, pods }, { ...busy.state, pods }), false);
   const autoRow = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
   const autoBusy = { ...busy.f, row: autoRow, ...itemRoutes(aheadOf(runnerRow({ slots: 2, leased: 1 })), autoRow, busy.f.live, { quiet: false, redMain: false }) };
-  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) };
+  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) };
   assert.equal(agrees(autoBusy, autoBusy, busy.state), true);
   assert.equal(agrees(autoBusy, switchedOff, { ...busy.state, pipelineOn: false }), false);
   const failedLayer = { [triesKey(fix)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
@@ -1576,7 +1575,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   assert.equal(agrees(misconfigured, fixedPool, checkFails), false);
   // A pause that comes on while the layer still fails ends the infra wait of an automatic task.
   const infraOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, live: liveOf([fix]), infra: { runner: T0 }, ...o });
-  const pausedOff = infraOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) });
+  const pausedOff = infraOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
   assert.equal(agrees(infraOf({}), infraOf({}), { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds }), true);
   assert.equal(agrees(infraOf({}), pausedOff, { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds, pipelineOn: false }), false);
   // A pod wait that names the hour's end holds before it, and not after it.
@@ -1585,19 +1584,16 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(10)), true);
   assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(30)), false);
 
-  // paused: the repo's switch is off, then on; the outside surge is tripped, then cleared.
+  // paused: the repo's switch is off, then on.
   const auto = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
-  const pausedBy = (o: { repoOn: boolean; outside: boolean; trips: string[] }) => {
-    const trips = new Set(o.trips);
-    const f = prFactsOf({ row: auto, live: liveOf([fix]), paused: pausesOf({ row: auto, repo: REPO, repoOn: o.repoOn, pipelineOn: true, outside: o.outside, trips, mergeLimit: null }) });
-    return { f, state: { kind: "paused" as const, pipelineOn: true, repoOn: o.repoOn, trips, outside: o.outside, redBranch: false } };
+  const pausedBy = (o: { repoOn: boolean }) => {
+    const trips = new Set<string>();
+    const f = prFactsOf({ row: auto, live: liveOf([fix]), paused: pausesOf({ row: auto, repo: REPO, repoOn: o.repoOn, pipelineOn: true, trips, mergeLimit: null }) });
+    return { f, state: { kind: "paused" as const, pipelineOn: true, repoOn: o.repoOn, trips, redBranch: false } };
   };
-  const off = pausedBy({ repoOn: false, outside: false, trips: [] }), on = pausedBy({ repoOn: true, outside: false, trips: [] });
+  const off = pausedBy({ repoOn: false }), on = pausedBy({ repoOn: true });
   assert.equal(agrees(off.f, off.f, off.state), true);
   assert.equal(agrees(off.f, on.f, on.state), false);
-  const surge = pausedBy({ repoOn: true, outside: true, trips: [OUTSIDE_SURGE_KEY] }), cleared = pausedBy({ repoOn: true, outside: true, trips: [] });
-  assert.equal(agrees(surge.f, surge.f, surge.state), true);
-  assert.equal(agrees(surge.f, cleared.f, cleared.state), false);
 
   // access: no step makes an access wait any more, so one always ends.
   const access: Wait = { kind: "access", ref: "login:mira", since: T0, detail: { login: "mira", write: "merge" } };
