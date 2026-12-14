@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.6";
+export const HELPER_VERSION = "1.16.7";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -5970,7 +5970,7 @@ export const CLI_COMMANDS = [
   { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's landing queue settings: quiet time, hold limit, runs in flight, beta", why: repoWhy, needs: N_REPO, example: `autocraft repos merge-settings designcraft --quiet 2` },
   { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's landing queue dry (nothing pushed, opened or merged) or live", why: repoWhy, needs: N_REPO },
   { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy, needs: N_REPO },
-  { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
+  { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>", summary: "resume a repository's tripped merge breaker", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
   { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, landing queues, other queues and service" },
   { path: ["monitor"], tool: "monitor", jsonFormat: true, usage: "[--repo R] [--since T] [--json]", summary: "what is wrong right now and where: current problems ranked by impact, landing queue lines and capacity, with --json the report as JSON (--since: an ISO time or 90m, 6h, 2d)", example: `autocraft monitor --since 2h` },

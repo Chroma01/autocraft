@@ -24,7 +24,7 @@ import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
-import { loadMadePushes, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
+import { loadMadePushes, readConfig, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
@@ -39,7 +39,6 @@ import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import type { JobRow } from "../data/jobs/types.ts";
 import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
-import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksFrom, optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
@@ -1337,17 +1336,15 @@ export { automatic };
 
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
- * work, and the outside-surge breaker only automatic work on an outside author's item; the repo's merge breaker and the
- * merge's daily limit pause any merge, the breaker not the red-main PR (`endsBreaker`).
- * A task a person asked for passes the switch and surge pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
+ * work; the repo's merge breaker and the merge's daily limit pause any merge, the breaker not the red-main PR (`endsBreaker`).
+ * A task a person asked for passes the switch pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
  */
-export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; outside: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
+export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
-    else if (auto && o.outside && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
     // The repo's merge breaker (nothing trips it now; src/item/merge-breaker.ts) pauses every merge of the repo but the red-main PR's.
     else if (step === "merge" && !o.endsBreaker && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
@@ -1548,13 +1545,6 @@ export async function loadPool(db: Db, nowMs: number): Promise<{ envs: EnvRecord
 
 /** The enabled environments workspaceSlotFree reads the slots of. */
 export const sessionEnvironments = (db: Db, nowMs: number): Promise<EnvRecord[]> => loadEnvs(db, { enabled: true, nowMs });
-
-/** The items among `keys` whose author is outside (src/data/intake isOutsideAuthor), by `<repo>#<n>`. */
-async function outsideItems(db: Db, keys: ItemKey[]): Promise<Set<string>> {
-  if (!keys.length) return new Set();
-  const [items, insiders] = await db.together(() => Promise.all([loadItems(db, keys, "text"), loadInsiders(db)]));
-  return new Set([...items].filter(([, r]) => isOutsideAuthor(r, insiders)).map(([key]) => key));
-}
 
 // ---- loading ------------------------------------------------------------------------------------------------------------------
 
@@ -2090,8 +2080,6 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const redHeads = redMainPrs(prKeys.flatMap((k) => { const it = prs.get(keyOf(k))?.item; return it ? [{ item: k, headRef: it.head_ref, headRepo: it.head_repo, intent: intents.has(keyOf(k)) }] : []; }),
     redStates, cfg.pipelineLogin);
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
-  // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
-  const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
   // (or while that head's are unread) those of the head the branch was cut from.
   const mainNows = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, mainNowOf(await repoReads.heads(r), nowMs)] as const))));
@@ -2105,7 +2093,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   if (round && targetShas.length) await loadFactsRound(db, { mainFailures: targetShas }, round);
   const mainFailuresOf = (repo: string, sha: string): Promise<MainFailures | null> =>
     (round?.asked.has(`mainFailures:${repo}@${sha}`) ? Promise.resolve(round.mainFailures.get(`${repo}@${sha}`) ?? null) : loadMainFailures(db, repo, sha));
-  const [commentStats, batchRows, mainFails, triesRows, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
+  const [commentStats, batchRows, mainFails, triesRows, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
     one ? pickBy(new Map(authored.flatMap((a) => { const st = one.comments.get(keyOf(a))?.get(a.author); return st ? [[keyOf(a), st] as const] : []; })), authored.map(keyOf))
       : loadAuthorCommentStats(db, authored),
     one ? pickBy(one.batches, [...new Set([...batches.values()].map((b) => b.batchId))]) : loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
@@ -2117,7 +2105,6 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
       return [key, null] as const;
     })).then((xs) => new Map(xs)),
     one ? Promise.resolve(one.tries) : triesRowsMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince }))),
-    surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     given.pool ?? keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs, ctx.slotUse ?? undefined)),
     one ? landingFrom(one.landing.refusals, one.landing.resolutions, prHeads) : loadLanding(db, prHeads),
     Promise.resolve(prKeys.length ? identityOf(ctx.settings.get(GITHUB_IDENTITY_KEY)) : null),
@@ -2155,7 +2142,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     now, nowMs, present, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf,
     prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects,
     reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled,
-    redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, triesRows, outside, pool, landings, identity, selfLogins,
+    redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, triesRows, pool, landings, identity, selfLogins,
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
     /** With `oneQuery`: the rows the rounds read, which answer the conditional reads (not compared by the shadow check). */
     round,
@@ -2338,7 +2325,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   const {
     now, nowMs, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf, prs, issues, impls, upstreams,
     checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles,
-    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, outside, pool,
+    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
     landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, batchChecks,
   } = g;
   const out = new Map<string, Facts>();
@@ -2449,7 +2436,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const liveTasks = liveOf(liveList);
     const isRedMain = redHeads.has(key);
     const { runner, ownRunners } = itemRoutes(ahead, row, liveTasks, { quiet: quiet.has(key), redMain: isRedMain });
-    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
+    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};

@@ -2593,16 +2593,16 @@ function withMergeEvent(f: Facts, event: ItemEvent | null): Facts {
 }
 
 /**
- * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the surge, the merge breaker, the daily
- * merge limit) or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch, the surge and the
- * merge breaker wait for a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
+ * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
+ * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
+ * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
  */
 function mergePauseOf(n: Next): boolean {
   if (n.type !== "wait") return false;
   const w = n.wait;
   if (w.kind === "paused") {
     const d = w.detail;
-    return (d.by === "switch" || d.by === "surge" || d.by === "breaker" || d.by === "limit") && d.step === "merge";
+    return (d.by === "switch" || d.by === "breaker" || d.by === "limit") && d.step === "merge";
   }
   return w.kind === "github" && w.detail.what === "deps";
 }
