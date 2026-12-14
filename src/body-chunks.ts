@@ -2,7 +2,7 @@
 // async iterator type, which the web dashboard's type check (it follows the dashboard's imports into server code) does
 // not have; the reader works under both type checks.
 
-/** Yields each chunk of `body` (nothing when there is none). Leaving the loop early cancels the stream, as `for await` over it does. */
+/** Yields each chunk of `body` (nothing when there is none). Leaving the loop early cancels the stream; a cancel that fails is ignored, where `for await` over the stream would throw it. */
 export async function* bodyChunks(body: ReadableStream<Uint8Array> | null | undefined): AsyncGenerator<Uint8Array, void, undefined> {
   if (!body) return;
   const reader = body.getReader();
