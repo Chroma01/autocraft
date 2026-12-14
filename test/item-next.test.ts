@@ -1554,7 +1554,7 @@ describe("next() on a pull request", () => {
     assert.ok(!causeHolds(q, { ...moved, links: { ...links, neededBy: [{ repo: REPO, number: 8 }] }, question: q }), "another set of waiting PRs ends it");
   });
 
-  test("an autorepin waits while its pin is not ready, and the surge breaker pauses only outside authors' automatic work", () => {
+  test("an autorepin waits while its pin is not ready", () => {
     const upstream = { repo: "acme/craft-libs", number: 12 };
     const text = "acme/craft-libs#12";
     const repin = task("do", { requestedBy: MIRA, instruction: "craft-libs#12 via next", trigger: { preset: "autorepin", upstream, via: "next" }, scope: "push" });
@@ -1566,12 +1566,6 @@ describe("next() on a pull request", () => {
     assert.ok(via.type === "wait" && via.wait.kind === "github" && via.wait.detail.what === "upstream" && via.wait.detail.branch === "next");
     const runs = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: null } } }));
     assert.ok(runs.type === "wait" && runs.wait.kind === "runner", "once the pin is ready only a runner holds it");
-
-    const AUTO = { login: "automatic merge rule", at: NOW, via: "auto" as const };
-    const surge = (r: ItemRow, outside: boolean) => pausesOf({ row: r, repo: REPO, repoOn: true, pipelineOn: true, outside, trips: new Set(["outside-surge"]), mergeLimit: null });
-    assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), true).review?.by, "surge");
-    assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), false).review, undefined, "a member's item goes on");
-    assert.equal(surge(row({ goal: "merge", started: MIRA, approved: AUTO }), true).review, undefined, "work a person started is theirs");
   });
 
   test("no session environment is an infra wait on the workspace layer, not a pod wait", () => {

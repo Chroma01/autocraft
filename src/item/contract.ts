@@ -180,7 +180,7 @@ export type WaitRefs = {
   author: `login:${string}`;
   item: ItemId | `batch:${number}`;
   access: `login:${string}`;
-  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`;
+  paused: `switch:${string}` | `breaker:${string}` | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
   infra: HealthLayer;
 };
@@ -278,10 +278,10 @@ export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; 
 /** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
-/** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
+/** `until` only for a limit, and always there (design I7): a switch or breaker pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
+  | (WaitBase<"paused", { by: "switch" | "breaker"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
@@ -745,8 +745,8 @@ export type ItemRow = {
   /** Set exactly while next() returns `merge`: the merge queue is these rows (`queueOf`, src/merge/adapter.ts). */
   mergeQueued: MergeQueued | null;
   /**
-   * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the surge, the merge breaker, the daily
-   * merge limit) or for its pins not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge
+   * limit) or for its pins not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
    * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
    * Any other result clears it. Absent or null: none.
    */
@@ -950,7 +950,7 @@ export type PodFacts = {
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker"; step?: string; until?: never };
 
 /**
  * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether
@@ -1267,7 +1267,7 @@ export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: read
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
 
 /**
- * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses
+ * Work the automatic rule took up and no person started or approved: the only work a switch pauses
  * (owner, 11-28). A person's start, approval or `take` (which moves the rule's approval to the taker) makes it theirs.
  */
 export const automatic = (row: Pick<ItemRow, "approved" | "started">): boolean => {
