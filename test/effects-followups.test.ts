@@ -431,7 +431,7 @@ test("a follow-up that is the same defect as an open follow-up of its file becom
   await tdb.close();
 });
 
-async function setupCapFixture(o: { max: string; match: (title: string, issue: number) => DupeReading; prs: number[] }) {
+async function setupCapFixture(o: { max: string; match: (title: string, issue: number) => DupeReading; prs: number[]; limited?: { on: boolean } }) {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
@@ -449,6 +449,7 @@ async function setupCapFixture(o: { max: string; match: (title: string, issue: n
   let created = 40;
   const exec: Exec = async (_cmd, args) => {
     calls.push(args);
+    if (o.limited?.on && args[0] === "issue" && args[1] === "comment") return { code: 1, stdout: "", stderr: "API rate limit exceeded" };
     if (args[0] === "issue" && args[1] === "create") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/${++created}\n`, stderr: "" };
     if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/${args[2]}#issuecomment-5\n`, stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
@@ -620,6 +621,36 @@ test("a capped follow-up skips open issues it already compared, and comments if 
     const [doneRow] = await effectsOf(f.db, pr2);
     assert.equal(doneRow!.state, "done");
     assert.equal((doneRow!.result as { commented?: boolean; number?: number }).commented, true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a comment GitHub's limit holds back keeps the issues a capped follow-up already compared", async () => {
+  const limited = { on: false };
+  const f = await setupCapFixture({ max: "1", match: (_t, issue) => issue === 35, prs: [1, 2], limited });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "High blocker", body: "High.", severity: "high" }], "2026-11-29T12:00:00.000Z");
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Medium bug", body: "Follow-up to #2.\n\nBug.\n\nLocation: `src/a.ts:40`", file: "src/a.ts", line: 40, severity: "medium" }], AT);
+    assert.equal((await runOutbox(f.db, AT)).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+
+    await f.q.run(f.q.k.insertInto("main.items").values({ repo: "app", number: 35, kind: "issue", state: "OPEN", author: "lee", title: "Matching issue", body: "Follow-up to #9.\n\nSame.\n\nLocation: `src/a.ts:42`", labels: JSON.stringify(["autocraft-followup"]), created_at: "2026-11-29T10:08:00.000Z" }));
+    limited.on = true;
+    const paced = await runOutbox(f.db, "2026-11-29T10:10:00.000Z");
+    assert.equal(paced.paced, 1);
+    assert.deepEqual(f.asked, [30, 35]);
+    const [held] = await effectsOf(f.db, pr2);
+    assert.equal(held!.state, "pending");
+    assert.deepEqual((held!.result as { compared?: { number: number }[] }).compared?.map((c) => c.number), [30], "the issue already ruled out stays recorded");
+
+    // Once the limit frees, only the issue not yet compared is asked again.
+    limited.on = false;
+    f.asked.length = 0;
+    const later = new Date(Date.parse(held!.nextAt!) + 1000).toISOString();
+    assert.equal((await runOutbox(f.db, later)).sent, 1);
+    assert.deepEqual(f.asked, [35]);
   } finally {
     await f.close();
   }

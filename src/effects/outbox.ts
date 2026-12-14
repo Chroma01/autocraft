@@ -9,7 +9,7 @@ import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
 import { guardReads, type GuardReads } from "../github/guard.ts";
 import { loadStatusCommentIds } from "../data/github/index.ts";
 import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type EffectClaim, type HeldWrites, type WriteBudget } from "../github/write.ts";
-import { FollowUpCapError, followUpCapHold, onPostMergeFinding } from "./followups.ts";
+import { comparedIssuesOf, FollowUpCapError, followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
@@ -336,7 +336,10 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
     const paced = pacedBy(e, Date.parse(now));
     if (paced) {
       const nextAt = new Date(paced.until).toISOString();
-      if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result: { paced: { ref: paced.ref, reason: paced.reason } } }))) {
+      // A follow-up the cap held keeps the open issues it already compared, so a paced comment does not ask about them again.
+      const compared = [...comparedIssuesOf(row.result)].map(([number, digest]) => ({ number, digest }));
+      const result = { paced: { ref: paced.ref, reason: paced.reason }, ...(compared.length > 0 && { compared }) };
+      if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result }))) {
         out.paced++;
         // The item's step reads the limit now: its wait names it instead of the step it holds back.
         if (!wasPaced(row)) noteHeld(out, row);
