@@ -169,6 +169,8 @@ export interface Api {
     /** `answer`: the token's agent may also send commands, and it lasts 7 days. */
     create(label: string, answer?: boolean): Promise<McpTokenCreated>;
     revoke(id: number): Promise<McpTokens>;
+    /** Replaces a bearer token with a Cloudflare Access service token on the same credential; the old value stops working. */
+    replace(id: number): Promise<McpTokenCreated>;
   };
   /** The signed-in user's Task Runners in the user-local inference mode, and the device logins they approve. */
   runners: {

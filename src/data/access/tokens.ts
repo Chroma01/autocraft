@@ -24,7 +24,7 @@ export class TokenLimitError extends Error {
   }
 }
 
-const TOKEN_COLS = ["id", "login", "label", "kind", "can_answer", "can_agent", "can_run", "created_at", "last_used_at", "expires_at", "restricted"] as const;
+const TOKEN_COLS = ["id", "login", "label", "kind", "can_answer", "can_agent", "can_run", "created_at", "last_used_at", "expires_at", "restricted", "token_hash", "cf_client_hash"] as const;
 const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** A person's live tokens, newest first. */
@@ -50,9 +50,9 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   const values = {
     login: row.login, token_hash: row.hash, label: row.label, kind: row.kind, can_answer: row.scopes.canAnswer ? 1 : 0,
     can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt, parent_id: row.parentId ?? null,
-    task_runner: runner && row.taskRunner ? 1 : 0, cf_token_id: row.cfTokenId ?? null,
+    task_runner: runner && row.taskRunner ? 1 : 0, cf_token_id: row.cfTokenId ?? null, cf_client_hash: row.cfTokenId ? row.hash : null,
   };
-  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint", task_runner: "bigint", cf_token_id: "text" } as const;
+  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint", task_runner: "bigint", cf_token_id: "text", cf_client_hash: "text" } as const;
   const names = Object.keys(types);
   const inserted = await q.get(k.insertInto("mcp_tokens").columns(names)
     .expression((eb: any) => eb.selectFrom(kx.valuesTable(db, [values], types, "v")).select(names.map((n) => `v.${n}`))
@@ -60,6 +60,25 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
         .where("t.login", "=", row.login).where("t.kind", "=", row.kind).where("t.expires_at", ">", now), "<", limitOf(row.kind))))
     .returning(TOKEN_COLS)) as McpTokenRow | undefined;
   return inserted ?? null;
+}
+
+/**
+ * Gives a live credential a service token (the server minted it): the Access JWT then finds it by `clientHash`. `replace` ends its
+ * bearer token at once (a person replacing a connector token); without it the bearer works until the first call with the service
+ * token (a Task Runner moving over, which may not have received it). A service token it had before goes with the next sweep.
+ */
+export async function setServiceToken(db: Db, id: number, cfTokenId: string, clientHash: string, replace: boolean): Promise<boolean> {
+  const q = queryDb(db);
+  return Number((await q.run(q.k.updateTable("mcp_tokens").set({ cf_token_id: cfTokenId, cf_client_hash: clientHash, ...(replace && { token_hash: clientHash }) })
+    .where("id", "=", id).where("expires_at", ">", iso(Date.now())))).changes) === 1;
+}
+
+/** Live credentials that still take a bearer token and were used since `sinceMs`: what is left to move to service tokens. */
+export async function countBearerActive(db: Db, sinceMs: number): Promise<number> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("mcp_tokens").select((eb) => eb.fn.countAll().as("n")).where("expires_at", ">", iso(Date.now())).where("last_used_at", ">", iso(sinceMs))
+    .where((eb) => eb.or([eb("cf_client_hash", "is", null), eb("cf_client_hash", "!=", eb.ref("token_hash"))])));
+  return Number(r?.n ?? 0);
 }
 
 /** The Cloudflare service tokens of every live credential, with the credential's expiry (the service token sweep). */
@@ -147,14 +166,25 @@ export async function endAnswerTokens(db: Db, login: Login): Promise<number> {
     + Number((await q.run(q.k.updateTable("mcp_tokens").set({ can_answer: 0 }).where("login", "=", login).where("can_answer", "=", 1).where("kind", "=", "runner"))).changes));
 }
 
+/**
+ * The first call a credential makes with its service token ends the bearer token it moved over from (upgradeRunner): from then on
+ * token_hash is the service token's, so the old bearer is no credential.
+ */
+async function retireBearer(db: Db, by: string, id: number, tokenHash: string, cfClientHash: string | null): Promise<void> {
+  if (by !== "cf_client_hash" || !cfClientHash || tokenHash === cfClientHash) return;
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("mcp_tokens").set({ token_hash: cfClientHash }).where("id", "=", id).where("cf_client_hash", "=", cfClientHash));
+}
+
 /** Joins `access` for the role and the workspaces permission (never a restricted runner's credential: loadRestrictedCaller) (granted, or turned off); moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
-export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null> {
+export async function loadCaller(db: Db, hash: string, by: "token_hash" | "cf_client_hash" = "token_hash"): Promise<McpCaller | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   // The status row's report time (runners.remote_helpers) tells a Task Runner from a CLI login (taskRunnerOf).
   const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "t.cf_token_id", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "t.cf_token_id", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"]).where(`t.${by}`, "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
   if (!row) return null;
+  await retireBearer(db, by, row.id, row.token_hash, row.cf_client_hash);
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")
       .set(row.kind === "runner" ? { last_used_at: iso(nowMs), expires_at: iso(nowMs + RUNNER_TOKEN_TTL) } : { last_used_at: iso(nowMs) })
@@ -172,13 +202,14 @@ export type RestrictedRow = { id: number; login: string; discordUser: string; ex
  * The live restricted runner credential of `hash`, while the Discord account that connected it is still linked to its login (a
  * removed link ends it); its use moves `last_used_at` and its expiry forward at most once a minute, as loadCaller does.
  */
-export async function loadRestrictedCaller(db: Db, hash: string): Promise<RestrictedRow | null> {
+export async function loadRestrictedCaller(db: Db, hash: string, by: "token_hash" | "cf_client_hash" = "token_hash"): Promise<RestrictedRow | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("main.discord_links as l", "l.user_hash", "t.discord_user")
-    .select(["t.id", "t.login", "t.discord_user", "t.expires_at", "t.last_used_at", "l.login as linked"])
-    .where("t.token_hash", "=", hash).where("t.kind", "=", "runner").where("t.restricted", "=", 1).where("t.expires_at", ">", iso(nowMs)));
+    .select(["t.id", "t.login", "t.discord_user", "t.expires_at", "t.last_used_at", "t.token_hash", "t.cf_client_hash", "l.login as linked"])
+    .where(`t.${by}`, "=", hash).where("t.kind", "=", "runner").where("t.restricted", "=", 1).where("t.expires_at", ">", iso(nowMs)));
   if (!row || row.discord_user === null || row.linked.toLowerCase() !== row.login.toLowerCase()) return null;
+  await retireBearer(db, by, row.id, row.token_hash, row.cf_client_hash);
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens").set({ last_used_at: iso(nowMs), expires_at: iso(nowMs + RUNNER_TOKEN_TTL) }).where("id", "=", row.id));
   }
@@ -259,7 +290,7 @@ export async function addRestrictedRunner(db: Db, login: Login, discordUser: str
     if (had) await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", had.id));
     const token = await q.get(q.k.insertInto("mcp_tokens").values({
       login, token_hash: hash, label: null, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: iso(nowMs),
-      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, task_runner: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles), discord_user_sealed: held.userSealed, cf_token_id: cfTokenId,
+      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, task_runner: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles), discord_user_sealed: held.userSealed, cf_token_id: cfTokenId, cf_client_hash: cfTokenId ? hash : null,
     }).onConflict((oc) => oc.column("login").where("restricted", "=", kx.literal(1)).where("kind", "=", kx.literal("runner")).doNothing()).returning(TOKEN_COLS));
     if (!token) return "taken";
     // The server may have stopped allowing runners while the credential was minted: checked in the same write as the insert.

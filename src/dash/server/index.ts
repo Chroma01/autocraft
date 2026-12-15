@@ -49,7 +49,7 @@ import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
 import { cfAccessConfig } from "./cf-access.ts";
-import { callerOfRequest, isRestricted, pruneTokens, syncServiceTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { callerOfRequest, isRestricted, pruneTokens, syncServiceTokens, upgradeRunner, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
@@ -1052,8 +1052,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const caller = await runner();
         if (!caller) return;
         if (!remoteStatusLimit.allow(String(caller.tokenId))) return tooMany();
-        await storeStatus(db, caller.tokenId, caller.login, parseStatus(await readRemoteJson(req)));
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies StatusReply);
+        const raw = await readRemoteJson(req);
+        await storeStatus(db, caller.tokenId, caller.login, parseStatus(raw));
+        // A runner still on a bearer credential that asks is moved onto a service token of the same credential.
+        const credential = (raw as { credentialUpgrade?: unknown } | null)?.credentialUpgrade === true && !req.headers["cf-access-jwt-assertion"]
+          ? await upgradeRunner(db, caller).catch((e: unknown) => { console.error(`runner credential upgrade: ${(e as Error).message}`); return null; }) : null;
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), ...(credential && { credential }) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {

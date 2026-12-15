@@ -5,7 +5,7 @@
 // Task Runner credentials come from a device login instead (runners.ts).
 import type { McpTokenCreated, McpTokens } from "../../../web/src/api/types.ts";
 import { audit } from "../audit.ts";
-import { createToken, listTokens, MCP_TOKENS_PER_LOGIN, revokeToken, type TokenParent } from "../mcp/tokens.ts";
+import { createToken, listTokens, MCP_TOKENS_PER_LOGIN, replaceToken, revokeToken, type TokenParent } from "../mcp/tokens.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import type { Db } from "../../db/index.ts";
@@ -31,6 +31,16 @@ export async function create(db: Db, req: Req, parent?: TokenParent): Promise<Mc
   await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}), ...(parent ? { parentId: parent.id } : {}) });
   const list = await tokens(db, req);
   return { ...list, id: row.id, token: made.token, ...(made.service && { service: made.service }) };
+}
+
+/** Replaces one of the user's bearer connector tokens with a service token on the same credential; the new headers are shown once. */
+export async function replace(db: Db, req: Req): Promise<McpTokenCreated> {
+  const id = body(req).id;
+  if (!Number.isInteger(id)) throw new HttpError(400, "id must be a token id");
+  const r = await replaceToken(db, req.user.login, id as number);
+  if (!r) throw new HttpError(404, "you have no such token");
+  await audit(db, req.user.login, "mcp-token-replace", req.user.login, { id });
+  return { ...await tokens(db, req), id: id as number, token: `${r.service.clientId} ${r.service.clientSecret}`, service: r.service };
 }
 
 export async function revoke(db: Db, req: Req): Promise<McpTokens> {

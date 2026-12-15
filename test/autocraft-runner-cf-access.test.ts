@@ -147,3 +147,26 @@ test("with a service token the sandbox's MCP servers are a loopback proxy: its c
     assert.equal(direct.base, f.url);
   } finally { process.env.XDG_CONFIG_HOME = saved; release(); f.close(); }
 });
+
+test("a runner on a bearer credential asks to move over, and stores the service token a status reply gives in its place", () => {
+  const server = "https://autocraft.example";
+  const dir = home(server, { credential: "acrun_old", runner: "true", login: "mia" });
+  const before = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = dir;
+  try {
+    assert.deepEqual(helper.upgradeAsk(server), { credentialUpgrade: true });
+    assert.deepEqual(helper.upgradeAsk("https://other.example"), {}, "only for the server it is logged in to");
+    helper.takeUpgrade(server, { ok: true, reserve: { fiveHour: 0, weekly: 0 } } as never);
+    const file = join(dir, "autocraft-runner", "credentials.json");
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).credential, "acrun_old", "a reply without a credential changes nothing");
+    helper.takeUpgrade(server, { ok: true, reserve: { fiveHour: 0, weekly: 0 }, credential: { clientId: ID, clientSecret: SECRET } } as never);
+    const stored = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(stored.credential, undefined);
+    assert.equal(stored.clientId, ID);
+    assert.equal(stored.login, "mia", "the rest of the login is kept");
+    assert.deepEqual(helper.accessHeaders(server), { "CF-Access-Client-Id": ID, "CF-Access-Client-Secret": SECRET });
+    assert.deepEqual(helper.upgradeAsk(server), {}, "a runner on a service token asks no more");
+  } finally {
+    if (before === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = before;
+  }
+});

@@ -43,7 +43,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.8";
+export const HELPER_VERSION = "1.16.9";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -122,7 +122,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {Machine} [machine]
  * @property {boolean} [interactiveLane]  whether `work` runs an interactive lane
  */
-/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string }} StatusReply */
+/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string, credential?: { clientId: string, clientSecret: string } }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
 /** @typedef {{ credentialHash: string, label: string, machine: Machine, helperVersion: string, scopes?: { agent?: boolean, answer?: boolean }, runner?: boolean }} LoginStart */
 /** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number, discordConnect?: string }} LoginStartReply */
@@ -3123,7 +3123,7 @@ async function sendStatus(cfg, harness, st, usage) {
   const token = credentialOf(cfg);
   if (!cfg.server || !token) return;
   /** @type {HelperStatus} */
-  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() };
+  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) };
   const key = JSON.stringify({ ...body, usage: undefined });
   const prev = readHelperStatus();
   if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS) return;
@@ -3137,9 +3137,33 @@ async function sendStatus(cfg, harness, st, usage) {
       sent = { ...body, readiness: "harness-missing" };
       r = await apiRetrying(cfg.server, ROUTES.status, token, sent);
     }
+    takeUpgrade(cfg.server, r);
     updateHelperStatus((s) => withCurrentHelper({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* the next check sends it again */ }
+}
+
+/**
+ * Asks the server to move this runner off its bearer credential (HelperStatus.credentialUpgrade) while it still holds one for
+ * `server`. @param {string} server @returns {{ credentialUpgrade?: true }}
+ */
+export function upgradeAsk(server) {
+  const c = loadCredentials();
+  return c.server === server && typeof c.credential === "string" && !c.clientId ? { credentialUpgrade: true } : {};
+}
+
+/**
+ * Stores the service token a status reply gave for this credential in place of its bearer credential, keeping the rest of the
+ * stored login; every later call sends it, and the server ends the bearer credential at the first one.
+ * @param {string} server @param {StatusReply | undefined} r
+ */
+export function takeUpgrade(server, r) {
+  const n = r?.credential;
+  if (!n || typeof n.clientId !== "string" || typeof n.clientSecret !== "string" || !n.clientId || !n.clientSecret) return;
+  const { credential: _old, ...c } = loadCredentials();
+  if (c.server !== server || typeof _old !== "string") return;
+  saveCredentials({ ...c, clientId: n.clientId, clientSecret: n.clientSecret });
+  console.log(`moved to a Cloudflare Access service token for ${server}`);
 }
 
 /**
@@ -3158,7 +3182,8 @@ async function keepStatusFresh() {
   try {
     const { lastError: _e, ...sent } = s.sent;
     /** @type {StatusReply} */
-    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
+    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
+    takeUpgrade(cfg.server, r);
     updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }

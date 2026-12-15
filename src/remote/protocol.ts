@@ -192,9 +192,11 @@ export type HelperStatus = {
   machine?: Machine;
   /** Whether the helper runs an interactive lane beside its slots (claims with Claim.interactiveLane); absent from older helpers. */
   interactiveLane?: boolean;
+  /** The helper calls with a bearer credential and takes a Cloudflare Access service token in its place (StatusReply.credential). */
+  credentialUpgrade?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string; /** A service token for this same credential, given once to a helper that asked (HelperStatus.credentialUpgrade): it calls with it from then on. */ credential?: { clientId: string; clientSecret: string } };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {

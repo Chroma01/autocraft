@@ -261,6 +261,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     entries: access.map((e) => ({ ...e, sessions: sessions.filter((s) => s.login === e.login).length })).sort((a, b) => a.role.localeCompare(b.role) || a.login.localeCompare(b.login)),
     sessions: sessions.map((s, i) => ({ ...s, current: s.login === me.login && i === sessions.findIndex((x) => x.login === me.login) })),
     tokens: structuredClone(agentTokens),
+    bearerStillUsed: agentTokens.filter((t) => t.bearer).length,
     agentDefaults: { ...AGENT_DEFAULTS },
   });
   const entry = (login: string) => {

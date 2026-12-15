@@ -29,7 +29,7 @@ export const RUNNER_TOKEN_PREFIX = "acrun_";
 const LABEL_MAX = 60;
 
 export type TokenKind = "connector" | "runner";
-export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; /** A restricted Task Runner (src/remote/restricted.ts): connected from Discord, with no scope. */ restricted: boolean; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
+export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; /** A restricted Task Runner (src/remote/restricted.ts): connected from Discord, with no scope. */ restricted: boolean; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string; /** It still takes a bearer token: not (only) a Cloudflare Access service token yet. */ bearer: boolean };
 /**
  * The login's workspaces permission (the MCP Connector's workspace tools): `granted` by an operator, `default` for operators and
  * maintainers whose permission no operator turned off, `off` when one did, null for a viewer without a grant.
@@ -55,9 +55,9 @@ export type RestrictedCaller = { kind: "restricted"; tokenId: number; login: str
 /** Whether a caller is a restricted Task Runner's. */
 export const isRestricted = (c: McpCaller | RestrictedCaller): c is RestrictedCaller => c.kind === "restricted";
 
-type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted">;
+type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted" | "token_hash" | "cf_client_hash">;
 const toRow = (r: Raw): McpTokenRow =>
-  ({ id: Number(r.id), label: r.label, kind: r.kind as TokenKind, restricted: Number(r.restricted) === 1, canAnswer: Number(r.can_answer) === 1, canAgent: r.kind === "connector" || Number(r.can_agent) === 1, canRun: Number(r.can_run) === 1, createdAt: r.created_at, lastUsedAt: r.last_used_at, expiresAt: r.expires_at });
+  ({ id: Number(r.id), label: r.label, kind: r.kind as TokenKind, restricted: Number(r.restricted) === 1, canAnswer: Number(r.can_answer) === 1, canAgent: r.kind === "connector" || Number(r.can_agent) === 1, canRun: Number(r.can_run) === 1, createdAt: r.created_at, lastUsedAt: r.last_used_at, expiresAt: r.expires_at, bearer: !r.cf_client_hash || r.cf_client_hash !== r.token_hash });
 
 /** A label as shown: control characters become spaces, trimmed, at most LABEL_MAX characters; null when empty. */
 export function cleanLabel(raw: unknown): string | null {
@@ -203,11 +203,12 @@ export async function callerOfRequest(db: Db, headers: { "cf-access-jwt-assertio
 
 /** The caller of a credential's hash; `prefix` is the bearer token's kind (null for a service token, whose row says it). */
 async function callerOfHash(db: Db, hash: string, prefix: TokenKind | null): Promise<McpCaller | RestrictedCaller | null> {
+  const by = prefix === null ? "cf_client_hash" : "token_hash";
   if (prefix !== "connector") {
-    const restricted = await access.loadRestrictedCaller(db, hash);
+    const restricted = await access.loadRestrictedCaller(db, hash, by);
     if (restricted) return { kind: "restricted", tokenId: restricted.id, login: restricted.login, discordUser: restricted.discordUser, expiresAt: restricted.expiresAt };
   }
-  const row = await access.loadCaller(db, hash);
+  const row = await access.loadCaller(db, hash, by);
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
@@ -255,3 +256,39 @@ export async function syncServiceTokens(db: Db, cf: CfAccessConfig | null = cfAc
   }
   return { deleted, refreshed };
 }
+
+/**
+ * Moves a Task Runner that still calls with a bearer token onto a service token (its status report asks, `credentialUpgrade`): mints
+ * one for the same credential and returns it, once; the runner stores it and calls with it from then on. Its bearer token works
+ * until that first call (access.retireBearer), so a reply that never arrives costs nothing: the next report mints another, and
+ * the sweep deletes the one lost. Null without Cloudflare Access or for a credential that is not a runner's.
+ */
+export async function upgradeRunner(db: Db, caller: McpCaller | RestrictedCaller, cf: CfAccessConfig | null = cfAccessConfig()): Promise<ServiceCredential | null> {
+  if (!cf || (caller.kind !== "runner" && caller.kind !== "restricted")) return null;
+  const minted = await mintServiceToken(cf, `${caller.kind === "restricted" ? "restricted" : "runner"}:${caller.login}`, RUNNER_TOKEN_TTL);
+  if (!await access.setServiceToken(db, caller.tokenId, minted.id, sha256hex(minted.clientId), false)) {
+    await deleteServiceToken(cf, minted.id).catch(() => {});
+    return null;
+  }
+  return { clientId: minted.clientId, clientSecret: minted.clientSecret };
+}
+
+/**
+ * Replaces one of the login's MCP Connector tokens that still takes a bearer token with a service token on the same credential,
+ * ending the bearer token at once; the person puts the new headers in their agent. Null when it has no such token.
+ */
+export async function replaceToken(db: Db, login: string, id: number, cf: CfAccessConfig | null = cfAccessConfig()): Promise<{ service: ServiceCredential; row: McpTokenRow } | null> {
+  if (!cf) throw new HttpError(409, "this server does not issue Cloudflare Access service tokens");
+  const row = (await listTokens(db, login, "connector")).find((t) => t.id === id);
+  if (!row) return null;
+  if (!row.bearer) throw new HttpError(409, "this token is a service token already");
+  const minted = await mintServiceToken(cf, `connector:${login}${row.label ? `:${row.label}` : ""}`, Date.parse(row.expiresAt) - Date.now());
+  if (!await access.setServiceToken(db, id, minted.id, sha256hex(minted.clientId), true)) {
+    await deleteServiceToken(cf, minted.id).catch(() => {});
+    return null;
+  }
+  return { service: { clientId: minted.clientId, clientSecret: minted.clientSecret }, row: { ...row, bearer: false } };
+}
+
+/** Live credentials that still take a bearer token and were used in the last 7 days: the operators' count of what is left to move. */
+export const bearerStillUsed = async (db: Db): Promise<number> => await access.countBearerActive(db, Date.now() - 7 * DAY);

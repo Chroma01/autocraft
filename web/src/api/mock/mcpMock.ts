@@ -188,6 +188,12 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
         changed();
         return wait(list());
       },
+      async replace(id) {
+        if (!tokens.some((t) => t.id === id && t.bearer)) throw new Error("you have no such token");
+        tokens = tokens.map((t) => (t.id === id ? { ...t, bearer: false } : t));
+        changed();
+        return wait({ ...list(), id, ...service(id) });
+      },
     },
   };
 }

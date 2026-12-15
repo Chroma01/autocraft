@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin } from "../src/access.ts";
-import { callerOfRequest, createToken, revokeToken, syncServiceTokens } from "../src/dash/mcp/tokens.ts";
+import { bearerStillUsed, callerOfRequest, createToken, listTokens, replaceToken, revokeToken, syncServiceTokens, upgradeRunner } from "../src/dash/mcp/tokens.ts";
 import { serviceClientOf, setAccessKeysForTest, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
 import * as access from "../src/data/access/index.ts";
 import { sha256hex } from "../src/dash/server/crypto.ts";
@@ -127,4 +127,30 @@ test("a restricted runner is not stored when its Discord server stopped allowing
   const r = await access.addRestrictedRunner(db, "mia", "user-hash", held, sha256hex("z.access"), "z", Date.now());
   assert.equal(r, "unqualified");
   assert.equal(await access.loadRestrictedOf(db, "mia"), null);
+});
+
+test("a Task Runner on a bearer token moves to a service token on the same credential; the bearer ends at its first call with it", async () => {
+  const legacy = await createToken(db, "mia", "old-box", { kind: "runner" }, null);
+  const asBearer = { authorization: `Bearer ${legacy.token}` };
+  const caller = (await callerOfRequest(db, asBearer, cf))!;
+  // The reply with the first service token is lost: the runner asks again and gets another.
+  assert.ok(await upgradeRunner(db, caller, cf));
+  const pair = (await upgradeRunner(db, caller, cf))!;
+  assert.equal((await callerOfRequest(db, asBearer, cf))?.tokenId, legacy.row.id, "the bearer works until the service token is used");
+  assert.ok(await bearerStillUsed(db) >= 1);
+  const viaAccess = await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ common_name: pair.clientId }) }, cf);
+  assert.equal(viaAccess?.tokenId, legacy.row.id, "the same credential, with its row and settings");
+  assert.equal(await callerOfRequest(db, asBearer, cf), null, "the bearer ended at the first call with the service token");
+  assert.equal((await listTokens(db, "mia", "runner")).find((t) => t.id === legacy.row.id)?.bearer, false);
+});
+
+test("replacing a connector's bearer token ends it at once and shows the service token's pair", async () => {
+  // Another login: an earlier test filled mia's connector tokens.
+  await addLogin(db, "cli", "noor", "maintainer", null);
+  const legacy = await createToken(db, "noor", "agent", {}, null);
+  assert.ok(await callerOfRequest(db, { authorization: `Bearer ${legacy.token}` }, cf));
+  const r = (await replaceToken(db, "noor", legacy.row.id, cf))!;
+  assert.equal(await callerOfRequest(db, { authorization: `Bearer ${legacy.token}` }, cf), null);
+  assert.equal((await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ common_name: r.service.clientId }) }, cf))?.tokenId, legacy.row.id);
+  await assert.rejects(replaceToken(db, "noor", legacy.row.id, cf), /service token already/);
 });

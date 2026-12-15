@@ -32,7 +32,7 @@ export type OauthState = Selectable<DB["oauth_states"]>;
 export type NewOauthState = { state: string; verifier: string; returnTo: string | null; identity: string; createdAt: string };
 
 /** The columns loaders return: no hash, and none of the helper columns that moved to `runners.remote_helpers`. */
-export type McpTokenRow = Pick<Selectable<DB["mcp_tokens"]>, "id" | "login" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted">;
+export type McpTokenRow = Pick<Selectable<DB["mcp_tokens"]>, "id" | "login" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted" | "token_hash" | "cf_client_hash">;
 export type TokenScopes = { canAnswer?: boolean; canAgent?: boolean; canRun?: boolean };
 /** `taskRunner`: a runner credential approved from a Task Runner's login (mcp_tokens.task_runner). */
 export type NewToken = { login: string; hash: string; label: string | null; kind: string; scopes: TokenScopes; expiresAt: string; parentId?: number | null; taskRunner?: boolean; cfTokenId?: string | null };

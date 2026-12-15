@@ -197,6 +197,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),
+    post("/api/mcp/tokens/replace", mcp.replace),
     // An author's item counts, for their page and the hover card on their name.
     get("/api/authors/:login", authors.stats),
     get("/api/me/settings", userSettings.settings),

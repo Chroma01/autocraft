@@ -62,6 +62,12 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
       setMade({ id: r.id, token: r.token, service: r.service });
       close();
     });
+  // The token's bearer value stops working at once; its new headers are shown like a new token's.
+  const replace = (id: number) =>
+    void write.run(`replace:${id}`, async () => {
+      const r = await api.mcp.replace(id);
+      setMade({ id: r.id, token: r.token, service: r.service });
+    });
 
   return (
     <Block
@@ -119,7 +125,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
       {(tokens.length > 0 || logins.length > 0) && (
         <ul>
           {tokens.map((x) => (
-            <TokenRow key={`t${x.id}`} token={x} fresh={x.id === made?.id} write={write} />
+            <TokenRow key={`t${x.id}`} token={x} fresh={x.id === made?.id} write={write} onReplace={() => replace(x.id)} />
           ))}
           {logins.map((r) => (
             <CliLoginRow key={`r${r.tokenId}`} r={r} answering={answering} />
@@ -169,7 +175,7 @@ function Snippets({ url, token, service }: { url: string; token: string; service
 }
 
 /** An agent token: whether it sends commands is fixed when it is made (a token that does lasts 7 days). */
-function TokenRow({ token: x, fresh, write }: { token: McpToken; fresh: boolean; write: ReturnType<typeof useWrite> }) {
+function TokenRow({ token: x, fresh, write, onReplace }: { token: McpToken; fresh: boolean; write: ReturnType<typeof useWrite>; onReplace: () => void }) {
   const api = useApi();
   return (
     <li className={row}>
@@ -178,12 +184,16 @@ function TokenRow({ token: x, fresh, write }: { token: McpToken; fresh: boolean;
           {x.label ?? <span className="text-ink/40">{t("no label")}</span>}
           <Badge>{t("Agent token")}</Badge>
           {fresh && <Badge tone="accent">{t("new")}</Badge>}
+          {x.bearer && <Badge tone="warn">{t("old token")}</Badge>}
         </span>
         <span className={facts}>
           {x.lastUsedAt ? <>{t("used")} <TimeAgo iso={x.lastUsedAt} /></> : t("never used")} · {t("expires {date}", { date: day(x.expiresAt) })}
         </span>
       </div>
       <span className="text-sm text-ink/80" title={t("Set when the token is made")}>{x.canAnswer ? t("Sends commands") : t("Read only")}</span>
+      {x.bearer && (
+        <ConfirmButton label={t("Replace")} confirmLabel={t("Replace now: the old value stops working")} idle="secondary" loading={write.busy === `replace:${x.id}`} onConfirm={onReplace} />
+      )}
       <ConfirmButton label={t("Revoke")} confirmLabel={t("Revoke now")} loading={write.busy === `revoke:${x.id}`} onConfirm={() => void write.run(`revoke:${x.id}`, () => api.mcp.revoke(x.id))} />
     </li>
   );
