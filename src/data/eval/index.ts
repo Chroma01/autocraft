@@ -178,6 +178,13 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
       return Array.isArray(v) ? v.filter((c) => c && (c as { state?: unknown }).state === "pending").length : 0;
     } catch { return 0; }
   };
+  const detail = (s: string | null): Record<string, unknown> | null => {
+    if (s === null) return null;
+    try {
+      const v = JSON.parse(s) as unknown;
+      return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    } catch { return null; }
+  };
   const spent = (kind: string | null, s: string | null): boolean => {
     if (kind !== "ci" || !s) return false;
     try {
@@ -188,7 +195,7 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
   return {
     items: items.map((r) => ({
       repo: r.repo, number: Number(r.number), kind: r.kind, state: r.state, waitKind: r.wait_kind, waitRef: r.wait_ref, waitSince: r.wait_since, waitUntil: r.wait_until,
-      waitSpent: spent(r.wait_kind, r.wait_detail), updatedAt: r.updated_at, mergeQueuedAt: r.merge_queued_at, approvedAt: r.approved_at,
+      waitDetail: detail(r.wait_detail), waitSpent: spent(r.wait_kind, r.wait_detail), updatedAt: r.updated_at, mergeQueuedAt: r.merge_queued_at, approvedAt: r.approved_at,
     })),
     prChecks: prChecks.map((r) => ({ repo: r.repo, number: Number(r.number), head: r.head_oid, overall: r.overall, running: running(r.checks), mergeable: r.mergeable, fetchedAt: r.fetched_at })),
     cars: cars.map((c) => ({
