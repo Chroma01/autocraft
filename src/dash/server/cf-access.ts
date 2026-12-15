@@ -91,9 +91,12 @@ export async function deleteServiceToken(cfg: CfAccessConfig, id: string, base?:
   }
 }
 
-/** Every service token this instance made (by name prefix). */
+/**
+ * Every service token an AutoCraft instance made (by name prefix). The sweep refreshes those with a credential row whatever their
+ * instance prefix, so a change to the AUD list never strands live tokens, and deletes only this instance's.
+ */
 export async function listServiceTokens(cfg: CfAccessConfig, base?: string): Promise<ServiceToken[]> {
-  const prefix = tokenPrefix(cfg);
+  const prefix = "autocraft:";
   const out: ServiceToken[] = [];
   for (let page = 1; page <= 100; page++) {
     const r = await call(cfg, "GET", `?per_page=100&page=${page}`, undefined, base);

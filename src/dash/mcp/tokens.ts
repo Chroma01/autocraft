@@ -9,7 +9,7 @@
 import type { Role } from "../types.ts";
 import { randomToken, sha256hex } from "../server/crypto.ts";
 import { HttpError } from "../server/util.ts";
-import { cfAccessConfig, deleteServiceToken, listServiceTokens, mintServiceToken, refreshServiceToken, serviceClientOf, type CfAccessConfig } from "../server/cf-access.ts";
+import { cfAccessConfig, deleteServiceToken, listServiceTokens, mintServiceToken, refreshServiceToken, serviceClientOf, tokenPrefix, type CfAccessConfig } from "../server/cf-access.ts";
 import type { Db } from "../../db/index.ts";
 import * as access from "../../data/access/index.ts";
 import * as runners from "../../data/runners/index.ts";
@@ -245,12 +245,13 @@ export async function syncServiceTokens(db: Db, cf: CfAccessConfig | null = cfAc
   const live = new Map((await access.listServiceTokenRows(db)).map((r) => [r.cfTokenId, Date.parse(r.expiresAt)]));
   let deleted = 0, refreshed = 0, failed = 0;
   let lastError: string | null = null;
+  const ours = tokenPrefix(cf);
   for (const t of await listServiceTokens(cf)) {
     const ends = live.get(t.id);
     const cfEnds = t.expiresAt ? Date.parse(t.expiresAt) : Infinity;
     try {
       if (ends === undefined) {
-        if (!t.createdAt || !(nowMs - Date.parse(t.createdAt) >= SWEEP_GRACE_MS)) continue;
+        if (!t.name.startsWith(ours) || !t.createdAt || !(nowMs - Date.parse(t.createdAt) >= SWEEP_GRACE_MS)) continue;
         await deleteServiceToken(cf, t.id);
         deleted++;
       } else if (cfEnds < ends && cfEnds - nowMs < REFRESH_WITHIN_MS) {
