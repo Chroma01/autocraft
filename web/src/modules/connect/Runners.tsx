@@ -150,14 +150,15 @@ function AddRunner({ answering, onDone }: { answering: boolean; onDone: () => vo
       <div ref={shown} tabIndex={-1} role="group" aria-labelledby="add-runner-once" className="space-y-2 border-b border-line bg-accent/[0.04] px-3 py-2.5 focus:outline-none">
         <div className="flex items-center gap-2">
           <p id="add-runner-once" className="flex-1 text-sm font-medium">
-            {t("Task Runner added. Copy this command now: its credential is shown only this once.")}
+            {t("Task Runner added. Copy this credential now: it is shown only this once.")}
           </p>
           <Button size="sm" variant="ghost" onClick={onDone} className={touch}>
             {t("Done")}
           </Button>
         </div>
-        <p className="text-xs text-ink/65">{t("Run it on the Task Runner's machine, after `autocraft setup`. Anyone who holds the credential runs calls as you.")}</p>
-        <CodeBlock compact title={t("Login command")} text={loginCommand(location.origin, token)} />
+        <p className="text-xs text-ink/65">{t("Run the login command on the Task Runner's machine, after `autocraft setup`, and paste the credential when it waits for input. Anyone who holds the credential runs calls as you.")}</p>
+        <CodeBlock compact title={t("Login command")} text={loginCommand(location.origin)} />
+        <CodeBlock compact title={t("Credential")} text={token} />
       </div>
     );
   return (

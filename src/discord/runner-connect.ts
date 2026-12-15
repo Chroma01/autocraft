@@ -126,8 +126,9 @@ export function installRunnerCommands(ix: Interactions, d: RunnerConnectDeps): v
     await audit(db, q.login, "discord-runner-connect", q.login, { token: r.id, user: q.userHash, channel: call.interaction.channel_id ?? null });
     const base = baseOf(d.baseUrl);
     await call.edit({ content: [
-      t("Your Task Runner is connected: it reviews the pull requests and issues you post in a review channel, and nothing else. Run this on its computer to store its credential, which is shown only this once (use `node \"<path>/autocraft.mjs\"` for `autocraft` if it is not on your PATH):"),
-      `\`\`\`\nprintf '%s\\n' '${r.token}' | autocraft login ${base ?? "<AutoCraft address>"} --stdin --runner\n\`\`\``,
+      t("Your Task Runner is connected: it reviews the pull requests and issues you post in a review channel, and nothing else. Run this on its computer (use `node \"<path>/autocraft.mjs\"` for `autocraft` if it is not on your PATH), and paste the credential below when it waits for input. The credential is shown only this once:"),
+      `\`\`\`\nautocraft login ${base ?? "<AutoCraft address>"} --stdin --runner\n\`\`\``,
+      `\`\`\`\n${r.token}\n\`\`\``,
       t("Whoever holds it posts reviews as you: do not share it. If it is lost, /autocraft runner remove and connect again."),
       base ? t("To have its reviews posted as you, authorize AutoCraft: {url}", { url: `${base}${AUTHORIZE_PATH}` }) : t("To have its reviews posted as you, authorize AutoCraft on its /verify/runner page."),
     ].join("\n") });

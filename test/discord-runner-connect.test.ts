@@ -62,7 +62,10 @@ const runner = async (sub: "setup" | "connect" | "remove", user: string, o: { ch
   return rest.edits.at(-1)?.content ?? "";
 };
 /** The credential of a connect reply's one-time login command, or null. */
-const credentialOf = (reply: string): string | null => /printf '%s\\n' '([^']+)' \| autocraft login https:\/\/autocraft\.example --stdin/.exec(reply)?.[1] ?? null;
+const credentialOf = (reply: string): string | null => {
+  const blocks = [...reply.matchAll(/```\n([^`]*?)\n```/g)].map((m) => m[1]!);
+  return blocks[0] === "autocraft login https://autocraft.example --stdin --runner" ? (blocks[1] ?? null) : null;
+};
 /** Connects as u1 holding the allowed role; the credential handed out. */
 const connect = async (): Promise<string> => {
   const reply = await runner("connect", "u1", { roles: [SENIOR] });

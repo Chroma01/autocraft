@@ -255,7 +255,7 @@ after(async () => {
 test("Olli connects a restricted Task Runner through the real path: /autocraft runner connect hands him its credential", async () => {
   beforeRunner = await everyInteraction();
   const reply = await command("autocraft runner connect", []);
-  const shown = /printf '%s\\\\n' '(acrun_[A-Za-z0-9_-]+)' \| autocraft login \S+ --stdin/.exec(reply);
+  const shown = /--stdin --runner\\n```\\n```\\n(acrun_[A-Za-z0-9_-]+)\\n```/.exec(reply);
   assert.ok(shown, `the reply carries the login command: ${reply}`);
   credential = shown[1]!;
   const rows = await db.all(db.k.selectFrom("main.mcp_tokens").select(["login", "restricted", "can_agent", "can_answer"]).where("token_hash", "=", sha256hex(credential)));
