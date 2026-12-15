@@ -67,10 +67,21 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
  * bearer token at once (a person replacing a connector token); without it the bearer works until the first call with the service
  * token (a Task Runner moving over, which may not have received it). A service token it had before goes with the next sweep.
  */
-export async function setServiceToken(db: Db, id: number, cfTokenId: string, clientHash: string, replace: boolean): Promise<boolean> {
+export async function setServiceToken(db: Db, id: number, cfTokenId: string, clientHash: string, replace: boolean, offerBefore: number | null = null): Promise<boolean> {
   const q = queryDb(db);
-  return Number((await q.run(q.k.updateTable("mcp_tokens").set({ cf_token_id: cfTokenId, cf_client_hash: clientHash, ...(replace && { token_hash: clientHash }) })
-    .where("id", "=", id).where("expires_at", ">", iso(Date.now())))).changes) === 1;
+  // Only while it still takes its bearer (a concurrent replace or upgrade lost), and for an upgrade only once per `offerBefore`.
+  return Number((await q.run(q.k.updateTable("mcp_tokens").set({ cf_token_id: cfTokenId, cf_client_hash: clientHash, ...(replace ? { token_hash: clientHash } : { cf_offered_at: Date.now() }) })
+    .where("id", "=", id).where("expires_at", ">", iso(Date.now()))
+    .where((eb) => eb.or([eb("cf_client_hash", "is", null), eb("cf_client_hash", "!=", eb.ref("token_hash"))]))
+    .$if(offerBefore !== null, (w) => w.where((eb) => eb.or([eb("cf_offered_at", "is", null), eb("cf_offered_at", "<", offerBefore!)]))))).changes) === 1;
+}
+
+/** Whether a credential may be offered a service token to move to now: it takes a bearer and was offered none since `offerBefore`. */
+export async function mayOfferServiceToken(db: Db, id: number, offerBefore: number): Promise<boolean> {
+  const q = queryDb(db);
+  return !!await q.get(q.k.selectFrom("mcp_tokens").select("id").where("id", "=", id)
+    .where((eb) => eb.or([eb("cf_client_hash", "is", null), eb("cf_client_hash", "!=", eb.ref("token_hash"))]))
+    .where((eb) => eb.or([eb("cf_offered_at", "is", null), eb("cf_offered_at", "<", offerBefore)])));
 }
 
 /** Live credentials that still take a bearer token and were used since `sinceMs`: what is left to move to service tokens. */

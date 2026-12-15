@@ -835,6 +835,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // service token; a Task Runner moving over from a bearer token keeps its bearer hash in token_hash until its first call with the
   // service token (src/dash/mcp/tokens.ts upgradeRunner).
   ["mcp_tokens", "cf_client_hash", "TEXT"],
+  // ms since epoch: when a Task Runner was last given a service token to move to; another is given only UPGRADE_RETRY_MS later.
+  ["mcp_tokens", "cf_offered_at", "INTEGER"],
 ];
 
 const STATE_INDEXES = [

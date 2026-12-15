@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin } from "../src/access.ts";
-import { bearerStillUsed, callerOfRequest, createToken, listTokens, replaceToken, revokeToken, syncServiceTokens, upgradeRunner } from "../src/dash/mcp/tokens.ts";
+import { bearerStillUsed, callerOfRequest, createToken, listTokens, replaceToken, revokeToken, syncServiceTokens, upgradeRunner, UPGRADE_RETRY_MS } from "../src/dash/mcp/tokens.ts";
 import { serviceClientOf, setAccessKeysForTest, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
 import * as access from "../src/data/access/index.ts";
 import { sha256hex } from "../src/dash/server/crypto.ts";
@@ -133,9 +133,12 @@ test("a Task Runner on a bearer token moves to a service token on the same crede
   const legacy = await createToken(db, "mia", "old-box", { kind: "runner" }, null);
   const asBearer = { authorization: `Bearer ${legacy.token}` };
   const caller = (await callerOfRequest(db, asBearer, cf))!;
-  // The reply with the first service token is lost: the runner asks again and gets another.
   assert.ok(await upgradeRunner(db, caller, cf));
-  const pair = (await upgradeRunner(db, caller, cf))!;
+  // An overlapping report gets none: the runner never holds a token the server no longer keeps.
+  assert.equal(await upgradeRunner(db, caller, cf), null);
+  // The reply with the first service token was lost: a report after the retry time gets another.
+  const pair = (await upgradeRunner(db, caller, cf, Date.now() + UPGRADE_RETRY_MS + 1))!;
+  assert.ok(pair);
   assert.equal((await callerOfRequest(db, asBearer, cf))?.tokenId, legacy.row.id, "the bearer works until the service token is used");
   assert.ok(await bearerStillUsed(db) >= 1);
   const viaAccess = await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ common_name: pair.clientId }) }, cf);
@@ -149,8 +152,28 @@ test("replacing a connector's bearer token ends it at once and shows the service
   await addLogin(db, "cli", "noor", "maintainer", null);
   const legacy = await createToken(db, "noor", "agent", {}, null);
   assert.ok(await callerOfRequest(db, { authorization: `Bearer ${legacy.token}` }, cf));
-  const r = (await replaceToken(db, "noor", legacy.row.id, cf))!;
+  // Two replaces at once: one wins, the other is refused and leaves no working token of its own.
+  const both = await Promise.allSettled([replaceToken(db, "noor", legacy.row.id, cf), replaceToken(db, "noor", legacy.row.id, cf)]);
+  assert.equal(both.filter((x) => x.status === "fulfilled").length, 1);
+  const r = (both.find((x) => x.status === "fulfilled") as PromiseFulfilledResult<Awaited<ReturnType<typeof replaceToken>>>).value!;
   assert.equal(await callerOfRequest(db, { authorization: `Bearer ${legacy.token}` }, cf), null);
   assert.equal((await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ common_name: r.service.clientId }) }, cf))?.tokenId, legacy.row.id);
   await assert.rejects(replaceToken(db, "noor", legacy.row.id, cf), /service token already/);
+});
+
+test("JWTs naming key ids never seen reload the signing keys at most once a minute", async () => {
+  let fetched = 0;
+  const outer = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/cdn-cgi/access/certs")) { fetched++; return new Response(JSON.stringify({ keys: [] }), { status: 200 }); }
+    return outer(input, init);
+  }) as typeof fetch;
+  try {
+    await Promise.all(Array.from({ length: 20 }, (_, i) => serviceClientOf(cf, jwt({ common_name: "x" }, privateKey, `forged-${i}`))));
+    await serviceClientOf(cf, jwt({ common_name: "x" }, privateKey, "forged-again"));
+    assert.ok(fetched <= 1, `fetched the keys ${fetched} times`);
+  } finally {
+    globalThis.fetch = outer;
+    setAccessKeysForTest(new Map<string, KeyObject>([["k1", publicKey]]));
+  }
 });

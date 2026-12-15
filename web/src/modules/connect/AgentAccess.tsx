@@ -79,7 +79,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
         staff &&
         data &&
         !form && (
-          <Button size="sm" icon={PlusIcon} disabled={full} title={full ? t("Revoke a token to make another") : undefined} onClick={() => { setMade(null); setForm(true); }} className={touch}>
+          <Button size="sm" icon={PlusIcon} disabled={full || !!made || write.busy !== null} title={full ? t("Revoke a token to make another") : made ? t("Copy the value shown, then press Done") : undefined} onClick={() => setForm(true)} className={touch}>
             {t("New token")}
           </Button>
         )
@@ -125,7 +125,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
       {(tokens.length > 0 || logins.length > 0) && (
         <ul>
           {tokens.map((x) => (
-            <TokenRow key={`t${x.id}`} token={x} fresh={x.id === made?.id} write={write} onReplace={() => replace(x.id)} />
+            <TokenRow key={`t${x.id}`} token={x} fresh={x.id === made?.id} write={write} onReplace={data?.serviceTokens ? () => replace(x.id) : undefined} locked={!!made || write.busy !== null} />
           ))}
           {logins.map((r) => (
             <CliLoginRow key={`r${r.tokenId}`} r={r} answering={answering} />
@@ -175,7 +175,8 @@ function Snippets({ url, token, service }: { url: string; token: string; service
 }
 
 /** An agent token: whether it sends commands is fixed when it is made (a token that does lasts 7 days). */
-function TokenRow({ token: x, fresh, write, onReplace }: { token: McpToken; fresh: boolean; write: ReturnType<typeof useWrite>; onReplace: () => void }) {
+/** `onReplace`: offered for an old bearer token while the server issues service tokens; `locked` while another one-time value is shown or made. */
+function TokenRow({ token: x, fresh, write, onReplace, locked }: { token: McpToken; fresh: boolean; write: ReturnType<typeof useWrite>; onReplace?: () => void; locked: boolean }) {
   const api = useApi();
   return (
     <li className={row}>
@@ -184,15 +185,22 @@ function TokenRow({ token: x, fresh, write, onReplace }: { token: McpToken; fres
           {x.label ?? <span className="text-ink/40">{t("no label")}</span>}
           <Badge>{t("Agent token")}</Badge>
           {fresh && <Badge tone="accent">{t("new")}</Badge>}
-          {x.bearer && <Badge tone="warn">{t("old token")}</Badge>}
+          {onReplace && x.bearer && <Badge tone="warn">{t("old token")}</Badge>}
         </span>
         <span className={facts}>
           {x.lastUsedAt ? <>{t("used")} <TimeAgo iso={x.lastUsedAt} /></> : t("never used")} · {t("expires {date}", { date: day(x.expiresAt) })}
         </span>
       </div>
       <span className="text-sm text-ink/80" title={t("Set when the token is made")}>{x.canAnswer ? t("Sends commands") : t("Read only")}</span>
-      {x.bearer && (
-        <ConfirmButton label={t("Replace")} confirmLabel={t("Replace now: the old value stops working")} idle="secondary" loading={write.busy === `replace:${x.id}`} onConfirm={onReplace} />
+      {onReplace && x.bearer && (
+        <ConfirmButton
+          label={t("Replace")}
+          confirmLabel={t("Replace now: the old value stops working")}
+          idle="secondary"
+          disabled={locked && write.busy !== `replace:${x.id}`}
+          loading={write.busy === `replace:${x.id}`}
+          onConfirm={onReplace}
+        />
       )}
       <ConfirmButton label={t("Revoke")} confirmLabel={t("Revoke now")} loading={write.busy === `revoke:${x.id}`} onConfirm={() => void write.run(`revoke:${x.id}`, () => api.mcp.revoke(x.id))} />
     </li>

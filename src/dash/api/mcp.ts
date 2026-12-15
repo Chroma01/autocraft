@@ -5,6 +5,7 @@
 // Task Runner credentials come from a device login instead (runners.ts).
 import type { McpTokenCreated, McpTokens } from "../../../web/src/api/types.ts";
 import { audit } from "../audit.ts";
+import { cfAccessConfig } from "../server/cf-access.ts";
 import { createToken, listTokens, MCP_TOKENS_PER_LOGIN, replaceToken, revokeToken, type TokenParent } from "../mcp/tokens.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
@@ -17,7 +18,7 @@ const body = (req: Req): Record<string, unknown> => {
   return b as Record<string, unknown>;
 };
 
-export const tokens = async (db: Db, req: Req): Promise<McpTokens> => ({ tokens: await listTokens(db, req.user.login, "connector"), max: MCP_TOKENS_PER_LOGIN, path: "/mcp", answering: true });
+export const tokens = async (db: Db, req: Req): Promise<McpTokens> => ({ tokens: await listTokens(db, req.user.login, "connector"), max: MCP_TOKENS_PER_LOGIN, path: "/mcp", answering: true, serviceTokens: cfAccessConfig() !== null });
 
 /** `parent`: the token making this one (an agent's create_token); the new token ends no later than it, and the audit entry names it. */
 export async function create(db: Db, req: Req, parent?: TokenParent): Promise<McpTokenCreated> {

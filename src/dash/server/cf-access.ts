@@ -99,10 +99,19 @@ export async function listServiceTokens(cfg: CfAccessConfig, base?: string): Pro
 
 type Keys = { at: number; byKid: Map<string, KeyObject> };
 const KEYS_FOR_MS = 10 * 60_000;
+/** A key id not seen before reloads the keys at most this often: a forged JWT naming new ids costs no fetch per request. */
+const RELOAD_AT_MOST_MS = 60_000;
 let keys: Keys | null = null;
+let loading: Promise<Map<string, KeyObject>> | null = null;
 
 async function loadKeys(team: string, force: boolean): Promise<Map<string, KeyObject>> {
-  if (keys && !force && Date.now() - keys.at < KEYS_FOR_MS) return keys.byKid;
+  if (keys && Date.now() - keys.at < (force ? RELOAD_AT_MOST_MS : KEYS_FOR_MS)) return keys.byKid;
+  // Concurrent requests share one fetch.
+  loading ??= fetchKeys(team).finally(() => { loading = null; });
+  return await loading;
+}
+
+async function fetchKeys(team: string): Promise<Map<string, KeyObject>> {
   const res = await fetch(`https://${team}/cdn-cgi/access/certs`, { signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`Access signing keys: ${res.status}`);
   const body = (await res.json()) as { keys?: { kid?: string; kty?: string; n?: string; e?: string }[] };

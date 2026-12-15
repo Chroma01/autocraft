@@ -19,6 +19,7 @@ import { listAll, RepoError, trackRepoChecked, untrackRepo } from "../../repos.t
 import { contributors, getRule, OVERRIDE_LOGIN, setOverride, setRule, tierOf, type Contributor as Row, type Rule } from "../../whitelist.ts";
 import { audit } from "../audit.ts";
 import { dropSessionTokens } from "../server/user-tokens.ts";
+import { cfAccessConfig } from "../server/cf-access.ts";
 import { bearerStillUsed, endTokens, listAllTokens, revokeAnyToken } from "../mcp/tokens.ts";
 import { dropPostingAuthorization } from "../../remote/restricted.ts";
 import { HttpError } from "../server/util.ts";
@@ -389,6 +390,7 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
     })),
     tokens: await listAllTokens(db),
     bearerStillUsed: await bearerStillUsed(db),
+    serviceTokens: cfAccessConfig() !== null,
     agentDefaults: { workspaces: defaults.agentWorkspacesPerLogin, builds: Math.min(defaults.agentBuildSlotsPerLogin, defaults.agentBuildSlots) },
   };
 }

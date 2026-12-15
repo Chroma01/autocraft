@@ -257,16 +257,22 @@ export async function syncServiceTokens(db: Db, cf: CfAccessConfig | null = cfAc
   return { deleted, refreshed };
 }
 
+/** A Task Runner whose service token reply was lost is offered another this long after the last. */
+export const UPGRADE_RETRY_MS = 10 * 60_000;
+
 /**
  * Moves a Task Runner that still calls with a bearer token onto a service token (its status report asks, `credentialUpgrade`): mints
  * one for the same credential and returns it, once; the runner stores it and calls with it from then on. Its bearer token works
- * until that first call (access.retireBearer), so a reply that never arrives costs nothing: the next report mints another, and
- * the sweep deletes the one lost. Null without Cloudflare Access or for a credential that is not a runner's.
+ * until that first call (access.retireBearer), so a reply that never arrives costs nothing: a report UPGRADE_RETRY_MS later mints
+ * another, and the sweep deletes the one lost. Null without Cloudflare Access or for a credential that is not a runner's.
  */
-export async function upgradeRunner(db: Db, caller: McpCaller | RestrictedCaller, cf: CfAccessConfig | null = cfAccessConfig()): Promise<ServiceCredential | null> {
+export async function upgradeRunner(db: Db, caller: McpCaller | RestrictedCaller, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<ServiceCredential | null> {
   if (!cf || (caller.kind !== "runner" && caller.kind !== "restricted")) return null;
+  // One offer per UPGRADE_RETRY_MS: overlapping reports never hand out two tokens of which the server keeps only one.
+  const offerBefore = nowMs - UPGRADE_RETRY_MS;
+  if (!await access.mayOfferServiceToken(db, caller.tokenId, offerBefore)) return null;
   const minted = await mintServiceToken(cf, `${caller.kind === "restricted" ? "restricted" : "runner"}:${caller.login}`, RUNNER_TOKEN_TTL);
-  if (!await access.setServiceToken(db, caller.tokenId, minted.id, sha256hex(minted.clientId), false)) {
+  if (!await access.setServiceToken(db, caller.tokenId, minted.id, sha256hex(minted.clientId), false, offerBefore)) {
     await deleteServiceToken(cf, minted.id).catch(() => {});
     return null;
   }
@@ -285,7 +291,7 @@ export async function replaceToken(db: Db, login: string, id: number, cf: CfAcce
   const minted = await mintServiceToken(cf, `connector:${login}${row.label ? `:${row.label}` : ""}`, Date.parse(row.expiresAt) - Date.now());
   if (!await access.setServiceToken(db, id, minted.id, sha256hex(minted.clientId), true)) {
     await deleteServiceToken(cf, minted.id).catch(() => {});
-    return null;
+    throw new HttpError(409, "this token was replaced meanwhile");
   }
   return { service: { clientId: minted.clientId, clientSecret: minted.clientSecret }, row: { ...row, bearer: false } };
 }

@@ -156,10 +156,13 @@ test("a runner on a bearer credential asks to move over, and stores the service 
   try {
     assert.deepEqual(helper.upgradeAsk(server), { credentialUpgrade: true });
     assert.deepEqual(helper.upgradeAsk("https://other.example"), {}, "only for the server it is logged in to");
-    helper.takeUpgrade(server, { ok: true, reserve: { fiveHour: 0, weekly: 0 } } as never);
+    helper.takeUpgrade(server, { ok: true, reserve: { fiveHour: 0, weekly: 0 } } as never, "acrun_old");
     const file = join(dir, "autocraft-runner", "credentials.json");
     assert.equal(JSON.parse(readFileSync(file, "utf8")).credential, "acrun_old", "a reply without a credential changes nothing");
-    helper.takeUpgrade(server, { ok: true, reserve: { fiveHour: 0, weekly: 0 }, credential: { clientId: ID, clientSecret: SECRET } } as never);
+    const reply = { ok: true, reserve: { fiveHour: 0, weekly: 0 }, credential: { clientId: ID, clientSecret: SECRET } } as never;
+    helper.takeUpgrade(server, reply, "acrun_earlier_login");
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).credential, "acrun_old", "a reply to a report another credential sent changes nothing");
+    helper.takeUpgrade(server, reply, "acrun_old");
     const stored = JSON.parse(readFileSync(file, "utf8"));
     assert.equal(stored.credential, undefined);
     assert.equal(stored.clientId, ID);

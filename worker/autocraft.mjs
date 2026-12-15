@@ -3137,7 +3137,7 @@ async function sendStatus(cfg, harness, st, usage) {
       sent = { ...body, readiness: "harness-missing" };
       r = await apiRetrying(cfg.server, ROUTES.status, token, sent);
     }
-    takeUpgrade(cfg.server, r);
+    takeUpgrade(cfg.server, r, token);
     updateHelperStatus((s) => withCurrentHelper({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* the next check sends it again */ }
@@ -3155,13 +3155,14 @@ export function upgradeAsk(server) {
 /**
  * Stores the service token a status reply gave for this credential in place of its bearer credential, keeping the rest of the
  * stored login; every later call sends it, and the server ends the bearer credential at the first one.
- * @param {string} server @param {StatusReply | undefined} r
+ * @param {string} server @param {StatusReply | undefined} r @param {string} askedWith the credential the status report was sent with
  */
-export function takeUpgrade(server, r) {
+export function takeUpgrade(server, r, askedWith) {
   const n = r?.credential;
   if (!n || typeof n.clientId !== "string" || typeof n.clientSecret !== "string" || !n.clientId || !n.clientSecret) return;
   const { credential: _old, ...c } = loadCredentials();
-  if (c.server !== server || typeof _old !== "string") return;
+  // Only for the very credential that asked: a login made meanwhile keeps its own.
+  if (c.server !== server || typeof _old !== "string" || _old !== askedWith) return;
   saveCredentials({ ...c, clientId: n.clientId, clientSecret: n.clientSecret });
   console.log(`moved to a Cloudflare Access service token for ${server}`);
 }
@@ -3183,7 +3184,7 @@ async function keepStatusFresh() {
     const { lastError: _e, ...sent } = s.sent;
     /** @type {StatusReply} */
     const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
-    takeUpgrade(cfg.server, r);
+    takeUpgrade(cfg.server, r, token);
     updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
