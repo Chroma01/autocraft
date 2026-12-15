@@ -243,7 +243,15 @@ export async function approveRunnerLoginRestricted(db: Db, login: Login, discord
  * bound like approveRunnerLoginRestricted's to the Discord user and the server and roles they hold. "taken" when the login already
  * has a live one (an expired one is deleted to make room).
  */
-export async function addRestrictedRunner(db: Db, login: Login, discordUser: string, held: RestrictedHeld, hash: string, cfTokenId: string | null, nowMs: number): Promise<McpTokenRow | "taken"> {
+/** A restricted runner row whose Discord server no longer allows it: no runner channel there, or none of its held roles allowed. */
+const unqualified = (db: Db) => (eb: any) => eb.or([
+  eb("discord_guild", "is", null),
+  eb.not(eb.exists(eb.selectFrom("main.discord_channels as c").select(eb.lit(1).as("one")).whereRef("c.guild_id", "=", "mcp_tokens.discord_guild").where("c.runner", "=", 1))),
+  eb.not(eb.exists(eb.selectFrom("main.discord_runner_roles as r").select(eb.lit(1).as("one")).whereRef("r.guild_id", "=", "mcp_tokens.discord_guild")
+    .where(kx.like(db, "mcp_tokens.discord_roles", kx.concat(kx.concat(eb.val("% "), "r.role_id"), eb.val(" %")))))),
+]);
+
+export async function addRestrictedRunner(db: Db, login: Login, discordUser: string, held: RestrictedHeld, hash: string, cfTokenId: string | null, nowMs: number): Promise<McpTokenRow | "taken" | "unqualified"> {
   const q = queryDb(db);
   return await db.write(async () => {
     const had = await q.get(q.k.selectFrom("mcp_tokens").select(["id", "expires_at"]).where("login", "=", login).where("kind", "=", "runner").where("restricted", "=", 1));
@@ -253,7 +261,10 @@ export async function addRestrictedRunner(db: Db, login: Login, discordUser: str
       login, token_hash: hash, label: null, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: iso(nowMs),
       expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, task_runner: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles), discord_user_sealed: held.userSealed, cf_token_id: cfTokenId,
     }).onConflict((oc) => oc.column("login").where("restricted", "=", kx.literal(1)).where("kind", "=", kx.literal("runner")).doNothing()).returning(TOKEN_COLS));
-    return token ?? "taken";
+    if (!token) return "taken";
+    // The server may have stopped allowing runners while the credential was minted: checked in the same write as the insert.
+    if (await q.get(q.k.deleteFrom("mcp_tokens").where("id", "=", token.id).where(unqualified(db)).returning("id"))) return "unqualified";
+    return token;
   });
 }
 
@@ -312,12 +323,7 @@ export async function setRestrictedRoles(db: Db, rows: readonly { id: number; ro
  */
 export async function revokeRestrictedUnqualified(db: Db): Promise<{ id: number; login: string }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.deleteFrom("mcp_tokens").where("restricted", "=", 1).where((eb) => eb.or([
-    eb("discord_guild", "is", null),
-    eb.not(eb.exists(eb.selectFrom("main.discord_channels as c").select(eb.lit(1).as("one")).whereRef("c.guild_id", "=", "mcp_tokens.discord_guild").where("c.runner", "=", 1))),
-    eb.not(eb.exists(eb.selectFrom("main.discord_runner_roles as r").select(eb.lit(1).as("one")).whereRef("r.guild_id", "=", "mcp_tokens.discord_guild")
-      .where(kx.like(db, "mcp_tokens.discord_roles", kx.concat(kx.concat(eb.val("% "), "r.role_id"), eb.val(" %")))))),
-  ])).returning(["id", "login"]));
+  const rows = await q.all(q.k.deleteFrom("mcp_tokens").where("restricted", "=", 1).where(unqualified(db)).returning(["id", "login"]));
   return rows.map((r) => ({ id: Number(r.id), login: r.login }));
 }
 

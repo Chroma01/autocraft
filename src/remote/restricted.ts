@@ -197,13 +197,14 @@ async function ended(db: Db, rows: readonly { id: number; login: string }[]): Pr
 /**
  * Makes `login`'s one restricted Task Runner for the Discord member who asked (src/discord/runner-connect.ts): a credential minted
  * here, a Cloudflare service token with Access configured, else an acrun_ bearer token, shown to the member once. "taken" when the
- * login already has a live one; the minted service token is then deleted again, as on any failure to store it.
+ * login already has a live one, "unqualified" when its Discord server stopped allowing runners meanwhile; the minted service token
+ * is then deleted again, as on any failure to store it.
  */
-export async function connectRestricted(db: Db, login: string, discordUser: string, held: access.RestrictedHeld, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<Omit<NewCredential, "row"> & { id: number } | "taken"> {
+export async function connectRestricted(db: Db, login: string, discordUser: string, held: access.RestrictedHeld, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<Omit<NewCredential, "row"> & { id: number } | "taken" | "unqualified"> {
   if (!cf) {
     const token = `${RUNNER_TOKEN_PREFIX}${randomToken(32)}`;
     const row = await access.addRestrictedRunner(db, login, discordUser, held, sha256hex(token), null, nowMs);
-    return row === "taken" ? row : { id: Number(row.id), token };
+    return typeof row === "string" ? row : { id: Number(row.id), token };
   }
   const minted = await mintServiceToken(cf, `restricted:${login}`, RUNNER_TOKEN_TTL);
   let row;
@@ -213,7 +214,7 @@ export async function connectRestricted(db: Db, login: string, discordUser: stri
     await deleteServiceToken(cf, minted.id).catch(() => {});
     throw e;
   }
-  if (row === "taken") {
+  if (typeof row === "string") {
     await deleteServiceToken(cf, minted.id).catch(() => {});
     return row;
   }

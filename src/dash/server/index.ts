@@ -48,6 +48,7 @@ import * as sessions from "../../data/access/index.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
+import { cfAccessConfig } from "./cf-access.ts";
 import { callerOfRequest, isRestricted, pruneTokens, syncServiceTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
@@ -906,7 +907,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const caller = await callerOfRequest(db, req.headers);
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
-    if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (the CF-Access-Client-Id and CF-Access-Client-Secret headers); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    if (!caller) return reply(401, rpcError(-32001, `a valid AutoCraft agent token is required (${cfAccessConfig() ? "the CF-Access-Client-Id and CF-Access-Client-Secret headers" : "Authorization: Bearer <token>"}); make one on the dashboard's Connect page`), { "www-authenticate": 'Bearer realm="autocraft"' });
     // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
     if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, caller.taskRunner

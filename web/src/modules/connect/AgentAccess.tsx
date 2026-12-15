@@ -136,7 +136,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
           </Fold>
           {staff && (
             <Fold title={t("Log in the CLI")}>
-              <p className="pb-2 pt-1 text-sm text-ink/70">{t("The CLI logs in with a Task Runner's credential: add one under Task Runners and run the command it shows, on the machine you use the CLI on.")}</p>
+              <p className="pb-2 pt-1 text-sm text-ink/70">{t("The CLI logs in with a Task Runner's credential: add one under Task Runners with Agent access on, and run the command it shows on the machine you use the CLI on.")}</p>
             </Fold>
           )}
         </div>

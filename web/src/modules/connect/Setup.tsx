@@ -13,7 +13,7 @@ type Step = { label: string; alts: Alt[] };
 export const installCommand = (origin: string, then: string) => `mkdir -p ~/.local/bin && curl -fsSL ${origin}/mcp/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft ${then}`;
 
 /** Stores a Task Runner's credential (shown once by Add Task Runner) for `origin`; printf is a shell builtin, so the credential stays out of the process list. */
-export const loginCommand = (origin: string, credential: string) => `printf '%s\n' '${credential}' | autocraft login ${origin} --stdin`;
+export const loginCommand = (origin: string, credential: string) => `printf '%s\n' '${credential}' | autocraft login ${origin} --stdin --runner`;
 
 /** A Task Runner's setup, one command per step (or one per alternative); `origin` is this dashboard. The same for everyone, always. */
 const steps = (origin: string): Step[] => [

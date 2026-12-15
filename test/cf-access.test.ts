@@ -9,6 +9,8 @@ import { after, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { callerOfRequest, createToken, revokeToken, syncServiceTokens } from "../src/dash/mcp/tokens.ts";
 import { serviceClientOf, setAccessKeysForTest, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
+import * as access from "../src/data/access/index.ts";
+import { sha256hex } from "../src/dash/server/crypto.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -33,7 +35,7 @@ function jwt(claims: Record<string, unknown>, key: KeyObject = privateKey, kid =
 }
 
 // A fake Cloudflare service token API.
-type Fake = { id: string; client_id: string; client_secret: string; name: string; created_at: string; expires_at: string };
+type Fake = { id: string; client_id: string; client_secret: string; name: string; created_at: string | null; expires_at: string };
 const tokens = new Map<string, Fake>();
 const calls: string[] = [];
 let n = 0;
@@ -112,4 +114,17 @@ test("a credential over the login's limit leaves no service token behind", async
   const made: unknown[] = [];
   await assert.rejects(async () => { for (let i = 0; i < 20; i++) made.push(await createToken(db, "mia", `t${i}`, {}, cf)); });
   assert.equal(tokens.size, before + made.length, "the refused credential's service token was deleted");
+});
+
+test("the sweep keeps a service token whose creation time Cloudflare does not give, even with no credential", async () => {
+  tokens.set("y", { id: "y", client_id: "y.access", client_secret: "y", name: "autocraft:connector:mia", created_at: null as never, expires_at: new Date(Date.now() + 86_400_000).toISOString() });
+  await syncServiceTokens(db, cf);
+  assert.ok(tokens.has("y"), "a token that may still be getting its row is not deleted");
+});
+
+test("a restricted runner is not stored when its Discord server stopped allowing runners while it was minted", async () => {
+  const held = { guild: "g1", roles: ["r1"], userSealed: "sealed" };
+  const r = await access.addRestrictedRunner(db, "mia", "user-hash", held, sha256hex("z.access"), "z", Date.now());
+  assert.equal(r, "unqualified");
+  assert.equal(await access.loadRestrictedOf(db, "mia"), null);
 });

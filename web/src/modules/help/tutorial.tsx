@@ -370,7 +370,7 @@ function AgentStep() {
       </Steps>
       <Steps>
         <li>
-          {t("Or log in the CLI: press Add Task Runner on the Connect page and run the login command it shows once.")}
+          {t("Or log in the CLI: press Add Task Runner on the Connect page with Agent access on, and run the login command it shows once.")}
         </li>
         <li>{t("To let it send commands, turn on Can send commands in its row under Task Runners.")}</li>
       </Steps>

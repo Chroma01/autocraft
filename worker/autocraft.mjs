@@ -2459,6 +2459,8 @@ export async function api(server, route, bearer, body, o = {}) {
     if (html && res.status >= 400 && res.status < 500 && res.status !== 404) throw new ProxyBlocked(route, res.status, after);
     throw new HttpError(route, res.status, text, after);
   }
+  // A proxy's page with a 2xx status (a sign-in page reached by a redirect) is no answer of AutoCraft's.
+  if (/html/i.test(res.headers.get("content-type") ?? "")) throw new ProxyBlocked(route, res.status, null);
   const out = text.trim() ? JSON.parse(text) : {};
   if (route === ROUTES.claim || route === ROUTES.status) {
     if (Array.isArray(out?.encodings) && out.encodings.includes("gzip+base64")) envelopeServers.add(server);
@@ -4252,7 +4254,7 @@ const loginMissing = (server) => new Error(`${server} does not offer Task Runner
  * The error of a device login that Cloudflare Access answered instead of AutoCraft (a login page, a redirect to one, a refusal):
  * runners there log in with a service token from the Connect page. @param {unknown} e @param {string} server
  */
-const accessBlockedLogin = (e, server) => (e instanceof ProxyBlocked || e instanceof SyntaxError
+const accessBlockedLogin = (e, server) => (e instanceof ProxyBlocked
   ? new Error(`${server} is behind Cloudflare Access, which answered this login instead of AutoCraft: add a Task Runner on the dashboard's Connect page and pipe the credential it shows into \`autocraft login ${server} --stdin\``)
   : e);
 
@@ -4267,7 +4269,7 @@ async function cmdLogin(argv) {
   const flags = new Set(argv.filter((a) => a.startsWith("--")));
   const label = argValues(argv, "--label")[0];
   const url = argv.find((a, i) => !a.startsWith("--") && argv[i - 1] !== "--label");
-  const usage = "usage: autocraft login <server-url> [--label <name>] [--no-wait] [--answer] [--no-agent] [--runner] | login --wait | login <server-url> --stdin";
+  const usage = "usage: autocraft login <server-url> [--label <name>] [--no-wait] [--answer] [--no-agent] [--runner] | login --wait | login <server-url> --stdin [--runner]";
   for (const f of flags) if (!["--label", "--no-wait", "--wait", "--stdin", "--answer", "--no-agent", "--runner"].includes(f)) throw new Error(usage);
   if (flags.has("--wait")) {
     if (url || flags.has("--stdin") || flags.has("--no-wait")) throw new Error(usage);
@@ -4278,7 +4280,7 @@ async function cmdLogin(argv) {
   if (!url) throw new Error(usage);
   const server = serverUrl(url);
   if (flags.has("--stdin")) {
-    approve({ server, ...parseCredential(await readSecret("Credential: ")), label: label ?? "" });
+    approve({ server, ...parseCredential(await readSecret("Credential: ")), label: label ?? "", ...(flags.has("--runner") && { runner: true }) });
     console.log(`logged in to ${server}`);
     return 0;
   }

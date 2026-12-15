@@ -169,7 +169,8 @@ function AddRunner({ answering, onDone }: { answering: boolean; onDone: () => vo
         add();
       }}
       onKeyDown={(e) => {
-        if (e.key === "Escape") onDone();
+        // Cancelling while the runner is being made would lose its one-time credential.
+        if (e.key === "Escape" && write.busy !== "add") onDone();
       }}
     >
       <Input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={t("Name, e.g. desk")} aria-label={t("Task Runner name")} className="w-full sm:max-w-xs" />
@@ -181,7 +182,7 @@ function AddRunner({ answering, onDone }: { answering: boolean; onDone: () => vo
         <Button type="submit" variant="primary" loading={write.busy === "add"}>
           {t("Add")}
         </Button>
-        <Button type="button" variant="ghost" onClick={onDone}>
+        <Button type="button" variant="ghost" onClick={onDone} disabled={write.busy === "add"}>
           {t("Cancel")}
         </Button>
       </div>

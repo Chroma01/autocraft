@@ -224,7 +224,10 @@ export async function pruneTokens(db: Db): Promise<string[]> {
   return await access.pruneTokens(db, Date.now());
 }
 
-/** A service token is deleted only this long after it was made, so the sweep never takes one whose row is being written. */
+/**
+ * A service token is deleted only this long after it was made, so the sweep never takes one whose row is being written: the row
+ * is inserted right after the mint, in one write far shorter than this. One whose creation time Cloudflare does not give is kept.
+ */
 const SWEEP_GRACE_MS = 15 * 60_000;
 /** A Task Runner's service token is refreshed once it has less than this left and its credential lives longer. */
 const REFRESH_WITHIN_MS = 30 * DAY;
@@ -242,7 +245,7 @@ export async function syncServiceTokens(db: Db, cf: CfAccessConfig | null = cfAc
     const ends = live.get(t.id);
     const cfEnds = t.expiresAt ? Date.parse(t.expiresAt) : Infinity;
     if (ends === undefined) {
-      if (t.createdAt && nowMs - Date.parse(t.createdAt) < SWEEP_GRACE_MS) continue;
+      if (!t.createdAt || !(nowMs - Date.parse(t.createdAt) >= SWEEP_GRACE_MS)) continue;
       await deleteServiceToken(cf, t.id);
       deleted++;
     } else if (cfEnds < ends && cfEnds - nowMs < REFRESH_WITHIN_MS) {

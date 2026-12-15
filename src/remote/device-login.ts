@@ -13,7 +13,6 @@ import type { LoginPollReply, LoginStart, LoginStartReply, LoginState, Machine, 
 import type { Db } from "../db/index.ts";
 import { addRunnerLogin, approveRunnerLogin, approveRunnerLoginRestricted, credentialInUse, denyRunnerLogin, listPendingLoginIps, loadPendingLogin, LoginNotPendingError, pollRunnerLogin, TokenLimitError, type RestrictedHeld } from "../data/access/index.ts";
 import { addHelper } from "../data/runners/index.ts";
-import { runnerConnectConfigured } from "../data/discord/index.ts";
 
 export const CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ";
 export const LOGIN_TTL_MS = 600_000;
@@ -96,11 +95,8 @@ export async function startLogin(db: Db, start: LoginStart, ip: string, baseUrl:
       expires_at: nowMs + LOGIN_TTL_MS, want_agent: start.scopes?.agent === false ? 0 : 1, want_answer: start.scopes?.answer === true ? 1 : 0,
       want_runner: start.runner === true ? 1 : 0,
     }) === "added") {
-      const discord = await runnerConnectConfigured(db);
-      return {
-        userCode: showCode(code), verifyUrl: `${baseUrl}/connect?runner=${showCode(code)}`, interval: POLL_INTERVAL_S, expiresIn: LOGIN_TTL_MS / 1000,
-        ...(discord && { discordConnect: "/autocraft runner connect" }),
-      };
+      // Discord no longer approves codes (`/autocraft runner connect` hands out a credential), so no discordConnect hint.
+      return { userCode: showCode(code), verifyUrl: `${baseUrl}/connect?runner=${showCode(code)}`, interval: POLL_INTERVAL_S, expiresIn: LOGIN_TTL_MS / 1000 };
     }
   }
   throw new HttpError(503, "could not make a user code; try again");
