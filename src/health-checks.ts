@@ -15,6 +15,7 @@ import { slotsOf } from "./remote/interactive-slots.ts";
 import { skipsIn, taskOfStep } from "./remote/my-tasks.ts";
 import { acceptedModels, familyOf } from "./remote/mode.ts";
 import { envVar } from "./env.ts";
+import { cfAccessConfig } from "./dash/server/cf-access.ts";
 import type { Db } from "./db/index.ts";
 import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
@@ -1027,8 +1028,21 @@ async function newItemLatencyCheck({ f }: CheckCtx): Promise<Check[]> {
     : ok("new-item-latency", "/pipeline", { text, count: xs.length })];
 }
 
+/** The sweep of Cloudflare service tokens must keep running (any replica's) and its calls must not fail; absent without Cloudflare Access. */
+const SERVICE_TOKEN_SWEEP_STALE_MS = 3 * 3_600_000;
+async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  if (!cfAccessConfig()) return [];
+  const m = f.serviceTokenSweep;
+  if (!m) return [ok("service-token-sweep", "/admin/health")];
+  const brief = "Cloudflare service tokens are not being cleaned up";
+  if (m.failed > 0) return [{ id: "service-token-sweep", state: "warn", since: m.at, count: m.failed, to: "/admin/health", brief, text: `The last sweep of Cloudflare service tokens had ${m.failed} failed call${m.failed === 1 ? "" : "s"}: ${clip(m.lastError ?? "", 200)}` }];
+  const okAt = m.okAt ? Date.parse(m.okAt) : NaN;
+  if (!(nowMs - okAt <= SERVICE_TOKEN_SWEEP_STALE_MS)) return [{ id: "service-token-sweep", state: "warn", since: m.okAt, to: "/admin/health", brief, text: "No sweep of Cloudflare service tokens has finished without a failure in the last 3 hours" }];
+  return [ok("service-token-sweep", "/admin/health")];
+}
+
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

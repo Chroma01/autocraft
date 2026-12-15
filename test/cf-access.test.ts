@@ -38,6 +38,7 @@ function jwt(claims: Record<string, unknown>, key: KeyObject = privateKey, kid =
 type Fake = { id: string; client_id: string; client_secret: string; name: string; created_at: string | null; expires_at: string };
 const tokens = new Map<string, Fake>();
 const calls: string[] = [];
+const failDeletes = new Set<string>();
 let n = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
@@ -56,6 +57,7 @@ globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
     return ok(t);
   }
   if (method === "GET") return ok([...tokens.values()].map(({ client_secret: _, ...t }) => t));
+  if (method === "DELETE" && failDeletes.has(id!)) return new Response(JSON.stringify({ success: false, errors: [{ message: "internal error" }] }), { status: 500 });
   if (method === "DELETE") return tokens.delete(id!) ? ok({ id }) : new Response(JSON.stringify({ success: false, errors: [{ message: "not found" }] }), { status: 404 });
   if (method === "POST" && url.pathname.endsWith("/refresh")) {
     tokens.get(id!)!.expires_at = new Date(Date.now() + 90 * 86_400_000).toISOString();
@@ -111,7 +113,26 @@ test("the sweep deletes the service tokens of credentials that are gone and refr
   assert.ok(Date.parse(runnerToken.expires_at) > Date.now() + 30 * 86_400_000, "the runner's service token is refreshed");
   assert.ok(r.deleted >= 1 && r.refreshed === 1);
   // Run again, nothing more to do.
-  assert.deepEqual(await syncServiceTokens(db, cf), { deleted: 0, refreshed: 0 });
+  assert.deepEqual(await syncServiceTokens(db, cf), { deleted: 0, refreshed: 0, failed: 0, lastError: null });
+});
+
+test("a delete Cloudflare refuses does not stop the sweep from deleting the next token", async () => {
+  const a = await createToken(db, "mia", "a", {}, cf);
+  const b = await createToken(db, "mia", "b", {}, cf);
+  const idOf = (c: typeof a) => [...tokens.values()].find((t) => t.client_id === c.service!.clientId)!.id;
+  const [aId, bId] = [idOf(a), idOf(b)];
+  assert.ok(await revokeToken(db, "mia", a.row.id, "connector") && await revokeToken(db, "mia", b.row.id, "connector"));
+  failDeletes.add(aId);
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    const r = await syncServiceTokens(db, cf);
+    assert.equal(r.failed, 1);
+    assert.match(r.lastError ?? "", /500/);
+  } finally { console.error = errors; failDeletes.clear(); }
+  assert.ok(tokens.has(aId) && !tokens.has(bId), "the token after the failing one was still deleted");
+  assert.equal((await syncServiceTokens(db, cf)).failed, 0);
+  assert.ok(!tokens.has(aId), "the next sweep deletes the one that failed");
 });
 
 test("a credential over the login's limit leaves no service token behind", async () => {

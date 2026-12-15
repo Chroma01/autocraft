@@ -49,7 +49,7 @@ import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
 import { cfAccessConfig } from "./cf-access.ts";
-import { callerOfRequest, isRestricted, pruneTokens, syncServiceTokens, upgradeRunner, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { callerOfRequest, isRestricted, pruneTokens, runServiceTokenSweep, upgradeRunner, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
@@ -774,7 +774,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         lastPrune = Date.now();
         await pruneExpired(db);
         for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
-        apart(() => void syncServiceTokens(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
+        apart(() => void runServiceTokenSweep(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
         apart(() => void vault.sweepRevocations().catch(() => {}));
       }
       // Dev auth lets anyone who reaches the port sign in as any login, so

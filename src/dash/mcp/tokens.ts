@@ -13,6 +13,7 @@ import { cfAccessConfig, deleteServiceToken, listServiceTokens, mintServiceToken
 import type { Db } from "../../db/index.ts";
 import * as access from "../../data/access/index.ts";
 import * as runners from "../../data/runners/index.ts";
+import * as jobs from "../../data/jobs/index.ts";
 
 const DAY = 86_400_000;
 export const MCP_TOKEN_TTL = 90 * DAY;
@@ -234,27 +235,49 @@ const SWEEP_GRACE_MS = 15 * 60_000;
 const REFRESH_WITHIN_MS = 30 * DAY;
 
 /**
- * Brings Cloudflare's service tokens in line with the credentials (hourly, with pruneTokens): deletes the ones AutoCraft made
+ * Brings Cloudflare's service tokens in line with the credentials (hourly, with pruneTokens): deletes the ones this instance made
  * whose credential is gone (revoked, removed with its login, expired), and refreshes a Task Runner's whose credential has outlived
- * it (a runner's expiry moves on with use). A revoked credential is refused at once anyway: its row is gone.
+ * it (a runner's expiry moves on with use). A revoked credential is refused at once anyway: its row is gone. A Cloudflare error on
+ * one token is counted and the sweep goes on with the next; `lastError` is the last error's text, which never holds a secret.
  */
-export async function syncServiceTokens(db: Db, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<{ deleted: number; refreshed: number }> {
-  if (!cf) return { deleted: 0, refreshed: 0 };
+export async function syncServiceTokens(db: Db, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<{ deleted: number; refreshed: number; failed: number; lastError: string | null }> {
+  if (!cf) return { deleted: 0, refreshed: 0, failed: 0, lastError: null };
   const live = new Map((await access.listServiceTokenRows(db)).map((r) => [r.cfTokenId, Date.parse(r.expiresAt)]));
-  let deleted = 0, refreshed = 0;
+  let deleted = 0, refreshed = 0, failed = 0;
+  let lastError: string | null = null;
   for (const t of await listServiceTokens(cf)) {
     const ends = live.get(t.id);
     const cfEnds = t.expiresAt ? Date.parse(t.expiresAt) : Infinity;
-    if (ends === undefined) {
-      if (!t.createdAt || !(nowMs - Date.parse(t.createdAt) >= SWEEP_GRACE_MS)) continue;
-      await deleteServiceToken(cf, t.id);
-      deleted++;
-    } else if (cfEnds < ends && cfEnds - nowMs < REFRESH_WITHIN_MS) {
-      await refreshServiceToken(cf, t.id);
-      refreshed++;
+    try {
+      if (ends === undefined) {
+        if (!t.createdAt || !(nowMs - Date.parse(t.createdAt) >= SWEEP_GRACE_MS)) continue;
+        await deleteServiceToken(cf, t.id);
+        deleted++;
+      } else if (cfEnds < ends && cfEnds - nowMs < REFRESH_WITHIN_MS) {
+        await refreshServiceToken(cf, t.id);
+        refreshed++;
+      }
+    } catch (e) {
+      failed++;
+      lastError = (e as Error).message;
+      console.error(`service token sweep: ${ends === undefined ? "deleting" : "refreshing"} ${t.id} failed: ${lastError}`);
     }
   }
-  return { deleted, refreshed };
+  return { deleted, refreshed, failed, lastError };
+}
+
+/** One sweep with its outcome stored for /healthz/checks (shared by the replicas): a sweep that cannot even list the tokens counts as one failure. */
+export async function runServiceTokenSweep(db: Db, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<void> {
+  if (!cf) return;
+  let r: { failed: number; lastError: string | null };
+  try { r = await syncServiceTokens(db, cf, nowMs); }
+  catch (e) {
+    r = { failed: 1, lastError: (e as Error).message };
+    console.error(`service token sweep: ${r.lastError}`);
+  }
+  const at = new Date(nowMs).toISOString();
+  const prev = await jobs.loadServiceTokenSweepMark(db);
+  await jobs.saveServiceTokenSweepMark(db, { at, okAt: r.failed ? prev?.okAt ?? null : at, failed: r.failed, lastError: r.lastError?.slice(0, 300) ?? null });
 }
 
 /** A Task Runner whose service token reply was lost is offered another this long after the last. */
