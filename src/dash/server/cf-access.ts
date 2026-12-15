@@ -108,31 +108,47 @@ export async function listServiceTokens(cfg: CfAccessConfig, base?: string): Pro
 
 type Keys = { at: number; byKid: Map<string, KeyObject> };
 const KEYS_FOR_MS = 10 * 60_000;
-/** A key id not seen before reloads the keys at most this often: a forged JWT naming new ids costs no fetch per request. */
+/** A key id not seen before reloads the keys at most this often: a forged JWT naming new ids costs no fetch per request. A failed fetch counts too. */
 const RELOAD_AT_MOST_MS = 60_000;
+/** Keys older than this are not served when the certs endpoint is down. */
+const STALE_KEYS_MAX_MS = 24 * 3_600_000;
 let keys: Keys | null = null;
 let loading: Promise<Map<string, KeyObject>> | null = null;
+let lastAttempt = 0;
 
 async function loadKeys(team: string, force: boolean): Promise<Map<string, KeyObject>> {
-  if (keys && Date.now() - keys.at < (force ? RELOAD_AT_MOST_MS : KEYS_FOR_MS)) return keys.byKid;
+  if (keys && Date.now() - keys.at < KEYS_FOR_MS && !force) return keys.byKid;
+  // A forced reload (an unknown key id) and a retry after a failure wait RELOAD_AT_MOST_MS since the last attempt of either kind.
+  if (keys && Date.now() - keys.at < STALE_KEYS_MAX_MS && Date.now() - Math.max(keys.at, lastAttempt) < RELOAD_AT_MOST_MS) return keys.byKid;
   // Concurrent requests share one fetch.
   loading ??= fetchKeys(team).finally(() => { loading = null; });
   return await loading;
 }
 
 async function fetchKeys(team: string): Promise<Map<string, KeyObject>> {
-  const res = await fetch(`https://${team}/cdn-cgi/access/certs`, { signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new Error(`Access signing keys: ${res.status}`);
-  const body = (await res.json()) as { keys?: { kid?: string; kty?: string; n?: string; e?: string }[] };
-  const byKid = new Map<string, KeyObject>();
-  for (const k of body.keys ?? []) if (k.kid && k.kty === "RSA" && k.n && k.e) byKid.set(k.kid, createPublicKey({ key: { kty: "RSA", n: k.n!, e: k.e! }, format: "jwk" }));
-  keys = { at: Date.now(), byKid };
-  return byKid;
+  lastAttempt = Date.now();
+  try {
+    const res = await fetch(`https://${team}/cdn-cgi/access/certs`, { signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`Access signing keys: ${res.status}`);
+    const body = (await res.json()) as { keys?: { kid?: string; kty?: string; n?: string; e?: string }[] };
+    const byKid = new Map<string, KeyObject>();
+    for (const k of body.keys ?? []) if (k.kid && k.kty === "RSA" && k.n && k.e) byKid.set(k.kid, createPublicKey({ key: { kty: "RSA", n: k.n!, e: k.e! }, format: "jwk" }));
+    keys = { at: Date.now(), byKid };
+    return byKid;
+  } catch (e) {
+    // Access's own keys rotate rarely, so a blip on the certs endpoint must not refuse every agent while the last keys are recent.
+    if (keys && Date.now() - keys.at < STALE_KEYS_MAX_MS) {
+      console.error(`Access signing keys could not be loaded, using those from ${Math.round((Date.now() - keys.at) / 60_000)} minutes ago: ${(e as Error).message}`);
+      return keys.byKid;
+    }
+    throw e;
+  }
 }
 
 /** Test hook: sets the signing keys as if fetched now. */
 export function setAccessKeysForTest(byKid: Map<string, KeyObject> | null): void {
   keys = byKid ? { at: Date.now(), byKid } : null;
+  lastAttempt = 0;
 }
 
 const b64json = (s: string): Record<string, unknown> | null => {
