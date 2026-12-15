@@ -6,7 +6,7 @@
 // Configured by AUTOCRAFT_CF_ACCESS_ACCOUNT, AUTOCRAFT_CF_ACCESS_TOKEN_FILE (an API token with Access: Service Tokens Edit),
 // AUTOCRAFT_CF_ACCESS_TEAM (the team domain, e.g. example.cloudflareaccess.com) and AUTOCRAFT_CF_ACCESS_AUD (the Access
 // applications' AUD tags, comma-separated). Unset: credentials are the older acmcp_/acrun_ bearer tokens.
-import { createPublicKey, verify, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { envVar } from "../../env.ts";
 
@@ -21,8 +21,13 @@ export function cfAccessConfig(env: NodeJS.ProcessEnv = process.env): CfAccessCo
   return { account, tokenFile, team, aud };
 }
 
-/** Service tokens AutoCraft made carry this name prefix; the sweep only ever deletes those. */
-export const SERVICE_TOKEN_PREFIX = "autocraft:";
+/**
+ * Service tokens this instance made carry this name prefix; the sweep only ever deletes those. It includes a hash of the AUD tags,
+ * which belong to one instance's Access applications, so two instances on one Cloudflare account never delete each other's tokens.
+ */
+export function tokenPrefix(cfg: CfAccessConfig): string {
+  return `autocraft:${createHash("sha256").update([...cfg.aud].sort().join(",")).digest("hex").slice(0, 8)}:`;
+}
 
 export type ServiceToken = { id: string; clientId: string; expiresAt: string | null; createdAt: string | null; name: string };
 export type MintedToken = ServiceToken & { clientSecret: string };
@@ -61,9 +66,12 @@ async function call(cfg: CfAccessConfig, method: string, path: string, body?: un
 /** Cloudflare's duration format: whole hours, at least one. */
 export const hours = (ms: number): string => `${Math.max(1, Math.ceil(ms / 3_600_000))}h`;
 
-/** A new service token that lasts `ttlMs`; its secret is returned only here. */
-export async function mintServiceToken(cfg: CfAccessConfig, name: string, ttlMs: number, base?: string): Promise<MintedToken> {
-  const { result } = await call(cfg, "POST", "", { name: `${SERVICE_TOKEN_PREFIX}${name}`.slice(0, 120), duration: hours(ttlMs) }, base);
+/**
+ * A new service token that lasts `ttlMs`; its secret is returned only here. It is named by credential `kind` and a random id,
+ * never by the person or their label, since Cloudflare shows the name to everyone with access to the account.
+ */
+export async function mintServiceToken(cfg: CfAccessConfig, kind: string, ttlMs: number, base?: string): Promise<MintedToken> {
+  const { result } = await call(cfg, "POST", "", { name: `${tokenPrefix(cfg)}${kind}:${randomBytes(4).toString("hex")}`, duration: hours(ttlMs) }, base);
   const r = result as Raw;
   if (!r?.id || !r.client_id || !r.client_secret) throw new Error("Cloudflare returned no service token");
   return { ...toToken(r), clientSecret: r.client_secret };
@@ -83,13 +91,14 @@ export async function deleteServiceToken(cfg: CfAccessConfig, id: string, base?:
   }
 }
 
-/** Every service token AutoCraft made (by name prefix). */
+/** Every service token this instance made (by name prefix). */
 export async function listServiceTokens(cfg: CfAccessConfig, base?: string): Promise<ServiceToken[]> {
+  const prefix = tokenPrefix(cfg);
   const out: ServiceToken[] = [];
   for (let page = 1; page <= 100; page++) {
     const r = await call(cfg, "GET", `?per_page=100&page=${page}`, undefined, base);
     const rows = Array.isArray(r.result) ? (r.result as Raw[]) : [];
-    out.push(...rows.map(toToken).filter((t) => t.name.startsWith(SERVICE_TOKEN_PREFIX)));
+    out.push(...rows.map(toToken).filter((t) => t.name.startsWith(prefix)));
     if (rows.length < 100 || page >= (r.result_info?.total_pages ?? page)) break;
   }
   return out;

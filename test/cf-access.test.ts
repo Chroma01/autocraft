@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { bearerStillUsed, callerOfRequest, createToken, listTokens, replaceToken, revokeToken, syncServiceTokens, upgradeRunner, UPGRADE_RETRY_MS } from "../src/dash/mcp/tokens.ts";
-import { serviceClientOf, setAccessKeysForTest, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
+import { serviceClientOf, setAccessKeysForTest, tokenPrefix, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
 import * as access from "../src/data/access/index.ts";
 import { sha256hex } from "../src/dash/server/crypto.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -96,13 +96,18 @@ test("the sweep deletes the service tokens of credentials that are gone and refr
   runnerToken.expires_at = new Date(Date.now() + 86_400_000).toISOString();
   assert.ok(await revokeToken(db, "mia", gone.row.id, "connector"));
   const goneId = [...tokens.values()].find((t) => t.client_id === gone.service!.clientId)!.id;
+  assert.match(tokens.get(goneId)!.name, new RegExp(`^${tokenPrefix(cf)}connector:[0-9a-f]+$`), "named by instance and kind, not by person or label");
   // A service token some other app made is never touched.
   tokens.set("x", { id: "x", client_id: "x.access", client_secret: "x", name: "grafana", created_at: new Date(0).toISOString(), expires_at: new Date(0).toISOString() });
+  // Nor is one another AutoCraft instance (other AUD tags) made on the same account.
+  const otherPrefix = tokenPrefix({ ...cf, aud: ["other-instance-aud"] });
+  assert.notEqual(otherPrefix, tokenPrefix(cf));
+  tokens.set("z", { id: "z", client_id: "z.access", client_secret: "z", name: `${otherPrefix}connector:abcd`, created_at: new Date(0).toISOString(), expires_at: new Date(0).toISOString() });
 
   calls.length = 0;
   const r = await syncServiceTokens(db, cf);
   assert.ok(!tokens.has(goneId), "the revoked credential's service token is deleted");
-  assert.ok(tokens.has("x"));
+  assert.ok(tokens.has("x") && tokens.has("z"));
   assert.ok(Date.parse(runnerToken.expires_at) > Date.now() + 30 * 86_400_000, "the runner's service token is refreshed");
   assert.ok(r.deleted >= 1 && r.refreshed === 1);
   // Run again, nothing more to do.
@@ -117,7 +122,7 @@ test("a credential over the login's limit leaves no service token behind", async
 });
 
 test("the sweep keeps a service token whose creation time Cloudflare does not give, even with no credential", async () => {
-  tokens.set("y", { id: "y", client_id: "y.access", client_secret: "y", name: "autocraft:connector:mia", created_at: null as never, expires_at: new Date(Date.now() + 86_400_000).toISOString() });
+  tokens.set("y", { id: "y", client_id: "y.access", client_secret: "y", name: `${tokenPrefix(cf)}connector:abcd`, created_at: null as never, expires_at: new Date(Date.now() + 86_400_000).toISOString() });
   await syncServiceTokens(db, cf);
   assert.ok(tokens.has("y"), "a token that may still be getting its row is not deleted");
 });

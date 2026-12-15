@@ -119,7 +119,7 @@ export async function createToken(db: Db, login: string, rawLabel: unknown, opts
     return { token, row: await insert(db, login, sha256hex(token), label, kind, scopes, null, null, parent) };
   }
   const ends = endsAt(kind, scopes, parent);
-  const minted = await mintServiceToken(cf, `${kind}:${login}${label ? `:${label}` : ""}`, ends - Date.now());
+  const minted = await mintServiceToken(cf, kind, ends - Date.now());
   try {
     const row = await insert(db, login, sha256hex(minted.clientId), label, kind, scopes, null, null, parent, minted.id, ends);
     return { token: `${minted.clientId} ${minted.clientSecret}`, service: { clientId: minted.clientId, clientSecret: minted.clientSecret }, row };
@@ -271,7 +271,7 @@ export async function upgradeRunner(db: Db, caller: McpCaller | RestrictedCaller
   // One offer per UPGRADE_RETRY_MS: overlapping reports never hand out two tokens of which the server keeps only one.
   const offerBefore = nowMs - UPGRADE_RETRY_MS;
   if (!await access.mayOfferServiceToken(db, caller.tokenId, offerBefore)) return null;
-  const minted = await mintServiceToken(cf, `${caller.kind === "restricted" ? "restricted" : "runner"}:${caller.login}`, RUNNER_TOKEN_TTL);
+  const minted = await mintServiceToken(cf, caller.kind === "restricted" ? "restricted" : "runner", RUNNER_TOKEN_TTL);
   if (!await access.setServiceToken(db, caller.tokenId, minted.id, sha256hex(minted.clientId), false, offerBefore)) {
     await deleteServiceToken(cf, minted.id).catch(() => {});
     return null;
@@ -288,7 +288,7 @@ export async function replaceToken(db: Db, login: string, id: number, cf: CfAcce
   const row = (await listTokens(db, login, "connector")).find((t) => t.id === id);
   if (!row) return null;
   if (!row.bearer) throw new HttpError(409, "this token is a service token already");
-  const minted = await mintServiceToken(cf, `connector:${login}${row.label ? `:${row.label}` : ""}`, Date.parse(row.expiresAt) - Date.now());
+  const minted = await mintServiceToken(cf, "connector", Date.parse(row.expiresAt) - Date.now());
   if (!await access.setServiceToken(db, id, minted.id, sha256hex(minted.clientId), true)) {
     await deleteServiceToken(cf, minted.id).catch(() => {});
     throw new HttpError(409, "this token was replaced meanwhile");

@@ -206,7 +206,7 @@ export async function connectRestricted(db: Db, login: string, discordUser: stri
     const row = await access.addRestrictedRunner(db, login, discordUser, held, sha256hex(token), null, nowMs);
     return typeof row === "string" ? row : { id: Number(row.id), token };
   }
-  const minted = await mintServiceToken(cf, `restricted:${login}`, RUNNER_TOKEN_TTL);
+  const minted = await mintServiceToken(cf, "restricted", RUNNER_TOKEN_TTL);
   let row;
   try {
     row = await access.addRestrictedRunner(db, login, discordUser, held, sha256hex(minted.clientId), minted.id, nowMs);
