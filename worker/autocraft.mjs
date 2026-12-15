@@ -1228,7 +1228,7 @@ export function serveMcpProxy(server, secret, names, access) {
     if (!up.body) { res.end(); return; }
     await pipeline(Readable.fromWeb(/** @type {any} */ (up.body)), res);
   };
-  const proxy = createServer((req, res) => { forward(req, res).catch(() => res.destroy()); });
+  const proxy = createServer((req, res) => { void forward(req, res).catch(() => res.destroy()); });
   return new Promise((resolve, reject) => {
     proxy.on("error", reject);
     proxy.listen(0, "127.0.0.1", () => {
