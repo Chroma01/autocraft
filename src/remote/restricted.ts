@@ -46,7 +46,9 @@ import { CALLER_STALE_MS } from "./room.ts";
 import { sameLogin } from "./rules.ts";
 import { startedOf } from "./started.ts";
 import { freshReady, isActive, LOGIN_CUT_MIN_MS, olderVersion, settingsOf, tiersOf, tooOldForWorkspaces } from "./view.ts";
-import type { RestrictedCaller } from "../dash/mcp/tokens.ts";
+import { RUNNER_TOKEN_PREFIX, RUNNER_TOKEN_TTL, type NewCredential, type RestrictedCaller } from "../dash/mcp/tokens.ts";
+import { cfAccessConfig, deleteServiceToken, mintServiceToken, type CfAccessConfig } from "../dash/server/cf-access.ts";
+import { randomToken, sha256hex } from "../dash/server/crypto.ts";
 import { dropUserTokens } from "../dash/server/user-tokens.ts";
 import { DEFAULT_MAX_CALLS } from "../data/runners/index.ts";
 
@@ -190,6 +192,32 @@ async function ended(db: Db, rows: readonly { id: number; login: string }[]): Pr
   const logins = [...new Set(rows.map((r) => r.login))];
   for (const l of logins) await dropPostingAuthorization(db, l);
   return logins;
+}
+
+/**
+ * Makes `login`'s one restricted Task Runner for the Discord member who asked (src/discord/runner-connect.ts): a credential minted
+ * here, a Cloudflare service token with Access configured, else an acrun_ bearer token, shown to the member once. "taken" when the
+ * login already has a live one; the minted service token is then deleted again, as on any failure to store it.
+ */
+export async function connectRestricted(db: Db, login: string, discordUser: string, held: access.RestrictedHeld, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<Omit<NewCredential, "row"> & { id: number } | "taken"> {
+  if (!cf) {
+    const token = `${RUNNER_TOKEN_PREFIX}${randomToken(32)}`;
+    const row = await access.addRestrictedRunner(db, login, discordUser, held, sha256hex(token), null, nowMs);
+    return row === "taken" ? row : { id: Number(row.id), token };
+  }
+  const minted = await mintServiceToken(cf, `restricted:${login}`, RUNNER_TOKEN_TTL);
+  let row;
+  try {
+    row = await access.addRestrictedRunner(db, login, discordUser, held, sha256hex(minted.clientId), minted.id, nowMs);
+  } catch (e) {
+    await deleteServiceToken(cf, minted.id).catch(() => {});
+    throw e;
+  }
+  if (row === "taken") {
+    await deleteServiceToken(cf, minted.id).catch(() => {});
+    return row;
+  }
+  return { id: Number(row.id), token: `${minted.clientId} ${minted.clientSecret}`, service: { clientId: minted.clientId, clientSecret: minted.clientSecret } };
 }
 
 /**

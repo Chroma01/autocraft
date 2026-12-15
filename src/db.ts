@@ -828,6 +828,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
   // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
   ["item_state", "answers", "TEXT"],
+  // The Cloudflare Access service token of an agent credential (src/dash/server/cf-access.ts); token_hash is then sha256 of its
+  // client id. NULL: an older acmcp_/acrun_ bearer token.
+  ["mcp_tokens", "cf_token_id", "TEXT"],
 ];
 
 const STATE_INDEXES = [

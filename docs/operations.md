@@ -262,6 +262,8 @@ Model calls do not run on this host. Each call is queued, and a maintainer's or 
 
 ### Task Runner credentials
 
+Behind Cloudflare Access (`AUTOCRAFT_CF_ACCESS_ACCOUNT`, `AUTOCRAFT_CF_ACCESS_TOKEN_FILE`, `AUTOCRAFT_CF_ACCESS_TEAM`, `AUTOCRAFT_CF_ACCESS_AUD`; `src/dash/server/cf-access.ts`), every new MCP Connector token and runner credential is a Cloudflare Access service token that the server mints through the Cloudflare API with the credential's lifetime. Access lets the agent through to `/mcp` and `/api/remote/*` only with its `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers, and the server finds the credential by the client id in the Access JWT (`common_name`), checked against the team's keys and the applications' AUD tags. An hourly sweep deletes the service tokens of credentials that are gone and refreshes a Task Runner's before its credential outlives it. A Task Runner is added with **Add Task Runner** on the Connect page (or `/autocraft runner connect` in Discord for a restricted one), which shows `printf '%s\n' '<client id> <secret>' | autocraft login <dashboard URL> --stdin` once; the runner then sends the headers on every call, and serves the sandbox's MCP servers through a loopback proxy so the secret never enters the sandbox. Without that configuration, and for credentials made before it, the older bearer tokens below still work.
+
 A runner credential (`acrun_`) is made on the machine with a device login, separate from MCP Connector tokens. It is one of two kinds, which the Connect page lists apart:
 
 - **CLI login** (`autocraft login`): the `autocraft` command's access to the server's tools from a shell. It runs no model calls. The Connect page lists it under **Agent and CLI access**, with its scopes in its row.
@@ -306,7 +308,7 @@ Requirements: Node 22 or later, `git` and `tar`, a signed-in harness (`claude` o
    mkdir -p ~/.local/bin && curl -fsSL <dashboard URL>/mcp/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft setup <dashboard URL>
    ```
    `setup` looks at what the machine lacks and, one item at a time, prints the problem and the command that fixes it, and runs the command only when you answer yes (see [setup](#setup)). It ends with `doctor`.
-2. Log in: `setup` runs `autocraft login <dashboard URL> --runner`; approve the code on the Connect page. The URL must be `https` (`http` only for localhost).
+2. Log in: behind Cloudflare Access, click **Add Task Runner** on the Connect page and run the `autocraft login <dashboard URL> --stdin` command it shows (once). Otherwise `setup <dashboard URL>` runs `autocraft login <dashboard URL> --runner`; approve the code on the Connect page. The URL must be `https` (`http` only for localhost).
 3. Choose how the harness signs in:
 
    | Command | Harness login |

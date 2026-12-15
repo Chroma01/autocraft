@@ -1,7 +1,7 @@
 import { PlugsConnectedIcon, PlusIcon } from "@phosphor-icons/react";
 import { useState } from "react";
 import { useApi, useQuery } from "../../api/client";
-import type { McpToken, RunnerInfo } from "../../api/types";
+import type { McpToken, McpTokenCreated, RunnerInfo } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { Badge } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
@@ -18,11 +18,15 @@ import { t } from "../../../../src/i18n/index.ts";
 import { Fold } from "./Fold";
 import { AGENT, ANSWER, platform, withAgent, withAnswer } from "./Runners";
 import { SectionTitle, touch } from "./SectionTitle";
-import { installCommand } from "./Setup";
 
-/** The command that adds the MCP Connector to Claude Code for every project of this user; other clients take the URL and header the same way. */
-const claudeCommand = (url: string, token: string) => `claude mcp add --scope user --transport http autocraft ${url} --header "Authorization: Bearer ${token}"`;
-const jsonConfig = (url: string, token: string) => JSON.stringify({ mcpServers: { autocraft: { type: "http", url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
+type Service = McpTokenCreated["service"];
+/** The headers an agent sends: a Cloudflare Access service token's pair where the server is behind Access, else the bearer token. */
+const headersOf = (token: string, service: Service): Record<string, string> =>
+  service ? { "CF-Access-Client-Id": service.clientId, "CF-Access-Client-Secret": service.clientSecret } : { Authorization: `Bearer ${token}` };
+/** The command that adds the MCP Connector to Claude Code for every project of this user; other clients take the URL and headers the same way. */
+const claudeCommand = (url: string, token: string, service: Service) =>
+  `claude mcp add --scope user --transport http autocraft ${url} ${Object.entries(headersOf(token, service)).map(([k, v]) => `--header "${k}: ${v}"`).join(" ")}`;
+const jsonConfig = (url: string, token: string, service: Service) => JSON.stringify({ mcpServers: { autocraft: { type: "http", url, headers: headersOf(token, service) } } }, null, 2);
 
 const row = "flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-3 py-2 last:border-0";
 const facts = "text-xs text-ink/55";
@@ -40,7 +44,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const [form, setForm] = useState(false);
   const [label, setLabel] = useState("");
   const [answer, setAnswer] = useState(false);
-  const [made, setMade] = useState<{ id: number; token: string } | null>(null);
+  const [made, setMade] = useState<Pick<McpTokenCreated, "id" | "token" | "service"> | null>(null);
   const url = `${location.origin}${data?.path ?? "/mcp"}`;
   const tokens = data?.tokens.filter((x) => x.kind === "connector") ?? [];
   const logins = runners.data?.runners.filter((r) => !r.taskRunner) ?? [];
@@ -55,7 +59,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const create = () =>
     void write.run("create", async () => {
       const r = await api.mcp.create(label, staff && !!data?.answering && answer);
-      setMade({ id: r.id, token: r.token });
+      setMade({ id: r.id, token: r.token, service: r.service });
       close();
     });
 
@@ -109,7 +113,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
               {t("Done")}
             </Button>
           </div>
-          <Snippets url={url} token={made.token} />
+          <Snippets url={url} token={made.token} service={made.service} />
         </div>
       )}
       {(tokens.length > 0 || logins.length > 0) && (
@@ -132,9 +136,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
           </Fold>
           {staff && (
             <Fold title={t("Log in the CLI")}>
-              <div className="pb-2 pt-1">
-                <CodeBlock compact title={t("Log in the CLI")} text={installCommand(location.origin, `login ${location.origin}`)} />
-              </div>
+              <p className="pb-2 pt-1 text-sm text-ink/70">{t("The CLI logs in with a Task Runner's credential: add one under Task Runners and run the command it shows, on the machine you use the CLI on.")}</p>
             </Fold>
           )}
         </div>
@@ -143,17 +145,24 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   );
 }
 
-/** The command that adds the MCP Connector to Claude Code, and the JSON other clients take. */
-function Snippets({ url, token }: { url: string; token: string }) {
+/** The command that adds the MCP Connector to Claude Code, and the JSON other clients take; with a service token, its two header values. */
+function Snippets({ url, token, service }: { url: string; token: string; service?: Service }) {
   return (
     <div className="space-y-2">
+      {service &&
+        Object.entries(headersOf(token, service)).map(([k, v]) => (
+          <div key={k} className="space-y-1">
+            <div className="code text-xs font-medium text-ink/65">{k}</div>
+            <CodeBlock compact title={k} text={v} />
+          </div>
+        ))}
       <div className="space-y-1">
         <div className="text-xs font-medium text-ink/65">Claude Code</div>
-        <CodeBlock compact title="Claude Code command" text={claudeCommand(url, token)} />
+        <CodeBlock compact title="Claude Code command" text={claudeCommand(url, token, service)} />
       </div>
       <div className="space-y-1">
         <div className="text-xs font-medium text-ink/65">{t("Other MCP clients (JSON config)")}</div>
-        <CodeBlock compact title="JSON config" text={jsonConfig(url, token)} />
+        <CodeBlock compact title="JSON config" text={jsonConfig(url, token, service)} />
       </div>
     </div>
   );

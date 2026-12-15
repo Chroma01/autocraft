@@ -168,6 +168,7 @@ export function createHttpApi(): Api {
         if ((e as { status?: number }).status === 404) return null;
         throw e;
       }),
+      add: (label, scopes) => post("/api/runners/add", { label, ...scopes }),
       approve: (code, label, scopes, otherMachine) => post("/api/runners/approve", { code, ...(label !== undefined && { label }), ...scopes, ...(otherMachine && { otherMachine: true }) }),
       deny: (code) => post("/api/runners/deny", { code }),
       revoke: (id) => post("/api/runners/revoke", { id }),

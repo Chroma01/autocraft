@@ -203,6 +203,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/me/settings", handler: ok(userSettings.setSettings) },
     get("/api/runners", runners.list),
     get("/api/runners/pending", runners.pending),
+    post("/api/runners/add", runners.add),
     post("/api/runners/approve", runners.approve),
     post("/api/runners/deny", runners.deny),
     post("/api/runners/revoke", runners.revoke),

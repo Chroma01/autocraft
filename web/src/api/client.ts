@@ -24,6 +24,7 @@ import type {
   MaintainRepo,
   AccessOverview,
   McpTokenCreated,
+  RunnerAdded,
   McpTokens,
   GithubAppStatus,
   GithubSetupLink,
@@ -174,6 +175,8 @@ export interface Api {
     list(): Promise<RunnersReply>;
     /** A login waiting for approval under this user code, or null when none is (404). */
     pending(code: string): Promise<PendingRunnerLogin | null>;
+    /** Adds a Task Runner (maintainers and operators); its credential is in the reply only. */
+    add(label: string, scopes: LoginScopes): Promise<RunnerAdded>;
     /**
      * `label`: the name the runner is listed under, when the user changed it; `scopes`: the ticks the user approved.
      * `otherMachine`: the user says they started the login on another machine; required when it came from another address

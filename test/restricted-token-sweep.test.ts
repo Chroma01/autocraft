@@ -28,7 +28,6 @@ import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { Alerts } from "../src/discord/alerts.ts";
 import { installInteractions } from "../src/discord/index.ts";
-import { RUNNER_BUTTON } from "../src/discord/runner-connect.ts";
 import { Interactions, type Interaction, type InteractionOption } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import type { CallbackData, CommandDef, EditBody, MessageBody } from "../src/discord/rest.ts";
@@ -49,7 +48,7 @@ const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.
 const routes = apiRoutes();
 let base = "";
 let close: () => Promise<void>;
-const credential = `acrun_${randomToken(32)}`;
+let credential = "";
 
 // ---- Discord: the bot's interactions with a fake REST client that keeps every answer by interaction token.
 
@@ -114,14 +113,14 @@ const command = async (key: string, options: InteractionOption[] = OPTIONS): Pro
 const component = async (prefix: string): Promise<string> => await interact({ type: 3, data: { custom_id: prefix, values: [] } });
 
 /**
- * Every command and component but the runner commands and their Approve and Deny buttons (tested in discord-runner-connect.test.ts)
+ * Every command and component but the runner commands (tested in discord-runner-connect.test.ts)
  * and unlink (which ends the runner, last).
  */
 const everyInteraction = async (): Promise<Map<string, string>> => {
   const { commands, components } = ix.registered();
   const out = new Map<string, string>();
   for (const key of commands.filter((k) => !RUNNER_COMMANDS.includes(k) && k !== "autocraft account unlink")) out.set(key, await command(key));
-  for (const prefix of components.filter((p) => p !== RUNNER_BUTTON)) out.set(`component ${prefix}`, await component(prefix));
+  for (const prefix of components) out.set(`component ${prefix}`, await component(prefix));
   return out;
 };
 let beforeRunner: Map<string, string>;
@@ -253,23 +252,12 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("Olli connects a restricted Task Runner through the real path: login start, /autocraft runner connect, login poll", async () => {
+test("Olli connects a restricted Task Runner through the real path: /autocraft runner connect hands him its credential", async () => {
   beforeRunner = await everyInteraction();
-  const start = await call("POST", ROUTES.loginStart, undefined, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "h", platform: "linux", arch: "x64" }, helperVersion: REQUIRED_HELPER });
-  assert.equal(start.status, 200, start.text);
-  const { userCode } = JSON.parse(start.text) as { userCode: string };
-  assert.match(await command("autocraft runner connect", [{ name: "code", type: 3, value: userCode }]), /Approve only if you started it yourself/);
-  const buttons = (rest.answers.get(`tok${ids}`)?.at(-1)?.edit?.components ?? []) as { components: { label: string; custom_id: string }[] }[];
-  const approve = buttons.flatMap((r) => r.components).find((b) => b.label === "Approve");
-  assert.ok(approve, "the connect reply carries an Approve button");
-  // The press is acknowledged first (a deferred update) and edited into its answer after.
-  await interact({ type: 3, data: { custom_id: approve.custom_id, values: [] } });
-  const edited = (): string => JSON.stringify((rest.answers.get(`tok${ids}`) ?? []).filter((a) => a.edit));
-  for (let k = 0; k < 400 && !edited().includes("Connected"); k++) await new Promise((r) => setTimeout(r, 5));
-  assert.match(edited(), /Connected/);
-  const poll = await call("POST", ROUTES.loginPoll, credential);
-  assert.equal(poll.status, 200, poll.text);
-  assert.equal((JSON.parse(poll.text) as { state: string }).state, "approved");
+  const reply = await command("autocraft runner connect", []);
+  const shown = /printf '%s\\\\n' '(acrun_[A-Za-z0-9_-]+)' \| autocraft login \S+ --stdin/.exec(reply);
+  assert.ok(shown, `the reply carries the login command: ${reply}`);
+  credential = shown[1]!;
   const rows = await db.all(db.k.selectFrom("main.mcp_tokens").select(["login", "restricted", "can_agent", "can_answer"]).where("token_hash", "=", sha256hex(credential)));
   assert.deepEqual(rows.map((r) => ({ ...r })), [{ login: "olli", restricted: 1, can_agent: 0, can_answer: 0 }]);
 });

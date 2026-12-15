@@ -99,7 +99,7 @@ export async function startLogin(db: Db, start: LoginStart, ip: string, baseUrl:
       const discord = await runnerConnectConfigured(db);
       return {
         userCode: showCode(code), verifyUrl: `${baseUrl}/connect?runner=${showCode(code)}`, interval: POLL_INTERVAL_S, expiresIn: LOGIN_TTL_MS / 1000,
-        ...(discord && { discordConnect: `/autocraft runner connect ${showCode(code)}` }),
+        ...(discord && { discordConnect: "/autocraft runner connect" }),
       };
     }
   }

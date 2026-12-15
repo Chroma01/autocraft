@@ -50,9 +50,9 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   const values = {
     login: row.login, token_hash: row.hash, label: row.label, kind: row.kind, can_answer: row.scopes.canAnswer ? 1 : 0,
     can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt, parent_id: row.parentId ?? null,
-    task_runner: runner && row.taskRunner ? 1 : 0,
+    task_runner: runner && row.taskRunner ? 1 : 0, cf_token_id: row.cfTokenId ?? null,
   };
-  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint", task_runner: "bigint" } as const;
+  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint", task_runner: "bigint", cf_token_id: "text" } as const;
   const names = Object.keys(types);
   const inserted = await q.get(k.insertInto("mcp_tokens").columns(names)
     .expression((eb: any) => eb.selectFrom(kx.valuesTable(db, [values], types, "v")).select(names.map((n) => `v.${n}`))
@@ -60,6 +60,13 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
         .where("t.login", "=", row.login).where("t.kind", "=", row.kind).where("t.expires_at", ">", now), "<", limitOf(row.kind))))
     .returning(TOKEN_COLS)) as McpTokenRow | undefined;
   return inserted ?? null;
+}
+
+/** The Cloudflare service tokens of every live credential, with the credential's expiry (the service token sweep). */
+export async function listServiceTokenRows(db: Db): Promise<{ cfTokenId: string; expiresAt: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("mcp_tokens").select(["cf_token_id", "expires_at"]).where("cf_token_id", "is not", null).where("expires_at", ">", iso(Date.now())));
+  return rows.map((r) => ({ cfTokenId: r.cf_token_id!, expiresAt: r.expires_at }));
 }
 
 /** Updates the scopes of a runner token; a restricted runner's never change (it has none). */
@@ -146,7 +153,7 @@ export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null
   const nowMs = Date.now();
   // The status row's report time (runners.remote_helpers) tells a Task Runner from a CLI login (taskRunnerOf).
   const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "t.cf_token_id", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
   if (!row) return null;
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")
@@ -228,6 +235,25 @@ export async function approveRunnerLoginRestricted(db: Db, login: Login, discord
     const marked = await q.get(q.k.updateTable("runner_logins").set({ state: "approved", login, token_id: token.id }).where("id", "=", r.id).where("state", "=", "pending").returning("id"));
     if (!marked) throw new LoginNotPendingError();
     return { token, machine: r.machine, helperVersion: r.helper_version };
+  });
+}
+
+/**
+ * Adds `login`'s restricted Task Runner from a credential AutoCraft minted (`hash`, and `cfTokenId` for a Cloudflare service token),
+ * bound like approveRunnerLoginRestricted's to the Discord user and the server and roles they hold. "taken" when the login already
+ * has a live one (an expired one is deleted to make room).
+ */
+export async function addRestrictedRunner(db: Db, login: Login, discordUser: string, held: RestrictedHeld, hash: string, cfTokenId: string | null, nowMs: number): Promise<McpTokenRow | "taken"> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const had = await q.get(q.k.selectFrom("mcp_tokens").select(["id", "expires_at"]).where("login", "=", login).where("kind", "=", "runner").where("restricted", "=", 1));
+    if (had && had.expires_at > iso(nowMs)) return "taken";
+    if (had) await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", had.id));
+    const token = await q.get(q.k.insertInto("mcp_tokens").values({
+      login, token_hash: hash, label: null, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: iso(nowMs),
+      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, task_runner: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles), discord_user_sealed: held.userSealed, cf_token_id: cfTokenId,
+    }).onConflict((oc) => oc.column("login").where("restricted", "=", kx.literal(1)).where("kind", "=", kx.literal("runner")).doNothing()).returning(TOKEN_COLS));
+    return token ?? "taken";
   });
 }
 

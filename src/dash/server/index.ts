@@ -48,7 +48,7 @@ import * as sessions from "../../data/access/index.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { callerOfRequest, isRestricted, pruneTokens, syncServiceTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
@@ -773,6 +773,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         lastPrune = Date.now();
         await pruneExpired(db);
         for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
+        apart(() => void syncServiceTokens(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
         apart(() => void vault.sweepRevocations().catch(() => {}));
       }
       // Dev auth lets anyone who reaches the port sign in as any login, so
@@ -902,11 +903,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const rpcError = (code: number, message: string) => ({ jsonrpc: "2.0", id: null, error: { code, message } });
     if (req.method !== "POST") return reply(405, rpcError(-32000, "POST one JSON-RPC message; this server has no event stream"), { allow: "POST" });
     if (!sameOrigin(req)) return reply(403, rpcError(-32000, "cross-origin request refused"));
-    const auth = String(req.headers.authorization ?? "");
-    const caller = await loadToken(db, /^Bearer\s+(\S+)$/i.exec(auth)?.[1]);
+    const caller = await callerOfRequest(db, req.headers);
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
-    if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (the CF-Access-Client-Id and CF-Access-Client-Secret headers); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
     // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
     if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, caller.taskRunner
@@ -996,10 +996,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const db = rdb;
     /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
     const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
-      const caller = await loadToken(db, bearer);
+      const caller = await callerOfRequest(db, req.headers);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
-        else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
+        else reply(401, { error: "a valid Task Runner credential is required; add a Task Runner on the dashboard's Connect page and log in with autocraft login --stdin" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
       if (caller.kind === "runner" || isRestricted(caller)) return caller;

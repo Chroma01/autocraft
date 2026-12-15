@@ -2035,7 +2035,8 @@ async function createTokenTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (env.credential !== "connector") throw new HttpError(403, "a Task Runner credential makes no tokens: use an MCP Connector token or the dashboard's Connect page");
   if (a.answer && !env.canAnswer) throw new HttpError(403, "only a credential that sends commands makes a token that sends commands; make it on the dashboard's Connect page");
   const r = await tokenApi.create(env.db, reqOf(await env.user(true), { method: "POST", json: { ...(a.label !== undefined && { label: a.label }), answer: a.answer === true } }), env.token);
-  return { text: `Made token ${r.id}. It is shown this once; give it to your user and do not repeat it:\n${r.token}\n\n${tokensText(r)}` };
+  const shown = r.service ? `CF-Access-Client-Id: ${r.service.clientId}\nCF-Access-Client-Secret: ${r.service.clientSecret}\n(send both as HTTP headers to /mcp)` : r.token;
+  return { text: `Made token ${r.id}. It is shown this once; give it to your user and do not repeat it:\n${shown}\n\n${tokensText(r)}` };
 }
 
 /** revoke_token: POST /api/mcp/tokens/revoke. */

@@ -111,7 +111,7 @@ function Start() {
       <p>{t("AutoCraft reviews, fixes, implements and merges issues and pull requests. It classifies everything new on its own. It does more only when a maintainer sends a command, except small and medium bug fixes, which it handles itself.")}</p>
       <Part title={t("Connect a Task Runner")}>
         <p>
-          {t("Model work runs on Task Runners: maintainers' own machines, on their own subscription. Run")} <Code>autocraft setup</Code> {t("on yours, then pick what it takes under My settings on the")}{" "}
+          {t("Model work runs on Task Runners: maintainers' own machines, on their own subscription. Run")} <Code>autocraft setup</Code> {t("on yours, add it with Add Task Runner and run the login command that shows, then pick what it takes under My settings on the")}{" "}
           <Link to="/connect" className="rounded text-accent-ink underline underline-offset-2">
             {t("Connect page")}
           </Link>

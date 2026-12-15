@@ -3,9 +3,13 @@
 // credential: the runner makes it itself and a signed-in user approves its device login (src/remote/device-login.ts);
 // it claims model calls on /api/remote/*, and with Agent access (can_agent) it also uses /mcp like a connector. Only hashes are stored, and a credential counts only while its login is on
 // the access list: the role is read from the list on every call, so a role change applies at once.
+// With Cloudflare Access configured (src/dash/server/cf-access.ts) a new credential is a Cloudflare service token (client id and
+// secret) that Access checks before AutoCraft does; its row's token_hash is sha256 of the client id. The older bearer tokens are
+// still read until every agent has moved to one.
 import type { Role } from "../types.ts";
 import { randomToken, sha256hex } from "../server/crypto.ts";
 import { HttpError } from "../server/util.ts";
+import { cfAccessConfig, deleteServiceToken, listServiceTokens, mintServiceToken, refreshServiceToken, serviceClientOf, type CfAccessConfig } from "../server/cf-access.ts";
 import type { Db } from "../../db/index.ts";
 import * as access from "../../data/access/index.ts";
 import * as runners from "../../data/runners/index.ts";
@@ -71,12 +75,13 @@ export type Scopes = { agent: boolean; answer: boolean };
 /** The token that makes another: its id and expiry cap the new token's. */
 export type TokenParent = { id: number; expiresAt: string };
 
-async function insert(db: Db, login: string, hash: string, label: string | null, kind: TokenKind, scopes: Scopes, machine: string | null, helperVersion: string | null = null, parent: TokenParent | null = null): Promise<McpTokenRow> {
-  const ttl = kind === "runner" ? RUNNER_TOKEN_TTL : scopes.answer ? MCP_ANSWER_TOKEN_TTL : MCP_TOKEN_TTL;
-  // A token made by another token never outlives it.
-  const ends = Math.min(Date.now() + ttl, parent ? Date.parse(parent.expiresAt) : Infinity);
+/** When a new credential of `kind` ends: its lifetime, never past the token that made it. */
+const endsAt = (kind: TokenKind, scopes: Scopes, parent: TokenParent | null): number =>
+  Math.min(Date.now() + (kind === "runner" ? RUNNER_TOKEN_TTL : scopes.answer ? MCP_ANSWER_TOKEN_TTL : MCP_TOKEN_TTL), parent ? Date.parse(parent.expiresAt) : Infinity);
+
+async function insert(db: Db, login: string, hash: string, label: string | null, kind: TokenKind, scopes: Scopes, machine: string | null, helperVersion: string | null = null, parent: TokenParent | null = null, cfTokenId: string | null = null, ends = endsAt(kind, scopes, parent)): Promise<McpTokenRow> {
   const row = await db.write(async () => {
-    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent }, expiresAt: new Date(ends).toISOString(), parentId: parent?.id ?? null, taskRunner: kind === "runner" });
+    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent }, expiresAt: new Date(ends).toISOString(), parentId: parent?.id ?? null, taskRunner: kind === "runner", cfTokenId });
     // The helper row carries the machine the device login reported, so it is known before the first status report.
     if (added && machine) await runners.addHelper(db, { tokenId: Number(added.id), login, machine: JSON.parse(machine) as runners.Machine, helperVersion });
     return added;
@@ -90,10 +95,38 @@ async function insert(db: Db, login: string, hash: string, label: string | null,
  * a runner credential made here (server CLI, tests, benchmarks) skips the device login. The caller checks who may make an
  * answering credential. `canAgent` applies to runners only.
  */
-export async function createToken(db: Db, login: string, rawLabel: unknown, opts: { kind?: TokenKind; canAnswer?: boolean; canAgent?: boolean; parent?: TokenParent } = {}): Promise<{ token: string; row: McpTokenRow }> {
+/** A Cloudflare service token's pair, as the agent sends it (CF-Access-Client-Id, CF-Access-Client-Secret). */
+export type ServiceCredential = { clientId: string; clientSecret: string };
+
+/**
+ * A new credential. `token` is what its user is given: the older bearer token, or with Cloudflare Access configured the service
+ * token's client id and secret separated by a space (what `autocraft login --stdin` reads); `service` is then that pair.
+ */
+export type NewCredential = { row: McpTokenRow; token: string; service?: ServiceCredential };
+
+/**
+ * A new credential for `login`; the secret is returned once and never stored. Connectors are made on the Connect page, Task
+ * Runners on the Connect page, in Discord or by the server CLI. The caller checks who may make an answering credential.
+ * `canAgent` applies to runners only. With Cloudflare Access configured the credential is a service token that lasts as long.
+ */
+export async function createToken(db: Db, login: string, rawLabel: unknown, opts: { kind?: TokenKind; canAnswer?: boolean; canAgent?: boolean; parent?: TokenParent } = {}, cf: CfAccessConfig | null = cfAccessConfig()): Promise<NewCredential> {
   const kind = opts.kind ?? "connector";
-  const token = `${kind === "runner" ? RUNNER_TOKEN_PREFIX : MCP_TOKEN_PREFIX}${randomToken(32)}`;
-  return { token, row: await insert(db, login, sha256hex(token), cleanLabel(rawLabel), kind, { agent: opts.canAgent === true, answer: opts.canAnswer === true }, null, null, opts.parent ?? null) };
+  const label = cleanLabel(rawLabel);
+  const scopes = { agent: opts.canAgent === true, answer: opts.canAnswer === true };
+  const parent = opts.parent ?? null;
+  if (!cf) {
+    const token = `${kind === "runner" ? RUNNER_TOKEN_PREFIX : MCP_TOKEN_PREFIX}${randomToken(32)}`;
+    return { token, row: await insert(db, login, sha256hex(token), label, kind, scopes, null, null, parent) };
+  }
+  const ends = endsAt(kind, scopes, parent);
+  const minted = await mintServiceToken(cf, `${kind}:${login}${label ? `:${label}` : ""}`, ends - Date.now());
+  try {
+    const row = await insert(db, login, sha256hex(minted.clientId), label, kind, scopes, null, null, parent, minted.id, ends);
+    return { token: `${minted.clientId} ${minted.clientSecret}`, service: { clientId: minted.clientId, clientSecret: minted.clientSecret }, row };
+  } catch (e) {
+    await deleteServiceToken(cf, minted.id).catch(() => {});
+    throw e;
+  }
 }
 
 /** The runner credential a device login approved: the runner holds the value, only `hash` arrives here. `machine` is its JSON. */
@@ -151,8 +184,26 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
   if (!token || token.length > 200) return null;
   const prefix = token.startsWith(RUNNER_TOKEN_PREFIX) ? "runner" : token.startsWith(MCP_TOKEN_PREFIX) ? "connector" : null;
   if (!prefix) return null;
-  const hash = sha256hex(token);
-  if (prefix === "runner") {
+  return await callerOfHash(db, sha256hex(token), prefix);
+}
+
+/**
+ * The caller of a request: the service token Access checked (its Cf-Access-Jwt-Assertion), else the older bearer token. A
+ * request with an Access JWT that does not check out is refused, whatever bearer it also sends.
+ */
+export async function callerOfRequest(db: Db, headers: { "cf-access-jwt-assertion"?: string | string[]; authorization?: string | string[] }, cf: CfAccessConfig | null = cfAccessConfig()): Promise<McpCaller | RestrictedCaller | null> {
+  const one = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
+  const jwt = one(headers["cf-access-jwt-assertion"]);
+  if (cf && jwt) {
+    const clientId = await serviceClientOf(cf, jwt).catch(() => null);
+    return clientId ? await callerOfHash(db, sha256hex(clientId), null) : null;
+  }
+  return await loadToken(db, /^Bearer\s+(\S+)$/i.exec(one(headers.authorization) ?? "")?.[1]);
+}
+
+/** The caller of a credential's hash; `prefix` is the bearer token's kind (null for a service token, whose row says it). */
+async function callerOfHash(db: Db, hash: string, prefix: TokenKind | null): Promise<McpCaller | RestrictedCaller | null> {
+  if (prefix !== "connector") {
     const restricted = await access.loadRestrictedCaller(db, hash);
     if (restricted) return { kind: "restricted", tokenId: restricted.id, login: restricted.login, discordUser: restricted.discordUser, expiresAt: restricted.expiresAt };
   }
@@ -160,6 +211,8 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
+  // A service token's row is found by its client id alone; one that is not ours (no cf_token_id) is no credential.
+  if (prefix === null && !row.cf_token_id) return null;
   return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, taskRunner: row.kind === "runner" && runners.taskRunnerOf(row), expiresAt: row.expires_at };
 }
 
@@ -169,4 +222,33 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
  */
 export async function pruneTokens(db: Db): Promise<string[]> {
   return await access.pruneTokens(db, Date.now());
+}
+
+/** A service token is deleted only this long after it was made, so the sweep never takes one whose row is being written. */
+const SWEEP_GRACE_MS = 15 * 60_000;
+/** A Task Runner's service token is refreshed once it has less than this left and its credential lives longer. */
+const REFRESH_WITHIN_MS = 30 * DAY;
+
+/**
+ * Brings Cloudflare's service tokens in line with the credentials (hourly, with pruneTokens): deletes the ones AutoCraft made
+ * whose credential is gone (revoked, removed with its login, expired), and refreshes a Task Runner's whose credential has outlived
+ * it (a runner's expiry moves on with use). A revoked credential is refused at once anyway: its row is gone.
+ */
+export async function syncServiceTokens(db: Db, cf: CfAccessConfig | null = cfAccessConfig(), nowMs = Date.now()): Promise<{ deleted: number; refreshed: number }> {
+  if (!cf) return { deleted: 0, refreshed: 0 };
+  const live = new Map((await access.listServiceTokenRows(db)).map((r) => [r.cfTokenId, Date.parse(r.expiresAt)]));
+  let deleted = 0, refreshed = 0;
+  for (const t of await listServiceTokens(cf)) {
+    const ends = live.get(t.id);
+    const cfEnds = t.expiresAt ? Date.parse(t.expiresAt) : Infinity;
+    if (ends === undefined) {
+      if (t.createdAt && nowMs - Date.parse(t.createdAt) < SWEEP_GRACE_MS) continue;
+      await deleteServiceToken(cf, t.id);
+      deleted++;
+    } else if (cfEnds < ends && cfEnds - nowMs < REFRESH_WITHIN_MS) {
+      await refreshServiceToken(cf, t.id);
+      refreshed++;
+    }
+  }
+  return { deleted, refreshed };
 }

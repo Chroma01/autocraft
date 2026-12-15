@@ -10,7 +10,8 @@
 //
 //   autocraft login <server-url> [--label X] [--no-wait] [--answer] [--no-agent] [--runner]  makes a credential and has it approved on the dashboard
 //   autocraft login --wait                 waits for the approval of a login started with --no-wait (at most 9 minutes)
-//   autocraft login <server-url> --stdin   stores a Task Runner credential given on stdin
+//   autocraft login <server-url> --stdin   stores a Task Runner credential given on stdin: the "<client id> <client secret>" pair
+//                                          the Connect page shows (a Cloudflare Access service token), or an older acrun_/acmcp_ token
 //   autocraft harness claude [--keychain]  a `claude setup-token` token on stdin, or (macOS) Claude Code's own login from the Keychain
 //   autocraft harness claude --config-dir [<dir>]  the login of a Claude config directory, read at each call (Linux)
 //   autocraft harness codex [--device-auth]  logs Codex in to the runner's own CODEX_HOME
@@ -773,7 +774,7 @@ export async function probeMcp(server, name, secret, timeoutMs = MCP_CHECK_MS, s
   /** @type {Response} */
   let res;
   try {
-    res = await fetch(`${server}${ROUTES.mcp}/${name}`, { method: "POST", body, signal, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" } });
+    res = await fetch(`${server}${ROUTES.mcp}/${name}`, { method: "POST", body, signal, headers: { ...accessHeaders(server), Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" } });
   } catch (e) {
     if (timeout.aborted) return { text: `no answer within ${Math.round(timeoutMs / 1000)} s`, status: null, gone: false, final: false, waitMs: null };
     if (stop?.aborted) return { text: "the check was stopped", status: null, gone: false, final: false, waitMs: null };
@@ -1193,6 +1194,46 @@ function serveFileTools(mounts) {
       const a = server.address();
       const port = a && typeof a === "object" ? a.port : 0;
       resolve({ url: `http://127.0.0.1:${port}/mcp`, token, close: () => server.close() });
+    });
+  });
+}
+
+/**
+ * A loopback proxy for one run's MCP servers when the runner's credential is a Cloudflare Access service token: the sandbox
+ * calls it (bwrap shares the network namespace, the macOS profile allows outbound) with the lease secret as bearer, and it
+ * forwards each request to `server`'s route of that MCP server with the Access headers added, streaming the reply back. It
+ * takes only the run's own lease secret and only the routes of the run's servers, so it reaches nothing else with the token.
+ * @param {string} server @param {string} secret the lease secret @param {string[]} names @param {Record<string, string>} access
+ * @returns {Promise<{ base: string, close: () => void }>}
+ */
+export function serveMcpProxy(server, secret, names, access) {
+  const want = Buffer.from(`Bearer ${secret}`);
+  const routes = new Set(names.map((n) => `${ROUTES.mcp}/${n}`));
+  const passed = ["content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
+  const returned = ["content-type", "mcp-session-id", "retry-after", "cache-control"];
+  /** @param {import("node:http").IncomingMessage} req @param {import("node:http").ServerResponse} res */
+  const forward = async (req, res) => {
+    const auth = Buffer.from(req.headers.authorization ?? "");
+    if (auth.length !== want.length || !timingSafeEqual(auth, want)) { res.writeHead(401).end(); return; }
+    if (!routes.has(req.url ?? "")) { res.writeHead(404).end(); return; }
+    const ac = new AbortController();
+    res.on("close", () => ac.abort());
+    const headers = { ...Object.fromEntries(passed.flatMap((h) => { const v = req.headers[h]; return typeof v === "string" ? [[h, v]] : []; })), Authorization: `Bearer ${secret}`, ...access };
+    const body = req.method === "GET" || req.method === "HEAD" ? {} : { body: /** @type {any} */ (Readable.toWeb(req)), duplex: "half" };
+    /** @type {Response} */
+    let up;
+    try { up = await fetch(`${server}${req.url}`, { method: req.method, headers, ...body, redirect: "manual", signal: ac.signal }); }
+    catch (e) { if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" }).end(`autocraft proxy: ${msg(e)}`); return; }
+    res.writeHead(up.status, Object.fromEntries(returned.flatMap((h) => { const v = up.headers.get(h); return v ? [[h, v]] : []; })));
+    if (!up.body) { res.end(); return; }
+    await pipeline(Readable.fromWeb(/** @type {any} */ (up.body)), res);
+  };
+  const proxy = createServer((req, res) => { forward(req, res).catch(() => res.destroy()); });
+  return new Promise((resolve, reject) => {
+    proxy.on("error", reject);
+    proxy.listen(0, "127.0.0.1", () => {
+      const a = proxy.address();
+      resolve({ base: `http://127.0.0.1:${a && typeof a === "object" ? a.port : 0}`, close: () => { proxy.close(); proxy.closeAllConnections(); } });
     });
   });
 }
@@ -2115,7 +2156,9 @@ const saveConfig = (c) => writePrivate(join(configDir(), "config.json"), c);
  * approved credential; `pending` a login waiting for its approval (`autocraft login`), which replaces it once approved.
  * @typedef {object} Credentials
  * @property {string} [server]
- * @property {string} [credential]
+ * @property {string} [credential]  an older bearer token (acrun_/acmcp_)
+ * @property {string} [clientId]  a Cloudflare Access service token, sent as CF-Access-Client-Id and CF-Access-Client-Secret
+ * @property {string} [clientSecret]
  * @property {"approved"} [state]
  * @property {number} [id]
  * @property {string} [login]
@@ -2129,8 +2172,29 @@ const credentialsFile = () => join(configDir(), "credentials.json");
 const loadCredentials = () => readJson(credentialsFile()) ?? {};
 /** @param {Credentials} c */
 const saveCredentials = (c) => writePrivate(credentialsFile(), c);
-/** The bearer of the agent-token routes: the approved credential, else the agent token of a 1.2.0 config. @param {Config} cfg */
-const credentialOf = (cfg) => { const c = loadCredentials(); return (c.state === "approved" && c.credential) || cfg.agentToken || null; };
+/**
+ * The credential of the agent-token routes: the approved one, else the agent token of a 1.2.0 config. A service token is
+ * "<client id> <client secret>", which credentialHeaders sends as Access headers. @param {Config} cfg
+ */
+const credentialOf = (cfg) => {
+  const c = loadCredentials();
+  if (c.state === "approved" && c.clientId && c.clientSecret) return `${c.clientId} ${c.clientSecret}`;
+  return (c.state === "approved" && c.credential) || cfg.agentToken || null;
+};
+/** The headers of a credential: a service token pair as Cloudflare Access headers, an older token as bearer. @param {string} credential @returns {Record<string, string>} */
+export const credentialHeaders = (credential) => {
+  const [id, secret] = credential.split(" ");
+  return secret ? { "CF-Access-Client-Id": /** @type {string} */ (id), "CF-Access-Client-Secret": secret } : { Authorization: `Bearer ${credential}` };
+};
+/**
+ * The Access headers every request to `server` carries, lease routes and the sandbox's MCP proxy included, when the
+ * runner's credential for it is a service token (Access lets nothing through without them); none otherwise.
+ * @param {string} server @returns {Record<string, string>}
+ */
+export const accessHeaders = (server) => {
+  const c = loadCredentials();
+  return c.state === "approved" && c.server === server && c.clientId && c.clientSecret ? credentialHeaders(`${c.clientId} ${c.clientSecret}`) : {};
+};
 
 /** `slot` and `root`: the macOS slot the claim named. @typedef {{ secret: string, title: string, requiredHelper: string, server: string, claimedAt: number, slot?: number, root?: string }} LeaseRecord */
 /** @param {number | string} id */
@@ -2163,7 +2227,7 @@ function writeStatus(id, s) {
 function secretKeys() {
   const cfg = loadConfig();
   const creds = loadCredentials();
-  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.pending?.credential, cfg.claudeToken, ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
+  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.clientSecret, creds.pending?.credential, cfg.claudeToken, ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
 }
 /** `s` with every key replaced. @param {string} s @param {string[]} keys */
 const redactWith = (s, keys) => keys.reduce((out, k) => (out.includes(k) ? out.split(k).join("[redacted]") : out), s);
@@ -2374,7 +2438,7 @@ export function envelope(body) {
 }
 
 /**
- * One request; `body` makes it a POST, a null `bearer` sends no credential. Throws Gone on 410, ProxyBlocked on an HTML 4xx,
+ * One request; `body` makes it a POST, a null `bearer` sends no credential (the Access headers of a service token still go). Throws Gone on 410, ProxyBlocked on an HTML 4xx,
  * HttpError on any other non-2xx. A claim or status reply tells whether later bodies to `server` go as an Envelope.
  * @param {string} server @param {string} route @param {string | null} bearer @param {unknown} [body] @param {{ signal?: AbortSignal, timeoutMs?: number }} [o]
  * @returns {Promise<any>}
@@ -2383,7 +2447,7 @@ export async function api(server, route, bearer, body, o = {}) {
   const timeout = AbortSignal.timeout(o.timeoutMs ?? 60_000);
   const res = await fetch(`${server}${route}`, {
     method: body === undefined ? "GET" : "POST",
-    headers: { ...(bearer !== null && { Authorization: `Bearer ${bearer}` }), ...(body !== undefined && { "Content-Type": "application/json" }) },
+    headers: { ...accessHeaders(server), ...(bearer !== null && credentialHeaders(bearer)), ...(body !== undefined && { "Content-Type": "application/json" }) },
     ...(body !== undefined && { body: JSON.stringify(envelopeServers.has(server) ? envelope(body) : body) }),
     signal: o.signal ? AbortSignal.any([o.signal, timeout]) : timeout,
   });
@@ -3046,7 +3110,7 @@ const errorField = () => (lastError ? { lastError: { text: lastError.text, at: l
  * sends it again after that.
  * @param {string} server @param {string} route @param {string} bearer @param {unknown} body
  */
-const apiRetrying = (server, route, bearer, body) => withRetry(() => api(server, route, bearer, body), { tries: 4, deadline: Date.now() + 60_000, baseMs: 2000 });
+const apiRetrying = (server, route, bearer, body) => withRetry(() => api(server, route, bearer, body), { tries: 4, deadline: Date.now() + 60_000, baseMs: scaled(2000) });
 
 /**
  * Reports a status to the server when it differs from the last one sent, or the last report is STATUS_EVERY_MS old; keeps
@@ -3304,7 +3368,7 @@ async function tarballTree(server, secret, m, signal) {
   const route = `${ROUTES.tarball}?repo=${encodeURIComponent(m.repo)}&sha=${m.sha}`;
   return withRetry(() => cachedTree(tree, async (tmp) => {
     const timeout = AbortSignal.timeout(10 * 60_000);
-    const res = await fetch(`${server}${route}`, { headers: { Authorization: `Bearer ${secret}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    const res = await fetch(`${server}${route}`, { headers: { ...accessHeaders(server), Authorization: `Bearer ${secret}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (res.status === 410) throw new Gone("the lease is gone");
     if (!res.ok || !res.body) throw new HttpError(`tarball ${m.repo}`, res.status, res.ok ? "no body" : await res.text().catch(() => ""), retryAfterMs(res.headers.get("retry-after")));
     const body = /** @type {any} */ (res.body);
@@ -3658,6 +3722,22 @@ async function runLease(cfg, id, opt = {}) {
  * @returns {Promise<{ giveBack: string, noStrike?: boolean, setup?: boolean } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[] }>}
  */
 async function execute(b, x) {
+  const mcp = await runMcp(x.lease?.server ?? "", x.lease?.secret ?? "", x.lease ? b.mcpServers : []);
+  try { return await executeIn(b, x, mcp.base); } finally { mcp.close(); }
+}
+
+/**
+ * Where a run's sandbox reaches its MCP servers: the server itself with an older bearer credential; with a service token the
+ * helper's loopback proxy (serveMcpProxy), so the token's secret never enters the sandbox.
+ * @param {string} server @param {string} secret the lease secret @param {string[]} names @returns {Promise<{ base: string, close: () => void }>}
+ */
+export async function runMcp(server, secret, names) {
+  const access = names.length ? accessHeaders(server) : {};
+  return Object.keys(access).length ? await serveMcpProxy(server, secret, names, access) : { base: server, close: () => {} };
+}
+
+/** execute, with the sandbox's MCP servers at `mcpBase` (runMcp). @param {TaskBundle} b @param {Parameters<typeof execute>[1]} x @param {string} mcpBase */
+async function executeIn(b, x, mcpBase) {
   const { adapter } = x;
   const server = x.lease?.server ?? "", secret = x.lease?.secret ?? "";
   let mounts;
@@ -3666,7 +3746,7 @@ async function execute(b, x) {
     return { giveBack: `setting up the files failed: ${msg(e)}`, setup: true };
   }
   for (const n of b.mcpServers) if (!NAME.test(n)) return { fail: `bad MCP server name ${n}` };
-  const mcp = b.mcpServers.length ? JSON.stringify(mcpConfig(server, b.mcpServers, secret)) : "";
+  const mcp = b.mcpServers.length ? JSON.stringify(mcpConfig(mcpBase, b.mcpServers, secret)) : "";
   // Session store: a follow-up continues its parent's; a call whose arguments keep the session gets a new one.
   /** @type {string | undefined} */
   let sessionDir;
@@ -3710,7 +3790,7 @@ async function execute(b, x) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
       return { giveBack: late, noStrike: true };
     }
-    const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, sessionDir, resumeId, lease: { server, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
+    const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, sessionDir, resumeId, lease: { server: mcpBase, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
     const capMs = capOf(b) * 1000;
     // The cap counts from the first start (the first `running` heartbeat, here and on the server); a second start gets what is left.
     let firstStart = 0;
@@ -4169,6 +4249,14 @@ export const credentialHash = (c) => createHash("sha256").update(c).digest("hex"
 const loginMissing = (server) => new Error(`${server} does not offer Task Runner logins yet (its AutoCraft is older): store a credential from its Connect page with \`autocraft login ${server} --stdin\``);
 
 /**
+ * The error of a device login that Cloudflare Access answered instead of AutoCraft (a login page, a redirect to one, a refusal):
+ * runners there log in with a service token from the Connect page. @param {unknown} e @param {string} server
+ */
+const accessBlockedLogin = (e, server) => (e instanceof ProxyBlocked || e instanceof SyntaxError
+  ? new Error(`${server} is behind Cloudflare Access, which answered this login instead of AutoCraft: add a Task Runner on the dashboard's Connect page and pipe the credential it shows into \`autocraft login ${server} --stdin\``)
+  : e);
+
+/**
  * `login <server-url> [--label X] [--no-wait] [--runner]`: makes a credential, keeps it, and asks the server to have it approved,
  * as a CLI login, or with --runner (what `setup` runs) as a Task Runner;
  * `login --wait`: waits for that approval; `login <server-url> --stdin`: stores a credential given on stdin.
@@ -4190,9 +4278,7 @@ async function cmdLogin(argv) {
   if (!url) throw new Error(usage);
   const server = serverUrl(url);
   if (flags.has("--stdin")) {
-    const credential = await readSecret("Credential: ");
-    if (!credential || /\s/.test(credential)) throw new Error("no credential on stdin");
-    approve({ server, credential, label: label ?? "" });
+    approve({ server, ...parseCredential(await readSecret("Credential: ")), label: label ?? "" });
     console.log(`logged in to ${server}`);
     return 0;
   }
@@ -4206,11 +4292,11 @@ async function cmdLogin(argv) {
   const body = { credentialHash: credentialHash(p.credential), label: name, machine: machine(), helperVersion: HELPER_VERSION, scopes: { agent: !flags.has("--no-agent"), answer: flags.has("--answer") }, ...(runner && { runner: true }) };
   /** @type {LoginStartReply} */
   let r;
-  try { r = await withRetry(() => api(server, ROUTES.loginStart, null, body), { tries: 4, deadline: Date.now() + 60_000, baseMs: 2000 }); }
+  try { r = await withRetry(() => api(server, ROUTES.loginStart, null, body), { tries: 4, deadline: Date.now() + 60_000, baseMs: scaled(2000) }); }
   catch (e) {
     const { pending: _p, ...rest } = loadCredentials();
     saveCredentials(rest);
-    throw e instanceof HttpError && e.status === 404 ? loginMissing(server) : e;
+    throw e instanceof HttpError && e.status === 404 ? loginMissing(server) : accessBlockedLogin(e, server);
   }
   Object.assign(p, { userCode: r.userCode, verifyUrl: r.verifyUrl, interval: r.interval, expiresAt: Date.now() + r.expiresIn * 1000 });
   saveCredentials({ ...loadCredentials(), pending: p });
@@ -4222,10 +4308,25 @@ async function cmdLogin(argv) {
   return awaitApproval(p, p.expiresAt ?? Date.now() + WAIT_MS);
 }
 
-/** Stores `p` as the approved credential, and its server as the config's. @param {{ server: string, credential: string, label: string, runner?: boolean }} p */
+/**
+ * A credential pasted to `login --stdin`: "<client id> <client secret>" (a Cloudflare Access service token, as the Connect page
+ * shows it) or one older bearer token. @param {string} text @returns {{ credential: string } | { clientId: string, clientSecret: string }}
+ */
+export function parseCredential(text) {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 1) return { credential: /** @type {string} */ (words[0]) };
+  if (words.length === 2) return { clientId: /** @type {string} */ (words[0]), clientSecret: /** @type {string} */ (words[1]) };
+  throw new Error(words.length ? "the credential on stdin is neither one token nor a client id and secret" : "no credential on stdin");
+}
+
+/**
+ * Stores `p` as the approved credential, and its server as the config's.
+ * @param {{ server: string, label: string, runner?: boolean } & ({ credential: string } | { clientId: string, clientSecret: string })} p
+ */
 function approve(p) {
   const { pending: _p, ...rest } = loadCredentials();
-  saveCredentials({ ...(rest.server === p.server && { id: rest.id, login: rest.login }), server: p.server, credential: p.credential, label: p.label, ...(p.runner && { runner: true }), state: "approved" });
+  const secret = "credential" in p ? { credential: p.credential } : { clientId: p.clientId, clientSecret: p.clientSecret };
+  saveCredentials({ ...(rest.server === p.server && { id: rest.id, login: rest.login }), server: p.server, ...secret, label: p.label, ...(p.runner && { runner: true }), state: "approved" });
   const { agentToken: _a, ...cfg } = loadConfig();
   saveConfig({ ...cfg, server: p.server });
 }
@@ -5036,12 +5137,12 @@ async function cmdDoctor() {
     /** @type {string | null} */
     let updated = null;
     try {
-      let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", headers: accessHeaders(cfg.server), signal: AbortSignal.timeout(15_000) });
       let path = res.ok && !isHtml(res) ? ROUTES.helperMcp : undefined;
       // The paths downloadHelper tries, in its order.
       for (const p of [ROUTES.helper, ROUTES.legacyHelper]) {
         if (path) break;
-        res = await fetch(`${cfg.server}${p}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+        res = await fetch(`${cfg.server}${p}`, { method: "HEAD", headers: accessHeaders(cfg.server), signal: AbortSignal.timeout(15_000) });
         if (res.ok && !isHtml(res)) path = p;
       }
       check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
@@ -5362,7 +5463,7 @@ async function cmdMcp(argv) {
     try {
       // Retried until the server answers with a status that is not transient; a reply's body, once read, is not.
       const res = await withRetry(async () => {
-        const res = await fetch(url, { method: "POST", body: line, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(session && { "Mcp-Session-Id": session }), ...(version && { "MCP-Protocol-Version": version }) } });
+        const res = await fetch(url, { method: "POST", body: line, headers: { ...accessHeaders(server), Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(session && { "Mcp-Session-Id": session }), ...(version && { "MCP-Protocol-Version": version }) } });
         if (res.status === 410) throw new Gone("the lease is gone");
         if (!res.ok && res.status !== 202) throw new HttpError(`${ROUTES.mcp}/${name}`, res.status, await res.text().catch(() => ""), retryAfterMs(res.headers.get("retry-after")));
         return res;
@@ -6033,7 +6134,7 @@ export function mcpClient(server, credential) {
     const res = await fetch(`${server}/mcp`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${credential}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json",
+        ...credentialHeaders(credential), Accept: "application/json, text/event-stream", "Content-Type": "application/json",
         ...(session && { "Mcp-Session-Id": session, "MCP-Protocol-Version": MCP_PROTOCOL }),
       },
       body: JSON.stringify({ jsonrpc: "2.0", ...(id !== undefined && { id }), method, ...(params !== undefined && { params }) }),
@@ -6431,7 +6532,7 @@ function cmdLogs(argv) {
 const LOCAL_SETUP = [
   { topic: "runner", path: ["login"], line: "login <url> [--label X] [--answer] [--no-agent] [--runner] [--no-wait]", summary: "make a CLI login and wait for its approval on the dashboard; --answer also lets it send commands; --no-agent asks for no Agent access; --runner makes it a Task Runner (setup does this)", example: "autocraft login https://autocraft.example --answer" },
   { topic: "runner", path: ["login"], line: "login --wait", summary: "wait for a login started with --no-wait (at most 9 minutes)" },
-  { topic: "runner", path: ["login"], line: "login <url> --stdin", summary: "store a credential read from stdin" },
+  { topic: "runner", path: ["login"], line: "login <url> --stdin", summary: "store a credential read from stdin: the client id and secret a Task Runner on the Connect page shows, or an older single token" },
   { topic: "runner", path: ["harness"], line: "harness claude [--keychain]", summary: "store a `claude setup-token` token from stdin; --keychain: Claude Code's login (macOS)" },
   { topic: "runner", path: ["harness"], line: "harness claude --config-dir [<dir>]", summary: "use a Claude config directory's login (default ~/.claude; Linux)" },
   { topic: "runner", path: ["harness"], line: "harness codex [--device-auth]", summary: "log Codex in to the runner's own CODEX_HOME (not your ~/.codex)" },
@@ -6759,7 +6860,7 @@ async function downloadHelper(server) {
   let from = "";
   for (const path of [ROUTES.helperMcp, ROUTES.helper, ROUTES.legacyHelper]) {
     let r;
-    try { r = await fetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
+    try { r = await fetch(`${server}${path}`, { headers: accessHeaders(server), signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
     if (r.ok && isHtml(r)) { html = true; continue; }
     if (r.ok) { res = r; from = path; break; }
     res ??= r;

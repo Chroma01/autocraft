@@ -1,7 +1,7 @@
 // Wire types for the dashboard API. They mirror the server's tables
 // (docs/dashboard-spec.md, Data) in camelCase.
 
-import type { UserSettings, UserSettingsReply } from "../../../src/remote/protocol.ts";
+import type { RunnersReply, UserSettings, UserSettingsReply } from "../../../src/remote/protocol.ts";
 import type { DiffLine } from "../../../src/prompts/diff.ts";
 export type RepoName = string;
 
@@ -1355,7 +1355,13 @@ export type McpToken = { id: number; label: string | null; /** `connector`: the 
 /** The user's live tokens, the most they may hold, and the server's MCP path (on the dashboard's own origin). */
 export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean };
 /** After making a token: the list, the new token's id, and its value, shown this once. */
-export type McpTokenCreated = McpTokens & { id: number; token: string };
+/**
+ * A token just made, shown once: `service` (a Cloudflare Access service token the agent sends as the CF-Access-Client-Id and
+ * CF-Access-Client-Secret headers) where the server is behind Access, else the older bearer `token`.
+ */
+export type McpTokenCreated = McpTokens & { id: number; token: string; service?: { clientId: string; clientSecret: string } };
+/** A Task Runner just added, shown once: `token` is what `autocraft login --stdin` reads (`service` as for a token). */
+export type RunnerAdded = RunnersReply & Pick<McpTokenCreated, "id" | "token" | "service">;
 
 /** The signed-in user's own settings, and their user-local helpers as the server last saw them (src/remote/protocol.ts). */
 export type { HelperInfo as RemoteHelper, Readiness as HelperReadiness, UsageWindow, Machine, RunnerInfo, RunnersReply, PendingRunnerLogin, LoginScopes } from "../../../src/remote/protocol.ts";

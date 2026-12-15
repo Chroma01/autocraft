@@ -1,0 +1,115 @@
+// Agent credentials as Cloudflare Access service tokens (src/dash/server/cf-access.ts): a credential is a service token that
+// lasts as long, a request counts only with an Access JWT our team signed for our application, and the hourly sweep deletes the
+// service tokens of credentials that are gone and refreshes a Task Runner's that its credential outlives.
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { addLogin } from "../src/access.ts";
+import { callerOfRequest, createToken, revokeToken, syncServiceTokens } from "../src/dash/mcp/tokens.ts";
+import { serviceClientOf, setAccessKeysForTest, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { SCRATCH } from "./scratch.ts";
+
+mkdirSync(SCRATCH, { recursive: true });
+const dir = mkdtempSync(join(SCRATCH, "cf-access-"));
+const db = await connectDb(join(dir, "t.db"));
+await addLogin(db, "cli", "mia", "maintainer", null);
+const tokenFile = join(dir, "cf-token");
+writeFileSync(tokenFile, "api-token\n");
+chmodSync(tokenFile, 0o600);
+const cf: CfAccessConfig = { account: "acct", tokenFile, team: "team.example.com", aud: ["aud-mcp", "aud-remote"] };
+
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+setAccessKeysForTest(new Map<string, KeyObject>([["k1", publicKey]]));
+after(() => setAccessKeysForTest(null));
+
+const b64 = (o: unknown): string => Buffer.from(JSON.stringify(o)).toString("base64url");
+function jwt(claims: Record<string, unknown>, key: KeyObject = privateKey, kid = "k1"): string {
+  const now = Math.floor(Date.now() / 1000);
+  const body = `${b64({ alg: "RS256", kid })}.${b64({ iss: `https://${cf.team}`, aud: ["aud-mcp"], exp: now + 300, iat: now, ...claims })}`;
+  return `${body}.${sign("RSA-SHA256", Buffer.from(body), key).toString("base64url")}`;
+}
+
+// A fake Cloudflare service token API.
+type Fake = { id: string; client_id: string; client_secret: string; name: string; created_at: string; expires_at: string };
+const tokens = new Map<string, Fake>();
+const calls: string[] = [];
+let n = 0;
+const realFetch = globalThis.fetch;
+globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+  const url = new URL(String(input));
+  if (url.hostname !== "api.cloudflare.com") return realFetch(input, init);
+  assert.equal(new Headers(init?.headers).get("authorization"), "Bearer api-token");
+  const method = init?.method ?? "GET";
+  const id = /service_tokens\/([^/]+)/.exec(url.pathname)?.[1];
+  calls.push(`${method} ${id ?? ""}${url.pathname.endsWith("/refresh") ? " refresh" : ""}`);
+  const ok = (result: unknown) => new Response(JSON.stringify({ success: true, result }), { status: 200 });
+  if (method === "POST" && !id) {
+    const b = JSON.parse(String(init!.body)) as { name: string; duration: string };
+    n++;
+    const t = { id: `t${n}`, client_id: `c${n}.access`, client_secret: `s${n}`, name: b.name, created_at: new Date(0).toISOString(), expires_at: new Date(Date.now() + Number.parseInt(b.duration) * 3_600_000).toISOString() };
+    tokens.set(t.id, t);
+    return ok(t);
+  }
+  if (method === "GET") return ok([...tokens.values()].map(({ client_secret: _, ...t }) => t));
+  if (method === "DELETE") return tokens.delete(id!) ? ok({ id }) : new Response(JSON.stringify({ success: false, errors: [{ message: "not found" }] }), { status: 404 });
+  if (method === "POST" && url.pathname.endsWith("/refresh")) {
+    tokens.get(id!)!.expires_at = new Date(Date.now() + 90 * 86_400_000).toISOString();
+    return ok(tokens.get(id!));
+  }
+  return new Response("{}", { status: 400 });
+}) as typeof fetch;
+after(() => { globalThis.fetch = realFetch; });
+
+test("a credential is a service token that lasts as long; the Access JWT of its client id is the caller", async () => {
+  const made = await createToken(db, "mia", "laptop", {}, cf);
+  assert.ok(made.service, "a service token was made");
+  assert.equal(made.token, `${made.service.clientId} ${made.service.clientSecret}`);
+  const minted = [...tokens.values()].find((t) => t.client_id === made.service!.clientId)!;
+  assert.ok(Math.abs(Date.parse(minted.expires_at) - Date.parse(made.row.expiresAt)) < 2 * 3_600_000, "the service token ends with the credential");
+
+  const caller = await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ common_name: made.service.clientId }) }, cf);
+  assert.equal(caller && caller.login, "mia");
+  // The client id alone, as a bearer, is no credential; nor is a person's JWT, another application's, an expired one or a forged one.
+  assert.equal(await callerOfRequest(db, { authorization: `Bearer ${made.service.clientId}` }, cf), null);
+  assert.equal(await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ email: "mia@example.com" }) }, cf), null);
+  assert.equal(await serviceClientOf(cf, jwt({ common_name: made.service.clientId, aud: ["someone-else"] })), null);
+  assert.equal(await serviceClientOf(cf, jwt({ common_name: made.service.clientId, exp: Math.floor(Date.now() / 1000) - 1 })), null);
+  assert.equal(await serviceClientOf(cf, jwt({ common_name: made.service.clientId, iss: "https://other.example.com" })), null);
+  const other = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+  assert.equal(await serviceClientOf(cf, jwt({ common_name: made.service.clientId }, other)), null);
+  // A JWT that does not check out is refused even with a working bearer beside it.
+  const legacy = await createToken(db, "mia", "old", {}, null);
+  assert.equal(await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ common_name: "nobody" }), authorization: `Bearer ${legacy.token}` }, cf), null);
+  assert.equal((await callerOfRequest(db, { authorization: `Bearer ${legacy.token}` }, cf))?.login, "mia", "an older bearer token still works");
+});
+
+test("the sweep deletes the service tokens of credentials that are gone and refreshes a Task Runner's its credential outlives", async () => {
+  const gone = await createToken(db, "mia", "gone", {}, cf);
+  const runner = await createToken(db, "mia", "box", { kind: "runner" }, cf);
+  const runnerToken = [...tokens.values()].find((t) => t.client_id === runner.service!.clientId)!;
+  // The runner's credential has moved on with use; its service token is near its end.
+  runnerToken.expires_at = new Date(Date.now() + 86_400_000).toISOString();
+  assert.ok(await revokeToken(db, "mia", gone.row.id, "connector"));
+  const goneId = [...tokens.values()].find((t) => t.client_id === gone.service!.clientId)!.id;
+  // A service token some other app made is never touched.
+  tokens.set("x", { id: "x", client_id: "x.access", client_secret: "x", name: "grafana", created_at: new Date(0).toISOString(), expires_at: new Date(0).toISOString() });
+
+  calls.length = 0;
+  const r = await syncServiceTokens(db, cf);
+  assert.ok(!tokens.has(goneId), "the revoked credential's service token is deleted");
+  assert.ok(tokens.has("x"));
+  assert.ok(Date.parse(runnerToken.expires_at) > Date.now() + 30 * 86_400_000, "the runner's service token is refreshed");
+  assert.ok(r.deleted >= 1 && r.refreshed === 1);
+  // Run again, nothing more to do.
+  assert.deepEqual(await syncServiceTokens(db, cf), { deleted: 0, refreshed: 0 });
+});
+
+test("a credential over the login's limit leaves no service token behind", async () => {
+  const before = tokens.size;
+  const made: unknown[] = [];
+  await assert.rejects(async () => { for (let i = 0; i < 20; i++) made.push(await createToken(db, "mia", `t${i}`, {}, cf)); });
+  assert.equal(tokens.size, before + made.length, "the refused credential's service token was deleted");
+});

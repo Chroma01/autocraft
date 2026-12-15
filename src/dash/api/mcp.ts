@@ -24,11 +24,13 @@ export async function create(db: Db, req: Req, parent?: TokenParent): Promise<Mc
   if (req.user.role === "viewer") throw new HttpError(403, "viewers cannot make agent tokens");
   const b = body(req);
   if (b.answer !== undefined && typeof b.answer !== "boolean") throw new HttpError(400, "answer must be true or false");
-  if (b.run === true) throw new HttpError(400, "a Task Runner gets its credential with `autocraft login`, approved on the Connect page");
+  if (b.run === true) throw new HttpError(400, "a Task Runner gets its credential from Add Task Runner on the Connect page");
   if (b.answer === true && req.user.role !== "operator" && req.user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers make tokens that send commands");
-  const { token, row } = await createToken(db, req.user.login, b.label, { canAnswer: b.answer === true, ...(parent && { parent }) });
+  const made = await createToken(db, req.user.login, b.label, { canAnswer: b.answer === true, ...(parent && { parent }) });
+  const row = made.row;
   await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}), ...(parent ? { parentId: parent.id } : {}) });
-  return { ...await tokens(db, req), token, id: row.id };
+  const list = await tokens(db, req);
+  return { ...list, id: row.id, token: made.token, ...(made.service && { service: made.service }) };
 }
 
 export async function revoke(db: Db, req: Req): Promise<McpTokens> {
