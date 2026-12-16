@@ -402,6 +402,9 @@ export function nextPr(f: PrFacts): Next {
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
   }
+  // The automatic rule merges no change whose review found a part that stops it (Part.stop): a person decides, before any fix.
+  const stopped = goal === "merge" && f.row.approved?.login === AUTO_RULE ? stopParts(f.row.parts) : [];
+  if (stopped.length) return { type: "ask", ask: autoStopAsk(f, stopped), why: `The automatic rule does not merge this pull request: its review found ${stopList(stopped)}` };
   // 12
   if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
@@ -1122,6 +1125,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
         // While that review's reading stands: a person's answer takes the approval off the rule, which ends it.
         case "change-type": return f.kind === "pr" && f.row.approved?.login === AUTO_RULE && f.review.changeType?.state === "flagged" && f.review.changeType.taskId === c.taskId;
+        // Until a person's answer takes over the approval (src/commands/apply.ts keepApproval), or no part stops the merge any more.
+        case "auto-stop": return f.row.approved?.login === AUTO_RULE && stopParts(f.row.parts).length > 0;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
         case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
         // Until none of the reviews the takeover read holds the PR any more: approved, dismissed, or overruled by the reviewer's
@@ -1707,6 +1712,44 @@ function planAsk(f: IssueFacts, plan: NonNullable<IssueFacts["plan"]>): Ask {
     recommendation: [approved ? merge : implement],
     options: [...(approved ? both.reverse() : both), { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: { kind: "recommendation", head: null, taskId: f.review?.taskId ?? null, plan: plan.taskId },
+  };
+}
+
+/** The parts that stop the automatic rule's merge: found with a stop (Part.stop), and neither fixed nor dropped. */
+const stopParts = (parts: readonly Part[]): Part[] => parts.filter((p) => p.stop !== undefined && (p.state === "listed" || p.state === "planned"));
+
+function stopWord(s: NonNullable<Part["stop"]>): string {
+  switch (s) {
+    case "regression": return "regression";
+    case "breaking-api": return "undeclared breaking API change";
+    case "pr-text": return "title or description does not match the code";
+    case "unsure": return "possible regression";
+  }
+}
+
+const stopList = (parts: readonly Part[]): string => parts.map((p) => `part ${p.n} ${p.title} (${stopWord(p.stop!)})`).join("; ");
+
+/**
+ * A person decides a rule-approved PR whose review found parts that stop the rule's merge (Part.stop): fix them first and merge
+ * (recommended), merge as is (they stay listed and are filed at the merge), ask the author when the title or description does
+ * not match the code, or close it. Any answer but the author's ask approves in the person's name, which ends the question.
+ */
+function autoStopAsk(f: PrFacts, stopped: readonly Part[]): Ask {
+  const merge: Command = { word: "merge", fullReview: false };
+  const fixFirst: Command[] = [{ word: "fix", parts: stopped.map((p) => p.n) }, merge];
+  const text = stopped.filter((p) => p.stop === "pr-text");
+  const words = `The title or description of this pull request does not match its code: ${text.map((p) => p.title).join("; ")}. Could you correct them?`;
+  return {
+    kind: "decision",
+    text: `The automatic merge rule approved this pull request, but its review found ${stopList(stopped)}; the rule does not merge it without a person. Fix first?`,
+    recommendation: fixFirst,
+    options: [
+      { label: "Fix first, then merge", commands: fixFirst },
+      { label: "Merge as is", commands: [merge] },
+      ...(text.length ? [{ label: "Ask the author", commands: [{ word: "ask-author", words } as Command] }] : []),
+      { label: "Close", commands: [{ word: "close" }] },
+    ],
+    cause: { kind: "decision", head: f.github.head, taskId: stopped[0]!.taskId ?? null, rule: "auto-stop" },
   };
 }
 

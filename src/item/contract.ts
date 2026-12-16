@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { QueueWait } from "../merge/train/types.ts";
@@ -117,6 +117,11 @@ export type Part = {
   blocking: boolean;
   /** Why it blocks, as the review classed it. */
   class?: FindingClass;
+  /**
+   * Why it stops the automatic merge rule's merge, as the review said (Finding.stop): on an item the rule approved it is listed,
+   * never planned, and next() asks a person (Cause rule `auto-stop`); on one a person approved it changes nothing.
+   */
+  stop?: StopClass;
   /** Where the finding points (the review's file and line claim). */
   file?: string;
   line?: number;
@@ -541,9 +546,10 @@ export type Cause =
    * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. `review-objection`: a review
    * takeover (src/task/takeover.ts) read the standing review as an objection to the scope or design, which AutoCraft does not settle;
    * `takeover-unproven`: the takeover's proof left a requested change unproven, so nothing was dismissed. Both name the reviews'
-   * node ids in `detail` (comma-separated) and end once none of them holds the PR any more.
+   * node ids in `detail` (comma-separated) and end once none of them holds the PR any more. `auto-stop`: a review (`taskId`) of a
+   * rule-approved PR found a part that stops the rule's merge (Part.stop); a person's answer, which takes over the approval, ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "dropped-work" | TakeoverRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.

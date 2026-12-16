@@ -362,6 +362,33 @@ test("changed files a review did not read keep a head off the automatic rule unt
   assert.deepEqual(next(pr({ row: approved, review: { ...pr().review, uncovered } })), next(pr({ row: approved })), "a person's approval merges as if every file was read");
 });
 
+test("a review finding that stops the automatic rule asks a person before any fix or merge; on a PR a person approved it is fixed as before", () => {
+  const rule = { ...MIRA, login: AUTO_RULE, via: "auto" as const };
+  const pre = task({ id: 51, scope: "pre-merge", headAtStart: HEAD });
+  const findings = findingsOf([{ title: "Old menu no longer opens", detail: "d", class: "regression", file: "src/menu.rs", line: 3, stop: "Regression" }], 1);
+  const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings } };
+  const reviewed = (by: ItemRow["approved"]): PrFacts => {
+    const r = row({ goal: "merge", started: by, approved: by });
+    const it = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: pre.id, runId: 1 } as ItemEvent, { facts: pr({ row: r }), task: pre, end });
+    return pr({ row: it.row, review: { ...pr().review, lastReviewTaskId: pre.id } });
+  };
+
+  const ruled = reviewed(rule);
+  assert.deepEqual(ruled.row.parts.map((p) => p.state), ["listed"], "nothing is fixed before a person decides");
+  const n = next(ruled);
+  assert.ok(n.type === "ask" && n.ask.cause.kind === "decision" && n.ask.cause.rule === "auto-stop", `the rule does not fix or merge: ${n.type}`);
+  if (n.type !== "ask") return;
+  assert.ok(n.ask.options?.some((o) => o.commands.some((c) => c.word === "fix")) && n.ask.options.some((o) => o.commands.length === 1 && o.commands[0]!.word === "merge"));
+  const question = { id: 1, item: ruled.item, kind: n.ask.kind, text: n.ask.text, recommendation: n.ask.recommendation, options: n.ask.options ?? [], cause: n.ask.cause, state: "open", askedAt: NOW } as Question;
+  assert.ok(causeHolds(question, ruled), "the question stands while the rule's approval does");
+  assert.ok(!causeHolds(question, { ...ruled, row: { ...ruled.row, approved: MIRA } }), "a person's answer takes over the approval and ends it");
+
+  const person = reviewed(MIRA);
+  assert.deepEqual(person.row.parts.map((p) => p.state), ["planned"], "a person's approval plans the blocking finding");
+  const fix = next(person);
+  assert.ok(fix.type === "start-task" && fix.task.kind === "fix", `a person's approval fixes without asking: ${fix.type}`);
+});
+
 test("a post-merge review of a head the pre-merge review covered reads only what the merge landed beyond it, and runs no model when that is nothing", async () => {
   const db = {} as Db;
   const pm = (trigger: Task["trigger"]) => task({ scope: "post-merge", headAtStart: LATER, trigger });
