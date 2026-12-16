@@ -933,7 +933,7 @@ The nightly checks (Nightly report) need three more images, defined in `deploy/c
 | `rust-cross` | `Containerfile.rust-cross` | stable, wasm32-unknown-unknown, x86_64-pc-windows-gnu, mingw-w64 |
 | `rust-audit` | `Containerfile.rust-audit` | stable, cargo-audit |
 
-On the worker host, as the sandbox user, build each one, then pin it by digest and add it to `images` in the worker config:
+The toolchain images in `deploy/container` start from Docker Hardened Images (`dhi.io/debian-base` for the Rust images, which add Rust with rustup, and `dhi.io/node`), on Debian 13, so log in before building one: `podman login dhi.io` with a Docker Hub account. On the worker host, as the sandbox user, build each one, then pin it by digest and add it to `images` in the worker config:
 
 ```
 podman build -f deploy/container/Containerfile.rust-nightly -t localhost/rust-nightly deploy/container
@@ -1517,7 +1517,7 @@ What follows from the toolchain:
 - The session's system prompt (`item.session`) takes the rules that differ by toolchain from one block (`TOOLCHAIN_RULES` in `src/prompts/tasks.ts`): Rust (offline cargo, `cargo fmt --check`, clippy) or Node (the repo's package.json scripts with `pnpm run`, no `@ts-ignore` or `eslint-disable`). In a repo whose toolchain is `node-*` the gate's mechanical step refuses those (and an `as any` cast in code, not in comments or string or template text) on added lines of JavaScript and TypeScript files as it refuses an added `allow` attribute; a Rust repo's gate reads none of the npm rules. The gate's lint step runs a Node repo's `check` and `lint` scripts in place of fmt and clippy, each to its end, on the change and on its base in two tasks queued together: a script that fails only on the change is refused; one that fails on the base too is refused only for the tsc or ESLint error lines the base does not have, matched by file and message.
 - Only `rust-stable` repos get warm builds.
 
-Build the Node image with `deploy/container/build-push.sh --toolchain node-24` (or the publish workflow's `node-24` choice) and register it with `envs set <env> --toolchain-image node-24=<ref>`.
+Build the Node image with `deploy/container/build-push.sh --toolchain node-24` after a `dhi.io` login, which its base image needs (or with the publish workflow's `node-24` choice) and register it with `envs set <env> --toolchain-image node-24=<ref>`.
 
 ### AutoCraft CI
 
