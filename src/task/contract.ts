@@ -351,6 +351,12 @@ export type Investigation = {
   reason?: string;
 };
 
+/**
+ * A review's reading of a pull request's type from its code: it adds public items or an opt-in API, it changes a default
+ * behaviour, it adds a feature; `why` one sentence. `unstated`: the report left it out or did not read as booleans.
+ */
+export type ChangeType = { publicApi: boolean; defaultChange: boolean; feature: boolean; why: string } | { unstated: true };
+
 /** A consumer that a change breaks and how many uses of the broken items it has (TaskResult.breaks). */
 export type Break = { consumer: string; uses: number };
 
@@ -368,6 +374,11 @@ export type TaskResult = {
    * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
    */
   uncovered?: string[];
+  /**
+   * Reviews of a pull request: what the code does by type, whatever its label says (ChangeType). The automatic merge rule merges
+   * only a head whose reviews state it and find none of the three.
+   */
+  change?: ChangeType;
   /** `needs-decision`: the one question with its options. */
   question?: {
     kind: "decision" | "author-work"; text: string; recommendation: Command[]; options: { label: string; commands: Command[] }[];

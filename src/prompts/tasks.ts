@@ -124,6 +124,8 @@ const RECOMMEND = "Give a recommendation: one sentence for the maintainer, and t
 const CONSUMERS = "When the task lists downstream consumers and this pull request changes public items of the repository (renames, removes or changes the signature or type of a public function, type, field, trait, macro or module), list the changed public items, call consumer_uses with them and read the hits. Say in the summary which consumers the change breaks and how widely (their number of uses), or that it breaks none. When several consumers use an item the change breaks and an additive form exists (the old item kept, deprecated, beside the new one), report a FINDING whose detail names those consumers with their uses and whose fix is that additive form. Such a finding does not block by itself (class null): the consumers keep building at their pins until they move them.";
 const BREAKS = 'When the change breaks consumers the task lists, add "breaks": [{"consumer": "the consumer as listed", "uses": the number of uses of the items it breaks there}], one entry per broken consumer; leave it out otherwise.';
 
+const CHANGE = 'Add "change": {"public_api": true or false, "default_change": true or false, "feature": true or false, "why": "one sentence"}, judged from the code of the change you check, whatever its title, body or labels say. "public_api": it adds a public item (a public function, method, type, field, trait, macro, module, CLI flag or setting) or an opt-in API. "default_change": it changes what existing callers or users get without opting in (a default value, mode or setting, or output they rely on), beyond correcting a defect. "feature": it adds functionality, rather than fixing a defect, changing infrastructure or adding tests. On a pull request that is not merged yet, the automatic merge rule leaves one with any of the three to a person. After a merge, give all three as false.';
+
 const report = (shape: string, decision: boolean, breaks = false): string => [
   "## Report",
   "Reply with only one JSON object, of this shape:",
@@ -133,6 +135,7 @@ const report = (shape: string, decision: boolean, breaks = false): string => [
   ...(decision ? [QUESTION] : []),
   CONFLICTS,
   ...(breaks ? [BREAKS] : []),
+  ...(shape.includes('"change"') ? [CHANGE] : []),
   CANNOT_REVIEW,
 ].join("\n\n");
 
@@ -151,7 +154,7 @@ const REVIEW_FULL = review(
   "The full review of a pull request in its workspace (read-only): what blocks the merge and what else should change, settled by building and testing; one recommendation read as commands, which fixes the small findings within the PR's purpose before the merge and leaves the rest as follow-ups, and a decision only for scope, policy or architecture.",
   ["Review this pull request. Find what blocks its merge, and list what else should change. A non-blocking finding you leave out of the fix list becomes a follow-up issue, so it meets the filing bar: " + FILING_BAR, `${BLOCKS} Everything else is non-blocking and never holds the merge.`, LOCATED, SETTLE, REVIEW_DECISION, PLACEMENT, CONSUMERS, NUMBERED,
     RECOMMEND].join("\n\n"),
-  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "recommendation": {"text": "...", "commands": "merge"}}', true, true,
+  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "recommendation": {"text": "...", "commands": "merge"}, "change": {...}}', true, true,
 );
 
 const REVIEW_DELTA = review(
@@ -160,7 +163,7 @@ const REVIEW_DELTA = review(
   ["This pull request was accepted at an earlier head. Someone else pushed commits after it; the task names both heads and where the delta since the accepted head is. Judge only those commits.",
     "Accept them (`accepted: true`) when they fix something, answer a review or CI, merge the default branch, rebase, or make a small adjustment within the PR's purpose. Do not accept them (`accepted: false`) when they add functionality the PR did not have when it was accepted, grow the change well beyond its purpose, change CI workflows, build scripts or agent instruction files without a need the PR states, or look malicious. A maintainer then decides about them; say in `summary` what the commits do and why they were not accepted.",
     `Also report blocking problems the new commits bring, as findings. ${BLOCKING} Report a non-blocking finding only when it meets the filing bar. ${FILING_BAR} ${LOCATED}`, SETTLE, NUMBERED].join("\n\n"),
-  '{"outcome": "replied", "summary": "...", "accepted": true, "findings": [FINDING, ...]}', true,
+  '{"outcome": "replied", "summary": "...", "accepted": true, "findings": [FINDING, ...], "change": {...}}', true,
 );
 
 const FINAL_SETTLE = "Settle doubts with the workspace instead of reporting them as unsure: read the code. /work/src is the tree, and the shell runs in it. CI's results on this head are the test evidence, and the merge waits for green CI. Do not run the full build or the full test suites. Run only targeted commands (one test file, one build of one crate or package) when they confirm or rule out a specific defect you suspect.";
@@ -170,7 +173,7 @@ const REVIEW_FINAL = review(
   "The check for blocking problems only, of a pull request a maintainer approved for merge without a full review; non-blocking findings only when they matter, as follow-ups.",
   ["This pull request was approved for merge without a full review. Check it for blocking problems only: they are fixed before the merge. Report a non-blocking finding only when it meets the filing bar; it becomes a follow-up issue. " + FILING_BAR,
     BLOCKING, LOCATED, FINAL_SETTLE, REVIEW_DECISION, PLACEMENT, NUMBERED].join("\n\n"),
-  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', true,
+  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "change": {...}}', true,
 );
 
 const REVIEW_POST_MERGE = review(
@@ -178,7 +181,7 @@ const REVIEW_POST_MERGE = review(
   "The check for blocking problems of an approved pull request whose code AutoCraft changed after the approval, or that the automatic rule approved: before the merge at its head, beside CI (the merge waits for it; blocking findings and small findings in the PR's files are fixed first, the rest become follow-up issues unless their severity is low), and after the merge only on what the merge landed beyond the reviewed head (a blocking finding becomes a follow-up issue and is fixed at once, a non-blocking one becomes an issue unless its severity is low).",
   ["The task says whether this pull request is merged yet, which tree /work/src holds, where the change to check is (/work/inputs/pr.diff unless the task names another file) and what becomes of each finding. Check that change for blocking problems. Report a non-blocking finding only when it meets the filing bar; it becomes a follow-up issue too, unless its severity is \"low\". " + FILING_BAR + " Give every blocking finding its class (regression, off-purpose, security, data loss): a blocking finding is fixed through AutoCraft's own change, and a security or data-loss follow-up names its class.",
     `${BLOCKS} Everything else is non-blocking.`, LOCATED, SETTLE, NUMBERED].join("\n\n"),
-  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', false,
+  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "change": {...}}', false,
 );
 
 const REVIEW_FIX_CHECK = review(
@@ -315,7 +318,7 @@ const REVIEW_INTEGRATE: ClaudePrompt = { ...review(
     RECOMMEND,
     'Each FINDING may carry "candidates": ["c1", ...]. Add "verdicts": [{"candidate": "c1", "verdict": "confirmed", "rejected" or "unsure", "reason": "one line"}, ...] with one entry per listed candidate, and "uncovered": the changed files no one read, when your own review leaves any.',
   ].join("\n\n"),
-  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "verdicts": [...], "recommendation": {"text": "...", "commands": "merge"}}', true, true,
+  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "verdicts": [...], "recommendation": {"text": "...", "commands": "merge"}, "change": {...}}', true, true,
 ), models: ["opus", "sonnet", "haiku"],
 validation: `${REVIEW_VALIDATION} The integrator's task lists the passes' merged candidates and, in a <cleared> block, what they cleared as correct with its evidence; the cleared claims are input only and never posted. Before the review kind reads it, the variant (src/task/review/variant.ts) applies the verdicts: a finding whose listed candidates were all rejected is dropped; one with no confirmed candidate gets class null (it never blocks); a candidate without a verdict counts as unsure; a candidate with a verdict that is not rejected and that no finding names is added as a finding with class null, and one with no verdict and no finding is not posted (the record keeps it for staff); without the own pass, a finding that names no listed candidate is dropped. A dropped finding keeps its place in the numbering. "uncovered" becomes the changed files that no pass and, with its own pass, not the integrator read. The run's result records the variant (under the auto plan, src/task/review/plan.ts, also its tier and each area's size and lenses), every call's step, area, model, effort, time and cost, the totals per step and model, the candidates' count and verdicts, how many it was given to check, and under the minor floor how many of the passes' style-only candidates the floor dropped, with their titles and places. Under the auto plan past its small tier the integrator does not review the change itself: it checks the candidates only, and the cleared claims are input for judging them, not code to check; the lenses of a pass the time bound cut are told to it as not reviewed. Without the own pass its call gets a small base of harness turns (INTEGRATOR_CHECK_TURNS) plus a few per listed candidate, not the full session's budget, which a variant with the own pass keeps.` };
 

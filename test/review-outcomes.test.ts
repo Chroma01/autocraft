@@ -16,7 +16,7 @@ import { loadTrips, tripStage } from "../src/data/control/index.ts";
 import { redMainBranch, redMainIntentKey } from "../src/item/red-main.ts";
 import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
 import { runTask, TaskStoppedError, type SessionDeps } from "../src/task/session.ts";
-import { findingsOf, reviewKind } from "../src/task/kinds/review.ts";
+import { changeOf, findingsOf, reviewKind } from "../src/task/kinds/review.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
@@ -327,6 +327,23 @@ test("while a run's live head is not in the mirror, no new work starts at the st
   assert.equal(reviewFacts(moved.row, LATER, [], [], null).headLeft, undefined);
   const after = next({ ...idle, row: moved.row, github: { ...idle.github, head: LATER } });
   assert.ok(after.type === "start-task" && after.task.headAtStart === LATER, `the review starts at the live head: ${after.type}`);
+});
+
+test("a rule-approved PR whose review finds a new public API goes to a person whatever its label; a person's approval merges", () => {
+  const ruled = row({ goal: "merge", started: { ...MIRA, login: AUTO_RULE, via: "auto" as const }, approved: { ...MIRA, login: AUTO_RULE, via: "auto" as const } });
+  assert.deepEqual(changeOf({ public_api: true, default_change: false, feature: false, why: "adds Font::variant_axes" }), { publicApi: true, defaultChange: false, feature: false, why: "adds Font::variant_axes" });
+  assert.ok("unstated" in changeOf({ public_api: "no" }), "a reading that is not booleans is unstated");
+  const changeType = { state: "flagged" as const, taskId: 12, what: ["adds a public API"] };
+  const f = pr({ row: ruled, sensitive: [], review: { ...pr().review, changeType } });
+  const n = next(f);
+  assert.ok(n.type === "ask" && n.ask.text.includes("adds a public API"), `the rule does not merge it: ${n.type}`);
+  if (n.type !== "ask") return;
+  const question = { id: 1, item: f.item, kind: n.ask.kind, text: n.ask.text, recommendation: n.ask.recommendation, options: n.ask.options ?? [], cause: n.ask.cause, state: "open", askedAt: NOW } as Question;
+  assert.ok(causeHolds(question, f), "the question stands while the reading does");
+  const missing = next(pr({ row: ruled, sensitive: [], review: { ...pr().review, changeType: { state: "missing" } } }));
+  assert.ok(missing.type === "start-task" && missing.task.kind === "review" && missing.task.scope === "final", `an approval from before the check gets a review that states the type: ${missing.type}`);
+  const approved = row({ goal: "merge", started: MIRA, approved: MIRA });
+  assert.deepEqual(next(pr({ row: approved, review: { ...pr().review, changeType } })), next(pr({ row: approved })), "a person's approval merges");
 });
 
 test("changed files a review did not read keep a head off the automatic rule until a later review reads them all; a person's approval merges", () => {

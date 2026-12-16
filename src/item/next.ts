@@ -414,6 +414,16 @@ export function nextPr(f: PrFacts): Next {
     const ask = sensitiveAsk(f, [reason]);
     return { type: "ask", ask: { ...ask, cause: { kind: "decision", head: f.github.head, taskId: uncovered.taskId, rule: "uncovered" } }, why: `The automatic rule does not merge this head: ${reason}` };
   }
+  // The automatic rule merges only a bug fix, infra or test change by its code: a review must state the type, and one that finds
+  // a public API, a default change or a feature (or leaves the type unstated) leaves the merge to a person. An approval from before
+  // the check gets a final review that states it.
+  const typed = f.row.approved?.login === AUTO_RULE && !f.redMain ? f.review.changeType : undefined;
+  if (typed?.state === "missing") return start(f, "review", "final", {}, "No review of the head states the change's type for the automatic rule");
+  if (typed?.state === "flagged") {
+    const reason = typed.what.join("; ");
+    const ask = sensitiveAsk(f, [reason]);
+    return { type: "ask", ask: { ...ask, cause: { kind: "decision", head: f.github.head, taskId: typed.taskId, rule: "change-type" } }, why: `The automatic rule does not merge this head: ${reason}` };
+  }
   // A PR that needs another item first (a pin on a PR of a tracked repo, or its text) is reviewed and fixed like any other, then
   // waits here before the merge steps, and is repinned once that PR merged.
   const linked = linkNext(f);
@@ -1110,6 +1120,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "pin-off-default": return (f.links?.offDefault ?? []).some((p) => `${p.upstream}@${p.commit}` === c.detail);
         // Until a later review, which reads the files again (next() asks once more when it too left some unread).
         case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
+        // While that review's reading stands: a person's answer takes the approval off the rule, which ends it.
+        case "change-type": return f.kind === "pr" && f.row.approved?.login === AUTO_RULE && f.review.changeType?.state === "flagged" && f.review.changeType.taskId === c.taskId;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
         case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
         // Until none of the reviews the takeover read holds the PR any more: approved, dismissed, or overruled by the reviewer's

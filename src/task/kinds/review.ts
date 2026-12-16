@@ -4,7 +4,7 @@
 // review's non-blocking ones in files the PR changes are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
+import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult, type ChangeType } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
@@ -138,6 +138,18 @@ export function conflictsOf(v: unknown, statements: readonly string[]): Statemen
 
 /** The most consumers a review's `breaks` keeps. */
 export const BREAKS_MAX = 20;
+
+/** The review scopes of a pull request's own code before its merge, whose reports state its type (ChangeType). */
+const TYPED_SCOPES: readonly ReviewScope[] = ["full", "final", "delta", "pre-merge"];
+
+/** The report's `change`, its three readings booleans; anything else is unstated. */
+export function changeOf(v: unknown): ChangeType {
+  if (!v || typeof v !== "object") return { unstated: true };
+  const o = v as Record<string, unknown>;
+  const { public_api: publicApi, default_change: defaultChange, feature } = o;
+  if (typeof publicApi !== "boolean" || typeof defaultChange !== "boolean" || typeof feature !== "boolean") return { unstated: true };
+  return { publicApi, defaultChange, feature, why: text(o.why, 500) };
+}
 
 /**
  * The consumers a report says the change breaks: entries naming a consumer the task listed (without case, an `owner/` prefix
@@ -391,7 +403,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const breaks = scope === "full" ? breaksOf(raw.breaks, input?.consumers ?? []) : [];
   const result: TaskResult = {
     summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
-    ...(breaks.length && { breaks }),
+    ...(breaks.length && { breaks }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);

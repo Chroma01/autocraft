@@ -729,7 +729,20 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     ...(recommended && tasks.some((t) => t.id > recommended.id && madeParts(t)) && { fixedSince: true as const }),
     ...(recommended && reviews[0]!.scope === "delta" && reviews[0]!.id > recommended.id && { pushedSince: true as const }),
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
+    ...changeTypeOf(reviews, final),
   };
+}
+
+/** ReviewFacts.changeType from the reviews since the start (newest first) and those that cover the head. */
+function changeTypeOf(reviews: readonly Task[], covering: readonly Task[]): Pick<ReviewFacts, "changeType"> {
+  for (const t of reviews) {
+    const c = t.result?.change;
+    if (!c) continue;
+    const what = "unstated" in c ? ["the review did not state the change's type"]
+      : [...(c.publicApi ? ["adds a public API"] : []), ...(c.defaultChange ? ["changes a default behaviour"] : []), ...(c.feature ? ["adds a feature"] : [])];
+    if (what.length) return { changeType: { state: "flagged", taskId: t.id, what } };
+  }
+  return covering.some((t) => t.result?.change) ? {} : { changeType: { state: "missing" } };
 }
 
 /**
