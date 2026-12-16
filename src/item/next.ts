@@ -6,7 +6,7 @@ import {
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import { unreadText } from "../task/retry.ts";
@@ -886,8 +886,8 @@ export function implementedCloseKey(item: ItemKey, pr: number): string {
 // ---- holds ---------------------------------------------------------------------------------------------------------------
 
 /** The layers a task needs healthy: a harness kind runs no model call; every kind runs in a workspace pod (design 3.1). */
-function layersOf(kind: TaskKind): InfraLayer[] {
-  return HARNESS_KINDS.includes(kind) ? ["cluster", "pod", "workspace", "github"] : ["cluster", "pod", "workspace", "runner", "call"];
+function layersOf(task: Task | TaskSpec): InfraLayer[] {
+  return harnessTask(task) ? ["cluster", "pod", "workspace", "github"] : ["cluster", "pod", "workspace", "runner", "call"];
 }
 
 /**
@@ -950,7 +950,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
       }
     }
   }
-  const unhealthy = layersOf(task.kind).find((l) => f.infra[l]);
+  const unhealthy = layersOf(task).find((l) => f.infra[l]);
   if (unhealthy) return infraWait(f, unhealthy, id, "Its health check fails");
   // backoff
   if ("notBefore" in task && task.notBefore && task.notBefore > f.now) {
@@ -976,7 +976,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     const ref = refs.pool("workspace", f.item.repo);
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}), ...(f.pods.volumes ? { volumes: f.pods.volumes } : {}) } };
   }
-  if (HARNESS_KINDS.includes(task.kind)) return "harness";
+  if (harnessTask(task)) return "harness";
   return runnerWait(task, f, id);
 }
 
@@ -1312,7 +1312,7 @@ function holdNext(f: Facts): Next | null {
  * The relations a PR on its way to a merge waits on (LinkFacts.waitsOn), first match: an item closed without a merge asks the
  * PR's maintainers for a decision (only a person can say what replaces it); a chain of waits that comes back to the PR asks
  * them which link to drop, on the first PR of the chain by repo and number (LinkFacts.cycle.asks), while the others wait on
- * their links; an open item is waited on until it merges or closes; a merged PR the current head pins a commit or branch of
+ * their links; an open item is waited on until it merges or closes; a merged PR the current head pins a branch of
  * is repinned to its merge commit by an autorepin (design 7.1), once per upstream: after it, the head no longer pins that PR
  * (the link goes at the next read), or the pin stays as it is and the normal flow goes on. An item the mirror does not have
  * holds nothing. Then every pin the head changes on a tracked repo must be on one of that repo's integration branches (its
@@ -1360,7 +1360,9 @@ function linkNext(f: PrFacts): Next | null {
     const hidden = f.links?.hidden?.includes(first.item.repo) ? { hidden: true as const } : {};
     return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: first.item, why: "upstream-pr", ...hidden } }, [], `${ref} is open: ${how}`);
   }
-  const repin = links.find((l) => l.state === "merged" && l.source === "manifest" && l.atHead && !l.repinRan);
+  // A pin on a commit is left to the default-branch rules below: a merge commit brings it onto the default branch, and the
+  // landing-queue car repins once for all its members; a squash or rebase merge leaves it off, and it is repinned there.
+  const repin = links.find((l) => l.state === "merged" && l.source === "manifest" && l.atHead && !l.repinRan && !(l.pin !== null && /^[0-9a-f]{40}$/.test(l.pin)));
   if (repin) {
     const spec: TaskSpec = {
       item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: autoRepinText(repin.item),

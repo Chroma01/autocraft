@@ -41,6 +41,8 @@ export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
 
 /** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
 export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
+/** A task the harness runs without a model or a Task Runner: a harness kind, or an autorepin (src/task/kinds/repin-run.ts). */
+export const harnessTask = (t: { kind: TaskKind; trigger: { preset?: string } }): boolean => HARNESS_KINDS.includes(t.kind) || (t.kind === "do" && t.trigger.preset === "autorepin");
 
 /**
  * What a task's stage holds while it runs (the resource-aware scheduler): a workspace pod, Task Runner inference, a build pod,
