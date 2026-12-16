@@ -66,6 +66,7 @@ const ALLOWED: Record<string, string> = {
   "dash/api/visible.ts:namePatterns": CACHE,
   "dash/server/cf-access.ts:keys": CACHE,
   "dash/server/cf-access.ts:loading": CACHE,
+  "dash/server/cf-access.ts:lastAttempt": CACHE,
   "dash/server/config.ts:devSessionKey": SETUP,
   "dash/server/images.ts:currentIndex": SETUP,
   "dash/server/util.ts:branding": SETUP,
