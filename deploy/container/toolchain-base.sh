@@ -2,7 +2,7 @@
 # What the toolchain images (Containerfile.*) share. Their bases are Docker Hardened Images, dev variants of Debian 13,
 # which carry a shell and apt and little else. The images used to start from docker.io/library/rust and node, which are
 # built on buildpack-deps; this installs the packages those carried (compilers, git, python3 and the common -dev
-# libraries), so a build finds what it found before.
+# libraries, and gzip, which dhi.io/node lacks), so a build finds what it found before.
 #
 #   toolchain-base.sh             the packages only (the Node image, whose base has Node)
 #   toolchain-base.sh TOOLCHAIN   and rustup with that Rust toolchain (1.100.0, stable) as the default
@@ -22,8 +22,10 @@ apt-get install -y --no-install-recommends \
   libjpeg-dev libkrb5-dev liblzma-dev libmagickcore-dev libmagickwand-dev libmaxminddb-dev libncurses5-dev \
   libncursesw5-dev libpng-dev libpq-dev libreadline-dev libsqlite3-dev libssl-dev libtool libwebp-dev libxml2-dev \
   libxslt-dev libyaml-dev make patch unzip xz-utils zlib1g-dev \
-  python3
+  python3 gzip
 rm -rf /var/lib/apt/lists/*
+# A stock Debian has it; dhi.io/debian-base does not, and the Containerfiles install into it.
+mkdir -p /usr/local/bin
 
 [ "$#" -gt 0 ] || exit 0
 
