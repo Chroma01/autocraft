@@ -262,29 +262,22 @@ export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | 
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
 }
 
-/**
- * Cars the train keeps on an old head after an outside move (src/merge/train/outside.ts handleOutside): `head` is the default branch
- * head they are rebuilt on once their CI ended, first seen at `since`; `cars` run on, bottom first; `stopped` are the cars above them
- * whose runs were cancelled (their files overlap the outside commits, or a car below them overlaps).
- */
-export type OutsideKeep = { head: string; since: string; cars: number[]; stopped: number[] };
+/** The train's outside rebuilds within the rebuild cap's window (src/merge/train/outside.ts outsideCap): when each ran. */
+export type OutsideState = { rebuilds: string[] };
 
-/** The train's outside moves: the cars it keeps (null: none), and when it rebuilt for an outside move within the cap's window. */
-export type OutsideState = { keep: OutsideKeep | null; rebuilds: string[] };
-
-/** The repo's outside moves (an empty state when none is stored). 1 statement. */
+/** The repo's outside rebuilds (none when none is stored). 1 statement. */
 export async function loadOutsideState(db: Db, repo: string): Promise<OutsideState> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_state"]).where("repo", "=", repo));
   try {
     const v = JSON.parse(r?.outside_state ?? "{}") as Partial<OutsideState>;
-    return { keep: v.keep ?? null, rebuilds: Array.isArray(v.rebuilds) ? v.rebuilds : [] };
+    return { rebuilds: Array.isArray(v.rebuilds) ? v.rebuilds : [] };
   } catch {
-    return { keep: null, rebuilds: [] };
+    return { rebuilds: [] };
   }
 }
 
-/** Stores the repo's outside moves. 1 statement. */
+/** Stores the repo's outside rebuilds. 1 statement. */
 export async function saveOutsideState(db: Db, repo: string, state: OutsideState, at: string): Promise<void> {
   const q = queryDb(db);
   const value = JSON.stringify(state);
@@ -293,13 +286,13 @@ export async function saveOutsideState(db: Db, repo: string, state: OutsideState
 }
 
 /**
- * Records that the ended cars of `repo` on `branch` handed it to car `car`, which reuses their branch and integration PR: the sweep
- * neither closes that PR nor deletes the branch for them. 1 statement.
+ * Records that the ended cars of `repo` with integration PR `pr` on branch `branch` of `fork` handed them to car `car`, which started
+ * on that same PR: the sweep neither closes the PR nor deletes the branch for them. 1 statement.
  */
-export async function handOverCarBranch(db: Db, repo: string, branch: string, car: number): Promise<void> {
+export async function handOverCarBranch(db: Db, repo: string, o: { branch: string; fork: string; pr: number }, car: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo).where("branch", "=", branch)
-    .where("id", "<>", car).where("state", "not in", ACTIVE_BATCH)), { locks: [mergeDomain(repo)] });
+  await db.write(() => q.run(q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo).where("branch", "=", o.branch)
+    .where("fork", "=", o.fork).where("pr_number", "=", o.pr).where("id", "<>", car).where("state", "not in", ACTIVE_BATCH)), { locks: [mergeDomain(repo)] });
 }
 
 /**

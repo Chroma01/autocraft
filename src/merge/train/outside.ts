@@ -1,30 +1,25 @@
 // A default branch head the train did not put there leaves every car on the old head, where none can land: main moves only by
-// fast-forward to a car tip whose CI is green on exactly that tip. Once the branch settles (`outsideSettle`), `handleOutside` decides:
+// fast-forward to a car tip whose CI is green on exactly that tip. Once the branch settles (`outsideSettle`), `handleOutside` cancels
+// the cars' runs and rebuilds the whole train on the new head as one layered batch, started at once, on the cars' own integration
+// PRs (see below). Each pass also rebuilds a train whose bottom car is not built on the default branch's head (`stranded`).
 //
-// - Kept cars. From the bottom up, a car whose CI runs, whose PRs are all still queued at their car heads, and whose files (with
-//   those of the cars below it: the diff of the bottom car's base to its tip) the outside commits do not touch keeps its CI and its
-//   integration PR. The outside commits are those from the bottom car's base to the new head; a head that does not descend from that
-//   base touches every file.
-// - Stopped cars. The cars above the last kept car have their runs cancelled (their PRs stay open): a car whose files overlap the
-//   outside commits needs a base with those commits, and that base can only be the cars below it rebuilt on the new head, which
-//   waits for their CI to end. A car above an overlapping car changes base with it.
-// - The rebuild. With no car kept, or once every kept car's CI ended (green or failed: a kept car is never landed or ejected on a
-//   run on the old head), or one lost a PR from the queue, the whole train is rebuilt once on the default branch's head, and the
-//   rebuilt cars take over the old cars' PRs (rebuildFrom). The settle runs before every such decision, also for a new outside push
-//   while cars are kept: the outside commits are always counted from the cars' base, so a later push can stop a kept car.
-// - The cap. After OUTSIDE_REBUILDS_MAX rebuilds for outside moves within OUTSIDE_REBUILD_WINDOW_MS, a rebuild for an outside move
-//   waits until the default branch has not moved for the repo's CI time (at least OUTSIDE_QUIET_MIN_MS); the cars stay as above.
-//
-// What is kept and stopped, the head the train waits on and the recent rebuilds are stored per repo (merge_repo_state.outside_state);
-// the head is accepted (the main mark) when the train keeps cars, so the next passes see a stranded train with kept cars, not a new
-// outside push.
+// The rebuild cap (`outsideCap`): after OUTSIDE_REBUILDS_MAX rebuilds for outside moves within OUTSIDE_REBUILD_WINDOW_MS, a rebuild
+// for a new outside push also waits until the default branch has stayed at that head for the repo's CI time, at least
+// OUTSIDE_QUIET_MIN_MS, so a rebuilt car's CI can end before the branch moves again. The wait is the settle's longer form: it counts
+// from when the head was first seen (the settle series, merge_repo_state.outside_at), so it lifts once the head is quiet that long,
+// and the cars stay as they are meanwhile: their CI runs on, nothing lands or starts. The times of the recent outside rebuilds are
+// stored per repo (merge_repo_state.outside_state). A stranded train is rebuilt with no cap: that rebuild is a retry of one already
+// decided.
 //
 // A rebuild of any cause (`rebuildFrom`: an outside move, a member that left, the ejections of a red car, a silent car) reuses the
-// integration branches and PRs of the old cars: each rebuilt car that starts at once takes over its parent's PR, else the next old
-// car's in stack order. It is a new merge_batches row on the old car's branch; its start force-pushes the new tip to that branch,
-// adopts the open PR and rewrites its title and body (ci.ts start), and the old rows hand the branch over (handOverCarBranch), so
-// the sweep neither closes the PR nor deletes the branch. Only old cars no rebuilt car takes over have their PRs closed. A red car's
-// PR is never taken over (its tip stays readable for its triage), nor a moved car's.
+// integration branches and PRs of the old cars (`takeOver`): each rebuilt car that starts at once takes the branch of the old car of
+// its first PR, else of its parent, else of the first free old car in stack order. It is a new merge_batches row on that branch. Its
+// start (ci.ts) finds the open PR of the branch on the pipeline's fork, rewrites its title and body first (a text it cannot rewrite
+// fails the start, so the publish retry tries again and the PR never lists PRs it does not run), then force-pushes the new tip, so
+// the PR runs it. The old rows hand the branch over (handOverCarBranch) only when the PR the car started on is the old car's own,
+// on the same fork; until then the sweep leaves the branch alone while an active car uses it on that fork. Only old cars no rebuilt
+// car takes over have their PRs closed; a taken-over car's runs are cancelled. A red car's PR is never taken over (its tip stays
+// readable for its triage), nor a moved car's, nor one whose rebuilt tip is the same commit (a push of it starts no CI).
 //
 // `rebuildUnder` is the rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
@@ -33,7 +28,6 @@ import { liveOwnSideResolutions, loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { ciReportBoundMs } from "../../item/contract.ts";
 import { ownerOf } from "../../owners.ts";
 import { OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
 import { queueAuthors } from "./authors.ts";
@@ -44,7 +38,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
-import type { OutsideKeep, OutsideSeen, OutsideState } from "../../data/merge/index.ts";
+import type { OutsideSeen, OutsideState } from "../../data/merge/index.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -93,15 +87,25 @@ export function stranded(train: Train, mainHead: string): boolean {
 }
 
 /**
- * Handles a default branch head the cars do not stand on (an outside push once settled, or a stranded train): keeps the cars it can,
- * stops the others, or rebuilds the train on `mainHead` (see the header), then records the head as accepted (by `outside`). A stop or
- * failure before that leaves the old mark, so the next pass sees the outside push again. `seen.state` is the repo's stored outside
- * state (read when absent); `seen.since` when `mainHead` was first seen (now when absent). Returns the train after (unchanged when
- * the head could not be fetched).
+ * When a rebuild for the outside push `head` may run under the rebuild cap (null: now), from the repo's recent outside rebuilds
+ * (`state`) and when the head was first seen (`since`). Pure.
  */
-export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string, o: RebuildOptions = {}, seen: { state?: OutsideState; since?: string } = {}): Promise<Train> {
+export function outsideCap(state: OutsideState, since: string, ciMs: number, now: Date): string | null {
+  const recent = state.rebuilds.filter((t) => now.getTime() - Date.parse(t) < OUTSIDE_REBUILD_WINDOW_MS);
+  if (recent.length < OUTSIDE_REBUILDS_MAX) return null;
+  const until = Date.parse(since) + Math.max(Number.isFinite(ciMs) ? ciMs : 0, OUTSIDE_QUIET_MIN_MS);
+  return now.getTime() < until ? new Date(until).toISOString() : null;
+}
+
+/**
+ * Invalidates and rebuilds the train on `mainHead`, then records the head as accepted (by `outside`) and the rebuild's time for the
+ * cap (`state`: the repo's stored outside rebuilds, read when absent): a stop or failure before the rebuild leaves the old mark, so
+ * the next pass sees the outside push again. Returns the train after (unchanged when the head could not be fetched).
+ */
+export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string, o: RebuildOptions = {}, state?: OutsideState): Promise<Train> {
+  const reason = `the default branch moved to ${short(mainHead)} outside the merge queue; rebuilt on it`;
+  ctx.log(`merge ${ctx.repo}: ${reason}`);
   if (ctx.dryRun) {
-    ctx.log(`merge ${ctx.repo}: the default branch moved to ${short(mainHead)} outside the merge queue`);
     for (const c of stackOf(train)) {
       for (const m of c.members) await ctx.emit({ kind: "dry-run", item: { repo: ctx.repo, number: m.number }, head: m.head, would: `leave car ${c.id} and be rebuilt on ${short(mainHead)}` });
     }
@@ -109,98 +113,23 @@ export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string
   }
   const at = ctx.now.toISOString();
   const mark: MainMark = { sha: mainHead, by: "outside", at };
-  const state = seen.state ?? await loadOutsideState(ctx.db, ctx.repo);
-  const recent = state.rebuilds.filter((t) => ctx.now.getTime() - Date.parse(t) < OUTSIDE_REBUILD_WINDOW_MS);
-  const stack = stackOf(train);
-  if (stack.length) {
-    // The new head must be in the cache before cars are built on it, and before the outside commits are read. While cars are kept
-    // for it, the head fetched when they were kept is there.
+  if (stackOf(train).length) {
+    // The new head must be in the cache before cars are built on it.
     try {
-      const have = state.keep?.head === mainHead && await ctx.git.hasCommit(mainHead);
-      if (!o.build && !have) await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
+      if (!o.build) await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
     } catch (e) {
       ctx.log(`merge ${ctx.repo}: the default branch could not be fetched: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass rebuilds`);
       return train;
     }
-    const since = state.keep?.head === mainHead ? state.keep.since : seen.since ?? at;
-    const plan = await outsidePlan(ctx, stack, mainHead, state.keep, recent.length >= OUTSIDE_REBUILDS_MAX ? since : null);
-    if (plan.wait) {
-      const was = new Set(state.keep?.stopped ?? []);
-      const stopped = stack.slice(plan.kept.length);
-      for (const c of stopped) {
-        if (was.has(c.id) || c.prAt === null) continue;
-        try {
-          await ctx.ci.cancel(c);
-        } catch (e) {
-          ctx.log(`  ${c.branch}: could not cancel its CI: ${String((e as Error).message ?? e).slice(0, 160)}`);
-        }
-      }
-      ctx.log(`merge ${ctx.repo}: the default branch moved to ${short(mainHead)} outside the merge queue; ${plan.wait}`);
-      await saveOutsideState(ctx.db, ctx.repo, { keep: { head: mainHead, since, cars: plan.kept.map((c) => c.id), stopped: stopped.map((c) => c.id) }, rebuilds: recent }, at);
-      await saveMainMark(ctx.db, ctx.repo, mark);
-      return { ...train, main: mark };
-    }
-    const reason = `the default branch moved to ${short(mainHead)} outside the merge queue; rebuilt on it`;
-    ctx.log(`merge ${ctx.repo}: ${reason}`);
     train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, o);
-    await saveOutsideState(ctx.db, ctx.repo, { keep: null, rebuilds: [...recent, at] }, at);
-  } else if (state.keep) {
-    await saveOutsideState(ctx.db, ctx.repo, { keep: null, rebuilds: recent }, at);
+    const before = state ?? await loadOutsideState(ctx.db, ctx.repo);
+    const recent = before.rebuilds.filter((t) => ctx.now.getTime() - Date.parse(t) < OUTSIDE_REBUILD_WINDOW_MS);
+    await saveOutsideState(ctx.db, ctx.repo, { rebuilds: [...recent, at] }, at);
   }
   await saveMainMark(ctx.db, ctx.repo, mark);
   return { ...train, main: mark };
 }
 
-/** The files changed from `from` to `to`. */
-async function filesBetween(ctx: PassCtx, from: string, to: string): Promise<Set<string>> {
-  return new Set((await ctx.git.must(["diff", "--name-only", "-z", "--no-renames", from, to, "--"])).split("\0").filter(Boolean));
-}
-
-/**
- * What handleOutside does with `stack` for the head `mainHead`: the cars it keeps, bottom first, and why the train waits (`wait`), or
- * a rebuild now (`wait` null). `quietFrom`: with the rebuild cap reached, when `mainHead` was first seen (null: the cap is not
- * reached). `keep`: the cars kept so far.
- */
-async function outsidePlan(ctx: PassCtx, stack: readonly Car[], mainHead: string, keep: OutsideKeep | null, quietFrom: string | null): Promise<{ kept: Car[]; wait: string | null }> {
-  const base = stack[0]!.base;
-  const descends = (await ctx.git.git(["merge-base", "--is-ancestor", base, mainHead])).code === 0;
-  const outside = descends ? await filesBetween(ctx, base, mainHead) : null;
-  const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
-  const kept: Car[] = [];
-  for (const c of stack) {
-    if (!outside || c.state !== "open" || c.prAt === null || c.moved) break;
-    if (c.members.some((m) => queued.get(m.number) !== m.head)) break;
-    const files = await filesBetween(ctx, base, c.tip);
-    if ([...files].some((f) => outside.has(f))) break;
-    kept.push(c);
-  }
-  // A kept car's CI has ended once its run is green or failed, or when no check reported within the CI report bound (the pass's
-  // silent-car rule is not read while cars are kept); a car whose CI cannot be read now counts as running.
-  let running: Car | null = null;
-  const bound = ciReportBoundMs(Number.isFinite(ctx.params.ciMs) ? ctx.params.ciMs : null);
-  for (const c of kept) {
-    try {
-      const r = await ctx.ci.read(c);
-      if (r.ended || r.state === "green" || r.state === "failed") continue;
-      if ((r.state === "none" || r.state === "approval") && ctx.now.getTime() - Date.parse(c.prAt!) > bound) continue;
-    } catch (e) {
-      ctx.log(`  ${c.branch}: its CI could not be read: ${String((e as Error).message ?? e).slice(0, 160)}`);
-    }
-    running = c;
-    break;
-  }
-  const quietMs = Math.max(Number.isFinite(ctx.params.ciMs) ? ctx.params.ciMs : 0, OUTSIDE_QUIET_MIN_MS);
-  const quietUntil = quietFrom ? Date.parse(quietFrom) + quietMs : 0;
-  if (quietFrom && ctx.now.getTime() < quietUntil) {
-    const until = new Date(quietUntil).toISOString().slice(11, 16);
-    return { kept, wait: `the train rebuilt ${OUTSIDE_REBUILDS_MAX} times for such moves within ${OUTSIDE_REBUILD_WINDOW_MS / 3_600_000} hours; it is rebuilt once the default branch stays at ${short(mainHead)} until ${until} UTC${kept.length ? `, and ${kept.length} car${kept.length === 1 ? "" : "s"} keep${kept.length === 1 ? "s" : ""} its CI meanwhile` : ""}` };
-  }
-  if (running) {
-    const first = keep?.head === mainHead && keep.cars.includes(running.id) ? "" : " (the outside commits touch none of their files)";
-    return { kept, wait: `kept ${kept.map((c) => c.branch).join(", ")}${first}: their CI runs on, and the train is rebuilt on ${short(mainHead)} once it ends` };
-  }
-  return { kept, wait: null };
-}
 export type RebuildOptions = {
   /** PRs that leave the train instead of being rebuilt. */
   drop?: ReadonlySet<number>;
@@ -474,7 +403,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const live = [...kept, ...opened].map((c) => c.id);
     for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
     await endOld();
-    const handed = new Set(old.filter((c) => taken.has(c.id)).map((c) => c.branch));
+    const handed = new Map(old.filter((c) => taken.has(c.id)).map((c) => [c.branch, { fork: c.fork!, pr: c.pr!.number }]));
     const all = [...kept, ...await startCars(ctx, opened.filter((c) => !waits(c)), handed), ...opened.filter(waits)];
     for (const [i, c] of all.entries()) {
       if (i < kept.length) continue;
@@ -514,19 +443,21 @@ function takeOver(old: readonly Car[], cars: NewCar[], taken: Set<number>): void
 }
 
 /**
- * Starts each car's CI (its branch and integration PR); a car on a branch in `handed` took it over from old cars, which hand it over
- * once the car started (handOverCarBranch); a car whose start failed stays `checking` with the error as its summary,
+ * Starts each car's CI (its branch and integration PR); a car on a branch in `handed` took over that old car's PR, which the old
+ * car hands over once the car started on that same PR and fork (handOverCarBranch); a car whose start failed stays `checking` with the error as its summary,
  * unless a merge pause started during the pass (`pausedOnStart`), which leaves its summary intact for `startPending`. The summary a
  * car carries (RebuildOptions.onTop) stays when it starts.
  */
-async function startCars(ctx: PassCtx, cars: readonly Car[], handed: ReadonlySet<string> = new Set()): Promise<Car[]> {
+async function startCars(ctx: PassCtx, cars: readonly Car[], handed: ReadonlyMap<string, { fork: string; pr: number }> = new Map()): Promise<Car[]> {
   const out: Car[] = [];
   for (const c of cars) {
     const at = ctx.now.toISOString();
     const r = await ctx.ci.start(c);
     if (r.ok) {
       await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: c.summary }, onlyIf: ACTIVE_BATCH }]);
-      if (handed.has(c.branch)) await handOverCarBranch(ctx.db, ctx.repo, c.branch, c.id);
+      const from = handed.get(c.branch);
+      // A car that started on another PR (the old one closed meanwhile, or the pipeline's fork changed) leaves the old car to the sweep.
+      if (from && from.pr === r.pr.number && from.fork === r.fork) await handOverCarBranch(ctx.db, ctx.repo, { branch: c.branch, ...from }, c.id);
       out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
     } else if (await pausedOnStart(ctx, c, r.error)) {
       out.push(c);

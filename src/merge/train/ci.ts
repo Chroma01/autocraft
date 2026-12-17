@@ -518,29 +518,31 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       try {
         const who = await pipelineActor(db, repo, deps.exec, deps.bot);
         const fork = await forkOf(w, g, deps.exec, who.login, repo, { run });
-        const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
-        if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
-        await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
         const base = await branchOf(db, repo);
         const below = car.below !== null ? (await loadCars(db, [car.below])).get(car.below) ?? null : null;
         const on = below ? `Builds on ${below.pr ? `[${repo}#${below.pr.number}](${below.pr.url})` : `\`${below.branch}\``}; lands after it.\n\n` : "";
         const links = car.members.map((m) => `- [${repo}#${m.number}](https://github.com/${slugOf(repo)}/pull/${m.number})${approvalText(granted.rows.get(`${repo}#${m.number}`)?.approved ?? null)}`).join("\n");
         const body = `${on}Lands ${car.members.length} approved pull request${car.members.length === 1 ? "" : "s"} together. Each one is merged with its own commits.\n\n${links}\n`;
         const title = `Integration batch ${car.branch}`;
-        // The open PR of this branch: one a rebuilt car took over from the car it replaces (outside.ts rebuildFrom), whose text is
-        // rewritten for this car, or one a crash after `gh pr create` left, adopted instead of failing on "already exists".
+        // The open PR of this branch on the pipeline's fork: one a rebuilt car took over from the car it replaces (outside.ts
+        // rebuildFrom), or one a crash after `gh pr create` left, adopted instead of failing on "already exists". Its text is
+        // rewritten for this car before the push: a text that cannot be rewritten fails the start, so the PR never runs a tip whose
+        // PRs and approvals it does not list, and the publish retry tries again.
         const owner = fork.split("/")[0]!;
         const sel = await ownPrSelect(db, repo, [owner], base);
         const found = await deps.exec("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", car.branch, "--json", sel.json, "--jq", sel.jq]);
         const existing = found.code === 0 ? found.stdout.trim().split("\n")[0] ?? "" : "";
         const adopted = existing.match(PR_URL);
         if (adopted) {
-          const edit = await ghEditBatchPr(w, g, deps.exec, { repo, number: Number(adopted[1]), title, body }, { by: "fixed" }, { run, batch: car.branch });
-          // The PR runs the new tip whatever its text says: a text not rewritten is logged, and the car goes on.
-          if (edit.code !== 0) log(`  ${car.branch}: could not rewrite the text of its PR: ${oneLine(edit.stderr || edit.stdout)}`);
+          const edit = await ghEditBatchPr(w, g, deps.exec, { repo, number: Number(adopted[1]), branch: car.branch, fork, title, body }, { by: "fixed" }, { run, batch: car.branch });
+          if (edit.code !== 0) return { ok: false, error: `the text of the car's PR was not rewritten: ${oneLine(edit.stderr || edit.stdout)}` };
         }
+        const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
+        if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
+        await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
+        // Branch names are reused by rebuilt cars: the car's tip tells its PR creation apart from an earlier car's on the branch.
         const pr = adopted ? { code: 0, stdout: existing, stderr: "" }
-          : await ghOpenPr(w, g, deps.exec, "batch-pr", { repo, target: `${repo}:${car.branch}`, base, head: `${owner}:${car.branch}`, title, body }, { by: "fixed" }, { run });
+          : await ghOpenPr(w, g, deps.exec, "batch-pr", { repo, target: `${repo}:${car.branch}`, base, head: `${owner}:${car.branch}`, title, body, once: car.tip }, { by: "fixed" }, { run });
         const url = pr.stdout.trim().split("\n").pop() ?? "";
         const m = url.match(PR_URL);
         if (pr.code !== 0 || !m) return { ok: false, error: `the car's PR was not opened: ${oneLine(pr.stderr || pr.stdout)}` };
