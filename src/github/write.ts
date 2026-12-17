@@ -1119,6 +1119,18 @@ export async function ghOpenPr(w: Writer, g: Grant, exec: Exec, action: string, 
     ["pr", "create", "--repo", `${slugOf(o.repo)}`, "--base", o.base, "--head", o.head, "--title", scrub(o.title), "--body-file", "-", ...(o.draft ? ["--draft"] : [])], body, onceKey(o.repo, o.base, o.head));
 }
 
+/**
+ * Replaces the title and body of an integration batch PR the merge train reuses: a rebuilt car pushed its new tip to the branch of
+ * the PR (src/merge/train/outside.ts rebuildFrom), so the text names the car's PRs now. Under the grant of the car's push.
+ */
+export async function ghEditBatchPr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number; title: string; body: string }, note: Note, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  exec = await laneExec(w, g, exec);
+  const body = posted(note, o.body), title = scrub(o.title);
+  return viaGh(w, idOf(w, g), exec, "batch-pr-edit", refOf(o.repo, o.number), { ...details, title, text: body },
+    ["pr", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
+}
+
 export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
   covers(g, o.repo, o.number, { closeOwn: true });
   exec = await laneExec(w, g, exec, "close");

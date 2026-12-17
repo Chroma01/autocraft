@@ -1,5 +1,6 @@
 // Ended cars leave nothing behind: integration PRs still open are closed, and branches of merged, superseded and failed cars are
-// deleted through the write wrapper (branch_gone records it). Cars from before the train are swept the same way.
+// deleted through the write wrapper (branch_gone records it), except a branch and PR a rebuilt car took over. Cars from before the
+// train are swept the same way.
 import { loadCars, loadEndedCarBranches, markCarBranchesGone } from "../../data/merge/index.ts";
 import { guardRepo } from "../../github/guard.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
@@ -30,7 +31,10 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
     if (red.id !== c.id) kept.add(red.id);
   }
   const early = ctx.early && [...ctx.early.cars].every((id) => active.has(id)) ? ctx.early.ended : null;
-  const ended = (early ?? await loadEndedCarBranches(ctx.db, repo, BRANCH_SWEEP * 5)).filter((b) => !active.has(b.id));
+  // An active car on the branch of an ended car took over its PR (outside.ts rebuildFrom) and has not handed it over yet: its start
+  // is still to come.
+  const inUse = new Set(train.cars.map((c) => c.branch));
+  const ended = (early ?? await loadEndedCarBranches(ctx.db, repo, BRANCH_SWEEP * 5)).filter((b) => !active.has(b.id) && !inUse.has(b.branch));
   if (!ended.length) return;
   const prs = [...new Set(ended.flatMap((b) => (b.prNumber === null ? [] : [b.prNumber])))];
   const live = new Map((prs.length ? await refreshChecks(ctx.db, ctx.deps.querier, repo, prs) : []).map((c) => [c.number, c.state]));

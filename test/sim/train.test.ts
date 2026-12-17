@@ -16,7 +16,7 @@ import { queueOf } from "../../src/merge/adapter.ts";
 import { BatchGit } from "../../src/merge/batch-git.ts";
 import { buildBurst } from "../../src/merge/train/build.ts";
 import { land, planLanding } from "../../src/merge/train/land.ts";
-import { handleOutside, isOutsidePush } from "../../src/merge/train/outside.ts";
+import { handleOutside, isOutsidePush, stranded } from "../../src/merge/train/outside.ts";
 import { loadParams } from "../../src/merge/train/params.ts";
 import type { Car, PassCtx, Waiting } from "../../src/merge/train/types.ts";
 import { TIP_MISSING } from "../../src/merge/train/ci.ts";
@@ -33,7 +33,7 @@ const REPO = "app";
 const who = { name: SIM_APP, email: "sim@example.invalid" };
 
 /**
- * A pass of the train's modules: an outside push rebuilds, a green car lands, and with the train empty the queue goes into one car.
+ * A pass of the train's modules: an outside push keeps or rebuilds the cars, a green car lands, and with the train empty the queue goes into one car.
  * `bad` lands a car whose run ended red, its first PR ejected at its head after the guard: both invariants must catch it, unless
  * `bad.release` sets the ejection aside, which (b) accepts as the guard does.
  */
@@ -57,7 +57,8 @@ function testPass(bad: { release: boolean } | null): TrainPassRunner {
     const ctx: PassCtx = { db, repo, deps, ci: deps.ci!, git, params: await loadParams(db, repo, now), queue, now, emit, log: p.log, dryRun: false };
     let train = await loadTrain(db, repo);
     const main = (await deps.mainHead(repo, "main"))!;
-    if (await isOutsidePush(ctx, train, main)) train = await handleOutside(ctx, train, main, { who });
+    // As the pass: a new outside push, or cars kept on the old head (a stranded train), until they are rebuilt on the new head.
+    if (await isOutsidePush(ctx, train, main) || stranded(train, main)) train = await handleOutside(ctx, train, main, { who });
     const landing = new Set<number>();
     for (const car of train.cars) {
       if (car.state !== "open") continue;

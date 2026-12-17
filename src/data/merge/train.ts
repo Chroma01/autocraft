@@ -103,7 +103,8 @@ export async function loadLandedCars(db: Db, repo: string, limit: number): Promi
 }
 
 /**
- * Opens a layered batch in one write: cars bottom first, each with its branch name, members and `batch-start` audit row. The first car
+ * Opens a layered batch in one write: cars bottom first, each with its branch name (a new one, or the one it takes over), members and
+ * `batch-start` audit row. The first car
  * is built on `cars[0].below` (or the default branch); every later one on the car before it, whose id its `below` takes. Each car's
  * `burstId` is the first car's id. Every car is of the first car's repo; the write is under that repo's merge domain.
  */
@@ -117,8 +118,10 @@ export async function openBurst(db: Db, cars: readonly NewCar[], at: string, run
     const n = Number((await q.get(q.k.selectFrom("merge_batches").select((eb) => eb.fn.countAll<number>().as("n")).where("repo", "=", repo)
       .where((eb) => kx.like(db, "branch", eb.val(`${prefix}%`)))))!.n);
     const out: number[] = [];
+    let fresh = 0;
     for (const [i, c] of cars.entries()) {
-      const branch = `${prefix}${n + i + 1}`;
+      // A car that takes over an ended car's integration PR keeps its branch (NewCar.branch).
+      const branch = c.branch ?? `${prefix}${n + ++fresh}`;
       const below = i === 0 ? c.below : out[i - 1]!;
       const row = (await q.get(q.k.insertInto("merge_batches").values({
         repo, branch, state: c.state ?? "checking", base_sha: c.base, commit_sha: c.tip, parent_id: c.parentId ?? null, task_id: c.taskId ?? null,
@@ -257,6 +260,46 @@ export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | 
   const q = queryDb(db);
   await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null })
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
+}
+
+/**
+ * Cars the train keeps on an old head after an outside move (src/merge/train/outside.ts handleOutside): `head` is the default branch
+ * head they are rebuilt on once their CI ended, first seen at `since`; `cars` run on, bottom first; `stopped` are the cars above them
+ * whose runs were cancelled (their files overlap the outside commits, or a car below them overlaps).
+ */
+export type OutsideKeep = { head: string; since: string; cars: number[]; stopped: number[] };
+
+/** The train's outside moves: the cars it keeps (null: none), and when it rebuilt for an outside move within the cap's window. */
+export type OutsideState = { keep: OutsideKeep | null; rebuilds: string[] };
+
+/** The repo's outside moves (an empty state when none is stored). 1 statement. */
+export async function loadOutsideState(db: Db, repo: string): Promise<OutsideState> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_state"]).where("repo", "=", repo));
+  try {
+    const v = JSON.parse(r?.outside_state ?? "{}") as Partial<OutsideState>;
+    return { keep: v.keep ?? null, rebuilds: Array.isArray(v.rebuilds) ? v.rebuilds : [] };
+  } catch {
+    return { keep: null, rebuilds: [] };
+  }
+}
+
+/** Stores the repo's outside moves. 1 statement. */
+export async function saveOutsideState(db: Db, repo: string, state: OutsideState, at: string): Promise<void> {
+  const q = queryDb(db);
+  const value = JSON.stringify(state);
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_state: value })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_state", "updated_at"])))), { locks: [mergeDomain(repo)] });
+}
+
+/**
+ * Records that the ended cars of `repo` on `branch` handed it to car `car`, which reuses their branch and integration PR: the sweep
+ * neither closes that PR nor deletes the branch for them. 1 statement.
+ */
+export async function handOverCarBranch(db: Db, repo: string, branch: string, car: number): Promise<void> {
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo).where("branch", "=", branch)
+    .where("id", "<>", car).where("state", "not in", ACTIVE_BATCH)), { locks: [mergeDomain(repo)] });
 }
 
 /**
