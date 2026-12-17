@@ -94,7 +94,7 @@ test("the automatic rule's approval plans a plain blocker found before it, and l
 const approvedRow = (parts: Part[]): ItemRow => row(parts, { goal: "merge", approved: MIRA, started: MIRA });
 
 /** The row after a review run ended with these findings (applyIntent's run-end), on the item's head. */
-function reviewed(r: ItemRow, findings: { title: string; file?: string; line?: number; blocking: boolean }[], headAtStart = HEAD): ItemRow {
+function reviewed(r: ItemRow, findings: Omit<NonNullable<TaskResult["findings"]>[number], "detail">[], headAtStart = HEAD): ItemRow {
   const task = { id: 70, item: ITEM, kind: "review", scope: "pre-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart, state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null } as unknown as Task;
   const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: findings.map((f) => ({ detail: "d", ...f })) } as TaskResult };
   const review = { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null };
@@ -111,6 +111,18 @@ test("a re-review that finds a listed part's defect as blocking promotes that pa
   assert.equal(r.parts.length, 1, "the same defect is the same part");
   assert.equal(stateOf(r, 1), "planned", "a blocking finding of an approved item promotes the listed part");
   assert.equal(r.parts[0]!.blocking, true);
+});
+
+test("promotion preserves a finding's class and stop, and removes its old recommendation", () => {
+  const rule = { ...MIRA, login: AUTO_RULE, via: "auto" as const };
+  const followUp = part(1, { title: "Drops the last row", file: "src/rows.ts", line: 7, recommended: true, state: "planned" });
+  const finding = { title: followUp.title, file: followUp.file, line: followUp.line, blocking: true, class: "regression", stop: "regression" } as const;
+  const r = reviewed(row([followUp], { goal: "merge", approved: rule, started: rule }), [finding]);
+  assert.equal(stateOf(r, 1), "listed", "a newly detected stop still needs a person");
+  assert.equal(r.parts[0]!.blocking, true);
+  assert.equal(r.parts[0]!.class, "regression");
+  assert.equal(r.parts[0]!.stop, "regression");
+  assert.equal(r.parts[0]!.recommended, undefined);
 });
 
 test("a listed part an approved item's re-review still reads as non-blocking stays a follow-up", () => {

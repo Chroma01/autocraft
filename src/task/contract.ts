@@ -82,8 +82,8 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
   /**
-   * `review` (final) of a fresh check (Part.verify): the parts whose blocking finding the check reads at the head. A finding that
-   * names one of them confirms or clears it (src/item/reduce.ts verifyEnds) and is not added as a part again.
+   * `review` (final) of a fresh check (Part.verify): the parts the check reads at the head. A finding that names a target confirms
+   * it; a separate, explicit clearance can clear it (src/item/reduce.ts verifyEnds).
    */
   verify?: number[];
   /**
@@ -390,6 +390,8 @@ export type TaskResult = {
    * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
    */
   uncovered?: string[];
+  /** Verification review: targeted parts explicitly found absent after checking the current source. */
+  verifiedClear?: number[];
   /**
    * Reviews of a pull request: what the code does by type, whatever its label says (ChangeType). The automatic merge rule merges
    * only a head whose reviews state it and find none of the three.

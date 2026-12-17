@@ -684,6 +684,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Part {n} is confirmed by a fresh check: it is fixed, or merged with a written reason, not dropped.", { n: p.n }));
           break;
         }
+        if (p.verify && p.state !== "dropped") {
+          lines.push(t("Part {n} is a {class} blocker: a fresh review of the head decides before it is dropped.", { n: p.n, class: p.class! }));
+          break;
+        }
         p.state = "dropped";
         p.droppedBy = by.login;
         p.droppedAt = by.at;

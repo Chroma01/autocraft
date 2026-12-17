@@ -46,8 +46,8 @@ function task(over: Partial<Task> = {}): Task {
 }
 
 /** The row after the fresh check's review replied with these findings (applyIntent's run-end, as the review reports them). */
-function checked(r: ItemRow, t: Task, findings: TaskResult["findings"] = []): ItemRow {
-  const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings } as TaskResult };
+function checked(r: ItemRow, t: Task, findings: TaskResult["findings"] = [], over: Partial<TaskResult> = {}): ItemRow {
+  const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings, ...over } };
   return applyIntent(r, { item: ITEM, at: NOW, kind: "run-ended", taskId: t.id, runId: 1 } as ItemEvent, { facts: facts(r), task: t, end }).row;
 }
 
@@ -68,7 +68,7 @@ test("dropping a classed blocker starts a fresh check instead: the part stays un
 
 test("a fresh check that finds no such defect drops the part, with the reason recorded", () => {
   const r = command(row([part(1, { class: "regression", file: "src/rows.ts", line: 7 })]), [{ word: "drop", part: 1 }], "drop 1");
-  const after = checked(r, task({ trigger: { verify: [1] } }), []);
+  const after = checked(r, task({ trigger: { verify: [1] } }), [], { verifiedClear: [1] });
   assert.equal(partOf(after, 1).state, "dropped");
   assert.equal(partOf(after, 1).droppedBy, MIRA.login);
   assert.match(partOf(after, 1).droppedWhy ?? "", /found no such defect/);
@@ -77,7 +77,7 @@ test("a fresh check that finds no such defect drops the part, with the reason re
 
 test("a fresh check that finds the defect confirms it, adds no second part, and holds the merge until a person's reason", () => {
   const r = command(row([part(1, { class: "regression", file: "src/rows.ts", line: 7, title: REGRESSION.title })]), [{ word: "drop", part: 1 }], "drop 1");
-  const confirmed = checked(r, task({ trigger: { verify: [1] } }), [{ ...REGRESSION, title: "Last row is dropped" }]);
+  const confirmed = checked(r, task({ trigger: { verify: [1] } }), [{ ...REGRESSION, title: "Last row is dropped", part: 1 }]);
   assert.equal(confirmed.parts.length, 1, "the finding is the part the check names, not a new one");
   assert.equal(partOf(confirmed, 1).verify?.verdict, "confirmed");
   const held = next(facts(confirmed));
@@ -103,6 +103,36 @@ test("a confirmed blocker cannot be dropped: a person fixes it or merges with a 
   const confirmed = row([part(1, { class: "regression", verify: { want: "drop", head: HEAD, by: MIRA.login, at: NOW, verdict: "confirmed" } })]);
   const dropped = command(confirmed, [{ word: "drop", part: 1 }], "drop 1");
   assert.equal(partOf(dropped, 1).state, "listed", "the drop does not go through");
+});
+
+test("repeating drop cannot retire a classed blocker while the first check is pending", () => {
+  const first = command(row([part(1, { class: "regression" })]), [{ word: "drop", part: 1 }], "drop 1");
+  const second = command(first, [{ word: "drop", part: 1 }], "drop 1");
+  assert.deepEqual(partOf(second, 1), partOf(first, 1));
+});
+
+test("missing, uncovered, and stale clearance cannot retire a pending blocker", () => {
+  const pending = command(row([part(1, { class: "regression", file: "src/rows.ts" })]), [{ word: "drop", part: 1 }], "drop 1");
+  const t = task({ trigger: { verify: [1] } });
+  for (const r of [
+    checked(pending, t),
+    checked(pending, t, [], { verifiedClear: [1], uncovered: ["src/rows.ts"] }),
+    checked(pending, { ...t, headAtStart: "old-head" }, [], { verifiedClear: [1] }),
+    checked(pending, t, [], { verifiedClear: [1], reportLost: true }),
+  ]) assert.deepEqual(partOf(r, 1), partOf(pending, 1));
+});
+
+test("the fresh check keeps a separate defect beside the verified blocker", () => {
+  const { title, file, line } = REGRESSION;
+  const pending = command(row([part(1, { class: "regression", title, file, line, state: "planned" })]), [{ word: "drop", part: 1 }], "drop 1");
+  const r = checked(pending, task({ trigger: { verify: [1] } }), [
+    { ...REGRESSION, title: "Last row is dropped", part: 1 },
+    { ...REGRESSION, title: "Header gets sorted as a row", line: line + 1 },
+  ]);
+  assert.equal(partOf(r, 1).state, "listed");
+  assert.equal(partOf(r, 1).verify?.verdict, "confirmed");
+  assert.equal(partOf(r, 2).title, "Header gets sorted as a row");
+  assert.equal(partOf(r, 2).state, "planned");
 });
 
 test("an unclassed blocker is dropped as before, at once", () => {

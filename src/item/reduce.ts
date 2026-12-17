@@ -1050,7 +1050,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // findings judge the fix-up it read (fixCheckEnds).
       if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
       else if (!(task.kind === "review" && task.scope === "post-merge")) {
-        if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at);
+        if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at, liveHead);
         addFindings(row, task, result, result.recommendation);
       }
       reviewEnds(row, task, result, false);
@@ -1626,7 +1626,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const keyOf = (x: { title: string; file?: string; line?: number }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding a part already has (the same title, file and line) is that part, not a new one; a blocking one promotes it (promoted).
   const known = new Map(row.parts.flatMap((p, i) => (p.state !== "dropped" ? [[keyOf(p), i] as const] : [])));
-  const promote = new Set<number>();
+  const promote = new Map<number, NonNullable<TaskResult["findings"]>[number]>();
   const verifying = task.trigger.verify ?? [];
   const taken = new Set(before);
   const free = () => Math.max(0, ...taken) + 1;
@@ -1636,11 +1636,11 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const k = keyOf(f);
     const at = known.get(k);
     if (at !== undefined) {
-      if (approved && f.blocking) promote.add(at);
+      if (approved && f.blocking) promote.set(at, f);
       return;
     }
     // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
-    if (verifying.length && row.parts.some((p) => verifying.includes(p.n) && verifyMatch(p, f))) return;
+    if (f.blocking && verifying.some((n) => n === f.part)) return;
     if (addedKeys.has(k)) return;
     addedKeys.add(k);
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
@@ -1652,7 +1652,10 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const inPr = approved && task.kind === "review" && task.scope === "pre-merge" && f.inPr === true;
     added.push(!held(part) && ((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement)) ? plan(part) : part);
   });
-  if (promote.size && row.approved !== null) row.parts = row.parts.map((p, i) => (promote.has(i) ? promoted(p, row.approved!, task) : p));
+  if (promote.size && row.approved !== null) row.parts = row.parts.map((p, i) => {
+    const finding = promote.get(i);
+    return finding ? promoted(p, row.approved!, task, finding) : p;
+  });
   if (added.length) row.parts = [...row.parts, ...added];
 }
 
@@ -1660,41 +1663,38 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
  * A blocking finding of an approved item that a part the item has already names (the same title, file and line) promotes it
  * (addFindings): a listed part the review now finds blocking is planned, so its fix runs before the merge. A fixed part a review
  * of its own head still finds is not made: it is planned again, one check failure more (checkFailed, as a fix-check's finding is).
- * Only what plannable allows: a placement part, one whose fix failed twice, one a person accepted or a fresh check decides, and a
- * rule-approved part with a stop, stay as they are. Pure.
+ * Preserve the review's class and stop before deciding whether its blocker can be planned. Placement, accepted parts and
+ * parts a fresh check is deciding are not reopened here. Pure.
  */
-function promoted(p: Part, approval: By, task: Task): Part {
-  if (p.state === "listed") {
-    const blocker = { ...p, blocking: true };
-    return plannable(blocker, approval) ? { ...blocker, state: "planned" } : p;
-  }
-  if (p.state !== "fixed" || task.headAtStart === null || p.fixedAt !== task.headAtStart) return p;
-  const { fixedAt: _fixedAt, ...rest } = p;
-  const blocker = { ...rest, state: "listed" as const, blocking: true };
-  return plannable(blocker, approval) ? { ...blocker, state: "planned", checkFailed: (p.checkFailed ?? 0) + 1 } : p;
+function promoted(p: Part, approval: By, task: Task, finding: NonNullable<TaskResult["findings"]>[number]): Part {
+  if (p.placement || p.accepted || p.verify) return p;
+  const wasFixed = p.state === "fixed";
+  if (wasFixed && (task.headAtStart === null || p.fixedAt !== task.headAtStart || (p.checkFailed ?? 0) >= 2)) return p;
+  const { fixedAt: _fixedAt, recommended: _recommended, ...rest } = p;
+  const blocker = { ...rest, state: "listed" as const, blocking: true, ...(finding.class && { class: finding.class }), ...(finding.stop && { stop: finding.stop }) };
+  return plannable(blocker, approval)
+    ? { ...blocker, state: "planned", ...(wasFixed && { checkFailed: (p.checkFailed ?? 0) + 1 }) }
+    : blocker;
 }
-
-/** Whether a review's finding is the defect a part names: the same title, or the same file within a few lines. */
-export function verifyMatch(p: Pick<Part, "title" | "file" | "line">, f: { title: string; file?: string; line?: number }): boolean {
-  if (p.title.trim().toLowerCase() === f.title.trim().toLowerCase()) return true;
-  return !!p.file && p.file === f.file && (p.line === undefined || f.line === undefined || Math.abs(p.line - f.line) <= VERIFY_LINES);
-}
-
-/** How many lines apart a finding and a part's line may be and still name the same defect (verifyMatch). */
-const VERIFY_LINES = 10;
 
 /**
  * The end of a fresh check (Part.verify): each part it decides is confirmed when the review reads its defect at the head, and
  * otherwise cleared: dropped, with the reason recorded (droppedWhy). Parts a check did not name are left as they are.
  */
-function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string): void {
+function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, liveHead: string | null): void {
+  const head = task.headAtStart;
+  // A retained review can end after the head moved. Require a review started on the live head, with a usable report.
+  if (head === null || head !== liveHead || (result.steeredTo && result.steeredTo !== head) || result.reportLost || result.question) return;
   const named = new Set(task.trigger.verify ?? []);
   const findings = result.findings ?? [];
+  const uncovered = result.uncovered ?? [];
   row.parts = row.parts.map((p) => {
     if (!named.has(p.n) || !p.verify || p.verify.verdict !== undefined || (p.state !== "listed" && p.state !== "planned")) return p;
-    const head = task.headAtStart ?? p.verify.head;
     const verify = { ...p.verify, head };
-    if (findings.some((f) => f.blocking && verifyMatch(p, f))) return { ...p, verify: { ...verify, verdict: "confirmed" as const } };
+    if (findings.some((f) => f.blocking && (f.part === p.n || (f.part === undefined && f.title === p.title && f.file === p.file && f.line === p.line)))) {
+      return { ...p, state: "listed" as const, verify: { ...verify, verdict: "confirmed" as const } };
+    }
+    if ((p.file === undefined ? uncovered.length > 0 : uncovered.includes(p.file)) || !result.verifiedClear?.includes(p.n)) return p;
     return { ...p, state: "dropped" as const, droppedBy: p.verify.by, droppedAt: at, droppedWhy: t("a fresh check of {head} found no such defect", { head: short(head) }), verify };
   });
 }
