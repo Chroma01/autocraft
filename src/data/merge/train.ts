@@ -255,11 +255,31 @@ export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen
   return r?.outside_sha && r.outside_at && r.outside_first ? { head: r.outside_sha, at: r.outside_at, first: r.outside_first } : null;
 }
 
-/** Sets or clears (null) the repo's outside push waited on. 1 statement. */
-export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string): Promise<void> {
+/** An outside push the train saw: the default branch head, and when it was first seen (src/merge/train/outside.ts withOutsidePush). */
+export type OutsidePush = { head: string; at: string };
+
+/** The outside pushes the repo's series kept (outside_history; the series' ending does not clear them). Empty when none. 1 statement. */
+export async function loadOutsideHistory(db: Db, repo: string): Promise<OutsidePush[]> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_history"]).where("repo", "=", repo));
+  try {
+    const v = JSON.parse(r?.outside_history ?? "[]") as unknown;
+    return Array.isArray(v) ? v.filter((p): p is OutsidePush => typeof p?.head === "string" && typeof p?.at === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Sets or clears (null) the repo's outside push waited on, and, when given, stores the outside pushes seen (`history`) in the same
+ * write. 1 statement. Without `history` the stored pushes are kept.
+ */
+export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string, history?: readonly OutsidePush[]): Promise<void> {
+  const q = queryDb(db);
+  const values = { repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null };
+  const row = history ? { ...values, outside_history: JSON.stringify(history) } : values;
+  const set = history ? kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at", "outside_history"]) : kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"]);
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values(row).onConflict((oc) => oc.column("repo").doUpdateSet(set))), { locks: [mergeDomain(repo)] });
 }
 
 /** The train's outside rebuilds within the rebuild cap's window (src/merge/train/outside.ts outsideCap): when each ran. */

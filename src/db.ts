@@ -219,6 +219,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_repo_state", "outside_sha", "TEXT"],
   ["merge_repo_state", "outside_at", "TEXT"],
   ["merge_repo_state", "outside_first", "TEXT"],
+  // The outside pushes the train saw, kept across series to size the hold (src/merge/train/outside.ts): JSON [{ head, at }].
+  ["merge_repo_state", "outside_history", "TEXT"],
   // The train's per-PR marks across passes, which may run in any merge job (src/data/merge/train.ts TrainMarks): JSON.
   ["merge_repo_state", "train_marks", "TEXT"],
   // The train's recent rebuilds for outside pushes, for its rebuild cap (src/data/merge/train.ts OutsideState): JSON.
