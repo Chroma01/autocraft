@@ -4,6 +4,7 @@
 // neutral with the reason once the item leaves the queue. A ruleset that requires the check from the app lets only AutoCraft
 // merge. Every write goes through src/github/write.ts with the app's installation token, which is what a ruleset pins.
 import type { Db } from "../db/index.ts";
+import { githubReadOnly } from "../github/read-only.ts";
 import { guardRepo, type Guarded, type GuardedRepo } from "../github/guard.ts";
 import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
@@ -251,6 +252,8 @@ export async function noteTakenBack(db: Db, at: string, item: ItemKey): Promise<
  * same state can be queued again (after a failed or skipped write, or on a return to an earlier state). Returns how many were queued.
  */
 export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope = {}): Promise<number> {
+  // The read-only mode would refuse each write, and a later pass would queue the keyless effect again.
+  if (githubReadOnly()) return 0;
   const effects: Effect[] = [];
   const wanted = await wantedOf(db, at, o);
   const pending = wanted.length ? await pendingEffects(db, "merge-check", wanted.filter((w) => w.want).map((w) => w.item)) : new Map<string, Effect>();

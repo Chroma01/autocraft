@@ -173,6 +173,23 @@ describe("github app registration", () => {
     assert.ok(state, "the start page posts to GitHub with a state");
     assert.match(page, /&#34;active&#34;:false/);
     assert.match(page, /&#34;callback_urls&#34;:\[&#34;http:\/\/127\.0\.0\.1:\d+\/auth\/callback&#34;,&#34;http:\/\/127\.0\.0\.1:\d+\/discord\/github\/callback&#34;\]/);
+    // The manifest's permissions: the usual ones write; in the read-only mode every one only reads.
+    const permissions = (html: string): Record<string, string> => {
+      const json = /&#34;default_permissions&#34;:(\{[^}]*\})/.exec(html)?.[1];
+      assert.ok(json, "the start page posts the manifest's permissions");
+      return JSON.parse(json.replaceAll("&#34;", "\"")) as Record<string, string>;
+    };
+    const usual = permissions(page);
+    for (const p of ["contents", "pull_requests", "issues", "actions"]) assert.equal(usual[p], "write", p);
+    process.env.AUTOCRAFT_GITHUB_READ_ONLY = "1";
+    let readOnly: Record<string, string>;
+    try {
+      readOnly = permissions(await (await boss.post("/auth/github-app/start", { name: "AutoCraft", csrf: await boss.csrf() })).text());
+    } finally {
+      delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
+    }
+    assert.deepEqual([...new Set(Object.values(readOnly))], ["read"]);
+    for (const p of ["metadata", "contents", "pull_requests", "issues", "actions", "checks"]) assert.equal(readOnly[p], "read", p);
 
     const done = await boss.req(`/auth/github-app/callback?code=good-code&state=${state}`);
     assert.equal(done.status, 303);

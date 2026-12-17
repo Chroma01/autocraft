@@ -9,6 +9,7 @@
 import { createSign } from "node:crypto";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { effect } from "../db/effects.ts";
+import { githubReadOnly } from "./read-only.ts";
 
 export const GITHUB_API = "https://api.github.com";
 export const REPO_URL = "https://github.com/storytold/autocraft";
@@ -41,11 +42,14 @@ export function appManifest(name: string, baseUrl: string): Manifest {
     setup_url: `${baseUrl}/auth/github-app/setup`,
     callback_urls: [`${baseUrl}/auth/callback`, `${baseUrl}/discord/github/callback`],
     public: false,
-    default_permissions: {
-      metadata: "read", contents: "write", pull_requests: "write", issues: "write", actions: "write", repository_advisories: "write",
-      // CI state reads (main-ci, main-fix, verify, the merge queue's checks): the installation token answers 403 without them.
-      checks: "read",
-    },
+    // The read-only mode (src/github/read-only.ts) asks only for what sync and reviews read: code, pull requests, issues and CI.
+    default_permissions: githubReadOnly()
+      ? { metadata: "read", contents: "read", pull_requests: "read", issues: "read", actions: "read", checks: "read" }
+      : {
+        metadata: "read", contents: "write", pull_requests: "write", issues: "write", actions: "write", repository_advisories: "write",
+        // CI state reads (main-ci, main-fix, verify, the merge queue's checks): the installation token answers 403 without them.
+        checks: "read",
+      },
     default_events: [],
   };
 }

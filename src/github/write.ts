@@ -16,6 +16,7 @@ import { Client, type Querier } from "../mirror.ts";
 import { appChildEnv, AppNotInstalledError, installationToken, RepoNotInInstallationError, type TokenScope } from "./install-token.ts";
 import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
+import { githubReadOnly, isReadOnlyRefusal, readOnlyRefusal } from "./read-only.ts";
 import { byUs, commentMade, issueMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
 import { editedBody } from "./edited-body.ts";
@@ -517,6 +518,14 @@ function untrack(id: number): void {
   inFlight.delete(id);
 }
 
+/** The GitHub App's own administration, which writes to no item or repository: the read-only mode lets it through (src/github/read-only.ts). */
+const APP_ADMIN_ACTIONS: ReadonlySet<string> = new Set(["github-app-manager", "app-install-removed", "webhook-redeliver"]);
+
+/** In the read-only mode every other write is refused here, before its audit row or request: GithubReadOnlyError, marked unsent. */
+function refuseReadOnly(action: string, target: string): void {
+  if (githubReadOnly() && !APP_ADMIN_ACTIONS.has(action)) throw readOnlyRefusal(`${action} on ${target}`);
+}
+
 /**
  * Adds the row before the write, so a crash during the call leaves a "started" row: an unknown outcome. Paces the write;
  * throws WritePacedError when the wait would pass the bound. After stopWrites it parks instead, once `beforePark` has undone
@@ -524,6 +533,7 @@ function untrack(id: number): void {
  */
 async function begin(w: Writer, action: string, target: string, details: Details, owner?: string | null, beforePark?: () => Promise<void>): Promise<number> {
   refuseEnded();
+  refuseReadOnly(action, target);
   const g = gate();
   // The caller is past the bookkeeping of its earlier write.
   g.owed = Math.max(0, g.owed - 1);
@@ -567,6 +577,7 @@ async function beginMany(w: Writer, action: string, rows: readonly { target: str
     return;
   }
   refuseEnded();
+  for (const r of rows) refuseReadOnly(action, r.target);
   const g = gate();
   g.owed = Math.max(0, g.owed - 1);
   g.wake?.();
@@ -786,6 +797,7 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const t0 = clock();
   refuseEnded();
+  refuseReadOnly(action, target);
   for (;;) {
     if (gate().stoppedWhy !== null) return await park();
     if (!pace) break;
@@ -1192,18 +1204,19 @@ export class IssueError extends Error {
   noAccess: boolean;
   /** This call sent nothing: whether an earlier try made the issue is not known (UnsettledError). */
   unsettled: boolean;
-  constructor(message: string, clear: boolean, later = false, o: { unsent?: boolean; noAccess?: boolean; unsettled?: boolean } = {}) {
-    super(message); this.clear = clear; this.later = later; this.unsent = o.unsent ?? false; this.noAccess = o.noAccess ?? false; this.unsettled = o.unsettled ?? false;
+  constructor(message: string, clear: boolean, later = false, o: { unsent?: boolean; noAccess?: boolean; unsettled?: boolean; cause?: unknown } = {}) {
+    super(message, o.cause === undefined ? undefined : { cause: o.cause }); this.clear = clear; this.later = later; this.unsent = o.unsent ?? false; this.noAccess = o.noAccess ?? false; this.unsettled = o.unsettled ?? false;
   }
 }
 
 /**
  * What a create that threw says about the issue. Only an error from before the request (marked unsent, the pacing's included) shows that this
- * call made none: anything else may have come after GitHub made it, a failed write of the audit row included.
+ * call made none: anything else may have come after GitHub made it, a failed write of the audit row included. A refusal of the read-only
+ * mode is final, not a later try's: it keeps the error as its cause.
  */
 function issueErrorOf(e: unknown): IssueError {
   const unsent = isUnsent(e), unsettled = e instanceof UnsettledError;
-  return new IssueError(oneLine(String((e as Error).message ?? e)), unsent, unsent && !(e instanceof AppNoAccessError), { unsent, noAccess: (unsettled ? e.cause : e) instanceof AppNoAccessError, unsettled });
+  return new IssueError(oneLine(String((e as Error).message ?? e)), unsent, unsent && !(e instanceof AppNoAccessError) && !isReadOnlyRefusal(e), { unsent, noAccess: (unsettled ? e.cause : e) instanceof AppNoAccessError, unsettled, cause: e });
 }
 
 /** The same of a create whose command failed. */
