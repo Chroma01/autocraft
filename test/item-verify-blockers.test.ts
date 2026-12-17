@@ -131,8 +131,11 @@ test("the fresh check keeps a separate defect beside the verified blocker", () =
   ]);
   assert.equal(partOf(r, 1).state, "listed");
   assert.equal(partOf(r, 1).verify?.verdict, "confirmed");
-  assert.equal(partOf(r, 2).title, "Header gets sorted as a row");
-  assert.equal(partOf(r, 2).state, "planned");
+  // The already-numbered verification finding can leave a gap in the new parts.
+  const separate = r.parts.filter(({ n }) => n !== 1);
+  assert.deepEqual(separate.map(({ title, state }) => ({ title, state })), [
+    { title: "Header gets sorted as a row", state: "planned" },
+  ]);
 });
 
 test("an unclassed blocker is dropped as before, at once", () => {
