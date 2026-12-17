@@ -16,7 +16,12 @@ export class BatchGit extends Git {
     if (r.code === 1) return null;
     // The whole of git's stderr, not its last line: a missing object is named on an earlier line ("error: Could not read <id>")
     // than the fatal one git 2.43 ends on ("refusing to merge unrelated histories"), and the caller tells a read error by it.
-    if (r.code !== 0) throw new Error(`git merge-tree failed: ${r.stderr.trim() ? r.stderr.trim().split("\n").map((l) => l.trim()).filter(Boolean).join("; ") : failReason(r)}`);
+    if (r.code !== 0) {
+      const lines = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean);
+      // With no stderr, or when a signal ended git, failReason names the kill and the run time; the stderr lines come first.
+      const why = lines.length === 0 ? failReason(r) : r.signal ? `${lines.join("; ")}; ${failReason({ ...r, stderr: "" })}` : lines.join("; ");
+      throw new Error(`git merge-tree failed: ${why}`);
+    }
     return r.stdout.split("\n")[0]!.trim();
   }
 
