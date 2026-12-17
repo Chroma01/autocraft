@@ -158,13 +158,18 @@ test("a repo name from a component is refused unless it is tracked", async () =>
   assert.match(a.ok ? "" : a.why, /is not a tracked repo/);
 });
 
-test("a refused pick is answered in an ephemeral reply with its reason", async () => {
+test("a refused pick is acknowledged and then answered ephemerally with its reason", async () => {
   await track("app");
-  const replies: { type: number; content?: string; ephemeral?: boolean }[] = [];
+  const replies: { type: number; ephemeral?: boolean }[] = [];
   const rest: CommandRest = {
     createMessage: async () => ({ id: "m1" }), editMessage: async () => {}, deleteMessage: async () => {}, pinMessage: async () => {},
   };
-  const fake = { ...rest, interactionCallback: async (_i: string, _t: string, type: number, data?: { content?: string; ephemeral?: boolean }) => { replies.push({ type, content: data?.content, ephemeral: data?.ephemeral }); }, editInteractionResponse: async () => {}, overwriteGuildCommands: async () => {} };
+  const edits: (string | undefined)[] = [];
+  const fake = {
+    ...rest,
+    interactionCallback: async (_i: string, _t: string, type: number, data?: { ephemeral?: boolean }) => { replies.push({ type, ephemeral: data?.ephemeral }); },
+    editInteractionResponse: async (_a: string, _t: string, b: { content?: string }) => { edits.push(b.content); },
+  };
   const ix = new Interactions(fake as never, (l) => assert.fail(l));
   installCommandPanel(ix, { db, keys, rest, log: () => {}, permission: WRITE });
   const i: Interaction = {
@@ -172,11 +177,41 @@ test("a refused pick is answered in an ephemeral reply with its reason", async (
     member: { user: { id: "nobody" }, roles: [] }, data: { custom_id: "cpanel:pick", values: ["app"] } as Interaction["data"],
   };
   ix.dispatch("INTERACTION_CREATE", i);
-  for (let k = 0; k < 500 && !replies.length; k++) await new Promise((r) => setTimeout(r, 5));
-  const last = replies.at(-1);
-  assert.ok(last, "the pick was answered");
-  assert.equal(last.ephemeral, true);
-  assert.equal(last.content, NOT_LINKED);
+  for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(replies, [{ type: 5, ephemeral: true }]);
+  assert.deepEqual(edits, [NOT_LINKED]);
+});
+
+test("opening the break form does not wait on GitHub; its submission checks write access after deferring", async () => {
+  await track("app");
+  await linked("op-async", "doris", "operator");
+  const events: string[] = [];
+  const edits: (string | undefined)[] = [];
+  const rest: CommandRest = {
+    createMessage: async () => ({ id: "m1" }), editMessage: async () => {}, deleteMessage: async () => {}, pinMessage: async () => {},
+  };
+  const fake = {
+    ...rest,
+    interactionCallback: async (_i: string, _t: string, type: number) => { events.push(`ack:${type}`); },
+    editInteractionResponse: async (_a: string, _t: string, b: { content?: string }) => { edits.push(b.content); },
+  };
+  const ix = new Interactions(fake as never, (l) => assert.fail(l));
+  installCommandPanel(ix, { db, keys, rest, log: () => {}, permission: async () => { events.push("permission"); return await READ_ONLY(); } });
+  const i: Interaction = {
+    id: "open-form", token: "form", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
+    member: { user: { id: "op-async" }, roles: [] }, data: { custom_id: "cpanel:pull:app" },
+  };
+  ix.dispatch("INTERACTION_CREATE", i);
+  for (let k = 0; k < 500 && !events.length; k++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(events, ["ack:9"]);
+  ix.dispatch("INTERACTION_CREATE", { ...i, id: "submitted", type: 5, data: {
+    custom_id: "cpanel:pullform:app",
+    components: [{ component: { custom_id: "reason", value: "routine maintenance" } }, { component: { custom_id: "duration", value: "until" } }],
+  } });
+  for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(events, ["ack:9", "ack:5", "permission"]);
+  assert.match(edits[0] ?? "", /no write access to app/);
+  assert.ok(!await loadTrip(db, "merge:app"), "no break was created");
 });
 
 test("decisions are counted per maintainer and per repo, oldest first, with no question text", async () => {
@@ -248,6 +283,20 @@ test("the panel lists attention repos, collapses the rest to a count, and caps t
   assert.deepEqual(select.options?.map((o) => o.value), ["app"], "the select offers the attention repos only");
 });
 
+test("the panel keeps the complete overflow and decision footers within Discord's content limit", () => {
+  const logins = Array.from({ length: 12 }, (_, i) => ({ login: `maintainer-${i}`, count: 1, oldestAt: PAST, kinds: ["decision"], repos: ["app"] }));
+  // Vary row width so this covers panels whose repo lines almost reach the cap before the footers.
+  for (let width = 4; width <= 60; width++) {
+    const repos = Array.from({ length: 80 }, (_, i) => ({ repo: `repo-${String(i).padStart(2, "0")}-${"x".repeat(width)}`, queue: 1 }));
+    const body = renderPanel(boardOf(repos, logins, logins.length));
+    const content = body.content ?? "";
+    assert.ok(content.length <= 2000, `message with width ${width} fits`);
+    assert.match(content, /\+\d+ more: pick a repo/);
+    assert.match(content, /\*\*Open decisions\*\*: 12 across 12 maintainers/);
+    assert.match(content, /\+\d+ more maintainers\.$/);
+  }
+});
+
 test("the control view shows the repo's state and the buttons it can press", () => {
   const board = boardOf([{ repo: "app", on: false, pulled: null, queue: 1 }]);
   const off = renderRepoView(board, "app");
@@ -256,7 +305,7 @@ test("the control view shows the repo's state and the buttons it can press", () 
   assert.match(off.content ?? "", /AutoCraft: off/);
   const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "r", by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } }]), "app", "Break pulled.");
   const ids = ((pulled.components as { components: { custom_id: string }[] }[])[0]!).components.map((b) => b.custom_id);
-  assert.equal(ids[0], "cpanel:release:app", "a pulled break is released, not pulled again");
+  assert.deepEqual(ids, ["cpanel:release:app", "cpanel:pull:app", "cpanel:switch:app:off", "cpanel:view:app"], "a pulled break can be released or replaced");
   assert.match(pulled.content ?? "", /until released/);
   assert.match(pulled.content ?? "", /Break pulled\./);
 });
@@ -284,4 +333,35 @@ test("the panel is posted once and edited in place, and removed from a channel t
   await ensureCommandPanels(db, rest, (l) => logs.push(l));
   assert.deepEqual(calls, ["delete ops-2 p1"], "a channel the flag left loses its panel");
   assert.equal((await loadCommandPanels(db)).length, 0);
+});
+
+test("overlapping panel refreshes create once and retry failed pin and deletion on a later pass", async () => {
+  await saveChannels(db, [{ channelId: "ops-retry", guildId: "g1", guildName: "Guild", name: "retry" }]);
+  await markCommand(db, "ops-retry", true);
+  const calls: string[] = [], logs: string[] = [];
+  let releaseCreate!: () => void;
+  let createStarted!: () => void;
+  const mayCreate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+  const creating = new Promise<void>((resolve) => { createStarted = resolve; });
+  let pins = 0, deletes = 0;
+  const rest: CommandRest = {
+    createMessage: async () => { calls.push("create"); createStarted(); await mayCreate; return { id: "retry-panel" }; },
+    editMessage: async () => { calls.push("edit"); },
+    pinMessage: async () => { calls.push("pin"); if (++pins === 1) throw new Error("temporary pin failure"); },
+    deleteMessage: async () => { calls.push("delete"); if (++deletes === 1) throw new Error("temporary delete failure"); },
+  };
+  const run = () => ensureCommandPanels(db, rest, (l) => logs.push(l));
+  const first = run();
+  await creating;
+  const second = run();
+  releaseCreate();
+  assert.deepEqual(await Promise.all([first, second]), [1, 1]);
+  assert.deepEqual(calls, ["create", "pin", "edit", "pin"]);
+  await markCommand(db, "ops-retry", false);
+  await run();
+  assert.equal((await loadCommandPanels(db)).find((c) => c.channelId === "ops-retry")?.commandMessage, "retry-panel");
+  await run();
+  assert.equal((await loadCommandPanels(db)).find((c) => c.channelId === "ops-retry"), undefined);
+  assert.deepEqual(calls.slice(-2), ["delete", "delete"]);
+  assert.deepEqual(logs.map((l) => l.split(" failed: ")[1]), ["temporary pin failure", "temporary delete failure"]);
 });

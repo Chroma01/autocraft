@@ -42,7 +42,7 @@ export type RepoBoard = {
 export type Board = { repos: RepoBoard[]; logins: DecisionLogin[]; decisionTotal: number };
 
 /** Discord's limits: a select holds 25 options, a message 2000 characters, a button's custom id 100. */
-const SELECT_MAX = 25, LOGINS_MAX = 10, CONTENT_MAX = 1900, CUSTOM_ID_MAX = 100, REASON_SHOWN = 80;
+const SELECT_MAX = 25, LOGINS_MAX = 10, CONTENT_MAX = 2000, CUSTOM_ID_MAX = 100, REASON_SHOWN = 80;
 
 const ms = (iso: string): number => Date.parse(iso);
 /** Discord's relative timestamp: "in 3 hours", "2 days ago". */
@@ -108,27 +108,29 @@ export function renderPanel(board: Board): MessageBody {
   lines.push(attention.length
     ? `**${attention.length} repo${attention.length === 1 ? "" : "s"} need${attention.length === 1 ? "s" : ""} attention**${quiet ? `, ${quiet} other${quiet === 1 ? "" : "s"} have nothing to report` : ""}`
     : `Nothing needs attention: ${board.repos.length} tracked repo${board.repos.length === 1 ? "" : "s"} with nothing to report.`);
-  const shown: string[] = [];
-  for (const r of attention) shown.push(repoLine(r));
+  const logins = [...board.logins].sort((a, b) => a.oldestAt.localeCompare(b.oldestAt) || a.login.localeCompare(b.login));
+  const decisionsHeader = logins.length || board.decisionTotal
+    ? `\n**Open decisions**: ${board.decisionTotal} across ${logins.length} maintainer${logins.length === 1 ? "" : "s"}` : "";
+  const repoOverflow = (n: number) => n ? `\n+${n} more: pick a repo from the menu, or find it by name.` : "";
+  const loginOverflow = (n: number) => n ? `\n+${n} more maintainer${n === 1 ? "" : "s"}.` : "";
   let text = lines.join("\n");
   let kept = 0;
-  for (const l of shown) {
-    if (text.length + l.length + 1 > CONTENT_MAX) break;
-    text += `\n${l}`;
+  for (const r of attention) {
+    const row = `\n${repoLine(r)}`;
+    const footers = repoOverflow(attention.length - kept - 1) + decisionsHeader + loginOverflow(logins.length);
+    if (text.length + row.length + footers.length > CONTENT_MAX) break;
+    text += row;
     kept++;
   }
-  if (kept < shown.length) text += `\n+${shown.length - kept} more: pick a repo from the menu, or find it by name.`;
-  if (board.logins.length || board.decisionTotal) {
-    const logins = [...board.logins].sort((a, b) => a.oldestAt.localeCompare(b.oldestAt) || a.login.localeCompare(b.login));
-    text += `\n**Open decisions**: ${board.decisionTotal} across ${board.logins.length} maintainer${board.logins.length === 1 ? "" : "s"}`;
-    let more = 0;
-    for (const [i, g] of logins.entries()) {
-      const line = `- ${g.login}: ${g.count}, oldest ${ago(g.oldestAt)}, ${g.kinds.join(", ")}; ${g.repos.map((r) => `\`${r}\``).join(", ")}`;
-      if (i >= LOGINS_MAX || text.length + line.length + 1 > CONTENT_MAX) { more = logins.length - i; break; }
-      text += `\n${line}`;
-    }
-    if (more) text += `\n+${more} more maintainer${more === 1 ? "" : "s"}.`;
+  text += repoOverflow(attention.length - kept) + decisionsHeader;
+  let shownLogins = 0;
+  for (const g of logins) {
+    const row = `\n- ${g.login}: ${g.count}, oldest ${ago(g.oldestAt)}, ${g.kinds.join(", ")}; ${g.repos.map((r) => `\`${r}\``).join(", ")}`;
+    if (shownLogins >= LOGINS_MAX || text.length + row.length + loginOverflow(logins.length - shownLogins - 1).length > CONTENT_MAX) break;
+    text += row;
+    shownLogins++;
   }
+  text += loginOverflow(logins.length - shownLogins);
   const options = attention.filter((r) => r.repo.length <= 100).slice(0, SELECT_MAX).map((r) => ({ label: r.repo, value: r.repo, description: summaryOf(r) || undefined }));
   const components: unknown[] = [];
   if (options.length) components.push({ type: 1, components: [{ type: 3, custom_id: "cpanel:pick", placeholder: "Choose a repo", min_values: 1, max_values: 1, options }] });
@@ -155,19 +157,37 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
     : "Open decisions: none");
   if (notice) lines.push("", notice);
   const buttons: unknown[] = [];
-  const ids = [r.pulled ? `cpanel:release:${repo}` : `cpanel:pull:${repo}`, `cpanel:switch:${repo}:${r.on ? "off" : "on"}`, `cpanel:view:${repo}`];
-  if (ids.every((id) => id.length <= CUSTOM_ID_MAX)) {
+  const pull = `cpanel:pull:${repo}`, release = `cpanel:release:${repo}`;
+  const toggle = `cpanel:switch:${repo}:${r.on ? "off" : "on"}`, refresh = `cpanel:view:${repo}`;
+  if ([pull, release, toggle, refresh].every((id) => id.length <= CUSTOM_ID_MAX)) {
     buttons.push(
-      r.pulled ? button("Release break", ids[0]!, 3) : button("Pull break", ids[0]!, 4),
-      button(r.on ? "Turn AutoCraft off" : "Turn AutoCraft on", ids[1]!, r.on ? 4 : 3),
-      button("Refresh", ids[2]!, 2),
+      ...(r.pulled ? [button("Release break", release, 3), button("Replace break", pull, 4)] : [button("Pull break", pull, 4)]),
+      button(r.on ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.on ? 4 : 3),
+      button("Refresh", refresh, 2),
     );
   } else lines.push("This repo's name is too long for the buttons here; use the dashboard.");
   return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: buttons.length ? [{ type: 1, components: buttons }] : [] };
 }
 
+// The watcher and interaction handlers share one Discord client/database in this process. Serialize the read/create/write pass
+// so a second refresh sees the ID recorded by the first. Remember successful pins only; an unsuccessful pin is retried.
+type PanelSync = { tail: Promise<void>; pinned: Map<string, string> };
+const panelSync = new WeakMap<Db, PanelSync>();
+
 /** Posts or edits the panel in each flagged channel, and removes it from a channel the flag left. Returns the channels it reached. */
-export async function ensureCommandPanels(db: Db, rest: CommandRest, log: (l: string) => void): Promise<number> {
+export function ensureCommandPanels(db: Db, rest: CommandRest, log: (l: string) => void): Promise<number> {
+  let sync = panelSync.get(db);
+  if (!sync) {
+    sync = { tail: Promise.resolve(), pinned: new Map() };
+    panelSync.set(db, sync);
+  }
+  const { pinned } = sync;
+  const pass = sync.tail.then(() => refreshCommandPanels(db, rest, log, pinned));
+  sync.tail = pass.then(() => {}, () => {});
+  return pass;
+}
+
+async function refreshCommandPanels(db: Db, rest: CommandRest, log: (l: string) => void, pinned: Map<string, string>): Promise<number> {
   const panels = await loadCommandPanels(db);
   if (!panels.length) return 0;
   const body = renderPanel(await loadBoard(db));
@@ -175,24 +195,38 @@ export async function ensureCommandPanels(db: Db, rest: CommandRest, log: (l: st
   for (const p of panels) {
     if (!p.command) {
       if (p.commandMessage) {
-        await rest.deleteMessage(p.channelId, p.commandMessage).catch((e: Error) => log(`discord: removing the control panel from ${p.channelId} failed: ${e.message}`));
-        await setCommandMessage(db, p.channelId, null);
+        try {
+          await rest.deleteMessage(p.channelId, p.commandMessage);
+          await setCommandMessage(db, p.channelId, null);
+          pinned.delete(p.channelId);
+        } catch (e) {
+          log(`discord: removing the control panel from ${p.channelId} failed: ${(e as Error).message}`);
+        }
       }
       continue;
     }
     try {
-      if (p.commandMessage) {
+      let id = p.commandMessage;
+      if (id) {
         try {
-          await rest.editMessage(p.channelId, p.commandMessage, body);
-          reached++;
-          continue;
+          await rest.editMessage(p.channelId, id, body);
         } catch (e) {
           if ((e as { status?: number }).status !== 404) throw e;
+          id = null;
         }
       }
-      const { id } = await rest.createMessage(p.channelId, body);
-      await setCommandMessage(db, p.channelId, id);
-      await rest.pinMessage(p.channelId, id).catch((e: Error) => log(`discord: pinning the control panel in ${p.channelId} failed: ${e.message}`));
+      if (!id) {
+        id = (await rest.createMessage(p.channelId, body)).id;
+        await setCommandMessage(db, p.channelId, id);
+      }
+      if (pinned.get(p.channelId) !== id) {
+        try {
+          await rest.pinMessage(p.channelId, id);
+          pinned.set(p.channelId, id);
+        } catch (e) {
+          log(`discord: pinning the control panel in ${p.channelId} failed: ${(e as Error).message}`);
+        }
+      }
       reached++;
     } catch (e) {
       log(`discord: the control panel in ${p.channelId} failed: ${(e as Error).message}`);
@@ -238,23 +272,19 @@ const REASON_MAX = 200;
 
 export type PanelDeps = { db: Db; keys: DiscordKeys; rest: CommandRest; log: (l: string) => void; permission?: PermissionFn };
 
-/** The ephemeral control view's answer: a new message, or the view replaced in place when it was a button on a view. */
-const answer = (call: Call, how: "reply" | "update", body: MessageBody) =>
-  how === "update" ? call.update({ content: body.content ?? "", components: body.components }) : call.reply({ content: body.content ?? "", components: body.components });
-
-/** Shows the view of a tracked repo to a code-linked operator or maintainer; `how` answers the interaction. */
-async function openView(call: Call, d: PanelDeps, repo: string, how: "reply" | "update", notice?: string): Promise<void> {
+/** Shows the view of a tracked repo to a code-linked operator or maintainer after acknowledging the interaction. */
+async function openView(call: Call, d: PanelDeps, repo: string): Promise<void> {
   const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
-  if (!who.ok) return void await call.reply({ content: who.why });
+  if (!who.ok) return void await call.edit({ content: who.why });
   const tracked = parseRepoName(repo) !== null && (await loadTrackedRepos(d.db, [repo])).has(repo);
-  if (!tracked) return void await call.reply({ content: `${repo} is not a tracked repo.` });
-  await answer(call, how, renderRepoView(await loadBoard(d.db), repo, notice));
+  if (!tracked) return void await call.edit({ content: `${repo} is not a tracked repo.` });
+  await call.edit(renderRepoView(await loadBoard(d.db), repo));
 }
 
-/** Runs an action on a repo for the sender, with the full permission check; a refusal is answered with its reason. */
+/** Runs an action on a repo for the sender, with the full permission check after acknowledging the interaction. */
 async function acting(call: Call, d: PanelDeps, repo: string): Promise<Access> {
   const a = await commandAccess(d.db, d.keys, call.userId, repo, d.permission);
-  if (!a.ok) await call.reply({ content: a.why });
+  if (!a.ok) await call.edit({ content: a.why });
   return a;
 }
 
@@ -267,7 +297,9 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
     switch (action) {
       case "pick": {
         const repo = call.values()[0];
-        if (repo) await openView(call, d, repo, "reply");
+        await call.defer();
+        if (repo) await openView(call, d, repo);
+        else await call.edit({ content: "Choose a repo." });
         return;
       }
       case "find":
@@ -278,15 +310,18 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
       case "findform": {
         const repo = (call.fields().repo ?? "").trim();
         if (!parseRepoName(repo)) return void await call.reply({ content: "Type a repo name: the letters, digits, dots, dashes and underscores of a tracked repo." });
-        return await openView(call, d, repo, "reply");
+        await call.defer();
+        return await openView(call, d, repo);
       }
       case "view":
-        return await openView(call, d, rest, "update");
+        await call.ack();
+        return await openView(call, d, rest);
       case "pull": {
-        const a = await acting(call, d, rest);
-        if (!a.ok) return;
+        // Opening a modal must be the first response. Do not wait on GitHub until it is submitted.
+        const who = await commandAccess(d.db, d.keys, call.userId, null);
+        if (!who.ok) return void await call.reply({ content: who.why });
         return void await call.showModal({
-          custom_id: `cpanel:pullform:${rest}`, title: "Pull the merge break",
+          custom_id: `cpanel:pullform:${rest}`, title: "Pull or replace the merge break",
           components: [
             { type: 18, label: "Reason", description: "Shown in the panel and the audit log.", component: { type: 4, custom_id: "reason", style: 2, min_length: 1, max_length: REASON_MAX, required: true } },
             { type: 18, label: "How long", component: { type: 3, custom_id: "duration", required: true, options: Object.entries(DURATIONS).map(([value, o]) => ({ label: o.label, value, default: value === "until" })) } },
@@ -299,15 +334,17 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         const choice = DURATIONS[f.duration ?? ""];
         if (!reason || reason.length > REASON_MAX) return void await call.reply({ content: `Give a reason of 1 to ${REASON_MAX} characters.` });
         if (!choice) return void await call.reply({ content: "Choose how long the break lasts." });
+        await call.defer();
         const a = await acting(call, d, rest);
         if (!a.ok) return;
         const expiresAt = choice.ms === null ? null : new Date(Date.now() + choice.ms).toISOString();
         const { replaced } = await pullBreak(d.db, mergeBreakerKey(rest), { reason, by: a.login, expiresAt, via: "discord" });
-        await call.reply(await viewReply(d, rest, `Break pulled ${choice.ms === null ? "until released" : `for ${choice.label}`}${replaced ? " (it replaces the break already pulled)" : ""}.`));
+        await call.edit(renderRepoView(await loadBoard(d.db), rest, `Break pulled ${choice.ms === null ? "until released" : `for ${choice.label}`}${replaced ? " (it replaces the break already pulled)" : ""}.`));
         void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
         return;
       }
       case "release": {
+        await call.ack();
         const a = await acting(call, d, rest);
         if (!a.ok) return;
         let notice: string;
@@ -317,7 +354,7 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         } catch (e) {
           notice = (e as Error).message;
         }
-        await answer(call, "update", renderRepoView(await loadBoard(d.db), rest, notice));
+        await call.edit(renderRepoView(await loadBoard(d.db), rest, notice));
         void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
         return;
       }
@@ -325,6 +362,7 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         const m = /^(.+):(on|off)$/.exec(rest);
         if (!m) return;
         const repo = m[1]!, on = m[2] === "on";
+        await call.ack();
         const a = await acting(call, d, repo);
         if (!a.ok) return;
         let notice: string;
@@ -334,7 +372,7 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         } catch (e) {
           notice = (e as Error).message;
         }
-        await answer(call, "update", renderRepoView(await loadBoard(d.db), repo, notice));
+        await call.edit(renderRepoView(await loadBoard(d.db), repo, notice));
         void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
         return;
       }
@@ -342,10 +380,4 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         return;
     }
   }, { immediate: true });
-}
-
-/** The view of a repo as a new reply, after an action in a modal (which cannot replace the view it was opened from). */
-async function viewReply(d: PanelDeps, repo: string, notice: string): Promise<{ content: string; components: unknown[] }> {
-  const body = renderRepoView(await loadBoard(d.db), repo, notice);
-  return { content: body.content ?? "", components: body.components ?? [] };
 }
