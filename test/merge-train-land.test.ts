@@ -1205,7 +1205,7 @@ test("while the default branch moves faster than its CI, a push is not rebuilt o
   await w.db.close();
 });
 
-test("an eligible outside rebuild stays eligible after an adaptive head arrives during a retry", async () => {
+test("an eligible outside rebuild stays eligible on its own head, and a new head waits its own quiet time within the bound", async () => {
   const at = (ms: number) => new Date(Date.parse(T0) + ms);
   const min = 60_000;
   const ciMs = 30 * min;
@@ -1216,10 +1216,14 @@ test("an eligible outside rebuild stays eligible after an adaptive head arrives 
   assert.equal(eligible.until, null, "the old head became eligible");
   // No saveMainMark: the eligible pass could not finish its rebuild.
   assert.equal((await loadOutsideSeen(w.db, REPO))?.ready, true, "eligibility survives the next pass");
+  const again = await settleAt(w.db, "h2", at(12 * min + OUTSIDE_SETTLE_MS), ciMs);
+  assert.equal(again.until, null, "a failed rebuild retries at once on the same head");
   const retry = await settleAt(w.db, "h3", at(16 * min), ciMs);
-  assert.ok(retry.fast !== null, "the newer head would normally start an adaptive wait");
-  assert.equal(retry.until, null, "a failed rebuild retries immediately on the new head");
+  assert.ok(retry.fast !== null, "the newer head starts an adaptive wait");
+  assert.ok(retry.until, "the new head waits its own quiet time");
+  assert.ok(Date.parse(retry.until!) <= Date.parse(at(0).toISOString()) + 60 * min, "within the series' bound");
   assert.equal(retry.seen.head, "h3");
+  assert.equal(retry.seen.ready, undefined, "the readiness of the old head is not carried over");
   await saveMainMark(w.db, REPO, { sha: "h3", by: "train", at: at(16 * min).toISOString() });
   const next = await settleAt(w.db, "h4", at(18 * min), ciMs);
   assert.ok(next.until, "the accepted rebuild ends the eligible series");
