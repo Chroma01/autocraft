@@ -301,6 +301,11 @@ export type TaskBundle = {
    * room, so the server ends the call with a `stop` instead of failing it or returning it to the queue.
    */
   itemSession?: true;
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the workspace tools the session may call (WorkspaceCallRequest.tools),
+   * which the dashboard enforces on each tool call (src/remote/tools.ts callTaskTool); absent, every workspace tool.
+   */
+  workspaceTools?: string[];
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;

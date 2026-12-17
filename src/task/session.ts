@@ -26,6 +26,7 @@ import { liveBoundCalls, loadLastCallOf } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueNotedWorkspaceCall, queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
+import { REVIEW_TOOLS, type WorkspaceToolName } from "../build/workspace-tool-specs.ts";
 import { callLevel } from "../remote/level.ts";
 import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
 import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
@@ -1717,8 +1718,17 @@ async function harnessRun(db: Db, c: HarnessCtx): Promise<RunEnd> {
 export type SessionPrompt = { id: string; version: string; model: string; effort: "low" | "medium" | "high" | "xhigh" | "max"; system: string };
 /** The harness turns one turn may take. Its time limits are the session limit settings (SESSION_LIMIT_DEFAULTS). */
 export const TURN_CALL = { maxTurns: 200 };
-/** The workspace tools a read-only session may call: everything but edit and write (the shell builds and tests). */
+/** The workspace tools a read-only session that is no review (an investigation) may call: everything but edit and write (the shell builds and tests). */
 export const READ_ONLY_TOOLS = ["shell", "shell_status", "shell_kill", "read", "glob", "grep", "app_start", "app_stop", "screenshot", "fetch_dependencies"] as const;
+
+/**
+ * The workspace tools a turn of prompt `promptId` may call: a review's (every task.review.* prompt) only REVIEW_TOOLS, so it reads
+ * and never builds, tests or runs code; another read-only task's READ_ONLY_TOOLS; undefined, all of them.
+ */
+export function turnTools(promptId: string, readOnly: boolean): readonly WorkspaceToolName[] | undefined {
+  if (promptId.startsWith("task.review.")) return REVIEW_TOOLS;
+  return readOnly ? READ_ONLY_TOOLS : undefined;
+}
 
 /** Reads a reply as the report: one JSON object with a known outcome and a summary. */
 export function parseReport(text: string): { report: SessionReport } | { error: string } {
@@ -1770,6 +1780,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
   const { login, own, interactive } = turnLane(o);
   const cfg = await readConfig(db, [SETTINGS.sessionIdleMinutes.name, SETTINGS.sessionCapMinutes.name]);
   const limits = { capSeconds: cfg.sessionCapMinutes * 60, idleSeconds: cfg.sessionIdleMinutes * 60 };
+  const tools = turnTools(p.id, o.readOnly);
   return {
     workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier: tierOfModel(p.model), effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: o.as?.maxTurns ?? TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
@@ -1777,7 +1788,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
     servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
-    ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
+    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }),
     ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }

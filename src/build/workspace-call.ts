@@ -57,6 +57,7 @@ export type WorkspaceCallRequest = {
   /**
    * The workspace tools the session may call, with every tool of the other servers; absent: all of them. An empty list allows no
    * tool at all (a turn that only corrects its reply); the tool list stays, so a resumed session's prompt cache still matches.
+   * The harness is told (--allowedTools) and the dashboard refuses any other workspace tool (TaskBundle.workspaceTools).
    */
   tools?: readonly WorkspaceToolName[];
   /**
@@ -92,7 +93,7 @@ export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<Tas
     referenceRepo: r.referenceRepo && extra.includes(REFERENCE_SERVER) ? r.referenceRepo : null,
     bundle: {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
-      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true,
+      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }),
       ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
       hints: { claude: { args: workspaceClaudeArgs(r, servers) } },
     },
