@@ -22,6 +22,7 @@ import { preloadFactsMany, sensitiveDue, type Preload } from "./facts.ts";
 import { recheckItem, reduceItem, reduceRound, stateOf, sweepDry } from "./reduce.ts";
 import type { RoundOutcome } from "./batch.ts";
 import { liftPostMergeTrips } from "./merge-breaker.ts";
+import { expireTrips } from "../data/control/index.ts";
 import { currentScope, JobEndedError } from "../runner/job-scope.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
@@ -143,6 +144,8 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   // First, so the items a lift resumes are re-run in this pass when they fall inside its slice (after `o.after`, before the time
   // slice ends); the others are re-run by the sweep that reaches them.
   await d.liftPostMergeTrips(db);
+  // A manual break whose expiry passed ends here, and the items it paused are re-run by this pass or the sweep that reaches them.
+  await expireTrips(db);
 
   // Rows in any state whose end or reopening on GitHub never reached the core (a lost event, a write that sent none): the
   // event the mirror shows, applied first so the re-runs below see the result.

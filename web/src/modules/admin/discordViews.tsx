@@ -50,7 +50,7 @@ export function DiscordView(_: ViewProps) {
   const api = useApi();
   const write = useWrite();
   const [showAll, setShowAll] = useRememberedOpen("discord-channels");
-  const inUse = data ? data.channels.filter((c) => c.watched || c.review || c.runner || c.defaultRepo !== null) : [];
+  const inUse = data ? data.channels.filter((c) => c.watched || c.review || c.runner || c.command || c.defaultRepo !== null) : [];
   const shown = data ? (showAll ? data.channels : inUse) : [];
   const guilds = [...new Set(shown.map((c) => c.guildId))];
   return (
@@ -107,6 +107,10 @@ export function DiscordView(_: ViewProps) {
                       <span className="inline-flex items-center gap-x-5">
                         <span className="text-2xs text-ink/70" aria-hidden="true">{t("Task Runner")}</span>
                         <Switch on={c.runner} label={t("Task Runners connect in #{name}", { name: c.name ?? c.channelId })} busy={write.busy === `runner:${c.channelId}`} onChange={(on) => void write.run(`runner:${c.channelId}`, () => api.discord.setChannelRunner(c.channelId, on)).then(() => refetch())} />
+                      </span>
+                      <span className="inline-flex items-center gap-x-5">
+                        <span className="text-2xs text-ink/70" aria-hidden="true">{t("Control panel")}</span>
+                        <Switch on={c.command} label={t("Control panel in #{name}", { name: c.name ?? c.channelId })} busy={write.busy === `command:${c.channelId}`} onChange={(on) => void write.run(`command:${c.channelId}`, () => api.discord.setChannelCommand(c.channelId, on)).then(() => refetch())} />
                       </span>
                     </li>
                     </Fragment>

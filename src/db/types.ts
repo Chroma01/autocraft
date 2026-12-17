@@ -767,6 +767,8 @@ export interface DiscordChannels {
   viewable: Generated<number>;
   review: Generated<number>;
   runner: Generated<number>;
+  command: Generated<number>;
+  command_message: string | null;
 }
 
 export interface DiscordEvents {
@@ -3223,6 +3225,7 @@ export interface StageTrips {
   tripped_at: string;
   cleared_at: string | null;
   cleared_by: string | null;
+  expires_at: string | null;
 }
 
 export interface Stages {
@@ -4207,7 +4210,7 @@ export const COLUMNS = {
   discord_alert_msgs: ["decision_id", "user_hash", "sealed", "choices_id", "sent_at", "workflow_id", "rec_at"],
   discord_alerts: ["user_hash", "sealed", "created_at"],
   discord_categories: ["category_id", "guild_id", "name", "position"],
-  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review", "runner"],
+  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review", "runner", "command", "command_message"],
   discord_events: ["at", "kind"],
   discord_filed: ["repo", "number", "login", "reporter", "at"],
   discord_filing_repos: ["name", "owner", "added_by", "added_at"],
@@ -4396,7 +4399,7 @@ export const COLUMNS = {
   sessions: ["id_hash", "login", "csrf", "token_enc", "created_at", "last_seen", "expires_at", "user_agent"],
   settings: ["key", "value"],
   stage_limits: ["step", "per_day", "updated_by", "updated_at", "reset_at", "limit_set"],
-  stage_trips: ["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by"],
+  stage_trips: ["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by", "expires_at"],
   stages: ["repo", "number", "stage", "at", "actor", "note", "docket"],
   star_samples: ["repo", "t", "stars"],
   sync_repo_errors: ["repo", "kind", "message", "moved_to", "since", "at"],
