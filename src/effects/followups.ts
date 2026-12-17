@@ -15,7 +15,8 @@ import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { gateRepo } from "../github/guard.ts";
 import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
 import { knownOwner } from "../owners.ts";
-import { classless, classTitle, classVariants, followUpOf, issueBody, issueTitle, isNamedClass, listedPartText, locationOf, refusal } from "./followup-template.ts";
+import { classless, classTitle, classVariants, findingKey, followUpKey, followUpOf, issueBody, issueTitle, isNamedClass, listedPartText, locationOf, refusal, upstreamSource } from "./followup-template.ts";
+export { findingKey } from "./followup-template.ts";
 import { FINDING_CLASSES, severityOf, type FindingClass, type FollowUp, type Severity, type TaskResult } from "../task/contract.ts";
 import type { Effect, EffectRow } from "./contract.ts";
 
@@ -39,19 +40,6 @@ export function uncoveredFollowUp(item: ItemKey, head: string | null, files: rea
     title: `Review the files of #${item.number} its automatic review did not read`,
     body: [`The review${at} did not read these changed files:`, "", ...files.slice(0, UNCOVERED_LISTED).map((f) => `- \`${f.replace(/`/g, "")}\``), ...(more > 0 ? [`- and ${more} more`] : [])].join("\n"),
   };
-}
-
-/** Words that change no finding's meaning; negations stay. */
-const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);
-
-/**
- * One finding's identity within an item: its title in lower case, punctuation and filler words dropped. Several tries of one
- * step each report the same finding, worded alike; they are filed once.
- */
-export function findingKey(title: string): string {
-  const words = title.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
-  const kept = words.filter((w) => !FILLER.has(w));
-  return (kept.length ? kept : words).join(" ");
 }
 
 type IssueEffect = Extract<Effect, { kind: "open-issue" }>;
@@ -190,8 +178,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   // first line). A regression part's issue is `regression` as a post-merge one is: its automatic fix starts and the daily cap does not
   // hold it back. Other classes are not, so no automatic fix starts for them.
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string, cls?: FindingClass): void => {
-    const owner = repo ? knownOwner(item.repo) : null;
-    const from = repo ? (owner ? `${owner}/${item.repo}#${item.number}` : `pull request ${item.number} of ${item.repo}`) : undefined;
+    const from = repo ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
     const f = followUpOf({ number: item.number, title, text: bodyText, file, line, login, ...(from && { from }), ...(cls && { cls }) });
     const t = f.title, body = f.body;
     if (f.refused) {
@@ -202,7 +189,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
       }
       return;
     }
-    const k = findingKey(t);
+    const k = followUpKey(title);
     if (byFinding.get(k)?.part !== undefined) return;
     const e: IssueEffect = {
       item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(repo && { repo }),

@@ -5,7 +5,8 @@ import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import type { ItemKey, Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
-import { followUpOf, listedPartText } from "../effects/followup-template.ts";
+import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
+import { knownOwner } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
 import { fenceFor } from "../task/investigate.ts";
 
@@ -27,7 +28,7 @@ export type PartsShown = {
   merges: boolean;
   /**
    * The listed parts the follow-up filing does not file: a low-severity one (never filed), or one it refuses (its text names the
-   * product or the pipeline's account; only checked with `login`, as the filing checks it).
+   * product or the pipeline's account; only checked with `login`, as the filing checks it), or a duplicate title.
    */
   unfiled: number[];
 };
@@ -38,7 +39,10 @@ export type PartsShown = {
  */
 function refusedPart(item: ItemKey, p: Pick<Part, "title" | "detail" | "file" | "line" | "placement" | "class">, login: string): boolean {
   const up = p.placement?.upstream;
-  const texts = up === undefined ? [{ named: false, from: undefined }] : [true, false].flatMap((named) => [undefined, `${item.repo}#${item.number}`].map((from) => ({ named, from })));
+  const elsewhere = up !== undefined && up !== item.repo && p.placement?.issueIn === "upstream"
+    ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
+  const texts = up === undefined ? [{ named: false, from: undefined }]
+    : [true, false].flatMap((named) => [undefined, elsewhere].map((from) => ({ named, from })));
   return texts.some(({ named, from }) => followUpOf({
     number: item.number, title: p.title, cls: p.class, login, file: p.file ?? null, line: p.line ?? null, ...(from && { from }),
     text: listedPartText(p.detail || p.title, { ...(up && { upstream: up }), named, repo: item.repo }),
@@ -50,7 +54,17 @@ export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "
   const fixes = runs.filter((c) => c.word === "fix");
   const all = fixes.some((c) => c.parts === null);
   const fix = all ? v.parts.filter((p) => (p.state === "listed" && !p.placement) || p.state === "planned").map((p) => p.n) : [...new Set(fixes.flatMap((c) => c.parts ?? []))];
-  const unfiled = v.parts.filter((p) => p.state === "listed" && ((!p.blocking && p.severity === "low") || (o.login !== undefined && refusedPart(v.item, p, o.login)))).map((p) => p.n);
+  const unfiled: number[] = [];
+  const titles = new Set<string>();
+  for (const p of v.parts) {
+    if (p.state !== "listed" || fix.includes(p.n)) continue;
+    const key = followUpKey(p.title);
+    if ((!p.blocking && p.severity === "low") || (o.login !== undefined && refusedPart(v.item, p, o.login)) || (p.filedAs === undefined && titles.has(key))) {
+      unfiled.push(p.n);
+    } else {
+      titles.add(key);
+    }
+  }
   return { fix, approved: v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null, merges: runs.some((c) => c.word === "merge"), unfiled };
 }
 
