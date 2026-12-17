@@ -12,7 +12,7 @@ import { workspaceDomain } from "../db/domains.ts";
 import { callLevel } from "../remote/level.ts";
 import { bindWorkspaceCall, callWorkspaceId, loadWorkspaces, loadWorkspaceCallSince, WorkspaceError } from "../data/build/index.ts";
 import type { TaskBundle, Tier } from "../remote/protocol.ts";
-import { AGENT_TOOL, MCP_PATH, mcpTools } from "../sandbox/agents.ts";
+import { AGENT_TOOL, FOREGROUND_SETTINGS, MCP_PATH, mcpTools } from "../sandbox/agents.ts";
 import { AGENTS_PATH } from "../sandbox/command.ts";
 import { BuildError } from "./envs.ts";
 import type { WorkspaceToolName } from "./workspace-tool-specs.ts";
@@ -77,11 +77,6 @@ export type WorkspaceCallRequest = {
 /** One subagent of a workspace session: what the session is told it is for, its instructions, model and effort. */
 export type SubagentDef = { description: string; prompt: string; model: string; effort?: TaskBundle["effort"] };
 
-/**
- * Claude Code settings for a session with subagents: background tasks off. Without it `claude -p` may start a subagent in the
- * background and end the session before its reply, losing the reply and leaving its cost out of the result.
- */
-export const FOREGROUND_SETTINGS = JSON.stringify({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" } });
 
 /** The workspace tools that change the tree, which a sibling call may not have. */
 const WRITING_TOOLS: readonly WorkspaceToolName[] = ["edit", "write"];
