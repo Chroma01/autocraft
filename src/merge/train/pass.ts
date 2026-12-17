@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeen, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type TrainMarks } from "../../data/merge/index.ts";
+import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeen, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -101,9 +101,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const ci: CarCi = d.ci ?? githubCarCi(db, d, { log });
   // The repo's parameters, its train, its default branch, the outside push series it waits on (stored in merge_repo_state: each
   // merge job may run in a process of its own) and the later steps' reads (PassCtx.early), in one wave.
-  const [params, before, branch, seen, outsideState, openChecks, ended, stored] = await db.together(() => Promise.all([
+  const [params, before, branch, seen, openChecks, ended, stored] = await db.together(() => Promise.all([
     loadParams(db, repo, now), loadTrain(db, repo), branchOf(db, repo), dryRun ? Promise.resolve(null) : loadOutsideSeen(db, repo),
-    dryRun ? Promise.resolve(undefined) : loadOutsideState(db, repo),
     dryRun ? Promise.resolve(null) : openSuccessMergeChecks(db, repo), dryRun ? Promise.resolve(null) : loadEndedCarBranches(db, repo, BRANCH_SWEEP * 5),
     loadTrainMarks(db, repo),
   ]));
@@ -130,11 +129,14 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // stands on the old head; their CI runs on.
   const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
   if (await isOutsidePush(ctx, train, mainHead)) {
+    // The repo's recent outside rebuilds, read only for a settled outside push (a quiet pass reads none).
+    let outsideState: OutsideState | undefined;
     if (!dryRun && stackOf(train).length) {
       const settle = outsideSettle(seen, mainHead, now);
       if (settle.seen !== seen) await saveOutsideSeen(db, repo, settle.seen, now.toISOString());
+      if (!settle.until) outsideState = await loadOutsideState(db, repo);
       // The cap's wait counts from when this head was first seen, so it lifts once the head stays there long enough.
-      const capped = settle.until ? null : outsideCap(outsideState ?? { rebuilds: [] }, settle.seen.at, params.ciMs, now);
+      const capped = outsideState ? outsideCap(outsideState, settle.seen.at, params.ciMs, now) : null;
       if (settle.until || capped) {
         log(settle.until
           ? `merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${settle.until.slice(11, 16)} UTC at the latest`
@@ -153,7 +155,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push.
     if (stranded(train, mainHead)) {
       log(`merge ${repo}: the train's bottom car is not built on the default branch head ${short(mainHead)}`);
-      train = await handleOutside(ctx, train, mainHead, rebuild, outsideState);
+      train = await handleOutside(ctx, train, mainHead, rebuild);
     }
   }
   if (!dryRun && stranded(train, mainHead)) {
