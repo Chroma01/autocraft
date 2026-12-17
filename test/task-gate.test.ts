@@ -24,7 +24,7 @@ import type { Exec } from "../src/github/git.ts";
 import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
+import { deniedPush, type GateInput, type Task, type TaskKind } from "../src/task/contract.ts";
 import type { By, Facts, ItemRow, Question } from "../src/item/contract.ts";
 import type { SessionReport } from "../src/task/contract.ts";
 import { applyCommands, withAnswers } from "../src/commands/apply.ts";
@@ -287,7 +287,7 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   assert.equal(pushes.length, 1);
 });
 
-test("in the read-only mode the gate's push is denied with the mode's reason, not infra to retry, and git pushes nothing", async () => {
+test("in the read-only mode the gate's push is refused with the mode's reason, not as a lasting denial or infra to retry, and git pushes nothing", async () => {
   const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
   const { db, task } = await world(BASE, "fix");
   const raw = db as unknown as RawDb;
@@ -311,7 +311,8 @@ test("in the read-only mode the gate's push is denied with the mode's reason, no
     delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
   }
   assert.ok(!r.pass && r.step === "push" && !r.infra, JSON.stringify(r));
-  assert.deepEqual(codes(r.problems), ["push-denied"]);
+  assert.deepEqual(codes(r.problems), ["push-refused"]);
+  assert.equal(deniedPush(r), null);
   assert.match(r.problems[0]!.detail, /read-only evaluation/);
   assert.equal(pushes.length, 0);
 });

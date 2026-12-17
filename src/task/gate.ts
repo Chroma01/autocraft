@@ -202,6 +202,8 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
     remote = await forkOf(w, rg, d.exec, (await pipelineActor(db, repo, d.exec)).login, repo, { task: input.task.id });
   } catch (e) {
     const msg = String((e as Error).message ?? e);
+    // The read-only mode refused the fork: GitHub refused nothing, so this is no lasting denial (the mode may be turned off).
+    if (isReadOnlyRefusal(e)) return { ok: false, detail: oneLine(msg) };
     // A fork GitHub has not shown yet, or a failure that passes, is tried again; a refusal that stays is the try's.
     if (/not visible yet/.test(msg) || transientError(e)) throw new InfraError("github", oneLine(msg), { cause: e });
     return refused(msg);
@@ -324,9 +326,12 @@ export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "
   }
 }
 
-/** A push the read-only mode refused (src/github/read-only.ts): denied, as another try is refused the same way, not infra to retry. */
+/**
+ * A push the read-only mode refused (src/github/read-only.ts): not infra to retry, and `push-refused`, not `push-denied`, as GitHub
+ * refused nothing: no landing refusal or `cannot-push` question is kept for it, which would outlast the mode.
+ */
 const readOnlyRefused = (e: unknown): GateResult =>
-  ({ pass: false, step: "push", problems: [problem("push", "push-denied", oneLine(String((e as Error).message ?? e)))] });
+  ({ pass: false, step: "push", problems: [problem("push", "push-refused", oneLine(String((e as Error).message ?? e)))] });
 
 /** A push the seam refused, as the gate's problem: denied for good (a workflow change on a fork apart), or refused. */
 const pushProblem = (p: { detail: string; denied?: true; workflows?: true }): GateProblem =>

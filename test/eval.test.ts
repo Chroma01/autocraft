@@ -96,6 +96,40 @@ test("a real defect is filed once; new evidence becomes one comment a day on tha
   assert.ok(!calls("comment")[0]!.input.includes("secretcraft"));
 });
 
+test("a filing the read-only mode refuses counts as no failed attempt, so the detector is not muted for good", async () => {
+  const w = current = await (await world()).repo();
+  await setEvalRepo(w.db, "app", OPERATOR);
+  const finding: EvalFinding = { real_defect: true, severity: "high", title: "Fix-up call waits while a Task Runner idles", cause: "The claim refuses calls that need more time than the login has left.", evidence: [{ where: "src/remote/calls.ts:120", what: "refuses the claim" }], fix: "Refresh the login before refusing." };
+  await saveEvalCauses(w.db, [{
+    key: "queued-call:fixup", detector: "queued-call-idle-runner", summary: "s", state: "investigated", firstSeen: iso(NOW - 2 * H), lastSeen: iso(NOW), seen: 1,
+    evidence: [{ id: "call:100", at: iso(NOW), note: "fixup.patch queued", ref: { repo: "app", number: 4 } }],
+    investigatedAt: iso(NOW), investigatedSeen: 1, verdict: "defect", failures: 0, finding, model: "claude-opus-5-5", runId: "r", issueNumber: null, filedAt: null, reportedSeen: 0, commentedAt: null, attempts: 0, note: null,
+  }]);
+  let created = 0, turnOn = true;
+  // The mode turns on once the label is made: the create after it is refused, as a write made after the mode is turned on.
+  const exec: Exec = async (_cmd, args) => {
+    if (args[0] === "label" && turnOn) process.env.AUTOCRAFT_GITHUB_READ_ONLY = "1";
+    if (args[0] === "issue" && args[1] === "create") { created++; return { code: 0, stdout: "https://github.com/storytold/app/issues/501\n", stderr: "" }; }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const file = () => runEvalFiling(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, { exec, now: () => new Date(NOW) });
+  try {
+    for (let i = 0; i < 4; i++) {
+      delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
+      const r = await file();
+      assert.deepEqual([r.filed, r.failed], [[], []]);
+      assert.ok(r.later);
+      const row = (await loadEvalCauses(w.db)).get("queued-call:fixup")!;
+      assert.deepEqual([row.state, row.attempts], ["investigated", 0]);
+    }
+  } finally {
+    delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
+  }
+  assert.equal(created, 0);
+  turnOn = false;
+  assert.deepEqual((await file()).filed, [501]);
+});
+
 test("posted text carries no known login (bare, mentioned, in code or a path), home directory, internal or known host, private repo, unknown mention or e-mail address", async () => {
   const w = current = await (await world()).repo();
   await setEvalRepo(w.db, "app", OPERATOR);
