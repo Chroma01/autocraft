@@ -200,6 +200,7 @@ export function createHttpApi(): Api {
       setChannel: (channelId, watched) => put("/api/admin/discord/channel", { channelId, watched }),
       setChannelReview: (channelId, review) => put("/api/admin/discord/channel", { channelId, review }),
       setChannelRunner: (channelId, runner) => put("/api/admin/discord/channel", { channelId, runner }),
+      setChannelAlerts: (channelId, alerts) => put("/api/admin/discord/channel", { channelId, alerts }),
       setRunnerRoles: (guildId, roleIds) => put("/api/admin/discord/runner-roles", { guildId, roleIds }),
       setChannelRepo: (channelId, repo) => put("/api/admin/discord/channel-repo", { channelId, repo }),
       setContact: (contact) => put("/api/admin/discord/contact", { contact }),

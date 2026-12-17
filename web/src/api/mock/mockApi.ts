@@ -101,6 +101,7 @@ export function createMockApi(): Api {
         watched: new URLSearchParams(location.search).get("inuse") === "1" && i === 3,
         review: false,
         runner: false,
+        alerts: false,
         defaultRepo: null,
         category: i % 10 < 5 ? "Community" : "Development",
       };
@@ -138,6 +139,12 @@ export function createMockApi(): Api {
       setChannelRunner(channelId, runner) {
         if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
         discord.channels.find((c) => c.channelId === channelId)!.runner = runner;
+        changed();
+        return wait(structuredClone(discord));
+      },
+      setChannelAlerts(channelId, alerts) {
+        if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
+        discord.channels.find((c) => c.channelId === channelId)!.alerts = alerts;
         changed();
         return wait(structuredClone(discord));
       },

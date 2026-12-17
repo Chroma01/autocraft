@@ -753,6 +753,12 @@ export interface DiscordCategories {
   position: number | null;
 }
 
+export interface DiscordChannelCheckState {
+  channel_id: string;
+  check_id: string;
+  state: string;
+}
+
 export interface DiscordChannels {
   channel_id: string;
   guild_id: string;
@@ -767,6 +773,8 @@ export interface DiscordChannels {
   viewable: Generated<number>;
   review: Generated<number>;
   runner: Generated<number>;
+  alerts: Generated<number>;
+  alerts_message: string | null;
 }
 
 export interface DiscordEvents {
@@ -3655,6 +3663,7 @@ export interface DB {
   discord_alert_msgs: DiscordAlertMsgs;
   discord_alerts: DiscordAlerts;
   discord_categories: DiscordCategories;
+  discord_channel_check_state: DiscordChannelCheckState;
   discord_channels: DiscordChannels;
   discord_events: DiscordEvents;
   discord_filed: DiscordFiled;
@@ -3929,6 +3938,7 @@ export interface DB {
   "main.discord_alert_msgs": DiscordAlertMsgs;
   "main.discord_alerts": DiscordAlerts;
   "main.discord_categories": DiscordCategories;
+  "main.discord_channel_check_state": DiscordChannelCheckState;
   "main.discord_channels": DiscordChannels;
   "main.discord_events": DiscordEvents;
   "main.discord_filed": DiscordFiled;
@@ -4207,7 +4217,8 @@ export const COLUMNS = {
   discord_alert_msgs: ["decision_id", "user_hash", "sealed", "choices_id", "sent_at", "workflow_id", "rec_at"],
   discord_alerts: ["user_hash", "sealed", "created_at"],
   discord_categories: ["category_id", "guild_id", "name", "position"],
-  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review", "runner"],
+  discord_channel_check_state: ["channel_id", "check_id", "state"],
+  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review", "runner", "alerts", "alerts_message"],
   discord_events: ["at", "kind"],
   discord_filed: ["repo", "number", "login", "reporter", "at"],
   discord_filing_repos: ["name", "owner", "added_by", "added_at"],
