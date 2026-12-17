@@ -14,7 +14,9 @@ export class BatchGit extends Git {
   async mergeTree(a: string, b: string): Promise<string | null> {
     const r = await this.git(["merge-tree", "--write-tree", "--no-messages", a, b]);
     if (r.code === 1) return null;
-    if (r.code !== 0) throw new Error(`git merge-tree failed: ${failReason(r)}`);
+    // The whole of git's stderr, not its last line: a missing object is named on an earlier line ("error: Could not read <id>")
+    // than the fatal one git 2.43 ends on ("refusing to merge unrelated histories"), and the caller tells a read error by it.
+    if (r.code !== 0) throw new Error(`git merge-tree failed: ${r.stderr.trim() ? r.stderr.trim().split("\n").map((l) => l.trim()).filter(Boolean).join("; ") : failReason(r)}`);
     return r.stdout.split("\n")[0]!.trim();
   }
 
