@@ -247,7 +247,7 @@ export type FindingClass = (typeof FINDING_CLASSES)[number];
  * What stops the automatic merge rule's merge for a person's decision, whatever the finding's class: existing behaviour breaks or
  * gets worse (`regression`), a public API change the title and body do not declare (`breaking-api`), a title or body that
  * materially mismatch the code as it will merge (`pr-text`), or a possible regression the review could not settle (`unsure`). On
- * a PR a person approved it changes nothing.
+ * a PR a person approved only a `regression` stops the merge for a person's decision (Part.stop).
  */
 export const STOP_CLASSES = ["regression", "breaking-api", "pr-text", "unsure"] as const;
 export type StopClass = (typeof STOP_CLASSES)[number];
@@ -267,7 +267,7 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 /**
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
- * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the automatic merge rule's merge.
+ * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
  */
 export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass };
 /**

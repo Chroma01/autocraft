@@ -118,10 +118,13 @@ export type Part = {
   /** Why it blocks, as the review classed it. */
   class?: FindingClass;
   /**
-   * Why it stops the automatic merge rule's merge, as the review said (Finding.stop): on an item the rule approved it is listed,
-   * never planned, and next() asks a person (Cause rule `auto-stop`); on one a person approved it changes nothing.
+   * Why it stops the merge for a person's decision, as the review said (Finding.stop): on an item the automatic merge rule approved
+   * it is listed, never planned, and next() asks a person (Cause rule `auto-stop`); on one a person approved only a `regression`
+   * stops it, and next() asks before the merge (Cause rule `regression`) while the part is neither fixed, dropped nor accepted.
    */
   stop?: StopClass;
+  /** A person merged it as is in answer to the question its stop asked: it no longer stops the merge, and is filed at the merge. */
+  accepted?: { login: string; at: string };
   /** Where the finding points (the review's file and line claim). */
   file?: string;
   line?: number;
@@ -548,8 +551,10 @@ export type Cause =
    * `takeover-unproven`: the takeover's proof left a requested change unproven, so nothing was dismissed. Both name the reviews'
    * node ids in `detail` (comma-separated) and end once none of them holds the PR any more. `auto-stop`: a review (`taskId`) of a
    * rule-approved PR found a part that stops the rule's merge (Part.stop); a person's answer, which takes over the approval, ends it.
+   * `regression`: a review (`taskId`) of a PR a person approved found a regression (Part.stop) that is neither fixed, dropped nor
+   * accepted; a person's answer that merges as is accepts those parts (Part.accepted), which ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "dropped-work" | TakeoverRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "regression" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.

@@ -2,7 +2,7 @@
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
   AUTO_RULE, askedByPerson, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
-  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -407,6 +407,10 @@ export function nextPr(f: PrFacts): Next {
   if (stopped.length) return { type: "ask", ask: autoStopAsk(f, stopped), why: `The automatic rule does not merge this pull request: its review found ${stopList(stopped)}` };
   // 12
   if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
+  // A person's approval merges no known regression a person has not answered (Part.stop, Part.accepted): the planned fixes above
+  // go first, and the merge waits for the answer.
+  const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts) : [];
+  if (regressed.length) return { type: "ask", ask: regressionAsk(f, regressed), why: `The merge waits for a person: its review found ${stopList(regressed)}` };
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
   // The automatic rule merges only a change its review read in full; a person's approval merges whatever the review left
@@ -1127,6 +1131,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "change-type": return f.kind === "pr" && f.row.approved?.login === AUTO_RULE && f.review.changeType?.state === "flagged" && f.review.changeType.taskId === c.taskId;
         // Until a person's answer takes over the approval (src/commands/apply.ts keepApproval), or no part stops the merge any more.
         case "auto-stop": return f.row.approved?.login === AUTO_RULE && stopParts(f.row.parts).length > 0;
+        // Until each regression it names, or found since, is fixed, dropped or accepted (src/commands/apply.ts), or a person's approval goes.
+        case "regression": return personApproved(f.row) && regressionParts(f.row.parts).length > 0;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
         case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
         // Until none of the reviews the takeover read holds the PR any more: approved, dismissed, or overruled by the reviewer's
@@ -1752,6 +1758,31 @@ function autoStopAsk(f: PrFacts, stopped: readonly Part[]): Ask {
       { label: "Close", commands: [{ word: "close" }] },
     ],
     cause: { kind: "decision", head: f.github.head, taskId: stopped[0]!.taskId ?? null, rule: "auto-stop" },
+  };
+}
+
+const personApproved = (row: ItemRow): boolean => row.approved !== null && row.approved.login !== AUTO_RULE;
+
+/** The regressions that stop the merge of a PR a person approved: found with stop `regression`, neither fixed, dropped nor accepted. */
+const regressionParts = (parts: readonly Part[]): Part[] => parts.filter((p) => p.stop === "regression" && !p.accepted && (p.state === "listed" || p.state === "planned"));
+
+/**
+ * A person decides a PR a person approved whose review found regressions (Part.stop) still listed: fix them first and merge
+ * (recommended), merge as is, which accepts them (Part.accepted) so the question does not come back for them, or close it.
+ */
+function regressionAsk(f: PrFacts, parts: readonly Part[]): Ask {
+  const merge: Command = { word: "merge", fullReview: false };
+  const fixFirst: Command[] = [{ word: "fix", parts: parts.map((p) => p.n) }, merge];
+  return {
+    kind: "decision",
+    text: `This pull request is approved for merge, but its review found ${stopList(parts)}; AutoCraft does not merge a known regression until a person decides. Fix first?`,
+    recommendation: fixFirst,
+    options: [
+      { label: "Fix first, then merge", commands: fixFirst },
+      { label: "Merge as is", commands: [merge] },
+      { label: "Close", commands: [{ word: "close" }] },
+    ],
+    cause: { kind: "decision", head: f.github.head, taskId: parts[0]!.taskId ?? null, rule: "regression" },
   };
 }
 
