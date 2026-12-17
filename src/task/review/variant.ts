@@ -547,8 +547,11 @@ type SavedReview = {
   merged?: { listed: Merged[]; total: number; cleared?: Cleared[]; clearedTotal?: number; calls: PassCall[]; unread: { area?: number; files: string[] }[]; floored?: number; flooredList?: NonNullable<ReviewPasses["flooredCandidates"]> };
 };
 const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as SavedReview).run) ? v as SavedReview : null);
-/** What the one-session review keeps on its run: its variant's name and the plan it was shown, so a restart shows the same one. */
-type SavedSession = { session: { name: string; plan: ReviewPlan } };
+/**
+ * What the one-session review keeps on its run: its variant's name and the plan it was shown, so a restart shows the same one,
+ * and its turns so far, so the review's record keeps their time and cost across a restart or a continuation after a stop.
+ */
+type SavedSession = { session: { name: string; plan: ReviewPlan; calls?: PassCall[] } };
 const savedSession = (v: unknown): SavedSession | null => (obj(v) && obj((v as SavedSession).session) && obj((v as SavedSession).session.plan) ? v as SavedSession : null);
 
 /**
@@ -573,7 +576,7 @@ export function carriedReview(v: unknown): SavedReview | null {
 export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bounds: PassBounds = PASS_BOUNDS): Promise<PassPlan | null> {
   if (c.task.scope !== "full") return null;
   const ongoing = savedSession(c.saved);
-  if (ongoing) return await sessionRun(c, base, ongoing.session.name, ongoing.session.plan);
+  if (ongoing) return await sessionRun(c, base, ongoing.session);
   const saved = savedReview(c.saved);
   let run: RunSpec;
   // The passes are not kept: each area's files are in the plan, and the specs are rebuilt from the plan or the configuration alone.
@@ -594,8 +597,9 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     }
     if ("session" in v) {
       const plan = reviewPlan(c.input.diff ?? "", c.input.item.body, PLAN_LENSES, SESSION_REVIEWERS_MAX);
-      await c.save({ session: { name: v.name, plan } } satisfies SavedSession);
-      return await sessionRun(c, base, v.name, plan);
+      const session = { name: v.name, plan };
+      await c.save({ session } satisfies SavedSession);
+      return await sessionRun(c, base, session);
     }
     const spec = runSpecOf(v, c.input);
     if (!spec) return null;
@@ -801,17 +805,21 @@ export const SESSION_TURNS = TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * LISTED_
  * reviewer's progress resets): the passes' own bound was 33 minutes and the integrator's checking well under two hours. The item
  * file and each area's diff are placed again on a rebuild, as a workspace brought back from its checkpoint may not hold them.
  */
-async function sessionRun(c: PassContext, base: KindModule, name: string, plan: ReviewPlan): Promise<PassPlan> {
+async function sessionRun(c: PassContext, base: KindModule, saved: SavedSession["session"]): Promise<PassPlan> {
+  const { name, plan } = saved;
   const input = c.input, item = c.task.item;
   const areas = areaFiles(plan, input.diff ?? "");
   await c.place([itemFile(input.item), ...areas]);
   const p = claudePromptOf("task.review.full");
   const as: TurnAs = { promptId: "task.review.full", model: p.models[0]!, effort: p.effort, maxTurns: SESSION_TURNS, agents: reviewerAgents(item) };
-  const calls: PassCall[] = [];
+  const calls: PassCall[] = [...(saved.calls ?? [])];
   return {
     prompt: turnText("task.review.full", item, reviewBlock("full", input, input.context?.text ?? null, [sessionSection(plan, areas.map((f) => f.path))])),
     kind: base, as,
-    onTurn: (r, ms) => { calls.push({ step: "integrator", model: r.model ?? as.model, effort: p.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) }); },
+    onTurn: async (r, ms) => {
+      calls.push({ step: "integrator", model: r.model ?? as.model, effort: p.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) });
+      await c.save({ session: { name, plan, calls } } satisfies SavedSession);
+    },
     finish: (end) => withPasses(end, { variant: name, config: null, plan: planRecord(plan), calls, totals: totalsOf(calls), candidates: 0, cut: 0, rejected: 0, unsure: 0 }),
   };
 }

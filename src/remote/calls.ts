@@ -737,7 +737,8 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
   if (workspace && olderVersion(claim.helperVersion, WORKSPACE_HELPER)) return "old";
   // Its prompt tells a session after a lost lease that the workspace keeps the earlier session's work; stored with the lease.
   const base = source.baseStdin ?? bundle.stdin;
-  const stdin = workspace ? await resumePrompt(db, r.id, base) : bundle.stdin;
+  // A session with no shell (a review's) is told to read again rather than to run git.
+  const stdin = workspace ? await resumePrompt(db, r.id, base, bundle.workspaceTools !== undefined && !bundle.workspaceTools.includes("shell")) : bundle.stdin;
   const rewritten = stdin !== bundle.stdin;
   bundle.stdin = stdin;
   const prompt = packPrompt(joinParts(forHarness(bundle, claim.harness, claim.root ?? "", claim.harnessVersion)));

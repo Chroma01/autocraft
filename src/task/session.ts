@@ -555,7 +555,7 @@ const isDocFile = (f: InputFile): boolean => f.path.startsWith(`${REPO_DOCS_DIR}
 
 /** Asked of a session whose reply was not the report. */
 export const REPORT_MESSAGE = "Your last reply was not the JSON report. Do not use tools. Reply with only the JSON report object, as the instructions describe.";
-/** REPORT_MESSAGE as a new session reads it, after the task's prompt and SESSION_GONE_NOTE: it writes the report itself. */
+/** REPORT_MESSAGE as a new session reads it, after the task's prompt and sessionGoneNote: it writes the report itself. */
 export const REPORT_FRESH_MESSAGE = "The earlier session's last reply was not the JSON report. Check the tree, finish the task as the instructions describe, and write the JSON report yourself.";
 /** Asked of a session whose reply a restart lost after it was read and before the try used it. */
 export const LOST_REPLY_MESSAGE = "AutoCraft restarted and lost your last reply before it read the report. Do not use tools. Reply with only the JSON report object again, as the instructions describe.";
@@ -1061,7 +1061,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         plan = await kind.passes(db, pc);
       }
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
-        (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
+        (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note, reviewOnly(task))}`);
     }
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
@@ -1262,19 +1262,29 @@ const CUT_WHY: Record<TurnStopLimit, string> = {
   login: "its Task Runner's harness login had to be renewed",
 };
 
+/** How a session that goes on from an earlier one picks up: a review, which only reads, reads again; any other task checks the tree. */
+const goOnFrom = (review: boolean): string => (review
+  ? "Go on from where it was: read again what you need of the change and the code around it; your tools only read."
+  : "Go on from where it was: check the tree with `git status` and `git diff --stat` before you continue, and run long builds and tests only as far as you need them.");
+
 /**
  * The note a session that goes on from an earlier one in the same tree gets with the task's prompt: why the earlier one ended
- * (a progress stop, or a cut within the run) and what it did (stopNote).
+ * (a progress stop, or a cut within the run) and what it did (stopNote). `review`: the task is a review, whose tools only read
+ * (reviewOnly).
  */
-export function continuedNote(limit: TurnStopLimit, note: string): string {
-  return `Note from AutoCraft: an earlier session on this task was stopped because ${CUT_WHY[limit]}. /work/src keeps its changes, and the commands it started were stopped. Go on from where it was: check the tree with \`git status\` and \`git diff --stat\` before you continue, and run long builds and tests only as far as you need them.\n${note}`;
+export function continuedNote(limit: TurnStopLimit, note: string, review = false): string {
+  return `Note from AutoCraft: an earlier session on this task was stopped because ${CUT_WHY[limit]}. ${review ? "/work/src is the same tree." : "/work/src keeps its changes, and the commands it started were stopped."} ${goOnFrom(review)}\n${note}`;
 }
 
 /**
  * The note a follow-up turn's fresh prompt (TurnRequest.fresh) gives after the task's prompt: the session that took the earlier
  * turns is gone (its resume was refused or withdrawn), so this one starts in the same tree, and the follow-up comes after it.
+ * `review`: the task is a review, whose tools only read (reviewOnly).
  */
-export const SESSION_GONE_NOTE = "Note from AutoCraft: the session that took the earlier turns of this task is gone, and this is a new one. /work/src keeps its changes. Go on from where it was: check the tree with `git status` and `git diff --stat` before you continue, and run long builds and tests only as far as you need them. What AutoCraft asked of the earlier session follows.";
+export const sessionGoneNote = (review: boolean): string => `Note from AutoCraft: the session that took the earlier turns of this task is gone, and this is a new one. ${review ? "/work/src is the same tree." : "/work/src keeps its changes."} ${goOnFrom(review)} What AutoCraft asked of the earlier session follows.`;
+
+/** Whether `task`'s turns only read (turnTools gives them REVIEW_TOOLS): a review's, whose notes never ask for git, builds or tests. */
+export const reviewOnly = (task: Pick<Task, "kind" | "scope" | "pushes">): boolean => turnTools(taskPromptId(task) ?? "", !task.pushes) === REVIEW_TOOLS;
 
 /**
  * The run after a progress stop goes on where the stopped run was (design 3.5): the task's stop is pending (taskStops: its
@@ -1470,7 +1480,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   let journaled = c.first && "gate" in c.first ? c.first.gate : null;
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
-  // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and SESSION_GONE_NOTE: the
+  // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and sessionGoneNote: the
   // turn's fresh prompt, sent when its session's resume is refused or withdrawn (turnCall). Empty for a session's first turn (its
   // prompt is the task's prompt already), after a cut (which starts a new session itself) and for a lost reply (asked again,
   // never in a fresh session). A later ask adds to the earlier ones: the new session hears of every refusal and lint problem.
@@ -1582,7 +1592,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
       ...(c.input.consumers?.length && { consumers: true }),
       ...(((prompt === LOST_REPLY_MESSAGE && resume !== null) || adoptAskAgain) && { askAgain: true as const }),
-      ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${SESSION_GONE_NOTE}\n\n${again.join("\n\n")}` }),
+      ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${sessionGoneNote(reviewOnly(task))}\n\n${again.join("\n\n")}` }),
     });
     adopt = undefined;
     adoptAskAgain = false;
@@ -1602,7 +1612,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
         if (await loginCutsOf(db, task.id) >= LOGIN_CUTS_MAX) throw new InfraError("runner", `the Task Runner's harness login was renewed under ${LOGIN_CUTS_MAX} turns of this task: ${r.stopped.error}`);
         await noteRun(db, run.id, { addLoginCuts: 1 });
       }
-      prompt = `${c.taskPrompt}\n\n${continuedNote(limit, await stopNote(db, c, r.stopped.lastText))}`;
+      prompt = `${c.taskPrompt}\n\n${continuedNote(limit, await stopNote(db, c, r.stopped.lastText), reviewOnly(task))}`;
       again = [];
       resume = null;
       continue;

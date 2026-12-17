@@ -74,8 +74,11 @@ export type WorkspaceCallRequest = {
   agents?: Record<string, SubagentDef>;
 };
 
-/** One subagent of a workspace session: what the session is told it is for, its instructions, model and effort. */
-export type SubagentDef = { description: string; prompt: string; model: string; effort?: TaskBundle["effort"] };
+/**
+ * One subagent of a workspace session: what the session is told it is for, its instructions, model and effort, and the turns it
+ * may take before it must reply (the session's own --max-turns does not bound a subagent's).
+ */
+export type SubagentDef = { description: string; prompt: string; model: string; effort?: TaskBundle["effort"]; maxTurns?: number };
 
 
 /** The workspace tools that change the tree, which a sibling call may not have. */
@@ -108,7 +111,7 @@ export function workspaceAgents(r: Pick<WorkspaceCallRequest, "system" | "tools"
   if (!r.agents || !Object.keys(r.agents).length) return undefined;
   const tools = allowedTools(r.tools, servers);
   return JSON.stringify(Object.fromEntries(Object.entries(r.agents).map(([name, a]) => [name, {
-    description: a.description, prompt: r.system ? `${r.system}\n\n${a.prompt}` : a.prompt, model: a.model, ...(a.effort && { effort: a.effort }), tools,
+    description: a.description, prompt: r.system ? `${r.system}\n\n${a.prompt}` : a.prompt, model: a.model, ...(a.effort && { effort: a.effort }), ...(a.maxTurns !== undefined && { maxTurns: a.maxTurns }), tools,
   }])));
 }
 
@@ -188,9 +191,10 @@ const hhmm = (iso: string): string => `${iso.slice(11, 16)} UTC`;
  * A workspace session's prompt for its next lease, from `base`, the stdin as queued: with a note when an earlier lease of
  * the call already worked in the workspace (its Task Runner was lost), by the tool calls of its own leases, never those of a
  * sibling call beside it. The note says what the workspace kept, from what the last resume did, and the changes as of the last
- * checkpoint, which the launcher takes when the call goes back to the queue.
+ * checkpoint, which the launcher takes when the call goes back to the queue. `review`: the session only reads (a review's
+ * REVIEW_TOOLS), so the note asks it to read again rather than to run git.
  */
-export async function resumePrompt(db: Db, callId: number, base: string): Promise<string> {
+export async function resumePrompt(db: Db, callId: number, base: string, review = false): Promise<string> {
   const id = await callWorkspaceId(db, callId);
   const w = id === null ? undefined : (await loadWorkspaces(db, { ids: [id] }, { checkpoint: true })).get(id);
   if (!w || !(LIVE_STATES as readonly string[]).includes(w.state)) return base;
@@ -205,5 +209,5 @@ export async function resumePrompt(db: Db, callId: number, base: string): Promis
     : r.startsWith("checkpoint ") ? `The workspace was rebuilt from the base commit and a checkpoint of its changes taken at ${hhmm(r.slice(11))}: changes made after that were lost, and the commands it started were stopped.`
     : "The workspace was rebuilt from the base commit with no checkpoint: the earlier session's changes were lost.";
   const stat = w.checkpoint?.length && w.checkpoint_at ? `Its changes against the base commit as of ${hhmm(w.checkpoint_at)} (the last checkpoint):\n${diffStat(w.checkpoint)}\n` : "";
-  return `${base}\n\n---\nNote from AutoCraft: an earlier session on this task was cut off before it finished. ${kept}\n${stat}Check the current state with \`git status\` and \`git diff --stat\` in /work/src before you continue.\n`;
+  return `${base}\n\n---\nNote from AutoCraft: an earlier session on this task was cut off before it finished. ${kept}\n${stat}${review ? "Read again what you need of the change and the code around it before you continue; your tools only read." : "Check the current state with \`git status\` and \`git diff --stat\` in /work/src before you continue."}\n`;
 }

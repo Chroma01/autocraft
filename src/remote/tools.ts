@@ -77,16 +77,18 @@ export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: I
 
 /**
  * `repo`: the repo of the call's first item, whose consumers its consumer tools read; null for a call without items. `workspaceTools`:
- * the only workspace tools the call may use (TaskBundle.workspaceTools); absent, all of them.
+ * the only workspace tools the call may use (TaskBundle.workspaceTools); absent, all of them. `subagents`: the call starts
+ * subagents of its own (its `claude` hints carry `--agents` definitions), whose tool calls come on the same lease.
  */
-export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null; repo: string | null; workspaceTools?: readonly string[] };
+export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null; repo: string | null; workspaceTools?: readonly string[]; subagents?: true };
 
 /** The live lease of a secret with what its tools need from the call, or null. */
 export async function taskLease(db: Db, secret: string | undefined): Promise<TaskLease | null> {
   const f = secret ? await loadLeaseBundle(db, secret, Date.now()) : null;
   if (!f) return null;
   const b = JSON.parse(f.bundle) as Omit<TaskBundle, "callId">;
-  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null, ...(b.workspaceTools && { workspaceTools: b.workspaceTools }) };
+  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null, ...(b.workspaceTools && { workspaceTools: b.workspaceTools }),
+    ...(b.hints.claude?.agents !== undefined && { subagents: true as const }) };
 }
 
 /** How the consumer tools check out a consumer's default branch (tests point it at fixed trees). */

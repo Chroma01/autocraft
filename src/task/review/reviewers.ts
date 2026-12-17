@@ -7,6 +7,7 @@ import type { ItemKey } from "../../item/contract.ts";
 import { LENS_TEXT, REVIEW_LENSES } from "../../prompts/tasks.ts";
 import type { SubagentDef } from "../../build/workspace-call.ts";
 import { turnText } from "../kinds/prompt-text.ts";
+import { TURN_CALL } from "../session.ts";
 import { INPUT_DIR, PR_DIFF_PATH } from "../workspace.ts";
 import { data } from "./prompts.ts";
 import { SMALL_FILES, SMALL_LINES, AREA_LINES, type ReviewPlan } from "./plan.ts";
@@ -15,6 +16,8 @@ import { SMALL_FILES, SMALL_LINES, AREA_LINES, type ReviewPlan } from "./plan.ts
 export const REVIEWERS = { "reviewer-sonnet": "sonnet", "reviewer-haiku": "haiku" } as const;
 /** The reviewers the session is asked to start at most, and the cap of the plan it is shown. */
 export const SESSION_REVIEWERS_MAX = 12;
+/** The turns a reviewer may take before it must reply: what a specialist pass's own call had (TURN_CALL). */
+export const REVIEWER_TURNS = TURN_CALL.maxTurns;
 /** Where the pull request's title and body are placed, for reviewers, which get no task block of their own. */
 export const ITEM_PATH = `${INPUT_DIR}/item.md`;
 /** The most characters of the body the item file holds. */
@@ -36,7 +39,7 @@ export function reviewerAgents(item: ItemKey): Record<string, SubagentDef> {
   const prompt = turnText("task.review.find", item, REVIEWER_TASK);
   const of = (name: keyof typeof REVIEWERS, use: string): SubagentDef => ({
     description: `A reviewer on ${REVIEWERS[name] === "sonnet" ? "Sonnet" : "Haiku"} that checks one lens of the review checklist over the area you name and replies with candidate defects (file, line, evidence) and what it cleared. ${use} Read-only. Name its lens, its area with the area's diff file, and the order to read the files in.`,
-    prompt, model: REVIEWERS[name], effort: "high",
+    prompt, model: REVIEWERS[name], effort: "high", maxTurns: REVIEWER_TURNS,
   });
   return { "reviewer-sonnet": of("reviewer-sonnet", "Use it for the correctness lens."), "reviewer-haiku": of("reviewer-haiku", "Use it for the other lenses.") };
 }
