@@ -1205,6 +1205,27 @@ test("while the default branch moves faster than its CI, a push is not rebuilt o
   await w.db.close();
 });
 
+test("an eligible outside rebuild stays eligible after an adaptive head arrives during a retry", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const ciMs = 30 * min;
+  const w = await world();
+  await settleAt(w.db, "h1", at(0), ciMs);
+  await settleAt(w.db, "h2", at(10 * min), ciMs);
+  const eligible = await settleAt(w.db, "h2", at(10 * min + OUTSIDE_SETTLE_MS), ciMs);
+  assert.equal(eligible.until, null, "the old head became eligible");
+  // No saveMainMark: the eligible pass could not finish its rebuild.
+  assert.equal((await loadOutsideSeen(w.db, REPO))?.ready, true, "eligibility survives the next pass");
+  const retry = await settleAt(w.db, "h3", at(16 * min), ciMs);
+  assert.ok(retry.fast !== null, "the newer head would normally start an adaptive wait");
+  assert.equal(retry.until, null, "a failed rebuild retries immediately on the new head");
+  assert.equal(retry.seen.head, "h3");
+  await saveMainMark(w.db, REPO, { sha: "h3", by: "train", at: at(16 * min).toISOString() });
+  const next = await settleAt(w.db, "h4", at(18 * min), ciMs);
+  assert.ok(next.until, "the accepted rebuild ends the eligible series");
+  await w.db.close();
+});
+
 test("a stream of pushes ten minutes apart, with cars in flight, is rebuilt on far less often than once per push, and no series is held past the bound", async () => {
   const at = (ms: number) => new Date(Date.parse(T0) + ms);
   const min = 60_000;
@@ -1229,6 +1250,7 @@ test("a stream of pushes ten minutes apart, with cars in flight, is rebuilt on f
     }
   }
   assert.ok(rebuilds.length * 3 <= pushes, `rebuilt ${rebuilds.length} times for ${pushes} pushes`);
+  assert.ok(rebuilds.some((r) => r.wait * min === OUTSIDE_HOLD_MAX_MS), "the steady adaptive series actually reaches the maximum hold and rebuilds");
   assert.ok(rebuilds.every((r) => r.wait * min <= OUTSIDE_HOLD_MAX_MS), "no series is held past the bound from its first push");
   await w.db.close();
 });

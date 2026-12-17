@@ -138,7 +138,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       const pushes = withOutsidePush(history, mainHead, now);
       const settle = stackOf(train).length ? outsideSettle(seen, mainHead, now, params.ciMs, pushes) : null;
       if ((settle && settle.seen !== seen) || pushes !== history) {
-        await saveOutsideSeen(db, repo, settle ? settle.seen : seen, now.toISOString(), pushes !== history ? pushes : undefined);
+        // Keep the readiness marker with the updated series even if the branch head did not change.
+        await saveOutsideSeen(db, repo, settle ? settle.seen : seen, now.toISOString(), settle || pushes !== history ? pushes : undefined);
       }
       if (settle) {
         if (!settle.until) outsideState = await loadOutsideState(db, repo);

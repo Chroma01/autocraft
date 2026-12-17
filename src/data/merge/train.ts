@@ -246,28 +246,38 @@ export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promis
 }
 
 /** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
-export type OutsideSeen = { head: string; at: string; first: string };
+export type OutsideSeen = { head: string; at: string; first: string; ready?: true };
 
 /** The repo's outside push waited on, or null. 1 statement. */
 export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first"]).where("repo", "=", repo));
-  return r?.outside_sha && r.outside_at && r.outside_first ? { head: r.outside_sha, at: r.outside_at, first: r.outside_first } : null;
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first", "outside_history"]).where("repo", "=", repo));
+  if (!r?.outside_sha || !r.outside_at || !r.outside_first) return null;
+  const seen = { head: r.outside_sha, at: r.outside_at, first: r.outside_first };
+  const ready = parseOutsideHistory(r.outside_history).some((p) => p.head === seen.head && p.readySince === seen.first);
+  return ready ? { ...seen, ready: true } : seen;
 }
 
 /** An outside push the train saw: the default branch head, and when it was first seen (src/merge/train/outside.ts withOutsidePush). */
 export type OutsidePush = { head: string; at: string };
 
+// Preserve the existing history-array format; only the current pending head carries a readiness marker.
+type StoredOutsidePush = OutsidePush & { readySince?: string };
+
+function parseOutsideHistory(raw: string | null | undefined): StoredOutsidePush[] {
+  try {
+    const v = JSON.parse(raw ?? "[]") as unknown;
+    return Array.isArray(v) ? v.filter((p): p is StoredOutsidePush => typeof p?.head === "string" && typeof p?.at === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 /** The outside pushes the repo's series kept (outside_history; the series' ending does not clear them). Empty when none. 1 statement. */
 export async function loadOutsideHistory(db: Db, repo: string): Promise<OutsidePush[]> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_history"]).where("repo", "=", repo));
-  try {
-    const v = JSON.parse(r?.outside_history ?? "[]") as unknown;
-    return Array.isArray(v) ? v.filter((p): p is OutsidePush => typeof p?.head === "string" && typeof p?.at === "string") : [];
-  } catch {
-    return [];
-  }
+  return parseOutsideHistory(r?.outside_history).map(({ head, at }) => ({ head, at }));
 }
 
 /**
@@ -277,7 +287,8 @@ export async function loadOutsideHistory(db: Db, repo: string): Promise<OutsideP
 export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string, history?: readonly OutsidePush[]): Promise<void> {
   const q = queryDb(db);
   const values = { repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null };
-  const row = history ? { ...values, outside_history: JSON.stringify(history) } : values;
+  const recorded = history?.map(({ head, at }) => seen?.ready && seen.head === head ? { head, at, readySince: seen.first } : { head, at });
+  const row = recorded ? { ...values, outside_history: JSON.stringify(recorded) } : values;
   const set = history ? kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at", "outside_history"]) : kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"]);
   await db.write(() => q.run(q.k.insertInto("merge_repo_state").values(row).onConflict((oc) => oc.column("repo").doUpdateSet(set))), { locks: [mergeDomain(repo)] });
 }

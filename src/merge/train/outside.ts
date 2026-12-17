@@ -76,13 +76,18 @@ export async function isOutsidePush(ctx: PassCtx, train: Train, mainHead: string
 export function outsideSettle(seen: OutsideSeen | null, head: string, now: Date, ciMs = 0, history: readonly OutsidePush[] = []): { until: string | null; seen: OutsideSeen; fast: number | null } {
   const t = now.getTime();
   // A new head starts its quiet time; the series keeps its first push until the pass ends it.
-  const cur: OutsideSeen = seen && seen.head === head ? seen : { head, at: now.toISOString(), first: seen?.first ?? now.toISOString() };
+  const cur: OutsideSeen = seen && seen.head === head ? seen : {
+    head, at: now.toISOString(), first: seen?.first ?? now.toISOString(), ...(seen?.ready ? { ready: true as const } : {}),
+  };
   const gap = medianGapOf(history, now);
   const fast = gap !== null && gap < ciMs ? gap : null;
   const quiet = fast === null ? OUTSIDE_SETTLE_MS : Math.max(OUTSIDE_SETTLE_MS, Math.min(OUTSIDE_QUIET_GAPS * fast, ciMs));
   const bound = fast === null ? OUTSIDE_SETTLE_MAX_MS : Math.max(OUTSIDE_SETTLE_MAX_MS, Math.min(OUTSIDE_HOLD_CI_FACTOR * ciMs, OUTSIDE_HOLD_MAX_MS));
   const until = Math.min(Date.parse(cur.at) + quiet, Date.parse(cur.first) + bound);
-  return { until: t < until ? new Date(until).toISOString() : null, seen: cur, fast };
+  // Once a pass could try the rebuild, a failed attempt must not restart the hold on the next head.
+  if (cur.ready) return { until: null, seen: cur, fast };
+  if (t >= until) return { until: null, seen: { ...cur, ready: true }, fast };
+  return { until: new Date(until).toISOString(), seen: cur, fast };
 }
 
 /**
