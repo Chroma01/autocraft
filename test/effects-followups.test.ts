@@ -13,7 +13,7 @@ import { sameDefect, type DupeReading } from "../src/effects/followup-dupes.ts";
 import { issueBody, locationOf } from "../src/effects/followup-template.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { effectsOf } from "../src/data/item/index.ts";
-import type { EffectRow } from "../src/effects/contract.ts";
+import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import type { Exec } from "../src/github/git.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
@@ -34,6 +34,38 @@ async function approvedRow(db: Db): Promise<ItemRow> {
   assert.ok(await writeItemRow(db, row, r.version));
   return (await loadItemRow(db, ITEM))!;
 }
+
+test("a listed part the filing refuses is noted on the item and logged, not dropped silently", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "AutoCraft retries forever", source: "review", blocking: true, state: "listed" }]);
+  const unfiled: string[] = [];
+  const logged: string[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+  try {
+    assert.deepEqual(await followUpEffects(db, ITEM, AT, [], [], unfiled), []);
+  } finally {
+    console.log = log;
+  }
+  assert.equal(unfiled.length, 1);
+  assert.match(unfiled[0]!, /AutoCraft retries forever/);
+  assert.ok(logged.some((line) => /listed part 1 of .* is not filed/.test(line)), "the refusal is logged");
+  await tdb.close();
+});
+
+test("a listed part's class names its filed issue as a post-merge finding's is, and starts no automatic fix", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Token is written to the log", source: "review", blocking: true, class: "security", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "security");
+  assert.ok(e.title.includes("Token is written to the log") && e.title !== "Token is written to the log", "the title names the class");
+  assert.ok(!e.regression, "a pre-merge part is no regression: no automatic fix starts");
+  await tdb.close();
+});
 
 test("a listed part is filed once and a post-merge review is due only after AutoCraft pushed", async () => {
   const tdb = await testDatabase();

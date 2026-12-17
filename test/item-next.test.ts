@@ -1452,6 +1452,19 @@ describe("next() on a pull request", () => {
     await db.close();
   });
 
+  test("a PR labelled needs-author waits out of the queue, checked again at its until; once the label is gone it goes to the merge", () => {
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null };
+    const labelled = (needsAuthor: boolean) => pr({ row: approved(), review: covered, merge: { ...pr().merge, needsAuthor } });
+    assert.equal(next(labelled(false)).type, "merge", "the approved PR merges without the label");
+    const held = next(labelled(true));
+    assert.ok(held.type === "wait" && held.wait.kind === "github" && held.wait.detail.what === "needs-author", "held while the label is on");
+    const until = held.wait.kind === "github" ? held.wait.detail.until : undefined;
+    assert.ok(until !== undefined && Date.parse(until) > Date.parse(NOW), "checked again at a time after now");
+    // The label on a PR a review goal asks about is no merge hold: the review goes on.
+    const review = next(pr({ row: row({ goal: "review", started: MIRA }), merge: { ...pr().merge, needsAuthor: true } }));
+    assert.ok(!(review.type === "wait" && review.wait.kind === "github" && review.wait.detail.what === "needs-author"));
+  });
+
   test("a review nobody acts on is taken over at its time, the branch updated first and the takeover run once; author activity moves the time, and a repo set to 0 or an automatic item in a repo that is off keep the plain hold", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
     const { loadFacts } = await import("../src/item/facts.ts");

@@ -54,6 +54,7 @@ import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
 import { heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
+import { NEEDS_AUTHOR_LABEL } from "../merge/needs-author.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, MainView, noNewFailures, readHead, type HeadRead, type StoredReads } from "../mainci/no-new.ts";
@@ -2609,6 +2610,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
       changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
       reviewsUnread: reviewsUnreadOf(k),
+      needsAuthor: labelNames(it.labels).includes(NEEDS_AUTHOR_LABEL),
     };
     // A car base an earlier conflict task found takes no resolution at this head: the questions are read only then. The newest 500
     // tasks are the facts' window; when it is full and holds no finding, the whole history is read, as runConflict reads it.

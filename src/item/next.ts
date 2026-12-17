@@ -16,6 +16,7 @@ import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
+import { NEEDS_AUTHOR_LABEL } from "../merge/needs-author.ts";
 import { takeoverText } from "../task/takeover-text.ts";
 import { namedFailure } from "../merge/flakes.ts";
 
@@ -523,6 +524,12 @@ export function nextPr(f: PrFacts): Next {
     const change = f.redMainChange;
     if (!change || change.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
     if (change.change === "none") return noChangeFix(f, change);
+  }
+  // A PR labelled needs-author does not merge until a person removes the label: it waits out of the queue, and is checked again at
+  // `until` (the wait's poll; a label change is not a mirror event). The landing reads the label live as well.
+  if (goal === "merge" && f.merge.needsAuthor) {
+    const until = iso(Date.parse(f.now) + REVIEW_READ_RETRY_MS);
+    return githubWait(f, { what: "needs-author", until }, `Labelled ${NEEDS_AUTHOR_LABEL}: it does not merge until the label is removed; checked again at ${until}`);
   }
   // CI is green, or red with no new failures. A writer's changes-requested review holds the PR out of the queue, and so, for a
   // while, do reviews the landing could not read.

@@ -492,8 +492,32 @@ export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { fac
 /** The longest note text a notice quotes. */
 const NOTE_NOTICE_CHARS = 1000;
 
-/** The row's new intent and the task, question and effect writes one event makes. Pure. */
+/**
+ * The listed blocking parts of an item approved for merge are planned at the approval, as a blocker the review finds after it is
+ * (addFindings): the fix runs before the merge, and the merge gate holds for it. Not a placement part (it goes upstream), nor one
+ * whose fix failed twice (checkFailed 2: a failed-twice question asks about it, and the merge goes on as for any part it could not
+ * make). On the automatic rule's approval a part with a stop is left listed, as addFindings leaves it: a person answers it
+ * (autoStopAsk). A dropped part is not listed, so a person's drop stays. Pure.
+ */
+function planBlockersAtApproval(parts: readonly Part[], approval: By): Part[] {
+  const ruleApproved = approval.login === AUTO_RULE;
+  return parts.map((p) => (p.state === "listed" && p.blocking && !p.placement && (p.checkFailed ?? 0) < 2 && !(ruleApproved && p.stop !== undefined)
+    ? { ...p, state: "planned" as const } : p));
+}
+
+/**
+ * The row's new intent and the task, question and effect writes one event makes. Pure. An event that gives an item its merge
+ * approval (the approval was none before, on a pull request whose goal is the merge) plans its listed blocking parts
+ * (planBlockersAtApproval), whichever path gave it: a command, an answer, the automatic rule, or a carried pull request's row.
+ */
 export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
+  const it = applyIntentOf(row0, event, ctx);
+  const row = it.row;
+  if (row0.approved === null && row.approved !== null && row.kind === "pr" && row.goal === "merge") row.parts = planBlockersAtApproval(row.parts, row.approved);
+  return it;
+}
+
+function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
   const it = blank({ ...row0 });
   const row = it.row;
   const f = ctx.facts;
@@ -2202,6 +2226,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const lows: string[] = [];
     // Those not filed because another follow-up of the item points to the same place: noted too, as they may be other defects.
     const samePlaces: string[] = [];
+    // Listed parts and follow-ups the merge did not file (refused, or an open issue has the title): noted too, so none drops silently.
+    const unfiled: string[] = [];
     let row1 = it.row;
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
@@ -2443,7 +2469,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
     }
     if (entering("merged")) {
-      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces)));
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled)));
       const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");
       const sha = it.merged ?? (mergedEvent?.kind === "merged" ? mergedEvent.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
       // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge
@@ -2488,7 +2514,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
     if (lows.length) notes.push(`not filed as issues (low severity): ${lows.join(", ")}`);
     if (samePlaces.length) notes.push(`not filed as issues (same place as another follow-up): ${samePlaces.join(", ")}`);
-    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0;
+    if (unfiled.length) notes.push(`not filed as issues: ${unfiled.join(", ")}`);
+    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0 || unfiled.length > 0;
     // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
     const placeOnly = (e: ItemEvent) => e.kind === "merge-event" && e.event.kind === "car-place";
     // An event's line is due when the step moved the item (the event that moved it: of a fold, the last one that can move the item,

@@ -141,3 +141,14 @@ test("a question whose yes carries the pull request says so in the comment, not 
   assert.match(s.body, /@bot yes` to carry it to a pull request/);
   assert.doesNotMatch(s.body, /with what to do/);
 });
+
+test("a listed part the filing does not file carries no follow-up tag: a low-severity one, and one whose text names the product; a normal one does", () => {
+  const listed = (n: number, title: string, severity: "medium" | "low") => ({ n, title, source: "review" as const, blocking: false, state: "listed" as const, severity });
+  const parts = [listed(1, "Normal finding", "medium"), listed(2, "Low finding", "low"), listed(3, "AutoCraft retries forever", "medium")];
+  const v: View = { ...base, parts, people: { startedBy: "ann", approvedBy: "mira", heldBy: null, answeredBy: null } };
+  const text = statusText(v, { ...o, login: "pipeline-bot" }).line;
+  const tagged = (n: number): boolean => new RegExp(`\\*\\*${n}\\*\\* \\S[^\\n]* \\(follow-up\\)`).test(text);
+  assert.ok(tagged(1), text);
+  assert.ok(!tagged(2), text);
+  assert.ok(!tagged(3), text);
+});
