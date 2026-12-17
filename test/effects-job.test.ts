@@ -561,7 +561,8 @@ test("a car that forms re-checks its members, not every PR waiting in the repo's
   const cars: number[] = [];
   let db: World["db"] | null = null;
   await expectFlat(async (size) => {
-    const w = await setup(size);
+    // queuedSetup: maintainer approval and a session environment (without one next() holds the members on the workspace layer).
+    const w = await queuedSetup(size);
     // Each queued PR's final and pre-merge reviews are done at its head, so next() holds its merge on the queue, or on the car it joined.
     for (let n = 1; n <= size; n++) for (const scope of ["final", "pre-merge"]) {
       await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)

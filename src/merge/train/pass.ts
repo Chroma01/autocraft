@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeen, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type TrainMarks } from "../../data/merge/index.ts";
+import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeen, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -16,7 +16,7 @@ import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { ownerOf } from "../../owners.ts";
 import { codeVersion, loadCoreHealth } from "../../runner/core-health.ts";
-import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN } from "../../stages/registry.ts";
+import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
@@ -26,7 +26,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { handleOutside, isOutsidePush, outsideSettle, pausedCars, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { handleOutside, isOutsidePush, outsideCap, outsideSettle, pausedCars, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -125,21 +125,29 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     return { events, cars: [] };
   }
   // 1. An outside push first: it records the head on first sight, and rebuilds the train on a head it did not put there once the
-  // default branch settled. While it settles nothing lands or starts: every car stands on the old head; their CI runs on.
+  // default branch settled and the rebuild cap lets it (outside.ts outsideCap). While it waits nothing lands or starts: every car
+  // stands on the old head; their CI runs on.
   const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
   if (await isOutsidePush(ctx, train, mainHead)) {
+    // The repo's recent outside rebuilds, read only for a settled outside push (a quiet pass reads none).
+    let outsideState: OutsideState | undefined;
     if (!dryRun && stackOf(train).length) {
       const settle = outsideSettle(seen, mainHead, now);
       if (settle.seen !== seen) await saveOutsideSeen(db, repo, settle.seen, now.toISOString());
-      if (settle.until) {
-        log(`merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${settle.until.slice(11, 16)} UTC at the latest`);
+      if (!settle.until) outsideState = await loadOutsideState(db, repo);
+      // The cap's wait counts from when this head was first seen, so it lifts once the head stays there long enough.
+      const capped = outsideState ? outsideCap(outsideState, settle.seen.at, params.ciMs, now) : null;
+      if (settle.until || capped) {
+        log(settle.until
+          ? `merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${settle.until.slice(11, 16)} UTC at the latest`
+          : `merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train rebuilt ${OUTSIDE_REBUILDS_MAX} times for such pushes within ${OUTSIDE_REBUILD_WINDOW_MS / 3_600_000} hours, so it is rebuilt once the branch stays at ${short(mainHead)} until ${capped!.slice(11, 16)} UTC`);
         if (stale.changed) await saveMarks(ctx);
         return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
       }
     }
     // The rebuild's saveMainMark ends the series in the write that accepts the head; one that could not run keeps it, so the next
     // pass tries again at once.
-    train = await handleOutside(ctx, train, mainHead, rebuild);
+    train = await handleOutside(ctx, train, mainHead, rebuild, outsideState);
   } else {
     // The default branch is back at the head the train accepted (or at one of its own landings): the series waited on ends.
     if (seen) await saveOutsideSeen(db, repo, null, now.toISOString());

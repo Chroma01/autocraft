@@ -839,6 +839,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     r.droppedWork = null;
     lines.push(t("The merge no longer waits for the work that did not run."));
   }
+  // A merge in answer to a stop's question accepts the stopping parts it leaves listed (Part.accepted), so the question does not come
+  // back for them; a later review's new stop asks again. A part the answer plans for fixing is not accepted.
+  const stopRule = o.question?.cause.kind === "decision" ? o.question.cause.rule : undefined;
+  if ((stopRule === "auto-stop" || stopRule === "regression") && by.login !== AUTO_RULE && answersQuestion(commands) && list.some((c) => c.word === "merge")) {
+    for (const p of r.parts) if (p.stop !== undefined && p.state === "listed" && !p.accepted) p.accepted = { login: by.login, at: by.at };
+  }
   // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up. An item approved for
   // merge plans the review's blocking and recommended findings anyway (reduce.ts addFindings), and the rest are follow-ups.
   if (fixUpBlind && !reviewEnded && r.goal !== null && r.approved === null) r.afterReview = "fix-up";
