@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { ChannelAlerts, shownOf } from "../src/discord/channel-alerts.ts";
+import { ChannelAlerts, POLL_MS, shownOf } from "../src/discord/channel-alerts.ts";
 import type { Check, CheckState } from "../src/health-checks.ts";
 import { RestError, type DiscordRest, type EditBody, type MessageBody } from "../src/discord/rest.ts";
 import { listChannelBriefs, loadAlertBoards, loadCheckStates, markAlerts, saveChannels } from "../src/data/discord/index.ts";
@@ -155,6 +155,44 @@ test("a channel Discord refuses gets no more posts until it is flagged again", a
   await markAlerts(db, CHANNEL, true);
   await svc.sync();
   assert.ok(rest.alerts().some((x) => /runner/.test(x) && /failing/.test(x)), "flagging again posts the failing check");
+});
+
+test("a refused channel resumes when later metadata observes it lose and regain visibility", async () => {
+  const db = await scene(true);
+  const rest = new FakeRest();
+  const w = { current: [check({ id: "runner", state: "fail" })] };
+  const svc = service(db, rest, w);
+  rest.failPosts = new RestError(403, "Missing Access", 50001);
+  await svc.sync();
+  rest.failPosts = null;
+  await svc.sync();
+  assert.equal(rest.posts.length, 0, "unchanged metadata does not retry a refused channel");
+
+  const setViewable = (viewable: boolean) => saveChannels(db, [{ channelId: CHANNEL, guildId: GUILD, guildName: "Server", name: "status", viewable }]);
+  await setViewable(false);
+  await svc.sync();
+  assert.equal(rest.posts.length, 0, "it stays refused while non-viewable");
+  await setViewable(true);
+  await svc.sync();
+  assert.equal(rest.alerts().length, 1, "the returning channel gets its failure post");
+  assert.equal(rest.posts.length, 2, "and its board");
+});
+
+test("an unchanged board is periodically checked and can recover from deletion", async () => {
+  const db = await scene(true);
+  const rest = new FakeRest();
+  let now = 0;
+  const svc = new ChannelAlerts({ db, rest, baseUrl: null, log: () => {}, now: () => now, checks: async () => [] });
+  await svc.sync();
+  rest.failNextEdit = new RestError(404, "Unknown Message", 10008);
+  now = 9 * POLL_MS;
+  await svc.sync();
+  assert.equal(rest.posts.length, 1, "the board is not edited on each pass");
+  assert.ok(rest.failNextEdit, "no recheck before the interval");
+  now = 10 * POLL_MS;
+  await svc.sync();
+  assert.equal(rest.posts.length, 2, "a manual deletion is detected even when the text stays the same");
+  assert.equal((await loadAlertBoards(db)).find((b) => b.channelId === CHANNEL)?.message, rest.posts[1]?.id);
 });
 
 test("a failed health-check computation posts nothing and logs", async () => {

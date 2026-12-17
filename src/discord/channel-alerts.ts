@@ -29,6 +29,8 @@ import { MISSING_ACCESS, RestError, UNKNOWN_CHANNEL, UNKNOWN_MESSAGE, type Disco
 export const POLL_MS = 60_000;
 /** Discord allows 2000 characters per message; a board is kept under this. */
 const BOARD_MAX = 1900;
+/** Even an unchanged board is periodically verified, so manual deletion is noticed. */
+const BOARD_RECHECK_MS = 10 * POLL_MS;
 
 /** What the board and the posts need from Discord; the REST client, or a fake in tests. */
 export type AlertRest = Pick<DiscordRest, "createMessage" | "editMessage" | "deleteMessage">;
@@ -109,8 +111,8 @@ export class ChannelAlerts {
   /** Channels whose send was refused as gone or closed: the flag they were refused under (viewable or not). */
   #gone = new Map<string, boolean>();
   #backoff = new Map<string, { until: number; fails: number }>();
-  /** The board text each channel shows, so an unchanged board is not edited. */
-  #shown = new Map<string, string>();
+  /** The last confirmed board message and text. Identical boards need only a periodic verification. */
+  #shown = new Map<string, { id: string; text: string; checkedAt: number }>();
 
   constructor(d: ChannelAlertDeps) {
     this.#d = d;
@@ -160,8 +162,9 @@ export class ChannelAlerts {
     for (const b of flagged) {
       const gone = this.#gone.get(b.channelId);
       if (gone !== undefined) {
-        // Refused as gone: it waits for the channel to become viewable (when it was not), or for a new flag.
-        if (!(gone === false && b.viewable)) continue;
+        // Metadata may lag the actual refusal. Remember any later observed loss of visibility too.
+        if (!b.viewable) { this.#gone.set(b.channelId, false); continue; }
+        if (gone) continue;
         this.#gone.delete(b.channelId);
       }
       const back = this.#backoff.get(b.channelId);
@@ -207,11 +210,12 @@ export class ChannelAlerts {
   async #board(channelId: string, current: string | null, shown: Map<string, Shown>): Promise<void> {
     const { db, rest } = this.#d;
     const text = boardText(shown.values());
-    if (current && this.#shown.get(channelId) === text) return;
+    const previous = this.#shown.get(channelId);
+    if (current && previous?.id === current && previous.text === text && this.#now() - previous.checkedAt < BOARD_RECHECK_MS) return;
     if (current) {
       try {
         await rest.editMessage(channelId, current, message(text));
-        this.#shown.set(channelId, text);
+        this.#shown.set(channelId, { id: current, text, checkedAt: this.#now() });
         return;
       } catch (e) {
         if (!(e instanceof RestError && e.code === UNKNOWN_MESSAGE)) throw e;
@@ -219,7 +223,7 @@ export class ChannelAlerts {
     }
     const { id } = await rest.createMessage(channelId, message(text));
     await dc.setAlertsMessage(db, channelId, id);
-    this.#shown.set(channelId, text);
+    this.#shown.set(channelId, { id, text, checkedAt: this.#now() });
   }
 
   /** Unflagged: the board is deleted, best-effort, and its id cleared. The state rows went with the flag check in the pass. */
