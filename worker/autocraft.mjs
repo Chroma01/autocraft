@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.7";
+export const HELPER_VERSION = "1.16.8";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -589,7 +589,7 @@ export function toolLine(name, input) {
     case "Read": return `Reading ${rel(i.file_path)}`;
     case "Grep": return `Searching for "${clean(i.pattern, 50)}"${i.path ? ` in ${rel(i.path)}` : ""}`;
     case "Glob": return `Listing ${clean(i.pattern, 60)}${i.path ? ` in ${rel(i.path)}` : ""}`;
-    case "Agent": return `Asking the explorer: ${clean(i.description, 80)}`;
+    case "Agent": return i.subagent_type === undefined || i.subagent_type === "workspace-search" ? `Asking the explorer: ${clean(i.description, 80)}` : `Starting ${clean(i.subagent_type, 40)}: ${clean(i.description, 80)}`;
     case "mcp__items__item": return `Looking up ${itemRef(i)}`;
     case "mcp__items__similar_items": return `Looking for items similar to ${itemRef(i)}`;
     case "mcp__items__search_items": return `Searching items for "${clean(i.query, 50)}"`;

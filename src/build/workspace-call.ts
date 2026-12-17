@@ -12,7 +12,8 @@ import { workspaceDomain } from "../db/domains.ts";
 import { callLevel } from "../remote/level.ts";
 import { bindWorkspaceCall, callWorkspaceId, loadWorkspaces, loadWorkspaceCallSince, WorkspaceError } from "../data/build/index.ts";
 import type { TaskBundle, Tier } from "../remote/protocol.ts";
-import { MCP_PATH, mcpTools } from "../sandbox/agents.ts";
+import { AGENT_TOOL, MCP_PATH, mcpTools } from "../sandbox/agents.ts";
+import { AGENTS_PATH } from "../sandbox/command.ts";
 import { BuildError } from "./envs.ts";
 import type { WorkspaceToolName } from "./workspace-tool-specs.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
@@ -65,18 +66,55 @@ export type WorkspaceCallRequest = {
    * alone. It needs `tools` without edit and write, and binds only while no call holds the workspace alone (bindWorkspaceCall).
    */
   sibling?: boolean;
+  /**
+   * Subagents the session may start with the Agent tool, by name (a review's reviewers, src/task/review/reviewers.ts). Each runs
+   * on its own model under the session's system prompt followed by its own `prompt`, with the same tools the session may call
+   * (`tools`), and in the foreground: the session waits for its reply, so its work and cost stay inside the call.
+   */
+  agents?: Record<string, SubagentDef>;
 };
+
+/** One subagent of a workspace session: what the session is told it is for, its instructions, model and effort. */
+export type SubagentDef = { description: string; prompt: string; model: string; effort?: TaskBundle["effort"] };
+
+/**
+ * Claude Code settings for a session with subagents: background tasks off. Without it `claude -p` may start a subagent in the
+ * background and end the session before its reply, losing the reply and leaving its cost out of the result.
+ */
+export const FOREGROUND_SETTINGS = JSON.stringify({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" } });
 
 /** The workspace tools that change the tree, which a sibling call may not have. */
 const WRITING_TOOLS: readonly WorkspaceToolName[] = ["edit", "write"];
 
-/** The `claude` arguments of a workspace session: no built-in tools, only the MCP servers' tools `r.tools` allows, allowed without asking. */
-export function workspaceClaudeArgs(r: Pick<WorkspaceCallRequest, "model" | "effort" | "maxTurns" | "system" | "keepSession" | "tools">, servers: string[]): string[] {
-  const allowed = r.tools === undefined ? mcpTools(servers)
-    : r.tools.length ? [...r.tools.map((t) => `mcp__${WORKSPACE_SERVER}__${t}`), ...mcpTools(servers.filter((s) => s !== WORKSPACE_SERVER))] : [];
-  return ["-p", "--model", r.model, "--effort", r.effort, "--output-format", "stream-json", "--verbose", "--tools", "", ...(allowed.length ? ["--allowedTools", allowed.join(",")] : []),
+/** The MCP tool patterns a session with `tools` may call (WorkspaceCallRequest.tools), with every tool of the other servers. */
+const allowedTools = (tools: WorkspaceCallRequest["tools"], servers: string[]): string[] => (tools === undefined ? mcpTools(servers)
+  : tools.length ? [...tools.map((t) => `mcp__${WORKSPACE_SERVER}__${t}`), ...mcpTools(servers.filter((s) => s !== WORKSPACE_SERVER))] : []);
+
+/**
+ * The `claude` arguments of a workspace session: no built-in tools, only the MCP servers' tools `r.tools` allows, allowed without
+ * asking. With subagents (`r.agents`), also the Agent tool, their definitions at AGENTS_PATH and background tasks off; the Agent
+ * tool is allowed only while some tool is, so a turn that only corrects its reply starts none.
+ */
+export function workspaceClaudeArgs(r: Pick<WorkspaceCallRequest, "model" | "effort" | "maxTurns" | "system" | "keepSession" | "tools" | "agents">, servers: string[]): string[] {
+  const agents = r.agents !== undefined && Object.keys(r.agents).length > 0;
+  const tools = allowedTools(r.tools, servers);
+  const allowed = agents && tools.length ? [AGENT_TOOL, ...tools] : tools;
+  return ["-p", "--model", r.model, "--effort", r.effort, "--output-format", "stream-json", "--verbose", "--tools", agents ? AGENT_TOOL : "", ...(allowed.length ? ["--allowedTools", allowed.join(",")] : []),
     "--permission-mode", "dontAsk", "--permission-prompts", "none", "--restricted", ...(r.system ? ["--system-prompt", r.system] : []),
+    ...(agents ? ["--agents", AGENTS_PATH, "--settings", FOREGROUND_SETTINGS] : []),
     "--mcp-config", MCP_PATH, "--strict-mcp-config", "--disable-slash-commands", ...(r.keepSession ? [] : ["--no-session-persistence"]), "--max-turns", String(r.maxTurns)];
+}
+
+/**
+ * The `--agents` file of a session with subagents: each under the session's system prompt and its own instructions, with the
+ * tools the session may call. Undefined without subagents.
+ */
+export function workspaceAgents(r: Pick<WorkspaceCallRequest, "system" | "tools" | "agents">, servers: string[]): string | undefined {
+  if (!r.agents || !Object.keys(r.agents).length) return undefined;
+  const tools = allowedTools(r.tools, servers);
+  return JSON.stringify(Object.fromEntries(Object.entries(r.agents).map(([name, a]) => [name, {
+    description: a.description, prompt: r.system ? `${r.system}\n\n${a.prompt}` : a.prompt, model: a.model, ...(a.effort && { effort: a.effort }), tools,
+  }])));
 }
 
 /**
@@ -89,13 +127,14 @@ export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<Tas
   if (bad) throw new BuildError(400, `a workspace session cannot have the ${bad} server`);
   if (extra.includes(REFERENCE_SERVER) && !r.referenceRepo) throw new BuildError(400, "the reference server needs referenceRepo");
   const servers = [WORKSPACE_SERVER, ...extra].sort();
+  const agents = workspaceAgents(r, servers);
   return {
     referenceRepo: r.referenceRepo && extra.includes(REFERENCE_SERVER) ? r.referenceRepo : null,
     bundle: {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
       stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }),
       ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
-      hints: { claude: { args: workspaceClaudeArgs(r, servers) } },
+      hints: { claude: { args: workspaceClaudeArgs(r, servers), ...(agents !== undefined && { agents }) } },
     },
   };
 }

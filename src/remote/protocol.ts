@@ -333,7 +333,7 @@ export type TaskBundle = {
   /** Exact arguments for adapters that can use them; an adapter without hints builds its own from the fields above. */
   hints: {
     /** `claude` arguments as the server would run them (src/prompts `claudeArgs`), for the fixed sandbox paths or below the claim's `root`, with the prompt's `--task-budget` added at lease time only when the claim's Claude Code is at least the first that takes it. The model name is replaced by the claim's model for the tier. */
-    claude?: { args: string[]; /** The `--agents` file content when the call has the explorer. */ agents?: string };
+    claude?: { args: string[]; /** The `--agents` file content when the call has subagents: the explorer, or a workspace session's (WorkspaceCallRequest.agents). */ agents?: string };
   };
 };
 
