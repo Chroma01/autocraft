@@ -103,8 +103,13 @@ export type DroppedWork = { by: string; words: string; why: string; at: string; 
 /**
  * A numbered finding or change. `planned`: to be made before the item goes on (a blocking finding of an approved item, a
  * finding the full review of an approved item recommends fixing, a person's `fix <n>`, or a yes to a recommendation that names
- * it). `listed`: found, not planned; on an approved item it is filed as a follow-up issue at the merge and never holds it.
- * `dropped`: a person dropped it. `fixed`: a push made it.
+ * it). `listed`: found, not planned. On an item approved for merge the listed parts are the non-blocking follow-ups: each is
+ * filed as a follow-up issue at the merge and never holds it. A blocking part of such an item is planned, at the approval or when
+ * a review finds it (src/item/reduce.ts planBlockersAtApproval, addFindings), so it holds the merge until it is made, dropped, or
+ * decided. Four kinds of blocker stay listed, each on purpose: a placement part (filed upstream), one whose fix failed twice
+ * (checkFailed 2), one a person accepted or a fresh check is deciding (accepted, verify), and, on the automatic rule's approval,
+ * a part with a stop, which a person answers (Part.stop). Before an approval a blocking part is listed. `dropped`: a person
+ * dropped it. `fixed`: a push made it.
  */
 export type PartState = "planned" | "listed" | "dropped" | "fixed";
 export type Part = {
@@ -123,8 +128,21 @@ export type Part = {
    * stops it, and next() asks before the merge (Cause rule `regression`) while the part is neither fixed, dropped nor accepted.
    */
   stop?: StopClass;
-  /** A person merged it as is in answer to the question its stop asked: it no longer stops the merge, and is filed at the merge. */
-  accepted?: { login: string; at: string };
+  /**
+   * A person merged it as is in answer to the question its stop asked: it no longer stops the merge, and is filed at the merge.
+   * `reason`: the written reason that merge gave, when the fresh check of the part confirmed it (Part.verify).
+   */
+  accepted?: { login: string; at: string; reason?: string };
+  /**
+   * A classed blocker (regression, security or data loss) a person asked to merge as is (`want` accept) or to drop (`want` drop):
+   * until a fresh review of the current head has read it, the part stays as it is and holds the merge. That review (a final review
+   * whose trigger lists the part, TaskTrigger.verify) confirms it when it finds the same defect (`verdict` confirmed: the merge waits
+   * for a person with write access to override it with a written reason on the pull request), or finds none (the part is dropped
+   * with its reason, `droppedWhy`). `head` is the head the check reads: the one the question was answered at, then the one it ran at.
+   */
+  verify?: { want: "drop" | "accept"; head: string; by: string; at: string; verdict?: "confirmed" };
+  /** Why a part was dropped, when a fresh check found no such defect (Part.verify): the drop's record, beside droppedBy and droppedAt. */
+  droppedWhy?: string;
   /** Where the finding points (the review's file and line claim). */
   file?: string;
   line?: number;
@@ -273,15 +291,13 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
  * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
  * retry series and tells the item when it answers or the series runs out.
- * `what: "needs-author"`: the PR carries the `needs-author` label (MergeFacts.needsAuthor): it does not merge until a person removes
- * it. With `until`, the planner checks the label again then (the time-due re-check, as a mirror wait's `until`).
  * `what: "ci-read"`: the checks at `head` are not read yet (CiFacts `unread`) and wait for AutoCraft's CI read (src/item/ci-poll.ts),
  * which reads heads with no reading first, up to CI_READ_PER_REPO PRs per repo each pass. With `until`: when the report bound
  * counted from the head being seen, or from the newest answer or command of a person on the item (the row's `triesSince`), ends; the time-due re-check (waitsDue) re-plans the item then, and past it next() asks
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
  * "ci-read" existed is read the same way.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "needs-author" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -367,7 +383,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
 export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
   if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream" || wait.detail.what === "dep-default")) return null;
-  if (wait.kind === "github" && (wait.detail.what === "ci-read" || wait.detail.what === "mirror" || wait.detail.what === "needs-author") && wait.detail.until) return "until";
+  if (wait.kind === "github" && (wait.detail.what === "ci-read" || wait.detail.what === "mirror") && wait.detail.until) return "until";
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
@@ -556,7 +572,7 @@ export type Cause =
    * `regression`: a review (`taskId`) of a PR a person approved found a regression (Part.stop) that is neither fixed, dropped nor
    * accepted; a person's answer that merges as is accepts those parts (Part.accepted), which ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "regression" | "dropped-work" | TakeoverRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
@@ -1230,11 +1246,6 @@ export type MergeFacts = {
    * car: its merge waits the review-read backoff. A successful read (the mirror's sync, or the landing's) ends it. Absent or null: none.
    */
   reviewsUnread?: { failures: number; at: string } | null;
-  /**
-   * The PR carries the `needs-author` label (src/merge/needs-author.ts), read from the mirror's labels: the planner keeps it out of
-   * the merge queue (a wait with `until`, checked again then), and the landing reads the label live too. Absent or false: none.
-   */
-  needsAuthor?: boolean;
   /**
    * The car base the train found the head not merging onto (`refused.conflict.main`), when an earlier conflict task of the item,
    * started at this head, ended finding that base cannot be built (TaskResult.carBase `unbuildable`, from the tasks table): its

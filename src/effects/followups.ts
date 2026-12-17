@@ -187,7 +187,8 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   const byFinding = new Map<string, IssueEffect>();
   const low = new Map<string, IssueEffect>();
   // `cls`: a listed part's class, which its issue names as a post-merge finding's is (a security or data-loss one in its title and its
-  // first line). Unlike a post-merge finding it is never `regression`: no automatic fix starts for a pre-merge part.
+  // first line). A regression part's issue is `regression` as a post-merge one is: its automatic fix starts and the daily cap does not
+  // hold it back. Other classes are not, so no automatic fix starts for them.
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string, cls?: FindingClass): void => {
     const owner = repo ? knownOwner(item.repo) : null;
     const from = repo ? (owner ? `${owner}/${item.repo}#${item.number}` : `pull request ${item.number} of ${item.repo}`) : undefined;
@@ -205,7 +206,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
     if (byFinding.get(k)?.part !== undefined) return;
     const e: IssueEffect = {
       item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(repo && { repo }),
-      ...(cls && { class: cls }),
+      ...(cls && { class: cls }), ...(cls === "regression" && { regression: true as const }),
       ...(file && { file }), ...(file && line && { line }), ...(severity && { severity }),
     };
     if (severity !== "low") byFinding.set(k, e);

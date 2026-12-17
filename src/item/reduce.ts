@@ -493,27 +493,37 @@ export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { fac
 const NOTE_NOTICE_CHARS = 1000;
 
 /**
+ * Whether a listed blocking part of an item approved for merge is planned now (planBlockersAtApproval, addFindings): not a
+ * placement part (it goes upstream), not one whose fix failed twice (checkFailed 2: a failed-twice question asks about it, and the
+ * merge goes on as for any part it could not make), not one a person accepted or a fresh check is deciding (Part.accepted,
+ * Part.verify), and, on the automatic rule's approval, not a part with a stop (addFindings leaves it listed: a person answers
+ * autoStopAsk). Pure.
+ */
+export function plannable(p: Part, approval: By): boolean {
+  return p.state === "listed" && p.blocking && !p.placement && (p.checkFailed ?? 0) < 2 && p.accepted === undefined && p.verify === undefined
+    && !(approval.login === AUTO_RULE && p.stop !== undefined);
+}
+
+/**
  * The listed blocking parts of an item approved for merge are planned at the approval, as a blocker the review finds after it is
- * (addFindings): the fix runs before the merge, and the merge gate holds for it. Not a placement part (it goes upstream), nor one
- * whose fix failed twice (checkFailed 2: a failed-twice question asks about it, and the merge goes on as for any part it could not
- * make). On the automatic rule's approval a part with a stop is left listed, as addFindings leaves it: a person answers it
- * (autoStopAsk). A dropped part is not listed, so a person's drop stays. Pure.
+ * (addFindings): the fix runs before the merge, and the merge gate holds for it. Listed parts of an approved item are the
+ * non-blocking follow-ups, so a blocker is never left listed by an approval except as plannable says. A dropped part is not listed,
+ * so a person's drop stays. Pure.
  */
 function planBlockersAtApproval(parts: readonly Part[], approval: By): Part[] {
-  const ruleApproved = approval.login === AUTO_RULE;
-  return parts.map((p) => (p.state === "listed" && p.blocking && !p.placement && (p.checkFailed ?? 0) < 2 && !(ruleApproved && p.stop !== undefined)
-    ? { ...p, state: "planned" as const } : p));
+  return parts.map((p) => (plannable(p, approval) ? { ...p, state: "planned" as const } : p));
 }
 
 /**
  * The row's new intent and the task, question and effect writes one event makes. Pure. An event that gives an item its merge
- * approval (the approval was none before, on a pull request whose goal is the merge) plans its listed blocking parts
- * (planBlockersAtApproval), whichever path gave it: a command, an answer, the automatic rule, or a carried pull request's row.
+ * approval plans its listed blocking parts (planBlockersAtApproval), whichever path gave it: a command, an answer, the automatic
+ * rule, a carried pull request's row, or a person's approval that takes over the automatic rule's (`take`, or a merge answer).
  */
 export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
   const it = applyIntentOf(row0, event, ctx);
   const row = it.row;
-  if (row0.approved === null && row.approved !== null && row.kind === "pr" && row.goal === "merge") row.parts = planBlockersAtApproval(row.parts, row.approved);
+  const gained = row.kind === "pr" && row.goal === "merge" && row.approved !== null && (row0.approved === null || (row0.approved.login === AUTO_RULE && row.approved.login !== AUTO_RULE));
+  if (gained) row.parts = planBlockersAtApproval(row.parts, row.approved!);
   return it;
 }
 
@@ -709,7 +719,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       break;
     }
     case "command": {
-      const applied = handedOver(commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event) }), event, row);
+      const applied = handedOver(commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text }), event, row);
       const answered = !!f?.question && answersQuestion(event.commands);
       const out = commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
       return { ...ownReviewTaken(answered ? carryOnYes(out, f, f?.question, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by) : out, f), ...newerMessage(f?.question, event.by.login) };
@@ -726,7 +736,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
-      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event) });
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text });
       const out = ownReviewTaken(carryOnYes(commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
@@ -912,7 +922,7 @@ const intentOf = ({ weight: _w, weightAuto: _a, weightGiven: _g, seenHead: _s, r
  * is the accepted head, not the mirror's head under it: a task they queue is seeded with our push, and a goal they start keeps
  * the accepted head rather than moving it back under our push to the head the mirror shows.
  */
-function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null; tracked?: readonly string[]; said?: string | null }): ReturnType<typeof applyCommands> {
+function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null; tracked?: readonly string[]; said?: string | null; reason?: string }): ReturnType<typeof applyCommands> {
   const under = f?.kind === "pr" && f.review.aheadOfMirror === true && row.acceptedHead !== null ? f.github.head : null;
   const head = under !== null ? row.acceptedHead : headOf(f);
   const applied = fns.applyCommands(row, commands, by, {
@@ -920,7 +930,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
     linked: linkedOf(f), holds: holdsOf(f), offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
     reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
-    implementationPr: implementationPrOf(f), bug: f?.kind === "issue" && f.bug === true,
+    implementationPr: implementationPrOf(f), bug: f?.kind === "issue" && f.bug === true, ...(o.reason !== undefined ? { reason: o.reason } : {}),
   });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
@@ -1039,7 +1049,10 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row. A fix-check's
       // findings judge the fix-up it read (fixCheckEnds).
       if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
-      else if (!(task.kind === "review" && task.scope === "post-merge")) addFindings(row, task, result, result.recommendation);
+      else if (!(task.kind === "review" && task.scope === "post-merge")) {
+        if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at);
+        addFindings(row, task, result, result.recommendation);
+      }
       reviewEnds(row, task, result, false);
       steeredOn(row, task, result);
       if (task.kind === "review" && task.scope === "delta") {
@@ -1610,14 +1623,26 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement ? plan(p) : p));
   else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && recommends(p.n) && !held(p) ? plan(p) : p));
   if (!result.findings?.length) return;
-  const known = new Set(row.parts.filter((p) => p.state !== "dropped").map((p) => `${p.title}\u0000${p.file ?? ""}\u0000${p.line ?? ""}`));
+  const keyOf = (x: { title: string; file?: string; line?: number }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
+  // A finding a part already has (the same title, file and line) is that part, not a new one; a blocking one promotes it (promoted).
+  const known = new Map(row.parts.flatMap((p, i) => (p.state !== "dropped" ? [[keyOf(p), i] as const] : [])));
+  const promote = new Set<number>();
+  const verifying = task.trigger.verify ?? [];
   const taken = new Set(before);
   const free = () => Math.max(0, ...taken) + 1;
   const added: Part[] = [];
+  const addedKeys = new Set<string>();
   result.findings.forEach((f, i) => {
-    const k = `${f.title}\u0000${f.file ?? ""}\u0000${f.line ?? ""}`;
-    if (known.has(k)) return;
-    known.add(k);
+    const k = keyOf(f);
+    const at = known.get(k);
+    if (at !== undefined) {
+      if (approved && f.blocking) promote.add(at);
+      return;
+    }
+    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
+    if (verifying.length && row.parts.some((p) => verifying.includes(p.n) && verifyMatch(p, f))) return;
+    if (addedKeys.has(k)) return;
+    addedKeys.add(k);
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
     const said = f.n ?? Math.max(0, ...before) + 1 + i;
     const n = taken.has(said) ? free() : said;
@@ -1627,7 +1652,51 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const inPr = approved && task.kind === "review" && task.scope === "pre-merge" && f.inPr === true;
     added.push(!held(part) && ((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement)) ? plan(part) : part);
   });
+  if (promote.size && row.approved !== null) row.parts = row.parts.map((p, i) => (promote.has(i) ? promoted(p, row.approved!, task) : p));
   if (added.length) row.parts = [...row.parts, ...added];
+}
+
+/**
+ * A blocking finding of an approved item that a part the item has already names (the same title, file and line) promotes it
+ * (addFindings): a listed part the review now finds blocking is planned, so its fix runs before the merge. A fixed part a review
+ * of its own head still finds is not made: it is planned again, one check failure more (checkFailed, as a fix-check's finding is).
+ * Only what plannable allows: a placement part, one whose fix failed twice, one a person accepted or a fresh check decides, and a
+ * rule-approved part with a stop, stay as they are. Pure.
+ */
+function promoted(p: Part, approval: By, task: Task): Part {
+  if (p.state === "listed") {
+    const blocker = { ...p, blocking: true };
+    return plannable(blocker, approval) ? { ...blocker, state: "planned" } : p;
+  }
+  if (p.state !== "fixed" || task.headAtStart === null || p.fixedAt !== task.headAtStart) return p;
+  const { fixedAt: _fixedAt, ...rest } = p;
+  const blocker = { ...rest, state: "listed" as const, blocking: true };
+  return plannable(blocker, approval) ? { ...blocker, state: "planned", checkFailed: (p.checkFailed ?? 0) + 1 } : p;
+}
+
+/** Whether a review's finding is the defect a part names: the same title, or the same file within a few lines. */
+export function verifyMatch(p: Pick<Part, "title" | "file" | "line">, f: { title: string; file?: string; line?: number }): boolean {
+  if (p.title.trim().toLowerCase() === f.title.trim().toLowerCase()) return true;
+  return !!p.file && p.file === f.file && (p.line === undefined || f.line === undefined || Math.abs(p.line - f.line) <= VERIFY_LINES);
+}
+
+/** How many lines apart a finding and a part's line may be and still name the same defect (verifyMatch). */
+const VERIFY_LINES = 10;
+
+/**
+ * The end of a fresh check (Part.verify): each part it decides is confirmed when the review reads its defect at the head, and
+ * otherwise cleared: dropped, with the reason recorded (droppedWhy). Parts a check did not name are left as they are.
+ */
+function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string): void {
+  const named = new Set(task.trigger.verify ?? []);
+  const findings = result.findings ?? [];
+  row.parts = row.parts.map((p) => {
+    if (!named.has(p.n) || !p.verify || p.verify.verdict !== undefined || (p.state !== "listed" && p.state !== "planned")) return p;
+    const head = task.headAtStart ?? p.verify.head;
+    const verify = { ...p.verify, head };
+    if (findings.some((f) => f.blocking && verifyMatch(p, f))) return { ...p, verify: { ...verify, verdict: "confirmed" as const } };
+    return { ...p, state: "dropped" as const, droppedBy: p.verify.by, droppedAt: at, droppedWhy: t("a fresh check of {head} found no such defect", { head: short(head) }), verify };
+  });
 }
 
 /**

@@ -430,7 +430,10 @@ describe("next() on a pull request", () => {
     const kept = ask(whole);
     assert.deepEqual(kept.recommendation, whole);
     assert.equal(kept.text, "Fix part 1 and 2, then merge.");
-    assert.deepEqual(ask(whole, [...parts, part(6, true, { taskId: 30 })]).recommendation, whole);
+    // A blocking part an older review listed is added too: a yes covers every open blocker, not only the recommendation's review's.
+    const older = ask(whole, [...parts, part(6, true, { taskId: 30 })]);
+    assert.deepEqual(fixed(older), [3, 4, 6], "every open blocker is fixed by the yes, whichever review listed it");
+    assert.match(older.text, /6/);
     // A drop beside the merge, by number or by title words, and a written-out fix: the blocking findings are fixed before the merge.
     const only = [part(2, false), part(3, true), part(4, true)];
     const mergeLast = (a: ReturnType<typeof ask>) => a.recommendation.at(-1)?.word === "merge";
@@ -1450,19 +1453,6 @@ describe("next() on a pull request", () => {
     await opinions(8, []);
     assert.equal((await decideAt(app8)).type, "merge");
     await db.close();
-  });
-
-  test("a PR labelled needs-author waits out of the queue, checked again at its until; once the label is gone it goes to the merge", () => {
-    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null };
-    const labelled = (needsAuthor: boolean) => pr({ row: approved(), review: covered, merge: { ...pr().merge, needsAuthor } });
-    assert.equal(next(labelled(false)).type, "merge", "the approved PR merges without the label");
-    const held = next(labelled(true));
-    assert.ok(held.type === "wait" && held.wait.kind === "github" && held.wait.detail.what === "needs-author", "held while the label is on");
-    const until = held.wait.kind === "github" ? held.wait.detail.until : undefined;
-    assert.ok(until !== undefined && Date.parse(until) > Date.parse(NOW), "checked again at a time after now");
-    // The label on a PR a review goal asks about is no merge hold: the review goes on.
-    const review = next(pr({ row: row({ goal: "review", started: MIRA }), merge: { ...pr().merge, needsAuthor: true } }));
-    assert.ok(!(review.type === "wait" && review.wait.kind === "github" && review.wait.detail.what === "needs-author"));
   });
 
   test("a review nobody acts on is taken over at its time, the branch updated first and the takeover run once; author activity moves the time, and a repo set to 0 or an automatic item in a repo that is off keep the plain hold", async () => {

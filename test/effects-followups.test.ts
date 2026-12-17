@@ -67,6 +67,18 @@ test("a listed part's class names its filed issue as a post-merge finding's is, 
   await tdb.close();
 });
 
+test("a listed regression part is filed as a regression, so its automatic fix starts as a post-merge one's does", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Drops the last row", source: "review", blocking: true, class: "regression", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "regression");
+  assert.equal(e.regression, true, "a pre-merge regression is a regression: the automatic fix and the daily-cap exemption apply");
+  await tdb.close();
+});
+
 test("a listed part is filed once and a post-merge review is due only after AutoCraft pushed", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });

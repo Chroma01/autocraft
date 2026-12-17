@@ -82,6 +82,11 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
   /**
+   * `review` (final) of a fresh check (Part.verify): the parts whose blocking finding the check reads at the head. A finding that
+   * names one of them confirms or clears it (src/item/reduce.ts verifyEnds) and is not added as a part again.
+   */
+  verify?: number[];
+  /**
    * `fix`: the parts to make. A push `do` that answers a review's recommendation (src/commands/apply.ts): the open parts that
    * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
    */

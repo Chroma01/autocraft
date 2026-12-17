@@ -739,9 +739,8 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
         if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;
       }
-      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound (GithubWait `until`);
-      // a needs-author wait, when the planner checks its label again.
-      if ((detail.what === "ci-read" || detail.what === "mirror" || detail.what === "needs-author") && typeof detail.until === "string") {
+      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound (GithubWait `until`).
+      if ((detail.what === "ci-read" || detail.what === "mirror") && typeof detail.until === "string") {
         const at = Date.parse(detail.until);
         if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;

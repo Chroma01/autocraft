@@ -365,10 +365,6 @@ function waitDraft(wait: Wait): Draft {
           }
           return shown(said(t("{reviewer} requested changes; ends when they approve, the review is dismissed, or they send a command on the item.", { reviewer }), t("{reviewer} requested changes", { reviewer })));
         }
-        case "needs-author": {
-          const short = t("Labelled needs-author: it does not merge until the label is removed");
-          return shown(said(d.until ? t("{short}; checked again at {at}.", { short, at: when(d.until) }) : `${short}.`, short));
-        }
         case "carry": {
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
           return shown(said(t("AutoCraft cannot push to the author's fork{reason}: it opens a pull request of its own that keeps the author's commits, and closes this one; the work goes on there.", { reason }), t("Carried to a pull request of AutoCraft's own")));

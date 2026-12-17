@@ -16,7 +16,6 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, type ItemRow, type StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { FORMAL_REVIEWS, gateRow, writerReviews, type FormalNode, type WriterReview } from "./writer-reviews.ts";
-import { NEEDS_AUTHOR_LABEL, NEEDS_AUTHOR_REASON } from "./needs-author.ts";
 
 export { FORMAL_REVIEWS, formalReviews, REVIEW_READ_FAILURES, writerReviews, type WriterReview } from "./writer-reviews.ts";
 
@@ -93,17 +92,15 @@ export function takeoverClock(reviews: readonly StandingReview[], authorActiveAt
 export const heldReason = (by: readonly string[]): string => `changes requested by a maintainer (${by.join(", ")})`;
 
 
-// The writers' reviews and the PR's labels in one read: a failed read of either is a failed read of the gate.
-const SMALL_QUERY = `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${FORMAL_REVIEWS} labels(first: 100) { nodes { name } } } } }`;
+const SMALL_QUERY = `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${FORMAL_REVIEWS} } } }`;
 
-/** A small live read of one PR's writer reviews and labels; undefined when it fails. With `limits`, an error that reads as a rate limit is thrown instead. */
-async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<{ reviews: WriterReview[]; labels: string[] } | undefined> {
+/** A small live read of one PR's writer reviews; undefined when it fails. With `limits`, an error that reads as a rate limit is thrown instead. */
+async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
   try {
     const res = await q.query(SMALL_QUERY, { owner: ownerOf(repo), name: repo, number });
     const pr = res?.repository?.pullRequest;
     if (!pr) throw new Error("no such PR");
-    const labels = ((pr.labels?.nodes ?? []) as ({ name?: string } | null)[]).flatMap((l) => (l?.name ? [l.name] : []));
-    return { reviews: writerReviews((pr.latestOpinionatedReviews?.nodes ?? []) as FormalNode[]), labels };
+    return writerReviews((pr.latestOpinionatedReviews?.nodes ?? []) as FormalNode[]);
   } catch (e) {
     if (limits && isRateLimited(e)) throw e;
     log(`  ${repo}#${number}: could not read its reviews (${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)})`);
@@ -112,15 +109,15 @@ async function readReviews(q: Querier, repo: string, number: number, log: (line:
 }
 
 /**
- * A live read of the PR's writer reviews, stored for the planner: a success resets the failure count and returns the reviews and
- * the labels, a failure adds one and returns the failed reads in a row so far. A read GitHub's rate limit held back is no failed
- * read: its error is thrown and nothing is counted.
+ * A live read of the PR's writer reviews, stored for the planner: a success resets the failure count and returns the reviews, a
+ * failure adds one and returns the failed reads in a row so far. A read GitHub's rate limit held back is no failed read: its error
+ * is thrown and nothing is counted.
  */
-export async function readGate(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, at: string): Promise<{ reviews: WriterReview[]; labels: string[] } | { failures: number }> {
-  const read = await readReviews(q, repo, number, log, true);
-  if (!read) return { failures: await markGateFailures(db, repo, number, at) };
-  await saveGates(db, [gateRow(repo, number, read.reviews, at)]);
-  return read;
+export async function readGate(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, at: string): Promise<{ reviews: WriterReview[] } | { failures: number }> {
+  const reviews = await readReviews(q, repo, number, log, true);
+  if (!reviews) return { failures: await markGateFailures(db, repo, number, at) };
+  await saveGates(db, [gateRow(repo, number, reviews, at)]);
+  return { reviews };
 }
 
 let reviewIdsClient: Querier | undefined;
@@ -133,21 +130,20 @@ let reviewIdsClient: Querier | undefined;
 export async function readReviewIds(db: Db, repo: string, number: number): Promise<void> {
   // Loaded here: the mirror module sits above the item core, which calls this.
   const { Client } = await import("../mirror.ts");
-  const read = await readReviews(reviewIdsClient ??= new Client(1000, undefined, { waits: false }), repo, number, (line) => console.warn(line));
-  if (read) await saveGates(db, [gateRow(repo, number, read.reviews, new Date().toISOString())]);
+  const reviews = await readReviews(reviewIdsClient ??= new Client(1000, undefined, { waits: false }), repo, number, (line) => console.warn(line));
+  if (reviews) await saveGates(db, [gateRow(repo, number, reviews, new Date().toISOString())]);
 }
 
 /**
- * Just before a merge lands: a live read of the PR's writer reviews and labels (readGate). `blocked`: why the PR must not land: a
- * writer's review holds it (heldBy with `instructed`), or it carries the needs-author label (NEEDS_AUTHOR_LABEL); the caller must not
- * land it. `failures`: on a failed read, the failed reads in a row so far; the caller skips the PR instead of merging blind.
+ * Just before a merge lands: a live read of the PR's writer reviews (readGate). `blocked`: why a writer's review holds the PR
+ * (heldBy with `instructed`); the caller must not land it. `failures`: on a failed read, the failed reads in a row so far; the
+ * caller skips the PR instead of merging blind.
  */
 export async function liveGateChecked(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, o: { instructed?: Instructions; at?: string } = {}): Promise<{ blocked: string | null } | { failures: number }> {
   const r = await readGate(db, q, repo, number, log, o.at ?? new Date().toISOString());
   if ("failures" in r) return r;
   const by = heldBy(r.reviews, o.instructed ?? new Map());
-  const why = [...(by.length ? [heldReason(by)] : []), ...(r.labels.includes(NEEDS_AUTHOR_LABEL) ? [NEEDS_AUTHOR_REASON] : [])];
-  return { blocked: why.length ? why.join("; ") : null };
+  return { blocked: by.length ? heldReason(by) : null };
 }
 
 /**

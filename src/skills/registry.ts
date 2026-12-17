@@ -153,7 +153,7 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "drop", word: "drop", name: "drop", usage: "drop <part>", aliases: ["skip", "leave out"], entry: null, answer: true,
     summary: tk("Remove a finding or change from the plan."),
-    does: tk("Leaves one finding or change out, named by its number or by words from its title. Words that match no part or several parts run nothing."),
+    does: tk("Leaves one finding or change out, named by its number or by words from its title. Words that match no part or several parts run nothing. A blocker a review classed as a regression, a security problem or data loss is first read afresh at the head: a review that finds no such defect drops it, with the reason recorded; one that confirms it holds the merge until someone merges with a written reason on the pull request."),
     back: tk("As the plan said before."),
     example: "drop 2",
     routerHint: "Leaves one or more numbered findings or changes out of the item's plan. People say: drop 2, skip the export change, leave 3 out, all but 1. Only on an item with listed parts; it starts no new work by itself.",
