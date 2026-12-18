@@ -113,6 +113,8 @@ export class ChannelAlerts {
   #backoff = new Map<string, { until: number; fails: number }>();
   /** The `alerts_epoch` each flagged channel had at the last pass. */
   #epochs = new Map<string, number>();
+  /** Channels whose board delete failed, so the failure is logged once while later passes try again. */
+  #undeleted = new Set<string>();
   /** The last confirmed board message and text. Identical boards need only a periodic verification. */
   #shown = new Map<string, { id: string; text: string; checkedAt: number }>();
 
@@ -153,9 +155,10 @@ export class ChannelAlerts {
       const seen = this.#epochs.get(b.channelId);
       this.#epochs.set(b.channelId, b.epoch);
       if (seen !== undefined && seen !== b.epoch) {
-        await this.#unflag(b);
+        const deleted = await this.#unflag(b);
         await dc.clearCheckStates(db, b.channelId);
-        flagged.push({ ...b, message: null });
+        // A board Discord refused to delete is kept and edited in place, so no stale board is left behind a new one.
+        flagged.push({ ...b, message: deleted ? null : b.message });
       } else flagged.push(b);
     }
     // A refused channel with no board posted is absent from `boards` once unflagged, so its refusal (and backoff) is
@@ -240,19 +243,34 @@ export class ChannelAlerts {
     this.#shown.set(channelId, { id, text, checkedAt: this.#now() });
   }
 
-  /** Unflagged: the board is deleted, best-effort, and its id cleared. The state rows went with the flag check in the pass. */
-  async #unflag(b: { channelId: string; message: string | null }): Promise<void> {
+  /**
+   * Unflagged: the board is deleted and its id cleared. The state rows went with the flag check in the pass. When Discord refuses
+   * the delete for any reason but the message (or its channel) being gone, the id is kept so the next pass tries again; false then.
+   */
+  async #unflag(b: { channelId: string; message: string | null }): Promise<boolean> {
     const { db, rest, log } = this.#d;
     if (b.message) {
       try {
         await rest.deleteMessage(b.channelId, b.message);
+        this.#undeleted.delete(b.channelId);
       } catch (e) {
-        if (!(e instanceof RestError && e.code === UNKNOWN_MESSAGE)) log(`discord: channel alerts: the status board of ${b.channelId} was not deleted: ${(e as Error).message}`);
+        if (!(e instanceof RestError && (e.code === UNKNOWN_MESSAGE || e.code === UNKNOWN_CHANNEL))) {
+          if (!this.#undeleted.has(b.channelId)) {
+            this.#undeleted.add(b.channelId);
+            log(`discord: channel alerts: the status board of ${b.channelId} was not deleted, trying again on the next pass: ${(e as Error).message}`);
+          }
+          this.#shown.delete(b.channelId);
+          this.#gone.delete(b.channelId);
+          this.#backoff.delete(b.channelId);
+          return false;
+        }
+        this.#undeleted.delete(b.channelId);
       }
     }
     await dc.setAlertsMessage(db, b.channelId, null);
     this.#shown.delete(b.channelId);
     this.#gone.delete(b.channelId);
     this.#backoff.delete(b.channelId);
+    return true;
   }
 }

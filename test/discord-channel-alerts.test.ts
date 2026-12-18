@@ -49,7 +49,11 @@ class FakeRest implements DiscordRest {
     if (this.failNextEdit) { const e = this.failNextEdit; this.failNextEdit = null; throw e; }
     this.edits.push({ messageId, body });
   }
-  async deleteMessage(_c: string, messageId: string) { this.deletes.push(messageId); }
+  failDeletes: RestError | null = null;
+  async deleteMessage(_c: string, messageId: string) {
+    if (this.failDeletes) throw this.failDeletes;
+    this.deletes.push(messageId);
+  }
   async interactionCallback() {}
   async editInteractionResponse() {}
   async overwriteGuildCommands() {}
@@ -225,6 +229,37 @@ test("unflagging clears the state and deletes the board; flagging again posts th
   await markAlerts(db, CHANNEL, true);
   await svc.sync();
   assert.equal(rest.alerts().length, before + 1);
+});
+
+test("a board Discord refuses to delete is kept and deleted on a later pass; a board already gone is just forgotten", async () => {
+  const db = await scene(true);
+  const rest = new FakeRest();
+  const log: string[] = [];
+  const w = { current: [check({ id: "build-queue", state: "fail", brief: "Build queue is stuck" })] };
+  const svc = service(db, rest, w, null, log);
+  await svc.sync();
+  const boardId = (await loadAlertBoards(db)).find((b) => b.channelId === CHANNEL)?.message;
+  assert.ok(boardId);
+
+  await markAlerts(db, CHANNEL, false);
+  rest.failDeletes = new RestError(500, "Server error", 0);
+  await svc.sync();
+  await svc.sync();
+  assert.equal((await loadAlertBoards(db)).find((b) => b.channelId === CHANNEL)?.message, boardId, "the id is kept while the delete fails");
+  assert.equal(log.filter((l) => /was not deleted/.test(l)).length, 1, "the failure is logged once");
+
+  rest.failDeletes = null;
+  await svc.sync();
+  assert.deepEqual(rest.deletes, [boardId]);
+  assert.ok(!(await loadAlertBoards(db)).some((b) => b.channelId === CHANNEL));
+
+  // A board Discord no longer has needs no retry.
+  await markAlerts(db, CHANNEL, true);
+  await svc.sync();
+  await markAlerts(db, CHANNEL, false);
+  rest.failDeletes = new RestError(404, "Unknown Message", 10008);
+  await svc.sync();
+  assert.ok(!(await loadAlertBoards(db)).some((b) => b.channelId === CHANNEL));
 });
 
 test("the checks shown skip ok checks, and a grouped check gets no brief or link", () => {
