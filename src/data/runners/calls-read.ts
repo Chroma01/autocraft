@@ -45,11 +45,20 @@ export async function loadSessionParents(db: Db, ids: number[], nowMs: number): 
   }]));
 }
 
-/** The harness session a call ran in and its stored `usage` (the column's JSON text), or null when the call is gone. 1 statement. */
-export async function loadCallSessionUsage(db: Db, id: number): Promise<{ sessionId: string | null; usage: string | null } | null> {
+/**
+ * What follow-up `callId` of call `parentId` takes its own share of its harness session's totals from (src/remote/calls.ts
+ * ownUsage): the parent's session and stored usage, and the tokens the follow-up's earlier attempts counted on their runs (all but
+ * `runId`, the attempt now ending). Null when the parent is gone. 1 statement.
+ */
+export async function loadSessionBase(db: Db, parentId: number, callId: number, runId: number | null): Promise<{ sessionId: string | null; usage: string | null; earlier: { input: number; output: number; cacheRead: number; cacheWrite: number } } | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.remote_calls").select(["session_id", "usage"]).where("id", "=", id), { label: "runners.loadCallSessionUsage" });
-  return r ? { sessionId: r.session_id, usage: r.usage } : null;
+  const sum = (eb: any, col: string) => eb.selectFrom("main.agent_runs as a").select((e: any) => e.fn.coalesce(e.fn.sum(`a.${col}`), e.lit(0)).as("s"))
+    .where("a.call_id", "=", callId).$if(runId !== null, (b: any) => b.where("a.id", "!=", runId));
+  const r = await q.get(q.k.selectFrom("main.remote_calls as p").select((eb) => ["p.session_id", "p.usage",
+    sum(eb, "input_tokens").as("input"), sum(eb, "output_tokens").as("output"), sum(eb, "cache_read_tokens").as("cache_read"), sum(eb, "cache_write_tokens").as("cache_write")]).where("p.id", "=", parentId), { label: "runners.loadSessionBase" });
+  if (!r) return null;
+  const n = (v: unknown): number => Number(v ?? 0) || 0;
+  return { sessionId: r.session_id, usage: r.usage, earlier: { input: n(r.input), output: n(r.output), cacheRead: n(r.cache_read), cacheWrite: n(r.cache_write) } };
 }
 
 /** The prompt version and system prompt a call was queued with, or null; `alone` because the bundle holds the whole stdin. */

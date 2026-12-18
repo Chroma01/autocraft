@@ -729,7 +729,7 @@ describe("user-local remote calls", async () => {
       usage: JSON.stringify({ input: 100, output: 50, cacheRead: 1000, cacheWrite: 200, byModel: { "claude-opus-4-5": { input: 100, output: 50, cacheRead: 1000, cacheWrite: 200 } }, costUsd: 10 }),
     }).where("id", "=", parent));
     // The harness reports the resumed session's totals, the parent's turns included.
-    const turn = async (after: number, total: { input: number; costUsd: number }) => {
+    const turn = async (after: number, total: { input: number; costUsd: number }, perModel = true) => {
       const id = await enqueueCall(db, {
         promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1, parentId: after,
         bundle: { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: true, resume: { parentCallId: after }, hints: {} },
@@ -738,7 +738,7 @@ describe("user-local remote calls", async () => {
       assert.equal(lease.id, id);
       const out = awaitCall(db, id);
       const usage = { inputTokens: total.input, outputTokens: 60, cacheReadTokens: 1100, cacheWriteTokens: 200 };
-      await submitCall(db, lease.secret, { ok: true, text: "the report", model: "claude-opus-4-5", usage, modelUsage: { "claude-opus-4-5": usage }, costUsd: total.costUsd, sessionId: "s7", durationMs: 10 });
+      await submitCall(db, lease.secret, { ok: true, text: "the report", model: "claude-opus-4-5", usage, ...(perModel && { modelUsage: { "claude-opus-4-5": usage } }), costUsd: total.costUsd, sessionId: "s7", durationMs: 10 });
       const o = await out;
       assert.equal(o.state, "done");
       return { id, cost: (o as { costUsd: number | null }).costUsd, input: (o as { usage: { input: number } }).usage.input };
@@ -749,6 +749,10 @@ describe("user-local remote calls", async () => {
     const second = await turn(first.id, { input: 130, costUsd: 11.25 });
     assert.ok(Math.abs(second.cost! - 0.75) < 1e-9, `the next follow-up's share is taken from the session's totals, not the share before it: ${second.cost}`);
     assert.equal(second.input, 20);
+    // A reply with no tokens per model reports the call's own tokens, beside the session's cost.
+    const third = await turn(second.id, { input: 5, costUsd: 11.5 }, false);
+    assert.ok(Math.abs(third.cost! - 0.25) < 1e-9, `the cost is still the session's increase: ${third.cost}`);
+    assert.equal(third.input, 5, "its own tokens are kept as they came");
   });
 
   test("a follow-up whose session's slot runs another call of its Task Runner falls back to a fresh session at once; a call in another slot leaves it queued", async () => {
