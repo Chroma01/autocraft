@@ -870,6 +870,43 @@ function usageOf(raw: unknown): { input: number; output: number; cacheRead: numb
   return { input: count(u.inputTokens), output: count(u.outputTokens), cacheRead: count(u.cacheReadTokens), cacheWrite: count(u.cacheWriteTokens) };
 }
 
+type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
+/**
+ * A reply's usage as the `usage` column stores it. `session`: the harness session's totals as the helper reported them, kept on
+ * a follow-up stored as its own share, so the follow-up after it takes its share from them.
+ */
+export type StoredUsage = Tokens & { byModel?: Record<string, Tokens>; costUsd?: number; session?: Tokens & { byModel?: Record<string, Tokens>; costUsd?: number } };
+
+/**
+ * The usage of a follow-up as its own: the harness reports a resumed session's totals (tokens, per model and cost, the turns of
+ * the session's earlier calls included), so a follow-up that ran in its parent's session is stored as the increase over the
+ * parent's totals (the parent's `session`, or its usage when it kept none), with those totals as its `session`. A reply that is
+ * not such a total (another session, or any figure below the parent's) is stored as it came. `parent`: the parent's stored usage.
+ */
+export function ownUsage(reported: Omit<StoredUsage, "session">, sessionId: string | null, parent: { sessionId: string | null; usage: string | null } | null): StoredUsage {
+  if (!parent || sessionId === null || parent.sessionId !== sessionId || !parent.usage) return reported;
+  const p = parseJson(parent.usage) as Partial<StoredUsage> | null;
+  if (!p || typeof p !== "object") return reported;
+  const before = p.session ?? p;
+  const was = storedTokens(before);
+  const keys = ["input", "output", "cacheRead", "cacheWrite"] as const;
+  const less = (a: Tokens, b: Tokens): boolean => keys.some((k) => a[k] < b[k]);
+  const minus = (a: Tokens, b: Tokens): Tokens => ({ input: a.input - b.input, output: a.output - b.output, cacheRead: a.cacheRead - b.cacheRead, cacheWrite: a.cacheWrite - b.cacheWrite });
+  const wasByModel = Object.entries(before.byModel ?? {}).map(([m, u]) => [m, storedTokens(u)] as const);
+  const wasCost = typeof before.costUsd === "number" ? before.costUsd : null;
+  if (less(reported, was) || wasByModel.some(([m, u]) => !reported.byModel?.[m] || less(reported.byModel[m]!, u))) return reported;
+  if (wasCost !== null && (reported.costUsd === undefined || reported.costUsd < wasCost)) return reported;
+  const byModel = reported.byModel && Object.fromEntries(Object.entries(reported.byModel).flatMap(([m, u]) => {
+    const own = minus(u, wasByModel.find(([x]) => x === m)?.[1] ?? storedTokens({}));
+    return keys.some((k) => own[k] > 0) ? [[m, own]] : [];
+  }));
+  return {
+    ...minus(reported, was), ...(byModel && Object.keys(byModel).length > 0 && { byModel }),
+    ...(reported.costUsd !== undefined && { costUsd: Math.max(0, reported.costUsd - (wasCost ?? 0)) }),
+    session: reported,
+  };
+}
+
 /** Tokens as stored in the `usage` column (usageOf's shape). */
 const storedTokens = (v: unknown): { input: number; output: number; cacheRead: number; cacheWrite: number } => {
   const u = (v ?? {}) as Record<string, unknown>;
@@ -921,16 +958,18 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
       await keep("failed");
       return { accepted: false, reason: `the claim declared ${l.model} for this tier` };
     }
-    const byModel: Record<string, ReturnType<typeof usageOf>> = {};
+    const byModel: Record<string, Tokens> = {};
     const mu = (s as { modelUsage?: unknown }).modelUsage;
-    if (mu && typeof mu === "object" && !Array.isArray(mu)) for (const [m, u] of Object.entries(mu).slice(0, 20)) if (m.length <= 100 && usageOf(u)) byModel[m] = usageOf(u);
+    if (mu && typeof mu === "object" && !Array.isArray(mu)) for (const [m, u] of Object.entries(mu).slice(0, 20)) { const t = usageOf(u); if (m.length <= 100 && t) byModel[m] = t; }
     const turns = Number.isInteger(s.turns) && s.turns! >= 0 ? s.turns! : null;
     const sessionId = typeof s.sessionId === "string" && s.sessionId.length <= 200 ? s.sessionId : null;
     const costUsd = typeof s.costUsd === "number" && Number.isFinite(s.costUsd) && s.costUsd >= 0 ? s.costUsd : null;
     const tools = l.runId !== null ? remoteToolRows(rootless((s as { tools?: unknown }).tools, l.root)) : [];
+    const reported = { ...(usage ?? usageOf({})!), ...(Object.keys(byModel).length > 0 && { byModel }), ...(costUsd !== null && { costUsd }) };
+    const parent = l.parentId !== null && sessionId !== null ? await runners.loadCallSessionUsage(db, l.parentId) : null;
     // The lease can end between the check above and this write (another process expired it): then the reply is not taken.
     const r = await runners.submitLease(db, l, {
-      reply: unrooted(s.text, l.root), model: s.model, usage: { ...(usage ?? usageOf({})), ...(Object.keys(byModel).length > 0 && { byModel }), ...(costUsd !== null && { costUsd }) },
+      reply: unrooted(s.text, l.root), model: s.model, usage: ownUsage(reported, sessionId, parent),
       turns, sessionId, tools, durationMs: duration,
     }, nowMs);
     if (r.accepted) await keep("done");

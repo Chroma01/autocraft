@@ -45,6 +45,13 @@ export async function loadSessionParents(db: Db, ids: number[], nowMs: number): 
   }]));
 }
 
+/** The harness session a call ran in and its stored `usage` (the column's JSON text), or null when the call is gone. 1 statement. */
+export async function loadCallSessionUsage(db: Db, id: number): Promise<{ sessionId: string | null; usage: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select(["session_id", "usage"]).where("id", "=", id), { label: "runners.loadCallSessionUsage" });
+  return r ? { sessionId: r.session_id, usage: r.usage } : null;
+}
+
 /** The prompt version and system prompt a call was queued with, or null; `alone` because the bundle holds the whole stdin. */
 export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersion: string; system: string | null } | null> {
   const q = queryDb(db);
