@@ -21,7 +21,7 @@ import { openDb } from "../db/open.ts";
 import { shownRef, shownRepo } from "../owners.ts";
 import { repoArg } from "../cli-repo.ts";
 import { inClusterApi } from "./kube-api.ts";
-import { gateConfig, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts";
+import { checkoutRepo, gateSettings, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts";
 import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_INTERVAL_KEY, warmMinInterval, type WarmCoverage } from "./warm-queue.ts";
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { nodePlan } from "../worker/node.ts";
@@ -54,7 +54,8 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs gate-workflow [<owner>/<repo>/.github/workflows/<file>.yml | none]   (the reusable workflow a repo's CI calls:
          a build takes its packages, env and extra checkouts from that call at the base commit; none: every build runs in the toolchain image)
        autocraft-server envs ext-checkouts ['<json list>' | none]   (the gate's extra read-only checkouts; each entry
-         {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}; their order is part of the warm CI env hash)
+         {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}, "repo" written owner/name or as a bare name of
+         the home owner's; their order is part of the warm CI env hash)
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
        autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
        autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
@@ -299,13 +300,16 @@ async function envs(args: string[]): Promise<void> {
     console.log(`${WARM_INTERVAL_KEY} ${await warmMinInterval(db)}`);
   } else if (sub === "gate-workflow") {
     if (rest.length > 1) die(USAGE);
-    const v = rest[0] !== undefined ? await run(async () => await setGateWorkflow(db, rest[0]!, "cli")) : (await gateConfig(db)).workflow;
+    const v = rest[0] !== undefined ? await run(async () => await setGateWorkflow(db, rest[0]!, "cli")) : (await gateSettings(db)).workflow;
     console.log(`build_gate_workflow ${v ?? "none"}`);
   } else if (sub === "ext-checkouts") {
     if (rest.length > 1) die(USAGE);
-    const v = rest[0] !== undefined ? await run(async () => await setExtCheckouts(db, rest[0]!, "cli")) : (await gateConfig(db)).checkouts;
+    const v = rest[0] !== undefined ? await run(async () => await setExtCheckouts(db, rest[0]!, "cli")) : (await gateSettings(db)).checkouts;
     console.log(v.length ? "build_ext_checkouts" : "build_ext_checkouts none");
-    for (const c of v) console.log(JSON.stringify(c));
+    for (const c of v) {
+      const key = checkoutRepo(c.repo);
+      console.log(JSON.stringify({ ...c, repo: key === null ? c.repo : shownRepo(key) }));
+    }
   } else if (sub === "rotate-key") {
     const { pos, opt } = options(rest, ["print"]);
     if (!pos[0]) die(USAGE);
