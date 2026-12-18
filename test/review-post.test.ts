@@ -1,10 +1,9 @@
 // The review as posted on GitHub: the model's paragraphs and lists survive cleaning, and on a pull request the findings its diff
-// holds become inline comments while the rest stay in the body. A repo's review format changes only what it names.
+// holds become inline comments while the rest stay in the body.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionInput, SessionReport, Task } from "../src/task/contract.ts";
-import { reviewKind, reviewOnPr } from "../src/task/kinds/review.ts";
-import { DEFAULT_REVIEW_FORMAT } from "../src/prompts/review-settings.ts";
+import { reviewKind } from "../src/task/kinds/review.ts";
 import { loadOwners } from "../src/owners.ts";
 
 const HEAD = "c".repeat(40);
@@ -52,27 +51,19 @@ test("a posted review keeps the model's paragraphs and lists, strips mentions an
   assert.equal(pr.head, HEAD);
 });
 
-test("a repo's review format moves findings out of inline comments, drops suggestions, low findings and the checked section, and keeps the rest", () => {
+test("a suggested change longer than ten lines is not posted, and its finding stays inline without a word about it", () => {
   loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  const long = Array.from({ length: 11 }, (_, i) => `  step_${i}();`).join("\n");
   const report = {
-    outcome: "replied", summary: "Adds b.", checked: "- the callers of a",
-    findings: [
-      { title: "b drops the result of a", detail: "When a fails, b goes on.", class: "regression", why: "It breaks callers.", file: "src/lib.rs", line: 2, suggestion: { start: 2, end: 2, code: "fn b() -> R { a() }" } },
-      { title: "b could be inlined", detail: "Minor.", class: null, severity: "low", file: "src/lib.rs", line: 2 },
-    ],
+    outcome: "replied", summary: "Adds b.",
+    findings: [{ title: "b drops the result of a", detail: "When a fails, b goes on.", class: "regression", why: "It breaks callers.", file: "src/lib.rs", line: 2, suggestion: { start: 2, end: 2, code: long } }],
     recommendation: { text: "Fix 1, then merge.", commands: "fix 1, then merge" },
   } as unknown as SessionReport;
   const end = reviewKind.end(task, report, input);
   assert.ok(end.end === "outcome" && end.outcome === "replied");
-  const pr = reviewOnPr(task, end.result, diff, { ...DEFAULT_REVIEW_FORMAT, inline: false, suggestions: false, minSeverity: "medium", checked: false });
-  assert.ok(pr);
-  assert.equal(pr.comments.length, 0, "no inline comment");
-  assert.match(pr.body, /When a fails, b goes on\./, "the blocking finding is in the body");
-  assert.doesNotMatch(pr.body, /fn b\(\) -> R/, "no suggested change");
-  assert.doesNotMatch(pr.body, /could be inlined/, "the low finding is left out");
-  assert.match(pr.body, /not listed: 1\./, "and counted");
-  assert.doesNotMatch(pr.body, /<details>/, "no checked section");
-  assert.match(pr.body.split("\n").at(-1) ?? "", /^Recommendation: /, "the recommendation is still last");
-  const high = reviewOnPr(task, end.result, diff, { ...DEFAULT_REVIEW_FORMAT, minSeverity: "high" });
-  assert.ok(high && high.comments.some((c) => /b drops the result/.test(c.body)), "a blocking finding is posted whatever the lowest severity");
+  const pr = end.result.prReview;
+  assert.ok(pr && pr.comments.length === 1, "the finding is still an inline comment on its line");
+  for (const body of [pr.comments[0]!.body, end.result.reply ?? ""]) {
+    assert.doesNotMatch(body, /step_0|suggest/i, "no suggested change and no remark about one");
+  }
 });

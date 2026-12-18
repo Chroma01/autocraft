@@ -13,8 +13,6 @@ import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
 import { t, tk } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
-import { repoReviewSettings } from "../../prompts/index.ts";
-import type { ReviewFormat } from "../../prompts/review-settings.ts";
 import { cleanLine, outsideCode, stripLinks } from "../review/post-format.ts";
 import { codeParts, unambiguous } from "../review/public-text.ts";
 import { splitDiff } from "../review/diff.ts";
@@ -38,7 +36,8 @@ const DETAIL_CHARS = PROSE_CHARS;
 const TEXT_CHARS = PROSE_CHARS;
 const WHY_CHARS = 300;
 /** The most lines a finding's suggested replacement may replace, and the characters of its code. */
-export const SUGGESTION_LINES = 40;
+/** The most lines a suggested change replaces or holds: a longer one is not posted. */
+export const SUGGESTION_LINES = 10;
 const SUGGESTION_CHARS = 8_000;
 
 const scopeOf = (task: Task): ReviewScope => ((REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full");
@@ -89,8 +88,9 @@ function placementOf(v: unknown, upstreams: readonly string[]): Placement | unde
 const prose = (v: unknown, max: number): string => (typeof v === "string" ? v.replace(/\r\n?/g, "\n").trim().slice(0, max) : "");
 
 /**
- * A finding's suggested replacement: lines `start` to `end` of its file (a whole number each, `end` from `start` and at most
- * SUGGESTION_LINES lines on) and the code that replaces them, which may be empty (the lines go). Undefined for anything else.
+ * A finding's suggested replacement: lines `start` to `end` of its file (a whole number each, at most SUGGESTION_LINES lines) and
+ * the code that replaces them, at most SUGGESTION_LINES lines, which may be empty (the lines go). Undefined for anything else: the
+ * finding is then posted without one, and nothing says so.
  */
 function suggestionOf(v: unknown): Suggestion | undefined {
   const o = v as Record<string, unknown> | null;
@@ -98,7 +98,7 @@ function suggestionOf(v: unknown): Suggestion | undefined {
   const { start, end = start } = o;
   if (typeof start !== "number" || typeof end !== "number" || !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end - start >= SUGGESTION_LINES) return undefined;
   const code = o.code.replace(/\r\n?/g, "\n").replace(/\n$/, "");
-  return code.length > SUGGESTION_CHARS ? undefined : { start, end, code };
+  return code.length > SUGGESTION_CHARS || code.split("\n").length > SUGGESTION_LINES ? undefined : { start, end, code };
 }
 
 /**
@@ -410,8 +410,6 @@ function severityWord(f: Finding): string {
 
 /** The order findings are posted in: blocking, then high, medium and low; the report's order within each. */
 const rank = (f: Finding): number => (f.blocking ? 0 : f.severity === "high" ? 1 : f.severity === "low" ? 3 : 2);
-/** The highest rank a repo's lowest posted severity keeps (ReviewFormat.minSeverity). */
-const RANK_KEPT: Record<ReviewFormat["minSeverity"], number> = { low: 3, medium: 2, high: 1 };
 
 /**
  * Model prose as posted, keeping its paragraphs, lists and code blocks: no mentions, raw HTML, issue references or links outside
@@ -475,11 +473,8 @@ type Layout = { body: string; comments: PrReview["comments"] };
  * and a suggested change the cleaning would change (a mention in its code) is left out, as the change applied would differ. The body's
  * parts around the folded block, the folded text and each inline comment are cleaned once more as a whole, so no text of one
  * field reaches into the next: the recommendation stays the last line and the folded block stays closed.
- * The repo's review format (src/prompts/review-settings.ts) may leave out inline comments (every finding in the body), suggested
- * changes, the non-blocking findings below a severity (counted in one line) and the folded account of what was checked; nothing
- * else of the layout changes with it.
  */
-function layout(task: Task, r: TaskResult, hunks: Hunks | null, format: ReviewFormat): Layout {
+function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
   const scope = scopeOf(task);
   const owner = knownOwner(task.item.repo) ?? undefined;
   const clean = (s: string, max?: number): string => cleanLine(stripLinks(s.replace(/\s+/g, " "), owner), max);
@@ -496,9 +491,9 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, format: ReviewFo
     const where = file ? `\`${file}${f.line ? `:${f.line}` : ""}\`` : "";
     const fix = f.fix ? block(f.fix) : "";
     // A suggested change goes out only as the cleaning leaves it: one it would change (a mention, a NUL, a lone carriage return) is left out.
-    const s = format.suggestions && f.suggestion && whole([fenced("suggestion", f.suggestion.code)]) === fenced("suggestion", f.suggestion.code) ? f.suggestion : undefined;
+    const s = f.suggestion && whole([fenced("suggestion", f.suggestion.code)]) === fenced("suggestion", f.suggestion.code) ? f.suggestion : undefined;
     const lines = s ? (s.start === s.end ? t("line {n}", { n: s.start }) : t("lines {from} to {to}", { from: s.start, to: s.end })) : "";
-    const anchor = hunks && format.inline && file ? anchorOf(f, s, hunks) : null;
+    const anchor = hunks && file ? anchorOf(f, s, hunks) : null;
     const text = (inline: boolean): string[] => [
       block(f.detail),
       fix && (fix.includes("\n") ? `**${t("Fix")}**\n\n${fix}` : `**${t("Fix:")}** ${fix}`),
@@ -511,10 +506,7 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, format: ReviewFo
     }
     return [where ? `${heading}\n${where}` : heading, ...text(false)].filter(Boolean).join("\n\n");
   };
-  const posted = (r.findings ?? []).filter((f) => rank(f) <= RANK_KEPT[format.minSeverity]);
-  const left = (r.findings ?? []).length - posted.length;
-  const findings = posted.map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f }) => entry(f));
-  if (left) findings.push(t("Findings below {severity} severity not listed: {count}.", { severity: format.minSeverity === "high" ? t("high") : t("medium"), count: left }));
+  const findings = (r.findings ?? []).map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f }) => entry(f));
   // An investigation names where the bug goes wrong, and the test that shows it.
   const inv = r.investigation;
   const cause = inv?.rootCause ? [
@@ -522,7 +514,7 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, format: ReviewFo
     inv.rootCause.locations.map((l) => `- \`${l.file.replace(/`/g, "")}:${l.line}\`${l.evidence ? `: ${clean(l.evidence)}` : ""}`).join("\n"),
     inv.test ? t("Failing test: {path}", { path: `\`${inv.test.path.replace(/`/g, "")}\`` }) : "",
   ] : [];
-  const checked = r.checked && format.checked ? block(r.checked) : "";
+  const checked = r.checked ? block(r.checked) : "";
   const folded = checked ? `<details><summary>${t("What was checked")}</summary>\n\n${whole([checked])}\n\n</details>` : "";
   // A body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply), fenced blocks closed and reopened.
   const body = [whole([restrictedLabel(task), verdictLine(scope, task, r), block(r.summary), ...cause, ...findings]), folded, whole([foot, closingLine(scope, r, clean)])].filter(Boolean).join("\n\n");
@@ -530,8 +522,8 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, format: ReviewFo
 }
 
 /** The review as one comment, every finding in its body (layout). */
-export function reviewPost(task: Task, r: TaskResult, format: ReviewFormat = repoReviewSettings(task.item.repo).format): string {
-  return layout(task, r, null, format).body;
+export function reviewPost(task: Task, r: TaskResult): string {
+  return layout(task, r, null).body;
 }
 
 /**
@@ -540,10 +532,10 @@ export function reviewPost(task: Task, r: TaskResult, format: ReviewFormat = rep
  * the reviewed head by the time it posts; a review without a head or diff; and one steered to commits pushed after its head (its
  * lines may be of a later commit than its diff).
  */
-export function reviewOnPr(task: Task, r: TaskResult, diff: string | null | undefined, format: ReviewFormat = repoReviewSettings(task.item.repo).format): PrReview | undefined {
+export function reviewOnPr(task: Task, r: TaskResult, diff: string | null | undefined): PrReview | undefined {
   const scope = scopeOf(task);
   if (scope === "issue" || scope === "investigate" || scope === "post-merge" || scope === "fix-check" || !task.headAtStart || r.steeredTo || diff == null) return undefined;
-  const { body, comments } = layout(task, r, hunksOf(diff), format);
+  const { body, comments } = layout(task, r, hunksOf(diff));
   return { head: task.headAtStart, body, comments };
 }
 

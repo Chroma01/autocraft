@@ -49,9 +49,10 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["runners", ["remote-helpers", "access"]],
   ["runner-pending:", ["access"]],
   ["audit:", ["access"]],
-  // Prompts, their revisions and the repos' guidance; the list also says who may edit, which follows access.
+  // Prompts, their revisions and the repos' guidance and review instructions; the list also says who may edit, which follows access.
   ["prompt", ["prompts", "access"]],
   ["guidance:", ["prompts", "access"]],
+  ["review-instructions:", ["prompts", "access"]],
   ["pipeline-state", ["settings", "jobs", "limits", "outside"]],
   ["outside-held", ["outside", "items", "repos"]],
   ["pipeline-jobs:", ["jobs", "usage"]],

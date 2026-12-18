@@ -3,8 +3,7 @@
 // read on each ensure and the rows only when it moved. Every process (dashboard, runner jobs, Discord, periodic) calls
 // ensurePrompts before it renders a prompt, so a save reaches the next call in any of them.
 import type { Db, Subscription } from "../../db/index.ts";
-import { BASE_SCOPE, GUIDANCE_PROMPT_ID, setPromptSource } from "../../prompts/index.ts";
-import { REVIEW_SETTINGS_ID, readReviewBody } from "../../prompts/review-settings.ts";
+import { BASE_SCOPE, GUIDANCE_PROMPT_ID, REVIEW_INSTRUCTIONS_ID, setPromptSource } from "../../prompts/index.ts";
 import { activeOf, loadActive } from "./revisions.ts";
 import type { PromptRevision } from "./types.ts";
 
@@ -13,7 +12,7 @@ const SAFETY_MS = 10_000;
 type Held = {
   base: Map<string, PromptRevision>;
   guidance: Map<string, PromptRevision>;
-  /** Each repo's review settings (REVIEW_SETTINGS_ID). */
+  /** Each repo's review instructions (REVIEW_INSTRUCTIONS_ID). */
   review: Map<string, PromptRevision>;
   /** SQLite: the `prompts` counter the rows were read at. */
   seq: number | null;
@@ -67,7 +66,7 @@ function hold(c: Cache, rows: PromptRevision[], seq: number | null, at: number):
   for (const r of rows) {
     if (r.scope === BASE_SCOPE) base.set(r.promptId, r);
     else if (r.promptId === GUIDANCE_PROMPT_ID) guidance.set(r.scope, r);
-    else if (r.promptId === REVIEW_SETTINGS_ID) review.set(r.scope, r);
+    else if (r.promptId === REVIEW_INSTRUCTIONS_ID) review.set(r.scope, r);
   }
   c.held = { base, guidance, review, seq, at };
   if (cache === c) served = c.held;
@@ -166,13 +165,13 @@ export function invalidatePrompts(): void {
   if (cache.held) cache.held.at = 0;
 }
 
-/** The active revision of a prompt in a scope ("base", or a repo for its guidance or review settings), as last ensured. */
+/** The active revision of a prompt in a scope ("base", or a repo for its guidance or review instructions), as last ensured. */
 export function activeRow(promptId: string, scope: string): PromptRevision | null {
-  return (scope === BASE_SCOPE ? served?.base.get(promptId) : promptId === GUIDANCE_PROMPT_ID ? served?.guidance.get(scope) : promptId === REVIEW_SETTINGS_ID ? served?.review.get(scope) : undefined) ?? null;
+  return (scope === BASE_SCOPE ? served?.base.get(promptId) : promptId === GUIDANCE_PROMPT_ID ? served?.guidance.get(scope) : promptId === REVIEW_INSTRUCTIONS_ID ? served?.review.get(scope) : undefined) ?? null;
 }
 
 /** A repository's guidance text, as last ensured; "" for none. */
 export const guidanceOf = (repo: string): string => served?.guidance.get(repo)?.body ?? "";
 
 /** A repository's review instructions, as last ensured; "" for none. */
-export const reviewInstructionsOf = (repo: string): string => readReviewBody(served?.review.get(repo)?.body ?? "").instructions;
+export const reviewInstructionsOf = (repo: string): string => served?.review.get(repo)?.body ?? "";

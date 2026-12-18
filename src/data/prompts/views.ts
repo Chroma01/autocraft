@@ -1,12 +1,11 @@
 // What the dashboard, the MCP tools and the server CLI show of stored prompt revisions: a prompt's edit state, its
 // revisions, the text at a revision, diffs and dry-run checks, and a repository's guidance. Permissions are the caller's.
-import type { PromptCheckReply, PromptEditState, PromptRevisionInfo, PromptSaveReply, RepoGuidance, RepoReviewSettings } from "../../../web/src/api/types.ts";
+import type { PromptCheckReply, PromptEditState, PromptRevisionInfo, PromptSaveReply, RepoGuidance } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
 import { checkEdit, normaliseBody } from "../../prompts/checks.ts";
 import { lineDiff, type DiffLine } from "../../prompts/diff.ts";
-import { BASE_SCOPE, CLAUDE_PROMPTS, GUIDANCE_PROMPTS, GUIDANCE_PROMPT_ID, REVIEW_INSTRUCTION_PROMPTS, JEV_PROMPTS, codeBody, codeDefault, codeEditState, jevRequestWith, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "../../prompts/index.ts";
+import { BASE_SCOPE, CLAUDE_PROMPTS, GUIDANCE_PROMPTS, GUIDANCE_PROMPT_ID, REVIEW_INSTRUCTIONS_ID, REVIEW_INSTRUCTION_PROMPTS, JEV_PROMPTS, codeBody, codeDefault, codeEditState, jevRequestWith, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "../../prompts/index.ts";
 import { mergeEdit, stripLocks } from "../../prompts/locks.ts";
-import { REVIEW_SETTINGS_ID, readReviewBody, shownReviewBody } from "../../prompts/review-settings.ts";
 import { activeRow } from "./active.ts";
 import { versionOf, type SaveResult } from "./ops.ts";
 import { listRevisions } from "./revisions.ts";
@@ -44,14 +43,13 @@ export function editState(id: string, mayEdit: boolean): PromptEditState {
 /** A body as it reads in a diff: a Claude prompt's text without markers, a Jev body as indented JSON, guidance as it is. */
 function shown(id: string, body: string): string {
   if (isClaudePrompt(id)) return stripLocks(body);
-  if (id === REVIEW_SETTINGS_ID) return shownReviewBody(body);
   if (!isJevPrompt(id)) return body;
   try { return JSON.stringify(JSON.parse(body), null, 2); } catch { return body; }
 }
 
 /** The text form that runs for the active revision `active` (null: none stored). */
 function runningOf(id: string, active: PromptRevision | null): string {
-  if (id === GUIDANCE_PROMPT_ID || id === REVIEW_SETTINGS_ID) return active?.body ?? "";
+  if (id === GUIDANCE_PROMPT_ID || id === REVIEW_INSTRUCTIONS_ID) return active?.body ?? "";
   const d = codeDefault(id as ClaudePromptId | JevPromptId).body;
   if (!active || active.follows) return d;
   return isClaudePrompt(id) ? mergeEdit(codeBody(id), active.body) ?? d : active.body;
@@ -72,7 +70,7 @@ export class PromptViewError extends Error {
 export async function textAt(db: Db, id: string, scope: string, at: string, revs?: PromptRevision[]): Promise<string> {
   const rows = revs ?? await listRevisions(db, id, scope);
   if (at === "active") return runningOf(id, rows.find((r) => r.active) ?? null);
-  if (at === "release") return id === GUIDANCE_PROMPT_ID || id === REVIEW_SETTINGS_ID ? "" : codeDefault(id as ClaudePromptId | JevPromptId).body;
+  if (at === "release") return id === GUIDANCE_PROMPT_ID || id === REVIEW_INSTRUCTIONS_ID ? "" : codeDefault(id as ClaudePromptId | JevPromptId).body;
   const n = Number(at);
   if (!Number.isInteger(n) || n < 1) throw new PromptViewError(400, `"${at}" is not a revision: give its number, active or release`);
   const r = rows.find((x) => x.rev === n);
@@ -113,13 +111,12 @@ export async function repoGuidance(db: Db, repo: string, mayEdit: boolean): Prom
   };
 }
 
-/** A repository's review settings with their history, read from the database. */
-export async function repoReviewSettingsView(db: Db, repo: string, mayEdit: boolean): Promise<RepoReviewSettings> {
-  const revs = await listRevisions(db, REVIEW_SETTINGS_ID, repo);
+/** A repository's review instructions with their history, read from the database; the same shape as its guidance. */
+export async function repoReviewInstructionsView(db: Db, repo: string, mayEdit: boolean): Promise<RepoGuidance> {
+  const revs = await listRevisions(db, REVIEW_INSTRUCTIONS_ID, repo);
   const a = revs.find((r) => r.active) ?? null;
-  const s = readReviewBody(a?.body ?? "");
   return {
-    repo, instructions: s.instructions, format: s.format, rev: a?.rev ?? null, author: a?.author ?? null, at: a?.at ?? null, note: a?.note ?? null,
+    repo, text: a?.body ?? "", rev: a?.rev ?? null, author: a?.author ?? null, at: a?.at ?? null, note: a?.note ?? null,
     prompts: [...REVIEW_INSTRUCTION_PROMPTS], mayEdit, history: revs.map(revisionInfo),
   };
 }

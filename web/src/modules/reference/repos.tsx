@@ -18,7 +18,6 @@ import { RepoSettings } from "../admin/repoDetail";
 import { TrustedUsers } from "../admin/trustedUsers";
 import { Toggle, useRepoWrite } from "../admin/repoParts";
 import { RepoGuidanceSection } from "./guidance";
-import { RepoReviewSettingsSection } from "./reviewSettings";
 import { Fold, List, Loading, RefPage } from "./parts";
 
 const counts = (r: MaintainRepo) => t("{open} open · {started} started · {waiting} waiting · {merged} merged this week", { open: r.open, started: r.started, waiting: r.waiting, merged: r.mergedWeek });
@@ -193,7 +192,7 @@ function RepoPage({ name }: { name: string }) {
               </p>
               <Paused r={r} refetch={q.refetch} />
               <RepoGuidanceSection repo={name} />
-              <RepoReviewSettingsSection repo={name} />
+              <RepoGuidanceSection repo={name} kind="review" />
               <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">
                 <p className="py-2 text-sm">
                   {t("Small and medium bug fixes from listed authors run without a maintainer. The rule and the author lists are on")}{" "}

@@ -3,10 +3,9 @@
 // credential and comes with a note. Server-only (the credential shapes live with the runner's scrubber).
 import { hasFixedCredential } from "../runner/scrub.ts";
 import { harnessSpans } from "./harness.ts";
-import { CLAUDE_PROMPTS, GUIDANCE_PROMPT_ID, JEV_PROMPTS, BASE_SCOPE, codeBody, jevPromptOf, jevRequestWith, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "./index.ts";
+import { CLAUDE_PROMPTS, GUIDANCE_PROMPT_ID, JEV_PROMPTS, REVIEW_INSTRUCTIONS_ID, BASE_SCOPE, codeBody, jevPromptOf, jevRequestWith, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "./index.ts";
 import { criteriaLabels, jevLead } from "./jev-body.ts";
 import { mergeEdit, segments, stripLocks, type Segment } from "./locks.ts";
-import { REVIEW_SETTINGS_ID, readReviewBody, reviewBodyOf, reviewBodyProblems } from "./review-settings.ts";
 import { DATA_LOCK, HARNESS_LOCK } from "./template-locks.ts";
 
 export type Problem = { where: string; message: string };
@@ -100,22 +99,12 @@ function claudeProblems(id: ClaudePromptId, body: string, active: ActiveRevision
   return out;
 }
 
-function guidanceProblems(body: string, active: ActiveRevision): Problem[] {
-  if (body.length > GUIDANCE_MAX) return [{ where: "guidance", message: `guidance is at most ${GUIDANCE_MAX} characters` }];
-  const out = textProblems("guidance", body);
-  if (!out.length && body.trim() === (active?.body ?? "").trim()) out.push({ where: "guidance", message: "the guidance is the same as the active revision's" });
-  return out;
-}
-
-/** A repository's review settings: JSON in its stored form, instructions within GUIDANCE_MAX with the checks of guidance text. */
-function reviewSettingsProblems(body: string, active: ActiveRevision): Problem[] {
-  const shape = reviewBodyProblems(body);
-  if (shape.length) return shape.map((message) => ({ where: "settings", message }));
-  const s = readReviewBody(body);
-  if (body !== reviewBodyOf(s)) return [{ where: "settings", message: "the settings are not in their stored form: defaults and empty instructions are left out, keys in a fixed order" }];
-  if (s.instructions.length > GUIDANCE_MAX) return [{ where: "instructions", message: `review instructions are at most ${GUIDANCE_MAX} characters` }];
-  const out = textProblems("instructions", s.instructions);
-  if (!out.length && body === (active?.body ?? "")) out.push({ where: "settings", message: "the settings are the same as the active revision's" });
+/** A repository's guidance or review instructions (`what` names it): at most GUIDANCE_MAX characters of editable text. */
+function guidanceProblems(body: string, active: ActiveRevision, what: "guidance" | "review instructions" = "guidance"): Problem[] {
+  const where = what === "guidance" ? "guidance" : "instructions";
+  if (body.length > GUIDANCE_MAX) return [{ where, message: `${what} ${what === "guidance" ? "is" : "are"} at most ${GUIDANCE_MAX} characters` }];
+  const out = textProblems(where, body);
+  if (!out.length && body.trim() === (active?.body ?? "").trim()) out.push({ where, message: `the ${what} ${what === "guidance" ? "is" : "are"} the same as the active revision's` });
   return out;
 }
 
@@ -180,9 +169,9 @@ export function checkEdit(id: string, scope: string, raw: string, note: string, 
   if (id === GUIDANCE_PROMPT_ID) {
     if (scope === BASE_SCOPE) return [{ where: "scope", message: "guidance belongs to one repository" }];
     out.push(...guidanceProblems(body, active));
-  } else if (id === REVIEW_SETTINGS_ID) {
-    if (scope === BASE_SCOPE) return [{ where: "scope", message: "review settings belong to one repository" }];
-    out.push(...reviewSettingsProblems(body, active));
+  } else if (id === REVIEW_INSTRUCTIONS_ID) {
+    if (scope === BASE_SCOPE) return [{ where: "scope", message: "review instructions belong to one repository" }];
+    out.push(...guidanceProblems(body, active, "review instructions"));
   } else if (scope !== BASE_SCOPE) {
     return [{ where: "scope", message: "a prompt is edited for the whole instance; a repository adds guidance instead" }];
   } else if (id in JEV_PROMPTS) {
