@@ -193,6 +193,11 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
       return;
     }
     if (state !== "on" && state !== "off") { need([], usage); return; }
+    // Fix red main merges its PRs as approved by whoever switched it on, so a person switches it on (repo page or MCP), never the shell.
+    if (which === "mainfix" && state === "on") {
+      console.error(`${name}: Fix red main is switched on by a person, on the repo page or through MCP; the CLI only switches it off`);
+      process.exit(1);
+    }
     try {
       const n = which ?? "review";
       console.log(await setRepoSwitch(await openDb(), name, n, state === "on", "cli") ? `${name} ${n}: ${state}` : `${name} ${n}: already ${state}`);
