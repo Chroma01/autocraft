@@ -60,9 +60,10 @@ async function world() {
   const dir = join(SCRATCH, `land-${process.pid}-${++n}`);
   mkdirSync(dir, { recursive: true });
   const db = await connectDb(join(dir, "db.sqlite"));
-  await db.run(db.k.insertInto("tracked_repos").values({ name: REPO }).onConflict((oc) => oc.doNothing()));
+  // The queued PRs are the automatic merge rule's: their landing needs the pipeline and the repo's Merge switch on.
+  await db.run(db.k.insertInto("tracked_repos").values({ name: REPO, pipeline: 1, fix_on: 1, merge_on: 1 }).onConflict((oc) => oc.doNothing()));
   await putRepos(db, { name: REPO, default_branch: "main" });
-  await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('pipeline_enabled', '1')").run();
   const remote = join(dir, "remote.git");
   const exec = remoteExec(remote);
   if ((await realExec("git", ["init", "--bare", "--quiet", "-b", "main", remote])).code !== 0) throw new Error("no remote");
