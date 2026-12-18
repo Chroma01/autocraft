@@ -264,7 +264,7 @@ const FORMAT = { type: "string", enum: ["text", "json"], description: "text (def
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked storytold repositories you can see, each with its switch for automatic work (on: AutoCraft also works the items nobody started; off: only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, a paused merge breaker, and whether your user may change them.",
+    description: "The tracked repositories you can see, each with its four switches (review, fix, merge, mainfix: on means AutoCraft does that kind of work on items nobody started; off means only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, a paused merge breaker, and whether your user may change them.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
