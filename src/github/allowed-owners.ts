@@ -54,7 +54,8 @@ export async function keptOwners(db: Db, appOwner: string | null): Promise<Map<s
   return keptOwnersOf(await keptRepos(db), appOwner);
 }
 
-type KeptRepo = { owner: string; name: string; kind: "tracked" | "filing-only" };
+/** `name` is the repo's name on GitHub; `githubId` its GitHub id when a sync has stored it. */
+type KeptRepo = { owner: string; name: string; githubId: number | null; kind: "tracked" | "filing-only" };
 
 function keptOwnersOf(repos: readonly KeptRepo[], appOwner: string | null): Map<string, { login: string; why: string }> {
   const out = new Map<string, { login: string; why: string }>();
@@ -75,8 +76,10 @@ async function enforceView(db: Db, appOwner: string | null): Promise<EnforceView
   const [listed, tracked, repos, filing] = await db.together(() => Promise.all([access.listAllowedOwners(db), control.loadTrackedRepos(db), mirror.loadRepos(db, { all: true }), discord.listFilingRepos(db)]));
   const owners = listed.map((r) => ({ login: r.login, accountId: r.account_id === null ? null : Number(r.account_id), addedBy: r.added_by, addedAt: r.added_at }));
   // A tracked repo without a `repos` row has no owner to keep.
-  const keptRepos = [...[...tracked.keys()].flatMap((name) => { const owner = repos.get(name)?.owner; return owner ? [{ name, owner, kind: "tracked" as const }] : []; }),
-    ...filing.map((f) => ({ owner: f.owner, name: f.name, kind: "filing-only" as const }))];
+  const keptRepos = [...[...tracked.keys()].flatMap((key) => {
+    const row = repos.get(key);
+    return row?.owner ? [{ name: row.gh_name ?? key, owner: row.owner, githubId: row.github_id, kind: "tracked" as const }] : [];
+  }), ...filing.map((f) => ({ owner: f.owner, name: f.name, githubId: null, kind: "filing-only" as const }))];
   return { owners, keptRepos, kept: keptOwnersOf(keptRepos, appOwner) };
 }
 
@@ -205,10 +208,11 @@ async function verdictIn(db: Db, view: EnforceView, inst: Pick<Installation, "ow
 }
 
 /**
- * The first tracked or filing-only repo an installation covers, as GitHub names it (`owner/name`), or null. A repo of the
- * same name under another owner is a fork or copy, unless it is the kept repo itself after a rename or transfer (`repos`
- * keeps an owner's old login): GitHub's redirect from the kept `owner/name` to that repo's id tells which. A list cut at
- * installationRepos's cap throws, so an installation too large to read is kept.
+ * The first tracked or filing-only repo an installation covers, as GitHub names it (`owner/name`), or null. A kept repo with a
+ * stored GitHub id is matched by that id alone. One without is matched by name: a repo of the same name under another owner
+ * is a fork or copy, unless it is the kept repo itself after a rename or transfer (`repos` keeps an owner's old login):
+ * GitHub's redirect from the kept `owner/name` to that repo's id tells which. A list cut at installationRepos's cap throws,
+ * so an installation too large to read is kept.
  */
 async function coveredKeptRepo(view: EnforceView, app: AppSecrets, id: number, deps: AppDeps): Promise<string | null> {
   const { token, repos } = await installationRepoList(app, id, deps, true);
@@ -216,6 +220,10 @@ async function coveredKeptRepo(view: EnforceView, app: AppSecrets, id: number, d
     const slash = r.fullName.indexOf("/");
     const [owner, name] = [lower(r.fullName.slice(0, slash)), lower(r.fullName.slice(slash + 1))];
     for (const k of view.keptRepos) {
+      if (k.githubId !== null) {
+        if (k.githubId === r.id) return r.fullName;
+        continue;
+      }
       if (lower(k.name) !== name) continue;
       if (lower(k.owner) === owner || (r.id !== null && (await repoIdAt(token, k.owner, k.name, deps)) === r.id)) return r.fullName;
     }

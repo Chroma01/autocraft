@@ -34,17 +34,34 @@ export async function loadRepoNames(db: Db, o: { names?: string[]; all?: boolean
 /**
  * Upserts the repo list and returns the names written; the owner guard stays in the statement, so refused names are the input minus
  * the result. Also deletes the `not-found` error rows of the written names. One row per name in a statement (the later row wins).
+ * A GitHub id is stored only on a row no other name holds it for (`repos_github_id` is unique), and a missing id keeps the stored one.
  */
 export async function saveRepoList(db: Db, rows: RepoMeta[]): Promise<string[]> {
   if (!rows.length) return [];
   const last = new Map(rows.map((r) => [r.name, r]));
   const q = queryDb(db);
   return await db.write(async () => {
+    const holder = new Map<number, string>();
+    const ids = [...new Set([...last.values()].flatMap((r) => (r.github_id == null ? [] : [r.github_id])))];
+    for (const part of kx.chunks(ids)) {
+      for (const r of await q.all(q.k.selectFrom("main.repos").select(["name", "github_id"]).where(kx.inList(db, "github_id", part, "bigint")))) holder.set(r.github_id!, r.name);
+    }
+    const idOf = (r: RepoMeta): number | null => {
+      if (r.github_id == null) return null;
+      const h = holder.get(r.github_id);
+      if (h !== undefined && h !== r.name) return null;
+      holder.set(r.github_id, r.name);
+      return r.github_id;
+    };
+    const values = [...last.values()].map((r) => ({ name: r.name, owner: r.owner, github_id: idOf(r), visibility: r.visibility ?? null, default_branch: r.default_branch ?? null, open_prs: r.open_prs ?? null, open_issues: r.open_issues ?? null }));
     const written: string[] = [];
-    for (const part of kx.batches([...last.values()])) {
+    for (const part of kx.batches(values)) {
       const res = await q.all(q.k.insertInto("main.repos")
-        .values(part.map((r) => ({ name: r.name, owner: r.owner, visibility: r.visibility ?? null, default_branch: r.default_branch ?? null, open_prs: r.open_prs ?? null, open_issues: r.open_issues ?? null })))
-        .onConflict((oc) => oc.column("name").doUpdateSet(kx.excluded(["visibility", "default_branch", "open_prs", "open_issues"])).whereRef("main.repos.owner", "=", "excluded.owner"))
+        .values(part)
+        .onConflict((oc) => oc.column("name").doUpdateSet((eb) => ({
+          ...kx.excluded(["visibility", "default_branch", "open_prs", "open_issues"])(eb),
+          github_id: eb.fn.coalesce(eb.ref("excluded.github_id"), eb.ref("main.repos.github_id")),
+        })).whereRef("main.repos.owner", "=", "excluded.owner"))
         .returning("name"));
       written.push(...res.map((r) => r.name));
     }

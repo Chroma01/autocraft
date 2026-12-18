@@ -11,7 +11,7 @@ import { ONE_QUERY, Transient, backgroundWritesApplied, writeItemNodes, type Que
 import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
 import { noteUnits } from "../db/path-meter.ts";
-import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
+import { knownOwner, ownedBy, ownerOf, resolveRepo } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadStoredComment, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
@@ -32,17 +32,15 @@ const num = (v: unknown): number | null => (typeof v === "number" && Number.isIn
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
 
-/** The tracked repo name for a payload's `owner/name`, or null when AutoCraft does not track it. */
+/** The key of the tracked repo a payload's `repository` is (by its id, else its exact `owner/name`), or null when AutoCraft does not track it. */
 async function trackedName(db: Db, payload: Obj): Promise<string | null> {
-  const full = obj(payload.repository).full_name;
+  const repository = obj(payload.repository);
+  const full = repository.full_name;
   if (typeof full !== "string") return null;
   const i = full.indexOf("/");
   if (i < 1) return null;
-  const owner = full.slice(0, i);
-  const name = full.slice(i + 1);
-  if (!(await loadTrackedRepos(db, [name])).has(name)) return null;
-  // A repo another process tracked a moment ago is read again rather than dropped.
-  return (await ensureOwner(name))?.toLowerCase() === owner.toLowerCase() ? name : null;
+  const key = await resolveRepo({ id: num(repository.id), owner: full.slice(0, i), name: full.slice(i + 1) });
+  return key !== null && (await loadTrackedRepos(db, [key])).has(key) ? key : null;
 }
 
 /**

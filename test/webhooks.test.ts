@@ -406,3 +406,17 @@ test("a push to the default branch of a repo with a merge queue makes its merge 
   const due = await lane();
   assert.ok(due !== null && due >= before && due <= new Date().toISOString(), `the lane is due now: ${due}`);
 });
+
+test("a delivery is matched to the tracked repo by its GitHub id, or its exact owner and name, never by the name alone", async () => {
+  const db = await scratch();
+  await putRepos(db, { name: "a", github_id: 101 });
+  const issue = (full: string, id: number | undefined, n: number) => ({ repository: { full_name: full, name: full.split("/")[1], id }, issue: { number: n } });
+  await deliver(db, "issues", issue("other/a", 202, 1));
+  await deliver(db, "issues", issue("other/a", undefined, 2));
+  assert.deepEqual(await queued(db), [], "another owner's repo of the same name is not the tracked repo");
+  await deliver(db, "issues", issue("storytold/a", 303, 3));
+  assert.deepEqual(await queued(db), [], "a repo now under the tracked owner and name with another id is not it either");
+  await deliver(db, "issues", issue("newowner/renamed", 101, 4));
+  await deliver(db, "issues", issue("storytold/a", 101, 5));
+  assert.deepEqual(await queued(db), [{ repo: "a", number: 4 }, { repo: "a", number: 5 }], "the tracked repo's id finds it under any name");
+});

@@ -210,6 +210,8 @@ const ALLOWED: Record<string, string> = {
   "mirror.ts:pollSeen": PROCESS,
   "mirror.ts:syncFailures": PROCESS,
   "owners.ts:cache": CACHE,
+  "owners.ts:byId": CACHE,
+  "owners.ts:bySlug": CACHE,
   "owners.ts:storedHome": SETUP,
   "owners.ts:source": SETUP,
   "owners.ts:asyncSource": SETUP,

@@ -9,7 +9,7 @@ export { TEST_OWNER };
 
 type RepoInsert = {
   name: string; owner?: string; visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null;
-  synced_at?: string | null; high_water?: string | null; reconciled_at?: string | null;
+  synced_at?: string | null; high_water?: string | null; reconciled_at?: string | null; github_id?: number | null; gh_name?: string | null;
 };
 
 /** Inserts or updates `rows`, under TEST_OWNER unless a row names its owner, and reloads the process's owner cache. */

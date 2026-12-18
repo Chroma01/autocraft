@@ -285,7 +285,7 @@ export const commands = {
 
 const ownerRowsOf = (db: Db) => async (): Promise<OwnerTable> => {
   const [repos, home] = await db.together(() => Promise.all([loadRepos(db, { all: true }), setting(db, HOME_OWNER_KEY)]));
-  return { rows: [...repos.values()].map((r) => ({ name: r.name, owner: r.owner })), home: home ?? null };
+  return { rows: [...repos.values()].map((r) => ({ name: r.name, owner: r.owner, github_id: r.github_id, gh_name: r.gh_name })), home: home ?? null };
 };
 
 /** reloadOwners() from the `repos` table, after a write to it. */

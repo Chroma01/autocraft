@@ -2950,6 +2950,8 @@ export interface Repos {
   open_issues: number | null;
   synced_at: string | null;
   high_water: string | null;
+  github_id: number | null;
+  gh_name: string | null;
   reconciled_at: string | null;
 }
 
@@ -4420,7 +4422,7 @@ export const COLUMNS = {
   repo_trusted_users: ["repo", "github_id", "login", "added_by", "added_at"],
   reporter_states: ["state_hash", "reporter", "expires_at", "verifier"],
   reporter_tokens: ["reporter", "github_id", "login", "token_enc", "version", "updated_at", "status"],
-  repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "reconciled_at"],
+  repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "github_id", "gh_name", "reconciled_at"],
   resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
   resource_estimates: ["resource", "repo", "kind", "stage", "n", "p50", "p90", "cpu_millicores", "memory_bytes", "computed_at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],

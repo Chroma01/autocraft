@@ -8,7 +8,9 @@ CREATE TABLE IF NOT EXISTS repos (
   open_prs INTEGER,
   open_issues INTEGER,
   synced_at TEXT,                     -- ISO time of the last finished sync
-  high_water TEXT                     -- max updatedAt seen; incremental syncs stop below it
+  high_water TEXT,                    -- max updatedAt seen; incremental syncs stop below it
+  github_id INTEGER,                  -- GitHub's databaseId: the repo's identity across renames and transfers; NULL until a sync reads it
+  gh_name TEXT                        -- the repo's current name on GitHub; NULL when it is `name`
 );
 
 CREATE TABLE IF NOT EXISTS items (

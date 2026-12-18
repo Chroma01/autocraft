@@ -56,7 +56,7 @@ query($login: String!, $after: String) {
     repositories(first: 25, after: $after, isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        name visibility defaultBranchRef { name }
+        name databaseId visibility defaultBranchRef { name }
         pullRequests(states: OPEN) { totalCount }
         issues(states: OPEN) { totalCount }
       }
@@ -1087,7 +1087,7 @@ export const REPO_QUERY = `
 query($owner: String!, $name: String!) {
   rateLimit { cost remaining resetAt }
   repository(owner: $owner, name: $name) {
-    name owner { login } visibility isArchived defaultBranchRef { name }
+    name databaseId owner { login } visibility isArchived defaultBranchRef { name }
     pullRequests(states: OPEN) { totalCount }
     issues(states: OPEN) { totalCount }
   }
@@ -1101,7 +1101,7 @@ async function writeRepoRows(db: Db, repos: (Node & { owner: string })[], inside
   return new Set(await db.write(async () => {
     await inside();
     return await saveRepoList(db, repos.map((r) => ({
-      name: r.name, owner: r.owner, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
+      name: r.name, owner: r.owner, github_id: typeof r.databaseId === "number" ? r.databaseId : null, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
     })));
   }));
 }

@@ -1,6 +1,7 @@
 // Owner (GitHub org or user) of each repo. Repo names are unique across owners, so items keep the bare name as key; the
 // owner is a property of the `repos` row, and every row names one. A repo without a row has no owner: nothing reads it
-// from GitHub or writes to it until it has one (UnknownOwnerError).
+// from GitHub or writes to it until it has one (UnknownOwnerError). A repo GitHub data names (a webhook, an installation) is
+// matched to its row by the repo's GitHub id, else by its exact `owner/name` (resolveRepo), never by the name alone.
 //
 // The home owner is the instance's own org (settings `home_owner`, else the AUTOCRAFT_HOME_OWNER environment variable).
 // It is used only where a home org is meant: the sync lists its repos, and a bare ref (`craft-libs#12`) a person or model
@@ -10,7 +11,8 @@ import type { ItemKey } from "./item/contract.ts";
 import type { PrRef } from "./task/kinds/repin-manifest.ts";
 import { markUnsent } from "./github/unsent.ts";
 
-export type OwnerRow = { name: string; owner: string | null };
+/** A `repos` row: its key `name`, owner, GitHub id (null until a sync reads it) and current GitHub name (null when it is `name`). */
+export type OwnerRow = { name: string; owner: string | null; github_id?: number | null; gh_name?: string | null };
 /** What the owner cache loads: the `repos` rows and the stored home owner (settings `home_owner`; null without a row). */
 export type OwnerTable = { rows: OwnerRow[]; home: string | null };
 
@@ -41,6 +43,9 @@ const REFRESH_MS = 30_000;
 /** A repo missing from the cache asks an async reader again in the background, at most this often. */
 const MISS_RELOAD_MS = 1000;
 let cache = new Map<string, string>();
+// Repo keys by GitHub id, and by lower-case `owner/name` on GitHub with the row's id (null when unknown).
+let byId = new Map<number, string>();
+let bySlug = new Map<string, { key: string; id: number | null }>();
 let storedHome: string | null = null;
 let source: (() => OwnerTable) | null = null;
 // The async reader of a process on a database it reads asynchronously (Postgres): another process may track a repo.
@@ -71,8 +76,18 @@ export async function reloadOwners(read: () => Promise<OwnerTable>): Promise<voi
 
 function setOwners(t: OwnerTable): void {
   const next = new Map<string, string>();
-  for (const r of t.rows) if (r.owner) next.set(r.name, r.owner);
+  const ids = new Map<number, string>();
+  const slugs = new Map<string, { key: string; id: number | null }>();
+  for (const r of t.rows) {
+    if (!r.owner) continue;
+    next.set(r.name, r.owner);
+    const id = r.github_id ?? null;
+    if (id !== null) ids.set(id, r.name);
+    slugs.set(slugKey(r.owner, r.gh_name ?? r.name), { key: r.name, id });
+  }
   cache = next;
+  byId = ids;
+  bySlug = slugs;
   storedHome = t.home && OWNER.test(t.home) ? t.home : null;
   loadedAt = Date.now();
 }
@@ -134,6 +149,43 @@ export async function ensureOwner(repo: string): Promise<string | null> {
   // A failed read answers from the cache as it is; the background refresh tries again.
   await missRead.catch(() => undefined);
   return cache.get(repo) ?? null;
+}
+
+const slugKey = (owner: string, name: string): string => `${owner.toLowerCase()}/${name.toLowerCase()}`;
+
+/** The key of the repo whose GitHub id is `id`, or null when no row has it. */
+export function keyById(id: number): string | null {
+  refresh();
+  if (!byId.has(id)) refresh(true);
+  return byId.get(id) ?? null;
+}
+
+/**
+ * The key of the repo GitHub names `owner/name` (any case; the name is the row's GitHub name, else its key), or null. With `id`,
+ * a row that holds another GitHub id is not it: the name now belongs to a different repo.
+ */
+export function keyOf(owner: string, name: string, id?: number | null): string | null {
+  refresh();
+  const k = slugKey(owner, name);
+  if (!bySlug.has(k)) refresh(true);
+  const hit = bySlug.get(k);
+  if (!hit || (id != null && hit.id !== null && hit.id !== id)) return null;
+  return hit.key;
+}
+
+/**
+ * The key of a repo GitHub data names (a webhook's `repository`, an installation's repos): by its id first, then by its exact
+ * `owner/name`, never by the name alone. On a miss a process on an async reader (Postgres) reads the rows again and asks once more,
+ * so a repo another process tracked a moment ago is found.
+ */
+export async function resolveRepo(r: { id?: number | null; owner: string; name: string }): Promise<string | null> {
+  const find = (): string | null => (r.id != null ? keyById(r.id) : null) ?? keyOf(r.owner, r.name, r.id);
+  const hit = find();
+  if (hit !== null || !asyncSource) return hit;
+  const read = asyncSource;
+  missRead ??= detached(() => reloadOwners(read)).finally(() => { missRead = null; });
+  await missRead.catch(() => undefined);
+  return find();
 }
 
 /** The owner of `repo`. Throws UnknownOwnerError when it has none: a caller never reads or writes under a guessed owner. */
@@ -258,6 +310,8 @@ export function splitSlug(s: string): { owner: string | null; name: string } {
 /** Test hook: forgets the cached owners, the home owner and the database. */
 export function resetOwners(): void {
   cache = new Map();
+  byId = new Map();
+  bySlug = new Map();
   storedHome = null;
   source = null;
   asyncSource = null;
