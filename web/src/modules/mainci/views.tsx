@@ -11,7 +11,7 @@ import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { ItemRef } from "../../ui/molecules/ItemRef";
 import { Block, ErrorLine, Page, useUrlState } from "../admin/parts";
 import { FailingChecks } from "./parts";
-import { githubRepoUrl } from "../../lib/links";
+import { githubRepoUrl, repoLabel, repoPath } from "../../lib/links";
 import { safeHref } from "../../ui/safeHref";
 
 const STATES: MainCiState[] = ["red", "optional", "running", "superseded", "none", "green"];
@@ -65,12 +65,11 @@ function StateCell({ r }: { r: MainCiRepo }) {
   );
 }
 
-const repoPath = (repo: string) => `/repos/${encodeURIComponent(repo)}`;
 
 function RepoCell({ r }: { r: MainCiRepo }) {
   return (
     <Link to={repoPath(r.repo)} className="code font-medium hover:underline after:absolute after:inset-0">
-      {r.repo}
+      {repoLabel(r.repo)}
     </Link>
   );
 }

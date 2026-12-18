@@ -8,6 +8,8 @@ const REPOS: Omit<MaintainRepo, "on" | "switches" | "trips">[] = [
   { name: "designcraft", canRun: false, open: 94, started: 3, waiting: 1, mergedWeek: 12 },
   { name: "wordcraft", canRun: false, open: 41, started: 0, waiting: 0, mergedWeek: 6 },
   { name: "deckcraft", canRun: false, open: 32, started: 1, waiting: 0, mergedWeek: 3 },
+  { name: "craft-anything", canRun: false, open: 12, started: 0, waiting: 0, mergedWeek: 1 },
+  { name: "font-preview-service", canRun: false, open: 7, started: 0, waiting: 0, mergedWeek: 0 },
 ];
 
 /** Repos whose merge breaker is paused; the Pipeline mock resumeTrip clears one. */

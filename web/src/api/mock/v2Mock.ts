@@ -53,6 +53,10 @@ const rows: ItemsRow[] = [
     { priority: "P2", size: "S", ci: "red", comments: 3, linked: 11990, labels: ["export"], updatedAt: "2026-11-28T17:30:00Z" }),
   row("texturecraft", 858, "pr", "Draft: procedural noise node graph", "rin", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
     { size: "XL", draft: true, updatedAt: "2026-11-28T15:12:00Z" }),
+  row("font-preview-service", 44, "pr", "Render previews of variable fonts at their default axes", "noor", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", size: "S", ci: "green", comments: 1, labels: ["preview"], updatedAt: "2026-11-28T14:05:00Z" }),
+  row("craft-anything", 73, "issue", "Sandbox loses its scratch files on restart", "kai", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", comments: 2, labels: ["bug"], updatedAt: "2026-11-28T12:40:00Z" }),
 ];
 const GH_BODY = `The chunk reader stops one byte short when a chunk ends exactly on a buffer boundary, so the CRC check reads the next chunk's length byte.
 

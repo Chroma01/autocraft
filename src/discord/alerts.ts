@@ -13,6 +13,7 @@ import type { Question } from "../item/contract.ts";
 import { commandsText } from "../item/line.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
+import { itemPath } from "../../web/src/lib/links.ts";
 import type { Call, Interactions } from "./interactions.ts";
 import { RestError, type DiscordRest } from "./rest.ts";
 import { ghPermission, type PermissionReader } from "../github/author-permission.ts";
@@ -102,7 +103,7 @@ export function buildQuestionMessage(q: Question, title: string, baseUrl: string
   } else {
     lines.push(t("Answer with /autocraft do and what to do, for example: hold {ref}", { ref: item }));
   }
-  if (baseUrl) lines.push(`${baseUrl.replace(/\/+$/, "")}/items/${encodeURIComponent(q.item.repo)}/${q.item.number}`);
+  if (baseUrl) lines.push(`${baseUrl.replace(/\/+$/, "")}${itemPath(q.item.repo, q.item.number)}`);
   return lines.join("\n").slice(0, 1990);
 }
 

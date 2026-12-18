@@ -12,6 +12,7 @@ import { envVar } from "./env.ts";
 import type { ItemKey } from "./item/contract.ts";
 import type { PrRef } from "./task/kinds/repin-manifest.ts";
 import { markUnsent } from "./github/unsent.ts";
+import { setRepoNamer } from "../web/src/lib/links.ts";
 
 /** A `repos` row: its key `name`, owner, GitHub id (null until a sync reads it) and current GitHub name (null when it is `name`). */
 export type OwnerRow = { name: string; owner: string | null; github_id?: number | null; gh_name?: string | null };
@@ -63,8 +64,15 @@ let missedAt = 0;
 // late never puts back an older owner list.
 let loads = 0;
 
+/**
+ * The dashboard links a process with an owner cache writes (itemPath) name each repo as `owner/name` from the cache. Set when a
+ * reader loads, not when the module loads, so a process that only imports this module (the web app) keeps its own names.
+ */
+const nameLinks = (): void => setRepoNamer({ slug: knownSlug, home: homeOwner });
+
 /** Reads the owners with `read`; the most recently loaded reader also refreshes the cache later. */
 export function loadOwners(read: () => OwnerTable): void {
+  nameLinks();
   source = read;
   asyncSource = null;
   loads++;
@@ -101,6 +109,7 @@ function setOwners(t: OwnerTable): void {
 
 /** Reads the owners with the async `read` now, and again in the background once the cache is older than REFRESH_MS. */
 export async function watchOwners(read: () => Promise<OwnerTable>): Promise<void> {
+  nameLinks();
   asyncSource = read;
   source = null;
   await reloadOwners(read);

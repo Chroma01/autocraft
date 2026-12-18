@@ -14,6 +14,7 @@ import { RepoOnOff } from "../../ui/molecules/RepoOnOff";
 import { useRepoFlip, useRepoSwitch, useWrite } from "../../lib/hooks";
 import { eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
+import { repoLabel, repoOfSlug, repoPath } from "../../lib/links";
 import { RepoSettings } from "../admin/repoDetail";
 import { TrustedUsers } from "../admin/trustedUsers";
 import { Toggle, useRepoWrite } from "../admin/repoParts";
@@ -134,7 +135,7 @@ function ReposList() {
           {q.data.map((r) => (
             <li key={r.name} className="flex flex-col gap-1.5 px-3 py-2.5">
               <div className="min-w-0">
-                <Link to={`/repos/${r.name}`} className="code rounded text-md font-semibold hover:underline">{r.name}</Link>
+                <Link to={repoPath(r.name)} className="code rounded text-md font-semibold hover:underline">{repoLabel(r.name)}</Link>
                 <p className="text-sm text-ink/70">{counts(r)}</p>
                 {r.trips.length > 0 && <p className="text-sm text-warn">{t("{n} paused", { n: r.trips.length })}</p>}
               </div>
@@ -178,7 +179,7 @@ function RepoPage({ name }: { name: string }) {
   const flip = useRepoFlip();
   const r = q.data?.find((x) => x.name === name);
   return (
-    <RefPage title={<span className="code text-xl">{name}</span>} back={{ to: "/repos", label: t("Repos") }}>
+    <RefPage title={<span className="code text-xl">{repoLabel(name)}</span>} back={{ to: "/repos", label: t("Repos") }}>
       <ErrorLine error={flip.error ?? sw.error?.message ?? q.error?.message} />
       {q.data && !r ? (
         <p className="text-sm">{t("No such repo.")}</p>
@@ -208,5 +209,5 @@ function RepoPage({ name }: { name: string }) {
 }
 
 export function ReposView({ params }: ViewProps) {
-  return params.name ? <RepoPage name={params.name} /> : <ReposList />;
+  return params.owner && params.name ? <RepoPage name={repoOfSlug(params.owner, params.name)} /> : <ReposList />;
 }

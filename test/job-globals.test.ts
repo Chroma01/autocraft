@@ -267,6 +267,8 @@ const ALLOWED: Record<string, string> = {
   "worker/warm.ts:locks": KEYED,
   "../web/src/lib/links.ts:slugs": SETUP,
   "../web/src/lib/links.ts:owners": SETUP,
+  "../web/src/lib/links.ts:home": SETUP,
+  "../web/src/lib/links.ts:namer": SETUP,
   "access.ts:commands": TABLE,
   "agents/call.ts:units": ALS,
   "agents/call.ts:allocation": TEST,

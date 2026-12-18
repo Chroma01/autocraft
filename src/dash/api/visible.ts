@@ -1,5 +1,5 @@
 import type { HiddenRepos } from "../../hidden-sql.ts";
-import { knownOwner, knownSlug } from "../../owners.ts";
+import { homeOwner, knownOwner, knownSlug } from "../../owners.ts";
 import { HttpError } from "../server/util.ts";
 import type { RepoNames } from "../../../web/src/api/types.ts";
 import type { Req, User } from "../types.ts";
@@ -55,7 +55,8 @@ export async function allVisibleRepos(db: Db, req: Req): Promise<string[]> {
 
 /**
  * GET /api/repos/owners: by repo key, each visible repo's owner and its `owner/name` on GitHub (knownSlug), for repos with a
- * known owner. The web app builds GitHub links from the slugs and writes a repo to the API as its slug.
+ * known owner, and the home owner. The web app builds GitHub links and routes from the slugs, writes a repo to the API as its
+ * slug, and shows a home owner's repo by its name alone.
  */
 export async function repoOwners(db: Db, req: Req): Promise<RepoNames> {
   const owners: Record<string, string> = {}, slugs: Record<string, string> = {};
@@ -64,7 +65,7 @@ export async function repoOwners(db: Db, req: Req): Promise<RepoNames> {
     if (o) owners[r] = o;
     if (slug) slugs[r] = slug;
   }
-  return { owners, slugs };
+  return { owners, slugs, home: homeOwner() };
 }
 
 /**

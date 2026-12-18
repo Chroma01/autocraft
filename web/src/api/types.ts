@@ -9,6 +9,8 @@ export type RepoName = string;
 export interface RepoNames {
   owners: Record<RepoName, string>;
   slugs: Record<RepoName, string>;
+  /** The home owner, whose repos a bare name means; null when none is set. */
+  home: string | null;
 }
 
 export interface ItemRef {
