@@ -111,6 +111,8 @@ export class ChannelAlerts {
   /** Channels whose send was refused as gone or closed: the flag they were refused under (viewable or not). */
   #gone = new Map<string, boolean>();
   #backoff = new Map<string, { until: number; fails: number }>();
+  /** The `alerts_epoch` each flagged channel had at the last pass. */
+  #epochs = new Map<string, number>();
   /** The last confirmed board message and text. Identical boards need only a periodic verification. */
   #shown = new Map<string, { id: string; text: string; checkedAt: number }>();
 
@@ -143,12 +145,24 @@ export class ChannelAlerts {
   async #pass(): Promise<void> {
     const { db } = this.#d;
     const boards = await dc.loadAlertBoards(db);
-    const flagged = boards.filter((b) => b.alerts);
     for (const b of boards.filter((x) => !x.alerts)) await this.#unflag(b);
+    // A channel switched off and on again between two passes was never seen unflagged, but its epoch moved: it starts afresh
+    // as an unflagged one would, with its old board deleted, its refusal forgotten and its saved check states cleared.
+    const flagged: typeof boards = [];
+    for (const b of boards.filter((x) => x.alerts)) {
+      const seen = this.#epochs.get(b.channelId);
+      this.#epochs.set(b.channelId, b.epoch);
+      if (seen !== undefined && seen !== b.epoch) {
+        await this.#unflag(b);
+        await dc.clearCheckStates(db, b.channelId);
+        flagged.push({ ...b, message: null });
+      } else flagged.push(b);
+    }
     // A refused channel with no board posted is absent from `boards` once unflagged, so its refusal (and backoff) is
     // forgotten here; flagging it again then posts afresh, as the refusal rule promises.
     const live = new Set(flagged.map((b) => b.channelId));
     for (const id of this.#gone.keys()) if (!live.has(id)) { this.#gone.delete(id); this.#backoff.delete(id); this.#shown.delete(id); }
+    for (const id of this.#epochs.keys()) if (!live.has(id)) this.#epochs.delete(id);
     await dc.clearCheckStatesExcept(db, flagged.map((b) => b.channelId));
     if (!flagged.length) return;
     let checks: Check[];

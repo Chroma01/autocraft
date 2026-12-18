@@ -21,6 +21,12 @@ export async function saveCheckState(db: Db, channelId: string, checkId: string,
     .onConflict((oc) => oc.columns(["channel_id", "check_id"]).doUpdateSet({ state })));
 }
 
+/** Removes the state of one channel. */
+export async function clearCheckStates(db: Db, channelId: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.deleteFrom("main.discord_channel_check_state").where("channel_id", "=", channelId));
+}
+
 /** Removes the state of every channel not in `keep` (all of them when `keep` is empty). Returns the rows removed. */
 export async function clearCheckStatesExcept(db: Db, keep: string[]): Promise<number> {
   const q = queryDb(db);

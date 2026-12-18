@@ -3026,7 +3026,8 @@ CREATE TABLE IF NOT EXISTS discord_channels (
   runner INTEGER NOT NULL DEFAULT 0,  -- 1: `/autocraft runner setup` and `connect` are allowed here (src/discord/runner-connect.ts)
   alerts INTEGER NOT NULL DEFAULT 0,  -- 1: the status board of health checks is kept here, and failures and recoveries are posted (src/discord/channel-alerts.ts)
   alerts_message TEXT,                -- the status board's message id (channel-alerts.ts), edited in place; NULL until it is posted
-  forum INTEGER NOT NULL DEFAULT 0    -- 1: a forum parent (type 15), which takes posts and no plain message, so it cannot be an alert channel
+  forum INTEGER NOT NULL DEFAULT 0,   -- 1: a forum parent (type 15), which takes posts and no plain message, so it cannot be an alert channel
+  alerts_epoch INTEGER NOT NULL DEFAULT 0 -- counts the times the status board was switched off, so a pass sees an off and on within one interval
 );
 -- Channel categories (type 4), for ordering the admin list like Discord's sidebar.
 CREATE TABLE IF NOT EXISTS discord_categories (

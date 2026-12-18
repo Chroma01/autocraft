@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { clearCheckStates } from "./channel-alerts.ts";
 import type { CategoryRow, ChannelBrief, ChannelReport, ChannelRow, StatusRow } from "./types.ts";
 
 const lastBy = <T>(rows: readonly T[], key: (r: T) => string): T[] => [...new Map(rows.map((r) => [key(r), r] as const)).values()];
@@ -213,7 +214,11 @@ export async function markAlerts(db: Db, channelId: string, alerts: boolean): Pr
     const row = await q.get(q.k.selectFrom("main.discord_channels").select("forum").where("channel_id", "=", channelId), { label: "discord.markAlerts" });
     if (row && Number(row.forum) === 1) return "forum";
   }
-  const changed = Number((await q.run(q.k.updateTable("main.discord_channels").set({ alerts: alerts ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
+  // Switching off counts in `alerts_epoch` and drops the channel's saved check states, so a pass that sees the board off and on again within
+  // one interval still knows it was switched off: a new start, with nothing refused, remembered or posted before.
+  const changed = Number((await q.run(q.k.updateTable("main.discord_channels")
+    .set((eb) => alerts ? { alerts: 1 } : { alerts: 0, alerts_epoch: eb("alerts_epoch", "+", 1) }).where("channel_id", "=", channelId))).changes);
+  if (changed && !alerts) await clearCheckStates(db, channelId);
   return changed ? "set" : "unknown";
 }
 
@@ -224,11 +229,11 @@ export async function setDefaultRepo(db: Db, channelId: string, repo: string | n
 }
 
 /** The status board's message id per channel (src/discord/channel-alerts.ts), for the channels that have one or are flagged; `alerts` tells which are flagged. */
-export async function loadAlertBoards(db: Db): Promise<{ channelId: string; alerts: boolean; message: string | null; viewable: boolean }[]> {
+export async function loadAlertBoards(db: Db): Promise<{ channelId: string; alerts: boolean; message: string | null; viewable: boolean; epoch: number }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "alerts", "alerts_message", "viewable"])
+  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "alerts", "alerts_message", "viewable", "alerts_epoch"])
     .where((eb) => eb.or([eb("alerts", "=", 1), eb("alerts_message", "is not", null)])), { label: "discord.loadAlertBoards" });
-  return rows.map((r) => ({ channelId: r.channel_id, alerts: Number(r.alerts) === 1, message: r.alerts_message, viewable: Number(r.viewable) === 1 }));
+  return rows.map((r) => ({ channelId: r.channel_id, alerts: Number(r.alerts) === 1, message: r.alerts_message, viewable: Number(r.viewable) === 1, epoch: Number(r.alerts_epoch) }));
 }
 
 /** Stores or clears the status board's message id. */

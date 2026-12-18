@@ -279,3 +279,28 @@ test("a forum parent is refused as an alert channel, still watchable, and a stal
   await putChannel(db, { ...operator, json: { channelId: CHANNEL, alerts: false } } as never);
   assert.equal((await brief())?.alerts, false, "the stale flag is switched off");
 });
+
+test("switching off and on between two passes starts afresh: a refusal is forgotten and failing checks are posted again", async () => {
+  const db = await scene(true);
+  const rest = new FakeRest();
+  const w = { current: [check({ id: "runner", state: "fail", brief: "A Task Runner is failing" })] };
+  const svc = service(db, rest, w);
+  rest.failPosts = new RestError(403, "Missing Access", 50001);
+  await svc.sync();
+  rest.failPosts = null;
+  await svc.sync();
+  assert.equal(rest.posts.length, 0, "the refused channel gets nothing");
+
+  // Access is granted and the board toggled before the next pass: no pass sees the channel unflagged.
+  await markAlerts(db, CHANNEL, false);
+  await markAlerts(db, CHANNEL, true);
+  await svc.sync();
+  assert.equal(rest.alerts().length, 1, "the failing check is posted after the refusal is forgotten");
+
+  // The same for a channel that was never refused: its saved states do not hide a failing check.
+  await markAlerts(db, CHANNEL, false);
+  await markAlerts(db, CHANNEL, true);
+  await svc.sync();
+  assert.equal(rest.alerts().length, 2, "the failing check is posted again after a quick off and on");
+  assert.equal(rest.deletes.length, 1, "the old board is deleted");
+});
