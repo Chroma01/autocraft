@@ -560,12 +560,12 @@ test("a car that forms re-checks its members, not every PR waiting in the repo's
   const cars: number[] = [];
   let db: World["db"] | null = null;
   await expectFlat(async (size) => {
-    // Each queued PR is approved, in a repo with a workspace environment, and its final and pre-merge reviews are done at its head
-    // (queuedSetup gives the final ones), so next() holds its merge on the queue, or on the car it joined.
+    // queuedSetup: maintainer approval and a session environment (without one next() holds the members on the workspace layer).
     const w = await queuedSetup(size);
-    for (let n = 1; n <= size; n++) {
+    // Each queued PR's final and pre-merge reviews are done at its head, so next() holds its merge on the queue, or on the car it joined.
+    for (let n = 1; n <= size; n++) for (const scope of ["final", "pre-merge"]) {
       await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
-        VALUES ('app', ?, 'review', 'pre-merge', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, `${n}`.padEnd(40, "a"), T0, T0);
+        VALUES ('app', ?, 'review', ?, 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, scope, `${n}`.padEnd(40, "a"), T0, T0);
     }
     const members = Array.from({ length: k }, (_, i) => ({ number: i + 1, head: `${i + 1}`.padEnd(40, "a"), resolved: false }));
     const [car] = await openBurst(w.db, [{ repo: "app", base: "b".repeat(40), tip: "c".repeat(40), below: null, root: "b".repeat(40), members, state: "open" }], AT, "t");
