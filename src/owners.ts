@@ -280,6 +280,42 @@ export function keyOfWritten(ref: string): string {
   return writtenRepo(owner, name) ?? (owner === null ? `${homeOwner() ?? "(no home owner)"}/${name}` : ref);
 }
 
+/**
+ * How a prompt or message names a repo: a home owner's repo by its current GitHub name, any other owner's as `owner/name`. A repo
+ * without an owner keeps its key, which keyRefOf reads back.
+ */
+export function shownRepo(repo: string): string {
+  const o = knownOwner(repo);
+  if (o === null) return repo;
+  return o.toLowerCase() === homeOwner()?.toLowerCase() ? ghNameOf(repo) : `${o}/${ghNameOf(repo)}`;
+}
+
+/** An item ref as a prompt or message shows it: shownRepo, "#", and the number (or a group's numbers, `12+13`, `12~13`). */
+export const shownRef = (repo: string, rest: number | string): string => `${shownRepo(repo)}#${rest}`;
+
+/** shownRef of a stored ref, `key#rest` (an item id, a pair's or group's ref); text without a "#" as it is. */
+export function shownOf(ref: string): string {
+  const i = ref.lastIndexOf("#");
+  return i > 0 ? shownRef(ref.slice(0, i), ref.slice(i + 1)) : ref;
+}
+
+/**
+ * The stored `key#rest` a written ref names (`owner/name#rest` or bare `name#rest`, writtenRepo's rules), or null: how a model's
+ * answer or a person's ref is read back. A bare name that is the key of a repo without an owner is that key (shownRepo's form).
+ */
+export function keyRefOf(written: string): string | null {
+  const m = /^(?:([A-Za-z0-9-]+)\/)?([A-Za-z0-9._-]+)#([0-9][0-9+~]*)$/.exec(written.trim());
+  if (!m) return null;
+  const repo = writtenRepo(m[1] ?? null, m[2]!) ?? (m[1] === undefined && knownOwner(m[2]!) === null ? m[2]! : null);
+  return repo === null ? null : `${repo}#${m[3]}`;
+}
+
+/**
+ * The key of a repo named either by its key or, as a command names a repo it refused or another owner's, by `owner/name`
+ * (keyOfWritten). A key holds no "/", so the owner is never dropped to match a key by its name alone.
+ */
+export const keyOrWritten = (repo: string): string => (repo.includes("/") ? keyOfWritten(repo) : repo);
+
 /** The tracked repository a command's pull request names (writtenRepo's rules). */
 export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
   const repo = writtenRepo(ref.owner, ref.name);

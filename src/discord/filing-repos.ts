@@ -3,7 +3,7 @@
 // GitHub link. Coverage is read when it is needed (appCovers), never stored. Sync, the pipeline and the bot's search never
 // read this table. The one write such a repo gets is the bot's new issue and its label (guardBotFiling in src/github/guard.ts).
 import { execFile } from "node:child_process";
-import { OWNER } from "../owners.ts";
+import { ghNameOf, homeOwner, OWNER, shownRepo, slugOf, splitSlug } from "../owners.ts";
 import { listRepoOwner, ownerAllowed } from "../github/allowed-owners.ts";
 import { appCoverage, githubIdentity } from "../github/identity.ts";
 import { AppReadError, readEnv } from "../github/read.ts";
@@ -38,6 +38,16 @@ export async function botRepos(db: Db): Promise<BotRepo[]> {
 export async function botRepo(db: Db, name: string): Promise<BotRepo | null> {
   return botRepoOf(await botRepos(db), name) ?? null;
 }
+
+/** The repo's name on GitHub: a tracked repo's current GitHub name (ghNameOf), a filing-only repo's own name. */
+export const botGhName = (r: BotRepo): string => (r.filingOnly ? r.name : ghNameOf(r.name));
+
+/** How the bot names the repo to people and models: a tracked repo as shownRepo; a filing-only one as `owner/name`, or by its name when the home owner owns it. */
+export const botShown = (r: BotRepo): string =>
+  r.filingOnly ? (r.owner.toLowerCase() === homeOwner()?.toLowerCase() ? r.name : `${r.owner}/${r.name}`) : shownRepo(r.name);
+
+/** The repo's `owner/name` on GitHub: slugOf for a tracked repo; a filing-only repo has no `repos` row, and its row names both. */
+export const botSlug = (r: BotRepo): string => (r.filingOnly ? `${r.owner}/${r.name}` : slugOf(r.name));
 
 /** What adding needs to know of a repo on GitHub; null when it does not exist or cannot be read. */
 export type RepoFacts = { owner: string; name: string; private: boolean; hasIssues: boolean; archived: boolean };
@@ -144,9 +154,13 @@ export async function modesOf(filing: FilingRepo[], app: boolean, covers: (owner
   }));
 }
 
-/** Removes a filing-only repo (`owner/name` or the bare name). Returns whether it was on the list. Audited as `discord-filing-remove`. */
+/**
+ * Removes a filing-only repo, `owner/name` or a bare name of the home owner's: owner and name must both match. Returns whether it
+ * was on the list. Audited as `discord-filing-remove`.
+ */
 export async function removeFilingRepo(db: Db, by: string, input: string): Promise<boolean> {
-  return !!await removeFiling(db, by, input.trim().split("/").pop() ?? "");
+  const { owner, name } = splitSlug(input.trim());
+  return owner !== null && !!await removeFiling(db, by, owner, name);
 }
 
 /** The bot's select holds this many repos. */

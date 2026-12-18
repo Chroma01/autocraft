@@ -18,7 +18,7 @@ import { pipelineActor, setPipelineLogin, type Actor, type BotDeps } from "../..
 import { ghOpenPr, pushOwnBranch, type Writer } from "../../github/write.ts";
 import { exec as realExec, fixupDir, Git, type Exec } from "../../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../../mirror.ts";
-import { ghRepo, slugOf } from "../../owners.ts";
+import { ghRepo, shownRef, slugOf } from "../../owners.ts";
 import { reduceItem, type ReduceDeps } from "../../item/reduce.ts";
 import { consumersLines, turnText, upstreamRepinLines } from "./prompt-text.ts";
 import { followUpsOf, plainText, unreadQuestionEnd } from "./report.ts";
@@ -47,7 +47,7 @@ export function implementPrompt(input: SessionInput): string {
   const parts = input.parts.filter((p) => p.state === "planned").map((p) => `${p.n}. ${p.title}${p.detail ? `: ${p.detail}` : ""}`);
   const instruction = input.instruction.trim();
   const given = [...(instruction ? [instruction] : []), ...parts];
-  const text = `Issue: ${itemId(task.item)}
+  const text = `Issue: ${shownRef(task.item.repo, task.item.number)}
 
 Issue title: ${item.title}
 

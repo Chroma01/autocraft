@@ -36,6 +36,7 @@ import { CULPRIT_DIFF_CAP, CULPRIT_DIFFS_CAP, CULPRIT_FILES_CAP, CULPRIT_MAX_SUS
 import { BLOCKING_JEV_SURE, BLOCKING_LABELS, BLOCKING_MEANINGS, BLOCKING_QUESTION, BLOCKING_TEXT_CHARS, NONE_LABEL, SAMPLE_BLOCKING, blockingState, type BlockingAsk } from "../task/review/blocking-ask.ts";
 import { FINDING_CLASSES } from "../task/contract.ts";
 import { FOLLOWUP_DUPE_JEV_NOT, FOLLOWUP_DUPE_JEV_SURE, FOLLOWUP_DUPE_QUESTION, FOLLOWUP_DUPE_TEXT_CHARS, SAMPLE_FOLLOWUP_DUPE, followUpDupeState, type FollowUpDupeAsk } from "../effects/followup-dupe-ask.ts";
+import { shownOf, shownRepo } from "../owners.ts";
 
 /** Jev calls at once unless the `jev_parallel` setting says otherwise (Jev has no accounts, so no slots limit it). */
 export const JEV_PARALLEL_DEFAULT = 4;
@@ -1345,7 +1346,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "referee.sonnet": itemValues,
   "priority.haiku": itemValues,
   "dupes.haiku": (pairs) => ({ pairs: untrustedJson(pairs.map(pairView)) }),
-  "lint.reference.haiku": (texts) => ({ texts: untrustedJson(texts) }),
+  "lint.reference.haiku": (texts) => ({ texts: untrustedJson(texts.map((x) => ({ ...x, ref: shownOf(x.ref) }))) }),
   "postmerge.blocking.haiku": ([a]) => ({ ask: blockingState(a!) }),
   "followup.dupe.haiku": ([a]) => ({ ask: followUpDupeState(a!) }),
   "merge.culprit": ([a]) => ({ cars: culpritState(a!) }),
@@ -1354,15 +1355,15 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "dupes.compare-prs.opus": ([g]) => {
     const { repo_dir, reference, prs, ...rest } = g!;
     return {
-      group: untrustedJson({ ...rest, prs: prs.map((p) => ({ ...p, body: (p.body ?? "").slice(0, GROUP_BODY_LIMIT) })) }),
+      group: untrustedJson({ ...rest, ref: shownOf(rest.ref), prs: prs.map((p) => ({ ...p, body: (p.body ?? "").slice(0, GROUP_BODY_LIMIT) })) }),
       repo_access: repoAccess(repo_dir, "the default branch, to check callers, tests and related code around the changed files", "Judge from the diffs.", true, reference === true),
     };
   },
-  "dupes.compare-issues.sonnet": ([g]) => ({ group: untrustedJson({ ...g!, issues: g!.issues.map((i) => ({ ...i, body: (i.body ?? "").slice(0, GROUP_BODY_LIMIT) })) }) }),
+  "dupes.compare-issues.sonnet": ([g]) => ({ group: untrustedJson({ ...g!, ref: shownOf(g!.ref), issues: g!.issues.map((i) => ({ ...i, body: (i.body ?? "").slice(0, GROUP_BODY_LIMIT) })) }) }),
   "areas.haiku": ([a]) => ({ areas: untrustedJson(a!.areas), items: untrustedJson(a!.items.map(areaItemInput)) }),
   "areas.propose": ([p]) => {
     const { repo_dir, ref: _r, ...rest } = p!;
-    return { repo: untrustedJson(rest), repo_access: repoAccess(repo_dir, "the default branch, to see the app's modules, docs and docs/gaps.md", "You cannot read the repository; judge from the titles.", true) };
+    return { repo: untrustedJson({ ...rest, repo: shownRepo(rest.repo) }), repo_access: repoAccess(repo_dir, "the default branch, to see the app's modules, docs and docs/gaps.md", "You cannot read the repository; judge from the titles.", true) };
   },
   "discord.signal.haiku": ([a]) => ({ ask: signalState(a!) }),
   "discord.junk.haiku": ([a]) => ({ ask: junkState(a!) }),
@@ -1370,9 +1371,9 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "command.read": ([a]) => ({ ask: readState(a!) }),
   "interactive.command-read": ([a]) => ({ ask: readState(a!) }),
   "interactive.ask": ([t]) => ({ task: t!.task }),
-  "discord.issue-questions": ([f]) => ({ form: untrustedJson({ repo: f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }) }) }),
-  "discord.issue-draft": ([f]) => ({ form: untrustedJson({ repo: f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }), answers: f!.answers }) }),
-  "areas.suggest": ([s]) => ({ repo: untrustedJson({ repo: s!.repo, areas: s!.areas, items: s!.items.map((i) => ({ ...i, body: i.body.slice(0, AREA_SUGGEST_BODY) })) }) }),
+  "discord.issue-questions": ([f]) => ({ form: untrustedJson({ repo: f!.shown ?? f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }) }) }),
+  "discord.issue-draft": ([f]) => ({ form: untrustedJson({ repo: f!.shown ?? f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }), answers: f!.answers }) }),
+  "areas.suggest": ([s]) => ({ repo: untrustedJson({ repo: shownRepo(s!.repo), areas: s!.areas, items: s!.items.map((i) => ({ ...i, ref: shownOf(i.ref), body: i.body.slice(0, AREA_SUGGEST_BODY) })) }) }),
   "item.session": (input) => ({ toolchain: TOOLCHAIN_RULES[input[0]?.toolchain ?? "rust"] }),
   "task.review.full": ([t]) => ({ task: t!.task }), "task.review.find": ([t]) => ({ task: t!.task }), "task.review.integrate": ([t]) => ({ task: t!.task }), "task.review.delta": ([t]) => ({ task: t!.task }), "task.review.final": ([t]) => ({ task: t!.task }),
   "task.review.post-merge": ([t]) => ({ task: t!.task }), "task.review.fix-check": ([t]) => ({ task: t!.task }), "task.review.issue": ([t]) => ({ task: t!.task }), "task.investigate": ([t]) => ({ task: t!.task }),
@@ -1386,7 +1387,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   },
   "groom.confirm": ([c]) => {
     const { repo_dir, repo_docs: _d, ...rest } = c!;
-    return { check: untrustedJson(rest), repo_access: repoAccess(repo_dir, "the default branch at its current head", "You cannot read the repository: judge from the diffs, and answer not-done when they do not settle it.") };
+    return { check: untrustedJson({ ...rest, ref: shownOf(rest.ref) }), repo_access: repoAccess(repo_dir, "the default branch at its current head", "You cannot read the repository: judge from the diffs, and answer not-done when they do not settle it.") };
   },
   "eval.groom": ([g]) => {
     const { repo_dir, repo_docs: _d, ...rest } = g!;
@@ -1492,8 +1493,8 @@ export const joinParts = (p: { system: string | null; stdin: string }): string =
 
 /** The request body of lint.reference.jev: the registered request with the text as its state. */
 export const renderReferenceJev = (text: string, ref: string): string => JSON.stringify({ ...jevRequestOf("lint.reference.jev"), state: JSON.stringify({ project: projectOfRef(ref), text }) });
-/** The project a reference lint's ref (`repo#number`, the repo with or without its owner) names: the repo's own name. */
-const projectOfRef = (ref: string): string => ref.split("#")[0]!.split("/").at(-1)!;
+/** The project a reference lint's ref (`repo#number`, the repo with or without its owner) names: the repo's own name on GitHub. */
+const projectOfRef = (ref: string): string => shownRepo(ref.slice(0, ref.lastIndexOf("#"))).split("/").at(-1)!;
 
 /** The exact request body sent on stdin to `jev ask`: one line of JSON. */
 export function renderJev(id: JevPromptId, input: Item | DupeAsk): string {

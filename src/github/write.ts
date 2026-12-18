@@ -1353,11 +1353,11 @@ export async function createBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o:
   let r: ExecResult;
   let found: string | undefined;
   try {
-    r = await recorded(w, idOf(w, g), "discord-issue-bot", o.repo, {}, () => asBot(w, g, exec, ["issue", "create", "--repo", `${g.owner}/${g.repo}`, "--title", title, "--body-file", "-"], body),
+    r = await recorded(w, idOf(w, g), "discord-issue-bot", o.repo, {}, () => asBot(w, g, exec, ["issue", "create", "--repo", `${g.owner}/${g.ghName}`, "--title", title, "--body-file", "-"], body),
       (x) => { const m = x.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/); return m ? { url: m[0], number: Number(m[1]) } : {}; },
       (x) => (x.code === 0 && /https:\/\/github\.com\/\S+\/issues\/\d+/.test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
       { key: onceKey(o.repo, title, body), replay: ghReplay, find: async (since, taken) => {
-        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
+        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: g.ghName, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
         if (made) found = since;
         return made;
       } }, g.owner);
@@ -1375,7 +1375,7 @@ export async function labelBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o: 
   try {
     covers(g, o.repo);
     const r = await recorded(w, idOf(w, g), "discord-issue-label", refOf(o.repo, o.number), { label: o.label },
-      () => asBot(w, g, exec, ["issue", "edit", String(o.number), "--repo", `${g.owner}/${g.repo}`, "--add-label", o.label]), undefined, (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`), undefined, g.owner);
+      () => asBot(w, g, exec, ["issue", "edit", String(o.number), "--repo", `${g.owner}/${g.ghName}`, "--add-label", o.label]), undefined, (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`), undefined, g.owner);
     return r.code === 0;
   } catch {
     return false;

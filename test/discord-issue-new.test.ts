@@ -386,7 +386,7 @@ describe("search and filing flow", () => {
     assert.doesNotMatch(covered.content!, /cannot file/);
     await send(3, "u52", { custom_id: rows(covered).find((x) => x.label === "Submit for me")!.custom_id! }, "c1", ix3);
     assert.equal(pressed.length, 1, "once covered, the press files");
-    await removeFilingRepo(db, "op", "sketchpad");
+    await removeFilingRepo(db, "op", "example-studio/sketchpad");
   });
 });
 

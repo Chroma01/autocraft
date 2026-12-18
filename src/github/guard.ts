@@ -6,7 +6,7 @@ import { refreshChecks } from "./pr-checks.ts";
 import { isRateLimited } from "./unsent.ts";
 import { loadRepoGuards, loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
-import { botRepo } from "../discord/filing-repos.ts";
+import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
@@ -58,8 +58,11 @@ export type Guarded<K extends ActionKind = ActionKind> = { readonly [guarded]: t
 export type GuardedItem = { readonly [guarded]: true; readonly scope: "item"; readonly action: Want; readonly repo: string; readonly number: number; readonly as: Identity };
 /** A repo-level write (a label set, a fork, an issue, a batch branch): the repo's switch and the global switch held. Only `guardRepo` makes one. */
 export type GuardedRepo = { readonly [guarded]: true; readonly scope: "repo"; readonly need: RepoNeed; readonly repo: string; readonly as: Identity };
-/** "Submit for me" on Discord: one new issue, and its label, in `owner/repo` as the GitHub App. Only guardBotFiling makes one. */
-export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly as: "app" };
+/**
+ * "Submit for me" on Discord: one new issue, and its label, in `owner/ghName` on GitHub as the GitHub App. `repo` is the name the bot
+ * offers it by (a tracked repo's key, a filing-only repo's name). Only guardBotFiling makes one.
+ */
+export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly ghName: string; readonly as: "app" };
 /** What an item or repo write accepts. A PR grant is left out, so a merge or CI grant must not type-check there. */
 export type Grant = GuardedItem | GuardedRepo;
 export type Refused = { refused: string; code?: string };
@@ -123,7 +126,7 @@ export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, lo
  */
 export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFiling | Refused> {
   const r = await botRepo(db, repo);
-  return r ? ({ scope: "filing", owner: r.owner, repo: r.name, as: "app" } as unknown as GuardedFiling) : { refused: `${repo}: not open for filing from Discord` };
+  return r ? ({ scope: "filing", owner: r.owner, repo: r.name, ghName: botGhName(r), as: "app" } as unknown as GuardedFiling) : { refused: `${repo}: not open for filing from Discord` };
 }
 
 /** The item core's merge queue row of a PR: the head next() queued it at and who approved it (src/item/contract.ts runsAs). */

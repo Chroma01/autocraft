@@ -22,6 +22,7 @@ import { loadTrackedRepos } from "../../data/control/index.ts";
 import { repoGuidance } from "../../prompts/index.ts";
 import { ensurePrompts } from "../../data/prompts/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
+import { shownRef } from "../../owners.ts";
 
 export type { KindContext } from "../contract.ts";
 
@@ -52,7 +53,7 @@ export async function bugInvestigation(db: Db, task: Task): Promise<string | nul
   const issue = await issueOfPr(db, task.item);
   if (!issue) return null;
   const found = latestInvestigation(await tasksOf(db, issue, { limit: 500 }));
-  return found ? [`From the investigation of ${issue.repo}#${issue.number} (task ${found.taskId}):`, ...investigationLines(found.investigation)].join("\n") : null;
+  return found ? [`From the investigation of ${shownRef(issue.repo, issue.number)} (task ${found.taskId}):`, ...investigationLines(found.investigation)].join("\n") : null;
 }
 
 /**

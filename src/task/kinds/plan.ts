@@ -4,7 +4,7 @@
 // item's current plan (TaskTrigger.plan), which reaches its session through `planContext`: as the maintainers' instruction when
 // a maintainer approved it by answering its question, else as AutoCraft's own plan, which the issue text may have shaped.
 import type { Db } from "../../db/index.ts";
-import { AUTO_RULE, itemId, type Question } from "../../item/contract.ts";
+import { AUTO_RULE, type Question } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { expandAnswer } from "../../commands/apply.ts";
 import { questionsOf } from "../../data/item/index.ts";
@@ -14,6 +14,7 @@ import { currentPlan, planLines, planOf, planRevisions, type PlanRevision } from
 import { consumersLines, turnText } from "./prompt-text.ts";
 import { followUpsOf, unreadQuestionEnd } from "./report.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
+import { shownRef } from "../../owners.ts";
 
 const section = (title: string, lines: string[]): string => (lines.length ? `${title}\n${lines.join("\n")}\n\n` : "");
 
@@ -37,7 +38,7 @@ export function planPrompt(input: SessionInput): string {
   const instruction = input.instruction.trim();
   // With a current plan, the instruction is the maintainer's change to it; without one it is an instruction like the others.
   const given = [...(instruction && !current ? [instruction] : []), ...parts];
-  const text = `Issue: ${itemId(task.item)}
+  const text = `Issue: ${shownRef(task.item.repo, task.item.number)}
 
 Issue title: ${item.title}
 
