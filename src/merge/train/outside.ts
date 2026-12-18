@@ -29,7 +29,7 @@ import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
-import { OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
+import { OUTSIDE_HISTORY_MAX, OUTSIDE_HISTORY_MS, OUTSIDE_HOLD_CI_FACTOR, OUTSIDE_HOLD_MAX_MS, OUTSIDE_HOLD_MIN_GAPS, OUTSIDE_QUIET_GAPS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
@@ -38,7 +38,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
-import type { OutsideSeen, OutsideState } from "../../data/merge/index.ts";
+import type { OutsidePush, OutsideSeen, OutsideState } from "../../data/merge/index.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -67,13 +67,50 @@ export async function isOutsidePush(ctx: PassCtx, train: Train, mainHead: string
  * head has not moved for OUTSIDE_SETTLE_MS, or OUTSIDE_SETTLE_MAX_MS after the first push of the series. `seen` is the series to
  * store: the pass keeps it until the rebuild recorded the head or the branch is back at the accepted head, so a rebuild that could
  * not run is tried again with no new wait, and the series' bound holds across failed rebuilds and new heads.
+ *
+ * While the default branch moves faster than its CI (`ciMs`, C): the median gap between its recent outside pushes (`history`, see
+ * withOutsidePush) is shorter than C. Then the quiet time is OUTSIDE_QUIET_GAPS times that gap, clamped to [OUTSIDE_SETTLE_MS, C],
+ * and the bound OUTSIDE_HOLD_CI_FACTOR times C, clamped to [OUTSIDE_SETTLE_MAX_MS, OUTSIDE_HOLD_MAX_MS]. Otherwise, or with no
+ * history, the settle times above. `fast` is that median gap while the hold is adaptive, else null. `ciMs` 0 (not known) never adapts.
  */
-export function outsideSettle(seen: OutsideSeen | null, head: string, now: Date): { until: string | null; seen: OutsideSeen } {
+export function outsideSettle(seen: OutsideSeen | null, head: string, now: Date, ciMs = 0, history: readonly OutsidePush[] = []): { until: string | null; seen: OutsideSeen; fast: number | null } {
   const t = now.getTime();
   // A new head starts its quiet time; the series keeps its first push until the pass ends it.
   const cur: OutsideSeen = seen && seen.head === head ? seen : { head, at: now.toISOString(), first: seen?.first ?? now.toISOString() };
-  const until = Math.min(Date.parse(cur.at) + OUTSIDE_SETTLE_MS, Date.parse(cur.first) + OUTSIDE_SETTLE_MAX_MS);
-  return { until: t < until ? new Date(until).toISOString() : null, seen: cur };
+  const gap = medianGapOf(history, now);
+  const fast = gap !== null && gap < ciMs ? gap : null;
+  const quiet = fast === null ? OUTSIDE_SETTLE_MS : Math.max(OUTSIDE_SETTLE_MS, Math.min(OUTSIDE_QUIET_GAPS * fast, ciMs));
+  const bound = fast === null ? OUTSIDE_SETTLE_MAX_MS : Math.max(OUTSIDE_SETTLE_MAX_MS, Math.min(OUTSIDE_HOLD_CI_FACTOR * ciMs, OUTSIDE_HOLD_MAX_MS));
+  const until = Math.min(Date.parse(cur.at) + quiet, Date.parse(cur.first) + bound);
+  // Once a pass could try the rebuild on this head, a failed attempt is tried again with no new wait; a new head waits its own
+  // quiet time, within the series' bound.
+  if (cur.ready) return { until: null, seen: cur, fast };
+  if (t >= until) return { until: null, seen: { ...cur, ready: true }, fast };
+  return { until: new Date(until).toISOString(), seen: cur, fast };
+}
+
+/**
+ * The median gap in ms between successive outside pushes first seen within OUTSIDE_HISTORY_MS before `now`, or null with fewer than
+ * OUTSIDE_HOLD_MIN_GAPS gaps. Pure.
+ */
+export function medianGapOf(history: readonly OutsidePush[], now: Date): number | null {
+  const from = now.getTime() - OUTSIDE_HISTORY_MS;
+  const at = history.map((p) => Date.parse(p.at)).filter((t) => t >= from).sort((a, b) => a - b);
+  const gaps = at.slice(1).map((t, i) => t - at[i]!).sort((a, b) => a - b);
+  if (gaps.length < OUTSIDE_HOLD_MIN_GAPS) return null;
+  const mid = gaps.length >> 1;
+  return gaps.length % 2 ? gaps[mid]! : (gaps[mid - 1]! + gaps[mid]!) / 2;
+}
+
+/**
+ * The outside pushes with `head` first seen at `now` added: the same list (by reference) when `head` is in it already, else the
+ * list without the pushes older than OUTSIDE_HISTORY_MS, with `head` last and at most OUTSIDE_HISTORY_MAX kept. Kept across series
+ * and accepted heads (saveMainMark does not clear it), so a new series after a rebuild still knows how fast the branch moves.
+ */
+export function withOutsidePush(history: readonly OutsidePush[], head: string, now: Date): readonly OutsidePush[] {
+  if (history.some((p) => p.head === head)) return history;
+  const from = now.getTime() - OUTSIDE_HISTORY_MS;
+  return [...history.filter((p) => Date.parse(p.at) >= from), { head, at: now.toISOString() }].slice(-OUTSIDE_HISTORY_MAX);
 }
 
 /**
