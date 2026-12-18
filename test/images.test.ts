@@ -10,6 +10,8 @@ import { SESSION_COOKIE, startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "../src/db/open.ts";
+import { ensureRepo } from "../src/data/mirror/index.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "images-test-"));
@@ -45,6 +47,8 @@ let cookie = "";
 
 before(async () => {
   await addLogin(db, "cli", "viewer1", "viewer", null);
+  for (const r of [{ name: "photocraft", owner: "storytold" }, { name: "lathe", owner: "UCSLabs" }]) await ensureRepo(db, r);
+  await reloadRepoOwners(db);
   const config = loadConfig({
     AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: join(dir, "dash.db"), AUTOCRAFT_DEV_PERMS: permsFile,
     AUTOCRAFT_IMG_CACHE: "",
@@ -144,6 +148,12 @@ describe("GET /img", () => {
     const fake = "https://raw.githubusercontent.com/storytold/photocraft/main/fake.png";
     upstream.set(fake, { body: "<html>not a png</html>" });
     assert.equal((await img(fake)).status, 415);
+  });
+
+  test("raw files are served for every owner a known repo has, in any case", async () => {
+    const other = "https://raw.githubusercontent.com/ucslabs/lathe/main/shot.png";
+    upstream.set(other, {});
+    assert.equal((await img(other)).status, 200);
   });
 
   test("an image over the size cap is refused", async () => {
