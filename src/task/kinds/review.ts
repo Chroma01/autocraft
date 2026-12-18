@@ -14,7 +14,7 @@ import { RECOMMENDED } from "./report.ts";
 import { t, tk } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, outsideCode, stripLinks } from "../review/post-format.ts";
-import { codeParts, dropMentions, unambiguous } from "../review/public-text.ts";
+import { codeParts, unambiguous } from "../review/public-text.ts";
 import { splitDiff } from "../review/diff.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
@@ -461,7 +461,7 @@ type Layout = { body: string; comments: PrReview["comments"] };
  * (`**<n>. <severity> · <class>** <title>`) with its place, explanation, fix and suggested change; what the reviewer checked,
  * folded; the reviewed head; and the recommendation, always last. With `hunks` (a pull request's diff), a finding a hunk holds
  * becomes an inline comment on its line and the body keeps its heading and a pointer to it. Model text is cleaned (cleanBlock),
- * and a suggested change whose code holds a mention is left out, as removing the mention would change the code. The body's
+ * and a suggested change the cleaning would change (a mention in its code) is left out, as the change applied would differ. The body's
  * parts around the folded block, the folded text and each inline comment are cleaned once more as a whole, so no text of one
  * field reaches into the next: the recommendation stays the last line and the folded block stays closed.
  */
@@ -481,7 +481,8 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
     const file = f.file?.replace(/`/g, "");
     const where = file ? `\`${file}${f.line ? `:${f.line}` : ""}\`` : "";
     const fix = f.fix ? block(f.fix) : "";
-    const s = f.suggestion && dropMentions(f.suggestion.code) === f.suggestion.code ? f.suggestion : undefined;
+    // A suggested change goes out only as the cleaning leaves it: one it would change (a mention, a NUL, a lone carriage return) is left out.
+    const s = f.suggestion && whole([fenced("suggestion", f.suggestion.code)]) === fenced("suggestion", f.suggestion.code) ? f.suggestion : undefined;
     const lines = s ? (s.start === s.end ? t("line {n}", { n: s.start }) : t("lines {from} to {to}", { from: s.start, to: s.end })) : "";
     const anchor = hunks && file ? anchorOf(f, s, hunks) : null;
     const text = (inline: boolean): string[] => [

@@ -282,4 +282,13 @@ test("a review over GitHub's comment limit is posted in several comments that to
   const fenced = commentPieces(`intro\n${code}\noutro`, 200);
   assert.ok(fenced.length > 1);
   for (const p of fenced) assert.ok(p.length <= 200 && (p.match(/^```/gm) ?? []).length % 2 === 0, "each piece opens and closes its code block");
+  const folded = commentPieces(`intro\n\n<details><summary>Checked</summary>\n\n${code}\n\n</details>\n\nRecommendation: merge.`, 200);
+  assert.ok(folded.length > 2);
+  for (const p of folded) {
+    assert.ok(p.length <= 200 && (p.match(/^```/gm) ?? []).length % 2 === 0, "each piece opens and closes its code block");
+    assert.equal((p.match(/^<details>/gm) ?? []).length, (p.match(/^<\/details>$/gm) ?? []).length, `each piece closes the folded block it opens: ${JSON.stringify(p)}`);
+  }
+  // A long line cut inside a code span closes the span in one piece and reopens it in the next, so its text stays code.
+  const spanned = commentPieces(`see ${"a ".repeat(40)}\`\`${" x@y.example".repeat(30)}\`\` done`, 120);
+  assert.ok(spanned.length > 2 && spanned.every((p) => p.length <= 120 && (p.match(/``/g) ?? []).length % 2 === 0), JSON.stringify(spanned));
 });

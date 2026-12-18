@@ -164,7 +164,7 @@ export function settle(s: string, f: (t: string) => string): string {
 const MENTION = /(^|[^A-Za-z0-9])@(?=[A-Za-z0-9_])/g;
 const TAG = /<\/?[A-Za-z][^>]*>/g;
 
-/** No `@login` or `@org/team` (nobody gets pinged), also in code: a mention pings once the text is quoted or edited. An e-mail-like `a@b` stays. */
+/** No `@login` or `@org/team` (nobody gets pinged), also in code: a mention pings once the text is quoted or edited. A word before the `@` keeps it (stripLinks removes addresses). */
 export const dropMentions = (s: string): string => s.replace(MENTION, "$1");
 
 /** No raw HTML tags outside code, and no mentions anywhere, to a fixed point. */

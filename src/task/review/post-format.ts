@@ -34,12 +34,15 @@ export function cleanLine(s: string | null | undefined, max?: number): string {
 
 const SAME_OWNER_HOSTS = new Set(["github.com", "www.github.com"]);
 
-/** The link as it is posted when it is one the text may keep: https or http to github.com under `owner`, written by the URL parser. */
+/**
+ * The link as it is posted when it is one the text may keep: https or http to github.com under `owner`, with no user name or
+ * password before the host, written by the URL parser.
+ */
 function keptLink(url: string, owner: string | undefined): string | null {
   if (!owner) return null;
   try {
     const u = new URL(url);
-    const ok = (u.protocol === "https:" || u.protocol === "http:") && SAME_OWNER_HOSTS.has(u.hostname.toLowerCase())
+    const ok = (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password && SAME_OWNER_HOSTS.has(u.hostname.toLowerCase())
       && u.pathname.split("/")[1]?.toLowerCase() === owner.toLowerCase();
     return ok && !/[`\\[\]<>]/.test(u.href) ? u.href : null;
   } catch {
@@ -48,13 +51,26 @@ function keptLink(url: string, owner: string | undefined): string | null {
 }
 
 /**
+ * `t` without the `@` references GitHub links: a commit in another account's repository or fork ("owner/repo@<sha>",
+ * "user@<sha>") reads "commit <sha>", unless that account is `owner`; an address ("a@b.example", with or without "mailto:" or
+ * "xmpp:") reads "(address removed)".
+ */
+export function dropAddresses(t: string, owner?: string): string {
+  return t
+    .replace(/(?<![\w.\/-])([\w.-]+)(\/[\w.-]+)?@([0-9a-f]{7,40})(?![\w-])/gi, (ref: string, who: string, _repo: string | undefined, sha: string) =>
+      (owner && who.toLowerCase() === owner.toLowerCase() ? ref : `commit ${sha}`))
+    // GitHub's address autolinks: a name of letters, digits and . + - _, then @ and a dotted domain, with or without mailto: or xmpp:.
+    .replace(/(?:mailto:|xmpp:)?[A-Za-z0-9.+_-]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+(?:\/[A-Za-z0-9@.]*)?/gi, "(address removed)");
+}
+
+/**
  * Review text without links, except links to github.com under `owner`. A markdown link elsewhere becomes its text; a bare
  * URL elsewhere becomes "(link removed)"; an issue or PR reference ("#12", "GH-12", "owner/repo#12"), which would link or
- * notify another thread, reads "issue 12". Code keeps its text (colours, anchors). What is left of the link syntax is
- * escaped (see scrubMarkdown).
+ * notify another thread, reads "issue 12"; commits of other accounts and addresses go (dropAddresses). Code keeps its text
+ * (colours, anchors). What is left of the link syntax is escaped (see scrubMarkdown).
  */
 export function stripLinks(s: string, owner?: string, o?: ScrubOptions): string {
-  return scrubMarkdown(s, (t, keep) => t
+  return scrubMarkdown(s, (t, keep) => dropAddresses(t
     .replace(/(^|\n)[ \t>]*\[[^\]]*\]:[^\n]*/g, "$1")
     .replace(/!?\[([^[\]]*)\]\[[^\]]*\]/g, "$1")
     .replace(/!?\[([^[\]]*)\]\(\s*<?([^\s)>]*)>?[^)]*\)/g, (_all, text: string, url: string) => {
@@ -67,5 +83,5 @@ export function stripLinks(s: string, owner?: string, o?: ScrubOptions): string 
       return href ? `${keep(href)}${tail}` : `(link removed)${tail}`;
     })
     .replace(/(?<![A-Za-z0-9])GH-(\d{1,7})(?![A-Za-z0-9])/gi, "issue $1")
-    .replace(/(?<![A-Za-z0-9/&])(?:[\w.-]+\/[\w.-]+)?#(\d{1,7})(?![A-Za-z0-9])/g, "issue $1"), o);
+    .replace(/(?<![A-Za-z0-9/&])(?:[\w.-]+\/[\w.-]+)?#(\d{1,7})(?![A-Za-z0-9])/g, "issue $1"), owner), o);
 }

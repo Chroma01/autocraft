@@ -32,19 +32,22 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
     '- ```\n<a href="https://evil.example/x">click</a> https://evil.example/y\n```', '> ```\n<img src="https://evil.example/t.png">\n```',
     '1. Fix:\n\n   ```\n   good\n  <a href="https://evil.example/z">x</a>\n   ```', "`a\n- <img src=//evil.example/q>\n`",
     "| a | b |\n| --- | --- |\n| `x | <img src=//evil.example/c> | y` |", "line\r`a\r- <img src=//evil.example/r>\r`",
+    // Addresses GitHub links, commits of another account, a link with a user name before github.com.
+    "write someone@evil.example or mailto:x@y.example or xmpp:x@y.example/home", "see evil/repo@abcdef1234567 and lee@abcdef1234567",
+    "[the fix](https://evil.example@github.com/acme/app) or https://u:p@github.com/acme/app",
   ];
   for (const t of nasty) {
     const outs = { review: review(t), issue: issueBody({ number: 1, body: t, file: null, line: null }).replace("Follow-up to #1.", "") };
     for (const [where, out] of Object.entries(outs)) {
-      assert.doesNotMatch(out, /(^|[^A-Za-z0-9])@[A-Za-z0-9_]/, `${where}: mention in ${JSON.stringify(out)}`);
+      assert.doesNotMatch(out, /@|mailto:|xmpp:/, `${where}: mention, address or commit of another account in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /<\/?[A-Za-z]/, `${where}: tag in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /(?<!\\)\[[^\]]*(?<!\\)\][([:]/, `${where}: link syntax in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /&(#\d+|colon);/, `${where}: character reference in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /#\d/, `${where}: issue reference in ${JSON.stringify(out)}`);
     }
   }
-  // Legitimate text stays readable: code keeps its brackets, a link under the repo's owner and an e-mail-like word stay.
-  assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3), ask a@b.example"), /^`Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\), ask a@b\.example$/m);
+  // Legitimate text stays readable: code keeps its brackets, a link and a commit under the repo's owner stay.
+  assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3) and acme/app@abcdef1, ask a@b.example"), /^`Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\) and acme\/app@abcdef1, ask \(address removed\)$/m);
 
   // No field reaches into the next, beside a field that leaves a fence open: the folded block stays closed and the
   // recommendation stays the last line, outside code.
