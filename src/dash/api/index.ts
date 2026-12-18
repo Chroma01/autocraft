@@ -301,6 +301,10 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/:repo/guidance", prompts.saveGuidance),
     post("/api/repos/:repo/guidance/check", prompts.checkGuidance),
     post("/api/repos/:repo/guidance/rollback", prompts.rollbackGuidance),
+    get("/api/repos/:repo/review-instructions", prompts.reviewInstructions),
+    post("/api/repos/:repo/review-instructions", prompts.saveReviewInstructions),
+    post("/api/repos/:repo/review-instructions/check", prompts.checkReviewInstructions),
+    post("/api/repos/:repo/review-instructions/rollback", prompts.rollbackReviewInstructions),
     // A run's whole live transcript (up to LIVE_RUN_MAX) spends the expensive-GET budget; a read on from a cursor does not.
     heavy(get("/api/agents/:id/transcript", agents.runTranscript), (q) => !Number(q.get("after"))),
     // A transcript is read from the store and inflated (up to RAW_MAX): each read spends the expensive-GET budget.
