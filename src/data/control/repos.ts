@@ -98,19 +98,24 @@ export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean;
     for (const n of names) if (!NAME.test(n) || !review.has(n)) throw new RepoSwitchError(`${n} is not tracked`);
     const at = new Date().toISOString();
     const audits: { repo: string; switch: AutoSwitch; on: boolean }[] = [];
-    const flip = async (repo: string, s: AutoSwitch, on: boolean): Promise<boolean> => {
+    const flip = async (repos: string[], s: AutoSwitch, on: boolean): Promise<string[]> => {
       const c = COLUMNS[s], v = on ? 1 : 0;
       // Fix and Merge go on only in the same statement that sees Review on, so a Review off in between leaves them off.
-      const hit = await q.all(q.k.updateTable("main.tracked_repos").set({ [c.on]: v, [c.by]: by, [c.at]: at } as Record<string, unknown> as never)
-        .where("name", "=", repo).where(c.on, "<>", v).$if(on && s !== "review", (b) => b.where("pipeline", "=", 1)).returning("name"));
-      if (hit.length) audits.push({ repo, switch: s, on });
-      return hit.length > 0;
+      const hit = (await q.all(q.k.updateTable("main.tracked_repos").set({ [c.on]: v, [c.by]: by, [c.at]: at } as Record<string, unknown> as never)
+        .where(kx.inList(db, "name", repos)).where(c.on, "<>", v).$if(on && s !== "review", (b) => b.where("pipeline", "=", 1)).returning("name"))).map((x) => x.name);
+      for (const repo of hit) audits.push({ repo, switch: s, on });
+      return hit;
     };
-    for (const x of rows) {
-      const s = x.switch ?? "review";
-      if (s !== "review" && x.on && !review.get(x.repo)) throw new RepoSwitchError(`Review is off for ${x.repo}: switch it on before ${s === "fix" ? "Fix" : "Merge"}`, 409);
-      if (await flip(x.repo, s, x.on) && s === "review") review.set(x.repo, x.on);
-      if (s === "review" && !x.on) for (const d of ["fix", "merge"] as const) await flip(x.repo, d, false);
+    // Rows in order, each run of rows with the same switch and state in one statement, so a long list costs no more statements.
+    for (let i = 0; i < rows.length;) {
+      const s = rows[i]!.switch ?? "review", on = rows[i]!.on;
+      const run: string[] = [];
+      for (; i < rows.length && (rows[i]!.switch ?? "review") === s && rows[i]!.on === on; i++) if (!run.includes(rows[i]!.repo)) run.push(rows[i]!.repo);
+      const blocked = s !== "review" && on ? run.find((r) => !review.get(r)) : undefined;
+      if (blocked) throw new RepoSwitchError(`Review is off for ${blocked}: switch it on before ${s === "fix" ? "Fix" : "Merge"}`, 409);
+      const hit = await flip(run, s, on);
+      if (s === "review") for (const r of hit) review.set(r, on);
+      if (s === "review" && !on) for (const d of ["fix", "merge"] as const) await flip(run, d, false);
     }
     if (audits.length) await addAudit(db, audits.map((a) => ({ login: by, action: "repo-pipeline", target: a.repo, at, details: { switch: a.switch, on: a.on } })));
     return { changed: names.filter((n) => audits.some((a) => a.repo === n)) };
