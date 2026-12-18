@@ -10,6 +10,7 @@ import { loadOwners, ownerOf, resetOwners, trackedDep, UnknownOwnerError } from 
 import { parseItemRef } from "../src/dash/api/item-ref.ts";
 import { isTracked, trackedOwners } from "../src/repos.ts";
 import { GithubError, runSync } from "../src/mirror.ts";
+import { handleDelivery, signatureOf } from "../src/github/webhooks.ts";
 import { RepoError, setHomeOwner, trackRepo, trackRepoChecked } from "../src/repos.ts";
 import { G } from "./guarded.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -115,6 +116,59 @@ test("tracking a repo gives up when GitHub does not answer in time and tracks no
   await assert.rejects(trackRepoChecked(db, "t", "example-org/slowpoke", never, undefined, 50), (e) => e instanceof RepoError && /try again/i.test(e.message));
   assert.ok(Date.now() - started < 5_000);
   assert.equal(await isTracked(db, "slowpoke"), false);
+});
+
+test("a renamed or transferred repo keeps its key and items; a duplicate row is removed, or kept and recorded when both keys have data", async () => {
+  resetOwners();
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "owners-")), "o.db"));
+  await db.run(db.k.deleteFrom("tracked_repos"));
+  await setHomeOwner(db, "t", "fixture-home");
+  for (const name of ["alpha", "beta"]) await db.run(db.k.insertInto("tracked_repos").values({ name, added_by: "t", added_at: "x", pipeline: 1 }));
+  // Each repo was renamed on GitHub, and a listing added its new name as a repo of its own; beta-two was tracked once.
+  await putRepos(db, [
+    { name: "alpha", owner: "fixture-home", github_id: 11 }, { name: "alpha-two", owner: "fixture-home" },
+    { name: "beta", owner: "fixture-home", github_id: 22 }, { name: "beta-two", owner: "fixture-home" },
+  ]);
+  await db.run(db.k.insertInto("ever_tracked_repos").values({ name: "beta-two" }));
+  await db.run(db.k.insertInto("items").values({ repo: "alpha", number: 3, kind: "issue", state: "OPEN", title: "t", created_at: "2026-01-01T00:00:00Z" }));
+  const renamed: Record<string, string> = { alpha: "alpha-two", beta: "beta-two" };
+  const ids: Record<string, number> = { "alpha-two": 11, "beta-two": 22 };
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const client = {
+    spent: 0, remaining: 4000 as number | null,
+    async query(q: string, v: Record<string, unknown>) {
+      if (q.includes("isArchived")) {
+        const name = renamed[String(v.name)] ?? String(v.name);
+        if (v.owner !== "fixture-home" || !ids[name]) return { repository: null };
+        return { repository: { name, databaseId: ids[name], owner: { login: "fixture-home" }, visibility: "PUBLIC", isArchived: false, defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 1 } } };
+      }
+      if (v.states !== undefined) return { repository: { issues: conn([]), pullRequests: conn([]) } };
+      return {};
+    },
+  };
+  for (const at of ["2026-11-02T10:05:00Z", "2026-11-02T10:06:00Z"]) await runSync(db, client, { ...opts, only: ["alpha", "beta"] }, new Date(at));
+
+  const rows = new Map((await db.all(db.k.selectFrom("repos").select(["name", "github_id", "gh_name"]))).map((r) => [r.name, r]));
+  assert.deepEqual([...rows.keys()].sort(), ["alpha", "beta", "beta-two"], "the untracked duplicate is removed; both keys with data stay");
+  assert.equal(rows.get("alpha")!.gh_name, "alpha-two");
+  assert.equal(Number(rows.get("alpha")!.github_id), 11);
+  assert.ok(await db.get(db.k.selectFrom("items").select("number").where("repo", "=", "alpha").where("number", "=", 3)), "the item stays under its key");
+  assert.equal(Number(rows.get("beta")!.github_id), 22, "the id stays on the tracked key");
+  assert.equal(rows.get("beta-two")!.github_id, null);
+  const audits = async (action: string) => await db.all(db.k.selectFrom("audit").select(["target", "details"]).where("action", "=", action));
+  assert.deepEqual((await audits("repo-duplicate")).map((r) => r.target), ["beta:beta-two"], "the pair is recorded once");
+  assert.deepEqual((await audits("repo-renamed")).map((r) => r.target).sort(), ["alpha", "beta"]);
+
+  // A transfer delivery moves the row to the new owner at once.
+  const raw = Buffer.from(JSON.stringify({
+    action: "transferred", repository: { id: 11, name: "alpha-two", full_name: "fixture-other/alpha-two", owner: { login: "fixture-other" } },
+    changes: { owner: { from: { organization: { login: "fixture-home" } } } },
+  }));
+  const secret = "s".repeat(32);
+  await handleDelivery(db, secret, { event: "repository", signature: signatureOf(secret, raw) }, raw, (a, b) => a === b);
+  assert.equal(ownerOf("alpha"), "fixture-other");
+  assert.equal((await db.get(db.k.selectFrom("repos").select("gh_name").where("name", "=", "alpha")))?.gh_name, "alpha-two");
+  assert.equal((await audits("repo-renamed")).length, 3);
 });
 
 test("sync --repo reads the metadata and items of the named repos only", async () => {

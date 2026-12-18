@@ -3,7 +3,7 @@
 // lets the sync poll only as a backstop (src/mirror.ts pollReason). A push or completed check suite on a default branch makes the
 // default-branch CI poll due, and a push there wakes the repo's merge pass. A new comment addressed to the app with a command (src/github/commands.ts) also
 // queues that command, with the commenter and the comment's id. An installation delivery is checked against the allowed
-// owners (src/github/allowed-owners.ts). Nothing else in the payload is stored, and none of it reaches a prompt.
+// owners (src/github/allowed-owners.ts). A `repository` rename or transfer updates the repo's row by its GitHub id at once. Nothing else in the payload is stored, and none of it reaches a prompt.
 import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
@@ -12,8 +12,9 @@ import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
 import { noteUnits } from "../db/path-meter.ts";
 import { knownOwner, ownedBy, ownerOf, resolveRepo } from "../owners.ts";
+import { reloadRepoOwners } from "../repos.ts";
 import type { Db } from "../db/index.ts";
-import { listItems, loadStoredComment, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
+import { listItems, loadStoredComment, moveRepos, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { activeBatchRepos, clearRunDenials, wakeMergeLane } from "../data/merge/index.ts";
 import { mergeQueueRepos } from "../data/item/index.ts";
@@ -203,7 +204,41 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
     void permissionsChanged(db, event, payload).catch((e: unknown) => console.log(`webhook ${event}: CI run approvals: ${String((e as Error)?.message ?? e).slice(0, 200)}`));
     return { status: 202, queued: 0 };
   }
+  if (event === "repository") {
+    try {
+      await repositoryMoved(db, payload);
+    } catch (e) {
+      if (isFenced(e)) throw e;
+      console.log(`webhook repository: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
+    return { status: 202, queued: 0 };
+  }
   return { status: 202, queued: await queueDelivery(db, event, payload, new Date(), appSlug) };
+}
+
+/**
+ * A `repository` delivery: a rename or transfer updates the repo's row at once, found by its GitHub id, else by the owner and name
+ * it had before, with the sync's rules (moveRepos). The key stays. Returns the key of the row that holds the repo, or null when no
+ * row is it or the delivery is another action.
+ */
+export async function repositoryMoved(db: Db, payload: unknown): Promise<string | null> {
+  const p = obj(payload);
+  if (p.action !== "renamed" && p.action !== "transferred") return null;
+  const repository = obj(p.repository);
+  const id = num(repository.id);
+  const name = repository.name;
+  const owner = obj(repository.owner).login;
+  if (id === null || typeof name !== "string" || !name || typeof owner !== "string" || !owner) return null;
+  const changes = obj(p.changes);
+  const text = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  const from = obj(obj(changes.owner).from);
+  const fromName = text(obj(obj(changes.repository).name).from) ?? name;
+  const fromOwner = text(obj(from.user).login) ?? text(obj(from.organization).login) ?? owner;
+  const key = await resolveRepo({ id, owner: fromOwner, name: fromName });
+  if (key === null) return null;
+  const [held] = await moveRepos(db, [{ key, owner, name, github_id: id }], "webhook");
+  await reloadRepoOwners(db);
+  return held ?? null;
 }
 
 /**

@@ -1094,23 +1094,46 @@ query($owner: String!, $name: String!) {
 }`;
 
 /**
- * Writes the repo rows read from GitHub, plus `inside` in the same write, and returns the names written. Names are unique across
- * owners: a repo already known under another owner is not written. The writer also clears the not-found record of every repo it wrote.
+ * Writes the repo rows read from GitHub, plus `inside` in the same write, and returns the key each was written to (null: not
+ * written). A repo is matched to its row by its GitHub id first, so a rename or transfer updates the row it was read for (`key`);
+ * without an id, a name known under another owner is not written (saveRepoList). The writer also clears the not-found record of
+ * every repo it wrote.
  */
-async function writeRepoRows(db: Db, repos: (Node & { owner: string })[], inside: () => Promise<void> = async () => {}): Promise<Set<string>> {
-  return new Set(await db.write(async () => {
+async function writeRepoRows(db: Db, repos: RepoNode[], inside: () => Promise<void> = async () => {}): Promise<(string | null)[]> {
+  return await db.write(async () => {
     await inside();
     return await saveRepoList(db, repos.map((r) => ({
-      name: r.name, owner: r.owner, github_id: typeof r.databaseId === "number" ? r.databaseId : null, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
+      key: r.key, name: r.name, owner: r.owner, github_id: typeof r.databaseId === "number" ? r.databaseId : null, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
     })));
-  }));
+  });
 }
+
+/** A repo node GitHub answered with, its owner, and the key of the row it was read for by name (`key`), when it was. */
+type RepoNode = Node & { owner: string; key?: string };
+
+/**
+ * The repo node of a read by name of `key` under `owner`, or null when GitHub has no repo there for it. GitHub follows a rename or
+ * transfer: an answer under another owner counts only with the repo's id, which matches it to the row (saveRepoList).
+ */
+function readFor(key: string, owner: string, r: Node): RepoNode | null {
+  const login: unknown = r?.owner?.login;
+  if (!r || typeof login !== "string") return null;
+  if (login.toLowerCase() === owner.toLowerCase()) return { ...r, key, owner };
+  return typeof r.databaseId === "number" ? { ...r, key, owner: login } : null;
+}
+
+/** Whether GitHub answered a read of `owner/gh` with another owner or name: the repo was renamed or transferred. */
+const moved = (gh: string, r: RepoNode, owner: string): boolean => r.owner.toLowerCase() !== owner.toLowerCase() || String(r.name).toLowerCase() !== gh.toLowerCase();
+
+/** The message of a repo GitHub answered for that no row takes: the name is another owner's, or now another repo's. */
+const notWritten = (r: RepoNode): GithubError => new GithubError(`the name is known under another owner than ${r.owner}, or as another repo`, 0, "NOT_FOUND");
 
 // Lists the home org's repos. Repos of other owners are tracked one by one by name, never listed;
 // a failure reading one is logged and leaves the rest of the sync alone. Without `list` (tracked-only mode) nothing is listed: every
 // tracked repo is read by name like those, and an archived one of the home owner is left out as the listing leaves it out. There
 // the listing's failure is the reads' failure: a rate limit or an outage (three transient errors in a row) ends the run, and so
-// does a refresh where every read failed. `failed` takes each repo whose read failed here, with the kind of failure.
+// does a refresh where every read failed. `failed` takes each repo whose read failed here, with the kind of failure. A tracked repo
+// is read under its GitHub name; one GitHub moved updates its row by id. Returns the keys of the repos to sync.
 async function refreshRepoList(db: Db, client: Querier, tracked: string[], failing: Set<string>, o: { list: boolean; failed?: { name: string; kind: string }[] } = { list: true }): Promise<string[]> {
   const fail = async (name: string, e: unknown): Promise<void> => {
     failing.add(name);
@@ -1119,7 +1142,9 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   };
   const home = homeOwner();
   const isHome = (n: string): boolean => !!home && ownerOf(n).toLowerCase() === home.toLowerCase();
-  const repos: (Node & { owner: string })[] = [];
+  const stored = await loadRepos(db, { names: tracked, all: true });
+  const ghName = (key: string): string => stored.get(key)?.gh_name ?? key;
+  const repos: RepoNode[] = [];
   if (home && o.list) for (const r of await listRepos(client, home)) repos.push({ ...r, owner: home });
   const reads = tracked.filter((n) => !o.list || !isHome(n));
   let failedReads = 0;
@@ -1130,10 +1155,10 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   for (const name of reads) {
     const owner = ownerOf(name);
     try {
-      const r = (await client.query(REPO_QUERY, { owner, name })).repository;
+      const r = readFor(name, owner, (await client.query(REPO_QUERY, { owner, name: ghName(name) })).repository);
       transientRun = 0;
-      if (!r || r.owner?.login?.toLowerCase() !== owner.toLowerCase()) { brokenReads++; await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND")); }
-      else if (!(r.isArchived && isHome(name))) repos.push({ ...r, owner });
+      if (!r) { brokenReads++; await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND")); }
+      else if (!(r.isArchived && isHome(name))) repos.push(r);
     } catch (e) {
       await fail(name, e);
       if (BROKEN_KINDS.includes(classifyFailure(e))) brokenReads++;
@@ -1145,12 +1170,23 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
     }
   }
   if (!o.list && failedReads > 0 && failedReads === reads.length - brokenReads) throw lastError;
-  // A tracked repo of the home org missing from the listing is archived, or moved or deleted: only the last two are errors.
-  const listedNames = new Set(repos.map((r) => r.name as string));
-  for (const name of tracked.filter((n) => o.list && isHome(n) && !listedNames.has(n))) {
+  // A tracked repo of the home org missing from the listing is archived, or moved or deleted: only the last two are errors. A moved
+  // one is written to its row; an archived one is not synced.
+  const listedNames = new Set(repos.map((r) => String(r.name).toLowerCase()));
+  const listedIds = new Set(repos.flatMap((r) => (typeof r.databaseId === "number" ? [r.databaseId] : [])));
+  const listed = (n: string): boolean => {
+    const id = stored.get(n)?.github_id;
+    return listedNames.has(ghName(n).toLowerCase()) || (id != null && listedIds.has(id));
+  };
+  const archived = new Set<RepoNode>();
+  for (const name of tracked.filter((n) => o.list && isHome(n) && !listed(n))) {
     try {
-      const r = (await client.query(REPO_QUERY, { owner: home, name })).repository;
-      if (!r || r.owner?.login?.toLowerCase() !== home!.toLowerCase()) throw new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND");
+      const r = readFor(name, home!, (await client.query(REPO_QUERY, { owner: home, name: ghName(name) })).repository);
+      if (!r) throw new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND");
+      if (moved(ghName(name), r, home!)) {
+        repos.push(r);
+        if (r.isArchived) archived.add(r);
+      }
     } catch (e) {
       if (e instanceof GithubError && e.type === "NOT_FOUND") await fail(name, e);
       else console.warn(`  ${home!}/${name}: ${(e as Error).message}`);
@@ -1158,18 +1194,19 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   }
   // Only this full refresh moves repos_refreshed_at.
   const written = await writeRepoRows(db, repos, async () => { await saveSyncState(db, { repos_refreshed_at: iso(new Date()) }); });
-  for (const r of repos) {
-    if (!written.has(r.name)) await fail(r.name, new GithubError(`the name is known under another owner than ${r.owner}`, 0, "NOT_FOUND"));
+  for (const [i, r] of repos.entries()) {
+    if (written[i] === null) await fail(r.key ?? r.name, notWritten(r));
   }
   await reloadRepoOwners(db);
-  return [...new Set(repos.map((r: Node) => r.name as string))];
+  return [...new Set(repos.flatMap((r, i) => (archived.has(r) ? [] : [written[i] ?? r.key ?? (r.name as string)])))];
 }
 
 /**
  * The metadata of the repos a `--repo` run names, and nothing else: each is read by name, a tracked one under its configured owner
- * and any other under the home owner. Returns the names found, not archived and written; selectSyncRepos reports the rest. A tracked
- * repo GitHub does not find (or finds under another owner) is recorded as failing like in refreshRepoList, and a tracked repo
- * without a known owner is recorded as failing without a query; an archived repo or an untracked name is not. Other GitHub errors end the run. repos_refreshed_at is left alone: this is not the full refresh.
+ * and GitHub name, and any other under the home owner. Returns the keys found, not archived and written; selectSyncRepos reports the
+ * rest. A tracked repo GitHub does not find (or finds under another owner without its id) is recorded as failing like in
+ * refreshRepoList, and a tracked repo without a known owner is recorded as failing without a query; an archived repo or an untracked
+ * name is not. Other GitHub errors end the run. repos_refreshed_at is left alone: this is not the full refresh.
  */
 async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracked: string[], failing: Set<string>): Promise<string[]> {
   const fail = async (name: string, e: unknown): Promise<void> => {
@@ -1177,7 +1214,8 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
     await failRepo(db, client, name, e);
   };
   const home = homeOwner();
-  const repos: (Node & { owner: string })[] = [];
+  const stored = await loadRepos(db, { names: [...new Set(only)], all: true });
+  const repos: RepoNode[] = [];
   for (const name of [...new Set(only)]) {
     const isTracked = tracked.includes(name);
     // `tracked` is the whole tracked set here: a tracked repo without a known owner is recorded as failing and left out, not read
@@ -1187,9 +1225,9 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
       if (isTracked) await fail(name, new UnknownOwnerError(name));
       continue;
     }
-    let r: Node;
+    let r: RepoNode | null;
     try {
-      r = (await client.query(REPO_QUERY, { owner, name })).repository;
+      r = readFor(name, owner, (await client.query(REPO_QUERY, { owner, name: (isTracked && stored.get(name)?.gh_name) || name })).repository);
     } catch (e) {
       // Any other error ends the run; a tracked repo's is recorded first, as refreshRepoList records it.
       if (!(e instanceof GithubError && e.type === "NOT_FOUND")) {
@@ -1199,19 +1237,20 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
       if (isTracked) await fail(name, e);
       continue;
     }
-    if (!r || r.owner?.login?.toLowerCase() !== owner.toLowerCase()) {
+    if (!r) {
       if (isTracked) await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND"));
       continue;
     }
-    if (r.isArchived) continue;
-    repos.push({ ...r, owner });
+    // An untracked name is a repo of the home owner under GitHub's name, not a row to move.
+    if (r.isArchived || (!isTracked && r.owner !== owner)) continue;
+    repos.push(isTracked ? r : { ...r, key: undefined });
   }
   const written = await writeRepoRows(db, repos);
-  for (const r of repos) {
-    if (!written.has(r.name)) await fail(r.name, new GithubError(`the name is known under another owner than ${r.owner}`, 0, "NOT_FOUND"));
+  for (const [i, r] of repos.entries()) {
+    if (written[i] === null) await fail(r.key ?? r.name, notWritten(r));
   }
   await reloadRepoOwners(db);
-  return repos.filter((r) => written.has(r.name)).map((r) => r.name as string);
+  return [...new Set(written.filter((k): k is string => k !== null))];
 }
 
 /** Repos the last per-repo pass skipped; the org high water waits for them. */

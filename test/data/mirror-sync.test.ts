@@ -40,7 +40,7 @@ both("repo list upsert keeps the owner guard and clears not-found rows of writte
     { repo: "b", kind: "transient", message: "slow", movedTo: null, at: T0 },
   ]);
   const written = await saveRepoList(db, [{ name: "a", owner: "storytold", default_branch: "trunk" }, { name: "b", owner: "someone-else" }]);
-  assert.deepEqual(written, ["a"]);
+  assert.deepEqual(written, ["a", null]);
   const repos = await loadRepos(db, { all: true });
   assert.equal(repos.get("a")!.default_branch, "trunk");
   assert.equal(repos.get("b")!.owner, "storytold");
