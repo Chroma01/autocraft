@@ -755,6 +755,32 @@ describe("user-local remote calls", async () => {
     assert.equal(third.input, 5, "its own tokens are kept as they came");
   });
 
+  test("a follow-up's tokens are taken as session totals by its harness: Codex's always, a Claude failure's only when it read a result", async () => {
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    const bob = callers.bob!;
+    const parent = await queue();
+    await db.run(db.k.updateTable("remote_calls").set({
+      state: "done", token_id: bob.tokenId, user_login: "bob", session_id: "s8", ended_at: Date.now() - 60_000,
+      usage: JSON.stringify({ input: 100, output: 50, cacheRead: 1000, cacheWrite: 200 }),
+    }).where("id", "=", parent));
+    const usage = { inputTokens: 130, outputTokens: 60, cacheReadTokens: 1100, cacheWriteTokens: 200 };
+    // The stored input tokens of a follow-up leased by `harness` that submits `body`.
+    const stored = async (harness: "claude" | "codex", body: Record<string, unknown>) => {
+      const id = await enqueueCall(db, {
+        promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1, parentId: parent,
+        bundle: { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: true, resume: { parentCallId: parent }, hints: {} },
+      });
+      const lease = (await claimCall(db, bob, { ...claim(), sessions: [parent] }, canWrite)).lease!;
+      assert.equal(lease.id, id);
+      await db.run(db.k.updateTable("remote_calls").set({ harness }).where("id", "=", id));
+      await submitCall(db, lease.secret, { usage, durationMs: 10, ...body });
+      return JSON.parse((await db.get(db.k.selectFrom("remote_calls").select("usage").where("id", "=", id)))!.usage!).input as number;
+    };
+    assert.equal(await stored("codex", { ok: true, text: "the report", model: "claude-opus-4-5", sessionId: "s8" }), 30, "Codex reports the thread's total, with no tokens per model");
+    assert.equal(await stored("claude", { ok: false, error: "killed at its idle limit", limit: "idle" }), 130, "a run Claude's helper killed counts its own messages");
+    assert.equal(await stored("claude", { ok: false, error: "model error", subtype: "error_during_execution" }), 30, "a failure that read a result reports the session's totals");
+  });
+
   test("a follow-up whose session's slot runs another call of its Task Runner falls back to a fresh session at once; a call in another slot leaves it queued", async () => {
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
     const bob = callers.bob!;

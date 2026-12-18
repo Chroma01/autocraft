@@ -877,18 +877,35 @@ type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: nu
  */
 export type StoredUsage = Tokens & { byModel?: Record<string, Tokens>; costUsd?: number; session?: Tokens & { byModel?: Record<string, Tokens>; costUsd?: number } };
 
-/** What a follow-up's own share is taken from (loadSessionBase): its parent's session and stored usage, and its earlier attempts' tokens. */
-export type SessionBase = { sessionId: string | null; usage: string | null; earlier: Tokens };
+/**
+ * What a follow-up's own share is taken from (loadSessionBase): its parent's session and stored usage, the tokens and cost its
+ * earlier attempts counted on their runs, and the harness of its lease.
+ */
+export type SessionBase = { sessionId: string | null; usage: string | null; harness: string | null; earlier: Tokens; earlierCost: number };
 
 /**
- * The usage of a follow-up as its own: the harness reports a resumed session's totals (the turns of the session's earlier calls
- * included), so a follow-up of a parent (`base`) is stored as the increase over the session's totals before it: the parent's
- * (its `session`, or its usage when it kept none) plus the tokens the follow-up's own earlier attempts already counted on their
- * runs. Its reported figures are kept as its `session`. Tokens and cost are each taken as totals only when every figure is at
- * least the one before: tokens of a reply that reported none per model (the harness's per-call usage) are its own as they came,
- * and so are the tokens of another session's reply (`sessionId`; a failure names none). `reply`: a reply's usage, not a failure's.
+ * Which of a submit's figures are its harness session's totals, by what each harness reports. Claude: a reply's tokens when it
+ * reported them per model (the result's modelUsage; without it, the result's usage is the last call's), and its cost
+ * (total_cost_usd); a failure's tokens when it read a result (it names the result's `subtype`), not the tokens of a run it killed
+ * (the sum of that run's own messages), and no cost. Codex: tokens, done or failed, are the thread's total (turn.completed's usage;
+ * a failure without it reports none), and no cost.
  */
-export function ownUsage(reported: Omit<StoredUsage, "session">, base: SessionBase | null, o: { sessionId?: string | null; reply: boolean }): StoredUsage {
+export function sessionTotals(harness: string | null, s: Submit): { tokens: boolean; cost: boolean } {
+  if (harness === "codex") return { tokens: true, cost: false };
+  if (harness !== "claude") return { tokens: false, cost: false };
+  if (s.ok === true) return { tokens: !!s.modelUsage && typeof s.modelUsage === "object", cost: typeof s.costUsd === "number" };
+  return { tokens: typeof s.subtype === "string", cost: false };
+}
+
+/**
+ * The usage of a follow-up as its own: a harness reports a resumed session's totals (the turns of the session's earlier calls
+ * included; `totals`, sessionTotals), so a follow-up of a parent (`base`) is stored as the increase over the session's totals
+ * before it: the parent's (its `session`, or its usage when it kept none) plus what the follow-up's own earlier attempts already
+ * counted on their runs. Its reported figures are kept as its `session`. Tokens and cost are each taken as totals only when
+ * `totals` says they are and every figure is at least the one before; a reply of another session (`sessionId`; a failure names
+ * none) is its own as it came.
+ */
+export function ownUsage(reported: Omit<StoredUsage, "session">, base: SessionBase | null, o: { sessionId?: string | null; reply: boolean; totals: { tokens: boolean; cost: boolean } }): StoredUsage {
   if (!base?.usage || (o.reply && (o.sessionId == null || base.sessionId !== o.sessionId))) return reported;
   const p = parseJson(base.usage) as Partial<StoredUsage> | null;
   if (!p || typeof p !== "object") return reported;
@@ -899,9 +916,9 @@ export function ownUsage(reported: Omit<StoredUsage, "session">, base: SessionBa
   const minus = (a: Tokens, b: Tokens): Tokens => ({ input: a.input - b.input, output: a.output - b.output, cacheRead: a.cacheRead - b.cacheRead, cacheWrite: a.cacheWrite - b.cacheWrite });
   const was = plus(storedTokens(before), base.earlier);
   const wasByModel = Object.entries(before.byModel ?? {}).map(([m, u]) => [m, storedTokens(u)] as const);
-  const wasCost = typeof before.costUsd === "number" ? before.costUsd : null;
-  const tokens = (!o.reply || reported.byModel !== undefined) && !less(reported, was) && wasByModel.every(([m, u]) => !reported.byModel || (reported.byModel[m] !== undefined && !less(reported.byModel[m]!, u)));
-  const cost = wasCost !== null && reported.costUsd !== undefined && reported.costUsd >= wasCost;
+  const wasCost = typeof before.costUsd === "number" ? before.costUsd + base.earlierCost : null;
+  const tokens = o.totals.tokens && !less(reported, was) && wasByModel.every(([m, u]) => !reported.byModel || (reported.byModel[m] !== undefined && !less(reported.byModel[m]!, u)));
+  const cost = o.totals.cost && wasCost !== null && reported.costUsd !== undefined && reported.costUsd >= wasCost;
   if (!tokens && !cost) return reported;
   const byModel = !tokens ? reported.byModel : reported.byModel && Object.fromEntries(Object.entries(reported.byModel).flatMap(([m, u]) => {
     const own = minus(u, wasByModel.find(([x]) => x === m)?.[1] ?? storedTokens({}));
@@ -938,7 +955,7 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
   // A follow-up's tokens and cost are its own share of its harness session's totals (ownUsage), on every path below.
   const base = l.parentId !== null ? await runners.loadSessionBase(db, l.parentId, l.id, l.runId) : null;
   const reportedTokens = usageOf((s as { usage?: unknown }).usage);
-  const usage = reportedTokens && (s.ok === true ? reportedTokens : storedTokens(ownUsage(reportedTokens, base, { reply: false })));
+  const usage = reportedTokens && (s.ok === true ? reportedTokens : storedTokens(ownUsage(reportedTokens, base, { reply: false, totals: sessionTotals(base?.harness ?? null, s) })));
   const duration = count((s as { durationMs?: unknown }).durationMs);
   // Once the reply is recorded the helper sends the full session to ROUTES.transcript (helpers 1.5.0 and 1.5.1 sent it in
   // the submit); it is stored in the background, and a transcript that cannot be stored never fails the submit.
@@ -978,7 +995,7 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
     const reported = { ...(usage ?? usageOf({})!), ...(Object.keys(byModel).length > 0 && { byModel }), ...(costUsd !== null && { costUsd }) };
     // The lease can end between the check above and this write (another process expired it): then the reply is not taken.
     const r = await runners.submitLease(db, l, {
-      reply: unrooted(s.text, l.root), model: s.model, usage: ownUsage(reported, base, { sessionId, reply: true }),
+      reply: unrooted(s.text, l.root), model: s.model, usage: ownUsage(reported, base, { sessionId, reply: true, totals: sessionTotals(base?.harness ?? null, s) }),
       turns, sessionId, tools, durationMs: duration,
     }, nowMs);
     if (r.accepted) await keep("done");
