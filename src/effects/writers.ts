@@ -6,6 +6,7 @@
 // it (mayHaveSent), and returns what it finds instead of writing again.
 import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
+import type { PrReview } from "../task/contract.ts";
 import { effectMarker, FOLLOW_UP_CAPPED, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
 import { clearEffectError } from "../data/effects/index.ts";
 import { comparedDigest, comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
@@ -16,7 +17,7 @@ import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghPrReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
@@ -210,6 +211,41 @@ async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Not
     first ??= { url: r.stdout.trim().split("\n").pop() ?? null };
   }
   return first ?? { url: null };
+}
+
+/**
+ * A review of a pull request (Effect `comment` with `review`): one pull request review with inline comments (src/github/write.ts
+ * ghPrReview), else the review as comments (`comment`). The comments go out when the PR is closed or at another head than the review
+ * read, when GitHub refuses the review for good (a 4xx but a rate limit: an inline anchor outside the diff, a permission the identity
+ * lacks), and when an earlier send already posted them. Its body carries the row's marker, so a resend finds it first.
+ */
+async function prReview(db: Db, d: WriterDeps, e: Of<"comment">, review: PrReview, row: EffectRow, reads: GuardReads): Promise<unknown> {
+  const asComment = (why: string): Promise<unknown> => comment(db, d, e, e.body, noteOf(e), "core-comment", row, reads, e.more).then((r) => ({ ...r, asComment: why }));
+  if (mayHaveSent(row)) {
+    const found = (await marked(d, e.item, `pulls/${e.item.number}/reviews`, "", row))[0];
+    if (found !== undefined) return { url: found.split(" ").pop() ?? null, review: true };
+    if (await postedComment(d, e.item, row)) return await asComment("an earlier send posted it as a comment");
+  }
+  const g = await grants(db, e, reads);
+  const live = (d.live ?? ((x: Db) => liveOf(x, d.querier())))(db);
+  const r = await ghPrReview({ db, login: ACTOR }, g.item, d.exec, live, "core-pr-review", { repo: e.item.repo, number: e.item.number, head: review.head, body: `${review.body}\n\n${effectMarker(row)}`, comments: review.comments }, noteOf(e), { effect: row.id });
+  if ("refused" in r) return await asComment(r.refused);
+  if (r.code !== 0) {
+    const status = httpStatus(r);
+    if (status !== null && status >= 400 && status < 500 && status !== 429) return await asComment(`GitHub refused the review: ${oneLine(r.stderr || r.stdout)}`);
+    throw failed(`${itemId(e.item)}: the review was not posted`, r);
+  }
+  return { url: reviewUrl(r.stdout), review: true, inline: review.comments.length };
+}
+
+/** The page of a posted review: the API answer's `html_url`, or the URL a replayed write recorded. */
+function reviewUrl(out: string): string | null {
+  try {
+    const u = (JSON.parse(out) as { html_url?: unknown } | null)?.html_url;
+    if (typeof u === "string") return u;
+  } catch { /* a replay's URL line */ }
+  const line = out.trim().split("\n").pop() ?? "";
+  return line.startsWith("https://") ? line : null;
 }
 
 const noteOf = (e: Of<"comment">): Note => (e.note ? { by: "model", kind: e.note.kind, model: e.note.model } : { by: "fixed" });
@@ -534,7 +570,9 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     }),
   };
   return {
-    comment: (db, e, row, batch) => (e.own ? ownReview(db, d, e, row, batch) : comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch), e.more)),
+    comment: (db, e, row, batch) => (e.own ? ownReview(db, d, e, row, batch)
+      : e.review ? prReview(db, d, e, e.review, row, readsOf(db, batch))
+      : comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch), e.more)),
     "comment-edit": (db, e, row, batch) => editComment(db, d, e, row, batch),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
     "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec: d.exec, ...(batch && { batch }) }),

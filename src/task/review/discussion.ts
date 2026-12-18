@@ -85,7 +85,11 @@ export function liveEntries(pr: LivePr, w: Writers): DiscussionEntry[] {
     if (!leftOut(w, login, n.author?.__typename, n.body ?? "")) push(entryOf(w, "review", login!, n.authorAssociation, n.createdAt, n.body, n.state));
   }
   for (const t of pr.reviewThreads?.nodes ?? []) {
-    const c = t.head?.nodes?.[0];
+    const first = t.head?.nodes?.[0];
+    // A thread on one of AutoCraft's own inline review comments is the discussion of its replies: the first reply kept heads it.
+    const c = first && first.author?.login && w.own(first.author.login)
+      ? (t.tail?.nodes ?? []).find((r) => r.id !== first.id && !leftOut(w, r.author?.login ?? null, r.author?.__typename, r.body ?? ""))
+      : first;
     const login = c?.author?.login ?? null;
     if (!c || t.isResolved || leftOut(w, login, c.author?.__typename, c.body ?? "")) continue;
     const head = entryOf(w, "comment", login!, c.authorAssociation, c.createdAt, c.body);

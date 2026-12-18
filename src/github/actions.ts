@@ -34,6 +34,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "fixissue-unclaim": "Deleted comment",
   // The item core's writes (src/effects/writers.ts).
   "core-comment": "Commented",
+  "core-pr-review": "Reviewed",
   "core-comment-edit": "Edited comment",
   "core-reply": "Replied",
   "core-close-comment": "Commented before closing",

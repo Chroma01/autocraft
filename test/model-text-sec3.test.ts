@@ -2,7 +2,9 @@
 // owner statements and reference pages a posted review may not carry.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reviewBody } from "../src/task/review/post-format.ts";
+import { reviewPost } from "../src/task/kinds/review.ts";
+import { loadOwners } from "../src/owners.ts";
+import type { Task } from "../src/task/contract.ts";
 import { issueBody } from "../src/effects/followup-template.ts";
 import { relatedStatements } from "../src/memory/retrieve.ts";
 import { statementsList } from "../src/memory/prompt.ts";
@@ -11,7 +13,11 @@ import { toBlob } from "../src/embed/store.ts";
 import { carryTexts, parsePrComparison } from "../src/dupes/group.ts";
 import { world } from "./world-db.ts";
 
-const review = (point: string) => reviewBody({ verdict: "take", sure: true, summary: "", points: [point], head: "abc1234", owner: "acme", recommendation: "R." });
+const reviewTask = { id: 1, item: { repo: "app", number: 3 }, kind: "review", scope: "full", trigger: {}, headAtStart: "abc1234" } as Task;
+const review = (point: string) => {
+  loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  return reviewPost(reviewTask, { summary: "", findings: [{ title: "Finding", detail: point, blocking: false }] });
+};
 
 test("posted model text keeps no mention, tag, link or issue reference, however it is nested, and cleaning it again changes nothing", () => {
   const nasty = [
@@ -32,7 +38,7 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
     }
   }
   // Legitimate text stays readable: code keeps its brackets, a link under the repo's owner and an e-mail-like word stay.
-  assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3), ask a@b.example"), /- `Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\), ask a@b\.example/);
+  assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3), ask a@b.example"), /^`Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\), ask a@b\.example$/m);
 
 });
 

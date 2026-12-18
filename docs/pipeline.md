@@ -257,6 +257,29 @@ GitHub lets no app push changes to `.github/workflows` onto a branch in a fork. 
 
 Otherwise the refusal is asked or answered as without a carry: when a yes would carry once the refused head is accepted, the question offers the carry (a yes carries it, or a person pushes the change); else the answer says a person must push the change. A ci-fix's cannot marked `onHead` (above) has no change of AutoCraft's to push: its question and its carry offer say instead that the author or a maintainer brings the branch up to date and fixes the failure. A yes to an offered carry that can no longer carry says why in the answer. A carry pushes the PR's head, unchanged, to AutoCraft's branch `autocraft/carry-<number>` (the base repository on the app identity) with a lease, so it never overwrites the branch where it stands elsewhere. It opens a pull request from it whose description starts "Carries #N by @author, whose commits it keeps" and keeps the original description, moves the goal, the approvals, the parts and the queued work there (the refused request first), and closes the original with a comment linking the new one. Each step first reads the original's head from GitHub, and the original is closed only at the carried head and only once the new pull request holds its work. The new pull request then goes through the pipeline like any other, and AutoCraft pushes to its branch. Its GitHub author is AutoCraft, so it records the original author (`carriedFrom`), and `ask author`, the wait for the author and the author's pushes and comments read that person instead. While the carry is sent the original waits (`github`, carry). The wait ends when the carry does: the original is closed, someone pushes a new head (the work goes on there), a person puts it on hold or in the backlog, releases or closes it, or the carry ends without a carrying pull request (it is refused as above, an open carrying pull request of another head holds the branch, or the write fails for good). A carry that ends that way asks or answers the refusal on the original, saying why it was not carried, and that head is not carried again until the carry is cleared (a hold, release or close); each carry has its own effect and end keys, so a later carry of the same head is sent again. There is never more than one line of work: a carrying pull request stays open only once the carry's own close closed the original, and a carry that stops before that closes it, at whatever head AutoCraft pushed to it since. One that never took the work (a hold or release while it was opened, or a carry gone before a retry) is closed with "AutoCraft did not carry #N". One that took the work while the original stays open and still holds the carry (the author pushed again before the close, or the close failed for good) is closed with "The author pushed again; the work goes on in #N" or why, and the original keeps its own work and goes on, reviewing the author's new commits as usual; it gets the moved work back only if it has none left. A carry a person stopped on the original (a hold, backlog, release or close) closes the carrying pull request and gives nothing back, and so does the original being closed some other way. The automatic rule never takes up a pull request on a carry branch. A pull request nobody started, or only the automatic rule took up, is not carried: the merge of the default branch goes through a batch as above, and a person is asked about any other refused push. The update and conflict resolution next() starts for an approved PR's merge never carry it: their merge goes to AutoCraft's side as above.
 
+### Review posts
+
+A review that posts on its item (full, issue and investigation reviews always; delta, final and pre-merge reviews when they found something or did not accept the commits) posts one text, laid out by `src/task/kinds/review.ts`:
+
+1. The note line naming the model (added by `src/github/write.ts`).
+2. The verdict line.
+3. The summary: a few sentences on what the change does and what the review concluded.
+4. For an investigation, the root cause, its locations and the failing test.
+5. The findings, blocking first, then high, medium and low severity. Each has a heading line `**<n>. <Severity> · <class>** <title>`, its file and line, the explanation, the fix and, when the review gave one, the exact replacement of a few lines.
+6. What the reviewer read and traced, folded in a `<details>` block.
+7. `Reviewed at <head>.`, then `Recommendation: …` as the last line.
+
+The model's paragraphs, lists and code blocks are kept. Mentions, raw HTML, issue references and links outside the repository's owner are removed, and a heading in model text becomes a bold line.
+
+On a pull request the text is one GitHub pull request review (event `COMMENT`) at the reviewed head. A finding whose replacement lines, else whose line, one hunk of the PR's diff holds is an inline comment on that line instead, with its replacement as a suggested change the author can apply, and starts with the note line as the body does; the body keeps its heading and a pointer to the comment. The review goes out as one plain comment with every finding in its body when:
+
+- the review was steered to commits pushed after its head;
+- the PR is closed or at another head when the review is posted;
+- the body or an inline comment is over GitHub's comment limit (the comment is then split);
+- GitHub refuses the review for good, such as an anchor outside the diff.
+
+A replacement whose code holds a mention is left out, as removing the mention would change the code. Replies to AutoCraft's inline comments reach the next review as discussion threads. Issue reviews and investigations are always one comment.
+
 ### The gate
 
 One gate guards every push. A refusal names every problem and goes back to the same session as a follow-up turn, at most twice per try.

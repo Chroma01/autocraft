@@ -5,6 +5,7 @@
 // guard ran right before. Transports (querier, exec, git, merge command) stay
 // injected so tests fake them and assert the rows.
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
+import type { PrReview } from "../task/contract.ts";
 import { auditIdentity, githubIdentity, identityFor, ownLoginTest, type WriteKind } from "./identity.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
@@ -16,7 +17,7 @@ import { Client, type Querier } from "../mirror.ts";
 import { appChildEnv, AppNotInstalledError, installationToken, RepoNotInInstallationError, type TokenScope } from "./install-token.ts";
 import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
-import { byUs, commentMade, issueMade, type GhRead } from "./made.ts";
+import { byUs, commentMade, issueMade, reviewMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
 import { editedBody } from "./edited-body.ts";
 import { knownOwner, ownerOf, slugOf } from "../owners.ts";
@@ -1043,6 +1044,26 @@ export async function ghComment(w: Writer, g: CommentGrant, exec: Exec, action: 
     o.stored ? ["api", "-X", "POST", `repos/${slugOf(o.repo)}/issues/${o.number}/comments`, "-F", "body=@-"] : [o.pr ? "pr" : "issue", "comment", String(o.number), "--repo", `${slugOf(o.repo)}`, "--body-file", "-"], body,
     { key: onceKey(body, ...answered(details)), lasting: answersOne(details), find: async (since, taken) => { const url = await commentMade(ghRead(exec), { repo: o.repo, number: o.number, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
   return o.stored ? { ...r, before } : r;
+}
+
+/**
+ * Posts a review of a pull request as one GitHub pull request review (event COMMENT) at `head`, with `comments` on lines of the PR's
+ * diff (`line`, or the range `startLine` to `line`, on the new side). A live read that finds the PR closed or at another head refuses
+ * it, so no inline comment lands on code the review did not read; the caller then posts the review as a comment. The body and each
+ * comment get the note line, as each is read on its own. Made once per text and head: an earlier send's review is found by its body.
+ */
+export async function ghPrReview(w: Writer, g: CommentGrant, exec: Exec, live: Live, action: string, o: { repo: string; number: number; head: string; body: string; comments: PrReview["comments"] }, note: Note, details: Details = {}): Promise<ExecResult | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (!/^[0-9a-f]{40,64}$/.test(o.head)) return { refused: `${o.repo}#${o.number}: a pull request review is posted only at a full commit id` };
+  const read = await live(o.repo, o.number);
+  if (!read || read.state !== "OPEN") return { refused: `${o.repo}#${o.number}: ${read ? `not open on GitHub (${read.state.toLowerCase()})` : "GitHub returned no such PR"}` };
+  if (read.head !== o.head) return { refused: `${o.repo}#${o.number}: the head moved from ${o.head.slice(0, 7)} to ${read.head.slice(0, 7)}` };
+  exec = await laneExec(w, g, exec);
+  const body = posted(note, o.body);
+  const comments = o.comments.map((c) => ({ path: c.path, line: c.line, side: "RIGHT", ...(c.startLine !== undefined && { start_line: c.startLine, start_side: "RIGHT" }), body: posted(note, c.body) }));
+  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body, head: o.head, inline: comments.length },
+    ["api", "-X", "POST", `repos/${slugOf(o.repo)}/pulls/${o.number}/reviews`, "--input", "-"], JSON.stringify({ commit_id: o.head, event: "COMMENT", body, comments }),
+    { key: onceKey(body, o.head), find: async (since, taken) => { const url = await reviewMade(ghRead(exec), { repo: o.repo, number: o.number, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
 }
 
 /**
