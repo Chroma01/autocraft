@@ -4,7 +4,7 @@
 // The car CI is faked; the cars, ejections and events are real rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadCars, loadEjections, loadTrain, openBurst, recordEjections, replaceCars, updateCars } from "../src/data/merge/train.ts";
+import { loadCars, loadEjections, loadTrain, openBurst, recordEjections, replaceCars, retireCarPrs, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addCarFix, carFixesAt } from "../src/data/landing/index.ts";
 import type { Db } from "../src/db/index.ts";
@@ -1045,5 +1045,27 @@ test("a split, a rebuild under a moved car waiting for its triage, and an outsid
     }
   } finally {
     for (const db of dbs) await db.close();
+  }
+});
+
+test("a spare PR closed since its car ended is not handed out: the next car takes the open spare, even when it is newer", async () => {
+  const db = await migrated();
+  try {
+    const ended = await openBurst(db, [1, 2].map((n) => ({ repo: REPO, base: "main1", tip: `tip${n}`, below: null, root: "main1", members: [member(n)], state: "open" as const })), AT, "old");
+    const w = worldOf(db, [waiting(3)]);
+    const gh = githubPrs(w, db);
+    const [older, newer] = [await gh.give(ended[0]!), await gh.give(ended[1]!)];
+    await updateCars(db, REPO, ended.map((c) => ({ id: c.id, at: AT, set: { state: "superseded" as const } })));
+    // A person closed the older one; the sweep's live read records it.
+    gh.open.delete(ended[0]!.branch);
+    await retireCarPrs(db, REPO, [older]);
+    const news = [{ repo: REPO, base: "main1", tip: "tip3", below: null, root: "main1", members: [member(3)], state: "checking" as const, branch: undefined as string | undefined }];
+    reusePrs(await prSlots(db, REPO, [], []), news);
+    const [car] = await openBurst(db, news, LATER, "next");
+    const r = await w.ctx.ci.start(car!);
+    assert.ok(r.ok && r.pr.number === newer, "the car runs on the open spare");
+    assert.deepEqual(gh.opened, [], "no PR is opened");
+  } finally {
+    await db.close();
   }
 });

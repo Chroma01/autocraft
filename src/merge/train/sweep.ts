@@ -1,7 +1,7 @@
 // Ended cars leave nothing behind: integration PRs still open are closed, and branches of merged, superseded and failed cars are
 // deleted through the write wrapper (branch_gone records it), except a branch and PR a rebuilt car took over, and a spare PR while
 // queued PRs wait for a car. Cars from before the train are swept the same way.
-import { loadCars, loadEndedCarBranches, markCarBranchesGone } from "../../data/merge/index.ts";
+import { loadCars, loadEndedCarBranches, markCarBranchesGone, retireCarPrs, type EndedCarBranch } from "../../data/merge/index.ts";
 import { guardRepo } from "../../github/guard.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
 import { ghDeleteOwnBranch, refusedForGood, WritePacedError, type Writer } from "../../github/write.ts";
@@ -48,8 +48,12 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
   const waits = ctx.queue.some((w) => !inCar.has(w.item.number) && !ctx.gone?.has(`${w.item.number}@${w.head}`));
   const endedAt = new Map<string, number>();
   for (const b of ended) endedAt.set(b.branch, Math.max(endedAt.get(b.branch) ?? 0, Date.parse(b.endedAt)));
-  const spare = (b: { branch: string }): boolean => waits && ctx.now.getTime() - (endedAt.get(b.branch) ?? 0) < SPARE_PR_KEEP_MS;
+  const spare = (b: EndedCarBranch): boolean => !b.retired && waits && ctx.now.getTime() - (endedAt.get(b.branch) ?? 0) < SPARE_PR_KEEP_MS;
+  // A PR GitHub shows closed or merged is no spare any more; one the sweep closes is retired before the close, so a close that
+  // fails is tried again and the PR is never handed out meanwhile.
+  await retireCarPrs(ctx.db, repo, prs.filter((n) => { const st = live.get(n); return st !== undefined && st !== "OPEN"; }));
   const stillOpen = ended.filter((b) => b.prNumber !== null && b.state !== "merged" && (live.get(b.prNumber) ?? "OPEN") === "OPEN" && !spare(b));
+  await retireCarPrs(ctx.db, repo, [...new Set(stillOpen.map((b) => b.prNumber!))]);
   if (stillOpen.length) {
     const cars = await loadCars(ctx.db, stillOpen.map((b) => b.id));
     for (const b of stillOpen) {
