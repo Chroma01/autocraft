@@ -7,7 +7,7 @@ import { trackedNames } from "../repos.ts";
 import { optionalChecks, optionalChecksFrom } from "../optional-checks.ts";
 import { autocraftTexts } from "./fix-status.ts";
 import { classify, derive, type Culprit, type HeadRow, type MainCheck, type MainCiState } from "./classify.ts";
-import { knownOwner, ownerOf } from "../owners.ts";
+import { ghNameOf, knownOwner, ownerOf } from "../owners.ts";
 import type { HiddenRepos } from "../hidden-sql.ts";
 import { loadDecidingHeads, loadRepos, loadRunningMainHeads, loadSyncState, recheckFrom, saveMainCiPoll, type MainHead, type MainHeadSummary } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
@@ -86,7 +86,7 @@ const COMMIT = `oid committedDate messageHeadline
 
 export function mainCiQuery(repos: string[]): string {
   const parts = repos.map((r, i) => `
-    r${i}: repository(owner: $o${i}, name: ${JSON.stringify(r)}) {
+    r${i}: repository(owner: $o${i}, name: ${JSON.stringify(ghNameOf(r))}) {
       defaultBranchRef { name target { ... on Commit {
         ${COMMIT}
       } } }
@@ -195,7 +195,7 @@ async function readAgain(client: Querier, heads: readonly { repo: string; head_s
     const part = heads.slice(i, i + REPOS_PER_QUERY);
     let answers: Awaited<ReturnType<typeof perAlias>>;
     try {
-      answers = await perAlias(client, part.map((h) => headField(ownerOf(h.repo), h.repo, h.head_sha)));
+      answers = await perAlias(client, part.map((h) => headField(ownerOf(h.repo), ghNameOf(h.repo), h.head_sha)));
     } catch (e) {
       log(`main-ci: re-read: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
       for (const h of part) unasked.add(`${h.repo}@${h.head_sha}`);

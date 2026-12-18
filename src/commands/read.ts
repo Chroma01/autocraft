@@ -28,7 +28,7 @@
 import { runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
 import type { Db } from "../db/index.ts";
-import { homeOwner, keyOfWritten, knownOwner, knownOwners, refOwner, sameRepo } from "../owners.ts";
+import { homeOwner, keyOfWritten, knownOwner, knownOwners, refOwner, sameRepo, slugOf } from "../owners.ts";
 import { CLAUDE_PROMPTS, jevRequestOf } from "../prompts/index.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import { interactiveTaker, ownTaker } from "../remote/takers.ts";
@@ -108,7 +108,7 @@ export const sameRef = (a: ItemRef, b: ItemRef): boolean => a.number === b.numbe
  */
 export function refsIn(text: string, repo?: string): ItemRef[] {
   const out: ItemRef[] = [];
-  const full = (r: ItemRef): string => (r.repo.includes("/") ? lower(r.repo) : `${lower(knownOwner(r.repo) ?? homeOwner() ?? "")}/${lower(r.repo)}`);
+  const full = (r: ItemRef): string => lower(r.repo.includes("/") ? r.repo : knownOwner(r.repo) !== null ? slugOf(r.repo) : `${homeOwner() ?? ""}/${r.repo}`);
   const add = (r: ItemRef): void => { if (!out.some((o) => o.number === r.number && full(o) === full(r))) out.push(r); };
   for (const m of text.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)/gi)) add({ repo: `${m[1]!}/${m[2]!}`, number: Number(m[3]) });
   for (const m of text.matchAll(/(?<![\w./#-])((?:[\w.-]+\/)?[\w.-]+)#(\d+)(?!\d)/g)) add({ repo: m[1]!, number: Number(m[2]) });
@@ -278,8 +278,8 @@ function weighted(r: Reading, stated: number | null, read: ReadText): Reading {
 
 /** `owner/name` of the repo AutoCraft knows by `name` (any case), or null. */
 const ownerSlug = (name: string): string | null => {
-  const found = Object.entries(knownOwners()).find(([n]) => lower(n) === lower(name));
-  return found ? `${found[1]}/${found[0]}` : null;
+  const found = Object.keys(knownOwners()).find((n) => lower(n) === lower(name));
+  return found === undefined ? null : slugOf(found);
 };
 /** The plan as the person would type it on the message's item (describePlan). */
 const typed = (p: RunPlan, read: ReadText, max?: number): string => describePlan(p, max, { repo: read.repo ?? read.own[0]?.repo ?? "", slug: ownerSlug });

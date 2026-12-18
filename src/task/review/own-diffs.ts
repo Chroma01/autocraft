@@ -3,7 +3,7 @@
 // cannot say; never from a cache that a new runner process lacks.
 import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghRepo, slugOf } from "../../owners.ts";
 import { SHARED_NAME } from "../../sandbox/command.ts";
 import { cachedDiff, gh, ghDiff, type DiffFetcher, type DiffResult } from "./diff.ts";
 
@@ -34,11 +34,11 @@ export async function ownDiffsAt(git: Git, from: string, to: string, baseTip: st
 export async function gitOwnDiffs(repo: string, number: number, baseRef: string, from: string, to: string, git = new Git(exec, fixupDir(), repo)): Promise<OwnDiffs> {
   if (!SHARED_NAME.test(repo) || !BASE_NAME.test(baseRef) || !SHA.test(from) || !SHA.test(to)) return { ok: false, error: "unusable repository, branch or commit name" };
   try {
-    const org = ownerOf(repo);
-    const baseTip = await git.fetchBase(org, repo, baseRef);
+    const { owner: org, name: ghName } = ghRepo(repo);
+    const baseTip = await git.fetchBase(org, ghName, baseRef);
     // The head ref brings the PR's history in one fetch; a commit it lacks is fetched by its id below.
-    await git.fetchPr(org, repo, number).catch(() => null);
-    for (const sha of [from, to]) if (!(await git.fetchCommit(org, repo, sha))) return { ok: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
+    await git.fetchPr(org, ghName, number).catch(() => null);
+    for (const sha of [from, to]) if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
     return await ownDiffsAt(git, from, to, baseTip);
   } catch (e) { return { ok: false, error: errorOf(e) }; }
 }
@@ -73,9 +73,9 @@ export const roundOwnDiffs: OwnDiffReader = async (repo, number, baseRef, from, 
 export async function gitPrDiff(repo: string, number: number, at: { head: string; base: string }, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
   if (!SHARED_NAME.test(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
   try {
-    const org = ownerOf(repo);
-    await git.fetchPr(org, repo, number).catch(() => null);
-    for (const sha of [at.base, at.head]) if (!(await git.fetchCommit(org, repo, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
+    const { owner: org, name: ghName } = ghRepo(repo);
+    await git.fetchPr(org, ghName, number).catch(() => null);
+    for (const sha of [at.base, at.head]) if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
     const mergeBase = (await git.must(["merge-base", at.base, at.head])).trim();
     return { ok: true, text: await git.diffText(mergeBase, at.head) };
   } catch (e) { return { ok: false, tooLarge: false, error: errorOf(e) }; }
@@ -115,9 +115,9 @@ export async function carFixDiff(repo: string, tip: string, commit: string, git 
   if (!SHARED_NAME.test(repo) || !SHA.test(tip) || !SHA.test(commit)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
   let fromGit = "";
   try {
-    const org = ownerOf(repo);
+    const { owner: org, name: ghName } = ghRepo(repo);
     const missing = [];
-    for (const sha of [tip, commit]) if (!(await git.fetchCommit(org, repo, sha))) missing.push(sha.slice(0, 7));
+    for (const sha of [tip, commit]) if (!(await git.fetchCommit(org, ghName, sha))) missing.push(sha.slice(0, 7));
     if (!missing.length) return { ok: true, text: await git.diffText(tip, commit) };
     fromGit = `commits ${missing.join(", ")} could not be fetched`;
   } catch (e) { fromGit = errorOf(e); }

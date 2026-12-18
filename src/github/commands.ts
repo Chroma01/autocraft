@@ -26,7 +26,7 @@ import { exec as defaultExec, type Exec } from "./git.ts";
 import { SYNC_RESERVE, backgroundWritesApplied, type Querier } from "../mirror.ts";
 import { readItemNow, type ItemReadNow } from "./item-read.ts";
 import { LOGIN } from "../access.ts";
-import { ownerOf, slugOf, writtenRepo } from "../owners.ts";
+import { ghRepo, ownerOf, slugOf, writtenRepo } from "../owners.ts";
 import { appPermission, type AppPermission } from "../remote/permission.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { actRefusal, appSlug, githubIdentity, isOwnLogin, ownLogins } from "./identity.ts";
@@ -174,7 +174,7 @@ type PrNode = {
  * suite and no other signal shows a change: the push time cannot be told yet.
  */
 export async function prSince(q: Querier, repo: string, number: number, since: string): Promise<PrNow | null> {
-  const data = await q.query(PR_SINCE, { owner: ownerOf(repo), name: repo, number }) as { repository?: { pullRequest?: PrNode | null } | null };
+  const data = await q.query(PR_SINCE, { ...ghRepo(repo), number }) as { repository?: { pullRequest?: PrNode | null } | null };
   const pr = data.repository?.pullRequest;
   if (!pr?.headRefOid) return null;
   const t = Date.parse(since);

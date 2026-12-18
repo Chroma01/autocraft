@@ -20,7 +20,7 @@ import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from ".
 import { byUs, commentMade, issueMade, reviewMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
 import { editedBody } from "./edited-body.ts";
-import { knownOwner, ownerOf, slugOf } from "../owners.ts";
+import { ghNameOf, ghRepo, knownOwner, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
@@ -91,15 +91,16 @@ const inAppLane = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Pro
  * Never falls back to the box account: a failure is a clear error.
  */
 async function appEnv(w: Writer, g: AnyGrant, scope?: TokenScope): Promise<Record<string, string>> {
-  // A filing grant names its owner: a filing-only repo has no `repos` row.
-  const owner = g.scope === "filing" ? g.owner : ownerOf(g.repo);
+  // A filing grant names its owner and GitHub name: a filing-only repo has no `repos` row.
+  const { owner, name } = g.scope === "filing" ? { owner: g.owner, name: g.repo } : ghRepo(g.repo);
+  const named = scope?.also && g.scope !== "filing" ? { ...scope, also: scope.also.map((r) => ghNameOf(r)) } : scope;
   try {
-    return appChildEnv(await (w.mint ?? installationToken)(owner, g.repo, scope));
+    return appChildEnv(await (w.mint ?? installationToken)(owner, name, named));
   } catch (e) {
     const fix = "install it on the repository or set the repository's identity back to legacy";
     if (e instanceof AppNotInstalledError) throw markUnsent(new AppNoAccessError(`app identity: the GitHub App is not installed on ${owner}; ${fix}`));
-    if (e instanceof RepoNotInInstallationError) throw markUnsent(new AppNoAccessError(`app identity: ${owner}/${g.repo} is not in the GitHub App's installation; ${fix}`));
-    throw markUnsent(new Error(`app identity: no installation token for ${owner}/${g.repo}: ${oneLine(String((e as Error).message ?? e))}`));
+    if (e instanceof RepoNotInInstallationError) throw markUnsent(new AppNoAccessError(`app identity: ${owner}/${name} is not in the GitHub App's installation; ${fix}`));
+    throw markUnsent(new Error(`app identity: no installation token for ${owner}/${name}: ${oneLine(String((e as Error).message ?? e))}`));
   }
 }
 

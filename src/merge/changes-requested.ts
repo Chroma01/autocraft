@@ -9,7 +9,7 @@
 // write access (an association is relative to the viewer). The mirror's sync stores it per PR and the landing's live read stores
 // it again (review_gates; the fresher read wins); `heldBy` decides on it for the planner and for the landing alike.
 import type { Querier } from "../mirror.ts";
-import { ownerOf } from "../owners.ts";
+import { ghRepo } from "../owners.ts";
 import { isRateLimited } from "../github/unsent.ts";
 import { markGateFailures, saveGates } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
@@ -97,7 +97,7 @@ const SMALL_QUERY = `query($owner: String!, $name: String!, $number: Int!) { rep
 /** A small live read of one PR's writer reviews; undefined when it fails. With `limits`, an error that reads as a rate limit is thrown instead. */
 async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
   try {
-    const res = await q.query(SMALL_QUERY, { owner: ownerOf(repo), name: repo, number });
+    const res = await q.query(SMALL_QUERY, { ...ghRepo(repo), number });
     const pr = res?.repository?.pullRequest;
     if (!pr) throw new Error("no such PR");
     return writerReviews((pr.latestOpinionatedReviews?.nodes ?? []) as FormalNode[]);
@@ -174,7 +174,7 @@ type ReviewTextsJson = {
  */
 export async function readReviewTexts(q: Querier, repo: string, number: number, ids: readonly string[]): Promise<ReviewText[]> {
   if (!ids.length) return [];
-  const res = (await q.query(REVIEW_TEXTS_QUERY, { owner: ownerOf(repo), name: repo, number, ids: [...ids] })) as ReviewTextsJson | null;
+  const res = (await q.query(REVIEW_TEXTS_QUERY, { ...ghRepo(repo), number, ids: [...ids] })) as ReviewTextsJson | null;
   const threads = res?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
   return (res?.nodes ?? []).flatMap((n): ReviewText[] => {
     if (!n?.id || !n.author?.login || !n.state) return [];

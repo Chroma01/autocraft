@@ -14,7 +14,7 @@ import { appSlug } from "./github/identity.ts";
 import { envVar } from "./env.ts";
 import { markUnsent } from "./github/unsent.ts";
 import { AppReadError, ownerOfVariables, readEnv, resolveOwner } from "./github/read.ts";
-import { homeOwner, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
+import { ghRepo, homeOwner, keyOf, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
@@ -275,7 +275,7 @@ async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: st
   for (;;) {
     let data: Node;
     try {
-      data = await client.query(query, { owner: ownerOf(name), name, first: size, after: cursor, states });
+      data = await client.query(query, { ...ghRepo(name), first: size, after: cursor, states });
     } catch (e) {
       if (!(e instanceof Transient)) throw e;
       if (size > MIN_PAGE) {
@@ -515,10 +515,10 @@ async function listRepos(client: Querier, login: string): Promise<Node[]> {
   }
 }
 
-/** Whether the tracked repo's owner owns the node's repo: false for another owner's repo of the tracked name, and for a node with no owner. */
-const ownedBy = (n: Node, name: string): boolean => {
+/** The repo key of the node's repo, by its GitHub owner and current name (keyOf): null for another owner's repo of a tracked name, and for a node with no owner. */
+const nodeKey = (n: Node): string | null => {
   const login = n.repository?.owner?.login;
-  return !!login && login.toLowerCase() === ownerOf(name).toLowerCase();
+  return login && n.repository?.name ? keyOf(login, n.repository.name) : null;
 };
 
 const iso = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
@@ -841,8 +841,9 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     for (const n of nodes) {
       if (n?.updatedAt && n.updatedAt > (out.newest ?? "")) out.newest = n.updatedAt;
       // Untracked repos are dropped here, before anything else is done with the node.
-      if (!n?.repository || !trackedSet.has(n.repository.name) || !ownedBy(n, n.repository.name)) continue;
-      items.push({ repo: n.repository.name, kind: n.__typename === "PullRequest" ? "pr" : "issue", detail: n.state === "OPEN" ? "full" : "light", n });
+      const key = n?.repository ? nodeKey(n) : null;
+      if (key === null || !trackedSet.has(key)) continue;
+      items.push({ repo: key, kind: n.__typename === "PullRequest" ? "pr" : "issue", detail: n.state === "OPEN" ? "full" : "light", n });
     }
     // A page with nothing to store writes nothing: its mark goes with the next page's items, or to the caller.
     const settled = mark ?? out.mark;
@@ -1408,7 +1409,7 @@ export async function writeItemNode(db: Db, repo: string, n: Node | null | undef
  * applies the changes after the call returns (WriteOpts.background).
  */
 export async function writeItemNodes<R extends { repo: string; n: Node | null | undefined; readAt: Date }>(db: Db, reads: readonly R[], o: { background?: boolean } = {}): Promise<R[]> {
-  const ok = reads.filter((r) => r.n && r.n.repository?.name === r.repo && ownedBy(r.n, r.repo));
+  const ok = reads.filter((r) => r.n && nodeKey(r.n) === r.repo);
   if (!ok.length) return [];
   await writeEach(db, ok.map((r) => ({ repo: r.repo, kind: r.n.__typename === "PullRequest" ? "pr" : "issue", detail: r.n.state === "OPEN" ? "full" : "light", n: r.n, readAt: iso(r.readAt) })), { force: true, background: o.background });
   return ok;
@@ -1445,8 +1446,8 @@ export async function reconcileRepo(db: Db, client: Querier, name: string, now: 
   await attempt(async () => {
     for (const r of stale) {
       const sentAt = iso(new Date());
-      const n: Node = (await client.query(ONE_QUERY, { owner: ownerOf(name), name, number: r.number })).repository?.issueOrPullRequest;
-      if (n && n.repository?.name === name && ownedBy(n, name)) {
+      const n: Node = (await client.query(ONE_QUERY, { ...ghRepo(name), number: r.number })).repository?.issueOrPullRequest;
+      if (n && nodeKey(n) === name) {
         read.push({ repo: name, kind: n.__typename === "PullRequest" ? "pr" : "issue", detail: n.state === "OPEN" ? "full" : "light", n, readAt: sentAt });
         updated++;
         if (read.length >= FULL_PAGE) await attempt(store);

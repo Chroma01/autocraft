@@ -73,7 +73,7 @@ import { coreHealthOf } from "../runner/core-health.ts";
 import { loadPassFaults } from "../runner/core-pass-faults.ts";
 import { cachedAhead, loadRouteView, ownRunner, runnerRoute, viewFor, type AheadView, type RouteView } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { ownerOf } from "../owners.ts";
+import { ghRepo } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { GITHUB_IDENTITY_KEY, identityOf, plainLogin } from "../github/identity.ts";
@@ -1245,17 +1245,17 @@ const SHA40 = /^[0-9a-f]{40}$/;
 function gitTested(root = fixupDir(), tested: TestedRead = readTested): TestedHolds {
   return async (repo, number, head, shas) => {
     if (!SHARED_NAME.test(repo) || !SHA40.test(head) || !shas.every((s) => SHA40.test(s))) return null;
-    const git = new Git(exec, root, repo), org = ownerOf(repo);
+    const git = new Git(exec, root, repo), { owner: org, name: ghName } = ghRepo(repo);
     try {
-      if (!await git.fetchCommit(org, repo, head)) {
-        await git.fetchPr(org, repo, number).catch(() => null);
-        if (!await git.fetchCommit(org, repo, head)) return null;
+      if (!await git.fetchCommit(org, ghName, head)) {
+        await git.fetchPr(org, ghName, number).catch(() => null);
+        if (!await git.fetchCommit(org, ghName, head)) return null;
       }
       const base = (await tested(repo, number, head)).base;
-      const tips = [head, ...(base && await git.fetchCommit(org, repo, base) ? [base] : [])];
+      const tips = [head, ...(base && await git.fetchCommit(org, ghName, base) ? [base] : [])];
       const out = new Set<string>();
       for (const sha of shas) {
-        if (!await git.fetchCommit(org, repo, sha)) continue;
+        if (!await git.fetchCommit(org, ghName, sha)) continue;
         for (const tip of tips) if ((await git.git(["merge-base", "--is-ancestor", sha, tip])).code === 0) { out.add(sha); break; }
       }
       return out;
@@ -1279,16 +1279,16 @@ export function gitStartsUnder(root = fixupDir(), gitOf: (repo: string) => Git =
   return async (repo, number, head, shas) => {
     const out = new Set<string>();
     if (!SHARED_NAME.test(repo) || !SHA40.test(head)) return out;
-    const git = gitOf(repo), org = ownerOf(repo);
+    const git = gitOf(repo), { owner: org, name: ghName } = ghRepo(repo);
     try {
-      if (!await git.fetchCommit(org, repo, head)) {
-        await git.fetchPr(org, repo, number).catch(() => null);
-        if (!await git.fetchCommit(org, repo, head)) return out;
+      if (!await git.fetchCommit(org, ghName, head)) {
+        await git.fetchPr(org, ghName, number).catch(() => null);
+        if (!await git.fetchCommit(org, ghName, head)) return out;
       }
       for (const sha of new Set(shas)) {
         if (!SHA40.test(sha)) continue;
         try {
-          if (await git.fetchCommit(org, repo, sha) && await isAncestor(git, sha, head)) out.add(sha);
+          if (await git.fetchCommit(org, ghName, sha) && await isAncestor(git, sha, head)) out.add(sha);
         } catch {
           // Not read: not an ancestor.
         }

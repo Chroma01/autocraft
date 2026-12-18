@@ -35,7 +35,7 @@ import { DEFAULT_TOOLCHAIN, isRustToolchain, repoToolchain } from "../../build/t
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { Git } from "../../github/git.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { REPIN_LOCK_MAX_MS } from "../../stages/registry.ts";
 import { fetchScript } from "../../worker/rust.ts";
 import type { TaskStep } from "../../data/build/types.ts";
@@ -630,7 +630,7 @@ export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: s
       const p = (async () => {
         const git = new Git(ctx.deps.exec, ctx.deps.root, name);
         try {
-          return { git, head: await git.fetchBase(ownerOf(name), name, await branchOf(ctx.db, name), "refs/train/upstream") };
+          return { git, head: await git.fetchBase(ownerOf(name), ghNameOf(name), await branchOf(ctx.db, name), "refs/train/upstream") };
         } catch (e) {
           ctx.log(`  the default branch of ${name} could not be fetched for a repin: ${oneLine(String((e as Error).message ?? e), 160)}`);
           return null;

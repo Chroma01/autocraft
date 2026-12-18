@@ -1,7 +1,9 @@
-// Owner (GitHub org or user) of each repo. Repo names are unique across owners, so items keep the bare name as key; the
-// owner is a property of the `repos` row, and every row names one. A repo without a row has no owner: nothing reads it
-// from GitHub or writes to it until it has one (UnknownOwnerError). A repo GitHub data names (a webhook, an installation) is
-// matched to its row by the repo's GitHub id, else by its exact `owner/name` (resolveRepo), never by the name alone.
+// Owner (GitHub org or user) and GitHub name of each repo. Items keep the repo's key (the `repos` row's `name`); its owner and
+// its current name on GitHub (`gh_name`, null while it is the key) are properties of the row, and every row names an owner.
+// The key is never used as a GitHub name: every name AutoCraft sends to GitHub or shows comes from slugOf, ghRepo or ghNameOf
+// (test/repo-slug-source.test.ts). A repo without a row has no owner: nothing reads it from GitHub or writes to it until it has
+// one (UnknownOwnerError). A repo GitHub data names (a webhook, an installation) is matched to its row by the repo's GitHub id,
+// else by its exact `owner/name` (resolveRepo), never by the name alone.
 //
 // The home owner is the instance's own org (settings `home_owner`, else the AUTOCRAFT_HOME_OWNER environment variable).
 // It is used only where a home org is meant: the sync lists its repos, and a bare ref (`craft-libs#12`) a person or model
@@ -43,6 +45,8 @@ const REFRESH_MS = 30_000;
 /** A repo missing from the cache asks an async reader again in the background, at most this often. */
 const MISS_RELOAD_MS = 1000;
 let cache = new Map<string, string>();
+// The GitHub name of each owned repo whose name on GitHub is not its key (a renamed repo).
+let ghNames = new Map<string, string>();
 // Repo keys by GitHub id, and by lower-case `owner/name` on GitHub with the row's id (null when unknown).
 let byId = new Map<number, string>();
 let bySlug = new Map<string, { key: string; id: number | null }>();
@@ -76,16 +80,19 @@ export async function reloadOwners(read: () => Promise<OwnerTable>): Promise<voi
 
 function setOwners(t: OwnerTable): void {
   const next = new Map<string, string>();
+  const names = new Map<string, string>();
   const ids = new Map<number, string>();
   const slugs = new Map<string, { key: string; id: number | null }>();
   for (const r of t.rows) {
     if (!r.owner) continue;
     next.set(r.name, r.owner);
+    if (r.gh_name && r.gh_name !== r.name) names.set(r.name, r.gh_name);
     const id = r.github_id ?? null;
     if (id !== null) ids.set(id, r.name);
     slugs.set(slugKey(r.owner, r.gh_name ?? r.name), { key: r.name, id });
   }
   cache = next;
+  ghNames = names;
   byId = ids;
   bySlug = slugs;
   storedHome = t.home && OWNER.test(t.home) ? t.home : null;
@@ -199,14 +206,18 @@ export function ownerOf(repo: string): string {
 export const ownedBy = (repo: string, owner: string): boolean => knownOwner(repo)?.toLowerCase() === owner.toLowerCase();
 
 /**
- * The known repo a written ref names, or null: `owner/name` matches the repo's owner and name (any case), and a bare name (owner
- * null) is the home owner's repo only, never another owner's repo of that name. With no home owner set, a bare name names none.
+ * The known repo a written ref names, or null: `owner/name` matches the repo's owner and its current or tracked name (any case),
+ * and a bare name (owner null) is the home owner's repo only, never another owner's repo of that name. With no home owner set, a
+ * bare name names none.
  */
 export function writtenRepo(owner: string | null, name: string): string | null {
   // knownOwner first: a miss reloads the cache, home owner included.
   const known = knownOwner(name);
   const o = (owner ?? homeOwner())?.toLowerCase();
   if (!o) return null;
+  // The repo's current GitHub name first; then its key, the name it had when it was tracked.
+  const current = keyOf(o, name);
+  if (current !== null) return current;
   if (known?.toLowerCase() === o) return name;
   const lower = name.toLowerCase();
   for (const [repo, by] of cache) if (repo.toLowerCase() === lower && by.toLowerCase() === o) return repo;
@@ -214,13 +225,13 @@ export function writtenRepo(owner: string | null, name: string): string | null {
 }
 
 /**
- * A repo key as a person writes it, the form writtenRepo reads back as that key: the bare key of a home owner's repo, `owner/name`
+ * A repo key as a person writes it, the form writtenRepo reads back as that key: the GitHub name of a home owner's repo, `owner/name`
  * of another owner's. A repo with no known owner keeps its key.
  */
 export function writtenFormOf(repo: string): string {
   const o = knownOwner(repo);
   if (o === null) return repo;
-  return o.toLowerCase() === homeOwner()?.toLowerCase() ? repo : `${o}/${repo}`;
+  return o.toLowerCase() === homeOwner()?.toLowerCase() ? ghNameOf(repo) : `${o}/${ghNameOf(repo)}`;
 }
 
 /** writtenRepo of a written `owner/name` or bare `name`; throws an Error that says what to write instead. */
@@ -277,25 +288,59 @@ export function homeOwner(): string | null {
 /** The owners ownerOf answers with and the home owner, as one string: changes when the cache does. */
 export function ownersStamp(): string {
   refresh();
-  return JSON.stringify([homeOwner(), ...[...cache].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))]);
+  const byKey = (a: [string, unknown], b: [string, unknown]): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  return JSON.stringify([homeOwner(), ...[...cache].sort(byKey), ...[...ghNames].sort(byKey)]);
 }
 
-/** `owner/name` of a known repo name; throws UnknownOwnerError for a repo without an owner. */
-export const slugOf = (repo: string): string => `${ownerOf(repo)}/${repo}`;
+/** The repo's current name on GitHub: its `gh_name`, else its key. The key itself is never sent to GitHub or shown as a name. */
+export function ghNameOf(repo: string): string {
+  refresh();
+  return ghNames.get(repo) ?? repo;
+}
 
-/** Every known repo's owner, by repo name: what a process with no database gets with its task (slugIn). */
+/** The repo's GitHub owner and name, as a GraphQL query's `owner` and `name`; throws UnknownOwnerError for a repo without an owner. */
+export const ghRepo = (repo: string): { owner: string; name: string } => ({ owner: ownerOf(repo), name: ghNameOf(repo) });
+
+/** `owner/name` of a known repo on GitHub, the one form every GitHub path, URL and shown name takes; throws UnknownOwnerError for a repo without an owner. */
+export const slugOf = (repo: string): string => `${ownerOf(repo)}/${ghNameOf(repo)}`;
+
+/** slugOf(), or null for a repo without an owner. */
+export function knownSlug(repo: string): string | null {
+  const o = knownOwner(repo);
+  return o === null ? null : `${o}/${ghNameOf(repo)}`;
+}
+
+/** Every known repo's owner, by repo key: what an older worker reads from its task (slugIn's fallback). */
 export function knownOwners(): Record<string, string> {
   refresh();
   return Object.fromEntries(cache);
 }
 
+/** Every known repo's `owner/name` on GitHub, by repo key: what a process with no database gets with its task (slugIn). */
+export function knownSlugs(): Record<string, string> {
+  refresh();
+  return Object.fromEntries([...cache].map(([k, o]) => [k, `${o}/${ghNames.get(k) ?? k}`]));
+}
+
+/** The repo maps a task carries: `slugs` (knownSlugs), and `owners` (knownOwners), all a task from an older server has. */
+export type TaskRepos = { slugs?: Record<string, string>; owners?: Record<string, string> };
+
+const GH_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+
 /**
- * slugOf() for a process with no database (a build pod, a worker): from the owners the server sent with its task. Throws
- * UnknownOwnerError for a repo it names no valid owner of, so nothing is read under a guessed owner.
+ * slugOf() for a process with no database (a build pod, a worker): from the slugs the server sent with its task, else from its
+ * owners (an older server's task, whose repo names were their keys). Throws UnknownOwnerError for a repo it names no valid
+ * `owner/name` of, so nothing is read under a guessed owner.
  */
-export function slugIn(owners: Record<string, string> | undefined): (repo: string) => string {
+export function slugIn(t: TaskRepos): (repo: string) => string {
   return (repo) => {
-    const o = owners && Object.hasOwn(owners, repo) ? owners[repo]! : null;
+    const slug = t.slugs && Object.hasOwn(t.slugs, repo) ? t.slugs[repo]! : null;
+    if (slug !== null) {
+      const i = slug.indexOf("/");
+      if (i > 0 && OWNER.test(slug.slice(0, i)) && GH_NAME.test(slug.slice(i + 1))) return slug;
+      throw new UnknownOwnerError(repo);
+    }
+    const o = t.owners && Object.hasOwn(t.owners, repo) ? t.owners[repo]! : null;
     if (o === null || !OWNER.test(o)) throw new UnknownOwnerError(repo);
     return `${o}/${repo}`;
   };
@@ -310,6 +355,7 @@ export function splitSlug(s: string): { owner: string | null; name: string } {
 /** Test hook: forgets the cached owners, the home owner and the database. */
 export function resetOwners(): void {
   cache = new Map();
+  ghNames = new Map();
   byId = new Map();
   bySlug = new Map();
   storedHome = null;

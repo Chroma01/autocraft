@@ -5,7 +5,7 @@
 
 /** One extra checkout of the gate, as an operator configures it. */
 export type ExtCheckout = {
-  /** Repo name, resolved to `owner/name` through the owners the task carries. */
+  /** Repo key, resolved to `owner/name` through the slugs the task carries. */
   repo: string;
   /** The gate input holding the commit; a value that is not a full commit id fails the task. */
   refInput?: string;

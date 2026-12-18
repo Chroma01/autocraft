@@ -11,7 +11,7 @@ import { ONE_QUERY, Transient, backgroundWritesApplied, writeItemNodes, type Que
 import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
 import { noteUnits } from "../db/path-meter.ts";
-import { knownOwner, ownedBy, ownerOf, resolveRepo } from "../owners.ts";
+import { ghRepo, knownOwner, ownedBy, ownerOf, resolveRepo } from "../owners.ts";
 import { reloadRepoOwners } from "../repos.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadStoredComment, moveRepos, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
@@ -322,7 +322,7 @@ export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: Dr
       const readAt = new Date();
       unanswered++;
       try {
-        const data = await client.query(ONE_QUERY, { owner: ownerOf(r.repo), name: r.repo, number: r.number });
+        const data = await client.query(ONE_QUERY, { ...ghRepo(r.repo), number: r.number });
         return { r, repo: r.repo, n: data.repository?.issueOrPullRequest, readAt };
       } catch (e) {
         opts.log?.(`webhook re-read ${r.repo}#${r.number}: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
