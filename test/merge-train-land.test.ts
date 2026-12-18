@@ -1500,7 +1500,7 @@ test("a merge pause started during a split keeps the new car's summary intact wh
   const start: CarCi["start"] = async () => ({ ok: false, error: NOT_GRANTED });
   const events: MergeEvent[] = [];
   const ctx = ctxOf(w, waiting, new Map([[1, pr1]]), { ...ci, start }, events);
-  const cars = await startLayers(ctx, { base: m0, root: m0, below: null, belowCount: 0, splitOf: 1, why: "rebuilt after #2 was ejected", layers: [[{ number: 1, head: pr1 }]] });
+  const cars = await startLayers(ctx, { base: m0, root: m0, below: null, belowCount: 0, splitOf: 1, why: "rebuilt after #2 was ejected", layers: [[{ number: 1, head: pr1 }]], ends: [] });
   assert.equal(cars.length, 1);
   const row = await w.db.k.selectFrom("merge_batches").select(["state", "summary"]).where("id", "=", cars[0]!.id).executeTakeFirstOrThrow();
   assert.deepEqual(row, { state: "checking", summary: "rebuilt after #2 was ejected" }, "keeps the split reason without appending a start failure");

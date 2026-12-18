@@ -4,7 +4,7 @@
 // The car CI is faked; the cars, ejections and events are real rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadCars, loadEjections, loadTrain, openBurst, recordEjections, updateCars } from "../src/data/merge/train.ts";
+import { loadCars, loadEjections, loadTrain, openBurst, recordEjections, replaceCars, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addCarFix, carFixesAt } from "../src/data/landing/index.ts";
 import type { Db } from "../src/db/index.ts";
@@ -12,7 +12,7 @@ import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
-import { applyVerdict, decideFailure, handleFailures, rebuildWithTriageFix, splitParts, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
+import { applyVerdict, decideFailure, endRows, handleFailures, rebuildWithTriageFix, splitParts, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import { rebuildFrom } from "../src/merge/train/outside.ts";
 import { repinFailed } from "../src/merge/train/pass.ts";
 import { repinFailedText } from "../src/merge/train/repin.ts";
@@ -60,10 +60,10 @@ function worldOf(db: Db, queue: Waiting[]): World {
   return { ctx, events, started, reran, failing, cancelled };
 }
 
-/** A split's parts, recorded and opened as real rows, one car per part. */
+/** A split's parts, recorded and opened as real rows, one car per part, in the write that ends the cars they replace. */
 const startInto = (w: World) => async (ctx: PassCtx, input: StartInput): Promise<Car[]> => {
   w.started.push(input);
-  return openBurst(ctx.db, input.layers.map((l, i) => ({
+  return replaceCars(ctx.db, REPO, endRows(input.ends, ctx.now.toISOString()), input.layers.map((l, i) => ({
     repo: REPO, base: input.base, tip: `part${i}`, below: input.below?.id ?? null, root: input.root, members: l.map((p) => ({ ...p, resolved: false })), splitOf: input.splitOf,
   })), ctx.now.toISOString(), "test");
 };
@@ -108,6 +108,37 @@ test("a culprit is ejected and never lands: it leaves the car and the cars above
     for (const n of [1, 3]) assert.ok(inCars.includes(n), `#${n} is rebuilt`);
     const rows = await loadEjections(db, REPO);
     assert.deepEqual(rows.map((r) => [r.number, r.outcome]), [[2, null]]);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a split stopped before its parts are recorded leaves the red car and the car above as they were, and the next pass splits", async () => {
+  const db = await migrated();
+  try {
+    const [red, above] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1), member(2), member(3), member(4)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(5)], state: "open" },
+    ], AT, "test");
+    const w = worldOf(db, [1, 2, 3, 4, 5].map(waiting));
+    const split = { kind: "split" as const, parts: splitParts(red!.members, 2) };
+    // The runner stops while the parts are built: the first part is built, the second part's build never returns.
+    let built = 0;
+    const stopping: typeof REBUILD.build = async (git, i) => {
+      if (built++) throw new Error("the runner stopped");
+      return await REBUILD.build(git, i);
+    };
+    await assert.rejects(applyVerdict(w.ctx, await loadTrain(db, REPO), red!, failed(), noFacts(), split, { rebuild: { ...REBUILD, build: stopping } }));
+    const before = await loadTrain(db, REPO);
+    assert.deepEqual(before.cars.map((c) => c.id), [red!.id, above!.id], "the red car and the car above are still the train, and no part is recorded");
+
+    await applyVerdict(w.ctx, before, before.cars[0]!, failed(), noFacts(), split, { rebuild: REBUILD });
+    const train = await loadTrain(db, REPO);
+    assert.equal((await loadCars(db, [red!.id])).get(red!.id)?.state, "split");
+    const parts = train.cars.filter((c) => c.splitOf === red!.id);
+    assert.ok(parts.length >= 2, "the next pass splits the red car");
+    assert.deepEqual(parts.flatMap((c) => c.members.map((m) => m.number)).sort(), [1, 2, 3, 4]);
+    assert.ok(!train.cars.some((c) => c.id === above!.id), "the car above ended with the split");
   } finally {
     await db.close();
   }
