@@ -269,16 +269,16 @@ A review that posts on its item (full, issue and investigation reviews always; d
 6. What the reviewer read and traced, folded in a `<details>` block.
 7. `Reviewed at <head>.`, then `Recommendation: …` as the last line.
 
-The model's paragraphs, lists and code blocks are kept. Mentions, raw HTML, issue references and links outside the repository's owner are removed, and a heading in model text becomes a bold line.
+The model's paragraphs, lists and code blocks are kept. Mentions, raw HTML, issue references and links outside the repository's owner are removed, and a heading in model text becomes a bold line. A code fence or backtick that GitHub might read differently from the cleaning (a fence after a list or quote marker, a fence left open, a backtick without a partner on its line) is escaped, so model text cannot open code that swallows the lines after it.
 
 On a pull request the text is one GitHub pull request review (event `COMMENT`) at the reviewed head. A finding whose replacement lines, else whose line, one hunk of the PR's diff holds is an inline comment on that line instead, with its replacement as a suggested change the author can apply, and starts with the note line as the body does; the body keeps its heading and a pointer to the comment. The review goes out as one plain comment with every finding in its body when:
 
 - the review was steered to commits pushed after its head;
 - the PR is closed or at another head when the review is posted;
 - the body or an inline comment is over GitHub's comment limit (the comment is then split);
-- GitHub refuses the review for good, such as an anchor outside the diff.
+- GitHub refuses the review for good, such as an anchor outside the diff. A rate limit, the secondary limit's HTTP 403 included, is not a refusal: the review waits for the limit.
 
-A replacement whose code holds a mention is left out, as removing the mention would change the code. Replies to AutoCraft's inline comments reach the next review as discussion threads. Issue reviews and investigations are always one comment.
+A replacement whose code holds a mention is left out, as removing the mention would change the code; its finding is then anchored on its own line. An empty replacement deletes the lines. Replies to AutoCraft's inline comments reach the next review as discussion threads. Issue reviews and investigations are always one comment, and post-merge reviews and fix checks post nothing on the item.
 
 ### The gate
 

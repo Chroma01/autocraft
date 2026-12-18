@@ -28,7 +28,7 @@ export const DISCUSSION_QUERY = `query($owner: String!, $name: String!, $number:
       reviews(last: 100) { nodes { author { login __typename } authorAssociation createdAt body state } }
       reviewThreads(last: 100) { nodes { isResolved isOutdated path line originalLine
         head: comments(first: 1) { nodes { id author { login __typename } authorAssociation createdAt body } }
-        tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation body } } } }
+        tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation createdAt body } } } }
     }
   }
 }`;

@@ -12,6 +12,7 @@ import { clearEffectError } from "../data/effects/index.ts";
 import { comparedDigest, comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
 import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
+import { rateLimited } from "../github/unsent.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
@@ -216,7 +217,7 @@ async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Not
 /**
  * A review of a pull request (Effect `comment` with `review`): one pull request review with inline comments (src/github/write.ts
  * ghPrReview), else the review as comments (`comment`). The comments go out when the PR is closed or at another head than the review
- * read, when GitHub refuses the review for good (a 4xx but a rate limit: an inline anchor outside the diff, a permission the identity
+ * read, when GitHub refuses the review for good (a 4xx but a rate limit, the secondary one's 403 too: an inline anchor outside the diff, a permission the identity
  * lacks), and when an earlier send already posted them. Its body carries the row's marker, so a resend finds it first.
  */
 async function prReview(db: Db, d: WriterDeps, e: Of<"comment">, review: PrReview, row: EffectRow, reads: GuardReads): Promise<unknown> {
@@ -232,7 +233,8 @@ async function prReview(db: Db, d: WriterDeps, e: Of<"comment">, review: PrRevie
   if ("refused" in r) return await asComment(r.refused);
   if (r.code !== 0) {
     const status = httpStatus(r);
-    if (status !== null && status >= 400 && status < 500 && status !== 429) return await asComment(`GitHub refused the review: ${oneLine(r.stderr || r.stdout)}`);
+    // GitHub's secondary rate limit answers 403: the review waits for the limit (src/effects/paced.ts), as comments would hit it too.
+    if (status !== null && status >= 400 && status < 500 && status !== 429 && !rateLimited(r.stderr || r.stdout)) return await asComment(`GitHub refused the review: ${oneLine(r.stderr || r.stdout)}`);
     throw failed(`${itemId(e.item)}: the review was not posted`, r);
   }
   return { url: reviewUrl(r.stdout), review: true, inline: review.comments.length };

@@ -14,7 +14,7 @@ import { RECOMMENDED } from "./report.ts";
 import { t, tk } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, outsideCode, stripLinks } from "../review/post-format.ts";
-import { codeParts, dropMentions } from "../review/public-text.ts";
+import { codeParts, dropMentions, unambiguous } from "../review/public-text.ts";
 import { splitDiff } from "../review/diff.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
@@ -405,20 +405,21 @@ const rank = (f: Finding): number => (f.blocking ? 0 : f.severity === "high" ? 1
 /**
  * Model prose as posted, keeping its paragraphs, lists and code blocks: no mentions, raw HTML, issue references or links outside
  * the repo's owner (stripLinks); outside code, a heading reads as a bold line, so it does not outrank the post's own lines, and
- * blank lines and trailing spaces are tidied.
+ * blank lines and trailing spaces are tidied. A fence or backtick run GitHub might read otherwise than the cleaning is escaped
+ * (unambiguous), so every code block the text keeps is closed inside it.
  */
 function cleanBlock(s: string, owner: string | undefined): string {
-  const parts = codeParts(s.replace(/\r\n?/g, "\n"));
+  const parts = codeParts(unambiguous(s.replace(/\r\n?/g, "\n")));
   // A text part between code spans starts or ends inside a line: a heading is only a whole line.
   const bold = parts.map((p, i) => (i % 2 ? p : p.replace(/(^|\n) {0,3}#{1,6}[ \t]+([^\n]+?)(?:[ \t]+#+)?[ \t]*(?=\n|$)/g, (m: string, nl: string, text: string, at: number) =>
     (!nl && i > 0) || (at + m.length === p.length && i < parts.length - 1) ? m : `${nl}**${text}**`))).join("");
   return outsideCode(stripLinks(bold, owner), (x) => x.replace(/[ \t]+(?=\n)/g, "").replace(/\n{3,}/g, "\n\n")).trim();
 }
 
-/** `code` in a fenced block whose fence no backtick run in the code closes. */
+/** `code` in a fenced block whose fence no backtick run in the code closes; empty code is an empty block. */
 function fenced(info: string, code: string): string {
   const fence = "`".repeat(Math.max(3, ...[...code.matchAll(/`+/g)].map((m) => m[0].length + 1)));
-  return `${fence}${info}\n${code}\n${fence}`;
+  return code ? `${fence}${info}\n${code}\n${fence}` : `${fence}${info}\n${fence}`;
 }
 
 /** The new-side line ranges of each file's hunks in a pull request's diff: the lines GitHub takes a review comment on. */
@@ -438,14 +439,13 @@ function hunksOf(diff: string): Hunks {
 }
 
 /**
- * Where a finding's inline comment goes: its suggestion's lines when one hunk holds them all (the comment then carries the
- * suggested change), else its line when a hunk holds it; null when the diff holds neither.
+ * Where a finding's inline comment goes: the lines of `s`, the suggestion it posts, when one hunk holds them all (the comment
+ * then carries the suggested change), else its line when a hunk holds it; null when the diff holds neither.
  */
-function anchorOf(f: Finding, hunks: Hunks): { line: number; startLine?: number; suggests: boolean } | null {
+function anchorOf(f: Finding, s: Suggestion | undefined, hunks: Hunks): { line: number; startLine?: number; suggests: boolean } | null {
   const ranges = f.file ? hunks.get(f.file) : undefined;
   if (!ranges) return null;
   const within = (a: number, b: number): boolean => ranges.some(([x, y]) => a >= x && b <= y);
-  const s = f.suggestion;
   if (s && within(s.start, s.end)) return { line: s.end, ...(s.start < s.end && { startLine: s.start }), suggests: true };
   if (f.line && within(f.line, f.line)) return { line: f.line, suggests: false };
   return null;
@@ -461,13 +461,16 @@ type Layout = { body: string; comments: PrReview["comments"] };
  * (`**<n>. <severity> · <class>** <title>`) with its place, explanation, fix and suggested change; what the reviewer checked,
  * folded; the reviewed head; and the recommendation, always last. With `hunks` (a pull request's diff), a finding a hunk holds
  * becomes an inline comment on its line and the body keeps its heading and a pointer to it. Model text is cleaned (cleanBlock),
- * and a suggested change whose code holds a mention is left out, as removing the mention would change the code.
+ * and a suggested change whose code holds a mention is left out, as removing the mention would change the code. The body's
+ * parts around the folded block, the folded text and each inline comment are cleaned once more as a whole, so no text of one
+ * field reaches into the next: the recommendation stays the last line and the folded block stays closed.
  */
 function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
   const scope = scopeOf(task);
   const owner = knownOwner(task.item.repo) ?? undefined;
   const clean = (s: string, max?: number): string => cleanLine(stripLinks(s.replace(/\s+/g, " "), owner), max);
   const block = (s: string): string => cleanBlock(s, owner);
+  const whole = (parts: string[]): string => stripLinks(parts.filter(Boolean).join("\n\n"), owner);
   const foot = !task.headAtStart ? ""
     : r.steeredTo ? t("Reviewed at {head}, with the commits pushed up to {to}.", { head: short(task.headAtStart), to: short(r.steeredTo) })
     : t("Reviewed at {head}.", { head: short(task.headAtStart) });
@@ -480,14 +483,15 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
     const fix = f.fix ? block(f.fix) : "";
     const s = f.suggestion && dropMentions(f.suggestion.code) === f.suggestion.code ? f.suggestion : undefined;
     const lines = s ? (s.start === s.end ? t("line {n}", { n: s.start }) : t("lines {from} to {to}", { from: s.start, to: s.end })) : "";
-    const anchor = hunks && file ? anchorOf(f, hunks) : null;
+    const anchor = hunks && file ? anchorOf(f, s, hunks) : null;
     const text = (inline: boolean): string[] => [
       block(f.detail),
       fix && (fix.includes("\n") ? `**${t("Fix")}**\n\n${fix}` : `**${t("Fix:")}** ${fix}`),
-      !s ? "" : inline && anchor?.suggests ? fenced("suggestion", s.code) : `${t("Suggested change to {lines}:", { lines })}\n\n${fenced("", s.code)}`,
+      !s ? "" : inline && anchor?.suggests ? fenced("suggestion", s.code)
+        : s.code ? `${t("Suggested change to {lines}:", { lines })}\n\n${fenced("", s.code)}` : t("Suggested change: remove {lines}.", { lines }),
     ];
     if (anchor && file) {
-      comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: [heading, ...text(true)].filter(Boolean).join("\n\n") });
+      comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: whole([heading, ...text(true)]) });
       return `${heading}\n${t("See the comment on {where}.", { where })}`;
     }
     return [where ? `${heading}\n${where}` : heading, ...text(false)].filter(Boolean).join("\n\n");
@@ -501,9 +505,9 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
     inv.test ? t("Failing test: {path}", { path: `\`${inv.test.path.replace(/`/g, "")}\`` }) : "",
   ] : [];
   const checked = r.checked ? block(r.checked) : "";
-  const folded = checked ? `<details><summary>${t("What was checked")}</summary>\n\n${checked}\n\n</details>` : "";
+  const folded = checked ? `<details><summary>${t("What was checked")}</summary>\n\n${whole([checked])}\n\n</details>` : "";
   // A body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply), fenced blocks closed and reopened.
-  const body = [restrictedLabel(task), verdictLine(scope, task, r), block(r.summary), ...cause, ...findings, folded, foot, closingLine(scope, r, clean)].filter(Boolean).join("\n\n");
+  const body = [whole([restrictedLabel(task), verdictLine(scope, task, r), block(r.summary), ...cause, ...findings]), folded, whole([foot, closingLine(scope, r, clean)])].filter(Boolean).join("\n\n");
   return { body, comments };
 }
 
@@ -514,12 +518,13 @@ export function reviewPost(task: Task, r: TaskResult): string {
 
 /**
  * The review of a pull request as one GitHub pull request review at its reviewed head, the findings its diff holds as inline
- * comments (layout). Undefined for an issue review or investigation, a review without a head or diff, and one steered to commits
- * pushed after its head (its lines may be of a later commit than its diff).
+ * comments (layout). Undefined for an issue review or investigation; a post-merge review or fix check, whose PR is merged or past
+ * the reviewed head by the time it posts; a review without a head or diff; and one steered to commits pushed after its head (its
+ * lines may be of a later commit than its diff).
  */
 export function reviewOnPr(task: Task, r: TaskResult, diff: string | null | undefined): PrReview | undefined {
   const scope = scopeOf(task);
-  if (scope === "issue" || scope === "investigate" || !task.headAtStart || r.steeredTo || diff == null) return undefined;
+  if (scope === "issue" || scope === "investigate" || scope === "post-merge" || scope === "fix-check" || !task.headAtStart || r.steeredTo || diff == null) return undefined;
   const { body, comments } = layout(task, r, hunksOf(diff));
   return { head: task.headAtStart, body, comments };
 }

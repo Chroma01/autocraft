@@ -1061,7 +1061,7 @@ export async function ghPrReview(w: Writer, g: CommentGrant, exec: Exec, live: L
   exec = await laneExec(w, g, exec);
   const body = posted(note, o.body);
   const comments = o.comments.map((c) => ({ path: c.path, line: c.line, side: "RIGHT", ...(c.startLine !== undefined && { start_line: c.startLine, start_side: "RIGHT" }), body: posted(note, c.body) }));
-  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body, head: o.head, inline: comments.length },
+  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body, head: o.head, inline: comments.length, comments: comments.map((c) => ({ path: c.path, line: c.line, ...(c.start_line !== undefined && { startLine: c.start_line }), body: c.body })) },
     ["api", "-X", "POST", `repos/${slugOf(o.repo)}/pulls/${o.number}/reviews`, "--input", "-"], JSON.stringify({ commit_id: o.head, event: "COMMENT", body, comments }),
     { key: onceKey(body, o.head), find: async (since, taken) => { const url = await reviewMade(ghRead(exec), { repo: o.repo, number: o.number, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
 }

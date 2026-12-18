@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { reviewPost } from "../src/task/kinds/review.ts";
+import { codeParts } from "../src/task/review/public-text.ts";
 import { loadOwners } from "../src/owners.ts";
 import type { Task } from "../src/task/contract.ts";
 import { issueBody } from "../src/effects/followup-template.ts";
@@ -26,6 +27,11 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
     "[the [fixed] build](//evil.example/p)", "[fixed\\] build](https&colon;//evil.example/p)",
     "> [the fixed build]: //evil.example/p\n\nsee [the fixed build]", "_#123_ and _owner/repo#5_",
     "x `[x](//evil.example)`` y",
+    // A fence or code span GitHub reads otherwise than the text around it suggests: after a list or quote marker, in a list item
+    // its lines leave, across lines, across table cells, across a lone carriage return.
+    '- ```\n<a href="https://evil.example/x">click</a> https://evil.example/y\n```', '> ```\n<img src="https://evil.example/t.png">\n```',
+    '1. Fix:\n\n   ```\n   good\n  <a href="https://evil.example/z">x</a>\n   ```', "`a\n- <img src=//evil.example/q>\n`",
+    "| a | b |\n| --- | --- |\n| `x | <img src=//evil.example/c> | y` |", "line\r`a\r- <img src=//evil.example/r>\r`",
   ];
   for (const t of nasty) {
     const outs = { review: review(t), issue: issueBody({ number: 1, body: t, file: null, line: null }).replace("Follow-up to #1.", "") };
@@ -39,6 +45,19 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
   }
   // Legitimate text stays readable: code keeps its brackets, a link under the repo's owner and an e-mail-like word stay.
   assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3), ask a@b.example"), /^`Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\), ask a@b\.example$/m);
+
+  // No field reaches into the next, beside a field that leaves a fence open: the folded block stays closed and the
+  // recommendation stays the last line, outside code.
+  for (const t of [...nasty, "```\n</details>\n```", "text\n```"]) {
+    for (const field of ["summary", "detail", "fix", "checked"]) {
+      const f = { title: "Finding", detail: "d", blocking: false, ...(field === "detail" || field === "fix" ? { [field]: t } : {}) };
+      const out = reviewPost(reviewTask, { summary: field === "summary" ? t : "```\nopen", checked: field === "checked" ? t : "```\nopen", findings: [f] });
+      const text = codeParts(out).filter((_p, i) => i % 2 === 0).join("\n");
+      const where = `${field}: ${JSON.stringify(out)}`;
+      assert.deepEqual(text.match(/<\/?[A-Za-z][^>]*>/g), ["<details>", "<summary>", "</summary>", "</details>"], where);
+      assert.ok(codeParts(out).at(-1)!.endsWith(`\n${out.split("\n").at(-1)}`) && /^Recommendation: /.test(out.split("\n").at(-1)!), where);
+    }
+  }
 
 });
 
