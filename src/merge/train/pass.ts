@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideHistory, loadOutsideSeen, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
+import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -102,12 +102,12 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const ci: CarCi = d.ci ?? githubCarCi(db, d, { log });
   // The repo's parameters, its train, its default branch, the outside push series it waits on and the outside pushes it saw (stored
   // in merge_repo_state: each merge job may run in a process of its own) and the later steps' reads (PassCtx.early), in one wave.
-  const [params, before, branch, seen, history, openChecks, ended, stored] = await db.together(() => Promise.all([
-    loadParams(db, repo, now), loadTrain(db, repo), branchOf(db, repo), dryRun ? Promise.resolve(null) : loadOutsideSeen(db, repo),
-    dryRun ? Promise.resolve([]) : loadOutsideHistory(db, repo),
+  const [params, before, branch, series, openChecks, ended, stored] = await db.together(() => Promise.all([
+    loadParams(db, repo, now), loadTrain(db, repo), branchOf(db, repo), dryRun ? Promise.resolve({ seen: null, history: [] }) : loadOutsideSeries(db, repo),
     dryRun ? Promise.resolve(null) : openSuccessMergeChecks(db, repo), dryRun ? Promise.resolve(null) : loadEndedCarBranches(db, repo, BRANCH_SWEEP * 5),
     loadTrainMarks(db, repo),
   ]));
+  const { seen, history } = series;
   // A release reads every head again and tries every car of one again: marks another code version noted are forgotten, except the
   // stale CI answers (a git read of each PR head, which no release changes).
   const marks: TrainMarks = stored.version === codeVersion() ? stored : { version: codeVersion(), unreadable: {}, single: {}, stale: stored.stale };

@@ -248,14 +248,20 @@ export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promis
 /** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
 export type OutsideSeen = { head: string; at: string; first: string; ready?: true };
 
-/** The repo's outside push waited on, or null. 1 statement. */
-export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen | null> {
+/** The repo's outside push waited on, or null, with the outside pushes it kept (outside_history; empty when none): the pass's one read of both. 1 statement. */
+export async function loadOutsideSeries(db: Db, repo: string): Promise<{ seen: OutsideSeen | null; history: OutsidePush[] }> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first", "outside_history"]).where("repo", "=", repo));
-  if (!r?.outside_sha || !r.outside_at || !r.outside_first) return null;
+  const stored = parseOutsideHistory(r?.outside_history);
+  const history = stored.map(({ head, at }) => ({ head, at }));
+  if (!r?.outside_sha || !r.outside_at || !r.outside_first) return { seen: null, history };
   const seen = { head: r.outside_sha, at: r.outside_at, first: r.outside_first };
-  const ready = parseOutsideHistory(r.outside_history).some((p) => p.head === seen.head && p.readySince === seen.first);
-  return ready ? { ...seen, ready: true } : seen;
+  return { seen: stored.some((p) => p.head === seen.head && p.readySince === seen.first) ? { ...seen, ready: true } : seen, history };
+}
+
+/** The repo's outside push waited on, or null. 1 statement. */
+export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen | null> {
+  return (await loadOutsideSeries(db, repo)).seen;
 }
 
 /** An outside push the train saw: the default branch head, and when it was first seen (src/merge/train/outside.ts withOutsidePush). */
@@ -275,9 +281,7 @@ function parseOutsideHistory(raw: string | null | undefined): StoredOutsidePush[
 
 /** The outside pushes the repo's series kept (outside_history; the series' ending does not clear them). Empty when none. 1 statement. */
 export async function loadOutsideHistory(db: Db, repo: string): Promise<OutsidePush[]> {
-  const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_history"]).where("repo", "=", repo));
-  return parseOutsideHistory(r?.outside_history).map(({ head, at }) => ({ head, at }));
+  return (await loadOutsideSeries(db, repo)).history;
 }
 
 /**
