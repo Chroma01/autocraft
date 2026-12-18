@@ -674,7 +674,7 @@ async function noteUnreadable(ctx: PassCtx, later: readonly LaterPr[], merged: r
   if (changed) await saveMarks(ctx);
 }
 
-/** Drops the marks of PRs that left the queue, and the unreadable heads of PRs with a new head; stores them when any changed or `changed`. */
+/** Drops the marks of PRs that left the queue, and the unreadable heads of PRs with a new head; stores them when any changed. */
 async function forgetUnreadable(ctx: PassCtx): Promise<void> {
   const marks = ctx.marks;
   if (!marks) return;
