@@ -18,6 +18,7 @@ import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
 import { visibleTo } from "../api/visible.ts";
+import { resolveRepoArgs } from "../api/item-ref.ts";
 import { t } from "../../i18n/index.ts";
 import { ITEMS_MAX } from "../api/v2/request.ts";
 import { allowedImage, ImageProxy, imageTokenSource, registerImageRepos } from "./images.ts";
@@ -500,6 +501,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const wait = commandItems.take(session.login.toLowerCase(), route.items(json));
       if (wait) return out({ status: 429, json: { error: tooManyItems(wait) }, headers: { "retry-after": String(wait) } });
     }
+    await resolveRepoArgs(params!, url.searchParams);
     const run = async (): Promise<Res> => await route.handler(db, {
       method, path: url.pathname, params: params!, query: url.searchParams, form: new URLSearchParams(), json,
       user: makeUser(db, box, provider, session, writes, await githubIdentity(db) === "app", read?.permissions),

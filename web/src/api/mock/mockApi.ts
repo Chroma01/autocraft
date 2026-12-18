@@ -121,7 +121,7 @@ export function createMockApi(): Api {
       settings: mcpMock.meSettings,
     }),
     repos: () => wait(REPOS, 10),
-    repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
+    repoOwners: () => wait({ owners: Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), slugs: Object.fromEntries(REPOS.map((r) => [r, `${mockOwnerOf(r)}/${r}`])) }, 10),
     reportError: async () => {},
     discord: {
       setup: () => wait(structuredClone(discord)),

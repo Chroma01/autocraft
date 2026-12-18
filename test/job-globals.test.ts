@@ -265,6 +265,7 @@ const ALLOWED: Record<string, string> = {
   "transcripts/index.ts:storing": PROCESS,
   "worker/environment.ts:building": KEYED,
   "worker/warm.ts:locks": KEYED,
+  "../web/src/lib/links.ts:slugs": SETUP,
   "../web/src/lib/links.ts:owners": SETUP,
   "access.ts:commands": TABLE,
   "agents/call.ts:units": ALS,

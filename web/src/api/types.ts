@@ -5,6 +5,12 @@ import type { UserSettings, UserSettingsReply } from "../../../src/remote/protoc
 import type { DiffLine } from "../../../src/prompts/diff.ts";
 export type RepoName = string;
 
+/** GET /api/repos/owners: by repo key, each visible repo's owner and its `owner/name` on GitHub, for repos with a known owner. */
+export interface RepoNames {
+  owners: Record<RepoName, string>;
+  slugs: Record<RepoName, string>;
+}
+
 export interface ItemRef {
   repo: RepoName;
   number: number;

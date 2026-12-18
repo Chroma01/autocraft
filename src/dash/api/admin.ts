@@ -33,6 +33,7 @@ import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type M
 import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
+import { repoKeyOf } from "./item-ref.ts";
 
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
@@ -80,6 +81,8 @@ const required = (v: unknown, what: string): string => {
   if (typeof v !== "string" || !v.trim()) throw new HttpError(400, `${what} is required`);
   return v.trim();
 };
+/** The key of the repo a request's `name` writes as `owner/name`, or bare for the home owner's; an unknown one as repoKeyOf keeps it. */
+const repoNamed = async (v: unknown): Promise<string> => await repoKeyOf(required(v, "name"));
 
 // Library errors (AccessError, RepoError, setRule's range checks) are messages
 // for the operator.
@@ -282,7 +285,7 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
 /** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who read every repo's (allRepos). */
 export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
   if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
-  const name = required(req.query.get("name"), "name");
+  const name = await repoNamed(req.query.get("name"));
   if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${name} is not a known repo`);
   return await oneRepo(db, req, name);
 }
@@ -342,7 +345,7 @@ const maySwitch = async (req: Req, repo: string): Promise<boolean> => await mayR
 /** One repo's build feature switch (src/dash/api/build.ts switchFeature holds the rule). */
 export async function buildFeatureSwitch(db: Db, req: Req): Promise<TrackedRepo> {
   const b = body(req);
-  const name = required(b.name, "name");
+  const name = await repoNamed(b.name);
   if (!isFeature(b.feature)) throw new HttpError(400, "feature is not a build feature");
   if (typeof b.on !== "boolean") throw new HttpError(400, "on must be true or false");
   await switchFeature(db, req, b.feature, b.on, name);
@@ -530,7 +533,7 @@ export async function auditLog(db: Db, req: Req): Promise<AuditPage> {
 
 // An operator, or a maintainer with write access to the repo, sets the checks whose failure does not stop a merge.
 export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
+  const name = await repoNamed(body(req).name);
   await requireRunRepo(req, name);
   const check = required(body(req).check, "check");
   const changed = await refused(async () => {
@@ -548,7 +551,7 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
 
 /** A tracked repo the request may run (an operator, or a maintainer with write access to it), from the body's `name`. */
 async function mergeRepo(db: Db, req: Req): Promise<string> {
-  const name = required(body(req).name, "name");
+  const name = await repoNamed(body(req).name);
   await requireRunRepo(req, name);
   if (!(await loadTrackedRepos(db, [name])).has(name)) throw new HttpError(404, `${name} is not tracked`);
   return name;
@@ -604,7 +607,7 @@ export async function mergeReportRoute(db: Db, req: Req, repo: string): Promise<
 // An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo (rerun failed jobs,
 // push a fix PR, open an issue for an infrastructure failure), whether or not the repo's automatic work is on.
 export async function mainFixApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
+  const name = await repoNamed(body(req).name);
   await requireRunRepo(req, name);
   const changed = await refused(async () => {
     try {

@@ -1,6 +1,7 @@
 import type { HiddenRepos } from "../../hidden-sql.ts";
-import { knownOwner } from "../../owners.ts";
+import { knownOwner, knownSlug } from "../../owners.ts";
 import { HttpError } from "../server/util.ts";
+import type { RepoNames } from "../../../web/src/api/types.ts";
 import type { Req, User } from "../types.ts";
 import { securityRepo } from "../../security/rules.ts";
 import { canSeeInternals, isAddedStaff } from "./staff.ts";
@@ -52,11 +53,18 @@ export async function allVisibleRepos(db: Db, req: Req): Promise<string[]> {
   return p;
 }
 
-/** Owner of each visible repo with a known owner; the web app builds GitHub links from it. */
-export async function repoOwners(db: Db, req: Req): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  for (const r of await allVisibleRepos(db, req)) { const o = knownOwner(r); if (o) out[r] = o; }
-  return out;
+/**
+ * GET /api/repos/owners: by repo key, each visible repo's owner and its `owner/name` on GitHub (knownSlug), for repos with a
+ * known owner. The web app builds GitHub links from the slugs and writes a repo to the API as its slug.
+ */
+export async function repoOwners(db: Db, req: Req): Promise<RepoNames> {
+  const owners: Record<string, string> = {}, slugs: Record<string, string> = {};
+  for (const r of await allVisibleRepos(db, req)) {
+    const o = knownOwner(r), slug = knownSlug(r);
+    if (o) owners[r] = o;
+    if (slug) slugs[r] = slug;
+  }
+  return { owners, slugs };
 }
 
 /**

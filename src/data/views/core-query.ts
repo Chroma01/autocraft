@@ -8,7 +8,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemOfValue, KINDS, updatedRange, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
-import { writtenRepo } from "../../owners.ts";
+import { keyOfWritten, writtenRepo } from "../../owners.ts";
 import { heldExpr } from "../intake/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
 import { hasSecurityVerdict, isDuplicateClose } from "../triage/fragments.ts";
@@ -173,7 +173,8 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
     case "priority": return e("x.priority", "in", vs);
     case "size": return e("x.size", "in", vs);
     case "kind": return e("x.classified", "in", vs.map((v) => KINDS[v]!));
-    case "repo": return kx.inList(db, "x.repo", vs);
+    // `owner/name`, or a bare name of the home owner's repo (keyOfWritten): another owner's repo of that name matches nothing.
+    case "repo": return kx.inList(db, "x.repo", vs.map(keyOfWritten));
     case "author": return any(vs.map((v) => kx.ciEq(db, "x.author", eb.val(v))));
     case "area": {
       const named = vs.filter((v) => v !== "none");

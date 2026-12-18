@@ -6,13 +6,13 @@
 // send commands, which the act rule (write access on the repo) checks as on GitHub.
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
 import { itemPath } from "../../../web/src/lib/links.ts";
-import { knownOwner } from "../../owners.ts";
+import { homeOwner, knownOwner, knownSlug, OWNER, slugOf } from "../../owners.ts";
 import { frame } from "../../itemtools/server/tools.ts";
 import * as modelQueue from "../api/model-queue.ts";
 import * as userSettings from "../api/user-settings.ts";
 import { MAX_RESERVE, userReserve } from "../../remote/reserve.ts";
 import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
-import { parseItemRef } from "../api/item-ref.ts";
+import { parseItemRef, writtenKey } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
 import { githubUser } from "../../github/users.ts";
@@ -183,8 +183,8 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
     if (v === undefined || v === null) continue;
     const t = spec[k]!;
     if (t === "repos") {
-      if (!Array.isArray(v) || v.length > 500 || !v.every((x) => typeof x === "string" && x.length <= 200)) throw new BadArgs(`"${k}" must be a list of repo names`);
-      out[k] = v as unknown as string;
+      if (!Array.isArray(v) || v.length > 500 || !v.every((x) => typeof x === "string" && x.length <= 200)) throw new BadArgs(`"${k}" must be a list of repos`);
+      out[k] = (v as string[]).map((x) => (x === "all" ? x : repoArg(k, x))) as unknown as string;
       continue;
     }
     // A call id only grows (AUTOINCREMENT), so it has no cap of its own below the largest safe integer.
@@ -226,8 +226,11 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
       continue;
     }
     if (typeof v !== "string") throw new BadArgs(`"${k}" must be a string`);
-    const s = t === "repo" ? v.slice(v.lastIndexOf("/") + 1) : v;
-    if (t === "repo" && !REPO.test(s)) throw new BadArgs(`"${k}" must be a repository name such as "photocraft"`);
+    if (t === "repo") {
+      out[k] = repoArg(k, v);
+      continue;
+    }
+    const s = v;
     if (t === "head" && !HEAD.test(s)) throw new BadArgs(`"${k}" must be the full commit id get_item gave as head`);
     if ((t === "id" || t === "cursor" || t === "item") && (s.length > 300 || /[\0-\x1f]/.test(s))) throw new BadArgs(`"${k}" is not valid`);
     if (t === "text" && s.length > COMMAND_TEXT_MAX) throw new BadArgs(`"${k}" is ${s.length} characters, over the ${COMMAND_TEXT_MAX} characters a command takes`);
@@ -238,6 +241,16 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
     out[k] = s;
   }
   return out;
+}
+
+/**
+ * The key of the repo argument `k` writes as `owner/name`, or bare for the home owner's. An unknown repo, or another owner's,
+ * stays a name no key equals (writtenKey), so it gets the answer a repo the user may not see or write gets.
+ */
+function repoArg(k: string, v: string): string {
+  const i = v.indexOf("/");
+  if (!REPO.test(v.slice(i + 1)) || (i >= 0 && !OWNER.test(v.slice(0, i)))) throw new BadArgs(`"${k}" must be a repository as owner/name, such as "${homeOwner() ?? "owner"}/photocraft"`);
+  return writtenKey(v);
 }
 
 const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, string>; query?: Record<string, string | undefined>; json?: unknown } = {}): Req => {
@@ -259,6 +272,9 @@ const GITHUB_STATES = ["open", "closed", "merged"];
 const AUTOCRAFT_SEARCH_STATES: string[] = AUTOCRAFT_STATES.filter((s) => s !== "none");
 const STEP_VALUES = Object.keys(STEPS) as StepValue[];
 
+/** How a repo argument is written. */
+const REPO_AS = "as owner/name (a bare name is a repository of the home organization)";
+
 const FORMAT = { type: "string", enum: ["text", "json"], description: "text (default) or json: one JSON object, for scripts." } as const;
 
 export const TOOLS = [
@@ -274,7 +290,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        repo: { type: "string", description: "Only this repository, e.g. photocraft. Default: every repository you can see." },
+        repo: { type: "string", description: `Only this repository, ${REPO_AS}. Default: every repository you can see.` },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many PRs (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page." },
       },
@@ -299,7 +315,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        repo: { type: "string", description: "Only this repository, e.g. photocraft." },
+        repo: { type: "string", description: `Only this repository, ${REPO_AS}.` },
         since: { type: "string", description: "Only problems last seen at or after this: an ISO time or a duration before now, such as 90m, 6h or 2d." },
         format: FORMAT,
       },
@@ -328,7 +344,7 @@ export const TOOLS = [
       properties: {
         query: { type: "string", maxLength: 200, description: "The Items search text: words a title contains, item references (repo#12) for exactly those items, and the page's qualifiers such as is:draft or sort:created." },
         view: { type: "string", enum: SEARCH_VIEWS, description: "Start from one of the Items page's views: needs (open, asks you), mine, all (open), new, hot, discord, bugs, ready, running, waiting, duplicates." },
-        repo: { type: "string", description: "Only this repository, e.g. photocraft." },
+        repo: { type: "string", description: `Only this repository, ${REPO_AS}.` },
         kind: { type: "string", enum: ["issue", "pr"] },
         state: { type: "string", enum: [...GITHUB_STATES, ...AUTOCRAFT_SEARCH_STATES], description: "A GitHub state (open, closed, merged) or an AutoCraft state: running, waiting (for anything but the author), author (waiting for the author), stopped (needs an answer), held, backlog, done. Replaces the view's state of the same kind. Default: every state." },
         step: { type: "string", enum: STEP_VALUES, description: "Only items whose live work is at this step, e.g. review, fix-up, merge; recommend is an item back with its recommendation." },
@@ -348,7 +364,7 @@ export const TOOLS = [
       type: "object", additionalProperties: false, required: ["intent"],
       properties: {
         intent: { type: "string", minLength: 1, maxLength: SEMANTIC_QUERY_MAX, description: "What you are looking for, in plain words, e.g. \"exported images lose their colour profile\"." },
-        repo: { type: "string", description: "Only this repository, e.g. photocraft. Default: every repository you can see." },
+        repo: { type: "string", description: `Only this repository, ${REPO_AS}. Default: every repository you can see.` },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
       },
     },
@@ -360,7 +376,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
-        repo: { type: "string", description: "The repository, e.g. photocraft." },
+        repo: { type: "string", description: `The repository, ${REPO_AS}.` },
         since: { type: "string", description: "An ISO time with Z or an offset, such as 2026-12-01T00:00:00Z, or a day, such as 2026-12-01 (UTC midnight): also the items closed or merged at or after it. Without it, open items only." },
         cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
         format: FORMAT,
@@ -466,7 +482,7 @@ export const WORKFLOW_COMMAND_TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "on"],
       properties: {
-        repo: { type: "string", description: "The repository, e.g. \"photocraft\"." },
+        repo: { type: "string", description: `The repository, ${REPO_AS}.` },
         switch: { type: "string", enum: ["review", "fix", "merge", "mainfix"], description: "Which switch; review when left out." },
         on: { type: "boolean" },
       },
@@ -475,7 +491,7 @@ export const WORKFLOW_COMMAND_TOOLS = [
   },
 ] as const;
 
-const REPO_HELP = "The repository, e.g. \"photocraft\".";
+const REPO_HELP = `The repository, ${REPO_AS}.`;
 
 /** A repository's settings and work as on the Repositories, Pipeline and Tasks pages, offered with the command tools; each handler checks write access on the repo again. */
 export const REPO_CONTROL_TOOLS = [
@@ -742,7 +758,7 @@ export const WORKSPACE_TOOLS = [
   {
     name: "workspace_base",
     description: "The repo's current default-branch commit, the base workspace_open checks out by default, with its branch and Main CI state.",
-    inputSchema: { type: "object", additionalProperties: false, required: ["repo"], properties: { repo: { type: "string", description: "Repository name, e.g. \"photocraft\"." }, format: FORMAT } },
+    inputSchema: { type: "object", additionalProperties: false, required: ["repo"], properties: { repo: { type: "string", description: `The repository, ${REPO_AS}.` }, format: FORMAT } },
     annotations: { readOnlyHint: true },
   },
   {
@@ -751,7 +767,7 @@ export const WORKSPACE_TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
-        repo: { type: "string", description: "Repository name, e.g. \"photocraft\"." },
+        repo: { type: "string", description: `The repository, ${REPO_AS}.` },
         base: { type: "string", description: "A full commit id of the default branch AutoCraft has seen (default: the current head)." },
         patch: { type: "string", description: "A unified diff against base, applied with git apply before any other call: text files only, at most 5 MiB." },
         env: { type: "string", description: "The kubernetes build environment, when more than one takes workspaces." },
@@ -874,11 +890,11 @@ export const SETTINGS_TOOLS = [
       properties: {
         reserve_five_hour: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the 5-hour plan window kept free." },
         reserve_weekly: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the weekly plan window kept free." },
-        repos: { type: "array", items: { type: "string" }, description: "Repos your Task Runners take calls from; [\"all\"] or an empty list takes every repo." },
+        repos: { type: "array", items: { type: "string" }, description: `Repos your Task Runners take calls from, each ${REPO_AS}; ["all"] or an empty list takes every repo.` },
         interactive_slots: { type: "integer", minimum: 0, description: "Slots for interactive calls such as Discord replies." },
         manual_only: { type: "boolean", description: "Take only the calls you picked, calls for work you started or approved, and follow-ups of your own sessions." },
         fix_red_main: { type: "boolean", description: "Take Fix red main calls of fix_red_main_repos on repos where Fix red main is on, also under manual only; it adds no other work." },
-        fix_red_main_repos: { type: "array", items: { type: "string" }, description: "The repos fix_red_main covers; [\"all\"] or an empty list covers every repo." },
+        fix_red_main_repos: { type: "array", items: { type: "string" }, description: `The repos fix_red_main covers, each ${REPO_AS}; ["all"] or an empty list covers every repo.` },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -886,7 +902,7 @@ export const SETTINGS_TOOLS = [
 ] as const;
 
 const PROMPT_ID_HELP = `A prompt id from list_prompts, e.g. review.opus; ${GUIDANCE_PROMPT_ID} with repo for a repository's guidance.`;
-const GUIDANCE_REPO_HELP = `With id ${GUIDANCE_PROMPT_ID}: the repository whose guidance it is, e.g. photocraft.`;
+const GUIDANCE_REPO_HELP = `With id ${GUIDANCE_PROMPT_ID}: the repository whose guidance it is, ${REPO_AS}.`;
 const REV_HELP = "A revision number, release (the running release's default) or active (what runs now).";
 
 /** The Prompts page's reads, offered to every token. */
@@ -1761,7 +1777,8 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (since !== undefined && !isDay(since)) throw new BadArgs(`"since" must be a day, YYYY-MM-DD`);
   let q = [PRESETS.find((p) => p.id === view)?.query ?? "", query ?? ""].join(" ").trim();
   // Each argument replaces the term of its key the view or the query gave.
-  if (a.repo !== undefined) q = withTerm(q, "repo", [a.repo as string]);
+  // An unknown repo has no slug and stays as written; needVisible below refuses it.
+  if (a.repo !== undefined) q = withTerm(q, "repo", [knownSlug(a.repo as string) ?? (a.repo as string)]);
   if (kind !== undefined) q = withTerm(q, "type", [kind]);
   if (state !== undefined) q = GITHUB_STATES.includes(state) ? withTerm(q, "state", [state]) : withTerm(q, "autocraft", [state]);
   if (step !== undefined) q = withTerm(q, "step", [step]);
@@ -1960,26 +1977,27 @@ const MONITOR_LEGEND = [
 // ---- repository settings ------------------------------------------------------------
 
 /** The repo argument of a settings tool: a repository the user can see. */
-async function settingsRepo(env: McpEnv, raw: unknown, spec: Record<string, Kind>, required: string[]): Promise<{ a: Record<string, string | number | boolean>; user: User; repo: string }> {
+async function settingsRepo(env: McpEnv, raw: unknown, spec: Record<string, Kind>, required: string[]): Promise<{ a: Record<string, string | number | boolean>; user: User; repo: string; slug: string }> {
   requireCommands(env);
   const a = args(raw, spec, required);
   const user = await env.user(true);
   const repo = a.repo as string;
   if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${repo} is not a repository AutoCraft tracks`);
-  return { a, user, repo };
+  // The settings routes take the repo as written (`name` in their body); its owner/name resolves back to this key.
+  return { a, user, repo, slug: slugOf(repo) };
 }
 
 /** set_fix_red_main: POST /api/repos/mainfix-approve or mainfix-revoke. */
 async function setFixRedMain(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
-  await adm.mainFixApproval(env.db, reqOf(user, { method: "POST", json: { name: repo } }), a.on as boolean);
+  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
+  await adm.mainFixApproval(env.db, reqOf(user, { method: "POST", json: { name: slug } }), a.on as boolean);
   return { text: a.on ? `Fix red main is approved for ${repo}.` : `Fix red main is revoked for ${repo}.` };
 }
 
 /** set_optional_check: POST /api/repos/optional-check-add or optional-check-remove. */
 async function setOptionalCheck(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", check: "id", optional: "flag" }, ["repo", "check", "optional"]);
-  const r = await adm.optionalCheck(env.db, reqOf(user, { method: "POST", json: { name: repo, check: a.check } }), a.optional as boolean);
+  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", check: "id", optional: "flag" }, ["repo", "check", "optional"]);
+  const r = await adm.optionalCheck(env.db, reqOf(user, { method: "POST", json: { name: slug, check: a.check } }), a.optional as boolean);
   return { text: `${a.check as string} is ${a.optional ? "now" : "no longer"} an optional check of ${repo}. Optional checks: ${r.optionalChecks.length ? r.optionalChecks.join(", ") : "none"}.` };
 }
 
@@ -1999,18 +2017,18 @@ async function setTrustedUser(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** set_build_feature: POST /api/repos/build-feature. */
 async function setBuildFeature(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", feature: "id", on: "flag" }, ["repo", "feature", "on"]);
+  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", feature: "id", on: "flag" }, ["repo", "feature", "on"]);
   if (!(BUILD_FEATURES as readonly string[]).includes(a.feature as string)) throw new BadArgs(`"feature" must be one of ${BUILD_FEATURES.join(", ")}`);
-  await adm.buildFeatureSwitch(env.db, reqOf(user, { method: "POST", json: { name: repo, feature: a.feature, on: a.on } }));
+  await adm.buildFeatureSwitch(env.db, reqOf(user, { method: "POST", json: { name: slug, feature: a.feature, on: a.on } }));
   return { text: `${a.feature as string} is ${a.on ? "on" : "off"} for ${repo}.` };
 }
 
 /** set_merge_settings: POST /api/repos/merge-settings. */
 async function setMergeSettingsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", quiet_minutes: "count", hold_minutes: "count", hold_auto: "flag", runs: "count", beta: "number", takeover_hours: "count" }, ["repo"]);
+  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", quiet_minutes: "count", hold_minutes: "count", hold_auto: "flag", runs: "count", beta: "number", takeover_hours: "count" }, ["repo"]);
   if (a.hold_minutes !== undefined && a.hold_auto === true) throw new BadArgs(`give "hold_minutes" or "hold_auto", not both`);
   const json = {
-    name: repo, quietMinutes: a.quiet_minutes, runs: a.runs, beta: a.beta, takeoverHours: a.takeover_hours,
+    name: slug, quietMinutes: a.quiet_minutes, runs: a.runs, beta: a.beta, takeoverHours: a.takeover_hours,
     holdMinutes: a.hold_auto === true ? "auto" : a.hold_minutes,
   };
   const r = await adm.setMergeSettings(env.db, reqOf(user, { method: "POST", json }));
@@ -2020,15 +2038,15 @@ async function setMergeSettingsTool(env: McpEnv, raw: unknown): Promise<ToolResu
 
 /** set_merge_dry_run: POST /api/repos/merge-dry-run. */
 async function setMergeDryRunTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
-  const r = await adm.setMergeDryRunRoute(env.db, reqOf(user, { method: "POST", json: { name: repo, on: a.on } }));
+  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
+  const r = await adm.setMergeDryRunRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, on: a.on } }));
   return { text: r.dryRun ? `The merge queue of ${repo} runs dry: nothing is pushed, opened or merged.` : `The merge queue of ${repo} is live.` };
 }
 
 /** set_merge_check: POST /api/repos/merge-check. */
 async function setMergeCheckTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
-  const r = await adm.setMergeCheckRoute(env.db, reqOf(user, { method: "POST", json: { name: repo, on: a.on } }));
+  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
+  const r = await adm.setMergeCheckRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, on: a.on } }));
   return { text: `The "${MERGE_CHECK_NAME}" check is ${r.on ? "on" : "off"} for ${repo}${r.changed ? "" : " (unchanged)"}.` };
 }
 

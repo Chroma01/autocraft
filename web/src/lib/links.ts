@@ -1,19 +1,32 @@
 // Readable URLs for items, batches. No framework imports: the server and the tests load this file directly.
-import type { ItemKind } from "../api/types.ts";
+import type { ItemKind, RepoNames } from "../api/types.ts";
 
-// Owner of each visible repo, from `/api/repos/owners`, set before the app renders and after a repo is tracked. Repo names are
-// unique across owners. A repo the API names no owner for gets no GitHub link.
+// Each visible repo's owner and `owner/name` on GitHub, by repo key, from `/api/repos/owners`, set before the app renders and after
+// a repo is tracked. A repo the API names no owner for gets no GitHub link.
 let owners: Record<string, string> = {};
-export const setRepoOwners = (next: Record<string, string>): void => { owners = next; };
-/** The owner of a repo given as `owner/name`, or bare with an owner the API named; null otherwise. */
+let slugs: Record<string, string> = {};
+export const setRepoOwners = (next: RepoNames): void => { owners = next.owners; slugs = next.slugs; };
+/** The owner of a repo given as `owner/name`, or as a key the API named an owner for; null otherwise. */
 export const ownerOfRepo = (repo: string): string | null => (repo.includes("/") ? repo.slice(0, repo.indexOf("/")) : owners[repo] ?? null);
-/** `owner/name` of a repo given bare or as `owner/name`; null when its owner is not known. */
-export const repoSlug = (repo: string): string | null => { const o = ownerOfRepo(repo); return o === null ? null : `${o}/${shortRepo(repo)}`; };
+/** `owner/name` on GitHub (a renamed repo's current name) of a repo given as its key or as `owner/name`; null when its owner is not known. */
+export const repoSlug = (repo: string): string | null => {
+  if (repo.includes("/")) return repo;
+  if (Object.hasOwn(slugs, repo)) return slugs[repo]!;
+  const o = ownerOfRepo(repo);
+  return o === null ? null : `${o}/${repo}`;
+};
+/** A repo as the API takes it: `owner/name` when known (a bare name would be the home owner's), else as given. */
+export const apiRepo = (repo: string): string => repoSlug(repo) ?? repo;
+/** `https://github.com/<owner>/<name>` of a repo, or null when its owner is not known. */
+export const githubRepoUrl = (repo: string): string | null => {
+  const slug = repoSlug(repo);
+  return slug === null ? null : `https://github.com/${slug.split("/").map(encodeURIComponent).join("/")}`;
+};
 
 /** The issue or PR on GitHub, or null when the repo's owner is not known. Without a known `kind` the issue URL is used; GitHub redirects /issues/N to the PR when N is one. */
 export const githubItemUrl = (repo: string, number: number, kind?: ItemKind | null): string | null => {
-  const o = ownerOfRepo(repo);
-  return o === null ? null : `https://github.com/${o}/${encodeURIComponent(shortRepo(repo))}/${kind === "pr" ? "pull" : "issues"}/${number}`;
+  const base = githubRepoUrl(repo);
+  return base === null ? null : `${base}/${kind === "pr" ? "pull" : "issues"}/${number}`;
 };
 
 /** `/items/<repo>/<n>`; the repo is the short name the dashboard shows. */
@@ -50,6 +63,6 @@ export function decisionItem(id: string): { repo: string; number: number } | nul
 }
 
 /** A file at a commit on GitHub, at the given line, or null when the repo's owner is not known. */
-export const githubBlobUrl = (repo: string, sha: string, path: string, line?: number): string | null => ownerOfRepo(repo) === null ? null :
-  `https://github.com/${encodeURIComponent(ownerOfRepo(repo)!)}/${encodeURIComponent(shortRepo(repo))}/blob/${encodeURIComponent(sha)}/${path.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
+export const githubBlobUrl = (repo: string, sha: string, path: string, line?: number): string | null => githubRepoUrl(repo) === null ? null :
+  `${githubRepoUrl(repo)!}/blob/${encodeURIComponent(sha)}/${path.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
 
