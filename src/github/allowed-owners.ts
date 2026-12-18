@@ -12,7 +12,7 @@ import * as control from "../data/control/index.ts";
 import * as discord from "../data/discord/index.ts";
 import * as mirror from "../data/mirror/index.ts";
 import { OWNER } from "../owners.ts";
-import { accountByLogin, AppError, installationRepos, installations, type AppDeps, type Installation } from "./app.ts";
+import { accountByLogin, AppError, installationRepoList, installations, repoIdAt, type AppDeps, type Installation } from "./app.ts";
 import { readAppSecrets } from "./install-token.ts";
 import { removeInstallation } from "./write.ts";
 import type { Db } from "../db/index.ts";
@@ -153,8 +153,8 @@ export async function listRepoOwner(db: Db, by: string, owner: string, reason: "
 
 /**
  * Takes an account off the list. Refused for an account that must stay allowed: by login, by the account id of a kept
- * owner, or because its installation covers a tracked or filing-only repo (`repos` keeps an owner's old login after a
- * rename, so the repo names decide). Returns false when it was not listed. Audited as `app-owner-remove`.
+ * owner, or because its installation covers a tracked or filing-only repo (coveredKeptRepo). Returns false when it was
+ * not listed. Audited as `app-owner-remove`.
  */
 export async function removeOwner(db: Db, by: string, login: string, app: AppSecrets | null, deps: AppDeps = {}): Promise<boolean> {
   const row = (await allowedOwners(db)).find((o) => lower(o.login) === lower(login.trim()));
@@ -205,13 +205,22 @@ async function verdictIn(db: Db, view: EnforceView, inst: Pick<Installation, "ow
 }
 
 /**
- * The first tracked or filing-only repo an installation covers, as GitHub names it (`owner/name`), or null. Matched by
- * name alone: names are unique across owners, and `repos` keeps an owner's old login after a rename. A list cut at
+ * The first tracked or filing-only repo an installation covers, as GitHub names it (`owner/name`), or null. A repo of the
+ * same name under another owner is a fork or copy, unless it is the kept repo itself after a rename or transfer (`repos`
+ * keeps an owner's old login): GitHub's redirect from the kept `owner/name` to that repo's id tells which. A list cut at
  * installationRepos's cap throws, so an installation too large to read is kept.
  */
 async function coveredKeptRepo(view: EnforceView, app: AppSecrets, id: number, deps: AppDeps): Promise<string | null> {
-  const kept = new Set(view.keptRepos.map((r) => lower(r.name)));
-  return (await installationRepos(app, id, deps, true)).find((n) => kept.has(lower(n.slice(n.indexOf("/") + 1)))) ?? null;
+  const { token, repos } = await installationRepoList(app, id, deps, true);
+  for (const r of repos) {
+    const slash = r.fullName.indexOf("/");
+    const [owner, name] = [lower(r.fullName.slice(0, slash)), lower(r.fullName.slice(slash + 1))];
+    for (const k of view.keptRepos) {
+      if (lower(k.name) !== name) continue;
+      if (lower(k.owner) === owner || (r.id !== null && (await repoIdAt(token, k.owner, k.name, deps)) === r.id)) return r.fullName;
+    }
+  }
+  return null;
 }
 
 export type EnforceDeps = AppDeps & { log?: (line: string) => void };
