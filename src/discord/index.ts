@@ -27,13 +27,14 @@ import { Alerts, installAlertCommands, type DmRest } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
 import { dropIssueTexts, installIssueNew } from "./issue-new.ts";
 import { installPanel, postPanel } from "./panel.ts";
+import { installCommandPanel, watchCommandPanels } from "./command-panel.ts";
 import { installRolePanel, roleConfig, type MergedCheck, type RoleRest, RoleConfigError, rolePanelState, setRoleConfig, watchRoleGrants, watchRolePanel } from "./role-panel.ts";
 import { DiscordConfigError, readKeyFile, readTokenFile, type DiscordKeys } from "./keys.ts";
 import { forgetAuthor, forgetMessages, handleDispatch, setStatus } from "./store.ts";
 import { forgetFollowsOf } from "./threads.ts";
 import { ThreadResults } from "./results.ts";
 import { ChannelAlerts } from "./channel-alerts.ts";
-import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerChannels, loadRunnerRoles, markAlerts, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
+import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerChannels, loadRunnerRoles, markAlerts, markCommand, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -135,6 +136,7 @@ export function installInteractions(ix: Interactions, d: InteractionDeps): void 
   installPanel(ix, db, installIssueNew(ix, { db, keys, search, log }));
   installAlertCommands(ix, d.alerts);
   installRolePanel(ix, { db, keys, rest: d.rest, log, baseUrl, ...(d.roleCheck && { check: d.roleCheck }) });
+  installCommandPanel(ix, { db, keys, rest: d.rest, log });
 }
 
 /** Starts the gateway when configured. A bad configuration or a failed connection is logged and never stops the caller. */
@@ -165,6 +167,7 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   installInteractions(interactions, { db, keys, rest, search, alerts, log, baseUrl: envVar("BASE_URL") ?? null });
   alerts.start(signal);
   watchRolePanel(db, rest, log, signal);
+  watchCommandPanels(db, rest, log, signal);
   watchRoleGrants(db, keys, rest, log, signal);
   watchRunnerMembers(db, keys, rest, log, signal);
   const results = new ThreadResults({ db, keys, rest, log });
@@ -192,6 +195,7 @@ const USAGE = `usage: autocraft-server discord forget --message <message link or
        autocraft-server discord watch <channel id> | unwatch <channel id>
        autocraft-server discord review <channel id> | unreview <channel id>
        autocraft-server discord runner-channel <channel id> on|off
+       autocraft-server discord command-channel <channel id> on|off
        autocraft-server discord alerts-channel <channel id> on|off
        autocraft-server discord runner-roles [<guild id>] | runner-role add|remove <guild id> <role id> | roles [<guild id>]
        autocraft-server discord panel post <channel id>
@@ -248,7 +252,11 @@ async function discord(args: string[]): Promise<void> {
     }
   } else if (sub === "channels") {
     for (const c of await listChannelBriefs(db))
-      console.log(`${c.watched ? "watched " : "-       "} ${c.review ? "review " : "-      "} ${c.runner ? "runner " : "-      "} ${c.alerts ? "alerts " : "-      "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
+      console.log(`${c.watched ? "watched " : "-       "} ${c.review ? "review " : "-      "} ${c.runner ? "runner " : "-      "} ${c.command ? "command " : "-       "} ${c.alerts ? "alerts " : "-      "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
+  } else if (sub === "command-channel" && a && (b === "on" || b === "off")) {
+    if (!await markCommand(db, a, b === "on")) die("no such channel; the bot has not reported it");
+    await audit(db, "cli", b === "on" ? "discord-command-channel" : "discord-uncommand-channel", a);
+    console.log(b === "on" ? `the operators' control panel is pinned in ${a}` : `no control panel in ${a}`);
   } else if (sub === "runner-channel" && a && (b === "on" || b === "off")) {
     if (!await markRunner(db, a, b === "on")) die("no such channel; the bot has not reported it");
     // A server with no runner channel left allows nobody: the restricted Task Runners connected there end.
@@ -332,5 +340,5 @@ async function discord(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | review | unreview | runner-channel | alerts-channel | runner-roles | runner-role add|remove | roles | panel post | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
+  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | review | unreview | runner-channel | alerts-channel | runner-roles | runner-role add|remove | roles | panel post | command-channel on|off | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
 };

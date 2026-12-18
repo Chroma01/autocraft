@@ -11,8 +11,8 @@ export type ChannelReport = {
   /** A forum parent (Discord type 15): it takes posts, not messages. */
   forum?: boolean;
 };
-export type ChannelRow = { channelId: string; guildId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean; alerts: boolean; defaultRepo: string | null; category: string | null };
-export type ChannelBrief = { channelId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean; alerts: boolean };
+export type ChannelRow = { channelId: string; guildId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean; command: boolean; alerts: boolean; defaultRepo: string | null; category: string | null };
+export type ChannelBrief = { channelId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean; command: boolean; alerts: boolean };
 export type CategoryRow = { categoryId: string; guildId: string; name: string; position: number };
 export type StatusRow = { state: string; detail: string | null; at: string };
 
