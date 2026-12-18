@@ -122,6 +122,11 @@ const BLOCKS = "A finding is blocking only when it is a regression (it breaks wh
 const BLOCKING = `${BLOCKS} Everything else is non-blocking: it becomes a follow-up issue and never holds the merge.`;
 const LOCATED = "Every finding names the file (path from the repository root) and the line it is about. A claim you cannot point to in the code is not a finding.";
 const SETTLE = "Settle doubts by reading instead of reporting them as unsure: the changed code in /work/src, its callers and the code it relies on, and the diff for the code before the change. You only read: never build, test, lint or run the code. CI builds and tests the change (the repository's GitHub CI, or AutoCraft's own build and test where the repository has none); CI results the task gives are the build and test evidence. Every claim names the file and line that show it.";
+/**
+ * The edge cases a review traces by reading: a reviewer's `edges` lens (src/task/review/reviewers.ts) and the full review's own
+ * reading. Kept out of REVIEW_LENSES, so the review plan and the `passes` variant do not run it as a pass of its own.
+ */
+const EDGE_CASES = "For each counter, guard, match arm, condition or early return the change adds or alters, list these cases and trace each one by reading, with file:line: the other variants of the same enum or event (a sibling variant the code does not count or match); boundary inputs (0, empty, uniform or flat, the maximum); runs where its usual partner step does not happen (a skipped or hidden tick, the first or last pass, state carried over from an earlier run); early returns that skip a reset or cleanup a sibling branch does.";
 const REVIEW_DECISION = "Use outcome needs-decision only for a question of scope, policy or architecture that a maintainer must settle (for example whether a feature is wanted at all). Never ask about something you can check yourself, and never ask because CI is red, the branch conflicts or the change has small problems: those are fixed without asking. When the task says a person settled that the change belongs in the project, never ask about its scope.";
 const FINDING = `FINDING is {"title": "one line", "detail": "what is wrong and why, in a few sentences", "class": "regression", "security", "data-loss", "off-purpose" or null, "why": "one sentence on why it has that class", "file": "path", "line": 12, "severity": "high", "medium" or "low", "stop": "regression", "breaking-api", "pr-text", "unsure" or null}. "class" says why a finding blocks: "regression" (it breaks what worked, the build or the tests), "security", "data-loss", or "off-purpose" (the PR does not do what its title and body say); null for a finding that does not block. A non-blocking finding gives its severity: ${SEVERITY} "stop" is independent of "class" and is given for every finding that fits, whatever its class or severity: "regression" (existing behaviour breaks or gets worse: something now fails, no longer works, or works worse than before), "breaking-api" (a change to a public API that the title and body do not declare), "pr-text" (the title or body materially mismatch the code as it will merge: they claim something the code does not do, miss a significant behaviour or public API change, or give the wrong type, such as a feature described as a fix), "unsure" (it may be a regression and you could not settle it); null for any other finding. A finding with stop "regression" stops the merge until a person decides, and when the automatic merge rule approved the pull request so does any other stop. When in doubt whether a finding is a regression, give "unsure", never null.`;
 const COMMAND_TEXT = 'A command is text, as a maintainer would write it ("fix 3, then merge").';
@@ -165,7 +170,7 @@ const review = (id: string, purpose: string, text: string, shape: string, decisi
 const REVIEW_FULL = review(
   "task.review.full",
   "The full review of a pull request in its workspace (read-only): what blocks the merge and what else should change, settled by reading the code (CI builds and tests it: the repository's GitHub CI, or AutoCraft's own build and test where it has none); one recommendation read as commands, which fixes the small findings within the PR's purpose before the merge and leaves the rest as follow-ups, and a decision only for scope, policy or architecture.",
-  ["Review this pull request. Find what blocks its merge, and list what else should change. A non-blocking finding you leave out of the fix list becomes a follow-up issue, so it meets the filing bar: " + FILING_BAR, `${BLOCKS} Everything else is non-blocking and never holds the merge.`, LOCATED, SETTLE, REVIEW_DECISION, PLACEMENT, CONSUMERS, NUMBERED,
+  ["Review this pull request. Find what blocks its merge, and list what else should change. A non-blocking finding you leave out of the fix list becomes a follow-up issue, so it meets the filing bar: " + FILING_BAR, `${BLOCKS} Everything else is non-blocking and never holds the merge.`, LOCATED, SETTLE, `Trace edge cases. ${EDGE_CASES}`, REVIEW_DECISION, PLACEMENT, CONSUMERS, NUMBERED,
     RECOMMEND].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "recommendation": {"text": "...", "commands": "merge"}, "change": {...}}', true, true,
 );
@@ -297,6 +302,7 @@ const REVIEW_FIND: ClaudePrompt = turn({
 ${RECALL_RULES}
 
 ${LENSES_BLOCK}
+- edges: Edge cases. ${EDGE_CASES}
 
 The task names your lens, or the order in which to work through all of them. With one lens, check every changed line for it, and report other defects only when you see them plainly on the way. When the task names your area of a large change, check that area's changed lines; other passes cover the rest.
 
