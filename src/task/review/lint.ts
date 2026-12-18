@@ -3,7 +3,8 @@
 // outputs and its test, and the conflicts the item page shows) may not name the reference folder, the maintainers'
 // documents or a reference page, quote the repo's reference documentation, repeat an owner statement the prompt showed, or (for a
 // repo with reference documentation and for words, not code) refer to outside documentation, which Jev and then Haiku judge.
-// Problems go back to the session as one fix turn; what is left after it is removed from the report (src/task/session.ts).
+// Problems go back to the session as one fix turn; what is left after it is removed from the report, and when the fix turn gives
+// no report (its call withdrawn or lost), the refused texts are removed from the report as it was (src/task/session.ts turns).
 import type { Db } from "../../db/index.ts";
 import { defaultSemanticDeps, referenceProblems, statementProblems, type PublicText, type SemanticDeps } from "../../reference-lint.ts";
 import { referenceDir } from "../../reference.ts";

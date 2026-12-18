@@ -3,20 +3,24 @@
 // The gate stage (src/task/session.ts turns): the report the session gave and the change it judges are recorded before the gate
 // starts; a resumed run whose last call is that report's goes straight back to the gate (or past it, when its result is
 // recorded) without asking the session again. Inside a stage, the gate's build tasks are marked read by the stage
-// (src/task/build-check.ts), so only that stage, resumed, gets an ended task back.
+// (src/task/build-check.ts), so only that stage, resumed, gets an ended task back. The turn state stage keeps the loop's counts and
+// follow-ups as they were before its last turn, so a run that takes back that turn's call (after a park or a restart) goes on with them.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { StageRow } from "../data/task/index.ts";
 import { SAVED_STATE_VERSION } from "../runner/saved-state.ts";
-import { GATE_STAGE_PREFIX, type GateInput, type GateResult, type SessionReport } from "./contract.ts";
+import { GATE_STAGE_PREFIX, type GateInput, type GateResult, type SessionReport, type TextProblem } from "./contract.ts";
 
 /** The gate stage of the report call `callId` returned. */
 export const gateStage = (callId: string): string => `${GATE_STAGE_PREFIX}${callId}`;
+
+/** The asks a try's turn loop counts, each with its own cap (src/task/session.ts turns). */
+export type TurnCounts = { refusals: number; reportAsks: number; emptyAsks: number; unusableAsks: number; lintAsks: number };
 
 /** What a gate stage began with: the call that returned the report, the turn it was, the try's counts then, the report and the change. */
 export type GateStageData = {
   call: string;
   turn: number;
-  counts: { refusals: number; reportAsks: number; emptyAsks: number; unusableAsks: number; lintAsks: number };
+  counts: TurnCounts;
   report: SessionReport;
   model?: string;
   input: Omit<GateInput, "task">;
@@ -33,6 +37,34 @@ export type GateStageRow = { stage: string; data: GateStageData; result: GateRes
 export function gateStageOf(row: StageRow<unknown, unknown>): GateStageRow | null {
   if (row.version > SAVED_STATE_VERSION) return null;
   return { stage: row.stage, data: row.data as GateStageData, result: row.result as GateResult | null, version: row.version };
+}
+
+/** The stage that keeps a run's turn state (TurnState), written again before each turn that changes it. */
+export const TURN_STATE_STAGE = "turn-state";
+
+/**
+ * A lint fix turn under way: the call whose report the posted-text lint refused, that report, the problems and the model it ran on.
+ * Whatever keeps the fix turn from giving a report ends the try with this report, without the refused texts.
+ */
+export type LintFix = { call: string; report: SessionReport; problems: TextProblem[]; model?: string };
+
+/**
+ * A turn loop's state before its next turn: the turns taken, the asks counted, the follow-ups asked so far as a new session reads
+ * them (the fresh prompt's tail), and the lint fix that turn is, if it is one.
+ */
+export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix };
+
+/** A turn state stage's data as this build reads it; null when it is not one. */
+export function turnStateOf(row: StageRow<unknown, unknown> | null): TurnState | null {
+  const d = row?.data as Partial<TurnState> | undefined;
+  if (!d || !Number.isSafeInteger(d.n) || !d.counts || typeof d.counts !== "object" || !Array.isArray(d.again) || !d.again.every((x) => typeof x === "string")) return null;
+  const c = d.counts as Partial<Record<keyof TurnCounts, unknown>>;
+  const k = (v: unknown): number => (Number.isSafeInteger(v) ? v as number : 0);
+  const lint = d.lint && typeof d.lint.call === "string" && d.lint.report && Array.isArray(d.lint.problems) ? d.lint : undefined;
+  return {
+    n: d.n!, counts: { refusals: k(c.refusals), reportAsks: k(c.reportAsks), emptyAsks: k(c.emptyAsks), unusableAsks: k(c.unusableAsks), lintAsks: k(c.lintAsks) },
+    again: d.again, ...(lint && { lint }),
+  };
 }
 
 /** A stage's name across runs, as build tasks record the stage that read them: `<run id>/<stage>`. */
