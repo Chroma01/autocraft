@@ -280,6 +280,24 @@ On a pull request the text is one GitHub pull request review (event `COMMENT`) a
 
 A replacement the cleaning would change (a mention or a NUL in its code) is left out, as the applied change would differ; its finding is then anchored on its own line. An empty replacement deletes the lines. Replies to AutoCraft's inline comments reach the next review as discussion threads. Issue reviews and investigations are always one comment, and post-merge reviews and fix checks post nothing on the item.
 
+#### Review settings
+
+Each repository may have review settings (prompt id `repo.review`, stored as revisions like its guidance and edited on its repo page by operators and by maintainers with write access on the repo; `src/prompts/review-settings.ts`):
+
+- **Review instructions**: Markdown, at most 4,000 characters, added to the review prompts only (every `task.review.*` and `task.investigate`) in a `<review_instructions>` block after the repo's guidance. They steer what a review looks at, what it leaves out and how it writes its findings. They pass the checks of guidance text (no placeholders, lock brackets, control characters or credentials), and a tag that would close their block is escaped.
+- **Inline comments** (default on): off posts every finding in the review's body.
+- **Suggested changes** (default on): off posts no replacement lines.
+- **Lowest severity posted** (default low): non-blocking findings below it are left out of the post and counted in one line. A finding without a severity counts as medium.
+- **What was checked** (default on): off leaves out the folded block.
+
+No setting or instruction changes:
+
+- the report format the review returns, with the file and line of each finding, and the lint that checks it;
+- the cleaning of posted text (no mentions, raw HTML or links outside the repository's owner);
+- the note line naming the model, and `Recommendation: …` as the last line;
+- blocking findings, which are always posted;
+- which findings block, and the merge and fix decisions the pipeline makes from the findings (a finding left out of the post is still a part of the item).
+
 ### The gate
 
 One gate guards every push. A refusal names every problem and goes back to the same session as a follow-up turn, at most twice per try.

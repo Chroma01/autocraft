@@ -6,6 +6,7 @@ import { harnessSpans } from "./harness.ts";
 import { CLAUDE_PROMPTS, GUIDANCE_PROMPT_ID, JEV_PROMPTS, BASE_SCOPE, codeBody, jevPromptOf, jevRequestWith, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "./index.ts";
 import { criteriaLabels, jevLead } from "./jev-body.ts";
 import { mergeEdit, segments, stripLocks, type Segment } from "./locks.ts";
+import { REVIEW_SETTINGS_ID, readReviewBody, reviewBodyOf, reviewBodyProblems } from "./review-settings.ts";
 import { DATA_LOCK, HARNESS_LOCK } from "./template-locks.ts";
 
 export type Problem = { where: string; message: string };
@@ -106,6 +107,18 @@ function guidanceProblems(body: string, active: ActiveRevision): Problem[] {
   return out;
 }
 
+/** A repository's review settings: JSON in its stored form, instructions within GUIDANCE_MAX with the checks of guidance text. */
+function reviewSettingsProblems(body: string, active: ActiveRevision): Problem[] {
+  const shape = reviewBodyProblems(body);
+  if (shape.length) return shape.map((message) => ({ where: "settings", message }));
+  const s = readReviewBody(body);
+  if (body !== reviewBodyOf(s)) return [{ where: "settings", message: "the settings are not in their stored form: defaults and empty instructions are left out, keys in a fixed order" }];
+  if (s.instructions.length > GUIDANCE_MAX) return [{ where: "instructions", message: `review instructions are at most ${GUIDANCE_MAX} characters` }];
+  const out = textProblems("instructions", s.instructions);
+  if (!out.length && body === (active?.body ?? "")) out.push({ where: "settings", message: "the settings are the same as the active revision's" });
+  return out;
+}
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** One instruction or criterion text of a Jev edit: a non-empty string within its limit, with the checks of any editable text. */
@@ -158,7 +171,7 @@ export function checkJevEdit(id: JevPromptId, body: string, active: ActiveRevisi
 
 /**
  * The problems that keep an edit from being stored, [] when it may be. `id` is a Claude prompt in the base scope,
- * a Jev prompt in the base scope (checkJevEdit), or repo.guidance in a repo's scope. The active revision's number is
+ * a Jev prompt in the base scope (checkJevEdit), or repo.guidance or repo.review in a repo's scope. The active revision's number is
  * compared by the save itself, inside its write.
  */
 export function checkEdit(id: string, scope: string, raw: string, note: string, active: ActiveRevision): Problem[] {
@@ -167,6 +180,9 @@ export function checkEdit(id: string, scope: string, raw: string, note: string, 
   if (id === GUIDANCE_PROMPT_ID) {
     if (scope === BASE_SCOPE) return [{ where: "scope", message: "guidance belongs to one repository" }];
     out.push(...guidanceProblems(body, active));
+  } else if (id === REVIEW_SETTINGS_ID) {
+    if (scope === BASE_SCOPE) return [{ where: "scope", message: "review settings belong to one repository" }];
+    out.push(...reviewSettingsProblems(body, active));
   } else if (scope !== BASE_SCOPE) {
     return [{ where: "scope", message: "a prompt is edited for the whole instance; a repository adds guidance instead" }];
   } else if (id in JEV_PROMPTS) {

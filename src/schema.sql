@@ -2152,7 +2152,7 @@ CREATE TABLE IF NOT EXISTS area_lists (
 );
 
 -- Revisions of the model prompts (src/data/prompts). scope 'base' is the instance-wide prompt; a repo name with prompt_id
--- 'repo.guidance' is that repo's guidance. A prompt without rows runs its code default (its implicit revision 1); the first
+-- 'repo.guidance' is that repo's guidance, 'repo.review' its review settings (JSON {instructions, format}). A prompt without rows runs its code default (its implicit revision 1); the first
 -- save writes revision 1 (kind release, follows 1) and revision 2 together. One row per prompt and scope is active.
 CREATE TABLE IF NOT EXISTS prompt_revisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

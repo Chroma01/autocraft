@@ -46,7 +46,7 @@ import type {
   PromptGuidanceList,
   PromptSaveBody,
   PromptSaveReply,
-  RepoGuidance,
+  RepoGuidance, RepoReviewSettings, ReviewSettingsBody,
   RepoName,
   Role,
   RulePreview,
@@ -344,6 +344,13 @@ export interface Api {
     get(repo: RepoName): Promise<RepoGuidance>;
     check(repo: RepoName, body: PromptSaveBody): Promise<PromptCheckReply>;
     save(repo: RepoName, body: PromptSaveBody): Promise<PromptSaveReply>;
+    rollback(repo: RepoName, body: { rev: number; note: string }): Promise<PromptSaveReply>;
+  };
+  /** Each repository's review instructions and post format; writes as for guidance. */
+  reviewSettings: {
+    get(repo: RepoName): Promise<RepoReviewSettings>;
+    check(repo: RepoName, body: ReviewSettingsBody): Promise<PromptCheckReply>;
+    save(repo: RepoName, body: ReviewSettingsBody): Promise<PromptSaveReply>;
     rollback(repo: RepoName, body: { rev: number; note: string }): Promise<PromptSaveReply>;
   };
   signOut(): Promise<void>;

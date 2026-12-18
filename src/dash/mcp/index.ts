@@ -59,6 +59,7 @@ import { loadUserRuns } from "../../data/inference/index.ts";
 import * as promptApi from "../api/prompts.ts";
 import { BODY_MAX_BYTES } from "../../prompts/checks.ts";
 import { BASE_SCOPE, GUIDANCE_PROMPT_ID } from "../../prompts/index.ts";
+import { REVIEW_SETTINGS_ID, readReviewBody, reviewBodyProblems } from "../../prompts/review-settings.ts";
 import { joinSegments } from "../../prompts/locks.ts";
 import { listRevisions, textAt } from "../../data/prompts/index.ts";
 import * as v2Item from "../api/v2/item.ts";
@@ -885,8 +886,8 @@ export const SETTINGS_TOOLS = [
   },
 ] as const;
 
-const PROMPT_ID_HELP = `A prompt id from list_prompts, e.g. review.opus; ${GUIDANCE_PROMPT_ID} with repo for a repository's guidance.`;
-const GUIDANCE_REPO_HELP = `With id ${GUIDANCE_PROMPT_ID}: the repository whose guidance it is, e.g. photocraft.`;
+const PROMPT_ID_HELP = `A prompt id from list_prompts, e.g. review.opus; ${GUIDANCE_PROMPT_ID} with repo for a repository's guidance, ${REVIEW_SETTINGS_ID} with repo for its review settings.`;
+const GUIDANCE_REPO_HELP = `With id ${GUIDANCE_PROMPT_ID} or ${REVIEW_SETTINGS_ID}: the repository whose guidance or review settings it is, e.g. photocraft.`;
 const REV_HELP = "A revision number, release (the running release's default) or active (what runs now).";
 
 /** The Prompts page's reads, offered to every token. */
@@ -951,7 +952,7 @@ export const PROMPT_EDIT_TOOLS = [
   },
   {
     name: "edit_prompt",
-    description: `Saves a new revision of a prompt, which runs from the next call on: the whole text form as get_prompt gives it, with every locked block unchanged, and a note saying why. The same checks as the Prompts page (locked blocks, placeholders, size, no credentials); a refused text stores nothing and the reply lists each problem. Instance-wide prompts: operators and maintainers with write access on a tracked repo with the pipeline on. With id ${GUIDANCE_PROMPT_ID} and repo: that repository's guidance (markdown, at most 4000 characters; empty removes it), for maintainers with write access on it. A Jev prompt takes the JSON text form get_prompt gives it, checked as a Jev prompt before it is saved: the same question keys and criteria labels, no type, model or state, no opening sentence, and no empty or oversized text. Send only text your user wrote or approved.`,
+    description: `Saves a new revision of a prompt, which runs from the next call on: the whole text form as get_prompt gives it, with every locked block unchanged, and a note saying why. The same checks as the Prompts page (locked blocks, placeholders, size, no credentials); a refused text stores nothing and the reply lists each problem. Instance-wide prompts: operators and maintainers with write access on a tracked repo with the pipeline on. With id ${GUIDANCE_PROMPT_ID} and repo: that repository's guidance (markdown, at most 4000 characters; empty removes it), for maintainers with write access on it. With id ${REVIEW_SETTINGS_ID} and repo: that repository's review settings as JSON {"instructions": markdown added to its review prompts, at most 4000 characters, "format": {"inline", "suggestions", "checked": true or false, "minSeverity": "low", "medium" or "high"}}, any part left out at its default; {} removes them. A Jev prompt takes the JSON text form get_prompt gives it, checked as a Jev prompt before it is saved: the same question keys and criteria labels, no type, model or state, no opening sentence, and no empty or oversized text. Send only text your user wrote or approved.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["id", "body", "note"],
       properties: {
@@ -1528,7 +1529,15 @@ async function getPrompt(env: McpEnv, raw: unknown): Promise<ToolResult> {
     const head = `${g.repo} guidance: ${g.rev === null ? "none yet" : `r${g.rev} by ${g.author} at ${g.at}: ${g.note}`}. Received by ${g.prompts.join(", ")}. ${g.mayEdit ? "Your user may edit it." : "Your user may read it only."}`;
     return { text: `${head}\n\n${promptText(`${g.repo}'s guidance`, g.text || "(none)")}` };
   }
-  if (query.repo) throw new BadArgs(`a repository has one guidance text: id ${GUIDANCE_PROMPT_ID} with repo`);
+  if (a.id === REVIEW_SETTINGS_ID) {
+    if (!query.repo) throw new BadArgs(`${REVIEW_SETTINGS_ID} needs repo`);
+    const g = await promptApi.reviewSettings(env.db, reqOf(user, { params: { repo: query.repo } }));
+    const body = JSON.stringify({ instructions: g.instructions, format: g.format }, null, 2);
+    if (a.raw) return { text: body };
+    const head = `${g.repo} review settings: ${g.rev === null ? "none yet" : `r${g.rev} by ${g.author} at ${g.at}: ${g.note}`}. Instructions received by ${g.prompts.join(", ")}; the format is how the review is posted. ${g.mayEdit ? "Your user may edit them." : "Your user may read them only."}`;
+    return { text: `${head}\n\n${promptText(`${g.repo}'s review settings`, body)}` };
+  }
+  if (query.repo) throw new BadArgs(`a repository has its guidance (id ${GUIDANCE_PROMPT_ID}) and review settings (id ${REVIEW_SETTINGS_ID}) with repo`);
   const p = await promptApi.prompt(env.db, reqOf(user, { params }));
   const body = p.runner === "claude" ? joinSegments(p.segments) : indented(await textAt(env.db, p.id, BASE_SCOPE, "active"));
   if (a.raw) return { text: body };
@@ -1556,6 +1565,24 @@ async function promptDiffTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return { text: `${d.id}${d.scope === "base" ? "" : ` (${d.scope})`} from ${d.from} to ${d.to}:\n${diffText(d.diff)}` };
 }
 
+/** Which repository text a prompt tool's id names, checked against its repo argument: guidance, review settings, or none (an instance-wide prompt). */
+function repoTextOf(a: Record<string, unknown>): "guidance" | "review" | null {
+  const which = a.id === GUIDANCE_PROMPT_ID ? "guidance" : a.id === REVIEW_SETTINGS_ID ? "review" : null;
+  if (which && a.repo === undefined) throw new BadArgs(`${String(a.id)} needs repo`);
+  if (!which && a.repo !== undefined) throw new BadArgs(`a repository has its guidance (id ${GUIDANCE_PROMPT_ID}) and review settings (id ${REVIEW_SETTINGS_ID}) with repo`);
+  return which;
+}
+
+/** The review settings route's fields from the JSON text form of repo.review (an empty text is the defaults). */
+function reviewFields(body: unknown): { instructions: string; format: Record<string, unknown> } {
+  const text = typeof body === "string" ? body.trim() : "";
+  if (!text) return { instructions: "", format: {} };
+  const problems = reviewBodyProblems(text);
+  if (problems.length) throw new BadArgs(problems.join("; "));
+  const s = readReviewBody(text);
+  return { instructions: s.instructions, format: s.format };
+}
+
 const savedText = (what: string, r: PromptSaveReply): ToolResult =>
   r.ok ? { text: `Saved ${what} as r${r.rev} (version ${r.version || "none"}); it runs from the next call on.` } : { text: `Refused; nothing was stored:\n${r.problems.map((p) => `- ${p.where}: ${p.message}`).join("\n")}`, isError: true };
 
@@ -1563,11 +1590,13 @@ const savedText = (what: string, r: PromptSaveReply): ToolResult =>
 async function editPrompt(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "id", repo: "repo", body: "body", note: "text", base_rev: "count" }, ["id", "body", "note"]);
   const user = await env.user(true);
-  const guidance = a.id === GUIDANCE_PROMPT_ID;
-  if (guidance && a.repo === undefined) throw new BadArgs(`${GUIDANCE_PROMPT_ID} needs repo`);
-  if (!guidance && a.repo !== undefined) throw new BadArgs(`a repository has one guidance text: id ${GUIDANCE_PROMPT_ID} with repo`);
-  const scope = guidance ? String(a.repo) : "base";
+  const which = repoTextOf(a), guidance = which === "guidance";
+  const scope = which ? String(a.repo) : "base";
   const baseRev = a.base_rev !== undefined ? Number(a.base_rev) : (await listRevisions(env.db, String(a.id), scope)).find((r) => r.active)?.rev ?? null;
+  if (which === "review") {
+    const r = await promptApi.saveReviewSettings(env.db, reqOf(user, { method: "POST", params: { repo: scope }, json: { ...reviewFields(a.body), note: a.note, baseRev } }));
+    return savedText(`${scope}'s review settings`, r);
+  }
   const json = { body: a.body, note: a.note, baseRev };
   const r = guidance
     ? await promptApi.saveGuidance(env.db, reqOf(user, { method: "POST", params: { repo: scope }, json }))
@@ -1579,15 +1608,14 @@ async function editPrompt(env: McpEnv, raw: unknown): Promise<ToolResult> {
 async function rollbackPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "id", repo: "repo", rev: "rev", note: "text" }, ["id", "rev", "note"]);
   const user = await env.user(true);
-  const guidance = a.id === GUIDANCE_PROMPT_ID;
-  if (guidance && a.repo === undefined) throw new BadArgs(`${GUIDANCE_PROMPT_ID} needs repo`);
-  if (!guidance && a.repo !== undefined) throw new BadArgs(`a repository has one guidance text: id ${GUIDANCE_PROMPT_ID} with repo`);
+  const which = repoTextOf(a), guidance = which === "guidance";
   if (a.rev === "active") throw new BadArgs("rev active is what runs already");
   if (a.rev === "release") {
-    if (guidance) throw new BadArgs("guidance has no release default: roll back to r1 to remove it");
+    if (which) throw new BadArgs(`${which === "guidance" ? "guidance has" : "review settings have"} no release default: roll back to r1 to remove ${which === "guidance" ? "it" : "them"}`);
     return savedText(String(a.id), await promptApi.useReleasePrompt(env.db, reqOf(user, { method: "POST", params: { id: String(a.id) }, json: { note: a.note } })));
   }
   const json = { rev: Number(a.rev), note: a.note };
+  if (which === "review") return savedText(`${a.repo}'s review settings`, await promptApi.rollbackReviewSettings(env.db, reqOf(user, { method: "POST", params: { repo: String(a.repo) }, json })));
   const r = guidance
     ? await promptApi.rollbackGuidance(env.db, reqOf(user, { method: "POST", params: { repo: String(a.repo) }, json }))
     : await promptApi.rollbackPrompt(env.db, reqOf(user, { method: "POST", params: { id: String(a.id) }, json }));
@@ -2301,13 +2329,13 @@ async function setDiscordRunnerRoles(env: McpEnv, raw: unknown): Promise<ToolRes
 async function checkPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "id", repo: "repo", body: "body", note: "text", base_rev: "count" }, ["id", "body"]);
   const user = await env.user(true);
-  const guidance = a.id === GUIDANCE_PROMPT_ID;
-  if (guidance && a.repo === undefined) throw new BadArgs(`${GUIDANCE_PROMPT_ID} needs repo`);
-  if (!guidance && a.repo !== undefined) throw new BadArgs(`a repository has one guidance text: id ${GUIDANCE_PROMPT_ID} with repo`);
+  const which = repoTextOf(a), guidance = which === "guidance";
   // The note is required only to save: without one, the checks run with a stand-in note and the missing note is a warning.
   const noted = typeof a.note === "string" && a.note.trim() !== "";
   const json = { body: a.body, note: noted ? a.note : "check", ...(a.base_rev !== undefined && { baseRev: a.base_rev }) };
-  const r = guidance
+  const r = which === "review"
+    ? await promptApi.checkReviewSettings(env.db, reqOf(user, { method: "POST", params: { repo: String(a.repo) }, json: { ...reviewFields(a.body), note: json.note, ...(json.baseRev !== undefined && { baseRev: json.baseRev }) } }))
+    : guidance
     ? await promptApi.checkGuidance(env.db, reqOf(user, { method: "POST", params: { repo: String(a.repo) }, json }))
     : await promptApi.check(env.db, reqOf(user, { method: "POST", params: { id: String(a.id) }, json }));
   const head = r.ok ? `The text passes every check; a save would record version ${r.version || "none"}. Nothing was saved.${noted ? "" : "\nWarning: edit_prompt needs a note saying why."}` : `A save would be refused; nothing was saved:\n${r.problems.map((p) => `- ${p.where}: ${p.message}`).join("\n")}`;
@@ -2519,9 +2547,9 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],
   unpick_model_call: ["POST /api/model-queue/:id/unpick"],
-  check_prompt: ["POST /api/prompts/:id/check", "POST /api/repos/:repo/guidance/check"],
-  edit_prompt: ["POST /api/prompts/:id", "POST /api/repos/:repo/guidance"],
-  rollback_prompt: ["POST /api/prompts/:id/rollback", "POST /api/prompts/:id/use-release", "POST /api/repos/:repo/guidance/rollback"],
+  check_prompt: ["POST /api/prompts/:id/check", "POST /api/repos/:repo/guidance/check", "POST /api/repos/:repo/review-settings/check"],
+  edit_prompt: ["POST /api/prompts/:id", "POST /api/repos/:repo/guidance", "POST /api/repos/:repo/review-settings"],
+  rollback_prompt: ["POST /api/prompts/:id/rollback", "POST /api/prompts/:id/use-release", "POST /api/repos/:repo/guidance/rollback", "POST /api/repos/:repo/review-settings/rollback"],
 };
 
 /** The reply to one JSON-RPC message, or null for a notification or a response. */

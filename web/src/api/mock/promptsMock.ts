@@ -1,10 +1,11 @@
 import type { Api } from "../client";
-import type { PromptCheckReply, PromptInfo, PromptProblem, PromptRevisionInfo, PromptSaveBody, PromptSaveReply, PromptSegment, RepoGuidance, User } from "../types";
-import { CLAUDE_PROMPTS, GUIDANCE_PROMPTS, JEV_PROMPTS, codeBody, codeDefault, jevPromptOf, jevRequestWith, promptsReport, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "../../../../src/prompts/index.ts";
+import type { PromptCheckReply, PromptInfo, PromptProblem, PromptRevisionInfo, PromptSaveBody, PromptSaveReply, PromptSegment, RepoGuidance, RepoReviewSettings, ReviewSettingsBody, User } from "../types";
+import { CLAUDE_PROMPTS, GUIDANCE_PROMPTS, JEV_PROMPTS, REVIEW_INSTRUCTION_PROMPTS, codeBody, codeDefault, jevPromptOf, jevRequestWith, promptsReport, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "../../../../src/prompts/index.ts";
 import { jevLead } from "../../../../src/prompts/jev-body.ts";
 import { joinSegments, mergeEdit, segments, stripLocks } from "../../../../src/prompts/locks.ts";
 import { lineDiff } from "../../../../src/prompts/diff.ts";
 import { sha256Hex } from "../../../../src/prompts/sha256.ts";
+import { DEFAULT_REVIEW_FORMAT, readReviewBody, reviewBodyOf, shownReviewBody } from "../../../../src/prompts/review-settings.ts";
 import { NOW, REPOS } from "./fixtures";
 
 type Rev = PromptRevisionInfo & { body: string; follows: boolean };
@@ -66,13 +67,27 @@ function seedGuidance(): Map<string, Rev[]> {
   return m;
 }
 
+function seedReviewSettings(): Map<string, Rev[]> {
+  const g = (rev: number, body: string, author: string, min: number, note: string): Rev =>
+    ({ rev, kind: "edit", body, follows: false, author, at: ago(min), note, fromRev: null, active: false, version: versionOf(body) });
+  const first = reviewBodyOf({ instructions: "- Skip naming and comment wording; look hardest at file format reading and writing.", format: { ...DEFAULT_REVIEW_FORMAT, minSeverity: "medium" } });
+  const second = reviewBodyOf({
+    instructions: "- Skip naming and comment wording; look hardest at file format reading and writing.\n- Write each finding as one short paragraph: what breaks, for which document, and the fix.",
+    format: { ...DEFAULT_REVIEW_FORMAT, minSeverity: "medium", checked: false },
+  });
+  const m = new Map<string, Rev[]>([["photocraft", [g(2, second, "kiri-n", 90, "Shorter findings, no checked section"), g(1, first, "ochre-fox", 2900, "Focus on file formats")]]]);
+  for (const list of m.values()) list[0]!.active = true;
+  return m;
+}
+
 function conflict(): Error {
   return Object.assign(new Error("409 someone saved a newer revision"), { status: 409 });
 }
 
-export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T, ms?: number) => Promise<T>): Pick<Api, "prompts" | "prompt" | "guidance"> {
+export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T, ms?: number) => Promise<T>): Pick<Api, "prompts" | "prompt" | "guidance" | "reviewSettings"> {
   const prompts = seedPrompts();
   const guidance = seedGuidance();
+  const reviews = seedReviewSettings();
   const mayEditBase = me.role === "operator" || (me.role === "maintainer" && me.runRepos.length > 0);
   const mayEditRepo = (repo: string) => me.role === "operator" || (me.role === "maintainer" && me.runRepos.includes(repo));
   const active = (list: Rev[] | undefined) => list?.find((r) => r.active) ?? null;
@@ -199,6 +214,24 @@ export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T,
     problems.push(...noteProblems(b.note));
     return { ok: !problems.length, problems, diff: lineDiff(now, b.body), version: versionOf(b.body) };
   }
+  const reviewOf = (repo: string): RepoReviewSettings => {
+    const list = info(reviews.get(repo));
+    const a = active(list), s = readReviewBody(a?.body ?? "");
+    return {
+      repo, instructions: s.instructions, format: s.format, rev: a?.rev ?? null, author: a?.author ?? null, at: a?.at ?? null, note: a?.note ?? null,
+      prompts: [...REVIEW_INSTRUCTION_PROMPTS], mayEdit: mayEditRepo(repo), history: list.map(pub),
+    };
+  };
+  const reviewBody = (b: ReviewSettingsBody): string => reviewBodyOf({ instructions: b.instructions, format: { ...DEFAULT_REVIEW_FORMAT, ...b.format } });
+  function checkReview(repo: string, b: ReviewSettingsBody): PromptCheckReply {
+    const now = active(reviews.get(repo))?.body ?? "", body = reviewBody(b);
+    const problems: PromptProblem[] = [];
+    if (b.instructions.length > 4000) problems.push({ where: "instructions", message: "review instructions are at most 4000 characters" });
+    if (b.instructions.includes("{{")) problems.push({ where: "instructions", message: "editable text cannot hold {{" });
+    if (body === now) problems.push({ where: "settings", message: "the settings are the same as the active revision's" });
+    problems.push(...noteProblems(b.note));
+    return { ok: !problems.length, problems, diff: lineDiff(shownReviewBody(now), shownReviewBody(body)), version: versionOf(body) };
+  }
   const refused = (problems: PromptProblem[]): PromptSaveReply => ({ ok: false, problems, rev: null, version: null });
   const stored = (list: Rev[] | undefined): PromptSaveReply => {
     const a = active(list);
@@ -262,6 +295,26 @@ export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T,
         if (!note.trim()) return wait(refused(noteProblems(note)));
         push(guidance, repo, { kind: "rollback", body: from.body, follows: false, author: me.login, note: note.trim(), fromRev: rev }, versionOf);
         return wait(stored(guidance.get(repo)));
+      },
+    },
+    reviewSettings: {
+      get: (repo) => wait(reviewOf(repo)),
+      check: (repo, b) => wait(checkReview(repo, b), 120),
+      async save(repo, b) {
+        needRepo(repo);
+        if ((active(reviews.get(repo))?.rev ?? null) !== b.baseRev) throw conflict();
+        const c = checkReview(repo, b);
+        if (!c.ok) return wait(refused(c.problems));
+        push(reviews, repo, { kind: "edit", body: reviewBody(b), follows: false, author: me.login, note: b.note.trim(), fromRev: null }, versionOf);
+        return wait(stored(reviews.get(repo)));
+      },
+      async rollback(repo, { rev, note }) {
+        needRepo(repo);
+        const from = info(reviews.get(repo)).find((r) => r.rev === rev);
+        if (!from) throw new Error(`404 no revision ${rev}`);
+        if (!note.trim()) return wait(refused(noteProblems(note)));
+        push(reviews, repo, { kind: "rollback", body: from.body, follows: false, author: me.login, note: note.trim(), fromRev: rev }, versionOf);
+        return wait(stored(reviews.get(repo)));
       },
     },
   };

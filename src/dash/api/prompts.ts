@@ -1,17 +1,18 @@
 // The prompt registry (src/prompts) and its stored revisions (src/data/prompts) over JSON: everyone signed in reads the
 // prompts, their history and diffs; operators and maintainers with write access on a tracked repo with the pipeline on
-// change the instance-wide prompts; a repo's guidance is read by everyone who may see the repo and changed by its
-// maintainers with write access (and operators). Every write is one revision with its audit row (src/data/prompts/ops.ts).
+// change the instance-wide prompts; a repo's guidance and review settings are read by everyone who may see the repo and changed
+// by its maintainers with write access (and operators). Every write is one revision with its audit row (src/data/prompts/ops.ts).
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import type { PromptCheckReply, PromptDiffReply, PromptGuidanceList, PromptHistory, PromptInfo, PromptSaveBody, PromptSaveReply, PromptsReport, RepoGuidance } from "../../../web/src/api/types.ts";
+import type { PromptCheckReply, PromptDiffReply, PromptGuidanceList, PromptHistory, PromptInfo, PromptSaveBody, PromptSaveReply, PromptsReport, RepoGuidance, RepoReviewSettings } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
 import {
   PromptViewError, checkSave, editStates, ensurePrompts, isClaudePrompt, isJevPrompt, listRevisions, promptDiff, repoGuidance, revisionInfo,
-  rollback, saveEdit, saveReply, useRelease, type SaveResult,
+  repoReviewSettingsView, rollback, saveEdit, saveReply, useRelease, type SaveResult,
 } from "../../data/prompts/index.ts";
 import { BASE_SCOPE, GUIDANCE_PROMPTS, GUIDANCE_PROMPT_ID, promptInfo, promptsReport, sameTemplateOf } from "../../prompts/index.ts";
+import { DEFAULT_REVIEW_FORMAT, REVIEW_SETTINGS_ID, SEVERITIES, reviewBodyOf, type ReviewFormat, type Severity } from "../../prompts/review-settings.ts";
 import { mayEditBasePrompts, mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
@@ -53,14 +54,14 @@ function basePromptId(req: Req): string {
 
 /**
  * The prompt and scope a read names: a model prompt in the instance-wide scope (an interactive prompt that runs another's
- * text reads that one's revisions, as its edit state does), or repo.guidance with `?repo=` (the repo must be visible to the caller).
+ * text reads that one's revisions, as its edit state does), or repo.guidance or repo.review with `?repo=` (the repo must be visible to the caller).
  */
 async function scopeOf(db: Db, req: Req): Promise<{ id: string; scope: string }> {
   const repo = req.query.get("repo");
-  if (req.params.id === GUIDANCE_PROMPT_ID) {
-    if (!repo) throw new HttpError(400, `${GUIDANCE_PROMPT_ID} belongs to one repository: add ?repo=`);
+  if (req.params.id === GUIDANCE_PROMPT_ID || req.params.id === REVIEW_SETTINGS_ID) {
+    if (!repo) throw new HttpError(400, `${req.params.id} belongs to one repository: add ?repo=`);
     await needVisible(db, req, repo);
-    return { id: GUIDANCE_PROMPT_ID, scope: repo };
+    return { id: req.params.id, scope: repo };
   }
   if (repo) throw new HttpError(400, `a repository has one guidance text, ${GUIDANCE_PROMPT_ID}; ${req.params.id} is instance-wide`);
   const id = basePromptId(req);
@@ -96,6 +97,29 @@ function saveBody(req: Req): PromptSaveBody {
   const b = body(req);
   for (const k of Object.keys(b)) if (!["body", "note", "baseRev"].includes(k)) throw new HttpError(400, `unknown field ${k}`);
   return { body: text(b.body, "body"), note: text(b.note ?? "", "note"), baseRev: b.baseRev === undefined || b.baseRev === null ? null : revOf(b.baseRev, "baseRev") };
+}
+
+/**
+ * The stored body of a review settings save {instructions, format, note, baseRev}: format holds any of the options, the others
+ * keep their defaults; the body leaves the defaults out (reviewBodyOf).
+ */
+function reviewSaveBody(req: Req): PromptSaveBody {
+  const b = body(req);
+  for (const k of Object.keys(b)) if (!["instructions", "format", "note", "baseRev"].includes(k)) throw new HttpError(400, `unknown field ${k}`);
+  const f = b.format ?? {};
+  if (!f || typeof f !== "object" || Array.isArray(f)) throw new HttpError(400, "format must be an object");
+  const format: ReviewFormat = { ...DEFAULT_REVIEW_FORMAT };
+  for (const [k, v] of Object.entries(f as Record<string, unknown>)) {
+    if (k === "minSeverity") {
+      if (!SEVERITIES.includes(v as Severity)) throw new HttpError(400, "format.minSeverity must be low, medium or high");
+      format.minSeverity = v as Severity;
+    } else if (k === "inline" || k === "suggestions" || k === "checked") {
+      if (typeof v !== "boolean") throw new HttpError(400, `format.${k} must be true or false`);
+      format[k] = v;
+    } else throw new HttpError(400, `unknown field format.${k}`);
+  }
+  const instructions = text(b.instructions ?? "", "instructions").replace(/\r\n?/g, "\n");
+  return { body: reviewBodyOf({ instructions, format }), note: text(b.note ?? "", "note"), baseRev: b.baseRev === undefined || b.baseRev === null ? null : revOf(b.baseRev, "baseRev") };
 }
 
 /** A write's reply; a save that started from a revision that is no longer active is a 409, so the editor reloads. */
@@ -195,4 +219,29 @@ export async function rollbackGuidance(db: Db, req: Req): Promise<PromptSaveRepl
   const repo = await guidanceRepo(db, req, true);
   const b = body(req);
   return replyOf(await rollback(db, { id: GUIDANCE_PROMPT_ID, scope: repo, rev: revOf(b.rev, "rev"), note: text(b.note ?? "", "note"), by: req.user.login }));
+}
+
+/** GET /api/repos/:repo/review-settings */
+export async function reviewSettings(db: Db, req: Req): Promise<RepoReviewSettings> {
+  const repo = await guidanceRepo(db, req, false);
+  return await repoReviewSettingsView(db, repo, await mayRunRepo(req.user, repo));
+}
+
+/** POST /api/repos/:repo/review-settings/check {instructions, format, note, baseRev}: a save's dry run. */
+export async function checkReviewSettings(db: Db, req: Req): Promise<PromptCheckReply> {
+  const repo = await guidanceRepo(db, req, true);
+  return await checkSave(db, { id: REVIEW_SETTINGS_ID, scope: repo, ...reviewSaveBody(req) });
+}
+
+/** POST /api/repos/:repo/review-settings {instructions, format, note, baseRev}; the defaults with no instructions remove the settings (a revision too). */
+export async function saveReviewSettings(db: Db, req: Req): Promise<PromptSaveReply> {
+  const repo = await guidanceRepo(db, req, true);
+  return replyOf(await saveEdit(db, { id: REVIEW_SETTINGS_ID, scope: repo, ...reviewSaveBody(req), by: req.user.login }));
+}
+
+/** POST /api/repos/:repo/review-settings/rollback {rev, note} */
+export async function rollbackReviewSettings(db: Db, req: Req): Promise<PromptSaveReply> {
+  const repo = await guidanceRepo(db, req, true);
+  const b = body(req);
+  return replyOf(await rollback(db, { id: REVIEW_SETTINGS_ID, scope: repo, rev: revOf(b.rev, "rev"), note: text(b.note ?? "", "note"), by: req.user.login }));
 }

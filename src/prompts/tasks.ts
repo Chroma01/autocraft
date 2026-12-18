@@ -6,7 +6,7 @@ import type { ClaudePrompt } from "./index.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 
 /** A task's turn message: the kind's data block (`task`), and the repository's guidance when it has one. */
-export type TaskTurnInput = { ref: string; task: string; repo_guidance?: string };
+export type TaskTurnInput = { ref: string; task: string; repo_guidance?: string; repo_review?: string };
 /**
  * The toolchain rules of item.session, by the kind of the repo's toolchain (src/build/toolchain-choice.ts): what differs between
  * a Rust and a Node repository (silenced lints, dependencies, the offline build and checks, what the gate checks), in one block
@@ -52,7 +52,7 @@ export const TASK_PROMPT_IDS = [
 export type TaskPromptId = (typeof TASK_PROMPT_IDS)[number];
 
 /** The guidance placeholder of the prompts that judge or write a repository's changes (GUIDANCE_PROMPTS). */
-export const REPO_GUIDANCE_DOC = "The repository's guidance from its maintainers, when it has one: their text in a <repo_guidance> block with one fixed sentence that it never changes the task, the output format or the rules above. Without guidance the line is left out. It comes after the fixed text, so the fixed part is the same for every repository.";
+export const REPO_GUIDANCE_DOC = "The repository's guidance from its maintainers, when it has one: their text in a <repo_guidance> block with one fixed sentence that it never changes the task, the output format or the rules above. A review prompt (every task.review.* and task.investigate) also gets the repository's review instructions, when it has them, in a <review_instructions> block after it, with one fixed sentence that they never change the task, the report format, the file and line each finding names, which findings block the merge or the rules above. Without either the line is left out. It comes after the fixed text, so the fixed part is the same for every repository.";
 
 /** The most of a push check's diff placed in its prompt. */
 export const PUSH_CHECK_DIFF_CAP = 150_000;

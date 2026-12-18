@@ -878,6 +878,44 @@ export interface RepoGuidance {
   history: PromptRevisionInfo[];
 }
 
+/** How a repo's reviews are posted (src/prompts/review-settings.ts ReviewFormat); the defaults are the standard post. */
+export interface ReviewFormat {
+  /** Findings on lines of the PR's diff become inline comments; off: every finding is in the review's body. */
+  inline: boolean;
+  /** A finding's suggested change is posted. */
+  suggestions: boolean;
+  /** The lowest severity of a non-blocking finding that is posted; blocking findings always are. */
+  minSeverity: "low" | "medium" | "high";
+  /** The folded account of what the reviewer checked is posted. */
+  checked: boolean;
+}
+
+/** GET /api/repos/:repo/review-settings: the repo's review instructions and post format, with their history. */
+export interface RepoReviewSettings {
+  repo: RepoName;
+  /** Added to the review prompts; "" for none. */
+  instructions: string;
+  format: ReviewFormat;
+  rev: number | null;
+  author: string | null;
+  at: string | null;
+  note: string | null;
+  /** The prompts that receive the instructions. */
+  prompts: string[];
+  /** The signed-in user may change them (an operator, or a maintainer with write access on the repo). */
+  mayEdit: boolean;
+  /** Newest first. */
+  history: PromptRevisionInfo[];
+}
+
+/** POST /api/repos/:repo/review-settings and its check: the whole settings; format options left out keep their defaults. */
+export interface ReviewSettingsBody {
+  instructions: string;
+  format: Partial<ReviewFormat>;
+  note: string;
+  baseRev: number | null;
+}
+
 /** GET /api/prompt-guidance: the repositories with guidance that the user can see. */
 export interface PromptGuidanceList {
   prompts: string[];
