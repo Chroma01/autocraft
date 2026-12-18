@@ -1,6 +1,7 @@
-// Pure input/output handling for the classifiers: no I/O, so tests can use fake data.
+// Input/output handling for the classifiers: no I/O but the in-process owners cache, so tests can use fake data.
 import { LABELS, type Label } from "./rules.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { writtenRepo } from "../owners.ts";
 
 export type Item = {
   repo: string; number: number; kind: "pr" | "issue";
@@ -20,9 +21,11 @@ export function refOf(i: { repo: string; number: number }): string {
   return `${i.repo}#${i.number}`;
 }
 
+/** The item a written `owner/name#n` or bare `name#n` names (writtenRepo's rules), or null. */
 export function parseRef(line: string): { repo: string; number: number } | null {
-  const m = /^([A-Za-z0-9._-]+)#(\d+)$/.exec(line.trim());
-  return m ? { repo: m[1]!, number: Number(m[2]) } : null;
+  const m = /^(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)$/.exec(line.trim());
+  const repo = m && writtenRepo(m[1] ?? null, m[2]!);
+  return m && repo ? { repo, number: Number(m[3]) } : null;
 }
 
 export function itemInput(i: Item): Record<string, unknown> {

@@ -304,11 +304,9 @@ function refsOf(input: readonly unknown[]): ItemRef[] {
     // A duplicate pair: both items.
     else if (typeof x.repo === "string" && x.a && x.b) out.push({ repo: x.repo, number: x.a.number }, { repo: x.repo, number: x.b.number });
     else if (typeof x.ref === "string") {
-      const r = parseRef(x.ref);
-      // A group of one repo's items, `repo#12+13` (duplicate comparisons): each of them.
-      const group = r ? null : /^([A-Za-z0-9._-]+)#(\d+(?:\+\d+)+)$/.exec(x.ref.trim());
-      if (r) out.push(r);
-      else if (group) out.push(...group[2]!.split("+").map((n) => ({ repo: group[1]!, number: Number(n) })));
+      // AutoCraft's own `repo#12`, or a group of one repo's items, `repo#12+13` (duplicate comparisons): each of them.
+      const group = /^([A-Za-z0-9._-]+)#(\d+(?:\+\d+)*)$/.exec(x.ref.trim());
+      if (group) out.push(...group[2]!.split("+").map((n) => ({ repo: group[1]!, number: Number(n) })));
     }
   }
   return out;

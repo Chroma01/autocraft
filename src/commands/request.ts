@@ -33,7 +33,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import { commentLines } from "../github/comment-lines.ts";
 import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
-import { keyOfWritten, ownedBy, sameRepo } from "../owners.ts";
+import { keyOfWritten, sameRepo, writtenFormOf, writtenRepo } from "../owners.ts";
 import { loadFacts, loadFactsMany } from "../item/facts.ts";
 import { MISSING_READ_WAIT_MS, readMissing } from "../github/read-after.ts";
 import { taskRoute } from "../item/next.ts";
@@ -323,11 +323,11 @@ const sameItem = (a: ItemKey, b: ItemKey): boolean => a.repo === b.repo && a.num
  */
 const headOn = (req: Request, key: ItemKey): string | null => (req.head && (!req.on || sameItem(req.on, key)) ? req.head : null);
 
-/** The tracked repo a written name (`name` or `owner/name`) is, or null. */
+/** The tracked repo a written name (`name` or `owner/name`, writtenRepo's rules) is, or null. */
 function trackedRepo(tracked: ReadonlySet<string>, written: string): string | null {
   const [owner, name] = written.includes("/") ? written.split("/", 2) as [string, string] : [null, written];
-  if (!tracked.has(name)) return null;
-  return owner === null || ownedBy(name, owner) ? name : null;
+  const repo = writtenRepo(owner, name);
+  return repo !== null && tracked.has(repo) ? repo : null;
 }
 
 /**
@@ -506,14 +506,15 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
 
 type Target = { key: ItemKey; facts: Facts };
 
+/** `repo`: the key of the item the text was written on; a bare `#n` in the text takes its written form, as the text's other refs are written. */
 const classifyOf = (text: string, o: RequestOptions, repo: string | undefined): Classified =>
-  classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), ...(repo ? { repo } : {}), notes: o.notes === true });
+  classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), ...(repo ? { repo: writtenFormOf(repo) } : {}), notes: o.notes === true });
 
 /** The router's reading of text the exact match could not read, on the targets. */
 async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
   const plainReply = (p: Extract<Parsed, { kind: "ambiguous" }>): Reading => ({ kind: "ambiguous", understood: p.understood, rest: p.rest, reply: ambiguousReply(p, req.text) });
   // What the exact match read before the words it could not is quoted only when the message opens with a command.
-  const parsed = parse((o.slug ? withoutMention(req.text, o.slug) : req.text).trim(), targets[0] ? { repo: targets[0].key.repo } : {});
+  const parsed = parse((o.slug ? withoutMention(req.text, o.slug) : req.text).trim(), targets[0] ? { repo: writtenFormOf(targets[0].key.repo) } : {});
   const fallback = plainReply(parsed.kind === "ambiguous" ? parsed : { kind: "ambiguous", understood: "", rest: req.text });
   if (o.readers === false || !targets.length) return fallback;
   const quiet = await s.quiet(db, targets.map((x) => x.key));
@@ -569,7 +570,7 @@ export async function readText(db: Db, req: Request, o: RequestOptions = {}): Pr
   const tracked = await s.tracked(db);
   const targets: Target[] = [];
   for (const k of req.items.length ? req.items : req.on ? [req.on] : []) {
-    const repo = trackedRepo(tracked, k.repo);
+    const repo = tracked.has(k.repo) ? k.repo : null;
     const facts = repo ? await s.facts(db, { repo, number: k.number }, now) : null;
     if (facts) targets.push({ key: facts.item, facts });
   }
@@ -676,8 +677,11 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
   // The items: a list in the text, else the selected rows, else the item the text was written on; on a surface with none, the
   // items free text names (the router reads it with them as its own items).
   const tracked = await s.tracked(db);
-  const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on]
+  // Items the text names are written refs (writtenRepo's rules); the surface's own items (`items`, `on`) are repo keys.
+  const fromText = first?.kind === "parsed" && first.items.length ? first.items : req.items.length || req.on ? []
     : first?.kind === "ambiguous" ? refsIn(req.text).slice(0, READ_OWN_MAX) : [];
+  const written = fromText.length ? fromText : req.items.length ? req.items : req.on ? [req.on] : [];
+  const repoOf = (w: ItemKey): string | null => (fromText.length ? trackedRepo(tracked, w.repo) : tracked.has(w.repo) ? w.repo : null);
   if (!written.length) return no("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
   // The items are counted before any is read or applied, as the surface counted the ones it was given.
   if (o.itemBudget) {
@@ -688,7 +692,7 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
   // read from GitHub when the mirror lacks them, and the reads of several such items wait together.
   const seen: { key: ItemKey; out: ItemResult | null }[] = [];
   for (const w of written) {
-    const repo = trackedRepo(tracked, w.repo);
+    const repo = repoOf(w);
     // A refused ref keeps its written owner: another owner's `x#5` is not the tracked `x#5` a later ref may name.
     const key = { repo: repo ?? w.repo, number: w.number };
     if (seen.some((x) => sameItem(x.key, key))) continue;
@@ -827,7 +831,7 @@ async function noteReach(db: Db, req: Request, s: RequestStore, o: RequestOption
   const items = req.on ? [req.on] : req.items;
   if (items.length !== 1) return no("not-applicable", t("A note to a person is written on one item."));
   const tracked = await s.tracked(db);
-  const repo = trackedRepo(tracked, items[0]!.repo);
+  const repo = tracked.has(items[0]!.repo) ? items[0]!.repo : null;
   if (!repo) return no("not-tracked", t("AutoCraft does not track {repo}.", { repo: items[0]!.repo }));
   const item = { repo, number: items[0]!.number };
   const refusal = await refusalOf(db, s, o, by.login, repo, by.at);
@@ -869,7 +873,7 @@ export function resolveAfter(commands: readonly Command[], item: ItemKey, tracke
     for (const k of c.on) {
       if (!k.repo) { on.push({ repo: item.repo, number: k.number }); continue; }
       const [owner, name] = k.repo.includes("/") ? k.repo.split("/", 2) as [string, string] : [null, k.repo];
-      const found = tracked.has(k.repo) ? { repo: k.repo, number: k.number } : trackedDep([...tracked], { owner, name, number: k.number });
+      const found = trackedDep([...tracked], { owner, name, number: k.number });
       if (!found) return { line: t("AutoCraft does not track {repo}, so {ref} cannot wait for {other}.", { repo: k.repo, ref: refOf(item), other: `${k.repo}#${k.number}` }) };
       on.push(found);
     }

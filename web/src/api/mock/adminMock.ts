@@ -358,10 +358,11 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         changed();
         return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
       },
-      async untrack(name) {
+      async untrack(written) {
         requireOperator("manage tracked repos");
-        const r = repos.find((x) => x.name === name);
-        if (!r?.tracked) throw new Error(`${name} is not tracked`);
+        const [owner, name] = written.includes("/") ? written.split("/") as [string, string] : ["storytold", written];
+        const r = repos.find((x) => x.name === name && (x.owner ?? owner) === owner);
+        if (!r?.tracked) throw new Error(`${written} is not tracked`);
         r.tracked = false;
         r.labels = null;
         r.mainFixing = null;

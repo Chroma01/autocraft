@@ -8,7 +8,6 @@
 import { envVar } from "./env.ts";
 import type { ItemKey } from "./item/contract.ts";
 import type { PrRef } from "./task/kinds/repin-manifest.ts";
-import { outsideJob } from "./runner/job-scope.ts";
 import { markUnsent } from "./github/unsent.ts";
 
 export type OwnerRow = { name: string; owner: string | null };
@@ -85,6 +84,18 @@ export async function watchOwners(read: () => Promise<OwnerTable>): Promise<void
   await reloadOwners(read);
 }
 
+// Runs a reload every caller of the process shares (a background refresh, a miss): detachReloads.
+let detached: <T>(fn: () => T) => T = (fn) => fn();
+
+/**
+ * Runs each reload every caller of the process shares through `detach`, as no caller's: the server passes outsideJob
+ * (src/runner/job-scope.ts), so a job's end does not refuse it. Passed in, not imported: this module imports nothing Node-only,
+ * as the web app's mock data imports it.
+ */
+export function detachReloads(detach: <T>(fn: () => T) => T): void {
+  detached = detach;
+}
+
 /** Reloads when the cache is old, or on a `miss`: at once from a sync reader, in the background (at most once per MISS_RELOAD_MS) from an async one. */
 function refresh(miss = false): void {
   const now = Date.now();
@@ -96,9 +107,9 @@ function refresh(miss = false): void {
     // A failed read waits REFRESH_MS before the next try; the cache keeps its rows meanwhile.
     reloading = true;
     loadedAt = now;
-    // Every caller of the process shares the reload: as no job's (src/runner/job-scope.ts), so a job's end does not refuse it.
+    // Every caller of the process shares the reload (detachReloads).
     const read = asyncSource;
-    void outsideJob(() => reloadOwners(read)).catch(() => undefined).finally(() => { reloading = false; });
+    void detached(() => reloadOwners(read)).catch(() => undefined).finally(() => { reloading = false; });
   }
 }
 
@@ -119,7 +130,7 @@ export async function ensureOwner(repo: string): Promise<string | null> {
   const o = knownOwner(repo);
   if (o !== null || !asyncSource) return o;
   const read = asyncSource;
-  missRead ??= outsideJob(() => reloadOwners(read)).finally(() => { missRead = null; });
+  missRead ??= detached(() => reloadOwners(read)).finally(() => { missRead = null; });
   // A failed read answers from the cache as it is; the background refresh tries again.
   await missRead.catch(() => undefined);
   return cache.get(repo) ?? null;
@@ -135,10 +146,47 @@ export function ownerOf(repo: string): string {
 /** Whether `repo` is known and `owner` (any case) owns it. */
 export const ownedBy = (repo: string, owner: string): boolean => knownOwner(repo)?.toLowerCase() === owner.toLowerCase();
 
-/** The owner a repo ref names: the written owner of `owner/name`; for a bare name, its known owner, else the home owner. */
+/**
+ * The known repo a written ref names, or null: `owner/name` matches the repo's owner and name (any case), and a bare name (owner
+ * null) is the home owner's repo only, never another owner's repo of that name. With no home owner set, a bare name names none.
+ */
+export function writtenRepo(owner: string | null, name: string): string | null {
+  // knownOwner first: a miss reloads the cache, home owner included.
+  const known = knownOwner(name);
+  const o = (owner ?? homeOwner())?.toLowerCase();
+  if (!o) return null;
+  if (known?.toLowerCase() === o) return name;
+  const lower = name.toLowerCase();
+  for (const [repo, by] of cache) if (repo.toLowerCase() === lower && by.toLowerCase() === o) return repo;
+  return null;
+}
+
+/**
+ * A repo key as a person writes it, the form writtenRepo reads back as that key: the bare key of a home owner's repo, `owner/name`
+ * of another owner's. A repo with no known owner keeps its key.
+ */
+export function writtenFormOf(repo: string): string {
+  const o = knownOwner(repo);
+  if (o === null) return repo;
+  return o.toLowerCase() === homeOwner()?.toLowerCase() ? repo : `${o}/${repo}`;
+}
+
+/** writtenRepo of a written `owner/name` or bare `name`; throws an Error that says what to write instead. */
+export function writtenRepoOf(written: string): string {
+  const i = written.indexOf("/");
+  const owner = i < 0 ? null : written.slice(0, i), name = written.slice(i + 1);
+  const repo = writtenRepo(owner, name);
+  if (repo !== null) return repo;
+  if (owner !== null) throw new Error(`${owner}/${name} is not a known repo of ${owner}`);
+  const home = homeOwner(), other = knownOwner(name);
+  if (home === null) throw new NoHomeOwnerError(`write ${other ?? "owner"}/${name}`);
+  throw new Error(other ? `${name} is not a repo of ${home}; write ${other}/${name}` : `${home}/${name} is not a known repo`);
+}
+
+/** The owner a repo ref names: the written owner of `owner/name`; for a bare name, the home owner (writtenRepo). */
 export function refOwner(ref: string): string | null {
   const i = ref.indexOf("/");
-  return i >= 0 ? ref.slice(0, i) : knownOwner(ref) ?? homeOwner();
+  return i >= 0 ? ref.slice(0, i) : homeOwner();
 }
 
 /** Whether two repo refs (`owner/name`, or a bare name) name the same repo: the same name, and the same owner when both have one (refOwner). Any case. */
@@ -151,21 +199,19 @@ export function sameRepo(a: string, b: string): boolean {
 }
 
 /**
- * The repo key a written `owner/name` or bare name stands for: the bare name when no owner is written or the owner owns the known repo
- * of that name; otherwise the ref as written, which no repo key equals, so another owner's same-name repo is never taken for it.
+ * The repo key a written `owner/name` or bare name stands for (writtenRepo); otherwise the ref with its owner (the home
+ * owner's for a bare name), which no repo key equals, so another owner's same-name repo is never taken for it.
  */
 export function keyOfWritten(ref: string): string {
   const i = ref.indexOf("/");
-  if (i < 0) return ref;
-  const name = ref.slice(i + 1);
-  return ownedBy(name, ref.slice(0, i)) ? name : ref;
+  const owner = i < 0 ? null : ref.slice(0, i), name = ref.slice(i + 1);
+  return writtenRepo(owner, name) ?? (owner === null ? `${homeOwner() ?? "(no home owner)"}/${name}` : ref);
 }
 
-/** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
+/** The tracked repository a command's pull request names (writtenRepo's rules). */
 export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
-  const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());
-  if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
-  return { repo: name, number: ref.number };
+  const repo = writtenRepo(ref.owner, ref.name);
+  return repo !== null && tracked.includes(repo) ? { repo, number: ref.number } : null;
 }
 
 /** The instance's home owner, or null when none is set. */
@@ -203,7 +249,7 @@ export function slugIn(owners: Record<string, string> | undefined): (repo: strin
   };
 }
 
-/** Splits `owner/name`, or a bare name of the home owner's (owner null when no home owner is set). */
+/** Splits `owner/name`, or a bare name of the home owner's (owner null when no home owner is set). Use writtenRepo to resolve it. */
 export function splitSlug(s: string): { owner: string | null; name: string } {
   const i = s.indexOf("/");
   return i < 0 ? { owner: homeOwner(), name: s } : { owner: s.slice(0, i), name: s.slice(i + 1) };

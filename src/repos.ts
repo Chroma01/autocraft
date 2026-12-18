@@ -3,13 +3,14 @@
 import { execFile } from "node:child_process";
 import { readSecrets } from "./dash/server/config.ts";
 import { envVar } from "./env.ts";
-import { HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
+import { detachReloads, HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
 import { appCoverage, githubIdentity, setGithubIdentityChecked } from "./github/identity.ts";
 import { listRepoOwner, ownerAllowed } from "./github/allowed-owners.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { AppReadError, readEnv } from "./github/read.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
+import { outsideJob } from "./runner/job-scope.ts";
 import { addAudit, addTrackedRepo, deleteSetting, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, removeTrackedRepo, setRepoSwitch, setting, setTestRepo, writeSetting, type RepoSwitchRow } from "./data/control/index.ts";
 import { SWITCH_NAMES, type SwitchName } from "./core/scope.ts";
 import { loadFilingReposNamed } from "./data/discord/index.ts";
@@ -26,27 +27,30 @@ const knownRepo = async (db: Db, name: string) => (await loadRepos(db, { names: 
 
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** The owner and name `input` names: `owner/name`, or a bare name of a known repo or else of the home owner's. */
+/**
+ * The owner and name `input` names: `owner/name`, or a bare name of the home owner's. A known repo of that name under another
+ * owner is refused, naming the owner/name to write: repo names are unique across owners.
+ */
 async function ownerAndName(db: Db, input: string): Promise<{ owner: string; name: string; known: Awaited<ReturnType<typeof knownRepo>> }> {
-  const { owner: given, name } = splitSlug(input);
+  const { owner, name } = splitSlug(input);
   if (!NAME.test(name)) throw new RepoError("Not a repo name.");
-  const known = await knownRepo(db, name);
-  // A bare name means the repo as already known, whoever owns it.
-  const owner = input.includes("/") ? given : known?.owner ?? given;
   if (owner === null) throw new RepoError(new NoHomeOwnerError(`give ${name} as owner/name`).message);
   if (!OWNER.test(owner)) throw new RepoError("Not an owner name.");
+  const known = await knownRepo(db, name);
+  if (known && known.owner.toLowerCase() !== owner.toLowerCase()) {
+    throw new RepoError(input.includes("/")
+      ? `${name} is already known under ${known.owner}; repo names are unique across owners.`
+      : `${name} is not a repo of ${owner}; give it as ${known.owner}/${name}.`);
+  }
   return { owner, name, known };
 }
 
-/** Tracks `name` (a known repo, or one of the home owner's) or `owner/name`. Repo names are unique across owners. */
+/** Tracks `owner/name`, or a bare name of the home owner's. Repo names are unique across owners. */
 export async function trackRepo(db: Db, by: string, input: string): Promise<boolean> {
   const { owner, name, known } = await ownerAndName(db, input);
   // A filing-only repo of the Discord bot holds its name (and owner) outside `repos`; tracking would give one name two owners.
   const filing = (await loadFilingReposNamed(db, [name])).get(name.toLowerCase());
   if (filing) throw new RepoError(`${filing.owner}/${filing.name} is a filing-only repo of the Discord bot; remove it there first (Discord page, or discord filing remove).`);
-  if (known && input.includes("/") && known.owner.toLowerCase() !== owner.toLowerCase()) {
-    throw new RepoError(`${name} is already known under ${known.owner}; repo names are unique across owners.`);
-  }
   if (!known) await ensureRepo(db, { name, owner });
   await reloadRepoOwners(db);
   // Items updated while the repo was untracked were never read; the next sync reads the repo in full.
@@ -107,13 +111,13 @@ export async function trackRepoChecked(db: Db, by: string, input: string, exists
 }
 
 export async function untrackRepo(db: Db, by: string, input: string): Promise<boolean> {
-  const { name } = splitSlug(input);
+  const { name } = await ownerAndName(db, input);
   return await removeTrackedRepo(db, name, by);
 }
 
 // Deletes the mirrored items and comments of one untracked repo.
 export async function purgeRepo(db: Db, input: string): Promise<{ items: number; comments: number }> {
-  const { name } = splitSlug(input);
+  const { name } = await ownerAndName(db, input);
   if (await isTracked(db, name)) throw new RepoError(`${name} is tracked; untrack it first.`);
   return await purgeRepoMirror(db, name);
 }
@@ -174,7 +178,7 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     });
   },
   untrack: async (a) => {
-    const name = need(a, "untrack <name>");
+    const name = need(a, "untrack <name | owner/name>");
     console.log(await untrackRepo(await openDb(), "cli", name) ? `untracked ${name}; its rows stay in the mirror (repos purge ${name} deletes them)` : `${name} was not tracked`);
   },
   // The repo's switches (src/core/scope.ts SwitchName): Review, Fix and Merge gate automatic work, Fix red main (mainfix) is its own.
@@ -233,7 +237,7 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     }
   },
   purge: async (a) => {
-    const name = need(a, "purge <name>");
+    const name = need(a, "purge <name | owner/name>");
     try {
       const r = await purgeRepo(await openDb(), name);
       console.log(`deleted ${r.items} items and ${r.comments} comments of ${name}`);
@@ -291,6 +295,7 @@ export async function reloadRepoOwners(db: Db): Promise<void> {
 
 /** The process's owners from the `repos` table, read now and kept fresh (src/db/open.ts). */
 export async function watchRepoOwners(db: Db): Promise<void> {
+  detachReloads(outsideJob);
   await watchOwners(ownerRowsOf(db));
 }
 

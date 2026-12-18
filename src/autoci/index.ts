@@ -26,7 +26,7 @@ import { createTask, createTaskSet, warmKeyOf } from "../build/tasks.ts";
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain, repoToolchains } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
-import { knownOwner } from "../owners.ts";
+import { knownOwner, writtenRepoOf } from "../owners.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { OWN_CI_BACKOFF_MS, OWN_CI_RERUNS } from "../item/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, failedSteps, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
@@ -565,28 +565,33 @@ export async function rerunCi(db: Db, t: Target, by: string, now = new Date().to
   return { id: run.id };
 }
 
-/** The head a `ci rerun` target names now: `repo#n` (an open PR's head) or `repo@default` (the default branch's latest head). */
+/**
+ * The head a `ci rerun` target names now: `repo#n` (an open PR's head) or `repo@default` (the default branch's latest head), the
+ * repo written as `owner/name` or as a bare name of the home owner's.
+ */
 async function headOf(db: Db, spec: string): Promise<Target> {
   const pr = /^([^#@\s]+)#(\d+)$/.exec(spec);
   if (pr) {
-    const item = (await loadItems(db, [{ repo: pr[1]!, number: Number(pr[2]) }], "pr")).get(spec);
+    const key = { repo: writtenRepoOf(pr[1]!), number: Number(pr[2]) };
+    const item = (await loadItems(db, [key], "pr")).get(`${key.repo}#${key.number}`);
     if (!item?.head_oid) throw new Error(`${spec} is not a pull request AutoCraft knows`);
-    return { repo: pr[1]!, number: Number(pr[2]), head: item.head_oid };
+    return { ...key, head: item.head_oid };
   }
   const main = /^([^#@\s]+)@default$/.exec(spec);
   if (!main) throw new Error(`a rerun target is repo#number or repo@default, not ${spec}`);
-  const head = (await loadLatestMainHeads(db, [main[1]!])).get(main[1]!)?.head_sha;
+  const repo = writtenRepoOf(main[1]!);
+  const head = (await loadLatestMainHeads(db, [repo])).get(repo)?.head_sha;
   if (!head) throw new Error(`${main[1]}'s default-branch head is not read yet`);
-  return { repo: main[1]!, number: 0, head };
+  return { repo, number: 0, head };
 }
 
 // ---- command line ------------------------------------------------------------------------------------------------------------
 
-const USAGE = "usage: ci [--repo R] | ci R autocraft|off | ci R scripts <name[@postgres],...|none> | ci rerun <repo#n | repo@default>";
+const USAGE = "usage: ci [--repo R] | ci R autocraft|off | ci R scripts <name[@postgres],...|none> | ci rerun <[owner/]repo#n | [owner/]repo@default>";
 
 export const commands = {
   ci: {
-    summary: `ci [--repo R] | R autocraft|off | R scripts <name[@postgres],...|none> | rerun <repo#n | repo@default>: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), switch it for R (off by default), ` +
+    summary: `ci [--repo R] | R autocraft|off | R scripts <name[@postgres],...|none> | rerun <[owner/]repo#n | [owner/]repo@default>: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), switch it for R (off by default), ` +
       "set the package.json scripts a Node repo's run adds after its gate steps (@postgres: beside a Postgres server), or run it again at a PR's or the default branch's head",
     async run(args: string[]): Promise<void> {
       const { openDb } = await import("../db/open.ts");

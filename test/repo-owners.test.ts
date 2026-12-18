@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { ghClosePr } from "../src/github/write.ts";
 import { mainCiQuery, mainCiVars } from "../src/mainci/index.ts";
-import { ownerOf, resetOwners, UnknownOwnerError } from "../src/owners.ts";
+import { loadOwners, ownerOf, resetOwners, trackedDep, UnknownOwnerError } from "../src/owners.ts";
+import { parseItemRef } from "../src/dash/api/item-ref.ts";
 import { isTracked, trackedOwners } from "../src/repos.ts";
 import { GithubError, runSync } from "../src/mirror.ts";
 import { RepoError, setHomeOwner, trackRepo, trackRepoChecked } from "../src/repos.ts";
@@ -265,4 +266,18 @@ test("tracked-only sync reads only the tracked repos under their owners, in the 
   asked.length = 0;
   await runSync(db, client, trackedOnly, new Date("2026-11-02T11:05:00Z"));
   assert.deepEqual(asked, []);
+});
+
+test("a bare written repo name is the home owner's repo, never another owner's repo of that name", () => {
+  loadOwners(() => ({ rows: [{ name: "widgets", owner: "other" }, { name: "gadgets", owner: "acme" }], home: "acme" }));
+  try {
+    const tracked = ["widgets", "gadgets"];
+    assert.equal(trackedDep(tracked, { owner: null, name: "widgets", number: 3 }), null);
+    assert.deepEqual(trackedDep(tracked, { owner: "Other", name: "Widgets", number: 3 }), { repo: "widgets", number: 3 });
+    assert.deepEqual(trackedDep(tracked, { owner: null, name: "gadgets", number: 3 }), { repo: "gadgets", number: 3 });
+    assert.throws(() => parseItemRef("widgets#3"), /other\/widgets/);
+    assert.deepEqual(parseItemRef("other/widgets#3"), { repo: "widgets", number: 3 });
+  } finally {
+    resetOwners();
+  }
 });

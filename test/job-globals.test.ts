@@ -213,6 +213,7 @@ const ALLOWED: Record<string, string> = {
   "owners.ts:storedHome": SETUP,
   "owners.ts:source": SETUP,
   "owners.ts:asyncSource": SETUP,
+  "owners.ts:detached": SETUP,
   "owners.ts:reloading": CACHE,
   "owners.ts:missRead": CACHE,
   "owners.ts:loadedAt": CACHE,

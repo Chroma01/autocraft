@@ -104,13 +104,15 @@ export function Toggle({ r, write }: { r: TrackedRepo; write: Write }) {
   const api = useApi();
   const operator = useUser().role === "operator";
   const key = `${r.tracked ? "untrack" : "track"}:${r.name}`;
+  // A bare name is the home owner's repo; a repo without an owner row has only its name.
+  const written = r.owner ? `${r.owner}/${r.name}` : r.name;
   if (!operator) return null;
   if (!r.tracked)
     return (
       <Button
         size="sm"
         loading={write.busy === key}
-        onClick={() => void write.run(key, () => api.repoAdmin.track(r.name))}
+        onClick={() => void write.run(key, () => api.repoAdmin.track(written))}
         className="max-md:h-11"
       >
         Track
@@ -121,7 +123,7 @@ export function Toggle({ r, write }: { r: TrackedRepo; write: Write }) {
       label="Untrack"
       confirmLabel="Untrack: hides its items"
       loading={write.busy === key}
-      onConfirm={() => void write.run(key, () => api.repoAdmin.untrack(r.name))}
+      onConfirm={() => void write.run(key, () => api.repoAdmin.untrack(written))}
     />
   );
 }
