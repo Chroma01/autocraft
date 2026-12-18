@@ -1397,6 +1397,29 @@ test("the reads after a landing's push do not use the pass's reserve, so a PR pu
   await w.db.close();
 });
 
+test("PRs at the top of the queue that each take a slot and that no car can take do not hold back the PRs below them", async () => {
+  const w = await world();
+  const m0 = await w.commit("base");
+  await w.pushMain(m0);
+  await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
+  // #1 to #4 rank first and ride alone, one slot each, as many as the repo runs at once; their heads are gone, so a car leaves
+  // them out. #5 and #6 merge cleanly.
+  const gone = [1, 2, 3, 4].map((n) => ({ number: n, head: String(n).repeat(40) }));
+  const fine = [{ number: 5, head: await w.commit("pr 5", m0) }, { number: 6, head: await w.commit("pr 6", m0) }];
+  const waiting = (await queue(w.db, [...gone, ...fine])).map((x) => (x.item.number <= 4 ? { ...x, alone: [{ kind: "fork" as const, text: "its fork allows no edits" }] } : x));
+  const { ci } = fakeCi();
+  const heads = new Map([...gone, ...fine].map((p) => [p.number, p.head]));
+  const later = new Date(Date.parse(T0) + 60 * 60_000);
+  const res = await trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { who: { name: "t", email: "t@example.com" } } } }, {
+    exec: w.exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => later, root: dirname(w.git.dir), mainHead: async () => m0,
+    ci: { ...ci, tipGreen: async () => ({ green: false, why: "not green", pending: false }) },
+  });
+  const train = await loadTrain(w.db, REPO);
+  assert.deepEqual(train.cars.flatMap((c) => c.members.map((m) => m.number)).sort(), [5, 6], "the PRs a car can take ride in this pass");
+  assert.deepEqual(res.events.filter((e) => e.kind === "joined-car").map((e) => e.item.number).sort(), [5, 6]);
+  await w.db.close();
+});
+
 test("a merge pause started during a pass counts no start try on a newly closed car, while a hold still does", async () => {
   for (const kind of ["paused", "held"] as const) {
     const w = await world();

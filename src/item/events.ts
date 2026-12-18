@@ -338,6 +338,7 @@ function what(event: ItemEvent): string {
         case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue`
           : m.place.wait.kind === "unreadable" ? `In the landing queue: cars are built without it because ${m.place.wait.why}`
           : m.place.wait.kind === "resolution" ? `In the landing queue: its conflict resolution waits for #${m.place.wait.behind}'s, whose changes conflict with its own`
+          : m.place.wait.kind === "next-pass" ? "In the landing queue: the next merge pass closes a car"
           : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
