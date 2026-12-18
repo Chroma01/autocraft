@@ -255,7 +255,7 @@ test("a failure every car shares, whose job passed on the commit the cars are bu
  * (it starts the ci-fix of the car on the last PR). `end` ends the triage task. The red car is one moved to the top before
  * (`moved`, the default), which pauses the cars above it while its triage runs; `waiting` are PRs queued in no car.
  */
-async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; runs?: number } = {}) {
+async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; runs?: number; build?: typeof REBUILD.build } = {}) {
   const db = await migrated();
   dbs.push(db);
   loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
@@ -283,10 +283,17 @@ async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting
   const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "docs", conclusion: "failure", runId: 7, steps: [{ job: "docs", step: "build", tail: "docs/scorecard.md is stale" }] }] });
   const opts = { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c: PassCtx, _t: unknown, c: Car) => w.failing.get(c.tip) ?? [] };
   const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
-  await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[red!.id, failed()], [above!.id, running]]), opts);
+  // `o.build` builds the first pass's rebuild only; what it throws is returned as `stopped`, and later passes build with REBUILD.
+  let stopped: unknown = null;
+  try {
+    await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[red!.id, failed()], [above!.id, running]]), o.build ? { ...opts, rebuild: { ...REBUILD, build: o.build } } : opts);
+  } catch (e) {
+    if (!o.build) throw e;
+    stopped = e;
+  }
   const end = (outcome: "pushed" | "nothing-to-do", carTriage: CarTriage) =>
     moveTask(db, tasks[0]!, ["queued"], { state: "done", at: LATER, outcome, result: { summary: carTriage.why, carTriage } });
-  return { db, red: red!, above: above!, w, tasks, o: opts, asked, end };
+  return { db, red: red!, above: above!, w, tasks, o: opts, asked, end, running, stopped };
 }
 
 test("a red car whose log names no PR goes to the triage at once and pauses the cars above; a clear fix rebuilds it with no ejection, culprits are ejected with no culprit call", async () => {
@@ -517,6 +524,32 @@ test("a red car of two going to its triage moves to the top: the other PRs run o
     assert.equal((await handleFailures(t.w.ctx, train, readings, t.o)).red?.id, moved.id);
     t.w.ctx.now = new Date(Date.parse(AT) + 2 * PARAMS.ciMs + 10 * 60_000);
     assert.equal((await handleFailures(t.w.ctx, train, readings, t.o)).red, null);
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
+
+test("a move to the top stopped before its cars are recorded leaves the red car as it was, and the next pass moves it", async () => {
+  const dbs: Db[] = [];
+  try {
+    // The runner stops while the rebuild builds: the packed car is built, the moved car's build never returns.
+    let built = 0;
+    const stopping: typeof REBUILD.build = async (git, i) => {
+      if (built++) throw new Error("the runner stopped");
+      return await REBUILD.build(git, i);
+    };
+    const t = await triageWorld(dbs, "s", { moved: false, waiting: [4], build: stopping });
+    assert.ok(t.stopped, "the first pass stopped in the rebuild");
+    const before = await loadTrain(t.db, REPO);
+    assert.deepEqual(before.cars.map((c) => c.id), [t.red.id, t.above.id], "the red car and the car above are still the train, and no rebuilt car is recorded");
+
+    await handleFailures(t.w.ctx, before, new Map([[t.red.id, failed()], [t.above.id, t.running]]), t.o);
+    const train = await loadTrain(t.db, REPO);
+    const moved = await movedOf(t.db, t.red);
+    assert.ok(moved, "the next pass moves the red car's PRs to the top");
+    assert.equal(train.cars.at(-1)!.id, moved.id);
+    assert.deepEqual(moved.members.map((m) => m.number), [1, 2]);
+    assert.ok(train.cars.every((c) => c.id === moved.id || !c.members.some((m) => m.number === 1 || m.number === 2)), "no packed car holds the red car's PRs");
   } finally {
     for (const db of dbs) await db.close();
   }

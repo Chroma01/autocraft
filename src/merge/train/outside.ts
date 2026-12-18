@@ -23,7 +23,7 @@
 //
 // `rebuildUnder` is the rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
-import { handOverCarBranch, loadCars, loadOutsideState, openBurst, saveMainMark, saveOutsideState, updateCars } from "../../data/merge/index.ts";
+import { handOverCarBranch, loadCars, loadOutsideState, replaceCars, saveMainMark, saveOutsideState, updateCars } from "../../data/merge/index.ts";
 import { liveOwnSideResolutions, loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
@@ -315,6 +315,9 @@ export async function pausedOnStart(ctx: PassCtx, car: Pick<Car, "branch" | "mem
  * `o.drop`, or no longer queued at its car head, leaves (`left-car`); a PR that conflicts onto its new base with no resolution there
  * asks for one (`needs-resolution`). `why.cause` is stored on the superseded cars (the Overview page counts rebuilds by it). Returns
  * the train after.
+ * Every car is built before anything is written: the old cars are superseded in the write that records the rebuilt cars (replaceCars),
+ * and their PRs and runs end after its commit. A rebuild that stops or fails before that write leaves the old cars as they were, and
+ * the next pass decides again.
  */
 export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base: string, why: { text: string; cause: RebuildReason }, o: RebuildOptions = {}): Promise<Train> {
   const reason = why.text;
@@ -325,13 +328,14 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   if (!old.length) return train;
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
-  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH })));
-  // The old cars a rebuilt car takes over (their branch and PR); the others have their PRs closed. Ended once, before the rebuilt
-  // cars start, or when the rebuild stops early or fails.
+  const superseded = old.map((c) => ({ id: c.id, at, set: { state: "superseded" as const, summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH }));
+  // The old cars a rebuilt car takes over (their branch and PR); the others have their PRs closed. Ended once their rows are
+  // superseded, before the rebuilt cars start, or when the rebuild fails after that.
   const taken = new Set<number>();
+  let committed = false;
   let ended = false;
   const endOld = async (): Promise<void> => {
-    if (ended) return;
+    if (ended || !committed) return;
     ended = true;
     for (const c of old) {
       try {
@@ -388,7 +392,11 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       for (const l of packed) layers.push({ parent: old[0]!, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
     }
     if (top && o.pack) layers.push(top);
-    if (!layers.length) return { ...train, cars: [...kept, ...others] };
+    if (!layers.length) {
+      await updateCars(ctx.db, repo, superseded);
+      committed = true;
+      return { ...train, cars: [...kept, ...others] };
+    }
 
     const build = o.build ?? buildCar;
     const who = o.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
@@ -436,7 +444,8 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const notQueued = (c: Pick<Car, "members">): boolean => c.members.some((m) => queued.get(m.number)?.head !== m.head);
     const waits = (c: Pick<Car, "tip" | "members">): boolean => heldTips.has(c.tip) || notQueued(c);
     if (!o.silent) takeOver(old, cars.filter((c) => !waits(c)), taken);
-    const opened = await openBurst(ctx.db, cars, at, `train:${repo}:${at}`);
+    const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`);
+    committed = true;
     const live = [...kept, ...opened].map((c) => c.id);
     for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
     await endOld();

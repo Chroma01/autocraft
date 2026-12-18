@@ -194,6 +194,17 @@ export async function updateCars(db: Db, repo: string, rows: readonly CarUpdate[
 }
 
 /**
+ * Ends cars (`ended`, as updateCars) and opens the layered batch that replaces them (`cars`, as openBurst) in one write, under the
+ * repo's merge domain: a stop before the commit leaves the old cars as they were, never ended with no cars in their place.
+ */
+export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdate[], cars: readonly NewCar[], at: string, runId: string): Promise<Car[]> {
+  return await db.write(async () => {
+    await updateCars(db, repo, ended);
+    return await openBurst(db, cars, at, runId);
+  }, { locks: [mergeDomain(repo)] });
+}
+
+/**
  * Records that car `car` landed: the car merged at `mainSha`, a `merges` row, the mirror's merged state, a stage event and a `merge`
  * audit row per member. A `merges` row's path is read from the member's item row in the same statement: `maintainer` when a person
  * approved the merge, `rule` when the automatic merge rule did, and `rule` when the row names no person, so a merge nobody can be
