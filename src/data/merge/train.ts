@@ -333,15 +333,12 @@ export async function handOverCarBranch(db: Db, repo: string, o: { branch: strin
 /**
  * What the train remembers of the repo's PRs from pass to pass, by PR number: `unreadable`, a head its clone could not read (src/merge/train/pass.ts
  * unreadable heads: `fails` in a row, out of cars until `until`, null past the last period); `single`, the PR head and default branch
- * head of the last car-of-one try; `stale`, the stale CI check's answer (src/merge/train/risk.ts staleRisk): the PR head and default branch
- * head it was read at, and why the PR's CI is stale, or null. `at`: when each was noted. `version`: the code version that noted them (a
- * release forgets them, except `stale`: a git read of the PR head, which no release changes).
+ * head of the last car-of-one try. `at`: when each was noted. `version`: the code version that noted them (a release forgets them).
  */
 export type TrainMarks = {
   version: string | null;
   unreadable: Record<string, { head: string; why: string; fails: number; until: string | null; at: string }>;
   single: Record<string, { head: string; main: string; at: string }>;
-  stale: Record<string, { head: string; main: string; text: string | null }>;
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */
@@ -350,9 +347,9 @@ export async function loadTrainMarks(db: Db, repo: string): Promise<TrainMarks> 
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["train_marks"]).where("repo", "=", repo));
   try {
     const v = JSON.parse(r?.train_marks ?? "{}") as Partial<TrainMarks>;
-    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {}, stale: v.stale ?? {} };
+    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {} };
   } catch {
-    return { version: null, unreadable: {}, single: {}, stale: {} };
+    return { version: null, unreadable: {}, single: {} };
   }
 }
 
