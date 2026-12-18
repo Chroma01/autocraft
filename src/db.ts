@@ -29,6 +29,7 @@ import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { weightAutoSqlite } from "./db/weight-auto.ts";
+import { carPrsRetiredSqlite } from "./db/car-prs-retired.ts";
 import { workspacesOffSqlite } from "./db/workspaces-off.ts";
 import { passRecordsEndedSqlite } from "./db/pass-records-ended.ts";
 import { inboxKeysSqlite } from "./db/inbox-keys.ts";
@@ -922,7 +923,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 39;
+const MIGRATION_VERSION = 40;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -972,6 +973,7 @@ function backfill(db: DatabaseSync): void {
   ownersExplicitSqlite(db);
   linksOnRowsSqlite(db);
   weightAutoSqlite(db);
+  carPrsRetiredSqlite(db);
   workspacesOffSqlite(db);
   passRecordsEndedSqlite(db);
   inboxKeysSqlite(db);
