@@ -7,7 +7,7 @@ import { installInteractions } from "../src/discord/index.ts";
 type Def = { name: string; type?: number; description?: string; options?: Def[]; choices?: { name: string }[] };
 
 test("every registered Discord command, option and choice fits Discord's description limits", async () => {
-  const stub: any = new Proxy(function () {}, { get: () => stub, apply: () => stub });
+  const stub: any = new Proxy(() => {}, { get: () => stub, apply: () => stub });
   let defs: Def[] = [];
   const rest: any = { async overwriteGuildCommands(_app: string, _guild: string, d: Def[]) { defs = d; } };
   const ix = new Interactions(rest, () => {});
