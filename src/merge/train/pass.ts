@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
+import { handOverCarBranch, loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -26,7 +26,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { handleOutside, isOutsidePush, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { handleOutside, isOutsidePush, liveCars, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -453,7 +453,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     if (p.kind === "done") {
       const at = ctx.now.toISOString();
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { tip: p.tip, summary: null }, onlyIf: ACTIVE_BATCH }]);
-      await ctx.git.keepCar(car.id, p.tip, train.cars.map((c) => c.id));
+      await ctx.git.keepCar(car.id, p.tip, await liveCars(ctx.db, train.cars));
       ctx.log(`  ${car.branch}: repinned ${p.plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} at ${short(p.tip)}`);
       car = { ...car, tip: p.tip, summary: null, updatedAt: at };
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? car : c)) };
@@ -464,6 +464,8 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     const at = ctx.now.toISOString();
     const opened = async (s: Started): Promise<void> => {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: s.pr, fork: s.fork, prAt: s.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
+      // A car a rebuild put on an old car's PR (outside.ts reusePrs) and that waited to start takes the branch over now.
+      await handOverCarBranch(ctx.db, ctx.repo, { branch: car.branch, fork: s.fork, pr: s.pr.number }, car.id);
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, state: "open", pr: s.pr, fork: s.fork, prAt: s.at, summary: null } : c)) };
     };
     let r = await ctx.ci.start(car);
@@ -483,7 +485,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
       if (!missing) {
         // A car with a member that left cannot start: it goes to the rebuild, which drops that PR.
         if (!gone.length && await buildAgain(ctx, car, rebuild)) {
-          await ctx.git.keepCar(car.id, car.tip, train.cars.map((c) => c.id));
+          await ctx.git.keepCar(car.id, car.tip, await liveCars(ctx.db, train.cars));
           ctx.log(`  ${car.branch}: ${TIP_MISSING}; built again at ${short(car.tip)}`);
           r = await ctx.ci.start(car);
           if (r.ok) {
@@ -779,7 +781,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   }));
   for (const c of news) if (c.alone) ctx.log(`  ${repo}#${c.members[0]!.number}: rides alone: ${c.alone}`);
   const opened = await openBurst(ctx.db, news, at, `train:${repo}:${at}`);
-  const live = [...stack, ...opened].map((c) => c.id);
+  const live = await liveCars(ctx.db, [...stack, ...opened]);
   for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
   const cars: Car[] = [];
   for (const car of opened) {

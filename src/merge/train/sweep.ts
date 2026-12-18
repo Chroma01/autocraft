@@ -22,7 +22,8 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
   if (ctx.dryRun) return;
   const repo = ctx.repo;
   const active = new Set(train.cars.map((c) => c.id));
-  // The branch of the red car a moved car came from stays while the moved car does: its triage reads the red car's tip. A moved car
+  // The branch of the red car a moved car came from, when no rebuilt car reuses it, stays while the moved car does: a triage that
+  // does not find the red car's tip in AutoCraft's clone (outside.ts liveCars) fetches it from GitHub. A moved car
   // rebuilt while it waits for its triage (outside.ts rebuildUnder) names the old moved car as its parent: the walk goes back to it.
   const kept = new Set<number>();
   for (const c of train.cars) {
