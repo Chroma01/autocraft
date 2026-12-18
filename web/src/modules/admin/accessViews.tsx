@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useApi, useQuery } from "../../api/client";
-import type { AccessEntry, AccessToken, Role, SessionInfo } from "../../api/types";
+import type { AccessBlock, AccessEntry, AccessToken, Role, SessionInfo } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { Avatar } from "../../ui/atoms/Avatar";
 import { Badge } from "../../ui/atoms/Badge";
@@ -31,6 +31,7 @@ export function AccessView({ user }: ViewProps) {
       {data && (
         <>
           <AccessList entries={data.entries} me={user.login} />
+          {data.blocks.length > 0 && <Blocked blocks={data.blocks} />}
           <AgentLimits entries={data.entries} defaults={data.agentDefaults} me={user.login} />
           <Sessions sessions={data.sessions} />
           <AgentTokens tokens={data.tokens} />
@@ -91,10 +92,11 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
                 <RolePicker e={e} write={write} />
               </div>
               <div className="mt-1 text-xs text-ink/55">
-                Added {day(e.addedAt)} by {e.addedBy ?? "–"} · {plural(e.sessions, "session")}
+                Added {day(e.addedAt)} <AddedBy e={e} /> · {plural(e.sessions, "session")}
               </div>
               {e.note && <div className="mt-0.5 text-xs text-ink/65">{e.note}</div>}
-              <div className="mt-1 flex justify-end">
+              <div className="mt-1 flex justify-end gap-2">
+                {e.viaGithub && <Keep e={e} write={write} />}
                 <Remove e={e} write={write} />
               </div>
             </li>
@@ -110,7 +112,7 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
                 <Th className="w-[230px]">Added</Th>
                 <Th>Note</Th>
                 <Th right className="w-[80px]">Sessions</Th>
-                <th className="w-[170px]" aria-label="Remove" />
+                <th className="w-[170px]" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
@@ -123,14 +125,17 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
                     <RolePicker e={e} write={write} />
                   </td>
                   <td className="num whitespace-nowrap px-3 text-ink/65">
-                    {day(e.addedAt)} by {e.addedBy ?? "–"}
+                    {day(e.addedAt)} <AddedBy e={e} />
                   </td>
-                  <td className="max-w-[320px] truncate px-3 text-ink/70" title={e.note ?? undefined}>
+                  <td className="max-w-[280px] truncate px-3 text-ink/70" title={e.note ?? undefined}>
                     {e.note ?? ""}
                   </td>
                   <td className="num px-3 text-right">{e.sessions || <span className="text-ink/30">–</span>}</td>
-                  <td className="px-3 text-right">
-                    <Remove e={e} write={write} />
+                  <td className="px-3">
+                    <div className="flex items-center justify-end gap-1">
+                      {e.viaGithub && <Keep e={e} write={write} />}
+                      <Remove e={e} write={write} />
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -170,6 +175,37 @@ function RolePicker({ e, write }: { e: AccessEntry; write: Write }) {
         </option>
       ))}
     </Select>
+  );
+}
+
+function AddedBy({ e }: { e: AccessEntry }) {
+  return e.viaGithub ? <Badge>via GitHub write</Badge> : <>by {e.addedBy ?? "–"}</>;
+}
+
+/** Makes a row GitHub write access added the operator's: it stays whatever GitHub grants later. */
+function Keep({ e, write }: { e: AccessEntry; write: Write }) {
+  const api = useApi();
+  return (
+    <Button size="sm" aria-label={`Keep ${e.login} as ${ROLE_LABEL[e.role].toLowerCase()}`} loading={write.busy === `role:${e.login}`}
+      onClick={() => void write.run(`role:${e.login}`, () => api.access.setRole(e.login, e.role))} className="max-md:h-11">
+      Keep
+    </Button>
+  );
+}
+
+/** Logins an operator removed: GitHub write access does not add them again; adding one above ends its block. */
+function Blocked({ blocks }: { blocks: AccessBlock[] }) {
+  return (
+    <Block className="mt-4" flush title={<span className="flex items-center gap-2">Removed <Count n={blocks.length} /></span>}>
+      <ul>
+        {blocks.map((b) => (
+          <li key={b.login} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-line px-4 py-2 text-sm last:border-0">
+            <Who login={b.login} me="" />
+            <span className="num text-xs text-ink/60">{day(b.at)} by {b.by}</span>
+          </li>
+        ))}
+      </ul>
+    </Block>
   );
 }
 

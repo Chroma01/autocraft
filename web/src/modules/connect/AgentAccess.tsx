@@ -19,6 +19,7 @@ import { Fold } from "./Fold";
 import { AGENT, ANSWER, platform, withAgent, withAnswer } from "./Runners";
 import { SectionTitle, touch } from "./SectionTitle";
 import { installCommand } from "./Setup";
+import { addedStaff } from "../../registry/permissions";
 
 /** The command that adds the MCP Connector to Claude Code for every project of this user; other clients take the URL and header the same way. */
 const claudeCommand = (url: string, token: string) => `claude mcp add --scope user --transport http autocraft ${url} --header "Authorization: Bearer ${token}"`;
@@ -34,7 +35,7 @@ const facts = "text-xs text-ink/55";
 export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const api = useApi();
   const write = useWrite();
-  const staff = user.role !== "viewer";
+  const staff = addedStaff(user);
   const { data, error } = useQuery("mcp-tokens", (a) => a.mcp.tokens());
   const runners = useQuery("runners", (a) => a.runners.list(), { enabled: staff });
   const [form, setForm] = useState(false);

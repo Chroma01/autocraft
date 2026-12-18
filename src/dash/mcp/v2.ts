@@ -10,12 +10,11 @@ import { openQuestionsFor, itemsOfLogin, unreadNotes } from "../../data/item/ind
 import { view, views } from "../../item/view.ts";
 import { itemId, type ItemKey, type View } from "../../item/contract.ts";
 import { loadItems } from "../../data/mirror/index.ts";
-import { loadQuiet } from "../../data/security/index.ts";
 import { agentRunsOfCalls, runsOf } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
 import { historyFor } from "../api/v2/common.ts";
-import { visibleTo } from "../api/visible.ts";
+import { quietHidden, visibleTo } from "../api/visible.ts";
 import { itemRunnerReasons } from "../api/v2/runners.ts";
 import type { User } from "../types.ts";
 
@@ -51,7 +50,7 @@ async function triesOf(db: Db, taskId: number, link: (path: string) => string): 
 }
 
 /**
- * `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a viewer its state only. Operators and
+ * `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a reader who may not see it (quietHidden) its state only. Operators and
  * maintainers, who may read transcripts, also get the shown task's tries with their transcript links (`link` makes a dashboard
  * path a URL), and the running try's link in the header. Staff also get `runners`: for each queued model task, whether each Task
  * Runner login its route considers takes it now and why not. `head`: a pull request's head in the mirror (null for an issue), which
@@ -62,7 +61,7 @@ export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (p
   const ref = refOf(item);
   if (!v) return null;
   const staff = user.role === "operator" || user.role === "maintainer";
-  if (!staff && (await loadQuiet(db, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
+  if ((await quietHidden(db, { user }, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
   const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
   const runners = staff ? await itemRunnerReasons(db, item) : [];
   // The head the user sees, to send back with a command on it (Request.head): a start accepts that head.

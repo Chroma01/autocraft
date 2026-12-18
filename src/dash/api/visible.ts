@@ -3,10 +3,12 @@ import { knownOwner } from "../../owners.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, User } from "../types.ts";
 import { securityRepo } from "../../security/rules.ts";
-import { canSeeInternals } from "./staff.ts";
+import { canSeeInternals, isAddedStaff } from "./staff.ts";
+import { listQuietPrs, loadQuiet } from "../../data/security/index.ts";
 import type { Db } from "../../db/index.ts";
 import { knownNames, loadVisibilityInputs } from "../../data/views/visibility.ts";
 import type { VisibilityInputs } from "../../data/views/types.ts";
+import { HOLD_MAX, isWrite, loadPermissionsForRepos } from "../../data/access/index.ts";
 
 export { excludeHiddenExpr } from "../../data/views/visibility.ts";
 
@@ -69,11 +71,39 @@ export async function hiddenRepos(db: Db, req: Req): Promise<HiddenRepos> {
   const visibleList = await visibleRepos(db, req);
   const visible = new Set(visibleList);
   const known = knownNames(await inputsOf(db, req));
-  const staff = canSeeInternals(req);
+  const scans = new Set(await scanRepos(db, req, visibleList));
   const hidden = known.filter((r) => !visible.has(r));
   // The list stays the denylist for text matching; SQL filters use the allow-list attached to it (see excludeHiddenExpr).
-  // Staff who can see a repo also see its security pseudo repo, so it belongs in the allow-list.
-  return Object.assign([...hidden, ...known.filter((r) => !staff || !visible.has(r)).map(securityRepo)], { visible: staff ? [...visibleList, ...visibleList.map(securityRepo)] : visibleList });
+  // Staff who see a repo's security scans have its security pseudo repo in the allow-list.
+  return Object.assign([...hidden, ...known.filter((r) => !scans.has(r)).map(securityRepo)], { visible: [...visibleList, ...visibleList.filter((r) => scans.has(r)).map(securityRepo)] });
+}
+
+const repoOfRef = (ref: string): string => ref.slice(0, ref.lastIndexOf("#"));
+
+/**
+ * Quiet pull requests (`repo#number`) the requester may not see: none for operators and the maintainers an operator added, every one
+ * for a viewer, and for a maintainer by GitHub write access those of the repos outside scanRepos. `refs`: only these are looked up.
+ */
+export async function quietHidden(db: Db, req: Pick<Req, "user">, refs?: readonly string[]): Promise<Set<string>> {
+  if (isAddedStaff(req.user)) return new Set();
+  const all = refs ? await loadQuiet(db, [...refs]) : await listQuietPrs(db);
+  if (!canSeeInternals(req) || !all.size) return all;
+  const seen = new Set(await scanRepos(db, req, [...new Set([...all].map(repoOfRef))]));
+  return new Set([...all].filter((ref) => !seen.has(repoOfRef(ref))));
+}
+
+/**
+ * Of the repos the requester sees, those whose security scans and quiet fixes it sees too: every one for operators and the
+ * maintainers an operator added, none for a viewer, and for a maintainer by GitHub write access the ones its cached permission
+ * says it may write. That cache is the session's own grant check (src/dash/server/write-access.ts), read again every
+ * PERM_READ_TTL while the session is used; one GitHub failed to confirm within HOLD_MAX counts for nothing.
+ */
+export async function scanRepos(db: Db, req: Pick<Req, "user">, visible: readonly string[]): Promise<string[]> {
+  if (!canSeeInternals(req)) return [];
+  if (!req.user.auto) return [...visible];
+  const perms = await loadPermissionsForRepos(db, req.user.login, [...visible]);
+  const now = Date.now();
+  return visible.filter((r) => { const p = perms.get(r); return !!p && isWrite(p.permission) && now - Date.parse(p.checkedAt) < HOLD_MAX; });
 }
 
 /**
@@ -82,7 +112,7 @@ export async function hiddenRepos(db: Db, req: Req): Promise<HiddenRepos> {
  */
 async function scopedHiddenRepos(db: Db, req: Req, repo: string): Promise<HiddenRepos> {
   await needVisible(db, req, repo);
-  const staff = canSeeInternals(req);
+  const staff = (await scanRepos(db, req, [repo])).length > 0;
   const others = knownNames(await inputsOf(db, req)).filter((r) => r !== repo);
   return Object.assign([...others, ...others.map(securityRepo), ...(staff ? [] : [securityRepo(repo)])], { visible: staff ? [repo, securityRepo(repo)] : [repo] });
 }

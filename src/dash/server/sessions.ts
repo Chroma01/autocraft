@@ -18,6 +18,10 @@ export type Session = {
   role: Role;
   csrf: string;
   tokenEnc: string | null;
+  /** The login is a maintainer because GitHub grants it write access to a tracked repo (access.source `github`), not by an operator. */
+  auto?: boolean;
+  /** When GitHub last confirmed that write access (auto only). */
+  checkedAt?: string | null;
 };
 
 // sessions.token_enc holds the sealed JSON of the whole Tokens set, so the
@@ -52,7 +56,10 @@ export async function loadSession(db: Db, id: string | undefined): Promise<Sessi
   const idHash = sha256hex(id);
   const row = await access.loadSession(db, idHash);
   if (!row?.role) return null;
-  return { rowid: row.rowid, idHash, login: row.login, role: row.role, csrf: row.csrf, tokenEnc: row.token_enc };
+  return {
+    rowid: row.rowid, idHash, login: row.login, role: row.role, csrf: row.csrf, tokenEnc: row.token_enc,
+    ...(row.source === "github" ? { auto: true, checkedAt: row.source_checked_at } : {}),
+  };
 }
 
 /** A login's cached repo permissions, by repo. */
@@ -122,13 +129,14 @@ export async function accessToken(db: Db, box: TokenBox, provider: Provider, idH
  * The User an agent token stands for (src/dash/mcp/). A token carries no GitHub token of its own, so permission checks
  * use the login's newest live dashboard session, as that session's own requests would. Without one, only a cached
  * permission young enough for the request counts, and anything else reads as no permission: the repo is hidden
- * unless public, and a pick is shown as `none`.
+ * unless public, and a pick is shown as `none`. `auto`: the login is a maintainer by GitHub write access (User.auto).
  */
-export async function userForLogin(db: Db, box: TokenBox, provider: Provider, login: string, role: Role, forWrite: boolean): Promise<User> {
+export async function userForLogin(db: Db, box: TokenBox, provider: Provider, login: string, role: Role, forWrite: boolean, o: { auto?: boolean } = {}): Promise<User> {
+  const auto = o.auto ? { auto: true } : {};
   // A read's checks take every cached permission; a write's are few and read when they come.
   const [live, cachedAll] = await Promise.all([access.loadLiveSessionsOf(db, login), forWrite ? undefined : access.loadPermissionsOf(db, login)]);
   const s = live.find((x) => Date.now() < sessionEndsAt(x.created_at, role));
-  if (s) return makeUser(db, box, provider, { rowid: s.rowid, idHash: s.id_hash, login: s.login, role, csrf: s.csrf, tokenEnc: s.token_enc }, forWrite, false, cachedAll);
+  if (s) return makeUser(db, box, provider, { rowid: s.rowid, idHash: s.id_hash, login: s.login, role, csrf: s.csrf, tokenEnc: s.token_enc, ...auto }, forWrite, false, cachedAll);
   const permissions = permissionsOnce(db, login, cachedAll);
   const cached = async (repo: string): Promise<string | null> => {
     const row = (await permissions()).get(repo);
@@ -138,14 +146,14 @@ export async function userForLogin(db: Db, box: TokenBox, provider: Provider, lo
   if (forWrite) {
     const write = writeAccess(db, login);
     return {
-      login, role,
+      login, role, ...auto,
       canWrite: write.canWrite,
       canRead: async (repo) => { const p = await cached(repo); return p !== null && p !== "none"; },
       permissionError: write.writeError,
     };
   }
   return {
-    login, role,
+    login, role, ...auto,
     canWrite: async (repo) => WRITE_PERMISSIONS.has(await cached(repo) ?? ""),
     canRead: async (repo) => { const p = await cached(repo); return p !== null && p !== "none"; },
     permissionError: async (repo) => await cached(repo) === null ? `${login} has no live dashboard session to read the permission on ${repo} from GitHub` : null,
@@ -215,6 +223,7 @@ export function makeUser(db: Db, box: TokenBox, provider: Provider, s: Session, 
   return {
     login: s.login,
     role: s.role,
+    ...(s.auto ? { auto: true } : {}),
     async canWrite(repo: string): Promise<boolean> {
       return WRITE_PERMISSIONS.has((await permission(repo)) ?? "");
     },

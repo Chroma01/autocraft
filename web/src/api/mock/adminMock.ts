@@ -4,6 +4,7 @@
 import { appIdentityBlocker } from "../../lib/identity";
 import type { Api } from "../client";
 import type {
+  AccessBlock,
   AccessEntry,
   AccessOverview,
   AccessToken,
@@ -124,16 +125,19 @@ function buildRepos(role: string): TrackedRepo[] {
 }
 
 const ACCESS: Omit<AccessEntry, "sessions">[] = [
-  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null },
-  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2 },
-  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null },
-  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null },
-  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null },
-  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null },
+  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2, viaGithub: false },
+  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "lumen-tide", role: "maintainer", addedBy: "github-write", addedAt: iso(3 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: true },
+  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null, viaGithub: false },
 ];
 
 /** The instance settings agent_workspaces_per_login and agent_build_slots_per_login. */
 const AGENT_DEFAULTS = { workspaces: 8, builds: 8 };
+
+let blocks: AccessBlock[] = [{ login: "quartz-heron", by: "ochre-fox", at: iso(9 * D) }];
 
 const UA = [
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
@@ -269,6 +273,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
 
   const overview = (): AccessOverview => ({
     entries: access.map((e) => ({ ...e, sessions: sessions.filter((s) => s.login === e.login).length })).sort((a, b) => a.role.localeCompare(b.role) || a.login.localeCompare(b.login)),
+    blocks,
     sessions: sessions.map((s, i) => ({ ...s, current: s.login === me.login && i === sessions.findIndex((x) => x.login === me.login) })),
     tokens: structuredClone(agentTokens),
     agentDefaults: { ...AGENT_DEFAULTS },
@@ -494,7 +499,8 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         requireOperator("manage access");
         if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login)) throw new Error(`not a GitHub login: "${login}"`);
         if (access.some((x) => x.login.toLowerCase() === login.toLowerCase())) throw new Error(`${login} is already on the access list`);
-        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null });
+        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null, viaGithub: false });
+        blocks = blocks.filter((b) => b.login.toLowerCase() !== login.toLowerCase());
         log("access-add", login, { role });
         return write(overview());
       },
@@ -503,6 +509,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         const e = entry(login);
         keepOperator(e);
         access.splice(access.indexOf(e), 1);
+        blocks = [...blocks.filter((b) => b.login !== e.login), { login: e.login, by: me.login, at: nowIso() }].sort((a, b) => a.login.localeCompare(b.login));
         const n = sessions.filter((s) => s.login === e.login).length;
         sessions = sessions.filter((s) => s.login !== e.login);
         log("access-remove", e.login, { role: e.role, sessions: n });
@@ -511,8 +518,9 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       async setRole(login, role) {
         requireOperator("manage access");
         const e = entry(login);
-        if (e.role === role) throw new Error(`${login} already has that role`);
+        if (e.role === role && !e.viaGithub) throw new Error(`${login} already has that role`);
         keepOperator(e);
+        e.viaGithub = false;
         const n = sessions.filter((s) => s.login === e.login).length;
         log("access-role", e.login, { from: e.role, to: role, sessions: n });
         e.role = role;

@@ -86,14 +86,14 @@ const hasLabel = (db: Db, eb: kx.AnyEb, names: string[]) =>
   eb.exists(kx.schemaEb(eb).selectFrom(kx.jsonEach(db, eb.fn.coalesce("x.labels", eb.val("[]")), "lb") as any).select(one(eb))
     .where(kx.inList(db, eb.fn("lower", ["lb.value"]), names.map((n) => n.toLowerCase()))));
 
-/** A comment on `x` by a maintainer of the repo: an owner, member or collaborator, or a dashboard operator or maintainer. */
+/** A comment on `x` by a maintainer of the repo: an owner, member or collaborator, or a dashboard operator or maintainer an operator added. */
 const maintainerReplied = (db: Db, eb: kx.AnyEb) => {
   const e = eb as any;
   return eb.exists(e.selectFrom("main.comments as c").select(one(eb)).whereRef("c.repo", "=", "x.repo").whereRef("c.number", "=", "x.number")
     .where("c.author", "is not", null).where((w: any) => w.not(kx.ciEq(db, "c.author", w.fn.coalesce("x.author", w.val("")))))
     .where((w: any) => w.or([
       w("c.author_association", "in", MAINTAINER_ASSOCIATIONS),
-      w.exists(w.selectFrom("main.access as a").select(one(w)).where(kx.ciEq(db, "a.login", "c.author")).where("a.role", "in", ["operator", "maintainer"])),
+      w.exists(w.selectFrom("main.access as a").select(one(w)).where(kx.ciEq(db, "a.login", "c.author")).where("a.role", "in", ["operator", "maintainer"]).where("a.source", "is", null)),
     ])));
 };
 

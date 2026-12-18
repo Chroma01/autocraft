@@ -131,6 +131,8 @@ export interface User {
   writeRepos: RepoName[];
   /** repos the user runs: an operator on every repo, a maintainer where GitHub grants write; per-repo and per-item actions (commands, hold, releases, areas) show for these */
   runRepos: RepoName[];
+  /** a maintainer because GitHub grants write on a tracked repo, not added by an operator: no agent tokens, Task Runners or agent build share */
+  auto?: boolean;
 }
 export type InferenceTier = "top" | "mid" | "small";
 export type InferenceEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -295,6 +297,15 @@ export interface AccessEntry {
   agentWorkspaces: number | null;
   /** An operator's limit for the login's agent build pods at once; null: the instance setting. */
   agentBuilds: number | null;
+  /** A maintainer because GitHub grants write on a tracked repo; it lapses with that access. An operator's role change makes the row theirs. */
+  viaGithub: boolean;
+}
+
+/** A login an operator removed: GitHub write access does not add it again until an operator adds it. */
+export interface AccessBlock {
+  login: string;
+  by: string;
+  at: string;
 }
 
 export interface SessionInfo {
@@ -442,6 +453,7 @@ export interface GithubSetupLink {
 
 export interface AccessOverview {
   entries: AccessEntry[];
+  blocks: AccessBlock[];
   sessions: SessionInfo[];
   tokens: AccessToken[];
   /** The instance settings a login without an operator's limit gets: agent_workspaces_per_login and agent_build_slots_per_login. */

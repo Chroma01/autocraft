@@ -239,6 +239,13 @@ CREATE TABLE IF NOT EXISTS access (
   github_id INTEGER                   -- numeric GitHub user id, bound at the first sign-in; later sign-ins must match
 );
 
+-- Logins an operator removed from the access list. GitHub write access does not add them again, nor their GitHub account under
+-- another login; an operator's add ends the block.
+CREATE TABLE IF NOT EXISTS access_blocks (
+  login TEXT PRIMARY KEY COLLATE NOCASE,
+  by TEXT NOT NULL, at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
   id_hash TEXT PRIMARY KEY,           -- sha256 of the cookie value
   login TEXT NOT NULL COLLATE NOCASE,

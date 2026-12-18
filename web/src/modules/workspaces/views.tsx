@@ -23,6 +23,7 @@ import { Page } from "../../ui/organisms/Page";
 import { useUrlState } from "../../lib/hooks";
 import { useUser } from "../../shell/UserContext";
 import { t } from "../../../../src/i18n/index.ts";
+import { addedStaff } from "../../registry/permissions";
 
 const STATE_TONE: Record<WorkspaceState, Tone> = { requested: "neutral", starting: "accent", seeding: "accent", ready: "ok", parked: "neutral", ended: "neutral", failed: "bad" };
 const STATE_LABEL: Record<WorkspaceState, string> = { requested: "Requested", starting: "Starting", seeding: "Seeding", ready: "Ready", parked: "Parked", ended: "Ended", failed: "Failed" };
@@ -131,7 +132,7 @@ function AgentBuilds() {
 /** The workspace list without its page frame. */
 export function WorkspacesList() {
   const { state: f, update } = useUrlState();
-  const staff = useUser().role !== "viewer";
+  const staff = addedStaff(useUser());
   const which = f.show === "all" ? "all" : "live";
   const q = usePagedQuery(`workspaces:list:${which}`, (api, cursor) => api.workspaces.list({ state: which, cursor }), (p) => p.next);
   const rows = q.pages?.flatMap((p) => p.workspaces) ?? [];

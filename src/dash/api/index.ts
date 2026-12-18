@@ -89,6 +89,7 @@ async function me(db: Db, req: Req): Promise<User> {
     role: req.user.role,
     writeRepos: await writeRepos(db, req),
     runRepos: await runRepos(db, req),
+    ...(req.user.auto ? { auto: true } : {}),
   };
 }
 

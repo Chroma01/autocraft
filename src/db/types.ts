@@ -13,6 +13,15 @@ export interface Access {
   workspaces_off: Generated<number>;
   agent_workspaces_max: number | null;
   agent_build_slots_max: number | null;
+  source: string | null;
+  source_checked_at: string | null;
+}
+
+export interface AccessBlocks {
+  login: string;
+  by: string;
+  at: string;
+  github_id: number | null;
 }
 
 export interface AccountUsageSamples {
@@ -3622,6 +3631,7 @@ export interface WritePace {
 
 export interface DB {
   access: Access;
+  access_blocks: AccessBlocks;
   account_usage_samples: AccountUsageSamples;
   actions: Actions;
   activity_sync: ActivitySync;
@@ -3898,6 +3908,7 @@ export interface DB {
   write_gate: WriteGate;
   write_pace: WritePace;
   "main.access": Access;
+  "main.access_blocks": AccessBlocks;
   "main.account_usage_samples": AccountUsageSamples;
   "main.actions": Actions;
   "main.activity_sync": ActivitySync;
@@ -4177,7 +4188,8 @@ export interface DB {
 
 /** Each table's and view's columns in table order (no rowid), for selecting a whole row: `kx.cols`. */
 export const COLUMNS = {
-  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces", "workspaces_off", "agent_workspaces_max", "agent_build_slots_max"],
+  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces", "workspaces_off", "agent_workspaces_max", "agent_build_slots_max", "source", "source_checked_at"],
+  access_blocks: ["login", "by", "at", "github_id"],
   account_usage_samples: ["account_id", "t", "five_hour_pct", "weekly_pct"],
   actions: ["id", "decision_id", "repo", "number", "kind", "state", "comment_url", "reason", "created_at", "attempts"],
   activity_sync: ["repo", "number", "head", "updated_at", "read_at", "error", "retry_at"],

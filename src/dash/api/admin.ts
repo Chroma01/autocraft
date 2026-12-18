@@ -4,7 +4,7 @@
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
 import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, setMainFixApproval, setRepoSwitches, type HiddenRepos } from "../../data/control/index.ts";
-import { addTrustedUser, endSessionById, listSessions, loadOverrides, loadTrustedUsers, removeTrustedUser } from "../../data/access/index.ts";
+import { addTrustedUser, endSessionById, listAccessBlocks, listSessions, loadOverrides, loadTrustedUsers, removeTrustedUser } from "../../data/access/index.ts";
 import type { GithubUser } from "../../github/users.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import type {
@@ -24,7 +24,7 @@ import { endTokens, listAllTokens, revokeAnyToken } from "../mcp/tokens.ts";
 import { dropPostingAuthorization } from "../../remote/restricted.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
-import { hiddenRepos, visibleRepos } from "./visible.ts";
+import { allVisibleRepos, hiddenRepos, scanRepos, visibleRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
 import type { Db } from "../../db/index.ts";
 import { readConfig, setting, SETTINGS } from "../../data/control/index.ts";
@@ -269,15 +269,21 @@ export async function override(db: Db, req: Req, lookup: GithubUserLookup): Prom
 
 // ---- tracked repos ---------------------------------------------------------
 
+/** Every known repo's settings; a maintainer by GitHub write access reads only those of the repos it sees. */
 export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
   if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
-  return await repoRows(db, req);
+  const rows = await repoRows(db, req);
+  if (!req.user.auto) return rows;
+  const visible = new Set(await allVisibleRepos(db, req));
+  return rows.filter((r) => visible.has(r.name));
 }
 
 /** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who read every repo's (allRepos). */
 export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
   if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
-  return await oneRepo(db, req, required(req.query.get("name"), "name"));
+  const name = required(req.query.get("name"), "name");
+  if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${name} is not a known repo`);
+  return await oneRepo(db, req, name);
 }
 
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
@@ -390,7 +396,9 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
     entries: (await listAccess(db)).map((r) => ({
       login: r.login, role: r.role, addedBy: r.added_by, addedAt: r.added_at, note: r.note, sessions: perLogin.get(r.login.toLowerCase()) ?? 0,
       agentWorkspaces: r.agent_workspaces_max === null ? null : Number(r.agent_workspaces_max), agentBuilds: r.agent_build_slots_max === null ? null : Number(r.agent_build_slots_max),
+      viaGithub: r.source === "github",
     })),
+    blocks: await listAccessBlocks(db),
     sessions: sessions.map((s) => ({
       id: s.rowid, login: s.login, createdAt: s.created_at, lastSeen: s.last_seen, expiresAt: s.expires_at,
       userAgent: s.user_agent ? s.user_agent.slice(0, 200) : null, current: s.csrf === req.csrf,
@@ -496,9 +504,9 @@ export async function auditLog(db: Db, req: Req): Promise<AuditPage> {
   if (action && !actions.includes(action)) throw new HttpError(400, "unknown action");
   const limit = int(q.get("limit"), AUDIT_PAGE, 1, 500, "limit");
   const offset = int(q.get("offset"), 0, 0, 1e9, "offset");
-  // Security rows name their repo first in the target (`<repo>:scan:<id>`, `<repo>:finding:<n>`); a maintainer sees those of repos they can see.
-  // Every other row that names a repo in its target is left out for a maintainer who cannot see the repo.
-  const [visible, hidden] = operator ? [[], []] : await Promise.all([visibleRepos(db, req), hiddenRepos(db, req)]);
+  // Security rows name their repo first in the target (`<repo>:scan:<id>`, `<repo>:finding:<n>`); a maintainer sees those of repos whose
+  // scans it sees (scanRepos). Every other row that names a repo in its target is left out for a maintainer who cannot see the repo.
+  const [visible, hidden] = operator ? [[], []] : await Promise.all([visibleRepos(db, req).then((v) => scanRepos(db, req, v)), hiddenRepos(db, req)]);
   const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible, hidden: [...hidden], actions }) });
   const entries: AuditEntry[] = rows.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: r.details }));
   return { entries, total, actions };

@@ -1802,7 +1802,7 @@ async function findRelatedItems(env: McpEnv, raw: unknown): Promise<ToolResult> 
   const req = reqOf(await env.user(false), { query: { q: intent, repo, limit: String((a.limit as number | undefined) ?? 10) } });
   if (repo !== undefined) await needVisible(env.db, req, repo);
   if (!env.vectors) throw new HttpError(503, NO_VECTORS);
-  const hits = await semanticSearch(env.db, req, env.vectors, undefined, { hideQuietEverywhere: true });
+  const hits = await semanticSearch(env.db, req, env.vectors);
   // The search has no score threshold, so an empty answer for a repo none of whose items is embedded yet is no judgement on the intent.
   if (!hits.length && repo !== undefined && !env.vectors.hasRepo(repo)) throw new HttpError(503, `No item of ${repo} is embedded yet, so it cannot be searched by meaning; try again once the embed step has run.`);
   const items = hits.map((h) => ({ item: refText(h), kind: h.kind, title: h.title, state: h.state, stateReason: h.stateReason, score: h.score }));

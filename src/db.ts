@@ -838,6 +838,12 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
   // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
   ["item_state", "answers", "TEXT"],
+  // `github`: AutoCraft added the login as a maintainer because GitHub grants it write access to a tracked repo (src/dash/server/write-access.ts);
+  // NULL: an operator set the row. `source_checked_at`: when GitHub last confirmed that write access for a `github` row.
+  ["access", "source", "TEXT"],
+  ["access", "source_checked_at", "TEXT"],
+  // The blocked row's GitHub account, so a renamed account stays blocked (src/dash/server/write-access.ts); NULL when it never signed in.
+  ["access_blocks", "github_id", "INTEGER"],
 ];
 
 const STATE_INDEXES = [
