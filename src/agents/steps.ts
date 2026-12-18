@@ -153,7 +153,7 @@ export const COMPARE_ISSUES: ClaudeStep<IssueCompareInput, IssueComparison> = {
 // Reference lint: does a public text refer to outside documentation? Jev's probability, Haiku for the rest.
 export const REFERENCE_JEV: JevStep<ReferenceLintInput, number> = {
   provider: "jev", id: "lint.reference.jev",
-  request: (x) => ({ item: { ref: x.ref }, body: renderReferenceJev(x.text) }),
+  request: (x) => ({ item: { ref: x.ref }, body: renderReferenceJev(x.text, x.ref) }),
   parse: (answers) => single(probability((answers as { refers?: { noul?: unknown } } | undefined)?.refers?.noul)),
 };
 export const REFERENCE_HAIKU: ClaudeStep<ReferenceLintInput[], boolean> = {
