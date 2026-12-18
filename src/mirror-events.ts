@@ -164,7 +164,8 @@ function changes(keys: ItemKey[], before: MirrorBefore, after: Seen, core: CoreV
     }
     if (was && now.kind === "pr" && now.head) {
       if (now.base && was.base !== now.base) add({ item, at, key: `base:${now.base}:${now.head}`, kind: "base-changed", base: now.base });
-      if (was.draft !== now.draft) add({ item, at, key: `draft:${now.draft}:${now.head}`, kind: "draft-changed", draft: now.draft });
+      // A PR marked ready again at the same head is a new ready mark (ItemRow.readyAt): its key names the time it was seen.
+      if (was.draft !== now.draft) add({ item, at, key: now.draft ? `draft:true:${now.head}` : `draft:false:${now.head}:${at}`, kind: "draft-changed", draft: now.draft });
       if (was.mergeable !== now.mergeable) add({ item, at, key: `mergeable:${now.mergeable}:${now.head}`, kind: "mergeable-changed", mergeable: mergeableOf(now.mergeable) });
       if (was.ci !== now.ci) add({ item, at, key: `ci:${now.head}:${now.ci}`, kind: "checks-changed", head: now.head });
       // GitHub's review decision, which a review changes: an approval clears a merge refusal that only a review clears.

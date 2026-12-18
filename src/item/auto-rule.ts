@@ -22,7 +22,7 @@ import { loadFactsMany } from "./facts.ts";
  * An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row, whether the automatic review was
  * decided on it (ItemRow.autoReview) and when a sync last saw it marked ready (ItemRow.readyAt).
  */
-export type IdlePr = { item: ItemKey; head: string; author: string; authorId: number | null; authorType: string | null; lines: number; autoReview: AutoReviewMark | null; readyAt: string | null };
+export type IdlePr = { item: ItemKey; head: string; author: string; authorId: number | null; authorType: string | null; lines: number; autoReview: AutoReviewMark | null; readyAt: string | null; createdAt: string | null };
 
 /** The idle PRs of each repo, read once for the automatic rule and the automatic review of one pass (idleOf). */
 export type IdleCache = Map<string, Promise<IdlePr[]>>;
@@ -53,7 +53,7 @@ export async function idlePrs(db: Db, repo: string, items?: readonly ItemKey[]):
   return keys.flatMap((k) => {
     const p = prs.get(itemId(k));
     if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref)) return [];
-    return [{ item: k, head: p.head_oid, author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0), autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null }];
+    return [{ item: k, head: p.head_oid, author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0), autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null, createdAt: p.created_at ?? null }];
   });
 }
 

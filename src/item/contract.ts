@@ -839,7 +839,8 @@ export type ItemRow = {
   answers?: KeptAnswer[] | null;
   /**
    * The repo's automatic review of the PR was decided (src/item/auto-review.ts), once per PR: set by the reducer when an `auto-review`
-   * event took the PR up or skipped it for its author, never cleared, a reopen included. Absent or null: not decided.
+   * event took the PR up or skipped it for its author, or a person's command or withdraw on the PR spent it; a reopen clears it, so a
+   * reopened PR may be reviewed once more when ready. Absent or null: not decided.
    */
   autoReview?: AutoReviewMark | null;
   /**
@@ -851,8 +852,11 @@ export type ItemRow = {
   updatedAt: string;
 };
 
-/** The automatic review's decision on a PR (ItemRow.autoReview): when, and whether it took the PR up or skipped it for its author. */
-export type AutoReviewMark = { at: string; taken: boolean };
+/**
+ * The automatic review's decision on a PR (ItemRow.autoReview): when, and whether it took the PR up or skipped it for its author; `by`:
+ * the person whose command or withdraw spent it instead.
+ */
+export type AutoReviewMark = { at: string; taken: boolean; by?: string };
 
 /** A person's answer in their own words (ItemRow.answers): who gave it, when, to which question, and the words as they wrote them. */
 export type KeptAnswer = { login: string; at: string; questionId: number | null; words: string };

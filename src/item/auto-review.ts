@@ -8,10 +8,10 @@
 // the rule's, whose own review covers it. The sync that saw a PR become ready asks at once (emitAutoReviewSoon); the sweep and new
 // classifications ask again, which covers a runner opting in, a classification settling and a permission read that failed.
 import type { Db } from "../db/index.ts";
-import { freshConfig, loadTrackedRepos, repoGates, SETTINGS, switchedOn } from "../data/control/index.ts";
-import { autoReviewMarks } from "../data/item/index.ts";
+import { freshConfig, loadTrackedRepos, repoGates, SETTINGS } from "../data/control/index.ts";
+import { reviewedPrs } from "../data/item/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { loadTrustedUsers } from "../data/access/trusted.ts";
+import { loadTrustedUsers } from "../data/access/index.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import { freshWriters, ghPermission, type PermissionReader } from "../github/author-permission.ts";
 import { ownLoginTest } from "../github/identity.ts";
@@ -26,7 +26,8 @@ import { idleOf, idlePrs, meetRule, readSensitive, type IdleCache, type IdlePr }
 /** What the automatic review decided for the PRs due now: those it takes up, and those it skips for their author. */
 export type AutoReviewPlan = { take: { item: ItemKey; head: string }[]; skip: ItemKey[] };
 
-type Options = { repos?: string[]; items?: readonly ItemKey[]; idle?: IdleCache; permission?: PermissionReader; sensitive?: SensitiveRead; now?: string };
+/** `permission`: how an author's write permission is read from GitHub; null: not read now (the sync's ask), so such PRs wait for the sweep. */
+type Options = { repos?: string[]; items?: readonly ItemKey[]; idle?: IdleCache; permission?: PermissionReader | null; sensitive?: SensitiveRead; now?: string };
 
 /**
  * The automatic review's decision for each PR due one: an idle PR nobody started and not decided before, never reviewed by AutoCraft,
@@ -44,19 +45,18 @@ export async function autoReviewPlan(db: Db, o: Options = {}): Promise<AutoRevie
   const nowMs = Date.parse(o.now ?? new Date().toISOString());
   for (const t of [...tracked.values()].sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const gates = repoGates(t);
-    const on = switchedOn(t);
-    if (!gates.review || !on) continue;
-    const idle = (o.items ? await idlePrs(db, t.name, o.items) : await idleOf(db, t.name, o.idle)).filter((p) => !p.autoReview);
+    // Only PRs ready after a recorded switch-on time: a repo whose Review has none reviews nothing on its own.
+    const since = t.switchedAt;
+    if (!gates.review || !since) continue;
+    const idle = (o.items ? await idlePrs(db, t.name, o.items) : await idleOf(db, t.name, o.idle))
+      .filter((p) => !p.autoReview && ((p.createdAt !== null && p.createdAt >= since) || (p.readyAt !== null && p.readyAt >= since)));
     if (!idle.length) continue;
-    const marks = await autoReviewMarks(db, idle.map((p) => p.item), on.at);
-    const due = idle.filter((p) => {
-      const m = marks.get(itemId(p.item));
-      return !!m && (m.created || (p.readyAt !== null && p.readyAt >= on.at)) && !m.reviewed;
-    });
+    const reviewed = await reviewedPrs(db, idle.map((p) => p.item));
+    const due = idle.filter((p) => !reviewed.has(itemId(p.item)));
     if (!due.length) continue;
     const [own, quiet] = await Promise.all([ownLoginTest(db, t.name), loadQuiet(db, due.map((p) => itemId(p.item)))]);
     const people = due.filter((p) => !own(p.author) && !isBotLogin(p.author) && p.authorType !== "Bot" && !quiet.has(itemId(p.item)));
-    const authors = await eligibleAuthors(db, t.name, people, nowMs, o.permission ?? ghPermission);
+    const authors = await eligibleAuthors(db, t.name, people, nowMs, o.permission === undefined ? ghPermission : o.permission);
     const eligible = people.filter((p) => authors.get(itemId(p.item)) === true);
     plan.skip.push(...people.filter((p) => authors.get(itemId(p.item)) === false).map((p) => p.item));
     plan.take.push(...(gates.merge ? await notTheRules(db, t.name, eligible, o.sensitive ?? readSensitive) : eligible).map((p) => ({ item: p.item, head: p.head })));
@@ -69,7 +69,7 @@ export async function autoReviewPlan(db: Db, o: Options = {}): Promise<AutoRevie
  * permission has no fresh read). An operator's deny says no; a trusted user of the repo (by GitHub id) or a listed contributor (tier
  * whitelisted or allow) may; otherwise a writer (write, maintain or admin, read within a day: freshWriters) may.
  */
-async function eligibleAuthors(db: Db, repo: string, prs: readonly IdlePr[], nowMs: number, read: PermissionReader): Promise<Map<string, boolean>> {
+async function eligibleAuthors(db: Db, repo: string, prs: readonly IdlePr[], nowMs: number, read: PermissionReader | null): Promise<Map<string, boolean>> {
   const out = new Map<string, boolean>();
   if (!prs.length) return out;
   const [trusted, tiers] = await Promise.all([
@@ -134,13 +134,13 @@ export async function emitAutoReview(db: Db, now: string, o: Options = {}): Prom
 
 /**
  * Asks emitAutoReview about the PRs a sync just saw become ready for review (an `opened` PR event or a marked-ready `draft-changed`),
- * once the sync's events are applied: after the commit in a write, without holding it up; at once (awaited) outside one. A failure is
- * left to the sweep, which asks again.
+ * once the sync's events are applied: after the commit in a write, without holding it up; at once (awaited) outside one. It reads
+ * nothing from GitHub: a PR whose author's permission has no fresh read, and a failure, are left to the sweep, which asks again.
  */
 export async function emitAutoReviewSoon(db: Db, events: readonly ItemEvent[]): Promise<void> {
   const items = [...new Map(events.filter((e) => (e.kind === "opened" && e.itemKind === "pr") || (e.kind === "draft-changed" && !e.draft)).map((e) => [itemId(e.item), e.item])).values()];
   if (!items.length) return;
-  const ask = () => emitAutoReview(db, new Date().toISOString(), { items }).catch((e: unknown) => (console.error(`automatic review: ${e instanceof Error ? e.message : String(e)}`), 0));
+  const ask = () => emitAutoReview(db, new Date().toISOString(), { items, permission: null }).catch((e: unknown) => (console.error(`automatic review: ${e instanceof Error ? e.message : String(e)}`), 0));
   if (db.inTransaction("write")) db.afterCommit(() => void ask());
   else await ask();
 }

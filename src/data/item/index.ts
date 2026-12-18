@@ -583,22 +583,16 @@ export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Prom
 }
 
 /**
- * What the automatic review (src/item/auto-review.ts) reads of each PR of `prs`, by `repo#number`: whether GitHub created it at or
- * after `since`, and whether a review of AutoCraft's own ever ended on it (one on its author's own restricted Task Runner decides
- * nothing and does not count). 2 statements per chunk, in one wave.
+ * The PRs of `prs` a review of AutoCraft's own ever ended on, by `repo#number`, for the automatic review (src/item/auto-review.ts). One
+ * on its author's own restricted Task Runner decides nothing and does not count. 1 statement per chunk.
  */
-export async function autoReviewMarks(db: Db, prs: readonly ItemKey[], since: string): Promise<Map<string, { created: boolean; reviewed: boolean }>> {
-  const out = new Map<string, { created: boolean; reviewed: boolean }>(prs.map((p) => [keyOf(p), { created: false, reviewed: false }]));
+export async function reviewedPrs(db: Db, prs: readonly ItemKey[]): Promise<Set<string>> {
+  const out = new Set<string>();
   if (!prs.length) return out;
   const q = queryDb(db);
-  const key = (r: { repo: string; number: unknown }) => keyOf({ repo: r.repo, number: Number(r.number) });
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
-    const [created, reviews] = await db.together(() => Promise.all([
-      q.all(q.k.selectFrom("main.items as i").select(["i.repo", "i.number"]).where(kx.refIn(db, "i", part)).where("i.created_at", ">=", since)),
-      q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0)),
-    ]));
-    for (const r of created) out.get(key(r))!.created = true;
-    for (const r of reviews) out.get(key(r))!.reviewed = true;
+    const rows = await q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0));
+    for (const r of rows) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
   }
   return out;
 }

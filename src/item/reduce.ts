@@ -692,14 +692,16 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at, answers: null });
+      // A reopened PR may get the automatic review once more when it is ready again (ItemRow.autoReview).
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at, answers: null, autoReview: null });
       it.cancel = "all";
       break;
     case "auto-eligible": {
       // The automatic rule takes up only a PR some runner opted in for the repo can review now; otherwise it stays idle
       // (design 2.4, 10.4). Its head is the one the rule judged, so check 11's final review covers it, not a delta review.
       const head = headOf(f);
-      if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null) {
+      // A PR the automatic review took up is not the rule's (src/item/auto-rule.ts autoRuleCandidates).
+      if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null && !row.autoReview?.taken) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
         // Automatic work ranks below a person's; a weight a person gave before stays, even one equal to the person default.
@@ -737,12 +739,13 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       row.requests = row.requests.filter((s) => !asked(s.trigger));
       const what = [...queued.map((t) => `task ${t.id} (${t.kind}) cancelled`), ...(waiting.length ? [`${waiting.length} waiting request${waiting.length === 1 ? "" : "s"} dropped`] : [])];
       it.line = `${event.by.login} withdrew ${whose} message: ${what.join(", ")}`;
+      spendAutoReview(row, event.by.login, event.at);
       break;
     }
     case "command": {
       const applied = handedOver(commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text }), event, row);
       const answered = !!f?.question && answersQuestion(event.commands);
-      const out = commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
+      const out = spentBy(commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered), event.by.login, event.at);
       return { ...ownReviewTaken(answered ? carryOnYes(out, f, f?.question, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by) : out, f), ...newerMessage(f?.question, event.by.login) };
     }
     case "proposal": {
@@ -2013,6 +2016,20 @@ function dropWhyOf(event: ItemEvent | null): string {
 
 const sameSpec = (a: TaskSpec, b: TaskSpec) =>
   a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at;
+
+/**
+ * A person's command or withdraw on a PR spends its automatic review (ItemRow.autoReview), taken or not: what they asked for, or
+ * took back, is their intent, and AutoCraft reviews it on its own no more. The automatic rule's own acts spend nothing.
+ */
+function spendAutoReview(row: ItemRow, login: string, at: string): void {
+  if (row.kind === "pr" && !row.autoReview && login !== AUTO_RULE) row.autoReview = { at, taken: false, by: login };
+}
+
+/** spendAutoReview on the row of a command's intent that was not refused. */
+function spentBy(it: Intent, login: string, at: string): Intent {
+  if (it.refused || it.row.kind !== "pr" || it.row.autoReview || login === AUTO_RULE) return it;
+  return { ...it, row: { ...it.row, autoReview: { at, taken: false, by: login } } };
+}
 
 /**
  * The PR is the automatic review's (goal review, nobody but the automatic rule's actor started it), a full review of it ended, and
