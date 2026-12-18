@@ -4,7 +4,7 @@ AutoCraft is a model harness for maintaining GitHub repositories with a large ba
 
 Each item has one state (not started, working, waiting, needs answer, on hold, merged, closed). Every wait names what ends it, and every question carries one recommendation that a maintainer answers in words. The models' only way to change a repository is a push through one gate; all GitHub writes go through one write module with `safe-merge`-style checks. Actions run automatically where the rules say they are safe, and otherwise a person starts or approves them. The system is built around maintainers' judgement, which is the limited resource, not around token cost.
 
-Originally written for the [storytold](https://github.com/storytold) craft apps, AutoCraft can also track repositories owned by other GitHub organizations or users via `autocraft-server repos track owner/name` without requiring source edits. See [Track repos and sync](#track-repos-and-sync) for naming and GitHub App sync limitations.
+Originally written for the craft apps, AutoCraft can also track repositories owned by other GitHub organizations or users via `autocraft-server repos track owner/name` without requiring source edits. See [Track repos and sync](#track-repos-and-sync) for naming and GitHub App sync limitations.
 
 ## How it works
 
