@@ -2354,11 +2354,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const dropCause = [...evs].reverse().find((e) => e.kind === "head-moved" || e.kind === "merged" || e.kind === "closed" || e.kind === "reopened") ?? event;
     row1 = withDropped(row1, intentDrops(original, row1, it, dropCause, liveList(facts0), task, cancelled, at));
     // The reviews someone else's push kept are steered to its head once the step committed: git, the workspace and the calls'
-    // leases are reached outside the transaction. A failure leaves them unsteered, and their delta review follows as before.
+    // leases are reached outside the transaction. A failure leaves them unsteered, and their delta review follows as before. The
+    // step does not wait for it: a fetch of a large repository takes minutes, and the mirror's writes wait for their events' steps
+    // (src/mirror.ts backgroundWritesApplied), so new items would wait behind it.
     const steer = it.steer;
     if (steer && db.inTransaction("write")) {
-      db.afterCommit(async () => {
-        await d.steerReviews(db, item, steer.taskIds, steer.head).catch((e: unknown) => console.error(`reviews of ${itemId(item)} not steered to ${short(steer.head)}: ${e instanceof Error ? e.message : String(e)}`));
+      db.afterCommit(() => {
+        void d.steerReviews(db, item, steer.taskIds, steer.head).catch((e: unknown) => console.error(`reviews of ${itemId(item)} not steered to ${short(steer.head)}: ${e instanceof Error ? e.message : String(e)}`));
       });
     }
     if (event?.kind === "withdraw") {

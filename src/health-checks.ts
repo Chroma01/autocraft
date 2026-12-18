@@ -1016,12 +1016,16 @@ async function webhookFailuresCheck({ f }: CheckCtx): Promise<Check[]> {
  * The p99 of the time from GitHub's creation of an item to its `opened` event in the core, over the items opened in the last hour:
  * ok with it as the text, warn when it passes the new-items path's target.
  */
+/** What new items should take to reach the core when nothing fails: the webhook's re-read. The check warns only over the target. */
+const NEW_ITEM_GOAL_MS = 10_000;
+
 async function newItemLatencyCheck({ f }: CheckCtx): Promise<Check[]> {
   const xs = [...f.newItemLatencies].sort((a, b) => a - b);
   if (!xs.length) return [ok("new-item-latency", "/pipeline")];
-  const p99 = xs[Math.min(xs.length - 1, Math.ceil(0.99 * xs.length) - 1)]!;
+  const at = (q: number): number => xs[Math.min(xs.length - 1, Math.max(0, Math.ceil(q * xs.length) - 1))]!;
+  const p99 = at(0.99);
   const target = PATHS["new-items"]!.targetMs!;
-  const text = `New items reached the core ${seconds(p99)} after GitHub created them (p99 of ${xs.length} in the last hour)`;
+  const text = `New items reached the core ${seconds(p99)} after GitHub created them (p99 of ${xs.length} in the last hour; median ${seconds(at(0.5))}, goal ${seconds(NEW_ITEM_GOAL_MS)})`;
   return [p99 > target
     ? { id: "new-item-latency", state: "warn", since: null, count: xs.length, to: "/pipeline", brief: "New items reach AutoCraft late", text: `${text}, over the target of ${seconds(target)}` }
     : ok("new-item-latency", "/pipeline", { text, count: xs.length })];
