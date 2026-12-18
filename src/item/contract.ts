@@ -581,7 +581,7 @@ export type Cause =
    * `regression`: a review (`taskId`) of a PR a person approved found a regression (Part.stop) that is neither fixed, dropped nor
    * accepted; a person's answer that merges as is accepts those parts (Part.accepted), which ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "fixes-off" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.

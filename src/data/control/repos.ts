@@ -100,8 +100,9 @@ export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean;
     const audits: { repo: string; switch: AutoSwitch; on: boolean }[] = [];
     const flip = async (repo: string, s: AutoSwitch, on: boolean): Promise<boolean> => {
       const c = COLUMNS[s], v = on ? 1 : 0;
+      // Fix and Merge go on only in the same statement that sees Review on, so a Review off in between leaves them off.
       const hit = await q.all(q.k.updateTable("main.tracked_repos").set({ [c.on]: v, [c.by]: by, [c.at]: at } as Record<string, unknown> as never)
-        .where("name", "=", repo).where(c.on, "<>", v).returning("name"));
+        .where("name", "=", repo).where(c.on, "<>", v).$if(on && s !== "review", (b) => b.where("pipeline", "=", 1)).returning("name"));
       if (hit.length) audits.push({ repo, switch: s, on });
       return hit.length > 0;
     };

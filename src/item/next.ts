@@ -409,7 +409,9 @@ export function nextPr(f: PrFacts): Next {
   // The automatic rule merges no change whose review found a part that stops it (Part.stop): a person decides, before any fix.
   const stopped = goal === "merge" && f.row.approved?.login === AUTO_RULE ? stopParts(f.row.parts) : [];
   if (stopped.length) return { type: "ask", ask: autoStopAsk(f, stopped), why: `The automatic rule does not merge this pull request: its review found ${stopList(stopped)}` };
-  // 12
+  // 12. The automatic rule's PR in a repo whose Fix switch is off gets no fix of AutoCraft's own: its findings stay suggestions, and
+  // the maintainers decide (fixesOffAsk) instead of the fix waiting on the switch.
+  if (planned.length && ruleFixesOff(f)) return { type: "ask", ask: fixesOffAsk(f, planned), why: `Automatic fixes are off for ${f.item.repo}: parts ${planned.join(", ")} are not fixed by AutoCraft on its own` };
   if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // A person's approval merges no known regression a person has not answered (Part.stop, Part.accepted): the planned fixes above
   // go first, and the merge waits for the answer.
@@ -1139,6 +1141,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "change-type": return f.kind === "pr" && f.row.approved?.login === AUTO_RULE && f.review.changeType?.state === "flagged" && f.review.changeType.taskId === c.taskId;
         // Until a person's answer takes over the approval (src/commands/apply.ts keepApproval), or no part stops the merge any more.
         case "auto-stop": return f.row.approved?.login === AUTO_RULE && stopParts(f.row.parts).length > 0;
+        // Until a person's answer takes over the approval, the repo's Fix switch goes on, or no part is planned any more.
+        case "fixes-off": return f.kind === "pr" && ruleFixesOff(f) && f.row.parts.some((p) => p.state === "planned");
         // Until a person's merge with a written reason accepts each blocker a fresh check confirmed (Part.verify), or it is fixed or dropped.
         case "verify": return f.row.goal === "merge" && confirmedParts(f.row.parts).length > 0;
         // Until each regression it names, or found since, is fixed, dropped or accepted (src/commands/apply.ts), or a person's approval goes.
@@ -1769,6 +1773,30 @@ function autoStopAsk(f: PrFacts, stopped: readonly Part[]): Ask {
       { label: "Close", commands: [{ word: "close" }] },
     ],
     cause: { kind: "decision", head: f.github.head, taskId: stopped[0]!.taskId ?? null, rule: "auto-stop" },
+  };
+}
+
+/** The automatic rule approved the PR's merge and the repo's Fix switch pauses AutoCraft's own fixes of it (facts.ts pausesOf). */
+const ruleFixesOff = (f: PrFacts): boolean =>
+  f.row.goal === "merge" && f.row.approved?.login === AUTO_RULE && f.paused.fix?.by === "switch" && f.paused.fix.ref === refs.switch(f.item.repo);
+
+/**
+ * The automatic rule's PR whose review planned parts to fix while the repo's Fix switch is off: AutoCraft pushes no fix of its own,
+ * so the review's findings stay suggestions and a person decides: ask the author, fix them as a person's command, or close.
+ */
+function fixesOffAsk(f: PrFacts, planned: readonly number[]): Ask {
+  const fixFirst: Command[] = [{ word: "fix", parts: [...planned] }, { word: "merge", fullReview: false }];
+  const askAuthor: Command = { word: "ask-author", words: "The review above found things to change in this pull request. Could you address them?" } as Command;
+  return {
+    kind: "decision",
+    text: `The automatic merge rule approved this pull request and its review found parts to fix (${planned.join(", ")}), but automatic fixes are off for ${f.item.repo}: AutoCraft pushes no fix on its own, and the findings stay suggestions for the author. Ask the author?`,
+    recommendation: [askAuthor],
+    options: [
+      { label: "Ask the author", commands: [askAuthor] },
+      { label: "Fix, then merge", commands: fixFirst },
+      { label: "Close", commands: [{ word: "close" }] },
+    ],
+    cause: { kind: "decision", head: f.github.head, taskId: null, rule: "fixes-off" },
   };
 }
 

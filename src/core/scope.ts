@@ -37,7 +37,7 @@ export const repoOffText = (repo: string): string => `Automatic work is off for 
 /**
  * A tracked repo's switches. Three gate automatic work, the work nobody started, approved or asked for:
  * - `review`: triage of new issues and the review of pull requests nobody started (`tracked_repos.pipeline`);
- * - `fix`: AutoCraft's own pushes on that work: fix-ups, CI fixes, conflict updates, implementations;
+ * - `fix`: AutoCraft's own pushes on that work: fix-ups, CI fixes, conflict updates, plans and implementations;
  * - `merge`: the automatic merge rule takes eligible pull requests to the merge queue.
  * `mainfix` (Fix red main) is an approval of its own, independent of them. What people start, approve or command runs with all off.
  */
@@ -58,7 +58,8 @@ export const gatesOf = (s: RepoGates): RepoGates => ({ review: s.review, fix: s.
 export function stepSwitch(step: string): AutoSwitch {
   switch (step) {
     case "merge": return "merge";
-    case "fix": case "ci-fix": case "conflict": case "update": case "implement": case "do": return "fix";
+    // A plan leads to an implementation, so it is spent only where AutoCraft may implement on its own.
+    case "fix": case "ci-fix": case "conflict": case "update": case "implement": case "plan": case "do": return "fix";
     default: return "review";
   }
 }

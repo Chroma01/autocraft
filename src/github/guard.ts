@@ -12,7 +12,7 @@ import { loadItemRow } from "../data/item/index.ts";
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { AUTO_RULE, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
+import { AUTO_RULE, automatic, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { switchOffText, type AutoSwitch } from "../core/scope.ts";
@@ -83,14 +83,14 @@ const make = <K extends ActionKind>(ref: Ref, a: Want<K>, head: string, as: Iden
 /**
  * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
  * (automatic work) the repo's switch of that kind (needSwitch): Merge for a merge, Fix for a push or an implementation, Review for the
- * rest. A write a person asked for, one with no kind, a security fix's and Fix red main's in a repo that has its approval need no repo
- * switch. Cleaning up AutoCraft's own work (`close-own`) needs neither.
+ * rest. A write a person asked for, one with no kind, and a security fix's need no repo switch; Fix red main's needs the repo's Fix
+ * red main approval alone, whatever its other switches say. Cleaning up AutoCraft's own work (`close-own`) needs neither.
  */
 export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
   if (need === "close-own") return null;
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
   if (by !== "pipeline" || need === null || (need === "main-fix" && a.mainFix)) return null;
-  if (need === "main-fix") return a.on ? null : `Fix red main is not approved for ${repo}`;
+  if (need === "main-fix") return `Fix red main is not approved for ${repo}`;
   const s = needSwitch(need);
   return (s === "review" ? a.on : a[s]) ? null : switchOffText(repo, s);
 }
@@ -127,11 +127,11 @@ export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFilin
 }
 
 /** The item core's merge queue row of a PR: the head next() queued it at and who approved it (src/item/contract.ts runsAs). */
-async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity } | null> {
+async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity; auto: boolean } | null> {
   const row = await loadItemRow(db, ref);
   if (!row?.mergeQueued) return null;
   const login = runsAs(row);
-  return { head: row.mergeQueued.head, as: login ? `user:${login}` : "app" };
+  return { head: row.mergeQueued.head, as: login ? `user:${login}` : "app", auto: automatic(row) };
 }
 
 /**
@@ -157,13 +157,20 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
  * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
  * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds), the merge train did not eject it
  * at that head as a culprit (an ejection not found wrong and not set aside at or after it, as the item core reads it), and it is still open there
- * on GitHub. It is made as the approver, or as the app for the automatic merge rule.
+ * on GitHub. It is made as the approver, or as the app for the automatic merge rule, whose merge also needs the global switch and
+ * the repo's Merge switch on.
  */
 export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
   const name = `${ref.repo}#${ref.number}`;
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
   const queued = await queuedAt(db, ref);
   if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
+  // The automatic rule's merge, nobody's approval, needs the global switch and the repo's Merge switch now, not only when it was queued.
+  if (queued.auto) {
+    const g = await repoGate(db, ref.repo);
+    if (!g.pipelineOn) return { refused: `${name}: the pipeline is off` };
+    if (!g.merge) return { refused: `${name}: ${switchOffText(ref.repo, "merge")}` };
+  }
   // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
   // later ejection at the same head holds it again.
   const key = `${name}@${head}`;
@@ -370,7 +377,8 @@ export const TASK_PUSH_ACTION: Partial<Record<TaskKind, string>> = { fix: "fixup
  * The item core's grant for a task's push to a PR's branch (src/task/gate.ts, design 3.2 step 6): the core is on (setting core_v2),
  * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, and it is
  * still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
- * conditions (I4, I8) right before; this grant is what write.ts takes.
+ * conditions (I4, I8) right before; this grant is what write.ts takes. AutoCraft's own push on automatic work also needs the global
+ * switch and the repo's Fix switch on.
  */
 export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: string, live: Live): Promise<Guarded<AskKind> | Refused> {
   const name = `${ref.repo}#${ref.number}`;
@@ -385,5 +393,12 @@ export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: stri
   if (!want || !task.pushes) return { refused: `${name}: a ${task.kind} task does not push` };
   if (task.state !== "running") return { refused: `${name}: ${task.kind} task ${taskId} is ${task.state}` };
   if (task.headAtStart !== head) return { refused: `${name}: ${task.kind} task ${taskId} started at ${short(task.headAtStart)}, not ${short(head)}` };
+  // AutoCraft's own push on automatic work, which no person asked for, needs the global switch and the repo's Fix switch now: a
+  // switch turned off while the task ran stops its push.
+  if (automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE)) {
+    const g = await repoGate(db, ref.repo);
+    if (!g.pipelineOn) return { refused: `${name}: the pipeline is off` };
+    if (!g.fix) return { refused: `${name}: ${switchOffText(ref.repo, "fix")}` };
+  }
   return await liveAt(ref, head, live) ?? make(ref, want, head);
 }
