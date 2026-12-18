@@ -10,7 +10,8 @@ import { readAppSecrets } from "./github/install-token.ts";
 import { AppReadError, readEnv } from "./github/read.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
-import { addAudit, addTrackedRepo, deleteSetting, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, removeTrackedRepo, setRepoSwitches, setting, setTestRepo, writeSetting } from "./data/control/index.ts";
+import { addAudit, addTrackedRepo, deleteSetting, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, removeTrackedRepo, setRepoSwitch, setting, setTestRepo, writeSetting, type RepoSwitchRow } from "./data/control/index.ts";
+import { SWITCH_NAMES, type SwitchName } from "./core/scope.ts";
 import { loadFilingReposNamed } from "./data/discord/index.ts";
 import { countItemsByRepo, ensureRepo, loadRepos, purgeRepoMirror, resetRepoSync } from "./data/mirror/index.ts";
 export { SHADOWED_TABLES } from "./db/scoped.ts";
@@ -140,11 +141,15 @@ export async function scopeToTracked(db: Db): Promise<void> {
   await db.scope();
 }
 
+/** The switches of a tracked repo that are on, as the list prints them ("off" for none). */
+const onText = (s: RepoSwitchRow | undefined): string => SWITCH_NAMES.filter((n) => s?.switches[n].on).join(",") || "off";
+
 async function list(): Promise<void> {
   const db = await openDb();
-  console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"switch".padEnd(8)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
-  for (const r of await listAll(db)) {
-    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? (r.on ? "on" : "off") : "-").padEnd(8)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
+  const [rows, switches] = await Promise.all([listAll(db), loadRepoSwitches(db, "all")]);
+  console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"switches on".padEnd(24)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
+  for (const r of rows) {
+    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? onText(switches.get(r.name)) : "-").padEnd(24)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
   }
 }
 
@@ -172,20 +177,25 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     const name = need(a, "untrack <name>");
     console.log(await untrackRepo(await openDb(), "cli", name) ? `untracked ${name}; its rows stay in the mirror (repos purge ${name} deletes them)` : `${name} was not tracked`);
   },
-  // The repo's switch for automatic work: on, AutoCraft also works the items nobody started; off, only what people start runs there.
+  // The repo's switches (src/core/scope.ts SwitchName): Review, Fix and Merge gate automatic work, Fix red main (mainfix) is its own.
   switch: async (a) => {
-    const usage = "switch <name> [on|off]";
+    const usage = "switch <name> [review|fix|merge|mainfix] [on|off]";
     const name = need(a, usage);
-    if (a[1] === undefined) {
+    const which = SWITCH_NAMES.includes(a[1] as SwitchName) ? a[1] as SwitchName : null;
+    const state = which ? a[2] : a[1];
+    if (state === undefined && (which || a[1] === undefined)) {
       const s = (await loadRepoSwitches(await openDb(), [name])).get(name);
       if (!s) { console.error(`${name} is not tracked`); process.exit(1); }
-      console.log(`${name}: ${s.on ? "on" : "off"}${s.by ? ` (${s.by}, ${s.at})` : ""}`);
+      for (const n of which ? [which] : SWITCH_NAMES) {
+        const x = s.switches[n];
+        console.log(`${name} ${n}: ${x.on ? "on" : "off"}${x.by ? ` (${x.by}, ${x.at})` : ""}`);
+      }
       return;
     }
-    if (a[1] !== "on" && a[1] !== "off") { need([], usage); return; }
+    if (state !== "on" && state !== "off") { need([], usage); return; }
     try {
-      const on = a[1] === "on";
-      console.log((await setRepoSwitches(await openDb(), [{ repo: name, on }], "cli")).changed.length ? `${name}: ${a[1]}` : `${name}: already ${a[1]}`);
+      const n = which ?? "review";
+      console.log(await setRepoSwitch(await openDb(), name, n, state === "on", "cli") ? `${name} ${n}: ${state}` : `${name} ${n}: already ${state}`);
     } catch (e) {
       if (!(e instanceof RepoSwitchError)) throw e;
       console.error(e.message);
@@ -252,7 +262,7 @@ export const commands = {
     },
   },
   repos: {
-    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>; as the shell user, with no per-user role check (box operators only)",
+    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [review|fix|merge|mainfix] [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>; as the shell user, with no per-user role check (box operators only)",
     run: async (args: string[]) => {
       const f = args[0] ? sub[args[0]] : undefined;
       if (!f) {

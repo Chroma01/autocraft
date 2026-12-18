@@ -6,10 +6,15 @@ import * as kx from "../../db/kx.ts";
 import { addAudit } from "./audit.ts";
 import { holdTracked, processTracked, readingMark } from "./held.ts";
 import type { TrackedRepo } from "./types.ts";
+import type { AutoSwitch } from "../../core/scope.ts";
 
 /** A refused flip of a repo's switch; `status` is the HTTP status the dashboard answers with. */
 export class RepoSwitchError extends Error {
-  status = 400;
+  readonly status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
 }
 
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
@@ -34,11 +39,14 @@ export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<st
 
 /** The tracked repos' rows, by name: loadTrackedRepos's statement, for a reader that runs it inside a larger one. */
 export const trackedReposQuery = (db: Db) =>
-  queryDb(db).k.selectFrom("main.tracked_repos").select(["name", "pipeline", "switched_by", "switched_at", "added_by", "added_at"]).orderBy("name");
+  queryDb(db).k.selectFrom("main.tracked_repos").select(["name", "pipeline", "fix_on", "merge_on", "switched_by", "switched_at", "added_by", "added_at"]).orderBy("name");
 
 /** The tracked repos of trackedReposQuery's rows. */
-export function trackedReposOf(rows: readonly { name: string; pipeline: number | string; switched_by: string | null; switched_at: string | null; added_by: string | null; added_at: string | null }[]): Map<string, TrackedRepo> {
-  return new Map(rows.map((r) => [r.name, { name: r.name, on: Number(r.pipeline) === 1, switchedBy: r.switched_by, switchedAt: r.switched_at, addedBy: r.added_by, addedAt: r.added_at }]));
+export function trackedReposOf(rows: readonly { name: string; pipeline: number | string; fix_on: number | string; merge_on: number | string; switched_by: string | null; switched_at: string | null; added_by: string | null; added_at: string | null }[]): Map<string, TrackedRepo> {
+  return new Map(rows.map((r) => [r.name, {
+    name: r.name, on: Number(r.pipeline) === 1, fix: Number(r.fix_on) === 1, merge: Number(r.merge_on) === 1,
+    switchedBy: r.switched_by, switchedAt: r.switched_at, addedBy: r.added_by, addedAt: r.added_at,
+  }]));
 }
 
 /** Names the dashboard hides from non-operators. */
@@ -68,29 +76,43 @@ export async function removeTrackedRepo(db: Db, name: string, by: string): Promi
   });
 }
 
+/** Each switch of automatic work's columns: its state, who flipped it last and when. */
+const COLUMNS = {
+  review: { on: "pipeline", by: "switched_by", at: "switched_at" },
+  fix: { on: "fix_on", by: "fix_by", at: "fix_at" },
+  merge: { on: "merge_on", by: "merge_by", at: "merge_at" },
+} as const satisfies Record<AutoSwitch, { on: string; by: string; at: string }>;
+
 /**
- * Flips repo switches: compare-and-set (`WHERE pipeline <> :on`) that records who flipped each and when, one `repo-pipeline` audit row per
- * changed repo; throws `RepoSwitchError("<repo> is not tracked")` for an untracked name.
+ * Flips switches of automatic work (`switch`: Review when absent): compare-and-set (`WHERE <switch> <> :on`) that records who flipped
+ * each and when, one `repo-pipeline` audit row (details `{ switch, on }`) per switch that changed. Review off turns the repo's Fix and
+ * Merge off in the same write. Throws `RepoSwitchError("<repo> is not tracked")` for an untracked name, and a RepoSwitchError with
+ * status 409 for Fix or Merge on while the repo's Review is off. `changed`: the repos where any switch changed.
  */
-export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean }[], by: string): Promise<{ changed: string[] }> {
-  const want = new Map(rows.map((r) => [r.repo, r.on]));
-  if (!want.size) return { changed: [] };
+export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean; switch?: AutoSwitch }[], by: string): Promise<{ changed: string[] }> {
+  if (!rows.length) return { changed: [] };
   const q = queryDb(db);
   const r = await db.write(async () => {
-    const names = [...want.keys()];
-    const known = new Set((await q.all(q.k.selectFrom("main.tracked_repos").select("name").where(kx.inList(db, "name", names)))).map((r) => r.name));
-    for (const n of names) if (!NAME.test(n) || !known.has(n)) throw new RepoSwitchError(`${n} is not tracked`);
-    const changed = new Set<string>();
+    const names = [...new Set(rows.map((x) => x.repo))];
+    const review = new Map((await q.all(q.k.selectFrom("main.tracked_repos").select(["name", "pipeline"]).where(kx.inList(db, "name", names)))).map((x) => [x.name, Number(x.pipeline) === 1]));
+    for (const n of names) if (!NAME.test(n) || !review.has(n)) throw new RepoSwitchError(`${n} is not tracked`);
     const at = new Date().toISOString();
-    for (const on of [true, false]) {
-      const group = names.filter((n) => want.get(n) === on);
-      if (!group.length) continue;
-      const v = on ? 1 : 0;
-      for (const r of await q.all(q.k.updateTable("main.tracked_repos").set({ pipeline: v, switched_by: by, switched_at: at }).where(kx.inList(db, "name", group)).where("pipeline", "<>", v).returning("name"))) changed.add(r.name);
+    const audits: { repo: string; switch: AutoSwitch; on: boolean }[] = [];
+    const flip = async (repo: string, s: AutoSwitch, on: boolean): Promise<boolean> => {
+      const c = COLUMNS[s], v = on ? 1 : 0;
+      const hit = await q.all(q.k.updateTable("main.tracked_repos").set({ [c.on]: v, [c.by]: by, [c.at]: at } as Record<string, unknown> as never)
+        .where("name", "=", repo).where(c.on, "<>", v).returning("name"));
+      if (hit.length) audits.push({ repo, switch: s, on });
+      return hit.length > 0;
+    };
+    for (const x of rows) {
+      const s = x.switch ?? "review";
+      if (s !== "review" && x.on && !review.get(x.repo)) throw new RepoSwitchError(`Review is off for ${x.repo}: switch it on before ${s === "fix" ? "Fix" : "Merge"}`, 409);
+      if (await flip(x.repo, s, x.on) && s === "review") review.set(x.repo, x.on);
+      if (s === "review" && !x.on) for (const d of ["fix", "merge"] as const) await flip(x.repo, d, false);
     }
-    const out = names.filter((n) => changed.has(n));
-    if (out.length) await addAudit(db, out.map((n) => ({ login: by, action: "repo-pipeline", target: n, at, details: { on: want.get(n) } })));
-    return { changed: out };
+    if (audits.length) await addAudit(db, audits.map((a) => ({ login: by, action: "repo-pipeline", target: a.repo, at, details: { switch: a.switch, on: a.on } })));
+    return { changed: names.filter((n) => audits.some((a) => a.repo === n)) };
   });
   await switchesChanged(db, r.changed);
   return r;

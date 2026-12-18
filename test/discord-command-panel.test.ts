@@ -243,7 +243,7 @@ test("decisions are counted per maintainer and per repo, oldest first, with no q
 /** A board of repos with the given states, for the panel's text. */
 function boardOf(repos: Partial<RepoBoard>[], logins: Board["logins"] = [], decisionTotal = 0): Board {
   return {
-    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, on: true, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
+    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
     logins, decisionTotal,
   };
 }

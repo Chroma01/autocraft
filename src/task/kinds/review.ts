@@ -361,6 +361,13 @@ function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
 }
 
 function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?: number) => string): string {
+  // Automatic work in a repo whose Fix switch is off: nothing pushes on its own, so the findings stay suggestions whatever the
+  // model recommended.
+  if (r.suggestions && !r.question && (r.findings ?? []).length) {
+    return (r.findings ?? []).some((f) => f.blocking)
+      ? t("Recommendation: fix the blocking problems above before the merge. The findings are suggestions: AutoCraft pushes no fix to this pull request on its own.")
+      : t("Recommendation: the findings above are suggestions: AutoCraft pushes no fix to this pull request on its own.");
+  }
   if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text) });
   if (r.question?.unread) return t("Recommendation: {text}", { text: clean(r.question.unread) });
   if (scope === "delta" && r.accepted === false) return t("Recommendation: a maintainer decides whether the new commits stay.");
@@ -574,6 +581,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const result: TaskResult = {
     summary, ...(checked && { checked }), ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
     ...(breaks.length && { breaks }), ...(verifiedClear.length && { verifiedClear }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
+    ...(input?.standing?.fixesOff && !ofIssue && { suggestions: true as const }),
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);

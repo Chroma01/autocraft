@@ -411,6 +411,11 @@ export type TaskResult = {
   /** Verification review: targeted parts explicitly found absent after checking the current source. */
   verifiedClear?: number[];
   /**
+   * Reviews of automatic work in a repo whose Fix switch is off (ItemStanding.fixesOff): the findings are posted as suggestions, and
+   * the closing recommendation says AutoCraft pushes no fix of its own.
+   */
+  suggestions?: true;
+  /**
    * Reviews of a pull request: what the code does by type, whatever its label says (ChangeType). The automatic merge rule merges
    * only a head whose reviews state it and find none of the three.
    */
@@ -956,8 +961,11 @@ export type DiscussionEntry = {
   maintainer?: boolean;
 };
 
-/** Who started the item and who approved its merge, as a task's prompt states them. */
-export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved">;
+/**
+ * Who started the item and who approved its merge, as a task's prompt states them. `fixesOff`: the item is automatic work and its
+ * repo's Fix switch is off (src/core/scope.ts gatesOf), so AutoCraft pushes no fix of its own to it.
+ */
+export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved"> & { fixesOff?: boolean };
 
 export type SessionInput = {
   task: Task;

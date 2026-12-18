@@ -24,7 +24,7 @@ import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
-import { loadMadePushes, readConfig, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
+import { loadMadePushes, readConfig, repoGates, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
@@ -33,6 +33,7 @@ import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
+import { stepSwitch, type RepoGates } from "../core/scope.ts";
 import { sessionEnvProblem, toolchainImagesOf, workspaceSlotsOf } from "../build/envs.ts";
 import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
 import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
@@ -1348,16 +1349,17 @@ const WRITE = new Set(["write", "maintain", "admin"]);
 export { automatic };
 
 /**
- * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
- * work; the repo's merge breaker and the merge's daily limit pause any merge, the breaker not the red-main PR (`endsBreaker`).
- * A task a person asked for passes the switch pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
+ * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switches pause only automatic
+ * work, each step by the repo's switch of its kind (src/core/scope.ts stepSwitch: Review, Fix or Merge, as gates); the repo's merge
+ * breaker and the merge's daily limit pause any merge, the breaker not the red-main PR (`endsBreaker`). A task a person asked for
+ * passes the switch pauses of its kind (queuedHold). The global switch's ref is `switch:*`, every repo switch's `switch:<repo>`.
  */
-export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
+export function pausesOf(o: { row: ItemRow; repo: string; gates: RepoGates; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
-    else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
+    else if (auto && !o.gates[stepSwitch(step)]) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
     // The repo's merge breaker (nothing trips it now; src/item/merge-breaker.ts) pauses every merge of the repo but the red-main PR's.
     else if (step === "merge" && !o.endsBreaker && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
@@ -2319,7 +2321,7 @@ const reviewsOfGate = (gate: { reviews: string | null } | undefined): WriterRevi
 /**
  * A writer's changes-requested review (src/merge/changes-requested.ts) from the newest stored reading of the PR's writer reviews
  * and each person's instructions on the item: who holds it, the standing reviews, whether the item is in the workflow (a person
- * started or approved it, or the automatic rule took it up in a repo whose switch is on) and the repo's takeover hours. Null
+ * started or approved it, or the automatic rule took it up in a repo whose Fix switch is on: a takeover pushes) and the repo's takeover hours. Null
  * when no review holds the PR.
  */
 function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<typeof heldBy>; reviews: ReturnType<typeof standingReviews>; inWorkflow: boolean; hours: number } | null {
@@ -2327,7 +2329,7 @@ function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<t
   const all = reviewsOfGate(g.gates.get(keyOf(k)));
   const by = heldBy(all, instructed);
   if (!by.length) return null;
-  return { by, reviews: standingReviews(all, instructed), inWorkflow: startedByPerson(row) || (automatic(row) && (g.tracked.get(k.repo)?.on ?? false)), hours: g.cfg.repo(k.repo).reviewTakeoverHours };
+  return { by, reviews: standingReviews(all, instructed), inWorkflow: startedByPerson(row) || (automatic(row) && repoGates(g.tracked.get(k.repo)).fix), hours: g.cfg.repo(k.repo).reviewTakeoverHours };
 }
 
 /**
@@ -2449,7 +2451,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const liveTasks = liveOf(liveList);
     const isRedMain = redHeads.has(key);
     const { runner, ownRunners } = itemRoutes(ahead, row, liveTasks, { quiet: quiet.has(key), redMain: isRedMain });
-    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
+    const paused = pausesOf({ row, repo: k.repo, gates: repoGates(tracked.get(k.repo)), pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};

@@ -15,7 +15,7 @@ import { loadTask } from "../data/task/index.ts";
 import { AUTO_RULE, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
-import { repoOffText } from "../core/scope.ts";
+import { switchOffText, type AutoSwitch } from "../core/scope.ts";
 import { loadTriage, triageRefusal, type Triaged } from "../triage/select.ts";
 
 /** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
@@ -40,8 +40,12 @@ export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string
  */
 export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status" | "close-own";
 
-/** A repo's switch, the global switch and the repo's Fix red main approval. */
-export type RepoGate = { on: boolean; pipelineOn: boolean; mainFix: boolean };
+/** A repo's switches as gates (`on`: Review; `fix`, `merge`: src/core/scope.ts gatesOf), the global switch and the repo's Fix red main approval. */
+export type RepoGate = { on: boolean; fix: boolean; merge: boolean; pipelineOn: boolean; mainFix: boolean };
+const GATE_OFF: RepoGate = { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false };
+
+/** The switch a repo-level write of automatic work needs: Merge for a merge's, Fix for AutoCraft's own pushes and implementations, else Review. */
+const needSwitch = (need: RepoWrite): AutoSwitch => (need === "merge" ? "merge" : need === "push" || need === "fix-issue" ? "fix" : "review");
 
 /** What a repo-level write is: a kind of write, or null for none of them. */
 export type RepoNeed = RepoWrite | null;
@@ -78,19 +82,22 @@ const make = <K extends ActionKind>(ref: Ref, a: Want<K>, head: string, as: Iden
 
 /**
  * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
- * (automatic work) the repo's switch. A write a person asked for, one with no kind, a security fix's and Fix red main's in a repo that
- * has its approval need no repo switch. Cleaning up AutoCraft's own work (`close-own`) needs neither.
+ * (automatic work) the repo's switch of that kind (needSwitch): Merge for a merge, Fix for a push or an implementation, Review for the
+ * rest. A write a person asked for, one with no kind, a security fix's and Fix red main's in a repo that has its approval need no repo
+ * switch. Cleaning up AutoCraft's own work (`close-own`) needs neither.
  */
 export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
   if (need === "close-own") return null;
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
-  if (by !== "pipeline" || need === null || (need === "main-fix" && a.mainFix) || a.on) return null;
-  return need === "main-fix" ? `Fix red main is not approved for ${repo}` : repoOffText(repo);
+  if (by !== "pipeline" || need === null || (need === "main-fix" && a.mainFix)) return null;
+  if (need === "main-fix") return a.on ? null : `Fix red main is not approved for ${repo}`;
+  const s = needSwitch(need);
+  return (s === "review" ? a.on : a[s]) ? null : switchOffText(repo, s);
 }
 
-/** The repo's switch, the global switch and the repo's Fix red main approval, read now (never from a settings snapshot). */
+/** The repo's switches as gates, the global switch and the repo's Fix red main approval, read now (never from a settings snapshot). */
 export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
-  return (await loadRepoGuards(db, [repo])).get(repo) ?? { on: false, pipelineOn: false, mainFix: false };
+  return (await loadRepoGuards(db, [repo])).get(repo) ?? GATE_OFF;
 }
 
 /**

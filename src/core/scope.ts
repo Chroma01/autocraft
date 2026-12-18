@@ -1,4 +1,4 @@
-// Which tracked repos the pipeline works, and which build tasks it runs: one rule per kind of work. Pure.
+// Which tracked repos the pipeline works, which build tasks it runs, and which switch gates each step of automatic work. Pure.
 
 /**
  * What a repo is in scope for. The repo's switch gates AutoCraft's automatic work only: what a person started, approved or asked for
@@ -33,3 +33,41 @@ export const taskInScope = (r: Pick<RepoScope, "on"> | undefined, refs: readonly
 
 /** Why AutoCraft does no automatic work in a repo whose switch is off, as a person reads it. */
 export const repoOffText = (repo: string): string => `Automatic work is off for ${repo}`;
+
+/**
+ * A tracked repo's switches. Three gate automatic work, the work nobody started, approved or asked for:
+ * - `review`: triage of new issues and the review of pull requests nobody started (`tracked_repos.pipeline`);
+ * - `fix`: AutoCraft's own pushes on that work: fix-ups, CI fixes, conflict updates, implementations;
+ * - `merge`: the automatic merge rule takes eligible pull requests to the merge queue.
+ * `mainfix` (Fix red main) is an approval of its own, independent of them. What people start, approve or command runs with all off.
+ */
+export type SwitchName = "review" | "fix" | "merge" | "mainfix";
+export const SWITCH_NAMES: readonly SwitchName[] = ["review", "fix", "merge", "mainfix"];
+/** The switches of automatic work. */
+export type AutoSwitch = Exclude<SwitchName, "mainfix">;
+export const AUTO_SWITCHES: readonly AutoSwitch[] = ["review", "fix", "merge"];
+
+/** Whether each switch of automatic work lets it run. */
+export type RepoGates = Record<AutoSwitch, boolean>;
+export const GATES_OFF: RepoGates = { review: false, fix: false, merge: false };
+
+/** The gates of stored switches: Fix and Merge count only while Review is on. */
+export const gatesOf = (s: RepoGates): RepoGates => ({ review: s.review, fix: s.review && s.fix, merge: s.review && s.merge });
+
+/** The switch that gates a step of automatic work on an item: a task kind, or the merge. */
+export function stepSwitch(step: string): AutoSwitch {
+  switch (step) {
+    case "merge": return "merge";
+    case "fix": case "ci-fix": case "conflict": case "update": case "implement": case "do": return "fix";
+    default: return "review";
+  }
+}
+
+/** Why a switch of automatic work keeps a step from running in a repo, as a person reads it. */
+export function switchOffText(repo: string, s: AutoSwitch): string {
+  switch (s) {
+    case "review": return repoOffText(repo);
+    case "fix": return `Automatic fixes are off for ${repo}`;
+    case "merge": return `Automatic merges are off for ${repo}`;
+  }
+}

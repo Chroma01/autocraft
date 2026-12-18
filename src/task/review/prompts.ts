@@ -95,6 +95,9 @@ function stageLines(scope: ReviewScope, reviewed: string | null, ruleApproved: b
   return null;
 }
 
+/** Automatic work in a repo whose Fix switch is off (ItemStanding.fixesOff): what the stage lines say of fixes does not hold. */
+const FIXES_OFF = "AutoCraft pushes no fix of its own to this pull request: its repository's automatic fixes are off. Write each finding as a suggestion for the author, and do not say that AutoCraft will fix anything.";
+
 /** The most files a large change's index lists; the rest are named by the diff's own headers. */
 export const INDEX_FILES_MAX = 400;
 
@@ -171,6 +174,7 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
     `# ${TITLE[scope]}: ${task.item.repo}#${task.item.number}`,
     ...(heads ? [heads] : []),
     ...(stage ? [stage] : []),
+    ...(input.standing?.fixesOff ? [FIXES_OFF] : []),
     ...extra,
     ...(standing.length ? [`## What a person settled\n\n${standing.join("\n")}`] : []),
     ...(context ? [`## The change to judge\n\n${context}`] : []),

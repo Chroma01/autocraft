@@ -56,7 +56,7 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
       ? (await memo("guard:items", () => loadItemRows(db, items))).get(itemId(ref)) ?? null
       : await one.itemRow(ref)),
     repoGate: async (repo) => (repos.includes(repo)
-      ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, pipelineOn: false, mainFix: false }
+      ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false }
       : await one.repoGate(repo)),
   };
   return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)), ...clock };
