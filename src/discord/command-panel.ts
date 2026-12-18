@@ -17,6 +17,7 @@ import type { Interactions, Call } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { MessageBody } from "./rest.ts";
 import { commandAccess, type Access } from "./command-access.ts";
+import { fitText, repoId, repoOfId } from "./repo-ids.ts";
 import type { PermissionFn } from "../remote/permission.ts";
 import { exclusive } from "../async-seq.ts";
 
@@ -46,8 +47,8 @@ export type RepoBoard = {
 
 export type Board = { repos: RepoBoard[]; logins: DecisionLogin[]; decisionTotal: number };
 
-/** Discord's limits: a select holds 25 options, a message 2000 characters, a button's custom id 100. */
-const SELECT_MAX = 25, LOGINS_MAX = 10, CONTENT_MAX = 2000, CUSTOM_ID_MAX = 100, REASON_SHOWN = 80;
+/** Discord's limits: a select holds 25 options, an option's label 100 characters, a message 2000. */
+const SELECT_MAX = 25, LABEL_MAX = 100, LOGINS_MAX = 10, CONTENT_MAX = 2000, REASON_SHOWN = 80;
 
 const ms = (iso: string): number => Date.parse(iso);
 /** Discord's relative timestamp: "in 3 hours", "2 days ago". */
@@ -138,7 +139,7 @@ export function renderPanel(board: Board): MessageBody {
     shownLogins++;
   }
   text += loginOverflow(logins.length - shownLogins);
-  const options = attention.filter((r) => r.repo.length <= 100).slice(0, SELECT_MAX).map((r) => ({ label: shownRepo(r.repo), value: r.repo, description: summaryOf(r) || undefined }));
+  const options = attention.slice(0, SELECT_MAX).map((r) => ({ label: fitText(shownRepo(r.repo), LABEL_MAX), value: repoId(r.repo), description: summaryOf(r) || undefined }));
   const components: unknown[] = [];
   if (options.length) components.push({ type: 1, components: [{ type: 3, custom_id: "cpanel:pick", placeholder: "Choose a repo", min_values: 1, max_values: 1, options }] });
   components.push({ type: 1, components: [button("Find a repo", "cpanel:find", 2)] });
@@ -164,19 +165,18 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
     ? `Open decisions: ${r.decisions.count}, oldest ${ago(r.decisions.oldestAt)}, ${r.decisions.kinds.join(", ")}`
     : "Open decisions: none");
   if (notice) lines.push("", notice);
-  const buttons: unknown[] = [];
-  const pull = `cpanel:pull:${repo}`, release = `cpanel:release:${repo}`;
-  const toggle = `cpanel:switch:${repo}:${r.on ? "off" : "on"}`, refresh = `cpanel:view:${repo}`;
-  if ([pull, release, toggle, refresh].every((id) => id.length <= CUSTOM_ID_MAX)) {
-    buttons.push(
-      ...(r.pulled ? [button("Release break", release, 3), button("Replace break", pull, 4)] : [button("Pull break", pull, 4)]),
-      button(r.on ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.on ? 4 : 3),
-      button("Refresh", refresh, 2),
-    );
-  } else lines.push("This repo's name is too long for the buttons here; use the dashboard.");
+  // The custom ids carry repoId, which fits Discord's 100 characters whatever the repo's name.
+  const id = repoId(repo);
+  const pull = `cpanel:pull:${id}`, release = `cpanel:release:${id}`;
+  const toggle = `cpanel:switch:${id}:${r.on ? "off" : "on"}`, refresh = `cpanel:view:${id}`;
+  const buttons = [
+    ...(r.pulled ? [button("Release break", release, 3), button("Replace break", pull, 4)] : [button("Pull break", pull, 4)]),
+    button(r.on ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.on ? 4 : 3),
+    button("Refresh", refresh, 2),
+  ];
   // Fix and Merge go on only while Review is on: their buttons show then, on a row of their own.
-  const fix = `cpanel:switch:${repo}:fix:${r.fix ? "off" : "on"}`, merge = `cpanel:switch:${repo}:merge:${r.merge ? "off" : "on"}`;
-  const gates = r.on && buttons.length && [fix, merge].every((id) => id.length <= CUSTOM_ID_MAX)
+  const fix = `cpanel:switch:${id}:fix:${r.fix ? "off" : "on"}`, merge = `cpanel:switch:${id}:merge:${r.merge ? "off" : "on"}`;
+  const gates = r.on
     ? [button(r.fix ? "Turn fixes off" : "Turn fixes on", fix, r.fix ? 4 : 3), button(r.merge ? "Turn merges off" : "Turn merges on", merge, r.merge ? 4 : 3)] : [];
   const rows = [buttons, gates].filter((b) => b.length).map((components) => ({ type: 1, components }));
   return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
@@ -299,6 +299,14 @@ async function openView(call: Call, d: PanelDeps, repo: string, written = shownR
   await call.edit(renderRepoView(await loadBoard(d.db), repo));
 }
 
+/** The tracked repo a component's repoId names; null when it names none now. */
+async function repoOf(d: PanelDeps, id: string): Promise<string | null> {
+  return id.startsWith("~") ? repoOfId(id, (await loadTrackedRepos(d.db)).keys()) : id;
+}
+
+/** The answer to a component whose repo is no longer tracked. */
+const GONE = "That repo is no longer tracked.";
+
 /** Runs an action on a repo for the sender, with the full permission check after acknowledging the interaction. */
 async function acting(call: Call, d: PanelDeps, repo: string): Promise<Access> {
   const a = await commandAccess(d.db, d.keys, call.userId, repo, d.permission);
@@ -314,10 +322,11 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
     const rest = parts.slice(2).join(":");
     switch (action) {
       case "pick": {
-        const repo = call.values()[0];
+        const id = call.values()[0];
         await call.defer();
+        const repo = id ? await repoOf(d, id) : null;
         if (repo) await openView(call, d, repo);
-        else await call.edit({ content: "Choose a repo." });
+        else await call.edit({ content: id ? GONE : "Choose a repo." });
         return;
       }
       case "find":
@@ -331,9 +340,11 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         await call.defer();
         return await openView(call, d, keyOfWritten(repo), repo);
       }
-      case "view":
+      case "view": {
         await call.ack();
-        return await openView(call, d, rest);
+        const repo = await repoOf(d, rest);
+        return void await (repo ? openView(call, d, repo) : call.edit({ content: GONE }));
+      }
       case "pull": {
         // Opening a modal must be the first response. Do not wait on GitHub until it is submitted.
         const who = await commandAccess(d.db, d.keys, call.userId, null);
@@ -353,37 +364,43 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         if (!reason || reason.length > REASON_MAX) return void await call.reply({ content: `Give a reason of 1 to ${REASON_MAX} characters.` });
         if (!choice) return void await call.reply({ content: "Choose how long the break lasts." });
         await call.defer();
-        const a = await acting(call, d, rest);
+        const repo = await repoOf(d, rest);
+        if (!repo) return void await call.edit({ content: GONE });
+        const a = await acting(call, d, repo);
         if (!a.ok) return;
         const expiresAt = choice.ms === null ? null : new Date(Date.now() + choice.ms).toISOString();
-        const { replaced } = await pullBreak(d.db, mergeBreakerKey(rest), { reason, by: a.login, expiresAt, via: "discord" });
-        await call.edit(renderRepoView(await loadBoard(d.db), rest, `Break pulled ${choice.ms === null ? "until released" : `for ${choice.label}`}${replaced ? " (it replaces the break already pulled)" : ""}.`));
+        const { replaced } = await pullBreak(d.db, mergeBreakerKey(repo), { reason, by: a.login, expiresAt, via: "discord" });
+        await call.edit(renderRepoView(await loadBoard(d.db), repo, `Break pulled ${choice.ms === null ? "until released" : `for ${choice.label}`}${replaced ? " (it replaces the break already pulled)" : ""}.`));
         void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
         return;
       }
       case "release": {
         await call.ack();
-        const a = await acting(call, d, rest);
+        const repo = await repoOf(d, rest);
+        if (!repo) return void await call.edit({ content: GONE });
+        const a = await acting(call, d, repo);
         if (!a.ok) return;
         let notice: string;
         try {
-          await resumeStage(d.db, mergeBreakerKey(rest), a.login);
+          await resumeStage(d.db, mergeBreakerKey(repo), a.login);
           notice = "Break released.";
         } catch (e) {
           notice = (e as Error).message;
         }
-        await call.edit(renderRepoView(await loadBoard(d.db), rest, notice));
+        await call.edit(renderRepoView(await loadBoard(d.db), repo, notice));
         void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
         return;
       }
       case "switch": {
-        // `<repo>:<on|off>` flips Review, `<repo>:<fix|merge>:<on|off>` Fix or Merge; a repo name has no colon.
+        // `<repo>:<on|off>` flips Review, `<repo>:<fix|merge>:<on|off>` Fix or Merge; a repoId has no colon.
         const m = /^([^:]+)(?::(fix|merge))?:(on|off)$/.exec(rest);
         if (!m) return;
-        const repo = m[1]!, which = (m[2] ?? "review") as "review" | "fix" | "merge", on = m[3] === "on";
+        const which = (m[2] ?? "review") as "review" | "fix" | "merge", on = m[3] === "on";
         const what = which === "review" ? "AutoCraft" : which === "fix" ? "Automatic fixes" : "Automatic merges";
         const are = which === "review" ? "is" : "are", were = which === "review" ? "was" : "were";
         await call.ack();
+        const repo = await repoOf(d, m[1]!);
+        if (!repo) return void await call.edit({ content: GONE });
         const a = await acting(call, d, repo);
         if (!a.ok) return;
         let notice: string;

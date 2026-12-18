@@ -20,6 +20,7 @@ import type { ItemRef } from "../commands/parsed.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { DiscordRest, MessageBody } from "./rest.ts";
 import { keyOrWritten, shownRef } from "../owners.ts";
+import { fitText } from "./repo-ids.ts";
 
 /** The REST calls an answer that may start a thread makes. */
 export type ThreadRest = Pick<DiscordRest, "createMessage"> & { startThread(channelId: string, messageId: string, name: string): Promise<{ id: string }> };
@@ -101,7 +102,7 @@ export async function forgetFollowsOf(db: Db, keys: DiscordKeys, userId: string)
 
 /** "review · photocraft#123 (+2)", within Discord's 100 characters. */
 export const threadName = (command: string, items: readonly ItemRef[]): string =>
-  `${command.slice(0, 60)} · ${shownRef(keyOrWritten(items[0]!.repo), items[0]!.number)}${items.length > 1 ? ` (+${items.length - 1})` : ""}`.slice(0, 100);
+  fitText(`${command.slice(0, 60)} · ${shownRef(keyOrWritten(items[0]!.repo), items[0]!.number)}${items.length > 1 ? ` (+${items.length - 1})` : ""}`, 100);
 
 /**
  * Posts the answer to a person's command message and makes its target follow the items that ran (`ran`). A message sent in a

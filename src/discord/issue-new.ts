@@ -26,6 +26,8 @@ import { setting } from "../data/control/index.ts";
 import { loadStepSpend, removeRunTexts } from "../data/inference/index.ts";
 import { loadReleaseAppNames, loadRepos } from "../data/mirror/index.ts";
 import { appCovers, botRepo, botRepos, botShown, botSlug, FILING_MAX, type CoverageReading } from "./filing-repos.ts";
+import { fitText, repoId, repoOfId } from "./repo-ids.ts";
+import { botRepoOf } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
 import { attachStoreFromEnv, copyAttachments, MAX_SCREENSHOTS, type AttachStore, type Attachment, type Copied, type Outcome } from "./attachments.ts";
@@ -199,16 +201,17 @@ export class IssueNew {
    * repos the preselected repo stays, then the filing-only ones (an operator chose each; at most FILING_MAX), then the
    * tracked ones with the most open issues.
    */
-  async #apps(preselect: string | null): Promise<{ name: string; label: string }[]> {
+  async #apps(id: string | null): Promise<{ name: string; label: string; preselected: boolean }[]> {
     const { db } = this.#d;
     const offered = await botRepos(db);
     const names = offered.map((r) => r.name);
+    const preselect = id === null ? null : repoOfId(id, names);
     const [labels, repos] = await db.together(() => Promise.all([loadReleaseAppNames(db, names), loadRepos(db, { all: true, names })]));
     const known = new Map(names.map((n) => [n, { label: labels.get(n) ?? n, open: repos.get(n)?.open_issues ?? 0 }]));
     let filing = 0;
     const rows = offered.filter((r) => r.name === preselect || !r.filingOnly || ++filing <= FILING_MAX).map((r) => ({ name: r.name, label: known.get(r.name)?.label ?? r.name, open: Number(known.get(r.name)?.open ?? 0), filingOnly: r.filingOnly }));
     const mine = rows.sort((x, y) => Number(y.name === preselect) - Number(x.name === preselect) || Number(y.filingOnly) - Number(x.filingOnly) || y.open - x.open || x.name.localeCompare(y.name));
-    return mine.slice(0, MAX_APPS).sort((x, y) => x.label.localeCompare(y.label)).map((r) => ({ name: r.name, label: r.label }));
+    return mine.slice(0, MAX_APPS).sort((x, y) => x.label.localeCompare(y.label)).map((r) => ({ name: r.name, label: r.label, preselected: r.name === preselect }));
   }
 
   /** `/autocraft report`, the panel and the "File a new issue" button: the form with the app select (`repo` preselected) and the description box. `kind`: what the person said they are reporting. */
@@ -225,7 +228,7 @@ export class IssueNew {
     await call.showModal({
       custom_id: `inew:form:${sid}`, title: kind === "bug" ? "Report a bug" : kind === "feature" ? "Request a feature" : "Find or report an issue",
       components: [
-        labelled("App", { type: 3, custom_id: "app", required: true, options: apps.map((a) => ({ label: a.label.slice(0, 100), value: a.name, ...(a.name === repo ? { default: true } : {}) })) }),
+        labelled("App", { type: 3, custom_id: "app", required: true, options: apps.map((a) => ({ label: fitText(a.label, 100), value: repoId(a.name), ...(a.preselected ? { default: true } : {}) })) }),
         labelled(kind === "bug" ? "Describe the problem" : kind === "feature" ? "Describe the idea" : "Describe the problem or the idea", { type: 4, custom_id: "description", style: 2, required: true, max_length: ISSUE_FORM_BODY_CHARS, placeholder: "What happened, or what would you like?",
           ...(question.trim() ? { value: question.replace(/\s+/g, " ").trim().slice(0, ISSUE_FORM_BODY_CHARS) } : {}) }),
         // Offered only where Submit for me can store the files: a control that cannot work is never shown.
@@ -242,7 +245,9 @@ export class IssueNew {
     if (!s) return void (await call.edit({ content: "This form has expired. Start again with /autocraft report." }));
     if (s.stage !== "form") return void (await call.edit({ content: USED }));
     const f = call.fields();
-    const repo = f.app ? await botRepo(db, f.app) : null;
+    const offered = f.app ? await botRepos(db) : [];
+    const name = f.app ? repoOfId(f.app, offered.map((r) => r.name)) : null;
+    const repo = name === null ? null : botRepoOf(offered, name) ?? null;
     const description = (f.description ?? "").trim().slice(0, ISSUE_FORM_BODY_CHARS);
     if (!repo || !description) return void (await call.edit({ content: "Pick an app and describe the problem. Start again with /autocraft report." }));
     const userKey = keys.hash("author", s.user), channelKey = keys.hash("channel", call.interaction.channel_id ?? "?");
@@ -419,7 +424,7 @@ export class IssueNew {
         await call.edit({ content: "Sign in with GitHub to file this issue under your account, then press File it again.", components: [{ type: 1, components: [{ type: 2, style: 5, label: "Sign in with GitHub", url: r.url }] }] });
       } else if (r.status === "filed") {
         this.#sessions.delete(sid);
-        await call.edit({ content: `Filed as ${s.shown}#${r.number}${s.attachments.length ? "\nYour screenshots are not in it; attach them on GitHub's page." : ""}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: `${s.shown}#${r.number}`.slice(0, 80), url: r.url }] }] });
+        await call.edit({ content: `Filed as ${s.shown}#${r.number}${s.attachments.length ? "\nYour screenshots are not in it; attach them on GitHub's page." : ""}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: fitText(`${s.shown}#${r.number}`, 80), url: r.url }] }] });
       } else {
         await call.edit({ content: `${plain(r.reason)}\nYou can still open it on GitHub yourself.${this.#shots(s)}${githubText}`, components: asButton ? [{ type: 1, components: [github] }] : [] });
       }
@@ -457,7 +462,7 @@ export class IssueNew {
         await recordEvent(this.#d.db, "filed", log, this.#now());
         this.#sessions.delete(sid);
         const left = (copied?.skipped ?? []).map((k) => `\n${plain(k.filename)} was left out: ${k.why}.`).join("");
-        await call.edit({ content: `Filed as ${s.shown}#${r.number}${left}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: `${s.shown}#${r.number}`.slice(0, 80), url: r.url }] }] });
+        await call.edit({ content: `Filed as ${s.shown}#${r.number}${left}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: fitText(`${s.shown}#${r.number}`, 80), url: r.url }] }] });
       } else {
         await recordEvent(this.#d.db, r.reason === JUNK_REFUSAL ? "junk" : "link", log, this.#now());
         await call.edit({ content: `${plain(r.reason)}\nYou can still open it on GitHub yourself.${this.#shots(s)}${asButton ? "" : `\n[Open on GitHub](<${url}>)`}`, components: asButton ? [{ type: 1, components: [{ type: 2, style: 5, label: "Open on GitHub", url }] }] : [] });

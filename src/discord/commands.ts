@@ -24,6 +24,7 @@ import { DISCORD_TERMS_PATH } from "../dash/server/discord-terms.ts";
 import { optIn, optOut } from "./store.ts";
 import type { ItemKey } from "./refs.ts";
 import { keyOfWritten, shownOf, shownRef, shownRepo, writtenRepo } from "../owners.ts";
+import { fitText, repoId, repoOfId } from "./repo-ids.ts";
 
 const ATTEMPTS = { n: 5, ms: 60_000 };
 const READ_LIMIT = { n: 10, ms: 60_000 };
@@ -65,7 +66,7 @@ export async function statusReply(db: Db, refs: readonly ItemKey[]): Promise<{ c
   const shown = refs.slice(0, STATUS_ITEMS);
   const statuses = await publicStatuses(db, shown);
   const found = shown.map((r) => ({ r, s: statuses.get(`${r.repo}#${r.number}`) ?? null }));
-  const buttons = found.flatMap(({ s }) => s ? [{ type: 2, style: 5, label: shownOf(s.ref).slice(0, 80), url: s.url }] : []);
+  const buttons = found.flatMap(({ s }) => s ? [{ type: 2, style: 5, label: fitText(shownOf(s.ref), 80), url: s.url }] : []);
   if (!buttons.length && shown.length <= 1) return { content: NO_ITEM, components: [] };
   const blocks = found.map(({ r, s }) => s ? formatStatus(s) : t("{ref}: no item found.", { ref: shownRef(r.repo, r.number) }));
   if (refs.length > shown.length) blocks.push(t("(+{n} more)", { n: refs.length - shown.length }));
@@ -241,7 +242,9 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
   ix.autocomplete("autocraft status", async (call) => {
     if (call.focused()?.name !== "repo") return [];
     const typed = (call.focused()?.value ?? "").toLowerCase();
-    return (await publicRepoNames(db)).map(shownRepo).filter((r) => r.toLowerCase().includes(typed)).map((r) => ({ name: r, value: r }));
+    // A choice's name and value hold 100 characters: a longer name is shortened, and its value is the repo's repoId.
+    return (await publicRepoNames(db)).map((k) => ({ k, shown: shownRepo(k) })).filter((r) => r.shown.toLowerCase().includes(typed))
+      .map((r) => ({ name: fitText(r.shown, 100), value: r.shown.length <= 100 ? r.shown : repoId(r.k) }));
   });
   ix.command("autocraft do", null, async (call) => {
     if (!call.userId) return void (await call.edit({ content: "This command needs a Discord user." }));
@@ -291,7 +294,8 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     const item = call.option("item")?.trim();
     if (!item) {
       const repo = call.option("repo")?.trim();
-      const s = await publicStats(db, repo ? keyOfWritten(repo) : undefined);
+      const key = !repo ? undefined : repo.startsWith("~") ? repoOfId(repo, await publicRepoNames(db)) ?? repo : keyOfWritten(repo);
+      const s = await publicStats(db, key);
       return void (await call.edit({ content: s ? formatStats(s) : "No public repo by that name." }));
     }
     const ref = statusRef(item);

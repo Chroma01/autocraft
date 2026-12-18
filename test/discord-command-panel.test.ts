@@ -13,7 +13,7 @@ import { attentionOf, ensureCommandPanels, installCommandPanel, renderPanel, ren
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import type { MessageBody } from "../src/discord/rest.ts";
 import { listChannelBriefs, listChannelRows, loadCommandPanels, markCommand, saveChannels } from "../src/data/discord/index.ts";
-import { expireTrips, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
+import { expireTrips, loadRepoSwitches, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
 import { openDecisions } from "../src/data/item/index.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { queryDb } from "../src/db/query-db.ts";
@@ -320,6 +320,32 @@ test("a repo whose name another owner's repo has is shown as owner/name, never b
   for (const text of [panel.content ?? "", view.content ?? "", ...select.options!.map((o) => o.label)]) assert.equal(text.includes("other+app"), false, text);
   assert.ok(panel.content?.includes("`other/app`") && panel.content.includes("`app`"), "each repo is listed by its shown name");
   assert.match(view.content ?? "", /`other\/app`/);
+});
+
+test("a repo whose owner/name is longer than Discord's limits gets ids and labels within them that act on that repo", async () => {
+  const owner = "o".repeat(39), name = "n".repeat(100), key = `${owner}+${name}`;
+  loadOwners(() => ({ rows: [{ name: "app", owner: "home" }, { name: key, owner, gh_name: name }], home: "home" }));
+  await track(key);
+  await track("app");
+  await linked("op-long", "lena", "operator");
+  const board = boardOf([{ repo: key, queue: 1 }, { repo: "app", queue: 1 }]);
+  const select = ((renderPanel(board).components as { components: { options?: { label: string; value: string }[] }[] }[])[0]!).components[0]!;
+  const view = (renderRepoView(board, key).components as { components: { custom_id: string; label: string }[] }[]).flatMap((r) => r.components);
+  for (const o of select.options!) assert.ok(o.label.length <= 100 && o.value.length <= 100, o.label);
+  for (const b of view) assert.ok(b.custom_id.length <= 100 && b.label.length <= 80, b.custom_id);
+  assert.equal(new Set(select.options!.map((o) => o.value)).size, 2, "each repo keeps its own value");
+  const edits: (string | undefined)[] = [];
+  const rest: CommandRest = { createMessage: async () => ({ id: "m1" }), editMessage: async () => {}, deleteMessage: async () => {}, pinMessage: async () => {} };
+  const fake = { ...rest, interactionCallback: async () => {}, editInteractionResponse: async (_a: string, _t: string, b: { content?: string }) => { edits.push(b.content); } };
+  const ix = new Interactions(fake as never, (l) => assert.fail(l));
+  installCommandPanel(ix, { db, keys, rest, log: () => {}, permission: WRITE });
+  const off = view.find((b) => b.label === "Turn AutoCraft off")!.custom_id;
+  ix.dispatch("INTERACTION_CREATE", { id: "long", token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
+    member: { user: { id: "op-long" }, roles: [] }, data: { custom_id: off } });
+  for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(edits[0] ?? "", /AutoCraft is off for o+\/n+\./);
+  assert.equal((await loadRepoSwitches(db, [key])).get(key)?.switches.review.on, false);
+  assert.equal((await loadRepoSwitches(db, ["app"])).get("app")?.switches.review.on, true, "the other repo is left alone");
 });
 
 test("the panel is posted once and edited in place, and removed from a channel the flag left", async () => {

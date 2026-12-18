@@ -7,6 +7,7 @@ import { trackedRepos } from "./store.ts";
 import type { Db } from "../db/index.ts";
 import { loadChannelDefaults } from "../data/discord/index.ts";
 import { shownRef } from "../owners.ts";
+import { fitText } from "./repo-ids.ts";
 
 const TITLE_CHARS = 80;
 /** Discord refuses message content over 2,000 characters; matches that don't fit are left out with their buttons. */
@@ -63,7 +64,7 @@ export async function renderMatches(db: Db, matches: Match[], question: string, 
     sections.push({
       type: 9,
       components: [{ type: 10, content: text }],
-      accessory: { type: 2, style: 5, label: shownRef(m.repo, m.number).slice(0, 80), url: m.url },
+      accessory: { type: 2, style: 5, label: fitText(shownRef(m.repo, m.number), 80), url: m.url },
     });
     shown.push(m);
   }
@@ -74,7 +75,7 @@ export async function renderMatches(db: Db, matches: Match[], question: string, 
   if (noneId) buttons.push({ type: 2, style: 2, label: "None of these, file a new one", custom_id: noneId });
   else if (repo) buttons.push({ type: 2, style: 2, label: "File a new issue", custom_id: formButtonId(repo, question) });
   const lines = shown.map((m, i) => `${i + 1}. ${sectionText(m)}`);
-  const numbered: unknown[] = shown.map((m, i) => ({ type: 2, style: 5, label: `${i + 1} · ${shownRef(m.repo, m.number)}`.slice(0, 80), url: m.url }));
+  const numbered: unknown[] = shown.map((m, i) => ({ type: 2, style: 5, label: fitText(`${i + 1} · ${shownRef(m.repo, m.number)}`, 80), url: m.url }));
   const all = [...numbered, ...buttons];
   const rows: unknown[] = [];
   for (let i = 0; i < all.length; i += ROW_BUTTONS) rows.push({ type: 1, components: all.slice(i, i + ROW_BUTTONS) });

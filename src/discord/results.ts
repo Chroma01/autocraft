@@ -51,6 +51,7 @@ import { parseResult, type ResultAsk, type ResultLine, type ResultPart } from ".
 import { followsOf, resultAad as sealAad, sendToFollow, statusAad, type Follow } from "./threads.ts";
 import { discordDetail, type DiscordDetail } from "./visibility.ts";
 import { keyOrWritten } from "../owners.ts";
+import { fitText } from "./repo-ids.ts";
 
 /** Discord allows 2000 characters per message; a result is kept under this. */
 export const RESULT_MAX = 1900;
@@ -160,7 +161,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
   return out;
 }
 
-const button = (label: string, url: string): unknown => ({ type: 2, style: 5, label: label.slice(0, 80), url });
+const button = (label: string, url: string): unknown => ({ type: 2, style: 5, label: fitText(label, 80), url });
 const rows = (buttons: unknown[]): unknown[] => {
   const out: unknown[] = [];
   for (let i = 0; i < buttons.length && out.length < 5; i += ROW_BUTTONS) out.push({ type: 1, components: buttons.slice(i, i + ROW_BUTTONS) });
