@@ -4,7 +4,7 @@ import type { DiscordAccount, DiscordFilingAdded, DiscordLinkCode, DiscordInfo, 
 import { envVar } from "../../env.ts";
 import { listLinks as loadLinks } from "../../data/access/index.ts";
 import { setting, settings, writeSetting } from "../../data/control/index.ts";
-import { listGuildRoles, loadChannelNames, loadDiscordSetup, loadMentionCounts, loadMentionsOfItems, loadRunnerRoles, markReview, markRunner, markWatched, offeredRepos, setDefaultRepo, setRunnerRoles, type MentionRow } from "../../data/discord/index.ts";
+import { listGuildRoles, loadChannelNames, loadDiscordSetup, loadMentionCounts, loadMentionsOfItems, loadRunnerRoles, markCommand, markReview, markRunner, markWatched, offeredRepos, setDefaultRepo, setRunnerRoles, type MentionRow } from "../../data/discord/index.ts";
 import { loadPromptSpend } from "../../data/inference/index.ts";
 import { loadReleaseAppNames } from "../../data/mirror/index.ts";
 import { readsUseApp } from "../../data/access/index.ts";
@@ -146,15 +146,15 @@ export async function setup(db: Db, req: Req): Promise<DiscordSetup> {
 }
 
 /**
- * Sets a channel's Watch switch (`watched`), whether it is a review channel (`review`) and whether restricted Task Runners may be
- * connected there (`runner`), each audited. `via`: the surface, recorded in the audit details when it is not the dashboard (the MCP
+ * Sets a channel's Watch switch (`watched`), whether it is a review channel (`review`), whether restricted Task Runners may be
+ * connected there (`runner`) and whether the operators' control panel is pinned there (`command`), each audited. `via`: the surface, recorded in the audit details when it is not the dashboard (the MCP
  * tool set_discord_channel).
  */
 export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Promise<DiscordSetup> {
   operator(req);
-  const { channelId: id, watched, review, runner } = body(req);
-  if (typeof id !== "string" || (watched === undefined && review === undefined && runner === undefined)) throw new HttpError(400, "channelId and watched, review or runner are required");
-  if ([watched, review, runner].some((v) => v !== undefined && typeof v !== "boolean")) throw new HttpError(400, "watched, review and runner must be true or false");
+  const { channelId: id, watched, review, runner, command } = body(req);
+  if (typeof id !== "string" || (watched === undefined && review === undefined && runner === undefined && command === undefined)) throw new HttpError(400, "channelId and watched, review, runner or command are required");
+  if ([watched, review, runner, command].some((v) => v !== undefined && typeof v !== "boolean")) throw new HttpError(400, "watched, review, runner and command must be true or false");
   const details = o.via ? { via: o.via } : undefined;
   await db.write(async () => {
     if (typeof watched === "boolean") {
@@ -170,6 +170,11 @@ export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Pr
       // A server with no runner channel left allows nobody: the restricted Task Runners connected there end.
       const runners = runner ? [] : await removeUnqualified(db);
       await audit(db, req.user.login, runner ? "discord-runner-channel" : "discord-unrunner-channel", id, runners.length ? { ...details, runners: runners.length } : details);
+    }
+    if (typeof command === "boolean") {
+      // The pinned panel goes (or comes back) on the control panel's next pass (src/discord/command-panel.ts).
+      if (!await markCommand(db, id, command)) throw new HttpError(404, "the bot has not reported that channel");
+      await audit(db, req.user.login, command ? "discord-command-channel" : "discord-uncommand-channel", id, details);
     }
   });
   return await setupOf(db);

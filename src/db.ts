@@ -800,6 +800,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "discord_user_sealed", "TEXT"],
   // A channel where `/autocraft runner connect` and `setup` are allowed (a thread counts under its parent's).
   ["discord_channels", "runner", "INTEGER NOT NULL DEFAULT 0"],
+  // A channel that carries the operators' control panel (src/discord/command-panel.ts), and that panel's message id there.
+  ["discord_channels", "command", "INTEGER NOT NULL DEFAULT 0"],
+  ["discord_channels", "command_message", "TEXT"],
+  // When a manual break (pulled from the control panel, src/data/control/trips.ts pullBreak) ends by itself; NULL: until released.
+  ["stage_trips", "expires_at", "TEXT"],
   // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
   ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // A try that ran on its starter's restricted Task Runner: its error is that runner's own text, which the self-eval does not read.
