@@ -184,6 +184,9 @@ describe("workspace relay", async () => {
     while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))) await new Promise((r) => setTimeout(r, 5));
     for (let i = 0; i < 100 && !failed; i++) await server.serve().catch(() => new Promise((r) => setTimeout(r, 5)));
     assert.ok(failed);
+    // The serve that hit the failure (maybe the server's own, started by its wake) is still rolling back, and a serve asked for
+    // meanwhile joins it and gets its failure: wait for it to end, then serve again.
+    await server.serve().catch(() => {});
     await server.serve();
     assert.equal((await relayed).text, "ran");
     await server.end();
