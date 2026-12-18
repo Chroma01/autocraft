@@ -107,7 +107,7 @@ export const STAGES: StageDef[] = [
   {
     id: "core", title: "Item work", order: 6, runStage: 6, docSection: "Item work", mode: "steps",
     description: "Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.",
-    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "merge", maxMin: 15 }, { name: "effects", maxMin: 15 }, { name: "status", maxMin: 10 }, { name: "sweep", maxMin: 15 }, { name: "estimates", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }, { name: "groom", maxMin: 30 }],
+    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "merge", maxMin: 15 }, { name: "effects", maxMin: 15 }, { name: "status", maxMin: 10 }, { name: "sweep", maxMin: 15 }, { name: "estimates", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "steer", maxMin: 15 }, { name: "workspace-try", maxMin: 160 }, { name: "groom", maxMin: 30 }],
     lanes: [{ name: "groom", steps: ["groom"], order: 7 }],
     models: [
       { model: "opus", use: "Reviews, fixes and implements in the item's workspace session", remark: "Every claim of a review needs path:line" },
