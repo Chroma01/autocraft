@@ -12,7 +12,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
 import { sqliteOnly } from "./test-db.ts";
 import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
-import { putRepos } from "./helpers/repos.ts";
+import { putRepos, TEST_OWNER } from "./helpers/repos.ts";
 
 async function scratchDb() {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "synchealth-")), "m.db"));
@@ -49,8 +49,8 @@ test("a repo that no longer resolves is skipped and recorded; failures and recov
   assert.match(check!.text, /storytold\/a no longer resolves on GitHub \(moved to elsewhere\/a-9\)/);
 });
 
-const issue = (repo: string, number: number, updatedAt: string) => ({
-  __typename: "Issue", repository: { name: repo }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
+const issue = (repo: string, number: number, updatedAt: string, owner = TEST_OWNER) => ({
+  __typename: "Issue", repository: { name: repo, owner: { login: owner } }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
   authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt, closedAt: null, state: "OPEN",
   labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
 });
@@ -93,7 +93,7 @@ async function recoveryScenarios(): Promise<void> {
     async query(query: string, v: Record<string, unknown>) {
       if (query.includes("search(")) return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
       const open = (v.states as string[]).includes("OPEN");
-      return { repository: { issues: conn(open ? [issue("c", 1, "2026-11-02T08:30:00Z")] : []), pullRequests: conn([]) } };
+      return { repository: { issues: conn(open ? [issue("c", 1, "2026-11-02T08:30:00Z", "other")] : []), pullRequests: conn([]) } };
     },
   };
   await runSync(db2, c2, o, new Date("2026-11-02T10:05:00Z"));

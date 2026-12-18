@@ -33,7 +33,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import { commentLines } from "../github/comment-lines.ts";
 import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
-import { ownedBy } from "../owners.ts";
+import { keyOfWritten, ownedBy, sameRepo } from "../owners.ts";
 import { loadFacts, loadFactsMany } from "../item/facts.ts";
 import { MISSING_READ_WAIT_MS, readMissing } from "../github/read-after.ts";
 import { taskRoute } from "../item/next.ts";
@@ -396,7 +396,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "close":
         out.push({
           word: "close",
-          ...(x.reason ? { reason: x.reason.as === "duplicate" ? { as: "duplicate" as const, of: { repo: x.reason.of.repo?.split("/").pop() ?? o.repo, number: x.reason.of.number } } : { as: x.reason.as } } : {}),
+          ...(x.reason ? { reason: x.reason.as === "duplicate" ? { as: "duplicate" as const, of: { repo: x.reason.of.repo ? keyOfWritten(x.reason.of.repo) : o.repo, number: x.reason.of.number } } : { as: x.reason.as } } : {}),
           ...(x.comment ? { comment: x.comment } : {}),
         });
         break;
@@ -530,7 +530,7 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   const noRunner = out?.noRunner === true;
   if (!reading) return noRunner ? { kind: "ambiguous", understood: "", rest: req.text, reply: noReaderLine() } : fallback;
   const record = readRecordOf(reading);
-  if (readingRuns(reading, read)) return { kind: "commands", commands: planCommands(reading.plan, { repo }), items: [], reader: record.reader, score: reading.score, read: record };
+  if (readingRuns(reading, read)) return { kind: "commands", commands: planCommands(reading.plan, { repo, key: keyOfWritten }), items: [], reader: record.reader, score: reading.score, read: record };
   const proposed = reading.command;
   // A plan that leaves a long message's words out would run the bare command: it says so and proposes nothing.
   if (dropsWords(reading.plan, req.text)) {
@@ -545,13 +545,13 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now. Its
   // `after` is resolved and checked for that item now, as a typed one is before it is stored; one refused proposes nothing, and
   // the reply says why instead of asking for the command.
-  const planned = planCommands(reading.plan, { repo });
+  const planned = planCommands(reading.plan, { repo, key: keyOfWritten });
   const after = targets.length === 1 && planned.some((c) => c.word === "after")
     ? await checkAfter(db, s, o, targets[0]!, planned, req.actor.login, o.now?.() ?? new Date().toISOString())
     : { commands: planned };
   if ("line" in after) return { kind: "ambiguous", understood: proposed, rest: req.text, reply: t("I read this as `{command}`. Nothing runs. {why}", { command: proposed, why: after.line }), read: record };
   const commands = after.commands;
-  const valid = validatePlan(reading.plan, { message: req.text, items: ctx.choice, named: [...read.own, ...refsIn(req.text, repo)], repo }) === null;
+  const valid = validatePlan(reading.plan, { message: req.text, items: ctx.choice, named: [...read.own, ...refsIn(req.text, repo)], repo, sameRepo }) === null;
   if (reading.plan.kind === "answer-yes") return { kind: "ambiguous", understood: proposed, rest: req.text, reply, yes: true, read: record };
   if (targets.length !== 1 || reading.fit !== "own" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply, read: record };
   const yesReply = noRunner
@@ -584,7 +584,7 @@ async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOpti
   if (plain.kind === "answer") return { kind: "commands", commands: [{ word: "answer", instructions: plain.instructions }], items: [], reader: "parser" };
   if (plain.kind === "parsed") {
     const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
-    const items = plain.items.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
+    const items = plain.items.map((i) => ({ repo: keyOfWritten(i.repo), number: i.number }));
     return { kind: "commands", commands: commandsOf(plain.parsed, { repo: repo ?? "", parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items, reader: "parser" };
   }
   // An option of the open question named by its label ("Try again") runs that option's commands, which no model needs to read.
@@ -689,7 +689,8 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
   const seen: { key: ItemKey; out: ItemResult | null }[] = [];
   for (const w of written) {
     const repo = trackedRepo(tracked, w.repo);
-    const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
+    // A refused ref keeps its written owner: another owner's `x#5` is not the tracked `x#5` a later ref may name.
+    const key = { repo: repo ?? w.repo, number: w.number };
     if (seen.some((x) => sameItem(x.key, key))) continue;
     if (!repo) { seen.push({ key, out: { item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) } }); continue; }
     // A review-only or trusted user's request was checked by its surface: who may ask for it there is the surface's rule, not write access.

@@ -31,10 +31,11 @@ import { setHomeOwner } from "../src/repos.ts";
 import { itemText, textHash } from "../src/embed/text.ts";
 import { inputHash } from "../src/runner/classify.ts";
 import { SCRATCH } from "./scratch.ts";
+import { TEST_OWNER } from "./helpers/repos.ts";
 import { saveSyncState, loadSyncState, queueSyncRequests } from "../src/data/mirror/index.ts";
 
 const node = (repo: string, number: number, state = "OPEN", updatedAt = "2026-11-02T10:00:00Z") => ({
-  __typename: "Issue", repository: { name: repo }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
+  __typename: "Issue", repository: { name: repo, owner: { login: TEST_OWNER } }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
   authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt, closedAt: null, state,
   labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null,
   comments: { nodes: [] },

@@ -135,6 +135,32 @@ export function ownerOf(repo: string): string {
 /** Whether `repo` is known and `owner` (any case) owns it. */
 export const ownedBy = (repo: string, owner: string): boolean => knownOwner(repo)?.toLowerCase() === owner.toLowerCase();
 
+/** The owner a repo ref names: the written owner of `owner/name`; for a bare name, its known owner, else the home owner. */
+export function refOwner(ref: string): string | null {
+  const i = ref.indexOf("/");
+  return i >= 0 ? ref.slice(0, i) : knownOwner(ref) ?? homeOwner();
+}
+
+/** Whether two repo refs (`owner/name`, or a bare name) name the same repo: the same name, and the same owner when both have one (refOwner). Any case. */
+export function sameRepo(a: string, b: string): boolean {
+  const name = (s: string): string => s.slice(s.indexOf("/") + 1).toLowerCase();
+  if (name(a) !== name(b)) return false;
+  const oa = refOwner(a);
+  const ob = refOwner(b);
+  return oa === null || ob === null || oa.toLowerCase() === ob.toLowerCase();
+}
+
+/**
+ * The repo key a written `owner/name` or bare name stands for: the bare name when no owner is written or the owner owns the known repo
+ * of that name; otherwise the ref as written, which no repo key equals, so another owner's same-name repo is never taken for it.
+ */
+export function keyOfWritten(ref: string): string {
+  const i = ref.indexOf("/");
+  if (i < 0) return ref;
+  const name = ref.slice(i + 1);
+  return ownedBy(name, ref.slice(0, i)) ? name : ref;
+}
+
 /** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
 export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
   const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());

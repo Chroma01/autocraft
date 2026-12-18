@@ -241,10 +241,10 @@ function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPi
   return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && (m.owner === null || ownedBy(p.upstream, m.owner)) && p.commit.startsWith(m.commit)) : [];
 }
 
-/** The links among `linked` to the pull request a target as written names. */
+/** The links among `linked` to the pull request a target as written names: by the repo's name and, when written, its owner. */
 function linkedNamed(linked: readonly Linked[], target: string): Linked[] {
   const ref = parsePrRef(target);
-  return ref ? linked.filter((l) => l.item.repo.toLowerCase() === ref.name.toLowerCase() && l.item.number === ref.number) : [];
+  return ref ? linked.filter((l) => l.item.repo.toLowerCase() === ref.name.toLowerCase() && l.item.number === ref.number && (ref.owner === null || ownedBy(l.item.repo, ref.owner))) : [];
 }
 
 /** An autorepin target's upstream in a tracked repo and its `via` branch, for the task's trigger; none for `off` or another repo. */

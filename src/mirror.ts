@@ -515,10 +515,10 @@ async function listRepos(client: Querier, login: string): Promise<Node[]> {
   }
 }
 
-/** False for a node of a repo with the tracked name but another owner (names are unique across tracked repos). */
+/** Whether the tracked repo's owner owns the node's repo: false for another owner's repo of the tracked name, and for a node with no owner. */
 const ownedBy = (n: Node, name: string): boolean => {
   const login = n.repository?.owner?.login;
-  return !login || login.toLowerCase() === ownerOf(name).toLowerCase();
+  return !!login && login.toLowerCase() === ownerOf(name).toLowerCase();
 };
 
 const iso = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
