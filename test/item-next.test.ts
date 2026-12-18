@@ -430,7 +430,10 @@ describe("next() on a pull request", () => {
     const kept = ask(whole);
     assert.deepEqual(kept.recommendation, whole);
     assert.equal(kept.text, "Fix part 1 and 2, then merge.");
-    assert.deepEqual(ask(whole, [...parts, part(6, true, { taskId: 30 })]).recommendation, whole);
+    // A blocking part an older review listed is added too: a yes covers every open blocker, not only the recommendation's review's.
+    const older = ask(whole, [...parts, part(6, true, { taskId: 30 })]);
+    assert.deepEqual(fixed(older), [3, 4, 6], "every open blocker is fixed by the yes, whichever review listed it");
+    assert.match(older.text, /6/);
     // A drop beside the merge, by number or by title words, and a written-out fix: the blocking findings are fixed before the merge.
     const only = [part(2, false), part(3, true), part(4, true)];
     const mergeLast = (a: ReturnType<typeof ask>) => a.recommendation.at(-1)?.word === "merge";

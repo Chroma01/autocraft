@@ -103,8 +103,13 @@ export type DroppedWork = { by: string; words: string; why: string; at: string; 
 /**
  * A numbered finding or change. `planned`: to be made before the item goes on (a blocking finding of an approved item, a
  * finding the full review of an approved item recommends fixing, a person's `fix <n>`, or a yes to a recommendation that names
- * it). `listed`: found, not planned; on an approved item it is filed as a follow-up issue at the merge and never holds it.
- * `dropped`: a person dropped it. `fixed`: a push made it.
+ * it). `listed`: found, not planned. On an item approved for merge the listed parts are the non-blocking follow-ups: each is
+ * filed as a follow-up issue at the merge and never holds it. A blocking part of such an item is planned, at the approval or when
+ * a review finds it (src/item/reduce.ts planBlockersAtApproval, addFindings), so it holds the merge until it is made, dropped, or
+ * decided. Four kinds of blocker stay listed, each on purpose: a placement part (filed upstream), one whose fix failed twice
+ * (checkFailed 2), one a person accepted or a fresh check is deciding (accepted, verify), and, on the automatic rule's approval,
+ * a part with a stop, which a person answers (Part.stop). Before an approval a blocking part is listed. `dropped`: a person
+ * dropped it. `fixed`: a push made it.
  */
 export type PartState = "planned" | "listed" | "dropped" | "fixed";
 export type Part = {
@@ -123,8 +128,21 @@ export type Part = {
    * stops it, and next() asks before the merge (Cause rule `regression`) while the part is neither fixed, dropped nor accepted.
    */
   stop?: StopClass;
-  /** A person merged it as is in answer to the question its stop asked: it no longer stops the merge, and is filed at the merge. */
-  accepted?: { login: string; at: string };
+  /**
+   * A person merged it as is in answer to the question its stop asked: it no longer stops the merge, and is filed at the merge.
+   * `reason`: the written reason that merge gave, when the fresh check of the part confirmed it (Part.verify).
+   */
+  accepted?: { login: string; at: string; reason?: string };
+  /**
+   * A classed blocker (regression, security or data loss) a person asked to merge as is (`want` accept) or to drop (`want` drop):
+   * until a fresh review of the current head has read it, the part stays as it is and holds the merge. That review (a final review
+   * whose trigger lists the part, TaskTrigger.verify) confirms it when it finds the same defect (`verdict` confirmed: the merge waits
+   * for a person with write access to override it with a written reason on the pull request), or finds none (the part is dropped
+   * with its reason, `droppedWhy`). `head` is the head the check reads: the one the question was answered at, then the one it ran at.
+   */
+  verify?: { want: "drop" | "accept"; head: string; by: string; at: string; verdict?: "confirmed"; /** The check read the head but could not clear the part: it is held like a confirmed one, and not checked again at this head. */ unclear?: true };
+  /** Why a part was dropped, when a fresh check found no such defect (Part.verify): the drop's record, beside droppedBy and droppedAt. */
+  droppedWhy?: string;
   /** Where the finding points (the review's file and line claim). */
   file?: string;
   line?: number;
@@ -554,7 +572,7 @@ export type Cause =
    * `regression`: a review (`taskId`) of a PR a person approved found a regression (Part.stop) that is neither fixed, dropped nor
    * accepted; a person's answer that merges as is accepts those parts (Part.accepted), which ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "regression" | "dropped-work" | TakeoverRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
