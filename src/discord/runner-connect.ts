@@ -16,6 +16,7 @@ import type { Db } from "../db/index.ts";
 import { loadRunnerChannels, loadRunnerRoles } from "../data/discord/index.ts";
 import type { RestrictedHeld } from "../data/access/index.ts";
 import { connectRestricted, removeRestricted, removeUnqualified } from "../remote/restricted.ts";
+import { revokeAnyToken } from "../dash/mcp/tokens.ts";
 import { listRestrictedMembers, setRestrictedRoles } from "../data/access/index.ts";
 import { exclusive } from "../async-seq.ts";
 import { ROUTES } from "../remote/protocol.ts";
@@ -123,15 +124,21 @@ export function installRunnerCommands(ix: Interactions, d: RunnerConnectDeps): v
     const r = await connectRestricted(db, q.login, q.userHash, q.held, undefined, (d.now ?? Date.now)());
     if (r === "taken") return void (await call.edit({ content: t("You already have a Task Runner connected. Remove it first with /autocraft runner remove.") }));
     if (r === "unqualified") return void (await call.edit({ content: t("This server no longer allows connecting a Task Runner.") }));
-    await audit(db, q.login, "discord-runner-connect", q.login, { token: r.id, user: q.userHash, channel: call.interaction.channel_id ?? null });
     const base = baseOf(d.baseUrl);
-    await call.edit({ content: [
-      t("Your Task Runner is connected: it reviews the pull requests and issues you post in a review channel, and nothing else. Run this on its computer (use `node \"<path>/autocraft.mjs\"` for `autocraft` if it is not on your PATH), and paste the credential below when it waits for input. The credential is shown only this once:"),
-      `\`\`\`\nautocraft login ${base ?? "<AutoCraft address>"} --stdin --runner\n\`\`\``,
-      `\`\`\`\n${r.token}\n\`\`\``,
-      t("Whoever holds it posts reviews as you: do not share it. If it is lost, /autocraft runner remove and connect again."),
-      base ? t("To have its reviews posted as you, authorize AutoCraft: {url}", { url: `${base}${AUTHORIZE_PATH}` }) : t("To have its reviews posted as you, authorize AutoCraft on its /verify/runner page."),
-    ].join("\n") });
+    // The credential is shown only in this reply: when its audit or the reply fails, it is revoked again, so a retry is not "taken".
+    try {
+      await audit(db, q.login, "discord-runner-connect", q.login, { token: r.id, user: q.userHash, channel: call.interaction.channel_id ?? null });
+      await call.edit({ content: [
+        t("Your Task Runner is connected: it reviews the pull requests and issues you post in a review channel, and nothing else. Run this on its computer (use `node \"<path>/autocraft.mjs\"` for `autocraft` if it is not on your PATH), and paste the credential below when it waits for input. The credential is shown only this once:"),
+        `\`\`\`\nautocraft login ${base ?? "<AutoCraft address>"} --stdin --runner\n\`\`\``,
+        `\`\`\`\n${r.token}\n\`\`\``,
+        t("Whoever holds it posts reviews as you: do not share it. If it is lost, /autocraft runner remove and connect again."),
+        base ? t("To have its reviews posted as you, authorize AutoCraft: {url}", { url: `${base}${AUTHORIZE_PATH}` }) : t("To have its reviews posted as you, authorize AutoCraft on its /verify/runner page."),
+      ].join("\n") });
+    } catch (e) {
+      await revokeAnyToken(db, r.id).catch(() => {});
+      throw e;
+    }
   });
   ix.command("autocraft runner remove", null, async (call) => {
     if (!call.userId) return void (await call.edit({ content: t("This command needs a Discord user.") }));

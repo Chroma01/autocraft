@@ -35,12 +35,18 @@ class FakeRest implements DiscordRest {
   async editMessage() {}
   async deleteMessage() {}
   async interactionCallback(_i: string, _t: string, type: number, data?: { content?: string; ephemeral?: boolean }) { this.callbacks.push({ type, content: data?.content, ephemeral: data?.ephemeral }); }
-  async editInteractionResponse(_a: string, _t: string, body: EditBody) { this.edits.push(body); }
+  /** The next edit fails, as a Discord error would; the edit after it (the failure line) goes through. */
+  failNext = false;
+  async editInteractionResponse(_a: string, _t: string, body: EditBody) {
+    if (this.failNext) { this.failNext = false; throw new Error("discord is down"); }
+    this.edits.push(body);
+  }
   async overwriteGuildCommands(_a: string, _g: string, _c: CommandDef[]) {}
 }
 
 const rest = new FakeRest();
-const ix = new Interactions(rest, (l) => assert.fail(l));
+let failures: string[] | null = null;
+const ix = new Interactions(rest, (l) => failures ? void failures.push(l) : assert.fail(l));
 // Code entries are limited per user per minute: each test starts a minute after the last.
 let clock = Date.now();
 installRunnerCommands(ix, { db, keys, baseUrl: "https://autocraft.example", now: () => clock });
@@ -147,6 +153,23 @@ test("a qualifying member gets the steps and, privately, a credential of one res
   assert.deepEqual(await restricted(), []);
   assert.equal(await loadToken(db, credential), null);
   assert.match(await runner("remove", "u1"), /no Task Runner/);
+});
+
+test("a connect whose reply fails revokes the credential it made, so connecting again works", async () => {
+  failures = [];
+  rest.failNext = true;
+  try {
+    const reply = await runner("connect", "u1", { roles: [SENIOR] });
+    assert.equal(credentialOf(reply), null, "the credential was never shown");
+  } finally {
+    rest.failNext = false;
+  }
+  assert.ok(failures.length > 0, "the failure is logged");
+  failures = null;
+  assert.deepEqual(await restricted(), []);
+  const credential = await connect();
+  assert.equal((await loadToken(db, credential))?.kind, "restricted");
+  assert.match(await runner("remove", "u1"), /^Removed/);
 });
 
 test("an expired restricted runner makes room for a new one", async () => {

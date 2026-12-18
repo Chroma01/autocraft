@@ -385,6 +385,17 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return req.socket.remoteAddress ?? "?";
   }
 
+  // Expired sessions and tokens, the Cloudflare service-token sweep and the vault's revocations, at most once an hour. A request
+  // runs it, and so does the maintenance pass below, so a server that only answers health probes still sweeps every hour.
+  async function hourly(): Promise<void> {
+    if (Date.now() - lastPrune <= 3_600_000) return;
+    lastPrune = Date.now();
+    await pruneExpired(db);
+    for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
+    apart(() => void runServiceTokenSweep(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
+    apart(() => void vault.sweepRevocations().catch(() => {}));
+  }
+
   // Ended remote calls, finished check relays and the status of deleted tokens, once a minute; a busy database skips a round.
   // The same pass withdraws queued calls no Task Runner has been able to take for a while and marks repos without one (takers.ts).
   // A task no runner takes is a runner wait, shown in the item's state line (src/item/view.ts); a runner whose status goes
@@ -401,6 +412,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     } catch (e) {
       if (!isBusy(e)) console.log(`remote maintenance failed: ${(e as Error).message}`);
     }
+    await hourly().catch((e: unknown) => { if (!isBusy(e)) console.log(`hourly pruning failed: ${(e as Error).message}`); });
   });
   const maintenance = setInterval(() => void maintain.skip(), scaled(60_000));
   maintenance.unref();
@@ -770,13 +782,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (await serveHealth(req, res, async () => await dbReady(db)) || await serveChecks(req, res, db, Date.now(), 5_000, staffCaller)) return;
     const nonce = randomToken(16);
     try {
-      if (Date.now() - lastPrune > 3_600_000) {
-        lastPrune = Date.now();
-        await pruneExpired(db);
-        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
-        apart(() => void runServiceTokenSweep(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
-        apart(() => void vault.sweepRevocations().catch(() => {}));
-      }
+      await hourly();
       // Dev auth lets anyone who reaches the port sign in as any login, so
       // a request that came through a proxy or under a public name is refused.
       if (config.devAuth && (req.headers["x-forwarded-for"] !== undefined || !isLoopbackHost(req.headers.host))) {
