@@ -54,6 +54,7 @@ import type {
   SimilarHit,
   TrackedRepo,
   RepoSwitch,
+  SwitchName,
   User,
   WhitelistRule,
   Job,
@@ -142,7 +143,7 @@ export interface Api {
   };
   repoSwitch: {
     get(repo: RepoName): Promise<RepoSwitch>;
-    set(repo: RepoName, on: boolean): Promise<RepoSwitch>;
+    set(repo: RepoName, name: SwitchName, on: boolean): Promise<RepoSwitch>;
   };
   /** Operators and maintainers read a repo's settings; the writes answer with the repo they changed, track and untrack with every repo. */
   repoAdmin: {
@@ -150,8 +151,6 @@ export interface Api {
     track(name: RepoName): Promise<TrackedRepo[]>;
     untrack(name: RepoName): Promise<TrackedRepo[]>;
     setOptionalCheck(name: RepoName, check: string, on: boolean): Promise<TrackedRepo>;
-    /** Approves Fix red main for the repo, or revokes it (TrackedRepo.mainFixing). */
-    approveMainFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
     /** Switches one build feature for this repo. */
     setBuildFeature(name: RepoName, feature: BuildFeatureName, on: boolean): Promise<TrackedRepo>;
     /** The repo's trusted users: GitHub users who may send only review, investigate and fix-up from comments. Whoever runs the repo. */

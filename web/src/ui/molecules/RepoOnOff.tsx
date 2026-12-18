@@ -5,8 +5,8 @@ import { Badge } from "../atoms/Badge";
 import { Switch } from "../atoms/Switch";
 import { cn } from "../cn";
 
-/** A repo's switch for automatic work with its state word; whoever may not flip it sees the state as a badge. `label`: the switch's name, the repo by default. */
-export function RepoOnOff({ repo, on, mayFlip, onFlip, label, className }: { repo: string; on: boolean; mayFlip: boolean; onFlip: (on: boolean) => void; label?: string; className?: string }) {
+/** One of a repo's switches with its state word; whoever may not flip it sees the state as a badge. `label`: the switch's accessible name, the repo by default. */
+export function RepoOnOff({ repo, on, mayFlip, onFlip, label, disabled, className }: { repo: string; on: boolean; mayFlip: boolean; onFlip: (on: boolean) => void; label?: string; disabled?: boolean; className?: string }) {
   const [said, setSaid] = useState("");
   const word = on ? t("On") : t("Off");
   if (!mayFlip) return <Badge tone={on ? "ok" : "neutral"} className={className}>{word}</Badge>;
@@ -16,8 +16,10 @@ export function RepoOnOff({ repo, on, mayFlip, onFlip, label, className }: { rep
       <Switch
         on={on}
         label={label ?? repo}
+        disabled={disabled}
         onChange={(next) => {
-          setSaid(next ? t("Automatic work on {repo} is on", { repo }) : t("Automatic work on {repo} is off", { repo }));
+          const name = label ?? repo;
+          setSaid(next ? t("{name} is on", { name }) : t("{name} is off", { name }));
           onFlip(next);
         }}
       />
