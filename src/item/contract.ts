@@ -54,6 +54,12 @@ export type By = {
 export const AUTO_RULE = "automatic merge rule";
 
 /**
+ * The key of a PR's `auto-review` event: one per PR, so its automatic review is decided once (an event key is applied once and kept
+ * in item_events), whatever restarts, re-syncs or later ready marks follow.
+ */
+export const AUTO_REVIEW_KEY = "auto-review";
+
+/**
  * A repo's trusted user (src/data/access/trusted.ts) as the actor of their request: their GitHub login and " (trusted)", with their
  * GitHub id in By.githubId. It has a space, so it is no AutoCraft login: no Task Runner, role or inbox is ever theirs.
  */
@@ -1638,6 +1644,11 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | ProposalEvent
   | WithdrawEvent
   | { kind: "auto-eligible" }
+  /**
+   * The repo's automatic review of a PR nobody started, decided once per PR when it became ready for review (src/item/auto-review.ts):
+   * taken up as goal review by the automatic rule's actor, or `skipped` for its author, which the item's history shows.
+   */
+  | { kind: "auto-review"; skipped?: "author" }
   /**
    * The dependency links of `from` (this item, or one linked to it) changed, or `from` started, stopped or parked work that
    * waits on its links: what the item waits on, what waits on it and a cycle through it are read again.

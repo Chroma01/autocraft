@@ -11,6 +11,7 @@
 // item whose state or close reason changed sends it to the items that hold their work behind it (tellDependants), here and in
 // `emitLocal`. That link work runs once the write committed (relinkAfterMirror), after the write's events are applied: it reads
 // every open item and writes items outside the write's own.
+// A PR opened ready for review or marked ready gets its automatic review decided after the write (emitAutoReviewSoon).
 // The local writes after a GitHub write and the reconcile's gone items send theirs the same way (`emitLocal`). Nothing is
 // sent while core_v2 is off. `mirrorBefore` and `emitLocal` then read only the switch; `coreView`, called for every sync
 // write, still reads the core's rows and the pushes in one wave with it. Each event carries a key that names the change, so a
@@ -117,7 +118,11 @@ export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core
  * the events were applied; a request a stopped process left is found by the relinks chore (drainRelinkRequests).
  */
 async function hand(db: Db, c: { events: ItemEvent[]; links: LinkChanges; at: string }, send: (events: ItemEvent[]) => Promise<void>): Promise<void> {
-  if (c.events.length) await send(c.events);
+  if (c.events.length) {
+    await send(c.events);
+    // A PR that became ready for review gets its automatic review decided once these events are applied (src/item/auto-review.ts).
+    (await import("./item/auto-review.ts")).emitAutoReviewSoon(db, c.events);
+  }
   const links = await import("./deps/links.ts");
   if (links.noLinkChanges(c.links)) return;
   const ids = await addRelinkRequests(db, links.relinkRows(c.links, c.at));

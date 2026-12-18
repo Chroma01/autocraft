@@ -380,6 +380,19 @@ A maintainer can direct it with `do <instructions>` or take the branch over by h
 2. A post-merge review runs only when the merge landed more than the head the pre-merge review covered (a conflict resolution made on AutoCraft's side, or AutoCraft's CI fix of the merge car), and reads only that difference; a merge of exactly the reviewed head gets none. A PR merged without such a cover (by hand, before the pre-merge review ended) gets it as before: when AutoCraft changed the code after the approval, or the automatic rule approved it. Its findings become follow-up issues, and none pauses the repo's merges. A blocking finding with a class (regression, off-purpose, security, data loss) starts a fix automatically, on the original approver's Task Runner, which goes up as an ordinary pull request through the normal review and merge; a blocking finding with no class is filed only. A security or data-loss follow-up issue and its pull request name the class and link the merged pull request. The setting `postmerge_followup_implement` switches the automatic fixes off, and `postmerge_followup_implement_max` (default 3) caps them per merged item.
 3. The item is merged from the moment GitHub says so. Post-merge work never changes that.
 
+### The automatic review
+
+With its repo's Review switch On, AutoCraft reviews a pull request nobody started once, on its own, when the PR becomes ready for review: opened as a non-draft PR, or a draft marked ready for review, while the switch is On. Turning Review On does not review the PRs already open; a PR among them gets its review when it is next marked ready.
+
+- Its author must be a writer on the repo (write, maintain or admin; the cached permission, read from GitHub when none is cached), a trusted user of the repo (by GitHub user id), or a listed contributor (whitelisted, or allowed by an operator; see Contributors). Any other PR gets none, and its history says so: "Automatic review: author not a writer, trusted user or listed contributor".
+- Drafts (until marked ready), quiet security PRs, AutoCraft's own PRs, bots' PRs, closed PRs, PRs a review of AutoCraft's own has read and PRs a person started get none.
+- The decision is the PR's `auto-review` event, kept once per PR, so a restart, a re-sync or a second ready mark never brings a second automatic review.
+- The review is goal review started by "automatic merge rule", so the switches gate it as automatic work, and it runs on the shared and opted-in Task Runners, never on a person's own. It ends at its recommendation, a question to the maintainers; with Fix Off it promises no fix and nothing is pushed. It waits while no opted-in runner can take it.
+- With Merge On, a PR the automatic merge rule takes is the rule's: its own review covers it, and the automatic review waits for the PR's classification to settle first. A PR whose head has content a person looks at, which the rule never takes, gets the automatic review.
+- Later pushes get no automatic review. The first push after it ends releases the PR, which is nobody's again; a maintainer, an operator or a trusted user sends `review` for another. The review's post says so in a line before its recommendation: "Later pushes are reviewed when a maintainer comments `@<name> review`."
+
+The sync that saw the PR become ready decides at once; the sweep and new classifications decide again for PRs still waiting for a runner, a classification or a permission read.
+
 ### The automatic merge rule
 
 A PR nobody started gets goal merge, approved by "automatic merge rule", when its repo's Review and Merge switches are On, the global switch is On, a Task Runner has opted in for the repo, and all of these hold at its head:
@@ -629,6 +642,7 @@ Each write of automatic work (on items nobody started) needs the repo's switch o
 | Action | By | Condition |
 |---|---|---|
 | Type, flag and priority labels | Label | Repo On, or the item started by a person |
+| Review a pull request nobody started, once | Item work (`auto-review`) | Review On when the PR became ready for review; its author a writer, trusted user or listed contributor (see The automatic review) |
 | Push a fix, CI fix, conflict resolution or base update | A task, through the gate | The item's goal was set by a person or the automatic rule; the head is accepted |
 | Approve a contributor's held CI runs | Item work (effect) | A person started or approved the item, at an accepted head |
 | Rerun failed jobs | Item work (effect) | Red CI with a transient signature, up to two reruns at a head; an `AutoCraft CI` check that ended without a verdict, also after each backoff past those two |
@@ -699,9 +713,9 @@ The pipeline starts **Off**. An operator switches it on the Pipeline page or wit
 
 | Switch | On, AutoCraft on its own | Off |
 |---|---|---|
-| Review | Triages new issues and pull requests (labels, follow-ups, status comments), runs their builds, and reviews the pull requests the automatic merge rule took up | AutoCraft does nothing on its own in the repo; Fix and Merge go Off with it |
+| Review | Triages new issues and pull requests (labels, follow-ups, status comments), runs their builds, reviews each eligible pull request once when it becomes ready for review (see The automatic review), and reviews the pull requests the automatic merge rule took up | AutoCraft does nothing on its own in the repo; Fix and Merge go Off with it |
 | Fix | Pushes fix-ups, CI fixes, conflict updates, review takeovers, plans and implementations on the work it does on its own | Findings are posted as suggestions, the review's recommendation promises no fix, nothing pushes on its own, and no plan is written on its own |
-| Merge | The automatic merge rule takes eligible pull requests nobody started, which AutoCraft reviews and takes to the merge queue | The rule takes nothing, so no pull request nobody started is reviewed |
+| Merge | The automatic merge rule takes eligible pull requests nobody started, which AutoCraft reviews and takes to the merge queue | The rule takes nothing; pull requests nobody started get only the automatic review |
 | Fix red main | Acts on a red default branch (see Fix red main is an ordinary PR) | No main fix runs on its own |
 
 Fix and Merge count only while Review is On, and cannot be switched On while it is Off. A switch turned Off also stops the automatic work already under way: with Merge (or Review) Off, an automatic merge already in the merge queue does not land; with Fix Off, a running automatic fix, CI fix, conflict update or takeover does not push. With Fix Off and Merge On, a pull request whose review leaves nothing to fix merges. One whose review planned parts to fix is handed to people: the findings stay posted as suggestions, and the item asks the maintainers whether to ask the author (recommended), fix the parts as their own command and merge, or close it. The question ends when a person answers, when Fix goes On (AutoCraft then fixes as usual), or when no part is planned any more. Fix red main needs only its own approval, whatever the other three say. Review, Fix and Merge flips are audited as `repo-pipeline` with `{ switch, on }`; switching Review Off records a row for each switch it turned Off. Fix red main flips are audited as `mainfix-approve` and `mainfix-revoke`. Work a person started, approved or commanded runs with every switch Off, with all its GitHub writes, under that person's write access: items with a goal a person set, merge approvals, commands on GitHub, Discord, the dashboard and MCP, and a maintainer's `do` and `ask` tasks. With Review Off, an item nobody started waits with "a maintainer to start it, or automatic work to be switched on for the repo". What runs on whose Task Runner stays each maintainer's settings. The global pipeline switch stays above all four.

@@ -51,7 +51,7 @@ flowchart TD
 - The dashboard needs GitHub sign-in. A `maintainer` starts, answers, approves and holds any item, and flips the switches, of the repos they have GitHub write access to. An `operator` does so everywhere and keeps the instance's settings: access, the global switch and limits, prompts, build environments and the GitHub identity. A `viewer` reads.
 - Contributors' own agents reach AutoCraft through an MCP server on the dashboard (`POST /mcp`) with a personal token. They act as their user, with that user's role and repo access, and send the same commands the user can send on GitHub or the dashboard.
 - Each repo has four switches for automatic work, all Off when it is first tracked. With all four Off, AutoCraft runs only what people start, approve or command there, with all its GitHub writes.
-  - **Review**: triages and reviews the items nobody started. Off, those items get no triage beyond the sync, and Fix and Merge go Off too.
+  - **Review**: triages the items nobody started, and reviews a pull request nobody started once, when it becomes ready for review, if its author is a writer on the repo, a trusted user or a listed contributor. Later pushes are reviewed when someone sends `review`. Off, those items get no triage beyond the sync, and Fix and Merge go Off too.
   - **Fix**: pushes fix-ups, CI fixes and conflict updates on the work AutoCraft does on its own. Off, its findings are posted as suggestions only. Needs Review On.
   - **Merge**: the automatic merge rule takes eligible pull requests nobody started to the merge queue. Needs Review On.
   - **Fix red main**: reruns flaky jobs on a red default branch and opens a fix pull request or an issue, whatever the other three say.

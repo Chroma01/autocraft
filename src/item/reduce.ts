@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -571,6 +571,12 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
       // A carry is for the head GitHub refused the push at: at a new head the work goes on here, and is carried again if refused.
       if (row.carry && row.carry.head !== event.head) row.carry = null;
+      if (!event.own && autoReviewed(row, f)) {
+        // The automatic review is once per PR: commits after it get none of AutoCraft's own, and its recommendation was about the
+        // code before them. The PR is nobody's again; a person's `review` reviews it.
+        Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, parked: null, answers: null });
+        it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)} after AutoCraft's automatic review: later pushes are reviewed when a person asks`;
+      }
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
         // Answers given about the code before it carry no further: the new commits are not what they answered.
@@ -696,6 +702,17 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
         // Automatic work ranks below a person's; a weight a person gave before stays, even one equal to the person default.
+        if (row.weightAuto || (row.weight === WEIGHT_DEFAULT && !row.weightGiven)) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
+      }
+      break;
+    }
+    case "auto-review": {
+      // The repo's automatic review of a PR nobody started (src/item/auto-review.ts): goal review at the head it was taken up at,
+      // started by the automatic rule's actor, so the switches gate it as automatic work and it ends at its recommendation. Taken up
+      // only while some runner opted in for the repo can review it now, as the rule's work is; a skip only marks the PR decided.
+      const head = headOf(f);
+      if (!event.skipped && row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null && row.started === null && row.approved === null) {
+        Object.assign(row, { goal: "review", fullReview: false, started: { login: AUTO_RULE, at: event.at, via: "auto" as const }, approved: null, acceptedHead: head });
         if (row.weightAuto || (row.weight === WEIGHT_DEFAULT && !row.weightGiven)) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
       }
       break;
@@ -1993,10 +2010,20 @@ function dropWhyOf(event: ItemEvent | null): string {
 const sameSpec = (a: TaskSpec, b: TaskSpec) =>
   a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at;
 
+/**
+ * The PR is the automatic review's (goal review, nobody but the automatic rule's actor started it), a full review of it ended, and
+ * no work a person asked for since (a planned part, a waiting request, a live task) is left on it.
+ */
+function autoReviewed(row: ItemRow, f: Facts | null | undefined): boolean {
+  return row.kind === "pr" && row.goal === "review" && automatic(row) && f?.kind === "pr"
+    && (f.review.recommendationTaskId !== null || (f.review.fullHeads?.length ?? 0) > 0)
+    && !row.parts.some((p) => p.state === "planned") && !row.requests.some(askedByPerson) && !liveList(f).some(askedByPerson);
+}
+
 function viaOf(event: ItemEvent | null): Via | null {
   if (!event) return null;
   if (event.kind === "command" || event.kind === "answer" || event.kind === "message" || event.kind === "note" || event.kind === "proposal" || event.kind === "withdraw") return event.by.via;
-  if (event.kind === "auto-eligible") return "auto";
+  if (event.kind === "auto-eligible" || event.kind === "auto-review") return "auto";
   if (event.kind === "migrated") return "migration";
   return null;
 }

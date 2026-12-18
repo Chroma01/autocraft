@@ -580,6 +580,38 @@ export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Prom
   return out;
 }
 
+/**
+ * What the automatic review (src/item/auto-review.ts) reads of each PR of `prs`, by `repo#number`: when it last became ready for review
+ * while AutoCraft watched (its newest `opened` or marked-ready `draft-changed` event; absent when neither), whether its `auto-review`
+ * event exists (decided), and whether a review of AutoCraft's own ever ended on it (reviewed; one on its author's own restricted Task
+ * Runner decides nothing and does not count). 2 statements per chunk.
+ */
+export async function autoReviewMarks(db: Db, prs: readonly ItemKey[]): Promise<Map<string, { readyAt: string | null; decided: boolean; reviewed: boolean }>> {
+  const out = new Map<string, { readyAt: string | null; decided: boolean; reviewed: boolean }>();
+  if (!prs.length) return out;
+  const q = queryDb(db);
+  const mark = (r: { repo: string; number: unknown }) => {
+    const k = keyOf({ repo: r.repo, number: Number(r.number) });
+    const m = out.get(k) ?? { readyAt: null, decided: false, reviewed: false };
+    out.set(k, m);
+    return m;
+  };
+  for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
+    const [events, reviews] = await db.together(() => Promise.all([
+      q.all(q.k.selectFrom("main.item_events as e").select(["e.repo", "e.number", "e.kind", "e.event_key", "e.at"]).where(kx.refIn(db, "e", part))
+        .where((eb) => eb.or([eb("e.kind", "in", ["opened", "auto-review"]), eb.and([eb("e.kind", "=", "draft-changed"), eb("e.event_key", "like", "draft:false:%")])]))),
+      q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0)),
+    ]));
+    for (const e of events) {
+      const m = mark(e);
+      if (e.kind === "auto-review") m.decided = true;
+      else if (m.readyAt === null || e.at > m.readyAt) m.readyAt = e.at;
+    }
+    for (const r of reviews) mark(r).reviewed = true;
+  }
+  return out;
+}
+
 /** Which unstarted items may get a first status comment: those opened after `since` (the release) and the `backfill` set. */
 export type UnstartedScope = { since: string; backfill: readonly ItemKey[] };
 

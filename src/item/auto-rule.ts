@@ -18,6 +18,48 @@ import { isCarryBranch, itemId, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
+/** An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row. */
+export type IdlePr = { item: ItemKey; head: string; author: string; authorId: number | null; authorType: string | null; lines: number };
+
+/**
+ * The repo's open PRs that nobody started, that no person parked and that are idle: neither a draft nor one without a head or an
+ * author, nor AutoCraft's own carrying PR (ItemEvent `carried`: it takes work only from the PR it carries, never from the rule).
+ */
+export async function idlePrs(db: Db, repo: string): Promise<IdlePr[]> {
+  const idle = await itemsInStates(db, ["idle"], { repo });
+  if (!idle.length) return [];
+  const rows = await loadItemRows(db, idle);
+  const keys = idle.filter((k) => {
+    const r = rows.get(itemId(k));
+    return r?.kind === "pr" && r.goal === null && r.started === null && r.approved === null && r.parked === null;
+  });
+  if (!keys.length) return [];
+  const prs = await loadItems(db, keys, "pr");
+  return keys.flatMap((k) => {
+    const p = prs.get(itemId(k));
+    if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref)) return [];
+    return [{ item: k, head: p.head_oid, author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0) }];
+  });
+}
+
+/** The PRs of `open` that meet the rule's own criteria now (classification, author tier, size, no duplicate). */
+export async function meetRule(db: Db, repo: string, open: readonly IdlePr[], run: string | null): Promise<IdlePr[]> {
+  if (!open.length) return [];
+  const [settled, tiers, dupes] = await Promise.all([
+    loadSettled(db, open.map((p) => p.item), run),
+    tiersOf(db, open.map((p) => ({ login: p.author, id: p.authorId }))),
+    loadDupeState(db, { repo }).then(prDuplicates),
+  ]);
+  return open.filter((p) => {
+    const s = settled.get(itemId(p.item));
+    return autoEligible({
+      label: s?.label ?? null, size: sizeOf(p.lines), tier: tiers.get(tierKey({ login: p.author, id: p.authorId })) ?? "not",
+      labelUnsure: !!s && s.status === "settled" && !!s.referee && !s.referee.sure && refereeClosed(s.referee),
+      needsDecisionFlag: !!s?.flags.includes("needs decision"), duplicates: dupes.get(itemId(p.item)),
+    });
+  });
+}
+
 /**
  * The idle PRs of `repos` (every tracked repo when absent) whose Merge switch lets the rule work (Review and Merge on: gatesOf)
  * that meet the rule's own criteria now.
@@ -28,42 +70,11 @@ export async function autoRuleCandidates(db: Db, o: { repos?: string[] } = {}): 
   const repos = [...tracked.values()].filter((r) => repoGates(r).merge).map((r) => r.name).sort();
   const out: { item: ItemKey; head: string }[] = [];
   const run = await classifyRun(db);
-  for (const repo of repos) {
-    const idle = await itemsInStates(db, ["idle"], { repo });
-    if (!idle.length) continue;
-    const rows = await loadItemRows(db, idle);
-    const keys = idle.filter((k) => {
-      const r = rows.get(itemId(k));
-      return r?.kind === "pr" && r.goal === null && r.started === null && r.approved === null && r.parked === null;
-    });
-    if (!keys.length) continue;
-    const prs = await loadItems(db, keys, "pr");
-    const open = keys.filter((k) => {
-      const p = prs.get(itemId(k));
-      // A PR on a carry branch is AutoCraft's own: it takes work only from the PR it carries (ItemEvent `carried`), never from the rule.
-      return p?.state === "OPEN" && Number(p.is_draft ?? 0) !== 1 && !!p.head_oid && !!p.author && !isCarryBranch(p.head_ref);
-    });
-    if (!open.length) continue;
-    const [settled, tiers, dupes] = await Promise.all([
-      loadSettled(db, open, run),
-      tiersOf(db, open.map((k) => ({ login: prs.get(itemId(k))!.author!, id: prs.get(itemId(k))!.author_id ?? null }))),
-      loadDupeState(db, { repo }).then(prDuplicates),
-    ]);
-    for (const k of open) {
-      const p = prs.get(itemId(k))!;
-      const s = settled.get(itemId(k));
-      const ok = autoEligible({
-        label: s?.label ?? null, size: sizeOf((p.additions ?? 0) + (p.deletions ?? 0)), tier: tiers.get(tierKey({ login: p.author!, id: p.author_id ?? null })) ?? "not",
-        labelUnsure: !!s && s.status === "settled" && !!s.referee && !s.referee.sure && refereeClosed(s.referee),
-        needsDecisionFlag: !!s?.flags.includes("needs decision"), duplicates: dupes.get(itemId(k)),
-      });
-      if (ok) out.push({ item: k, head: p.head_oid! });
-    }
-  }
+  for (const repo of repos) for (const p of await meetRule(db, repo, await idlePrs(db, repo), run)) out.push({ item: p.item, head: p.head });
   return out;
 }
 
-const readSensitive = sensitiveReader();
+export const readSensitive = sensitiveReader();
 
 /**
  * Sends `auto-eligible` for each candidate a ready opted-in Task Runner can review now and whose head has no sensitive-content

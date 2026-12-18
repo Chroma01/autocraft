@@ -965,7 +965,11 @@ export type DiscussionEntry = {
  * Who started the item and who approved its merge, as a task's prompt states them. `fixesOff`: the item is automatic work and its
  * repo's Fix switch is off (src/core/scope.ts gatesOf), so AutoCraft pushes no fix of its own to it.
  */
-export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved"> & { fixesOff?: boolean };
+export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved"> & {
+  fixesOff?: boolean;
+  /** The item is the repo's automatic review (src/item/auto-review.ts): the name people address AutoCraft by, for its post's last note. */
+  autoReview?: { mention: string };
+};
 
 export type SessionInput = {
   task: Task;
