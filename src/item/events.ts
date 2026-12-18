@@ -10,7 +10,7 @@ import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
 import { REVIEWS_READ } from "../merge/writer-reviews.ts";
-import { AUTO_REVIEW_KEY, INBOX_LEASE_MS, itemId, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
+import { INBOX_LEASE_MS, itemId, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 import type { RecheckRounds } from "./reduce.ts";
 
 /**
@@ -241,7 +241,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "closed": return `closed:${event.at}`;
     case "reopened": return `reopened:${event.at}`;
     case "auto-eligible": return `auto-eligible:${event.at}`;
-    case "auto-review": return AUTO_REVIEW_KEY;
+    case "auto-review": return `auto-review:${event.at}`;
     case "effect-failed": return `effect-failed:${event.effectId}`;
     case "comment": return `comment:${event.commentId}`;
     case "files-read": return `files:${event.head}`;

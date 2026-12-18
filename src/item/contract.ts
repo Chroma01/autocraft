@@ -54,12 +54,6 @@ export type By = {
 export const AUTO_RULE = "automatic merge rule";
 
 /**
- * The key of a PR's `auto-review` event: one per PR, so its automatic review is decided once (an event key is applied once and kept
- * in item_events), whatever restarts, re-syncs or later ready marks follow.
- */
-export const AUTO_REVIEW_KEY = "auto-review";
-
-/**
  * A repo's trusted user (src/data/access/trusted.ts) as the actor of their request: their GitHub login and " (trusted)", with their
  * GitHub id in By.githubId. It has a space, so it is no AutoCraft login: no Task Runner, role or inbox is ever theirs.
  */
@@ -843,9 +837,22 @@ export type ItemRow = {
    * Absent or null: none.
    */
   answers?: KeptAnswer[] | null;
+  /**
+   * The repo's automatic review of the PR was decided (src/item/auto-review.ts), once per PR: set by the reducer when an `auto-review`
+   * event took the PR up or skipped it for its author, never cleared, a reopen included. Absent or null: not decided.
+   */
+  autoReview?: AutoReviewMark | null;
+  /**
+   * When a sync last saw the PR marked ready for review (ItemEvent `draft-changed` to ready), which the automatic review reads with
+   * GitHub's creation time (src/item/auto-review.ts). Absent or null: never seen marked ready.
+   */
+  readyAt?: string | null;
   version: number;
   updatedAt: string;
 };
+
+/** The automatic review's decision on a PR (ItemRow.autoReview): when, and whether it took the PR up or skipped it for its author. */
+export type AutoReviewMark = { at: string; taken: boolean };
 
 /** A person's answer in their own words (ItemRow.answers): who gave it, when, to which question, and the words as they wrote them. */
 export type KeptAnswer = { login: string; at: string; questionId: number | null; words: string };
@@ -1645,8 +1652,9 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | WithdrawEvent
   | { kind: "auto-eligible" }
   /**
-   * The repo's automatic review of a PR nobody started, decided once per PR when it became ready for review (src/item/auto-review.ts):
-   * taken up as goal review by the automatic rule's actor, or `skipped` for its author, which the item's history shows.
+   * The repo's automatic review of a PR nobody started (src/item/auto-review.ts): taken up as goal review by the automatic rule's actor,
+   * or `skipped` for its author, which the item's history shows; either sets ItemRow.autoReview, so it is decided once. A take no
+   * runner can start now changes nothing and keeps no key: it is sent again.
    */
   | { kind: "auto-review"; skipped?: "author" }
   /**

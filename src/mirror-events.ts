@@ -121,7 +121,7 @@ async function hand(db: Db, c: { events: ItemEvent[]; links: LinkChanges; at: st
   if (c.events.length) {
     await send(c.events);
     // A PR that became ready for review gets its automatic review decided once these events are applied (src/item/auto-review.ts).
-    (await import("./item/auto-review.ts")).emitAutoReviewSoon(db, c.events);
+    await (await import("./item/auto-review.ts")).emitAutoReviewSoon(db, c.events);
   }
   const links = await import("./deps/links.ts");
   if (links.noLinkChanges(c.links)) return;

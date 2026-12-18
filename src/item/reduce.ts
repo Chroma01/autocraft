@@ -560,6 +560,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       break;
     // A refusal for a draft or another base clears once the PR is marked ready or retargeted.
     case "draft-changed": case "base-changed":
+      if (event.kind === "draft-changed" && !event.draft && row.kind === "pr") row.readyAt = event.at;
       clearable();
       break;
     case "head-moved": {
@@ -709,10 +710,13 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     case "auto-review": {
       // The repo's automatic review of a PR nobody started (src/item/auto-review.ts): goal review at the head it was taken up at,
       // started by the automatic rule's actor, so the switches gate it as automatic work and it ends at its recommendation. Taken up
-      // only while some runner opted in for the repo can review it now, as the rule's work is; a skip only marks the PR decided.
+      // only while some runner opted in for the repo can review it now, as the rule's work is; otherwise nothing changes and the event
+      // keeps no key, so it is sent again. A take or a skip marks the PR decided (ItemRow.autoReview), once.
       const head = headOf(f);
-      if (!event.skipped && row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null && row.started === null && row.approved === null) {
-        Object.assign(row, { goal: "review", fullReview: false, started: { login: AUTO_RULE, at: event.at, via: "auto" as const }, approved: null, acceptedHead: head });
+      const free = row.kind === "pr" && !row.autoReview && row.state === "idle" && row.goal === null && row.parked === null && row.started === null && row.approved === null;
+      if (free && event.skipped) row.autoReview = { at: event.at, taken: false };
+      else if (free && head !== null && ruleTakesUp(f?.runner.review)) {
+        Object.assign(row, { goal: "review", fullReview: false, started: { login: AUTO_RULE, at: event.at, via: "auto" as const }, approved: null, acceptedHead: head, autoReview: { at: event.at, taken: true } });
         if (row.weightAuto || (row.weight === WEIGHT_DEFAULT && !row.weightGiven)) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
       }
       break;

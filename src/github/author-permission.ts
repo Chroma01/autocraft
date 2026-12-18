@@ -85,6 +85,34 @@ function noFrom(c: Cached): number {
 
 export type PermissionReader = (repo: string, login: string) => Promise<string | null>;
 
+/**
+ * Whether each author (by lower-cased login) can write to the repository, only from a permission actually read for that account
+ * within AUTHOR_PERMISSION_TTL_MS: an entry missing, older, or read for another account under the login is read from GitHub first and
+ * stored. An author whose read fails has no answer (a failed read or an old entry is never taken as "no"); the next ask reads again.
+ */
+export async function freshWriters(db: Db, repo: string, authors: readonly { login: string; id: number | null }[], read: PermissionReader, nowMs: number): Promise<Map<string, boolean>> {
+  const out = new Map<string, boolean>();
+  const unique = [...new Map(authors.map((a) => [a.login.toLowerCase(), a])).values()];
+  if (!unique.length) return out;
+  const load = async () => entriesOf(await loadAuthorPermissions(db, { repos: [repo], logins: unique.map((a) => a.login) }));
+  const fresh = (entries: Map<string, Cached>, a: { login: string; id: number | null }): string | null => {
+    const c = ownEntry(entries.get(`${repo}\n${a.login.toLowerCase()}`), { author: a.login, author_type: null, author_id: a.id });
+    return c?.permission && !old(c.checked_at, nowMs) ? c.permission : null;
+  };
+  let entries = await load();
+  const stale = unique.filter((a) => fresh(entries, a) === null);
+  if (stale.length) {
+    const at = new Date(nowMs).toISOString();
+    await saveAuthorPermissions(db, await Promise.all(stale.map(async (a) => ({ login: a.login, repo, permission: await read(repo, a.login).catch(() => null), at, authorId: a.id }))));
+    entries = await load();
+  }
+  for (const a of unique) {
+    const p = fresh(entries, a);
+    if (p !== null) out.set(a.login.toLowerCase(), WRITE.has(p));
+  }
+  return out;
+}
+
 /** The login's permission on the repository from GitHub (a 404 is `none`); null when it cannot be told. */
 export const ghPermission: PermissionReader = async (repo, login) => {
   const r = await gh(["api", `repos/${slugOf(repo)}/collaborators/${encodeURIComponent(login)}/permission`, "--jq", ".permission"]);

@@ -14,31 +14,46 @@ import { tierKey, tiersOf } from "../whitelist.ts";
 import { autoEligible, sizeOf } from "../core/rules.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
-import { isCarryBranch, itemId, type ItemKey } from "./contract.ts";
+import { isCarryBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
-/** An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row. */
-export type IdlePr = { item: ItemKey; head: string; author: string; authorId: number | null; authorType: string | null; lines: number };
+/**
+ * An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row, whether the automatic review was
+ * decided on it (ItemRow.autoReview) and when a sync last saw it marked ready (ItemRow.readyAt).
+ */
+export type IdlePr = { item: ItemKey; head: string; author: string; authorId: number | null; authorType: string | null; lines: number; autoReview: AutoReviewMark | null; readyAt: string | null };
+
+/** The idle PRs of each repo, read once for the automatic rule and the automatic review of one pass (idleOf). */
+export type IdleCache = Map<string, Promise<IdlePr[]>>;
+
+/** idlePrs of the repo, read once per `cache`. */
+export const idleOf = (db: Db, repo: string, cache?: IdleCache): Promise<IdlePr[]> => {
+  if (!cache) return idlePrs(db, repo);
+  const got = cache.get(repo) ?? idlePrs(db, repo);
+  cache.set(repo, got);
+  return got;
+};
 
 /**
  * The repo's open PRs that nobody started, that no person parked and that are idle: neither a draft nor one without a head or an
  * author, nor AutoCraft's own carrying PR (ItemEvent `carried`: it takes work only from the PR it carries, never from the rule).
+ * `items`: only these of the repo's PRs.
  */
-export async function idlePrs(db: Db, repo: string): Promise<IdlePr[]> {
-  const idle = await itemsInStates(db, ["idle"], { repo });
+export async function idlePrs(db: Db, repo: string, items?: readonly ItemKey[]): Promise<IdlePr[]> {
+  const idle = items ? items.filter((k) => k.repo === repo) : await itemsInStates(db, ["idle"], { repo });
   if (!idle.length) return [];
   const rows = await loadItemRows(db, idle);
   const keys = idle.filter((k) => {
     const r = rows.get(itemId(k));
-    return r?.kind === "pr" && r.goal === null && r.started === null && r.approved === null && r.parked === null;
+    return r?.kind === "pr" && r.state === "idle" && r.goal === null && r.started === null && r.approved === null && r.parked === null;
   });
   if (!keys.length) return [];
   const prs = await loadItems(db, keys, "pr");
   return keys.flatMap((k) => {
     const p = prs.get(itemId(k));
     if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref)) return [];
-    return [{ item: k, head: p.head_oid, author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0) }];
+    return [{ item: k, head: p.head_oid, author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0), autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null }];
   });
 }
 
@@ -62,15 +77,19 @@ export async function meetRule(db: Db, repo: string, open: readonly IdlePr[], ru
 
 /**
  * The idle PRs of `repos` (every tracked repo when absent) whose Merge switch lets the rule work (Review and Merge on: gatesOf)
- * that meet the rule's own criteria now.
+ * that meet the rule's own criteria now. A PR the automatic review took up is not the rule's: its push release (src/item/reduce.ts)
+ * leaves it to a person, so the rule does not review it again at a new head.
  */
-export async function autoRuleCandidates(db: Db, o: { repos?: string[] } = {}): Promise<{ item: ItemKey; head: string }[]> {
+export async function autoRuleCandidates(db: Db, o: { repos?: string[]; idle?: IdleCache } = {}): Promise<{ item: ItemKey; head: string }[]> {
   if (!(await freshConfig(db, [SETTINGS.pipelineEnabled.name])).pipelineEnabled) return [];
   const tracked = await loadTrackedRepos(db, o.repos);
   const repos = [...tracked.values()].filter((r) => repoGates(r).merge).map((r) => r.name).sort();
   const out: { item: ItemKey; head: string }[] = [];
   const run = await classifyRun(db);
-  for (const repo of repos) for (const p of await meetRule(db, repo, await idlePrs(db, repo), run)) out.push({ item: p.item, head: p.head });
+  for (const repo of repos) {
+    const open = (await idleOf(db, repo, o.idle)).filter((p) => !p.autoReview?.taken);
+    for (const p of await meetRule(db, repo, open, run)) out.push({ item: p.item, head: p.head });
+  }
   return out;
 }
 
@@ -81,7 +100,7 @@ export const readSensitive = sensitiveReader();
  * reason (the reducer takes up nothing else, and a sent key is not sent again). A head whose diff or files could not be read
  * waits for the next sweep. Nothing while the core is off. Returns how many were sent.
  */
-export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[]; sensitive?: SensitiveRead } = {}): Promise<number> {
+export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[]; sensitive?: SensitiveRead; idle?: IdleCache } = {}): Promise<number> {
   if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
   const candidates = await autoRuleCandidates(db, o);
   if (!candidates.length) return 0;

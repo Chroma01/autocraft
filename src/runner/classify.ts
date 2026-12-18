@@ -281,8 +281,9 @@ export async function classifyNew(ctx: StepContext): Promise<string> {
   // New verdicts can put idle PRs on the automatic merge rule (the item core; nothing while it is off).
   // The automatic review of a PR in a repo whose Merge switch is on waits for its classification: the rule may take it.
   if (r.jev || r.haiku || r.haikuAlone) {
-    await (await import("../item/auto-rule.ts")).emitAutoEligible(ctx.db, new Date().toISOString()).catch(() => 0);
-    await (await import("../item/auto-review.ts")).emitAutoReview(ctx.db, new Date().toISOString()).catch(() => 0);
+    const idle = new Map();
+    await (await import("../item/auto-rule.ts")).emitAutoEligible(ctx.db, new Date().toISOString(), { idle }).catch(() => 0);
+    await (await import("../item/auto-review.ts")).emitAutoReview(ctx.db, new Date().toISOString(), { idle }).catch(() => 0);
   }
   failIfUnanswered(r);
   if (!r.due && !r.haikuDue) return `Nothing to classify in run ${run}.`;

@@ -521,13 +521,13 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemS
 
 /**
  * The note on the repo's automatic review (ItemStanding.autoReview), its full review of a PR: it is the only one, and later pushes
- * are reviewed when a maintainer asks. Our own text, outside the model text's cleaning, which would take the mention's `@`; the
+ * are reviewed when someone allowed to asks. It goes before the closing line, never after it. Our own text, outside the model text's cleaning, which would take the mention's `@`; the
  * name is a valid GitHub login (src/github/slugs.ts), in a code span, which notifies nobody. Empty for any other review.
  */
 function laterPushes(task: Task, standing: ItemStanding | null | undefined): string {
   const mention = standing?.autoReview?.mention;
   if (!mention || scopeOf(task) !== "full" || task.requestedBy !== null) return "";
-  return t("Later pushes are reviewed when a maintainer comments `@{mention} review`.", { mention });
+  return t("Later pushes are reviewed when someone with permission comments `@{mention} review`.", { mention });
 }
 
 /** The review as one comment, every finding in its body (layout). */

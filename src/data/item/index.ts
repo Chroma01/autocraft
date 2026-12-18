@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -50,7 +50,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; answers?: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; answers?: string | null; auto_review?: string | null; ready_at?: string | null; version: number | string; updated_at: string;
 };
 
 /** ItemRow.after as stored: absent when it names nothing. */
@@ -106,6 +106,8 @@ function itemRowOf(r: StateDbRow): ItemRow {
     headLeft: parse<HeadLeft | null>(r.head_left ?? null, null),
     reviewAskedAt: r.review_asked_at ?? null,
     answers: parse<KeptAnswer[] | null>(r.answers ?? null, null),
+    autoReview: parse<AutoReviewMark | null>(r.auto_review ?? null, null),
+    readyAt: r.ready_at ?? null,
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -135,7 +137,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), review_asked_at: row.reviewAskedAt ?? null, answers: row.answers?.length ? json(row.answers) : null, updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), review_asked_at: row.reviewAskedAt ?? null, answers: row.answers?.length ? json(row.answers) : null, auto_review: jsonOrNull(row.autoReview ?? null), ready_at: row.readyAt ?? null, updated_at: row.updatedAt,
   };
 }
 
@@ -581,33 +583,22 @@ export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Prom
 }
 
 /**
- * What the automatic review (src/item/auto-review.ts) reads of each PR of `prs`, by `repo#number`: when it last became ready for review
- * while AutoCraft watched (its newest `opened` or marked-ready `draft-changed` event; absent when neither), whether its `auto-review`
- * event exists (decided), and whether a review of AutoCraft's own ever ended on it (reviewed; one on its author's own restricted Task
- * Runner decides nothing and does not count). 2 statements per chunk.
+ * What the automatic review (src/item/auto-review.ts) reads of each PR of `prs`, by `repo#number`: whether GitHub created it at or
+ * after `since`, and whether a review of AutoCraft's own ever ended on it (one on its author's own restricted Task Runner decides
+ * nothing and does not count). 2 statements per chunk, in one wave.
  */
-export async function autoReviewMarks(db: Db, prs: readonly ItemKey[]): Promise<Map<string, { readyAt: string | null; decided: boolean; reviewed: boolean }>> {
-  const out = new Map<string, { readyAt: string | null; decided: boolean; reviewed: boolean }>();
+export async function autoReviewMarks(db: Db, prs: readonly ItemKey[], since: string): Promise<Map<string, { created: boolean; reviewed: boolean }>> {
+  const out = new Map<string, { created: boolean; reviewed: boolean }>(prs.map((p) => [keyOf(p), { created: false, reviewed: false }]));
   if (!prs.length) return out;
   const q = queryDb(db);
-  const mark = (r: { repo: string; number: unknown }) => {
-    const k = keyOf({ repo: r.repo, number: Number(r.number) });
-    const m = out.get(k) ?? { readyAt: null, decided: false, reviewed: false };
-    out.set(k, m);
-    return m;
-  };
+  const key = (r: { repo: string; number: unknown }) => keyOf({ repo: r.repo, number: Number(r.number) });
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
-    const [events, reviews] = await db.together(() => Promise.all([
-      q.all(q.k.selectFrom("main.item_events as e").select(["e.repo", "e.number", "e.kind", "e.event_key", "e.at"]).where(kx.refIn(db, "e", part))
-        .where((eb) => eb.or([eb("e.kind", "in", ["opened", "auto-review"]), eb.and([eb("e.kind", "=", "draft-changed"), eb("e.event_key", "like", "draft:false:%")])]))),
+    const [created, reviews] = await db.together(() => Promise.all([
+      q.all(q.k.selectFrom("main.items as i").select(["i.repo", "i.number"]).where(kx.refIn(db, "i", part)).where("i.created_at", ">=", since)),
       q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0)),
     ]));
-    for (const e of events) {
-      const m = mark(e);
-      if (e.kind === "auto-review") m.decided = true;
-      else if (m.readyAt === null || e.at > m.readyAt) m.readyAt = e.at;
-    }
-    for (const r of reviews) mark(r).reviewed = true;
+    for (const r of created) out.get(key(r))!.created = true;
+    for (const r of reviews) out.get(key(r))!.reviewed = true;
   }
   return out;
 }
