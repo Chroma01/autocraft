@@ -14,7 +14,7 @@ import { closedSince, doneByRepo, funnelByRepo, itemStateVersion, trackingStart,
 import { HttpError } from "../server/util.ts";
 import type { Req, Res, Route } from "../types.ts";
 import * as adm from "./admin.ts";
-import { githubUserId } from "../../github/users.ts";
+import { githubUser, githubUserId } from "../../github/users.ts";
 import * as discord from "./discord.ts";
 import * as agents from "./agents.ts";
 import * as build from "./build.ts";
@@ -56,6 +56,8 @@ export type ApiOptions = {
   vectors?: VectorIndex;
   // Looks up a login's numeric GitHub id when an access entry is added; default: GitHub's API. Tests fake it.
   githubUserId?: adm.GithubUserLookup;
+  /** The GitHub account of a login, for a repo's trusted users; default: GitHub's API. */
+  githubUser?: adm.GithubAccountLookup;
 };
 
 const ok = (fn: (db: Db, req: Req) => Promise<unknown>) => async (db: Db, req: Req): Promise<Res> => {
@@ -259,6 +261,9 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/merge-settings", adm.setMergeSettings),
     post("/api/repos/merge-dry-run", adm.setMergeDryRunRoute),
     post("/api/repos/merge-check", adm.setMergeCheckRoute),
+    get("/api/repos/:repo/trusted", async (db, req) => await adm.trustedUsers(db, req, req.params.repo!)),
+    post("/api/repos/:repo/trusted/add", async (db, req) => await adm.trustedAdd(db, req, req.params.repo!, opts.githubUser ?? githubUser)),
+    post("/api/repos/:repo/trusted/remove", async (db, req) => await adm.trustedRemove(db, req, req.params.repo!)),
     get("/api/repos/:repo/merge-report", async (db, req) => await adm.mergeReportRoute(db, req, req.params.repo!)),
     { method: "GET", pattern: "/api/access", operator: true, handler: ok(adm.accessOverview) },
     { method: "POST", pattern: "/api/access/add", operator: true, handler: ok(async (db, req) => adm.accessAdd(db, req, opts.githubUserId ?? githubUserId)) },

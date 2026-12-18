@@ -191,7 +191,7 @@ Settings navigation group; everyone signed in opens the page, for repos they can
 
 `GET /api/maintain/repos`. Per tracked repo: open, started, waiting and merged this week, and its **Automatic work** switch (`POST /api/repos/:repo/switch`; an operator, or a maintainer with write access to the repo). The switch gates only work nobody started (triage, reviews, fixes and merges of such items); anything a person started, approved or commanded runs whatever it says. Operators also track and untrack repos.
 
-A repo's page adds its **Repo guidance** (Markdown, one per repo, added to its review prompts; edited with a check, history and rollback) and, for those who may run the repo, **Settings**: the Fix red main approval, **Build features** (one switch per feature an enabled build environment can run, `shownFeatures` in `src/build/features.ts`), optional checks and the labels plan.
+A repo's page adds its **Repo guidance** (Markdown, one per repo, added to its review prompts; edited with a check, history and rollback) and, for those who may run the repo, **Settings**: the Fix red main approval, **Build features** (one switch per feature an enabled build environment can run, `shownFeatures` in `src/build/features.ts`), optional checks, the labels plan and **Trusted users** (GitHub users who may send `review`, `investigate` and `fix-up` from comments: each with who added them and when, Remove in the row's menu, and a field that adds a login; docs/operations.md, Commands in comments).
 
 ### Downloads (`/downloads`)
 

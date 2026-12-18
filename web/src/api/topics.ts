@@ -39,6 +39,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["discord-account", ["discord-links"]],
   ["repos", ["repos"]],
   ["repo-admin", ["repos", "sync", "settings", "build-features", "envs"]],
+  // A repo's trusted users: their table moves the access topic.
+  ["trusted:", ["access"]],
   ["contributors:", ["items", "settings"]],
   ["access", ["access"]],
   // Making and revoking a token writes an audit row.

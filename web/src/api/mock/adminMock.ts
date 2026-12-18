@@ -16,6 +16,7 @@ import type {
   SessionInfo,
   Tier,
   TrackedRepo,
+  TrustedUser,
   User,
   WhitelistRule,
 } from "../types";
@@ -240,6 +241,15 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   const log = (action: string, target: string | null, details: Record<string, unknown> | null = null) => {
     auditLog.unshift({ at: nowIso(), login: me.login, action, target, details });
   };
+  /** Trusted users by repo: two on designcraft, one on photocraft. */
+  const trusted = new Map<string, TrustedUser[]>([
+    ["designcraft", [
+      { login: "lindqvist-ux", githubId: 4120771, addedBy: "ochre-fox", addedAt: new Date(NOW - 9 * D).toISOString() },
+      { login: "pallas-qa", githubId: 9081234, addedBy: me.login, addedAt: new Date(NOW - 2 * H).toISOString() },
+    ]],
+    ["photocraft", [{ login: "mirelle-ko", githubId: 7712003, addedBy: "ochre-fox", addedAt: new Date(NOW - 21 * D).toISOString() }]],
+  ]);
+  const trustedOf = (name: string) => [...(trusted.get(name) ?? [])].sort((a, b) => a.login.localeCompare(b.login));
   const requireRun = (name: string) => {
     if (!mayRunMock(me, name)) throw new Error("only an operator, or a maintainer with write access to the repo, changes its settings");
   };
@@ -361,6 +371,29 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         log(on ? "optional-check-add" : "optional-check-remove", name, { check });
         changed();
         return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
+      },
+      trustedUsers(name) {
+        requireRun(name);
+        return wait(trustedOf(name));
+      },
+      async addTrustedUser(name, login) {
+        requireRun(name);
+        const l = login.trim().replace(/^@/, "");
+        if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(l)) throw new Error(`not a GitHub login: "${l}"`);
+        if (/bot$/i.test(l)) throw new Error(`${l} is not a person's account`);
+        if (trustedOf(name).some((u) => u.login.toLowerCase() === l.toLowerCase())) throw new Error(`${l} is already trusted on ${name}`);
+        const githubId = [...l].reduce((a, c) => a * 31 + c.charCodeAt(0), 7) % 90_000_000 + 1_000_000;
+        trusted.set(name, [...trustedOf(name), { login: l, githubId, addedBy: me.login, addedAt: nowIso() }]);
+        log("trusted-add", name, { login: l, githubId });
+        return write(trustedOf(name));
+      },
+      async removeTrustedUser(name, login) {
+        requireRun(name);
+        const u = trustedOf(name).find((x) => x.login.toLowerCase() === login.toLowerCase());
+        if (!u) throw new Error(`${login} is not trusted on ${name}`);
+        trusted.set(name, trustedOf(name).filter((x) => x !== u));
+        log("trusted-remove", name, { login: u.login, githubId: u.githubId });
+        return write(trustedOf(name));
       },
       async approveMainFixing(name, approved) {
         requireRun(name);

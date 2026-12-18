@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
 import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
-import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
+import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport, TrustedUser } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -154,6 +154,11 @@ export interface Api {
     approveMainFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
     /** Switches one build feature for this repo. */
     setBuildFeature(name: RepoName, feature: BuildFeatureName, on: boolean): Promise<TrackedRepo>;
+    /** The repo's trusted users: GitHub users who may send only review, investigate and fix-up from comments. Whoever runs the repo. */
+    trustedUsers(name: RepoName): Promise<TrustedUser[]>;
+    /** Adds a GitHub login (resolved to its user id now) and returns the new list. */
+    addTrustedUser(name: RepoName, login: string): Promise<TrustedUser[]>;
+    removeTrustedUser(name: RepoName, login: string): Promise<TrustedUser[]>;
   };
   /** Operator only: the model families each tier accepts, and the Jev switch. */
   inference: {

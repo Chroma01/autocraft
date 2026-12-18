@@ -2863,6 +2863,16 @@ CREATE TABLE IF NOT EXISTS github_link_nudges (
   login TEXT PRIMARY KEY COLLATE NOCASE,
   at TEXT NOT NULL
 ) WITHOUT ROWID;
+-- People a repo's runners trust to send `review`, `investigate` and `fix-up` on its items from GitHub comments, with no AutoCraft
+-- login (src/data/access/trusted.ts). Matched by GitHub user id; `login` is the login when the entry was added. No dashboard access.
+CREATE TABLE IF NOT EXISTS repo_trusted_users (
+  repo TEXT NOT NULL,
+  github_id INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  added_by TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (repo, github_id)
+) WITHOUT ROWID;
 
 -- Security deep scan (src/security). Private to operators and maintainers; never an input of the planner.
 -- security_scans.state: modeling | scanning | verifying | done | stopped | capped | failed (modeling includes waiting in the job queue).

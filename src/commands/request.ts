@@ -54,6 +54,7 @@ import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_M
 import type { ChoiceItem } from "./read-choice.ts";
 import { AGAIN, type ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
+import { isTrustedCommand } from "./trusted.ts";
 import { YES_TRAILERS } from "./vocab.ts";
 
 /** The data request() reads and the reducer it hands events to; tests replace them. */
@@ -159,6 +160,13 @@ export type RequestOptions = {
    * no merge.
    */
   reviewOnly?: boolean;
+  /**
+   * A command of a repo's trusted user (src/commands/trusted.ts), checked by its surface (src/github/commands.ts): the request must be
+   * structured with one bare `review`, `investigate` or `fix-up` as its only command, made as the commenter's GitHub login with no
+   * AutoCraft login and no write access; anything else is refused as not applicable. Like `reviewOnly`, it never changes what a
+   * maintainer decided.
+   */
+  trusted?: boolean;
 };
 
 const refusalLines: Record<string, (login: string, repo: string) => string> = {
@@ -654,6 +662,9 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
   if (o.reviewOnly && !(req.commands?.length === 1 && req.commands[0]!.word === "review" && !req.commands[0]!.investigate)) {
     return no("not-applicable", t("Only a review runs here. Nothing ran."));
   }
+  if (o.trusted && !(req.commands?.length === 1 && isTrustedCommand(req.commands[0]!))) {
+    return no("not-applicable", t("Only review, investigate or fix-up runs here. Nothing ran."));
+  }
   const now = o.now?.() ?? new Date().toISOString();
   // When the person wrote it; the facts and the events are read and stamped now.
   const by: By = { login, at: req.at ?? now, via: req.via };
@@ -681,8 +692,8 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
     if (seen.some((x) => sameItem(x.key, key))) continue;
     if (!repo) { seen.push({ key, out: { item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) } }); continue; }
-    // A review-only request was checked by its surface: who may ask for it there is the surface's rule, not write access.
-    const refusal = o.reviewOnly ? null : await refusalOf(db, s, o, login, repo, now);
+    // A review-only or trusted user's request was checked by its surface: who may ask for it there is the surface's rule, not write access.
+    const refusal = o.reviewOnly || o.trusted ? null : await refusalOf(db, s, o, login, repo, now);
     seen.push({ key, out: refusal ? { item: key, ok: false, ...refusal } : null });
   }
   const loaded = await Promise.all(seen.map((x) => (x.out ? null : factsOrRead(db, s, o, x.key, now))));
@@ -940,10 +951,15 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   }
   const no = await questionRefusal(db, s, req, facts, commands);
   if (no) return { ok: false, ...no };
-  // A review-only request (a Discord review channel) never changes what a maintainer decided: a `review` would answer the open
-  // question, resume a held item, drop a merge approval or turn merge or implement work into a review.
-  if (o.reviewOnly && (facts.question?.state === "open" || row.parked !== null || row.approved !== null || row.goal === "merge" || row.goal === "implement")) {
-    return { ok: false, code: "not-applicable", line: t("{ref} has work or a question a maintainer looks after, so a review is not started from here. Nothing ran.", { ref: refOf(key) }) };
+  // A review-only request (a Discord review channel) or a trusted user's never changes what a maintainer decided: a `review` or a
+  // `fix-up` would answer the open question, resume a held item, drop a merge approval or turn merge or implement work into a review.
+  if ((o.reviewOnly || o.trusted) && (facts.question?.state === "open" || row.parked !== null || row.approved !== null || row.goal === "merge" || row.goal === "implement")) {
+    return {
+      ok: false, code: "not-applicable",
+      line: o.trusted
+        ? t("{ref} has work or a question a maintainer looks after. Nothing ran.", { ref: refOf(key) })
+        : t("{ref} has work or a question a maintainer looks after, so a review is not started from here. Nothing ran.", { ref: refOf(key) }),
+    };
   }
   // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs: an `after` it takes from
   // the proposal is refused as a typed one is.

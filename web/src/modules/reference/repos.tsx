@@ -12,6 +12,7 @@ import { RepoOnOff } from "../../ui/molecules/RepoOnOff";
 import { useRepoFlip, useWrite } from "../../lib/hooks";
 import { useUser } from "../../shell/UserContext";
 import { RepoSettings } from "../admin/repoDetail";
+import { TrustedUsers } from "../admin/trustedUsers";
 import { Toggle, useRepoWrite } from "../admin/repoParts";
 import { RepoGuidanceSection } from "./guidance";
 import { Fold, List, Loading, RefPage } from "./parts";
@@ -114,6 +115,7 @@ function Settings({ name }: { name: string }) {
         {r ? (
           <>
             <RepoSettings r={r} write={write} />
+            <TrustedUsers repo={r.name} />
             {operator && <div className="mt-4"><Toggle r={r} write={write} /></div>}
           </>
         ) : !q.error && <Loading />}

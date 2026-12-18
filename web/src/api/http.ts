@@ -150,6 +150,9 @@ export function createHttpApi(): Api {
       setOptionalCheck: (name, check, on) => post(on ? "/api/repos/optional-check-add" : "/api/repos/optional-check-remove", { name, check }),
       approveMainFixing: (name, approved) => post(approved ? "/api/repos/mainfix-approve" : "/api/repos/mainfix-revoke", { name }),
       setBuildFeature: (name, feature, on) => post("/api/repos/build-feature", { name, feature, on }),
+      trustedUsers: (name) => get(`/api/repos/${encodeURIComponent(name)}/trusted`),
+      addTrustedUser: (name, login) => post(`/api/repos/${encodeURIComponent(name)}/trusted/add`, { login }),
+      removeTrustedUser: (name, login) => post(`/api/repos/${encodeURIComponent(name)}/trusted/remove`, { login }),
     },
     inference: {
       get: () => get("/api/settings/inference"),

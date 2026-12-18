@@ -15,6 +15,7 @@ registerTriggerSource("discord-links",
 registerTriggerSource("access",
   { table: "access" },
   { table: "sessions", ops: ["INSERT","DELETE"] },
+  { table: "repo_trusted_users" },
 );
 
 // Who is an operator decides whose words become owner statements (src/data/memory/statements.ts).

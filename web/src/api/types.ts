@@ -244,6 +244,15 @@ export interface RepoSwitch {
   mayFlip: boolean;
 }
 
+/** GET /api/repos/:repo/trusted: a person who may send review, investigate and fix-up on the repo's items from GitHub, with no AutoCraft login. */
+export interface TrustedUser {
+  /** The login when they were added; they are matched by `githubId`. */
+  login: string;
+  githubId: number;
+  addedBy: string;
+  addedAt: string;
+}
+
 export interface TrackedRepo {
   name: RepoName;
   /** GitHub org or user that owns the repo; null for a tracked repo without a repos row, which is not synced until it has one */

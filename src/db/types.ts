@@ -2907,6 +2907,14 @@ export interface RepoStepApprovals {
   at: string;
 }
 
+export interface RepoTrustedUsers {
+  repo: string;
+  github_id: number;
+  login: string;
+  added_by: string;
+  added_at: string;
+}
+
 export interface ReporterStates {
   state_hash: string;
   reporter: string;
@@ -3835,6 +3843,7 @@ export interface DB {
   repo_deps: RepoDeps;
   repo_permissions: RepoPermissions;
   repo_step_approvals: RepoStepApprovals;
+  repo_trusted_users: RepoTrustedUsers;
   reporter_states: ReporterStates;
   reporter_tokens: ReporterTokens;
   repos: Repos;
@@ -4110,6 +4119,7 @@ export interface DB {
   "main.repo_deps": RepoDeps;
   "main.repo_permissions": RepoPermissions;
   "main.repo_step_approvals": RepoStepApprovals;
+  "main.repo_trusted_users": RepoTrustedUsers;
   "main.reporter_states": ReporterStates;
   "main.reporter_tokens": ReporterTokens;
   "main.repos": Repos;
@@ -4389,6 +4399,7 @@ export const COLUMNS = {
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],
+  repo_trusted_users: ["repo", "github_id", "login", "added_by", "added_at"],
   reporter_states: ["state_hash", "reporter", "expires_at", "verifier"],
   reporter_tokens: ["reporter", "github_id", "login", "token_enc", "version", "updated_at", "status"],
   repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "reconciled_at"],

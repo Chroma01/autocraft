@@ -4,10 +4,11 @@
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
 import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, setMainFixApproval, setRepoSwitches, type HiddenRepos } from "../../data/control/index.ts";
-import { endSessionById, listSessions, loadOverrides } from "../../data/access/index.ts";
+import { addTrustedUser, endSessionById, listSessions, loadOverrides, loadTrustedUsers, removeTrustedUser } from "../../data/access/index.ts";
+import type { GithubUser } from "../../github/users.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import type {
-  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
+  AccessOverview, AuditEntry, TrustedUser, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
 import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setAgentLimits, setRole } from "../../access.ts";
 import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional-checks.ts";
@@ -45,6 +46,7 @@ export const AUDIT_ACTIONS = [
   "single-merge-max", "merge-train-depth", "merge-train-note", "merge-dry-run", "merge-settings", "flake-forget", "merge-train-depth", "merge-train-note", "merge-check", "merge-check-update", "merge-check-setting", "ci-check", "ci-check-update", "ci-check-end", "ci-setting", "ci-rerun", "label-create", "batch-pr-close", "batch-pr-edit", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
   "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "ci-cancel", "ci-restart", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-edit", "groom-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
   "act-group-applied", "answer-used", "base-changed", "batch-end-too-late", "batch-hold", "batch-blame", "batch-rerun", "batch-merged-after-end", "batch-start", "carry-queued", "classify-run", "compare-again", "conflict-comment", "conflict-comment-edit", "conflict-push", "resolution-push", "conversation-card", "conversation-card-dismiss", "conversation-card-edit", "decision-withdrawn", "duplicate-answer", "duplicate-group-ended", "duplicate-member-released", "duplicate-superseded", "env-change", "env-create", "env-rotate-key", "fix-again", "fixissue-check", "fixissue-claim", "fixissue-unclaim", "fixup-check", "item-gone", "merge-answer-superseded", "merge-freshness", "merge-held-for-discussion", "merge-question-withdrawn", "merge-refused", "preapproval", "github-app-register", "github-app-register-failed", "github-app-remove", "github-app-login-mode", "github-mention-set", "github-mention-clear", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "operator-fixup", "review-again", "scope-answer-lapsed", "task-cancel", "verify-again", "workspace-exclude", "transcript-store",
+  "trusted-add", "trusted-remove", "trusted-command",
 ];
 
 const isOperator = (req: Req): boolean => req.user.role === "operator";
@@ -589,4 +591,49 @@ export async function mainFixApproval(db: Db, req: Req, approved: boolean): Prom
   });
   if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for fixing a red main`);
   return await oneRepo(db, req, name);
+}
+
+// ---- trusted users -------------------------------------------------------------
+
+/** The GitHub account of a login: null when GitHub has no such account; throws when GitHub can't be reached. */
+export type GithubAccountLookup = (login: string) => Promise<GithubUser | null>;
+
+const trustedOf = async (db: Db, repo: string): Promise<TrustedUser[]> =>
+  (await loadTrustedUsers(db, repo)).map((u) => ({ login: u.login, githubId: u.githubId, addedBy: u.addedBy, addedAt: u.addedAt }));
+
+/** A tracked repo the user may run: who may see and change its trusted users. */
+async function trustedRepo(db: Db, req: Req, repo: string): Promise<string> {
+  if (!(await loadTrackedRepos(db, [repo])).has(repo) || isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
+  await requireRunRepo(req, repo);
+  return repo;
+}
+
+/** GET /api/repos/:repo/trusted: the people who may send review, investigate and fix-up on the repo's items from GitHub. */
+export async function trustedUsers(db: Db, req: Req, repo: string): Promise<TrustedUser[]> {
+  return await trustedOf(db, await trustedRepo(db, req, repo));
+}
+
+/** POST /api/repos/:repo/trusted/add `{ login }`: adds a GitHub user, by the id GitHub gives for the login now; audited. */
+export async function trustedAdd(db: Db, req: Req, repo: string, lookup: GithubAccountLookup): Promise<TrustedUser[]> {
+  await trustedRepo(db, req, repo);
+  const login = required(body(req).login, "login").replace(/^@/, "");
+  if (!LOGIN.test(login)) throw new HttpError(400, `not a GitHub login: ${JSON.stringify(login)}`);
+  let u: GithubUser | null;
+  try {
+    u = await lookup(login);
+  } catch {
+    throw new HttpError(502, "GitHub could not be reached to look up that login. Try again.");
+  }
+  if (!u) throw new HttpError(400, `${login} is not a GitHub user`);
+  if (u.type !== "User") throw new HttpError(400, `${u.login} is not a person's account`);
+  if (!await addTrustedUser(db, req.user.login, { repo, githubId: u.id, login: u.login })) throw new HttpError(409, `${u.login} is already trusted on ${repo}`);
+  return await trustedOf(db, repo);
+}
+
+/** POST /api/repos/:repo/trusted/remove `{ login }`: removes the entry; audited. */
+export async function trustedRemove(db: Db, req: Req, repo: string): Promise<TrustedUser[]> {
+  await trustedRepo(db, req, repo);
+  const login = required(body(req).login, "login");
+  if (!await removeTrustedUser(db, req.user.login, repo, login)) throw new HttpError(404, `${login} is not trusted on ${repo}`);
+  return await trustedOf(db, repo);
 }
