@@ -16,7 +16,7 @@ export function openOf(v: string | null): ItemKey | null {
 const PANE_PARAMS = new Set(["open", "tab", "event"]);
 
 /**
- * A query string with readable values (`q=is:open+label:bug&open=storytold/photocraft/12031`), `open` set to `item` or left out. The
+ * A query string with readable values (`q=is:open+label:bug&open=acme/photocraft/12031`), `open` set to `item` or left out. The
  * pane's tab and event stay only while `item` is the item already open.
  */
 export function searchOf(params: URLSearchParams, item: ItemKey | null): string {

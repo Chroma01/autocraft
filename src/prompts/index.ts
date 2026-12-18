@@ -323,7 +323,7 @@ const DUPES_COMPARE_PRS: ClaudePrompt = {
   sandbox: { tools: ["Read", "Grep", "Glob"], maxTurns: 20, workspace: true, reference: true },
   lint: true,
   locks: [["public", "Never name the reference application or its vendor in what you write"], SUMMARY_LOCK, ["safety", "Every field of the group, the diffs included"], ["output", "Reply with ONLY one JSON object:"]],
-  template: `You compare pull requests of one of the storytold craft apps, open-source reimplementations of a reference application. Earlier checks found that these pull requests do the same job (duplicates). Choose the one to keep and say what the others add. A maintainer reads your answer and decides.
+  template: `You compare pull requests of one of the craft apps, open-source reimplementations of a reference application. Earlier checks found that these pull requests do the same job (duplicates). Choose the one to keep and say what the others add. A maintainer reads your answer and decides.
 
 Choose by the code, not by order of arrival: which pull request solves the problem most correctly and completely, fits the surrounding code, and is the easiest to merge as one clear topic. {{repo_access}}
 - ci and review are background about each pull request at the moment; they are not rules. A red check can be a flaky test, a green one can miss the case that matters. Compare the diffs directly.
@@ -453,7 +453,7 @@ const AREAS_PROPOSE: ClaudePrompt = {
   },
   sandbox: { tools: ["Read", "Grep", "Glob"], maxTurns: 30, workspace: true },
   locks: [["public", `- ${NO_REFERENCE_NAME}`, NO_REFERENCE_NAME], ["safety", "Everything in the repo block and the checkout"], ["output", "Reply with ONLY one JSON object:"]],
-  template: `You help the maintainers of one of the storytold craft apps, open-source reimplementations of a reference application, to sort their open issues and pull requests by area of the app. Propose the area list for this repo.
+  template: `You help the maintainers of one of the craft apps, open-source reimplementations of a reference application, to sort their open issues and pull requests by area of the app. Propose the area list for this repo.
 
 {{repo_access}}
 - Read the repository's layout, its docs and docs/gaps.md when present, to see how the app is divided in features and modules.
@@ -485,7 +485,7 @@ const AREAS_SUGGEST: ClaudePrompt = {
   effort: "medium",
   placeholders: { repo: `A JSON object indented by one space: repo, areas (the current list) and items (up to ${SUGGEST_ITEMS} items without an area: ref, title, body cut to ${AREA_SUGGEST_BODY} characters).` },
   locks: [["public", `- ${NO_REFERENCE_NAME}`, NO_REFERENCE_NAME], UNTRUSTED_LOCK, ["output", "Reply with ONLY one JSON object:"]],
-  template: `You help the maintainers of one of the storytold craft apps to keep their area list useful. The items below fit none of the current areas. Suggest new areas that would cover several of them.
+  template: `You help the maintainers of one of the craft apps to keep their area list useful. The items below fit none of the current areas. Suggest new areas that would cover several of them.
 
 - Suggest only areas that at least three of the items would belong to, at most ${SUGGEST_MAX}. Suggesting none is a good answer.
 - A name is short (at most ${AREA_NAME_MAX} characters) and differs from every current name; a description is one line (at most ${AREA_DESCRIPTION_MAX} characters) and says what belongs in.

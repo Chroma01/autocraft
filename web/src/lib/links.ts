@@ -94,7 +94,7 @@ export const githubProfileUrl = (raw: string): string => {
 };
 
 /**
- * `photocraft#15343` for a GitHub issue or PR link such as `https://github.com/storytold/photocraft/pull/15343/files#r1`,
+ * `photocraft#15343` for a GitHub issue or PR link such as `https://github.com/acme/photocraft/pull/15343/files#r1`,
  * so a pasted link searches like a typed ref. Anything else comes back unchanged.
  */
 export function githubUrlToRef(text: string): string {

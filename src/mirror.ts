@@ -1,4 +1,4 @@
-// Mirror of every issue and PR of the tracked owners (storytold and any other owner of a tracked repo) into SQLite, via `gh api graphql`.
+// Mirror of every issue and PR of the tracked owners (the home owner and any other owner of a tracked repo) into SQLite, via `gh api graphql`.
 import { isCounted } from "./github/counted.ts";
 import { execFile, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";

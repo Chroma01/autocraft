@@ -49,7 +49,7 @@ export const REPO_OPEN: [string, number][] = [
 ];
 export const REPOS = REPO_OPEN.map(([r]) => r);
 /** The mock instance's home owner, whose repos a bare name means. */
-export const MOCK_HOME = "storytold";
+export const MOCK_HOME = "acme";
 /** Repos owned by someone other than the home owner. */
 export const MOCK_REPO_OWNERS: Record<string, string> = { "font-preview-service": "example-org" };
 /** Repos renamed on GitHub since they were tracked: their key and their current name differ. */

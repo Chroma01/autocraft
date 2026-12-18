@@ -7,11 +7,12 @@
 // or an error message from here: `convertManifest` hands them straight to the
 // caller that writes them to the secrets file.
 import { createSign } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { effect } from "../db/effects.ts";
 
 export const GITHUB_API = "https://api.github.com";
-export const REPO_URL = "https://github.com/storytold/autocraft";
+export const REPO_URL = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { repository: string }).repository;
 const UA = "autocraft-dashboard";
 
 /** `status` is the HTTP status of a failed GitHub call, 0 for other failures. */
