@@ -46,10 +46,19 @@ export type By = {
    * do. A carry needs it at the carried head (src/item/reduce.ts carries).
    */
   head?: string;
+  /** A trusted user's request (trustedActor): the GitHub id their comment was matched by. */
+  githubId?: number;
 };
 
 /** The approver and starter of rows the automatic merge rule took up. No GitHub login has a space, so it is nobody's. */
 export const AUTO_RULE = "automatic merge rule";
+
+/**
+ * A repo's trusted user (src/data/access/trusted.ts) as the actor of their request: their GitHub login and " (trusted)", with their
+ * GitHub id in By.githubId. It has a space, so it is no AutoCraft login: no Task Runner, role or inbox is ever theirs.
+ */
+export const trustedActor = (login: string): string => `${login} (trusted)`;
+export const isTrustedActor = (login: string | null | undefined): boolean => !!login && login.endsWith(" (trusted)");
 
 export const WEIGHT_MIN = 1;
 export const WEIGHT_MAX = 10;

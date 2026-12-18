@@ -158,7 +158,8 @@ export interface Api {
     trustedUsers(name: RepoName): Promise<TrustedUser[]>;
     /** Adds a GitHub login (resolved to its user id now) and returns the new list. */
     addTrustedUser(name: RepoName, login: string): Promise<TrustedUser[]>;
-    removeTrustedUser(name: RepoName, login: string): Promise<TrustedUser[]>;
+    /** Removes the entry of that GitHub user id. */
+    removeTrustedUser(name: RepoName, githubId: number): Promise<TrustedUser[]>;
   };
   /** Operator only: the model families each tier accepts, and the Jev switch. */
   inference: {

@@ -12,7 +12,7 @@
 // lease it holds and the runs bound to it that are about to make a call, leave room. `runnerReasons` says, from the same rules, why
 // each login does or does not take a queued task.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, automatic, itemId, mergeApproved, onMergePath, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { AUTO_RULE, automatic, isTrustedActor, itemId, mergeApproved, onMergePath, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { harnessTask, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { runnerDenialsOf } from "../data/access/index.ts";
@@ -38,10 +38,14 @@ import { loadScoreContext, SCORE_SETTING_KEYS, scoreReads, withRunnerUnits } fro
 import { envsOf } from "../data/build/index.ts";
 
 const lower = (s: string) => s.toLowerCase();
-const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
+// A trusted user's request is a person's work, but no runner is theirs: it runs on shared runners only.
+const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE && !isTrustedActor(login);
 
 /** The person whose runner a task of the row goes to first: the approver, else the starter; never the automatic rule. */
-const firstLogin = (row: Pick<ItemRow, "approved" | "started">): string | null => personOf(row);
+const firstLogin = (row: Pick<ItemRow, "approved" | "started">): string | null => {
+  const login = personOf(row);
+  return person(login) ? login : null;
+};
 
 /**
  * What the routing reads: the runners, the accepted model families, and the core runs each login holds that are about to make a

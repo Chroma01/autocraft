@@ -630,10 +630,11 @@ export async function trustedAdd(db: Db, req: Req, repo: string, lookup: GithubA
   return await trustedOf(db, repo);
 }
 
-/** POST /api/repos/:repo/trusted/remove `{ login }`: removes the entry; audited. */
+/** POST /api/repos/:repo/trusted/remove `{ githubId }`: removes the entry of that GitHub user id; audited. */
 export async function trustedRemove(db: Db, req: Req, repo: string): Promise<TrustedUser[]> {
   await trustedRepo(db, req, repo);
-  const login = required(body(req).login, "login");
-  if (!await removeTrustedUser(db, req.user.login, repo, login)) throw new HttpError(404, `${login} is not trusted on ${repo}`);
+  const id = body(req).githubId;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new HttpError(400, "githubId must be a GitHub user id");
+  if (!await removeTrustedUser(db, req.user.login, repo, id)) throw new HttpError(404, `GitHub user ${id} is not trusted on ${repo}`);
   return await trustedOf(db, repo);
 }

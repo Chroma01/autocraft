@@ -494,7 +494,7 @@ export const REPO_CONTROL_TOOLS = [
     description: "Adds or removes a trusted user of one repository, as the repository page does: a GitHub user with no AutoCraft login who may send only `review`, `investigate` and `fix-up`, bare, on the repository's items from GitHub comments. Matched by GitHub user id. Operators, and maintainers with write access to the repository. The reply lists the repository's trusted users.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "login", "trusted"],
-      properties: { repo: { type: "string", description: REPO_HELP }, login: { type: "string", description: "The GitHub login." }, trusted: { type: "boolean", description: "true adds them, false removes them." } },
+      properties: { repo: { type: "string", description: REPO_HELP }, login: { type: "string", description: "The GitHub login; to remove, also the GitHub user id as digits." }, trusted: { type: "boolean", description: "true adds them, false removes them." } },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
@@ -1977,8 +1977,14 @@ async function setOptionalCheck(env: McpEnv, raw: unknown): Promise<ToolResult> 
 /** set_trusted_user: POST /api/repos/:repo/trusted/add or trusted/remove. */
 async function setTrustedUser(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", login: "id", trusted: "flag" }, ["repo", "login", "trusted"]);
-  const req = reqOf(user, { method: "POST", json: { login: a.login } });
-  const list = a.trusted ? await adm.trustedAdd(env.db, req, repo, githubUser) : await adm.trustedRemove(env.db, req, repo);
+  let list;
+  if (a.trusted) list = await adm.trustedAdd(env.db, reqOf(user, { method: "POST", json: { login: a.login } }), repo, githubUser);
+  else {
+    // Removed by the GitHub user id the login has now, or by an id given as digits (a renamed user's, as listed).
+    const id = /^\d+$/.test(a.login as string) ? Number(a.login) : (await githubUser(a.login as string))?.id;
+    if (!id) throw new BadArgs(`${a.login as string} is not a GitHub user; give the trusted user's GitHub id`);
+    list = await adm.trustedRemove(env.db, reqOf(user, { method: "POST", json: { githubId: id } }), repo);
+  }
   return { text: `${a.login as string} is ${a.trusted ? "now" : "no longer"} a trusted user of ${repo}. Trusted users: ${list.length ? list.map((u) => u.login).join(", ") : "none"}.` };
 }
 

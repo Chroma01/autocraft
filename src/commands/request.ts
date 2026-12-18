@@ -40,7 +40,7 @@ import { taskRoute } from "../item/next.ts";
 import { reduceItem, reduceRound } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
+import { isTrustedActor, itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
@@ -662,12 +662,12 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
   if (o.reviewOnly && !(req.commands?.length === 1 && req.commands[0]!.word === "review" && !req.commands[0]!.investigate)) {
     return no("not-applicable", t("Only a review runs here. Nothing ran."));
   }
-  if (o.trusted && !(req.commands?.length === 1 && isTrustedCommand(req.commands[0]!))) {
+  if (o.trusted && !(isTrustedActor(login) && req.commands?.length === 1 && isTrustedCommand(req.commands[0]!))) {
     return no("not-applicable", t("Only review, investigate or fix-up runs here. Nothing ran."));
   }
   const now = o.now?.() ?? new Date().toISOString();
   // When the person wrote it; the facts and the events are read and stamped now.
-  const by: By = { login, at: req.at ?? now, via: req.via };
+  const by: By = { login, at: req.at ?? now, via: req.via, ...(o.trusted && req.actor.githubId ? { githubId: req.actor.githubId } : {}) };
 
   // A structured request's text is only recorded: it is no note and names no items.
   const first = req.commands ? null : classifyOf(req.text, o, req.on?.repo);

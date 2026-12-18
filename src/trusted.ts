@@ -7,7 +7,7 @@ import { openDb } from "./db/open.ts";
 import { githubUser } from "./github/users.ts";
 import { LOGIN } from "./access.ts";
 
-const USAGE = "usage: autocraft-server trusted list <repo> | add <repo> <login> | remove <repo> <login>";
+const USAGE = "usage: autocraft-server trusted list <repo> | add <repo> <login> | remove <repo> <login|github-id>";
 
 async function run(args: string[]): Promise<void> {
   const [sub, repo, login] = args;
@@ -27,8 +27,11 @@ async function run(args: string[]): Promise<void> {
       return;
     }
     if (sub === "remove") {
-      const u = await removeTrustedUser(db, "cli", repo, login!);
-      return u ? console.log(`removed ${u.login} from ${repo}'s trusted users`) : fail(`${login} is not trusted on ${repo}`);
+      // Removed by GitHub user id: given as digits (as `list` shows it), or the one the login has now.
+      const id = /^\d+$/.test(login!) ? Number(login) : (await githubUser(login!.replace(/^@/, "")))?.id;
+      if (!id) return fail(`${login} is not a GitHub user; give the trusted user's GitHub id from list`);
+      const u = await removeTrustedUser(db, "cli", repo, id);
+      return u ? console.log(`removed ${u.login} (id ${u.githubId}) from ${repo}'s trusted users`) : fail(`${login} is not trusted on ${repo}`);
     }
     const name = login!.replace(/^@/, "");
     if (!LOGIN.test(name)) return fail(`not a GitHub login: ${JSON.stringify(name)}`);
@@ -43,5 +46,5 @@ async function run(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  trusted: { summary: "a repo's trusted users, who may send review, investigate and fix-up from GitHub: list <repo> | add <repo> <login> | remove <repo> <login>", run },
+  trusted: { summary: "a repo's trusted users, who may send review, investigate and fix-up from GitHub: list <repo> | add <repo> <login> | remove <repo> <login|github-id>", run },
 };

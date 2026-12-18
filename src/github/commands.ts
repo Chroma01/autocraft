@@ -11,15 +11,15 @@
 // permission read from GitHub through the app now. A viewer gets no answer. A commenter without a bound AutoCraft login gets at
 // most one "link your account" answer a week, and only when GitHub reports write access on the repo, so a stranger cannot make the
 // app write. A repo's trusted users (src/data/access/trusted.ts), matched by GitHub id, may send only a bare `review`,
-// `investigate` or `fix-up` with no AutoCraft login (carryOutTrusted); anything more from them is answered with those forms. Answers
-// go through write.ts.
+// `investigate` or `fix-up` with no AutoCraft login (carryOutTrusted); anything more from them is answered with those forms, at
+// most once an hour. Answers go through write.ts.
 import { actorOf, trustedUser, type AccessRow, type TrustedUser } from "../data/access/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { addAudit, setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
-import { loadCommandWork, loadNudges, oldestQueuedCommandAt, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
+import { loadCommandWork, loadNudges, oldestQueuedCommandAt, pruneCommands as pruneCommandRows, queueCommands, recordNudges, refusalAnsweredSince, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "./git.ts";
@@ -40,6 +40,7 @@ import { commentLines } from "./comment-lines.ts";
 import { parseComment } from "../commands/parse.ts";
 import { trustedCommand, trustedRefusal } from "../commands/trusted.ts";
 import type { ItemRef, Parsed } from "../commands/parsed.ts";
+import { trustedActor } from "../item/contract.ts";
 import type { Db } from "../db/index.ts";
 import { noteUnits } from "../db/path-meter.ts";
 
@@ -381,12 +382,18 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
 
 const changedLine = (r: Row): string => t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` });
 
+/** The least time between two answers to one trusted user's refused comments in a repo; the refusals between are audited, not answered. */
+export const TRUSTED_REFUSAL_EVERY_MS = 3600_000;
+
 /**
  * Carries out the comment of a repo's trusted user (src/data/access/trusted.ts): one bare `review`, `investigate` or `fix-up`
  * (src/commands/trusted.ts) on the comment's own item, alone on its line, run as a structured request whose recorded text is the
- * word, so none of their words reaches a task. Anything else is answered once with the allowed forms. Nothing runs on a quiet pull
- * request, nor while writes go out as the box account. The answer needs no comment approval: the repo's runner who added them
- * allowed it. Every outcome is audited with their GitHub id and who added them. `read`: the comment as the caller read it again.
+ * word, so none of their words reaches a task. The request's actor is trustedActor(login) with their GitHub id, so it is no
+ * AutoCraft user's and runs on shared runners only. Anything else is refused, answered at most once an hour per person and repo
+ * (TRUSTED_REFUSAL_EVERY_MS). The comment is read again before anything is answered, so a deleted or changed one gets nothing.
+ * Nothing runs on a quiet pull request. Writes go out as AutoCraft's own work does, under either GitHub identity; the answer needs no
+ * comment approval, as the repo's runner who added them allowed it. Every outcome is audited with their GitHub id and who added
+ * them. `read`: the comment as the caller read it again.
  */
 async function carryOutTrusted(db: Db, d: Drain, r: Row, deps: CommandDeps, now: Date, entry: TrustedUser, read?: ReadAgain): Promise<Outcome> {
   const clock = deps.now ?? (() => new Date());
@@ -403,29 +410,32 @@ async function carryOutTrusted(db: Db, d: Drain, r: Row, deps: CommandDeps, now:
     await record(outcome, line);
     return "settled";
   };
+  const refuse = async (line: string): Promise<Outcome> => {
+    const since = new Date(clock().getTime() - TRUSTED_REFUSAL_EVERY_MS).toISOString();
+    const answered = await refusalAnsweredSince(db, { repo: r.repo, githubId: Number(r.github_id), since, except: Number(r.comment_id) });
+    return await finish("refused", line, !answered, answered ? "refused-unanswered" : "refused");
+  };
   if (await quietFor(db, d, r)) return await finish("refused", "the pull request is quiet until its fix is published", false);
-  const names = read?.names ?? await commentNames(db, deps.slug === undefined ? appSlug() : deps.slug);
-  const refusal = trustedRefusal(names[0] ?? "");
-  if (!parsed || !cmd) return await finish("refused", refusal, true);
+  if (!parsed) return await finish("ignored", null, false);
   const got = read ?? await readAgain(db, d, r, deps, parsed);
-  if (typeof got === "string") return got;
+  if (got === "settled") { await record("ignored", null); return got; }
+  if (got === "retry") return got;
   // request() would read every line from the first addressed one on: words on a later line are refused, not dropped.
-  if (got.text.split("\n").filter((l) => l.trim()).length > 1) return await finish("refused", refusal, true);
-  if (await githubIdentity(db) !== "app") return await finish("refused", t("Commands wait until AutoCraft acts on GitHub as the person, through the GitHub App."), true);
+  if (!cmd || got.text.split("\n").filter((l) => l.trim()).length > 1) return await refuse(trustedRefusal(got.names[0] ?? ""));
   now = clock();
   if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) { await expire(db, d, r, now); await record("expired", null); return "settled"; }
   if (got.head !== undefined && await waitsForRead(db, r, now)) return "wait";
-  if (got.head === null) return await finish("refused", changedLine(r), true);
+  if (got.head === null) return await refuse(changedLine(r));
   try {
     const out = await sendRequest(db, {
-      repo: r.repo, number: r.number, login: r.login, githubId: Number(r.github_id), commentId: Number(r.comment_id), text: cmd.word, names, canWrite: false, trusted: cmd.command,
-      ...(got.head ? { head: got.head } : {}), ...(r.created_at ? { at: r.created_at } : {}), now: () => clock().toISOString(),
+      repo: r.repo, number: r.number, login: trustedActor(r.login), githubId: Number(r.github_id), commentId: Number(r.comment_id), text: cmd.word, names: got.names, canWrite: false,
+      trusted: cmd.command, ...(got.head ? { head: got.head } : {}), ...(r.created_at ? { at: r.created_at } : {}), now: () => clock().toISOString(),
     });
     if (out.coreOff) return "wait";
-    return await finish(out.ok ? "done" : "refused", out.line, true);
+    return out.ok ? await finish("done", out.line, true) : await refuse(out.line);
   } catch (e) {
     deps.log?.(`github command ${refOf(r)}: ${oneLine(String((e as Error)?.message ?? e))}`);
-    return await finish("refused", NOT_RUN, true);
+    return await refuse(NOT_RUN);
   }
 }
 

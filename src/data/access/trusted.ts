@@ -3,7 +3,6 @@
 // GitHub user id, so a renamed or recycled login matches nothing it did not match when added. Every change is audited.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import * as kx from "../../db/kx.ts";
 import { addAudit } from "../control/audit.ts";
 
 export type TrustedUser = { repo: string; githubId: number; login: string; addedBy: string; addedAt: string };
@@ -37,13 +36,12 @@ export async function addTrustedUser(db: Db, by: string, u: { repo: string; gith
   });
 }
 
-/** Removes the repo's entry of `login` (as stored, any case) and audits it as `by`; null when there is none. */
-export async function removeTrustedUser(db: Db, by: string, repo: string, login: string): Promise<TrustedUser | null> {
+/** Removes the repo's entry of the GitHub id and audits it as `by`; null when there is none. */
+export async function removeTrustedUser(db: Db, by: string, repo: string, githubId: number): Promise<TrustedUser | null> {
   const q = queryDb(db);
   return await db.write(async () => {
-    const r = await q.get(q.k.selectFrom("main.repo_trusted_users").select([...COLS]).where("repo", "=", repo).where(kx.inList(db, q.k.fn("lower", ["login"]), [login.toLowerCase()])));
-    if (!r) return null;
-    const u = toUser(r);
+    const u = await trustedUser(db, repo, githubId);
+    if (!u) return null;
     await q.run(q.k.deleteFrom("main.repo_trusted_users").where("repo", "=", repo).where("github_id", "=", u.githubId));
     await addAudit(db, [{ login: by, action: "trusted-remove", target: repo, details: { login: u.login, githubId: u.githubId, addedBy: u.addedBy, addedAt: u.addedAt } }]);
     return u;

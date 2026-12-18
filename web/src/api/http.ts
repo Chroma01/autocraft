@@ -152,7 +152,7 @@ export function createHttpApi(): Api {
       setBuildFeature: (name, feature, on) => post("/api/repos/build-feature", { name, feature, on }),
       trustedUsers: (name) => get(`/api/repos/${encodeURIComponent(name)}/trusted`),
       addTrustedUser: (name, login) => post(`/api/repos/${encodeURIComponent(name)}/trusted/add`, { login }),
-      removeTrustedUser: (name, login) => post(`/api/repos/${encodeURIComponent(name)}/trusted/remove`, { login }),
+      removeTrustedUser: (name, githubId) => post(`/api/repos/${encodeURIComponent(name)}/trusted/remove`, { githubId }),
     },
     inference: {
       get: () => get("/api/settings/inference"),

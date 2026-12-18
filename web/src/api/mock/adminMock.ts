@@ -387,10 +387,10 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         log("trusted-add", name, { login: l, githubId });
         return write(trustedOf(name));
       },
-      async removeTrustedUser(name, login) {
+      async removeTrustedUser(name, githubId) {
         requireRun(name);
-        const u = trustedOf(name).find((x) => x.login.toLowerCase() === login.toLowerCase());
-        if (!u) throw new Error(`${login} is not trusted on ${name}`);
+        const u = trustedOf(name).find((x) => x.githubId === githubId);
+        if (!u) throw new Error(`GitHub user ${githubId} is not trusted on ${name}`);
         trusted.set(name, trustedOf(name).filter((x) => x !== u));
         log("trusted-remove", name, { login: u.login, githubId: u.githubId });
         return write(trustedOf(name));

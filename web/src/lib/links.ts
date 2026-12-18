@@ -25,9 +25,11 @@ export const readableQuery = (q: string): string => encodeURIComponent(q).replac
 export const itemsPath = (q: string, open?: { repo: string; number: number }): string =>
   `/items?q=${readableQuery(q)}${open ? `&open=${encodeURIComponent(shortRepo(open.repo))}/${open.number}` : ""}`;
 
-/** A GitHub account's profile; an app's `name[bot]` login is the app's page. */
-export const githubProfileUrl = (login: string): string =>
-  login.endsWith("[bot]") ? `https://github.com/apps/${encodeURIComponent(login.slice(0, -"[bot]".length))}` : `https://github.com/${encodeURIComponent(login)}`;
+/** A GitHub account's profile; an app's `name[bot]` login is the app's page, and a trusted user's `name (trusted)` is name's. */
+export const githubProfileUrl = (raw: string): string => {
+  const login = raw.replace(/ \(trusted\)$/, "");
+  return login.endsWith("[bot]") ? `https://github.com/apps/${encodeURIComponent(login.slice(0, -"[bot]".length))}` : `https://github.com/${encodeURIComponent(login)}`;
+};
 
 /**
  * `photocraft#15343` for a GitHub issue or PR link such as `https://github.com/storytold/photocraft/pull/15343/files#r1`,

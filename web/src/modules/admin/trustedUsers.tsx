@@ -27,8 +27,8 @@ export function TrustedUsers({ repo }: { repo: string }) {
       q.refetch();
     });
   };
-  const remove = (l: string) => void write.run(`remove:${l}`, async () => {
-    await api.repoAdmin.removeTrustedUser(repo, l);
+  const remove = (id: number) => void write.run(`remove:${id}`, async () => {
+    await api.repoAdmin.removeTrustedUser(repo, id);
     q.refetch();
   });
   return (
@@ -48,7 +48,7 @@ export function TrustedUsers({ repo }: { repo: string }) {
             </div>
             <RowMenu
               label={t("Actions for {login}", { login: u.login })}
-              actions={[{ label: t("Remove"), icon: TrashIcon, destructive: true, disabled: write.busy === `remove:${u.login}`, onSelect: () => remove(u.login) }]}
+              actions={[{ label: t("Remove"), icon: TrashIcon, destructive: true, disabled: write.busy === `remove:${u.githubId}`, onSelect: () => remove(u.githubId) }]}
             />
           </li>
         ))}
