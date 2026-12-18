@@ -172,7 +172,9 @@ export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Pr
       await audit(db, req.user.login, runner ? "discord-runner-channel" : "discord-unrunner-channel", id, runners.length ? { ...details, runners: runners.length } : details);
     }
     if (typeof alerts === "boolean") {
-      if (!await markAlerts(db, id, alerts)) throw new HttpError(404, "the bot has not reported that channel");
+      const marked = await markAlerts(db, id, alerts);
+      if (marked === "unknown") throw new HttpError(404, "the bot has not reported that channel");
+      if (marked === "forum") throw new HttpError(400, "a forum channel takes posts, not messages: the status board cannot be kept there");
       await audit(db, req.user.login, alerts ? "discord-alert-channel" : "discord-unalert-channel", id, details);
     }
   });

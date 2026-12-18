@@ -151,7 +151,7 @@ export async function saveChannels(db: Db, rows: ChannelReport[]): Promise<void>
   const q = queryDb(db);
   const values = (r: ChannelReport) => ({
     channel_id: r.channelId, guild_id: r.guildId, guild_name: r.guildName, name: r.name, parent_id: r.parentId ?? null, position: r.position ?? null,
-    category_id: r.categoryId ?? null, viewable: r.viewable === false ? 0 : 1,
+    category_id: r.categoryId ?? null, viewable: r.viewable === false ? 0 : 1, forum: r.forum ? 1 : 0,
   });
   const unique = lastBy(rows, (r) => r.channelId);
   await db.write(async () => {
@@ -161,7 +161,7 @@ export async function saveChannels(db: Db, rows: ChannelReport[]): Promise<void>
           guild_id: eb.ref("excluded.guild_id"),
           guild_name: eb.fn.coalesce("excluded.guild_name", "main.discord_channels.guild_name"),
           name: eb.fn.coalesce("excluded.name", "main.discord_channels.name"),
-          parent_id: eb.ref("excluded.parent_id"), position: eb.ref("excluded.position"), category_id: eb.ref("excluded.category_id"),
+          parent_id: eb.ref("excluded.parent_id"), position: eb.ref("excluded.position"), category_id: eb.ref("excluded.category_id"), forum: eb.ref("excluded.forum"),
           ...(withViewable ? { viewable: eb.ref("excluded.viewable") } : {}),
         }))));
       }
@@ -203,10 +203,18 @@ export async function markRunner(db: Db, channelId: string, runner: boolean): Pr
   return Number((await q.run(q.k.updateTable("main.discord_channels").set({ runner: runner ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
 }
 
-/** Turns the health-check status board of a channel on or off (src/discord/channel-alerts.ts); 0 rows changed means an unknown channel. */
-export async function markAlerts(db: Db, channelId: string, alerts: boolean): Promise<number> {
+/**
+ * Turns the health-check status board of a channel on or off (src/discord/channel-alerts.ts). "unknown": the bot has not reported the channel.
+ * "forum": turning it on is refused for a forum parent, which Discord accepts no plain message in; turning it off always works.
+ */
+export async function markAlerts(db: Db, channelId: string, alerts: boolean): Promise<"set" | "unknown" | "forum"> {
   const q = queryDb(db);
-  return Number((await q.run(q.k.updateTable("main.discord_channels").set({ alerts: alerts ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
+  if (alerts) {
+    const row = await q.get(q.k.selectFrom("main.discord_channels").select("forum").where("channel_id", "=", channelId), { label: "discord.markAlerts" });
+    if (row && Number(row.forum) === 1) return "forum";
+  }
+  const changed = Number((await q.run(q.k.updateTable("main.discord_channels").set({ alerts: alerts ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
+  return changed ? "set" : "unknown";
 }
 
 /** Sets or clears a channel's default repo. */

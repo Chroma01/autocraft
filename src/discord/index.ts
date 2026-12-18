@@ -41,6 +41,7 @@ type Channel = { id: string; name?: string; type?: number; parent_id?: string | 
 const CATEGORY = 4;
 // Text, announcement and forum channels can be watched; their threads and forum posts count under them.
 const LISTED = new Set([0, 5, 15]);
+const FORUM = 15;
 
 /** Keeps the channel list the admin page shows; no message is involved. Rows of deleted channels are removed by handleDispatch, which runs first. */
 export async function handleMeta(db: Db, type: string, d: unknown): Promise<void> {
@@ -72,7 +73,7 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
       await saveCategories(db, channels.filter((c) => c.type === CATEGORY).map((c) => category(guildId, c)));
       await saveChannels(db, [
         ...channels.filter((c) => c.type !== CATEGORY && (c.type === undefined || LISTED.has(c.type)))
-          .map((c): ChannelReport => ({ channelId: c.id, guildId, guildName: x.name ?? null, name: c.name ?? null, position: c.position, categoryId: c.parent_id, viewable: guildPerms.viewable(guildId, c.id) })),
+          .map((c): ChannelReport => ({ channelId: c.id, guildId, guildName: x.name ?? null, name: c.name ?? null, position: c.position, categoryId: c.parent_id, viewable: guildPerms.viewable(guildId, c.id), forum: c.type === FORUM })),
         ...threads(guildId, x.threads ?? []),
       ]);
     });
@@ -80,7 +81,7 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
     await saveCategories(db, [category(x.guild_id, { id: x.id, name: x.name, position: x.position })]);
   } else if ((type === "CHANNEL_CREATE" || type === "CHANNEL_UPDATE") && x.id && x.guild_id && (x.type === undefined || LISTED.has(x.type))) {
     guildPerms.setChannel(x.guild_id, x.id, x.permission_overwrites);
-    await saveChannels(db, [{ channelId: x.id, guildId: x.guild_id, guildName: null, name: x.name ?? null, position: x.position, categoryId: x.parent_id, viewable: guildPerms.viewable(x.guild_id, x.id) }]);
+    await saveChannels(db, [{ channelId: x.id, guildId: x.guild_id, guildName: null, name: x.name ?? null, position: x.position, categoryId: x.parent_id, viewable: guildPerms.viewable(x.guild_id, x.id), forum: x.type === FORUM }]);
   } else if ((type === "THREAD_CREATE" || type === "THREAD_UPDATE") && x.id && x.guild_id) {
     await saveChannels(db, threads(x.guild_id, [x as Channel]));
   } else if (type === "THREAD_LIST_SYNC" && x.guild_id) {
@@ -258,7 +259,9 @@ async function discord(args: string[]): Promise<void> {
     const allowed = guild !== undefined && (await loadRunnerRoles(db, guild)).length > 0;
     console.log(b === "off" ? `no Task Runner may be connected in ${a}` : allowed ? `Task Runners may be connected in ${a}` : `the Task Runner switch of ${a} is on, but no role of its server is allowed: nobody can connect one yet`);
   } else if (sub === "alerts-channel" && a && (b === "on" || b === "off")) {
-    if (!await markAlerts(db, a, b === "on")) die("no such channel; the bot has not reported it");
+    const marked = await markAlerts(db, a, b === "on");
+    if (marked === "unknown") die("no such channel; the bot has not reported it");
+    if (marked === "forum") die("that is a forum channel, which takes posts, not messages: the status board cannot be kept there");
     await audit(db, "cli", b === "on" ? "discord-alert-channel" : "discord-unalert-channel", a);
     console.log(b === "on" ? `the status board of health checks is kept in ${a}` : `no status board of health checks in ${a}; the board is removed`);
   } else if (sub === "runner-roles") {

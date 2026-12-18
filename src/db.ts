@@ -803,6 +803,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // 1: the health-check status board is kept in this channel and its failures and recoveries posted (src/discord/channel-alerts.ts); alerts_message is the board's message.
   ["discord_channels", "alerts", "INTEGER NOT NULL DEFAULT 0"],
   ["discord_channels", "alerts_message", "TEXT"],
+  // 1: a forum parent (Discord type 15), which takes posts and no plain message, so it cannot be an alert channel; set at the bot's next report.
+  ["discord_channels", "forum", "INTEGER NOT NULL DEFAULT 0"],
   // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
   ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // A try that ran on its starter's restricted Task Runner: its error is that runner's own text, which the self-eval does not read.

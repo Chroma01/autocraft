@@ -255,3 +255,27 @@ test("the switch is refused for a channel the bot has not reported, and kept for
   await putChannel(db, { ...operator, json: { channelId: CHANNEL, alerts: true } } as never);
   assert.equal((await listChannelBriefs(db)).find((c) => c.channelId === CHANNEL)?.alerts, true);
 });
+
+test("a forum parent is refused as an alert channel, still watchable, and a stale flag on it can be switched off", async () => {
+  const db = await scene(false);
+  const operator = { user: { login: "op", role: "operator" } };
+  const report = (forum: boolean) => saveChannels(db, [{ channelId: CHANNEL, guildId: GUILD, guildName: "Server", name: "status", viewable: true, forum }]);
+  const brief = async () => (await listChannelBriefs(db)).find((c) => c.channelId === CHANNEL);
+  await report(true);
+  await assert.rejects(
+    putChannel(db, { ...operator, json: { channelId: CHANNEL, alerts: true } } as never),
+    (e: unknown) => e instanceof HttpError && e.status === 400,
+  );
+  assert.equal(await markAlerts(db, CHANNEL, true), "forum");
+  assert.equal((await brief())?.alerts, false, "the flag stays off");
+  await putChannel(db, { ...operator, json: { channelId: CHANNEL, watched: true } } as never);
+  assert.equal((await brief())?.watched, true, "a forum parent can still be watched");
+
+  // A channel flagged while it was a text channel and since reported as a forum keeps a stale flag: switching it off works.
+  await report(false);
+  assert.equal(await markAlerts(db, CHANNEL, true), "set");
+  await report(true);
+  assert.equal((await brief())?.alerts, true);
+  await putChannel(db, { ...operator, json: { channelId: CHANNEL, alerts: false } } as never);
+  assert.equal((await brief())?.alerts, false, "the stale flag is switched off");
+});
