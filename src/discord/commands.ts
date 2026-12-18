@@ -79,12 +79,15 @@ const COMMAND_SKILLS = SKILLS.filter((s) => s.available && s.id !== "weight" && 
 /** Discord's longest option description. */
 const DESCRIPTION_MAX = 100;
 
+/** What ends a description that leaves names out. */
+const MORE = ", …";
+
 /** `head` and as many of `names` as fit in Discord's description limit, then an ellipsis for the rest. */
 function fitted(head: string, names: readonly string[]): string {
   let out = head;
   for (const [i, n] of names.entries()) {
     const next = `${out}${i ? ", " : " "}${n}`;
-    if (next.length + (i < names.length - 1 ? 2 : 0) > DESCRIPTION_MAX) return `${out}, …`;
+    if (next.length + (i < names.length - 1 ? MORE.length : 0) > DESCRIPTION_MAX) return `${out}${MORE}`;
     out = next;
   }
   return out;
