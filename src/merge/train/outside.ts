@@ -476,7 +476,7 @@ function takeOver(old: readonly Car[], cars: NewCar[], taken: Set<number>): void
   };
   pass((car) => free.find((c) => !taken.has(c.id) && c.members.some((m) => m.number === car.members[0]?.number)));
   pass((car) => free.find((c) => c.id === car.parentId));
-  pass((car) => free.find((c) => !taken.has(c.id)));
+  pass(() => free.find((c) => !taken.has(c.id)));
 }
 
 /**
