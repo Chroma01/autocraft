@@ -111,15 +111,25 @@ test("repeating drop cannot retire a classed blocker while the first check is pe
   assert.deepEqual(partOf(second, 1), partOf(first, 1));
 });
 
-test("missing, uncovered, and stale clearance cannot retire a pending blocker", () => {
+test("stale and lost reports cannot retire a pending blocker, and leave it as it was", () => {
   const pending = command(row([part(1, { class: "regression", file: "src/rows.ts" })]), [{ word: "drop", part: 1 }], "drop 1");
   const t = task({ trigger: { verify: [1] } });
   for (const r of [
-    checked(pending, t),
-    checked(pending, t, [], { verifiedClear: [1], uncovered: ["src/rows.ts"] }),
     checked(pending, { ...t, headAtStart: "old-head" }, [], { verifiedClear: [1] }),
     checked(pending, t, [], { verifiedClear: [1], reportLost: true }),
   ]) assert.deepEqual(partOf(r, 1), partOf(pending, 1));
+});
+
+test("a fresh check that leaves the part out of both lists, or could not read its file, holds it and is not run again at the head", () => {
+  const pending = command(row([part(1, { class: "regression", file: "src/rows.ts" })]), [{ word: "drop", part: 1 }], "drop 1");
+  const t = task({ trigger: { verify: [1] } });
+  for (const r of [checked(pending, t), checked(pending, t, [], { verifiedClear: [1], uncovered: ["src/rows.ts"] })]) {
+    assert.equal(partOf(r, 1).state, "listed", "missing evidence never clears the part");
+    assert.equal(partOf(r, 1).verify?.verdict, "confirmed");
+    assert.equal(partOf(r, 1).verify?.unclear, true);
+    const n = next(facts(r));
+    assert.ok(n.type === "ask" && n.ask.cause.kind === "decision" && n.ask.cause.rule === "verify", `a person decides, no second check: ${n.type}`);
+  }
 });
 
 test("the fresh check keeps a separate defect beside the verified blocker", () => {

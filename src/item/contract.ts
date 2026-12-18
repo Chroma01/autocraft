@@ -140,7 +140,7 @@ export type Part = {
    * for a person with write access to override it with a written reason on the pull request), or finds none (the part is dropped
    * with its reason, `droppedWhy`). `head` is the head the check reads: the one the question was answered at, then the one it ran at.
    */
-  verify?: { want: "drop" | "accept"; head: string; by: string; at: string; verdict?: "confirmed" };
+  verify?: { want: "drop" | "accept"; head: string; by: string; at: string; verdict?: "confirmed"; /** The check read the head but could not clear the part: it is held like a confirmed one, and not checked again at this head. */ unclear?: true };
   /** Why a part was dropped, when a fresh check found no such defect (Part.verify): the drop's record, beside droppedBy and droppedAt. */
   droppedWhy?: string;
   /** Where the finding points (the review's file and line claim). */

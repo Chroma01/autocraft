@@ -113,6 +113,18 @@ test("a re-review that finds a listed part's defect as blocking promotes that pa
   assert.equal(r.parts[0]!.blocking, true);
 });
 
+test("a re-review before the approval that finds a listed part blocking keeps that, and the approval plans it", () => {
+  const followUp = part(1, { blocking: false, title: "Drops the last row", file: "src/rows.ts", line: 7 });
+  const finding = { title: followUp.title, file: followUp.file, line: followUp.line, blocking: true, class: "regression", stop: "regression" } as const;
+  const early = reviewed(row([followUp]), [finding]);
+  assert.equal(early.parts.length, 1, "the same defect is the same part");
+  assert.equal(stateOf(early, 1), "listed", "nothing is planned before the approval");
+  assert.equal(early.parts[0]!.blocking, true);
+  assert.equal(early.parts[0]!.class, "regression");
+  assert.equal(early.parts[0]!.stop, "regression");
+  assert.equal(stateOf(mergeBy(early), 1), "planned", "the escalated blocker is fixed before the merge, not filed as a follow-up");
+});
+
 test("promotion preserves a finding's class and stop, and removes its old recommendation", () => {
   const rule = { ...MIRA, login: AUTO_RULE, via: "auto" as const };
   const followUp = part(1, { title: "Drops the last row", file: "src/rows.ts", line: 7, recommended: true, state: "planned" });

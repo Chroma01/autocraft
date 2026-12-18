@@ -1788,7 +1788,7 @@ function verifyAsk(f: PrFacts, parts: readonly Part[]): Ask {
   const fixFirst: Command[] = [{ word: "fix", parts: parts.map((p) => p.n) }, merge];
   return {
     kind: "decision",
-    text: `A fresh check of ${short(f.github.head)} confirms ${blockerList(parts)}. AutoCraft does not merge over it without a person's written reason on this pull request. Fix first, or merge with a reason?`,
+    text: `A fresh check of ${short(f.github.head)} ${parts.every((p) => p.verify?.unclear) ? "could not clear" : "confirms"} ${blockerList(parts)}. AutoCraft does not merge over it without a person's written reason on this pull request. Fix first, or merge with a reason?`,
     recommendation: fixFirst,
     options: [
       { label: "Fix first, then merge", commands: fixFirst },

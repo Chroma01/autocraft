@@ -1636,7 +1636,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const k = keyOf(f);
     const at = known.get(k);
     if (at !== undefined) {
-      if (approved && f.blocking) promote.set(at, f);
+      if (f.blocking) promote.set(at, f);
       return;
     }
     // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
@@ -1652,11 +1652,23 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const inPr = approved && task.kind === "review" && task.scope === "pre-merge" && f.inPr === true;
     added.push(!held(part) && ((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement)) ? plan(part) : part);
   });
-  if (promote.size && row.approved !== null) row.parts = row.parts.map((p, i) => {
+  // Before an approval the part only takes on what the blocking finding says (blocking, class, stop); approval plans it (planBlockersAtApproval).
+  if (promote.size) row.parts = row.parts.map((p, i) => {
     const finding = promote.get(i);
-    return finding ? promoted(p, row.approved!, task, finding) : p;
+    if (!finding) return p;
+    return row.approved !== null ? promoted(p, row.approved, task, finding) : escalated(p, finding);
   });
   if (added.length) row.parts = [...row.parts, ...added];
+}
+
+/**
+ * A blocking finding of an item not yet approved that a part the item has already names (the same title, file and line) escalates:
+ * the part keeps what the stronger finding says (blocking, class, stop) and stays as it is otherwise, so the approval plans it
+ * (planBlockersAtApproval). Placement, accepted, fixed and dropped parts and parts a fresh check is deciding are not reopened. Pure.
+ */
+function escalated(p: Part, finding: NonNullable<TaskResult["findings"]>[number]): Part {
+  if (p.placement || p.accepted || p.verify || p.state === "dropped" || p.state === "fixed") return p;
+  return { ...p, blocking: true, ...(finding.class && { class: finding.class }), ...(finding.stop && { stop: finding.stop }) };
 }
 
 /**
@@ -1679,7 +1691,8 @@ function promoted(p: Part, approval: By, task: Task, finding: NonNullable<TaskRe
 
 /**
  * The end of a fresh check (Part.verify): each part it decides is confirmed when the review reads its defect at the head, and
- * otherwise cleared: dropped, with the reason recorded (droppedWhy). Parts a check did not name are left as they are.
+ * cleared (dropped, with the reason recorded: droppedWhy) when it verified the defect absent. A part it neither confirms nor clears
+ * (not read, or left out of both lists) is held as a confirmed one (`unclear`). Parts a check did not name are left as they are.
  */
 function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, liveHead: string | null): void {
   const head = task.headAtStart;
@@ -1694,7 +1707,11 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
     if (findings.some((f) => f.blocking && (f.part === p.n || (f.part === undefined && f.title === p.title && f.file === p.file && f.line === p.line)))) {
       return { ...p, state: "listed" as const, verify: { ...verify, verdict: "confirmed" as const } };
     }
-    if ((p.file === undefined ? uncovered.length > 0 : uncovered.includes(p.file)) || !result.verifiedClear?.includes(p.n)) return p;
+    // A check that could not read the part, or did not clear it, never clears it. It holds the part like a confirmed one: the same final
+    // review at the same head would end the same way, so next() would start it again without end.
+    if ((p.file === undefined ? uncovered.length > 0 : uncovered.includes(p.file)) || !result.verifiedClear?.includes(p.n)) {
+      return { ...p, state: "listed" as const, verify: { ...verify, verdict: "confirmed" as const, unclear: true as const } };
+    }
     return { ...p, state: "dropped" as const, droppedBy: p.verify.by, droppedAt: at, droppedWhy: t("a fresh check of {head} found no such defect", { head: short(head) }), verify };
   });
 }
