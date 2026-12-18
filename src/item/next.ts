@@ -415,8 +415,9 @@ export function nextPr(f: PrFacts): Next {
   // go first, and the merge waits for the answer.
   const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts) : [];
   if (regressed.length) return { type: "ask", ask: regressionAsk(f, regressed), why: `The merge waits for a person: its review found ${stopList(regressed)}` };
-  // A blocker a fresh check confirmed holds until a person's merge gives a written reason for it, or it is fixed (Part.verify).
-  const confirmed = confirmedParts(f.row.parts);
+  // A blocker a fresh check confirmed holds until a person's merge gives a written reason for it, or it is fixed (Part.verify). Only a
+  // merge waits for it: goal review asks no merge question, its recommendation goes on below.
+  const confirmed = goal === "merge" ? confirmedParts(f.row.parts) : [];
   if (confirmed.length) return { type: "ask", ask: verifyAsk(f, confirmed), why: `A fresh check confirmed ${blockerList(confirmed)}; the merge waits for a person's written reason` };
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
@@ -1139,7 +1140,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until a person's answer takes over the approval (src/commands/apply.ts keepApproval), or no part stops the merge any more.
         case "auto-stop": return f.row.approved?.login === AUTO_RULE && stopParts(f.row.parts).length > 0;
         // Until a person's merge with a written reason accepts each blocker a fresh check confirmed (Part.verify), or it is fixed or dropped.
-        case "verify": return confirmedParts(f.row.parts).length > 0;
+        case "verify": return f.row.goal === "merge" && confirmedParts(f.row.parts).length > 0;
         // Until each regression it names, or found since, is fixed, dropped or accepted (src/commands/apply.ts), or a person's approval goes.
         case "regression": return personApproved(f.row) && regressionParts(f.row.parts).length > 0;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.

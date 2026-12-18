@@ -132,6 +132,12 @@ test("a fresh check that leaves the part out of both lists, or could not read it
   }
 });
 
+test("on a goal-review item a confirmed blocker asks no merge question: the recommendation goes on", () => {
+  const confirmed = row([part(1, { class: "regression", verify: { want: "drop", head: HEAD, by: MIRA.login, at: NOW, verdict: "confirmed" } })], { goal: "review", approved: null });
+  const n = next(facts(confirmed));
+  assert.ok(n.type === "ask" && !(n.ask.cause.kind === "decision" && n.ask.cause.rule === "verify"), `no merge question: ${n.type}`);
+});
+
 test("the fresh check keeps a separate defect beside the verified blocker", () => {
   const { title, file, line } = REGRESSION;
   const pending = command(row([part(1, { class: "regression", title, file, line, state: "planned" })]), [{ word: "drop", part: 1 }], "drop 1");

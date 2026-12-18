@@ -295,6 +295,24 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   await tdb.close();
 });
 
+test("a regression part filed in an upstream repo starts no automatic fix: that fix targets an issue of the PR's own repo", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const app = { repo: "widget", number: 9 };
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
+  for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
+  await writeSetting(db, "pipeline_enabled", "1");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
+  const r = await ensureItemRow(db, app, "pr", AT);
+  const parts = [{ n: 1, title: "The colour parser drops the alpha channel", detail: "Broken.", source: "review" as const, blocking: true, class: "regression" as const, placement: { upstream: "corelib", issueIn: "upstream" as const }, state: "listed" as const }];
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
+  const [up] = await followUpEffects(db, app, AT);
+  assert.ok(up?.kind === "open-issue" && up.repo === "corelib", "filed upstream");
+  assert.equal(up.class, "regression");
+  assert.ok(!up.regression, "an upstream issue number is no issue of the PR's repo");
+  await tdb.close();
+});
+
 async function mergedWith(db: Db, parts: ItemRow["parts"]): Promise<void> {
   const r = await ensureItemRow(db, ITEM, "pr", AT);
   assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
