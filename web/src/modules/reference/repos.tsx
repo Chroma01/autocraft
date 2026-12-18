@@ -101,17 +101,22 @@ function ReposList() {
 
 /** The settings of a repo (build features, checks), for whoever runs it; operators also untrack it. */
 function Settings({ name }: { name: string }) {
-  const { data } = useQuery("repo-admin", (a) => a.repoAdmin.list());
+  // A list of the one repo, so the repo-admin writes patch it as they patch every cached list.
+  const q = useQuery(`repo-admin:${name}`, async (a) => [await a.repoAdmin.settings(name)]);
   const write = useRepoWrite();
   const operator = useUser().role === "operator";
-  const r: TrackedRepo | undefined = data?.find((x) => x.name === name);
-  if (!r?.tracked) return null;
+  const r: TrackedRepo | undefined = q.loading ? undefined : q.data?.find((x) => x.name === name);
+  if (r && !r.tracked) return null;
   return (
     <Fold title={t("Settings")} className="border-t border-line pt-3">
       <div className="pb-2">
-        <ErrorLine error={write.error} />
-        <RepoSettings r={r} write={write} />
-        {operator && <div className="mt-4"><Toggle r={r} write={write} /></div>}
+        <ErrorLine error={write.error ?? q.error?.message} />
+        {r ? (
+          <>
+            <RepoSettings r={r} write={write} />
+            {operator && <div className="mt-4"><Toggle r={r} write={write} /></div>}
+          </>
+        ) : !q.error && <Loading />}
       </div>
     </Fold>
   );

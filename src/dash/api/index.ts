@@ -224,6 +224,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/contributors/rule", adm.saveRule),
     post("/api/contributors/:login/override", async (db, req) => adm.override(db, req, opts.githubUserId ?? githubUserId)),
     get("/api/repos/all", adm.allRepos),
+    get("/api/repos/settings", adm.repoSettings),
     post("/api/repos/track", async (db, req) => adm.track(db, req, true)),
     post("/api/repos/untrack", async (db, req) => adm.track(db, req, false)),
     get("/api/sandbox/workspace", adm.workspaceInfo),

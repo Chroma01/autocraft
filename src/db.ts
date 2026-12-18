@@ -877,6 +877,9 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
   // One restricted Task Runner per login (src/data/access/tokens.ts approveRunnerLoginRestricted inserts on conflict do nothing).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
+  // The issue in work whose PR an item is (src/data/control/started.ts startedExpr): without it Postgres may scan the repo's
+  // item_state rows once per row it scopes, which took the label plan past the statement timeout.
+  "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

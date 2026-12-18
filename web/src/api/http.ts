@@ -144,7 +144,7 @@ export function createHttpApi(): Api {
       set: (repo, on) => post(`/api/repos/${encodeURIComponent(repo)}/switch`, { on }),
     },
     repoAdmin: {
-      list: () => get("/api/repos/all"),
+      settings: (name) => get(`/api/repos/settings?name=${encodeURIComponent(name)}`),
       track: (name) => post("/api/repos/track", { name }),
       untrack: (name) => post("/api/repos/untrack", { name }),
       setOptionalCheck: (name, check, on) => post(on ? "/api/repos/optional-check-add" : "/api/repos/optional-check-remove", { name, check }),

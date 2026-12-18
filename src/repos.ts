@@ -121,9 +121,10 @@ export type RepoRow = {
   name: string; owner: string | null; tracked: number; on: number; open_prs: number | null; open_issues: number | null; rows: number; synced_at: string | null;
 };
 
-// Every known repo, tracked first.
-export async function listAll(db: Db): Promise<RepoRow[]> {
-  const [repos, tracked, counts] = await db.together(() => Promise.all([loadRepos(db, { all: true }), loadTrackedRepos(db), countItemsByRepo(db)]));
+// Every known repo, tracked first; or only the named one.
+export async function listAll(db: Db, only?: string): Promise<RepoRow[]> {
+  const names = only === undefined ? undefined : [only];
+  const [repos, tracked, counts] = await db.together(() => Promise.all([loadRepos(db, { all: true, names }), loadTrackedRepos(db, names), countItemsByRepo(db, names)]));
   const rows = new Map<string, RepoRow>();
   for (const r of repos.values()) {
     const t = tracked.get(r.name);

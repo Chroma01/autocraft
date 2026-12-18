@@ -144,9 +144,9 @@ export interface Api {
     get(repo: RepoName): Promise<RepoSwitch>;
     set(repo: RepoName, on: boolean): Promise<RepoSwitch>;
   };
-  /** Operator only: every org repo and whether it is tracked. */
+  /** Operators and maintainers read a repo's settings; the writes answer with the repo they changed, track and untrack with every repo. */
   repoAdmin: {
-    list(): Promise<TrackedRepo[]>;
+    settings(name: RepoName): Promise<TrackedRepo>;
     track(name: RepoName): Promise<TrackedRepo[]>;
     untrack(name: RepoName): Promise<TrackedRepo[]>;
     setOptionalCheck(name: RepoName, check: string, on: boolean): Promise<TrackedRepo>;

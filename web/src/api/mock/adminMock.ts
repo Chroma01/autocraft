@@ -318,9 +318,12 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       },
     },
     repoAdmin: {
-      list() {
+      settings(name) {
         if (me.role === "viewer") throw new Error("only operators and maintainers read the repo settings");
-        return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
+        const r = repos.find((x) => x.name === name);
+        if (!r) throw new Error(`${name} is not a known repo`);
+        // A repo's settings read its label plan, the slowest read of the page.
+        return wait(r, 800);
       },
       async track(name) {
         requireOperator("manage tracked repos");
@@ -335,7 +338,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         r.mainFixing ??= { approved: false, approvedBy: null, approvedAt: null };
         log("repo-track", name);
         changed();
-        return this.list();
+        return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
       },
       async untrack(name) {
         requireOperator("manage tracked repos");
@@ -347,7 +350,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         r.on = false;
         log("repo-untrack", name);
         changed();
-        return this.list();
+        return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
       },
       async setOptionalCheck(name, check, on) {
         requireRun(name);

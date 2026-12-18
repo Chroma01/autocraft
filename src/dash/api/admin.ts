@@ -272,13 +272,19 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
   return await repoRows(db, req);
 }
 
+/** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who read every repo's (allRepos). */
+export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
+  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
+  return await oneRepo(db, req, required(req.query.get("name"), "name"));
+}
+
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
   const [rows, mainFix, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
-    listAll(db), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
+    listAll(db, only), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
   ]));
-  return await Promise.all(rows.filter((r) => only === undefined || r.name === only).map(async (r): Promise<TrackedRepo> => {
+  return await Promise.all(rows.map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
     const c = countPlan(plans.get(r.name) ?? []);
     const fix = mainFix.get(r.name);
@@ -297,7 +303,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
   }));
 }
 
-// One repo, for the endpoints that change a single repo's settings: the web patches it into its list, so the answer skips every other repo's label plan.
+// One repo, for the repo page and the endpoints that change a single repo's settings: no other repo's label plan or counts.
 async function oneRepo(db: Db, req: Req, name: string): Promise<TrackedRepo> {
   const [r] = await repoRows(db, req, name);
   if (!r) throw new HttpError(404, `${name} is not a known repo`);

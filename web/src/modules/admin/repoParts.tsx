@@ -29,9 +29,12 @@ export type Write = Omit<ReturnType<typeof useWrite>, "run"> & {
 
 const isRepo = (x: unknown): x is TrackedRepo => !!x && typeof x === "object" && !Array.isArray(x) && "name" in x;
 
+/** The cached repo settings: each repo page's (`repo-admin:<name>`, a list of that repo), all of them lists of TrackedRepo. */
+const ADMIN = { predicate: (q: { queryKey: readonly unknown[] }) => String(q.queryKey[0]).startsWith("repo-admin") };
+
 /**
  * useWrite for the repo-admin writes. An endpoint answers with the one repo it changed; that repo replaces its entry in
- * the cached list (only the optimistic fields when there is a patch, so presses in flight keep their own state).
+ * the cached lists (only the optimistic fields when there is a patch, so presses in flight keep their own state).
  * Presses on one switch are sent in order.
  */
 export function useRepoWrite(): Write {
@@ -43,7 +46,7 @@ export function useRepoWrite(): Write {
   const queue = useRef(new Map<string, Promise<unknown>>());
   const pending = useRef(new Map<string, number>());
   const edit = useCallback(
-    (fn: (list: TrackedRepo[]) => TrackedRepo[]) => qc.setQueriesData<TrackedRepo[]>({ queryKey: ["repo-admin"] }, (list) => (list ? fn(list) : list)),
+    (fn: (list: TrackedRepo[]) => TrackedRepo[]) => qc.setQueriesData<TrackedRepo[]>(ADMIN, (list) => (list ? fn(list) : list)),
     [qc],
   );
   const run = useCallback(
@@ -55,7 +58,7 @@ export function useRepoWrite(): Write {
         if (Array.isArray(out)) {
           // Owners first: the views that re-render with the new list build links from them.
           await api.repoOwners().then(setRepoOwners, () => {});
-          qc.setQueriesData({ queryKey: ["repo-admin"] }, out);
+          qc.setQueriesData(ADMIN, out);
         } else if (isRepo(out)) {
           const fields = opt ? settled(Object.keys(opt.patch(out)).filter((k) => k in out)) : null;
           edit((l) => l.map((x) => (x.name !== out.name ? x : fields ? { ...x, ...Object.fromEntries(fields.map((k) => [k, out[k as keyof TrackedRepo]])) } : out)));
@@ -64,7 +67,7 @@ export function useRepoWrite(): Write {
       };
       if (!opt) return base(key, send);
       // A refetch that started before this press would bring back the old state.
-      void qc.cancelQueries({ queryKey: ["repo-admin"] });
+      void qc.cancelQueries(ADMIN);
       let before: Partial<TrackedRepo> = {};
       edit((l) =>
         l.map((x) => {
@@ -89,7 +92,7 @@ export function useRepoWrite(): Write {
           } finally {
             for (const k of fields) pending.current.set(slot(k), (pending.current.get(slot(k)) ?? 1) - 1);
             // A refetch that landed while presses were in flight may carry old state; once none is, read the truth again.
-            if (![...pending.current.values()].some((n) => n > 0)) void qc.invalidateQueries({ queryKey: ["repo-admin"] });
+            if (![...pending.current.values()].some((n) => n > 0)) void qc.invalidateQueries(ADMIN);
           }
         }),
       );
