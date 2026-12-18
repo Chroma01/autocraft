@@ -3,6 +3,7 @@ import { switchesChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { isRepoKey } from "../../owners.ts";
 import { addAudit } from "./audit.ts";
 import { holdTracked, processTracked, readingMark } from "./held.ts";
 import type { TrackedRepo } from "./types.ts";
@@ -95,7 +96,7 @@ export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean;
   const r = await db.write(async () => {
     const names = [...new Set(rows.map((x) => x.repo))];
     const review = new Map((await q.all(q.k.selectFrom("main.tracked_repos").select(["name", "pipeline"]).where(kx.inList(db, "name", names)))).map((x) => [x.name, Number(x.pipeline) === 1]));
-    for (const n of names) if (!NAME.test(n) || !review.has(n)) throw new RepoSwitchError(`${n} is not tracked`);
+    for (const n of names) if (!isRepoKey(n) || !review.has(n)) throw new RepoSwitchError(`${n} is not tracked`);
     const at = new Date().toISOString();
     const audits: { repo: string; switch: AutoSwitch; on: boolean }[] = [];
     const flip = async (repos: string[], s: AutoSwitch, on: boolean): Promise<string[]> => {

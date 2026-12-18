@@ -1097,8 +1097,8 @@ query($owner: String!, $name: String!) {
 /**
  * Writes the repo rows read from GitHub, plus `inside` in the same write, and returns the key each was written to (null: not
  * written). A repo is matched to its row by its GitHub id first, so a rename or transfer updates the row it was read for (`key`);
- * without an id, a name known under another owner is not written (saveRepoList). The writer also clears the not-found record of
- * every repo it wrote.
+ * a new repo gets a row of its own, also when another owner's repo has its name (saveRepoList). The writer also clears the
+ * not-found record of every repo it wrote.
  */
 async function writeRepoRows(db: Db, repos: RepoNode[], inside: () => Promise<void> = async () => {}): Promise<(string | null)[]> {
   return await db.write(async () => {
@@ -1126,8 +1126,8 @@ function readFor(key: string, owner: string, r: Node): RepoNode | null {
 /** Whether GitHub answered a read of `owner/gh` with another owner or name: the repo was renamed or transferred. */
 const moved = (gh: string, r: RepoNode, owner: string): boolean => r.owner.toLowerCase() !== owner.toLowerCase() || String(r.name).toLowerCase() !== gh.toLowerCase();
 
-/** The message of a repo GitHub answered for that no row takes: the name is another owner's, or now another repo's. */
-const notWritten = (r: RepoNode): GithubError => new GithubError(`the name is known under another owner than ${r.owner}, or as another repo`, 0, "NOT_FOUND");
+/** The message of a repo GitHub answered for that no row takes: the row read for it, or its name under its owner, is another repo's. */
+const notWritten = (r: RepoNode): GithubError => new GithubError(`${r.owner}/${r.name} is now another repo than the one AutoCraft knows under that name`, 0, "NOT_FOUND");
 
 // Lists the home org's repos. Repos of other owners are tracked one by one by name, never listed;
 // a failure reading one is logged and leaves the rest of the sync alone. Without `list` (tracked-only mode) nothing is listed: every

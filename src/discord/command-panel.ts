@@ -5,7 +5,8 @@
 // repo, with its break and its AutoCraft switch. The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
 // never question text or item titles. It is kept current from the live topics that change with it (repos, steps, limits, queue),
 // and re-rendered in full every minute for what has no topic (open questions).
-import { loadRepoSwitches, loadTrackedRepos, loadTrips, pulledBy, pullBreak, resumeStage, setRepoSwitches, parseRepoName } from "../data/control/index.ts";
+import { loadRepoSwitches, loadTrackedRepos, loadTrips, pulledBy, pullBreak, resumeStage, setRepoSwitches } from "../data/control/index.ts";
+import { isRepoKey, keyOfWritten } from "../owners.ts";
 import { loadCommandPanels, setCommandMessage } from "../data/discord/index.ts";
 import { mergeBreakerKey } from "../item/merge-breaker.ts";
 import type { TripRow } from "../data/control/types.ts";
@@ -281,6 +282,8 @@ export const DURATIONS: Record<string, { label: string; ms: number | null }> = {
 };
 
 const REASON_MAX = 200;
+/** A repo as a person types it: `owner/name`, or a bare name of the home owner's (keyOfWritten). */
+const WRITTEN_REPO = /^(?:[A-Za-z0-9-]{1,39}\/)?[A-Za-z0-9._-]{1,100}$/;
 
 export type PanelDeps = { db: Db; keys: DiscordKeys; rest: CommandRest; log: (l: string) => void; permission?: PermissionFn };
 
@@ -288,7 +291,7 @@ export type PanelDeps = { db: Db; keys: DiscordKeys; rest: CommandRest; log: (l:
 async function openView(call: Call, d: PanelDeps, repo: string): Promise<void> {
   const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
   if (!who.ok) return void await call.edit({ content: who.why });
-  const tracked = parseRepoName(repo) !== null && (await loadTrackedRepos(d.db, [repo])).has(repo);
+  const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
   if (!tracked) return void await call.edit({ content: `${repo} is not a tracked repo.` });
   await call.edit(renderRepoView(await loadBoard(d.db), repo));
 }
@@ -321,9 +324,9 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         });
       case "findform": {
         const repo = (call.fields().repo ?? "").trim();
-        if (!parseRepoName(repo)) return void await call.reply({ content: "Type a repo name: the letters, digits, dots, dashes and underscores of a tracked repo." });
+        if (!WRITTEN_REPO.test(repo)) return void await call.reply({ content: "Type a repo name: the letters, digits, dots, dashes and underscores of a tracked repo, as owner/name for another owner than the home owner." });
         await call.defer();
-        return await openView(call, d, repo);
+        return await openView(call, d, keyOfWritten(repo));
       }
       case "view":
         await call.ack();

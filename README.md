@@ -149,7 +149,7 @@ autocraft-server repos list
 autocraft-server sync                   # first sync of the tracked repos
 ```
 
-Repo names are unique across owners and case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
+Two owners may each have a tracked repo of one name. Names are case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
 
 Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd unit (`deploy/systemd/autocraft-periodic.service`, one long-lived process that also reads webhook items again) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
 

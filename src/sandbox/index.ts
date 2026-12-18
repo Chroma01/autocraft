@@ -4,7 +4,7 @@
 import { accessSync, constants, existsSync, realpathSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { SHARED_NAME } from "./command.ts";
+import { sharedName } from "./command.ts";
 import { pruneSessionStores } from "./session-store.ts";
 import { buildCheckout, checkoutRoot, exists, pruneCheckoutsSoon } from "./checkout.ts";
 
@@ -60,12 +60,12 @@ export async function checkoutForCommit(repo: string, branch: string, sha: strin
  * hold `head`), so a failed read never passes for a range without commits.
  */
 export async function commitsSince(repo: string, head: string, sinceIso: string, max: number): Promise<{ sha: string; at: string; subject: string; files: string[] }[]> {
-  if (!SHARED_NAME.test(repo)) throw new Error(`${repo} is not a plain repository name`);
+  if (!sharedName(repo)) throw new Error(`${repo} is not a plain repository name`);
   return new Git(exec, fixupDir(), repo).logSince(head, sinceIso, max);
 }
 
 async function checkoutOf(repo: string, sha: string, label: string, log: (line: string) => void, fetch: (g: Git) => Promise<string | null>): Promise<string | null> {
-  if (!SHARED_NAME.test(repo)) return null;
+  if (!sharedName(repo)) return null;
   try {
     const dest = join(checkoutRoot(), repo, sha);
     pruneCheckoutsSoon(checkoutRoot(), MAX_AGE_MS);

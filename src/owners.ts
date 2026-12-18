@@ -3,7 +3,8 @@
 // The key is never used as a GitHub name: every name AutoCraft sends to GitHub or shows comes from slugOf, ghRepo or ghNameOf
 // (test/repo-slug-source.test.ts). A repo without a row has no owner: nothing reads it from GitHub or writes to it until it has
 // one (UnknownOwnerError). A repo GitHub data names (a webhook, an installation) is matched to its row by the repo's GitHub id,
-// else by its exact `owner/name` (resolveRepo), never by the name alone.
+// else by its exact `owner/name` (resolveRepo), never by the name alone. Two owners may each have a repo of one name: the first
+// row's key is the name, a later one's an allocated key (`owner+name`, ALLOCATED_KEY) that no GitHub name equals.
 //
 // The home owner is the instance's own org (settings `home_owner`, else the AUTOCRAFT_HOME_OWNER environment variable).
 // It is used only where a home org is meant: the sync lists its repos, and a bare ref (`craft-libs#12`) a person or model
@@ -21,6 +22,11 @@ export type OwnerTable = { rows: OwnerRow[]; home: string | null };
 
 export const HOME_OWNER_KEY = "home_owner";
 export const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const GH_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+/** A key allocated to a repo whose name is already another row's key: `owner+name`, `owner+name+2`, ... (src/data/mirror/repos.ts newKeys). */
+export const ALLOCATED_KEY = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\+[A-Za-z0-9._-]{1,100}(?:\+[0-9]{1,6})?$/;
+/** Whether `s` has the form of a repo key: a GitHub repo name, or an allocated key. */
+export const isRepoKey = (s: string): boolean => GH_NAME.test(s) || ALLOCATED_KEY.test(s);
 
 /** A read or write of a repo whose owner is not known: nothing was asked of GitHub. */
 export class UnknownOwnerError extends Error {
@@ -369,8 +375,6 @@ export function knownSlugs(): Record<string, string> {
 
 /** The repo maps a task carries: `slugs` (knownSlugs), and `owners` (knownOwners), all a task from an older server has. */
 export type TaskRepos = { slugs?: Record<string, string>; owners?: Record<string, string> };
-
-const GH_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
 /**
  * slugOf() for a process with no database (a build pod, a worker): from the slugs the server sent with its task, else from its

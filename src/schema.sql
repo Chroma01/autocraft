@@ -1,7 +1,7 @@
 -- Mirror tables: written only by `autocraft-server sync`, overwritten from GitHub.
 
 CREATE TABLE IF NOT EXISTS repos (
-  name TEXT PRIMARY KEY,              -- "photocraft"; unique across owners
+  name TEXT PRIMARY KEY,              -- the key: "photocraft", or "acme+photocraft" beside another owner's (newKeys)
   owner TEXT NOT NULL,                -- GitHub org or user; every row names one
   visibility TEXT,
   default_branch TEXT,
@@ -442,7 +442,7 @@ CREATE TABLE IF NOT EXISTS discord_events (
 );
 CREATE INDEX IF NOT EXISTS discord_events_at ON discord_events (at);
 -- Public repos of any owner the Discord issue bot files into without tracking them: no sync, no pipeline, no search.
--- A name here is never a tracked repo or a `repos` row of another owner (repo names are unique across owners).
+-- A name here is never a tracked repo's key: the bot's select names tracked repos by key and these by name.
 CREATE TABLE IF NOT EXISTS discord_filing_repos (
   name TEXT PRIMARY KEY,
   owner TEXT NOT NULL,

@@ -3,13 +3,13 @@
 // GitHub link. Coverage is read when it is needed (appCovers), never stored. Sync, the pipeline and the bot's search never
 // read this table. The one write such a repo gets is the bot's new issue and its label (guardBotFiling in src/github/guard.ts).
 import { execFile } from "node:child_process";
-import { ghNameOf, homeOwner, OWNER, shownRepo, slugOf, splitSlug } from "../owners.ts";
+import { ghNameOf, homeOwner, knownSlug, OWNER, shownRepo, slugOf, splitSlug } from "../owners.ts";
 import { listRepoOwner, ownerAllowed } from "../github/allowed-owners.ts";
 import { appCoverage, githubIdentity } from "../github/identity.ts";
 import { AppReadError, readEnv } from "../github/read.ts";
 import { publicRepoNames } from "../public/status.ts";
 import { trackedRepos } from "./store.ts";
-import { loadReleaseAppNames, loadRepos } from "../data/mirror/index.ts";
+import { loadReleaseAppNames } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { botRepoOf, listFilingRepos, listHiddenRepos, loadFilingState, offeredRepos, removeFilingRepo as removeFiling, saveFilingRepo, setHiddenRepos, type BotRepo, type FilingRepo } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
@@ -81,7 +81,7 @@ function parseSlug(input: string): { owner: string; name: string } {
 
 /**
  * Adds a filing-only repo after GitHub confirms that it is public and takes issues; the GitHub App need not cover it.
- * Refuses a name that is tracked, known under another owner, or already on the list, and an owner that is not an allowed
+ * Refuses a name that is a tracked repo's key (the bot's select names tracked repos by key) or already on the list, and an owner that is not an allowed
  * owner of the GitHub App (src/github/allowed-owners.ts) while that list has accounts, covered or not: an installation
  * the owner makes later is then kept. `mode` is the coverage read now ("link" also when GitHub could not confirm it, `why` says which).
  * Audited as `discord-filing-add` with the mode.
@@ -98,11 +98,14 @@ export async function addFilingRepo(db: Db, by: string, input: string, deps: { r
   if (facts.archived) throw new FilingRepoError(`${owner}/${name} is archived.`);
   if (!await ownerAllowed(db, owner)) throw new FilingRepoError(`${owner} is not an allowed owner of the GitHub App.`);
   const lower = name.toLowerCase();
-  const [tracked, repos, filing] = await db.together(() => Promise.all([loadTrackedRepos(db), loadRepos(db, { all: true }), listFilingRepos(db)]));
-  const trackedName = [...tracked.keys()].find((n) => n.toLowerCase() === lower);
-  if (trackedName) throw new FilingRepoError(`${trackedName} is a tracked repo; the bot offers it while it is public.`);
-  const known = [...repos.values()].find((r) => r.name.toLowerCase() === lower);
-  if (known && known.owner && known.owner.toLowerCase() !== owner.toLowerCase()) throw new FilingRepoError(`${name} is already known under ${known.owner}; repo names are unique across owners.`);
+  const [tracked, filing] = await db.together(() => Promise.all([loadTrackedRepos(db), listFilingRepos(db)]));
+  const trackedKey = [...tracked.keys()].find((n) => n.toLowerCase() === lower);
+  if (trackedKey) {
+    const slug = knownSlug(trackedKey);
+    throw new FilingRepoError(slug?.toLowerCase() === `${owner}/${name}`.toLowerCase()
+      ? `${slug} is a tracked repo; the bot offers it while it is public.`
+      : `The bot offers the tracked repo ${slug ?? trackedKey} under the name ${trackedKey}; it holds one repo of a name.`);
+  }
   const listed = filing.find((f) => f.name.toLowerCase() === lower);
   if (listed) throw new FilingRepoError(`${listed.owner}/${listed.name} is already on the list.`);
   const c = await appCoverage(owner, name, deps.mint);

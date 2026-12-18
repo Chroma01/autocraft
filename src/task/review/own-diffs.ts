@@ -4,7 +4,7 @@
 import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { ghRepo, slugOf } from "../../owners.ts";
-import { SHARED_NAME } from "../../sandbox/command.ts";
+import { sharedName } from "../../sandbox/command.ts";
 import { cachedDiff, gh, ghDiff, type DiffFetcher, type DiffResult } from "./diff.ts";
 
 /** `before`: the PR's own diff at the earlier head; `after`: at the later one. */
@@ -32,7 +32,7 @@ export async function ownDiffsAt(git: Git, from: string, to: string, baseTip: st
  * review's checkout uses too. A head the PR no longer has (a force-push) is fetched by its id. No size limit: the diff is computed locally.
  */
 export async function gitOwnDiffs(repo: string, number: number, baseRef: string, from: string, to: string, git = new Git(exec, fixupDir(), repo)): Promise<OwnDiffs> {
-  if (!SHARED_NAME.test(repo) || !BASE_NAME.test(baseRef) || !SHA.test(from) || !SHA.test(to)) return { ok: false, error: "unusable repository, branch or commit name" };
+  if (!sharedName(repo) || !BASE_NAME.test(baseRef) || !SHA.test(from) || !SHA.test(to)) return { ok: false, error: "unusable repository, branch or commit name" };
   try {
     const { owner: org, name: ghName } = ghRepo(repo);
     const baseTip = await git.fetchBase(org, ghName, baseRef);
@@ -71,7 +71,7 @@ export const roundOwnDiffs: OwnDiffReader = async (repo, number, baseRef, from, 
  * two would show it, from the shared repository cache the workspace's seed reads too. No size limit: the diff is computed locally.
  */
 export async function gitPrDiff(repo: string, number: number, at: { head: string; base: string }, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
-  if (!SHARED_NAME.test(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+  if (!sharedName(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
   try {
     const { owner: org, name: ghName } = ghRepo(repo);
     await git.fetchPr(org, ghName, number).catch(() => null);
@@ -112,7 +112,7 @@ export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? aw
  * its id when the cache lacks it), else GitHub's compare of the two.
  */
 export async function carFixDiff(repo: string, tip: string, commit: string, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
-  if (!SHARED_NAME.test(repo) || !SHA.test(tip) || !SHA.test(commit)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+  if (!sharedName(repo) || !SHA.test(tip) || !SHA.test(commit)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
   let fromGit = "";
   try {
     const { owner: org, name: ghName } = ghRepo(repo);

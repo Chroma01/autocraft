@@ -2,6 +2,7 @@
 // reads: runners.remote_calls
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
+import { isRepoKey } from "../../owners.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
@@ -24,7 +25,6 @@ export const DEFAULT_WORKSPACE_DEADLINE_SEC = 4 * 3600;
 export const WORKSPACE_LAYOUT_CI = 2;
 const NUMERIC = ["create_tries", "next_call", "volume_fresh", "resume_tries", "layout", "remote_call_id"] as const;
 const SHA = /^[0-9a-f]{40}$/;
-const REPO = /^[A-Za-z0-9._-]{1,100}$/;
 
 /** Every column but the checkpoint, which only a resume and `workspace show` read. */
 const COLUMNS = [
@@ -129,7 +129,7 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
   const q = queryDb(db), { k } = q;
   const deadline = (r: WorkspaceRequest): number => r.limits?.deadlineSec ?? DEFAULT_WORKSPACE_DEADLINE_SEC;
   for (const r of rows) {
-    if (!REPO.test(r.repo)) throw new WorkspaceError(400, "repo must be a repository name");
+    if (!isRepoKey(r.repo)) throw new WorkspaceError(400, "repo must be a repository name");
     if (!SHA.test(r.baseSha)) throw new WorkspaceError(400, "the base must be a full 40-character commit sha");
     const d = deadline(r);
     if (!Number.isInteger(d) || d < 300 || d > 24 * 3600) throw new WorkspaceError(400, "deadlineSec must be 300 to 86400");

@@ -50,7 +50,7 @@ import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, namedFailure, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { isAncestor } from "../deps/history.ts";
-import { SHARED_NAME } from "../sandbox/command.ts";
+import { sharedName } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
@@ -1244,7 +1244,7 @@ const SHA40 = /^[0-9a-f]{40}$/;
 /** The real `TestedHolds`: AutoCraft's clone for ancestry, GitHub for the failing pull_request run's base (`readTested`). */
 function gitTested(root = fixupDir(), tested: TestedRead = readTested): TestedHolds {
   return async (repo, number, head, shas) => {
-    if (!SHARED_NAME.test(repo) || !SHA40.test(head) || !shas.every((s) => SHA40.test(s))) return null;
+    if (!sharedName(repo) || !SHA40.test(head) || !shas.every((s) => SHA40.test(s))) return null;
     const git = new Git(exec, root, repo), { owner: org, name: ghName } = ghRepo(repo);
     try {
       if (!await git.fetchCommit(org, ghName, head)) {
@@ -1278,7 +1278,7 @@ export type StartsUnder = (repo: string, number: number, head: string, shas: rea
 export function gitStartsUnder(root = fixupDir(), gitOf: (repo: string) => Git = (repo) => new Git(exec, root, repo)): StartsUnder {
   return async (repo, number, head, shas) => {
     const out = new Set<string>();
-    if (!SHARED_NAME.test(repo) || !SHA40.test(head)) return out;
+    if (!sharedName(repo) || !SHA40.test(head)) return out;
     const git = gitOf(repo), { owner: org, name: ghName } = ghRepo(repo);
     try {
       if (!await git.fetchCommit(org, ghName, head)) {

@@ -14,7 +14,7 @@ import { outsideJob } from "./runner/job-scope.ts";
 import { addAudit, addTrackedRepo, deleteSetting, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, removeTrackedRepo, setRepoSwitch, setting, setTestRepo, writeSetting, type RepoSwitchRow } from "./data/control/index.ts";
 import { SWITCH_NAMES, type SwitchName } from "./core/scope.ts";
 import { loadFilingReposNamed } from "./data/discord/index.ts";
-import { countItemsByRepo, ensureRepo, loadRepos, purgeRepoMirror, resetRepoSync } from "./data/mirror/index.ts";
+import { countItemsByRepo, ensureRepo, keysOfRepos, loadRepos, purgeRepoMirror, resetRepoSync } from "./data/mirror/index.ts";
 export { SHADOWED_TABLES } from "./db/scoped.ts";
 
 export class RepoError extends Error {}
@@ -28,35 +28,43 @@ const knownRepo = async (db: Db, name: string) => (await loadRepos(db, { names: 
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
 /**
- * The owner and name `input` names: `owner/name`, or a bare name of the home owner's. A known repo of that name under another
- * owner is refused, naming the owner/name to write: repo names are unique across owners.
+ * The owner and name `input` names (`owner/name`, or a bare name of the home owner's) and the key of its `repos` row (keysOfRepos),
+ * null when no row is it.
  */
-async function ownerAndName(db: Db, input: string): Promise<{ owner: string; name: string; known: Awaited<ReturnType<typeof knownRepo>> }> {
+async function ownerAndName(db: Db, input: string): Promise<{ owner: string; name: string; key: string | null }> {
   const { owner, name } = splitSlug(input);
   if (!NAME.test(name)) throw new RepoError("Not a repo name.");
   if (owner === null) throw new RepoError(new NoHomeOwnerError(`give ${name} as owner/name`).message);
   if (!OWNER.test(owner)) throw new RepoError("Not an owner name.");
-  const known = await knownRepo(db, name);
-  if (known && known.owner.toLowerCase() !== owner.toLowerCase()) {
-    throw new RepoError(input.includes("/")
-      ? `${name} is already known under ${known.owner}; repo names are unique across owners.`
-      : `${name} is not a repo of ${owner}; give it as ${known.owner}/${name}.`);
-  }
-  return { owner, name, known };
+  const [key] = await keysOfRepos(db, [{ owner, name }]);
+  return { owner, name, key: key ?? null };
 }
 
-/** Tracks `owner/name`, or a bare name of the home owner's. Repo names are unique across owners. */
+/**
+ * The key of the known repo `input` names: its row's, else the name of a tracked repo without a row. A name that is another
+ * owner's repo's key is refused, naming the owner/name to write.
+ */
+async function keyOfInput(db: Db, input: string): Promise<string> {
+  const { owner, name, key } = await ownerAndName(db, input);
+  if (key !== null) return key;
+  const other = await knownRepo(db, name);
+  if (other) throw new RepoError(input.includes("/") ? `${owner}/${name} is not a known repo.` : `${name} is not a repo of ${owner}; give it as ${other.owner}/${name}.`);
+  return name;
+}
+
+/** Tracks `owner/name`, or a bare name of the home owner's, under its row's key or a new one (ensureRepo). */
 export async function trackRepo(db: Db, by: string, input: string): Promise<boolean> {
-  const { owner, name, known } = await ownerAndName(db, input);
-  // A filing-only repo of the Discord bot holds its name (and owner) outside `repos`; tracking would give one name two owners.
-  const filing = (await loadFilingReposNamed(db, [name])).get(name.toLowerCase());
-  if (filing) throw new RepoError(`${filing.owner}/${filing.name} is a filing-only repo of the Discord bot; remove it there first (Discord page, or discord filing remove).`);
-  if (!known) await ensureRepo(db, { name, owner });
+  const { owner, name, key: known } = await ownerAndName(db, input);
+  // The Discord bot's select names tracked repos by key and filing-only repos by name: a filing-only repo of the key's name, or
+  // the repo itself as a filing-only one, must go first. A new key is never another owner's filing name (newKeys).
+  const filing = (await loadFilingReposNamed(db, [known ?? name])).get((known ?? name).toLowerCase());
+  if (filing && (known !== null || filing.owner.toLowerCase() === owner.toLowerCase())) throw new RepoError(`${filing.owner}/${filing.name} is a filing-only repo of the Discord bot; remove it there first (Discord page, or discord filing remove).`);
+  const key = known ?? await ensureRepo(db, { name, owner });
   await reloadRepoOwners(db);
   // Items updated while the repo was untracked were never read; the next sync reads the repo in full.
   const added = await db.write(async () => {
-    const r = await addTrackedRepo(db, { name, by });
-    if (r) await resetRepoSync(db, [name]);
+    const r = await addTrackedRepo(db, { name: key, by });
+    if (r) await resetRepoSync(db, [key]);
     return r;
   });
   if (added) await listRepoOwner(db, by, owner, "track");
@@ -86,19 +94,15 @@ function withinDeadline<T>(p: Promise<T>, until: number): Promise<T> {
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
 }
 
-/**
- * trackRepo for an operator's input: a repo of another owner than the home owner is tracked only when GitHub confirms it
- * and the home owner has no repo of that name (names are unique across owners).
- */
+/** trackRepo for an operator's input: a new repo of another owner than the home owner is tracked only when GitHub confirms it. */
 export async function trackRepoChecked(db: Db, by: string, input: string, exists: RepoExists = ghRepoExists, mint?: (owner: string, repo: string) => Promise<string>, githubDeadlineMs = GITHUB_CHECKS_DEADLINE_MS): Promise<boolean> {
-  const { owner: repoOwner, name, known } = await ownerAndName(db, input);
+  const { owner: repoOwner, name, key: known } = await ownerAndName(db, input);
   const home = homeOwner();
   // The GitHub calls before the write share one deadline, so the request answers before a proxy in front gives up.
   const until = Date.now() + githubDeadlineMs;
   const github = <T>(p: Promise<T>): Promise<T> => withinDeadline(p, until);
-  if (!known && repoOwner.toLowerCase() !== home?.toLowerCase()) {
-    if (home && await github(exists(home, name))) throw new RepoError(`${home}/${name} exists; repo names are unique across owners.`);
-    if (!(await github(exists(repoOwner, name)))) throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
+  if (known === null && repoOwner.toLowerCase() !== home?.toLowerCase() && !(await github(exists(repoOwner, name)))) {
+    throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
   }
   if (!await ownerAllowed(db, repoOwner)) throw new RepoError(`${repoOwner} is not an allowed owner of the GitHub App.`);
   // Under the GitHub App identity a repo the installation does not cover could not be written to.
@@ -111,15 +115,14 @@ export async function trackRepoChecked(db: Db, by: string, input: string, exists
 }
 
 export async function untrackRepo(db: Db, by: string, input: string): Promise<boolean> {
-  const { name } = await ownerAndName(db, input);
-  return await removeTrackedRepo(db, name, by);
+  return await removeTrackedRepo(db, await keyOfInput(db, input), by);
 }
 
 // Deletes the mirrored items and comments of one untracked repo.
 export async function purgeRepo(db: Db, input: string): Promise<{ items: number; comments: number }> {
-  const { name } = await ownerAndName(db, input);
-  if (await isTracked(db, name)) throw new RepoError(`${name} is tracked; untrack it first.`);
-  return await purgeRepoMirror(db, name);
+  const key = await keyOfInput(db, input);
+  if (await isTracked(db, key)) throw new RepoError(`${input} is tracked; untrack it first.`);
+  return await purgeRepoMirror(db, key);
 }
 
 export type RepoRow = {

@@ -39,8 +39,8 @@ both("repo list upsert keeps the owner guard and clears not-found rows of writte
     { repo: "a", kind: "not-found", message: "gone", movedTo: null, at: T0 },
     { repo: "b", kind: "transient", message: "slow", movedTo: null, at: T0 },
   ]);
-  const written = await saveRepoList(db, [{ name: "a", owner: "storytold", default_branch: "trunk" }, { name: "b", owner: "someone-else" }]);
-  assert.deepEqual(written, ["a", null]);
+  const written = await saveRepoList(db, [{ name: "a", owner: "storytold", default_branch: "trunk" }, { key: "b", name: "b", owner: "someone-else" }]);
+  assert.deepEqual(written, ["a", null], "a read for a key is not written over another owner's row");
   const repos = await loadRepos(db, { all: true });
   assert.equal(repos.get("a")!.default_branch, "trunk");
   assert.equal(repos.get("b")!.owner, "storytold");

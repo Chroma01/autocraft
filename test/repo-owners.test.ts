@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { ghClosePr } from "../src/github/write.ts";
 import { mainCiQuery, mainCiVars } from "../src/mainci/index.ts";
-import { loadOwners, ownerOf, resetOwners, trackedDep, UnknownOwnerError } from "../src/owners.ts";
+import { keyRefOf, loadOwners, ownerOf, resetOwners, resolveRepo, slugOf, trackedDep, UnknownOwnerError } from "../src/owners.ts";
 import { parseItemRef } from "../src/dash/api/item-ref.ts";
-import { isTracked, trackedOwners } from "../src/repos.ts";
+import { isTracked, trackedNames, trackedOwners } from "../src/repos.ts";
 import { GithubError, runSync } from "../src/mirror.ts";
 import { handleDelivery, signatureOf } from "../src/github/webhooks.ts";
 import { RepoError, setHomeOwner, trackRepo, trackRepoChecked } from "../src/repos.ts";
@@ -45,7 +45,6 @@ test("a tracked repo of another owner is written to under its own owner; storyto
   assert.equal(ownerOf("autocraft-sandbox"), "example-org");
   assert.equal(ownerOf("designcraft"), "storytold");
   assert.deepEqual(await trackedOwners(db), ["example-org", "storytold"]);
-  await assert.rejects(async () => await trackRepo(db, "t", "other/designcraft"), RepoError);
   await assert.rejects(async () => await trackRepo(db, "t", "bad owner/x"), RepoError);
 
   const seen: string[][] = [];
@@ -91,7 +90,6 @@ test("a failing fetch of another owner's repo leaves the storytold sync working"
   const db = await syncDb();
   const exists = async (o: string, n: string) => o === "example-org" && n === "sandbox";
   await trackRepoChecked(db, "t", "example-org/sandbox", exists);
-  await assert.rejects(trackRepoChecked(db, "t", "example-org/designcraft", async () => true), /unique across owners|already known/);
   await assert.rejects(trackRepoChecked(db, "t", "example-org/nope", exists), /not found/);
   assert.equal(ownerOf("sandbox"), "example-org");
   await db.run(db.k.updateTable("repos").set({ synced_at: "2026-11-02T09:00:00Z" }).where("name", "=", "sandbox"));
@@ -320,6 +318,50 @@ test("tracked-only sync reads only the tracked repos under their owners, in the 
   asked.length = 0;
   await runSync(db, client, trackedOnly, new Date("2026-11-02T11:05:00Z"));
   assert.deepEqual(asked, []);
+});
+
+test("two owners' repos of one name get distinct keys and stay apart in resolution and items", async () => {
+  resetOwners();
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "owners-")), "o.db"));
+  await db.run(db.k.deleteFrom("tracked_repos"));
+  await setHomeOwner(db, "t", "acme");
+  // A repo once given the key other+widgets has since been renamed: that key stays taken.
+  await putRepos(db, { name: "other+widgets", owner: "other", gh_name: "gizmo", github_id: 9 });
+  const exists = async (o: string, n: string) => o === "other" && n === "widgets";
+  await trackRepoChecked(db, "t", "acme/widgets", exists);
+  await trackRepoChecked(db, "t", "other/widgets", exists);
+  const keys = (await trackedNames(db)).sort();
+  assert.equal(keys.length, 2);
+  assert.ok(keys.includes("widgets"), "the first repo of the name keeps the name as its key");
+  const second = keys.find((k) => k !== "widgets")!;
+  assert.doesNotMatch(second, /^[A-Za-z0-9._-]+$/, "the second key is no GitHub repo name");
+  assert.notEqual(second, "other+widgets", "the second key is no existing key");
+  assert.equal(slugOf(second), "other/widgets");
+
+  const ids: Record<string, number> = { acme: 1, other: 2 };
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const client = {
+    spent: 0, remaining: 4000 as number | null,
+    async query(q: string, v: Record<string, unknown>) {
+      const owner = String(v.owner);
+      if (v.name !== "widgets" || !(owner in ids)) return q.includes("isArchived") ? { repository: null } : {};
+      if (q.includes("isArchived")) return { repository: { name: "widgets", databaseId: ids[owner], owner: { login: owner }, visibility: "PUBLIC", isArchived: false, defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 1 } } };
+      if (v.states !== undefined) return { repository: { issues: conn((v.states as string[]).includes("OPEN") ? [{ ...item("widgets", owner, 7), title: `of ${owner}` }] : []), pullRequests: conn([]) } };
+      return {};
+    },
+  };
+  await runSync(db, client, { ...opts, trackedOnly: true }, new Date("2026-11-02T09:00:00Z"));
+  assert.deepEqual((await db.all(db.k.selectFrom("items").select(["repo", "title"]).where("number", "=", 7).orderBy("title"))).map((r) => [r.repo, r.title]),
+    [["widgets", "of acme"], [second, "of other"]]);
+  assert.deepEqual((await db.all(db.k.selectFrom("repos").select(["name", "github_id"]).where("github_id", "in", [1, 2]).orderBy("github_id"))).map((r) => r.name), ["widgets", second]);
+
+  // A webhook's repository (by id, else by owner and name) and a written ref each name their own repo.
+  assert.equal(await resolveRepo({ id: 2, owner: "other", name: "widgets" }), second);
+  assert.equal(await resolveRepo({ owner: "Other", name: "Widgets" }), second);
+  assert.equal(await resolveRepo({ id: 1, owner: "acme", name: "widgets" }), "widgets");
+  assert.equal(keyRefOf("other/widgets#7"), `${second}#7`);
+  assert.equal(keyRefOf("widgets#7"), "widgets#7");
+  assert.equal(keyRefOf("acme/widgets#7"), "widgets#7");
 });
 
 test("a bare written repo name is the home owner's repo, never another owner's repo of that name", () => {
