@@ -11,6 +11,7 @@ import { loadSteerRecord, loadTask, saveSteerRecord, updateSteerRecord } from ".
 import { loadCalls, loadSteers } from "../../data/runners/index.ts";
 import { getWorkspace } from "../../build/workspaces.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
+import { enqueueJobs } from "../../data/jobs/index.ts";
 import { steerCall, type SteerResult } from "../../remote/steer.ts";
 import { liveWorkOf } from "../stop.ts";
 import { placeInputs, type InputFile, type WorkspaceRef } from "../workspace.ts";
@@ -60,6 +61,21 @@ export function steerNote(record: Pick<ReviewSteer, "from" | "to">, scope: strin
     `Before you report, check each of your findings against the new head and drop those the new commits fix, and review the new commits as part of this review, with the same care: report what you find in them as you report the rest, naming the file and the line the new commits give them.`,
     ...(scope === "delta" ? ["Your verdict on whether the commits are accepted covers the new commits too."] : []),
   ].join("\n\n");
+}
+
+/** The job step that steers one kept review (src/runner/steps.ts). */
+export const STEER_STEP = "steer";
+
+/**
+ * For someone else's push to `head` that kept the running reviews `taskIds`: queues one `steer` job per review. The steer reads
+ * git and writes into the review's workspace pod, which only the runner and the job workers can reach, and a fetch of a large
+ * repository takes minutes; the item core's step that kept the reviews may run anywhere and must not wait for it.
+ */
+export async function queueSteers(db: Db, item: ItemKey, taskIds: readonly number[], head: string): Promise<void> {
+  if (!taskIds.length) return;
+  await enqueueJobs(db, [...new Set(taskIds)].map((task) => ({
+    step: STEER_STEP, params: { repo: item.repo, number: item.number, task, head, lane: "approved" }, repo: item.repo, by: "core",
+  })));
 }
 
 /**
