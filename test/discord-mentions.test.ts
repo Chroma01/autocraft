@@ -22,7 +22,7 @@ mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-test-"));
 const db = await connectDb(join(dir, "d.db"));
 const keys = new DiscordKeys("k".repeat(40));
-const repos = [{ owner: "storytold", name: "photocraft" }, { owner: "storytold", name: "pdfcraft" }];
+const repos = [{ owner: "home-org", name: "photocraft" }, { owner: "home-org", name: "pdfcraft" }];
 
 after(async () => {
   await db.close();
@@ -30,9 +30,9 @@ after(async () => {
 });
 
 describe("reference parser", () => {
-  before(() => ownersOnly({ photocraft: "storytold", pdfcraft: "storytold", toolkit: "other" }));
+  before(() => ownersOnly({ photocraft: "home-org", pdfcraft: "home-org", toolkit: "other" }));
   test("counts item URLs and repo#n of tracked repos, each item once", () => {
-    const text = "see https://github.com/storytold/photocraft/pull/12#issuecomment-5 and photocraft#12, also pdfcraft#7 and storytold/pdfcraft#8";
+    const text = "see https://github.com/home-org/photocraft/pull/12#issuecomment-5 and photocraft#12, also pdfcraft#7 and home-org/pdfcraft#8";
     assert.deepEqual(parseRefs(text, repos).map((r) => `${r.repo}#${r.number}`), ["photocraft#12", "pdfcraft#7", "pdfcraft#8"]);
   });
   test("ignores untracked repos, other owners and look-alikes", () => {
@@ -63,7 +63,7 @@ describe("event handler", () => {
   const msg = (id: string, content: string, channel = "c1") => ({ id, channel_id: channel, guild_id: "g1", content, timestamp: "2026-11-01T10:00:00.000Z", author: { id: "u1" } });
 
   test("a forwarded message counts the items its snapshot names", async () => {
-    const fwd = { ...msg("mf1", ""), content: "", message_reference: { type: 1 }, message_snapshots: [{ message: { content: "see https://github.com/storytold/photocraft/issues/77" } }] };
+    const fwd = { ...msg("mf1", ""), content: "", message_reference: { type: 1 }, message_snapshots: [{ message: { content: "see https://github.com/home-org/photocraft/issues/77" } }] };
     await handleDispatch(db, keys, "MESSAGE_CREATE", fwd);
     assert.equal(await countOf(db, "photocraft", 77), 1);
     await handleDispatch(db, keys, "MESSAGE_DELETE", { id: "mf1", channel_id: "c1" });

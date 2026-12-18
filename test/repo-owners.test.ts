@@ -28,7 +28,7 @@ test("a fresh database tracks no repos and a later migration keeps tracked repos
     assert.deepEqual(await db.all(db.k.selectFrom("tracked_repos").select("name")), []);
     assert.equal((await db.get(db.k.selectFrom("settings").select("value").where("key", "=", "tracked_seeded")))?.value, "1");
 
-    await trackRepo(db, "t", "storytold/designcraft");
+    await trackRepo(db, "t", "home-org/designcraft");
     await db.prepare("DELETE FROM settings WHERE key = 'schema_stamp'").run();
     const reopened = await database.open({ app: true });
     assert.deepEqual(await reopened.all(reopened.k.selectFrom("tracked_repos").select("name")), [{ name: "designcraft" }]);
@@ -37,14 +37,14 @@ test("a fresh database tracks no repos and a later migration keeps tracked repos
   }
 });
 
-test("a tracked repo of another owner is written to under its own owner; storytold repos are unchanged", async () => {
+test("a tracked repo of another owner is written to under its own owner; home-org repos are unchanged", async () => {
   resetOwners();
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "owners-")), "o.db"));
   assert.ok(await trackRepo(db, "t", "example-org/autocraft-sandbox"));
-  await trackRepo(db, "t", "storytold/designcraft");
+  await trackRepo(db, "t", "home-org/designcraft");
   assert.equal(ownerOf("autocraft-sandbox"), "example-org");
-  assert.equal(ownerOf("designcraft"), "storytold");
-  assert.deepEqual(await trackedOwners(db), ["example-org", "storytold"]);
+  assert.equal(ownerOf("designcraft"), "home-org");
+  assert.deepEqual(await trackedOwners(db), ["example-org", "home-org"]);
   await assert.rejects(async () => await trackRepo(db, "t", "bad owner/x"), RepoError);
 
   const seen: string[][] = [];
@@ -53,9 +53,9 @@ test("a tracked repo of another owner is written to under its own owner; storyto
   await ghClosePr(w, G("autocraft-sandbox"), exec, { repo: "autocraft-sandbox", number: 3 }, { by: "fixed" }, "x");
   await ghClosePr(w, G("designcraft"), exec, { repo: "designcraft", number: 4 }, { by: "fixed" }, "x");
   assert.equal(seen[0]![seen[0]!.indexOf("--repo") + 1], "example-org/autocraft-sandbox");
-  assert.equal(seen[1]![seen[1]!.indexOf("--repo") + 1], "storytold/designcraft");
+  assert.equal(seen[1]![seen[1]!.indexOf("--repo") + 1], "home-org/designcraft");
 
-  assert.deepEqual(mainCiVars(["autocraft-sandbox", "designcraft"]), { o0: "example-org", o1: "storytold" });
+  assert.deepEqual(mainCiVars(["autocraft-sandbox", "designcraft"]), { o0: "example-org", o1: "home-org" });
   assert.match(mainCiQuery(["a", "b"]), /^query\(\$o0: String!, \$o1: String!\)/);
 });
 
@@ -71,8 +71,8 @@ async function syncDb() {
   await db.run(db.k.deleteFrom("tracked_repos"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "designcraft", added_by: "t", added_at: "x", pipeline: 1 }));
   const marks = { synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" };
-  await putRepos(db, { name: "designcraft", owner: "storytold", ...marks });
-  await setHomeOwner(db, "t", "storytold");
+  await putRepos(db, { name: "designcraft", owner: "home-org", ...marks });
+  await setHomeOwner(db, "t", "home-org");
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   return db;
 }
@@ -80,13 +80,13 @@ const opts = { only: [], all: false, full: false, perRepo: false };
 
 test("a search node of another owner's same-named repo is skipped", async () => {
   const db = await syncDb();
-  const nodes = [item("designcraft", "example-org", 1), item("designcraft", "storytold", 2)];
+  const nodes = [item("designcraft", "example-org", 1), item("designcraft", "home-org", 2)];
   const client = { spent: 0, remaining: 4000 as number | null, async query() { return { search: { issueCount: 2, pageInfo: { hasNextPage: false, endCursor: null }, nodes } }; } };
   await runSync(db, client, opts, new Date("2026-11-02T10:05:00Z"));
   assert.deepEqual((await db.all(db.k.selectFrom("items").select("number").where("repo", "=", "designcraft"))).map((r) => r.number), [2]);
 });
 
-test("a failing fetch of another owner's repo leaves the storytold sync working", async () => {
+test("a failing fetch of another owner's repo leaves the home-org sync working", async () => {
   const db = await syncDb();
   const exists = async (o: string, n: string) => o === "example-org" && n === "sandbox";
   await trackRepoChecked(db, "t", "example-org/sandbox", exists);
@@ -98,7 +98,7 @@ test("a failing fetch of another owner's repo leaves the storytold sync working"
     async query(q: string, v: Record<string, unknown>) {
       if (v.owner === "example-org") throw new Error("HTTP 502");
       assert.ok(q.includes("search("));
-      return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [item("designcraft", "storytold", 5)] } };
+      return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [item("designcraft", "home-org", 5)] } };
     },
   };
   const r = await runSync(db, client, opts, new Date("2026-11-02T10:05:00Z"));
@@ -185,7 +185,7 @@ test("sync --repo reads the metadata and items of the named repos only", async (
         return { repositoryOwner: { repositories: conn([repo("designcraft"), repo("lab")]) } };
       }
       if (q.includes("isArchived")) {
-        const owner = v.name === "sandbox" ? "example-org" : "storytold";
+        const owner = v.name === "sandbox" ? "example-org" : "home-org";
         if (v.owner !== owner || !["sandbox", "lab"].includes(String(v.name))) return { repository: null };
         return { repository: { name: v.name, owner: { login: owner }, visibility: "PUBLIC", isArchived: false, defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 1 } } };
       }
@@ -206,8 +206,8 @@ test("sync --repo reads the metadata and items of the named repos only", async (
 
   asked.length = 0;
   await runSync(db, client, { ...opts, only: ["lab"] }, new Date("2026-11-02T10:06:00Z"));
-  assert.ok(asked.length && asked.every((a) => a.v.owner === "storytold" && a.v.name === "lab"), "an untracked repo is read under the home owner");
-  assert.equal(ownerOf("lab"), "storytold");
+  assert.ok(asked.length && asked.every((a) => a.v.owner === "home-org" && a.v.name === "lab"), "an untracked repo is read under the home owner");
+  assert.equal(ownerOf("lab"), "home-org");
   await assert.rejects(runSync(db, client, { ...opts, only: ["nope"] }, new Date("2026-11-02T10:07:00Z")), /unknown or archived repos: nope/);
 
   // A tracked repo without an owner is rejected, not read under the home owner.

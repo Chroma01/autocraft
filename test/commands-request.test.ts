@@ -376,7 +376,7 @@ test("another owner's repo of a tracked name is never the tracked item: its igno
   a.store.facts = async () => ({ ...factsOf(a.now().row, null), links: { waitsOn: [{ item: { repo: "lib", number: 212 }, source: "body", state: "open", pin: null, head: null, atHead: true, repinRan: false }], neededBy: [], neededByPeople: [], depsUnread: false } }) as Facts;
   assert.notEqual((await send("ignore other/lib#212", a)).kind, "applied");
   assert.equal(a.events.length, 0);
-  assert.equal((await send("ignore storytold/lib#212", a)).kind, "applied");
+  assert.equal((await send("ignore home-org/lib#212", a)).kind, "applied");
 
   const b = world(rowOf(), null);
   const r = await send("hold", b, { on: null, items: [{ repo: "other/photocraft", number: 12 }, ITEM] });

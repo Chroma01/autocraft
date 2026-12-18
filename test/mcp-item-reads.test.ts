@@ -16,8 +16,8 @@ import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-item-reads-")), "t.db"));
-await trackRepo(db, "op", "storytold/photocraft");
-await trackRepo(db, "op", "storytold/vaultcraft");
+await trackRepo(db, "op", "home-org/photocraft");
+await trackRepo(db, "op", "home-org/vaultcraft");
 await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "vaultcraft", visibility: "private" }]);
 const T = "2026-11-05T00:00:00Z";
 await db.write(async () => {
@@ -76,7 +76,7 @@ test("search_items lists the tracked items the Items page lists, the author as a
 });
 
 test("a repo is written as owner/name, or bare for the home owner's; another owner's repo of the same name is refused", async () => {
-  for (const repo of ["storytold/photocraft", "photocraft"]) {
+  for (const repo of ["home-org/photocraft", "photocraft"]) {
     assert.deepEqual(refs((await search({ repo })).items), ["photocraft#1", "photocraft#2", "photocraft#3", "photocraft#5"], repo);
     assert.equal(data((await call("read_item", { item: `${repo}#1` })).text).head, "a1", repo);
   }
