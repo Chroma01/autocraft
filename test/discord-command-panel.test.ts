@@ -17,6 +17,7 @@ import { expireTrips, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } 
 import { openDecisions } from "../src/data/item/index.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { queryDb } from "../src/db/query-db.ts";
+import { loadOwners } from "../src/owners.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -308,6 +309,17 @@ test("the control view shows the repo's state and the buttons it can press", () 
   assert.deepEqual(ids, ["cpanel:release:app", "cpanel:pull:app", "cpanel:switch:app:off", "cpanel:view:app"], "a pulled break can be released or replaced");
   assert.match(pulled.content ?? "", /until released/);
   assert.match(pulled.content ?? "", /Break pulled\./);
+});
+
+test("a repo whose name another owner's repo has is shown as owner/name, never by its key", () => {
+  loadOwners(() => ({ rows: [{ name: "app", owner: "home" }, { name: "other+app", owner: "other", gh_name: "app" }], home: "home" }));
+  const board = boardOf([{ repo: "other+app", pulled: { reason: "r", by: "alice", at: PAST, until: null } }, { repo: "app", queue: 1 }]);
+  const panel = renderPanel(board);
+  const view = renderRepoView(board, "other+app");
+  const select = ((panel.components as { components: { options?: { label: string; value: string }[] }[] }[])[0]!).components[0]!;
+  for (const text of [panel.content ?? "", view.content ?? "", ...select.options!.map((o) => o.label)]) assert.equal(text.includes("other+app"), false, text);
+  assert.ok(panel.content?.includes("`other/app`") && panel.content.includes("`app`"), "each repo is listed by its shown name");
+  assert.match(view.content ?? "", /`other\/app`/);
 });
 
 test("the panel is posted once and edited in place, and removed from a channel the flag left", async () => {

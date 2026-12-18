@@ -21,6 +21,7 @@ import { READY_LIMIT_MS, SEED_LIMIT_MS } from "./workspace-launch.ts";
 import { availableToolchains, repoToolchain } from "./toolchain-choice.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
 import { cleanOutput, createWorkspace, endWorkspace, execWs, getWorkspace, LIVE_STATES, refuseWarmWriter, resumeWorkspace, type WorkspaceStateName } from "./workspaces.ts";
+import { shownRepo } from "../owners.ts";
 
 export const TRY_STEP = "workspace-try";
 export const TRY_PROMPT_ID = "workspace.try";
@@ -70,7 +71,7 @@ export type TryRequest = {
 
 /** Checks and records a try session; returns its id. The caller queues the `workspace-try` job with `{repo, session}`. */
 export async function requestTrySession(db: Db, r: TryRequest): Promise<number> {
-  if (!(await loadTrackedRepos(db, [r.repo])).has(r.repo)) throw new BuildError(400, `${r.repo} is not a tracked repo`);
+  if (!(await loadTrackedRepos(db, [r.repo])).has(r.repo)) throw new BuildError(400, `${shownRepo(r.repo)} is not a tracked repo`);
   if (!GITHUB_LOGIN.test(r.forLogin)) throw new BuildError(400, "--for must be a GitHub login");
   if (!SHA.test(r.baseSha)) throw new BuildError(400, "the base must be a full 40-character commit sha");
   if (!Number.isInteger(r.item) || r.item < 1) throw new BuildError(400, "the item must be an issue or PR number");

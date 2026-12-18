@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { readSecrets } from "./dash/server/config.ts";
 import { envVar } from "./env.ts";
-import { detachReloads, HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
+import { detachReloads, HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, shownRepo, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
 import { appCoverage, githubIdentity, setGithubIdentityChecked } from "./github/identity.ts";
 import { listRepoOwner, ownerAllowed } from "./github/allowed-owners.ts";
 import { readAppSecrets } from "./github/install-token.ts";
@@ -156,7 +156,18 @@ async function list(): Promise<void> {
   const [rows, switches] = await Promise.all([listAll(db), loadRepoSwitches(db, "all")]);
   console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"switches on".padEnd(24)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
   for (const r of rows) {
-    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? onText(switches.get(r.name)) : "-").padEnd(24)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
+    console.log(`${shownRepo(r.name).padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? onText(switches.get(r.name)) : "-").padEnd(24)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
+  }
+}
+
+/** keyOfInput for a CLI argument: a RepoError ends the command with its message. */
+async function cliKey(db: Db, input: string): Promise<string> {
+  try {
+    return await keyOfInput(db, input);
+  } catch (e) {
+    if (!(e instanceof RepoError)) throw e;
+    console.error(e.message);
+    process.exit(1);
   }
 }
 
@@ -186,12 +197,14 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
   },
   // The repo's switches (src/core/scope.ts SwitchName): Review, Fix and Merge gate automatic work, Fix red main (mainfix) is its own.
   switch: async (a) => {
-    const usage = "switch <name> [review|fix|merge|mainfix] [on|off]";
+    const usage = "switch <name | owner/name> [review|fix|merge|mainfix] [on|off]";
     const name = need(a, usage);
     const which = SWITCH_NAMES.includes(a[1] as SwitchName) ? a[1] as SwitchName : null;
     const state = which ? a[2] : a[1];
+    const db = await openDb();
+    const key = await cliKey(db, name);
     if (state === undefined && (which || a[1] === undefined)) {
-      const s = (await loadRepoSwitches(await openDb(), [name])).get(name);
+      const s = (await loadRepoSwitches(db, [key])).get(key);
       if (!s) { console.error(`${name} is not tracked`); process.exit(1); }
       for (const n of which ? [which] : SWITCH_NAMES) {
         const x = s.switches[n];
@@ -207,7 +220,7 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     }
     try {
       const n = which ?? "review";
-      console.log(await setRepoSwitch(await openDb(), name, n, state === "on", "cli") ? `${name} ${n}: ${state}` : `${name} ${n}: already ${state}`);
+      console.log(await setRepoSwitch(db, key, n, state === "on", "cli") ? `${name} ${n}: ${state}` : `${name} ${n}: already ${state}`);
     } catch (e) {
       if (!(e instanceof RepoSwitchError)) throw e;
       console.error(e.message);
@@ -215,11 +228,12 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     }
   },
   "test-repo": async (a) => {
-    const usage = "test-repo <name> on|off";
+    const usage = "test-repo <name | owner/name> on|off";
     const name = need(a, usage);
     if (a[1] !== "on" && a[1] !== "off") { need([], usage); return; }
     try {
-      await setTestRepo(await openDb(), name, a[1] === "on", "cli");
+      const db = await openDb();
+      await setTestRepo(db, await keyOfInput(db, name), a[1] === "on", "cli");
       console.log(`${name}: ${a[1] === "on" ? "a test repo" : "not a test repo"}`);
     } catch (e) {
       console.error((e as Error).message);
@@ -274,7 +288,7 @@ export const commands = {
     },
   },
   repos: {
-    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [review|fix|merge|mainfix] [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>; as the shell user, with no per-user role check (box operators only)",
+    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [review|fix|merge|mainfix] [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>, each <name> as owner/name or a bare name of the home owner's; as the shell user, with no per-user role check (box operators only)",
     run: async (args: string[]) => {
       const f = args[0] ? sub[args[0]] : undefined;
       if (!f) {

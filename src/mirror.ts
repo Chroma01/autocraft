@@ -14,7 +14,7 @@ import { appSlug } from "./github/identity.ts";
 import { envVar } from "./env.ts";
 import { markUnsent } from "./github/unsent.ts";
 import { AppReadError, ownerOfVariables, readEnv, resolveOwner } from "./github/read.ts";
-import { ghRepo, homeOwner, keyOf, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
+import { ghRepo, homeOwner, keyOf, knownOwner, ownerOf, shownRepo, UnknownOwnerError, writtenRepo, writtenRepoOf } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
@@ -1732,6 +1732,7 @@ async function sync(args: string[]): Promise<void> {
     // The periodic process runs the same passes in its lanes (src/sync/lanes.ts); this command is a run by hand.
     setDbRole("periodic");
     const db = await openDb();
+    opts.only = opts.only.map(namedRepo);
     // Its paths' minutes (poll pages, delivery checks), written once a minute and at the end of the run.
     paths = startPathFlush(db, "sync");
     const client = new Client(reserve);
@@ -1966,18 +1967,24 @@ async function chore(name: string, fn: () => Promise<void>, stuck: string[], whe
   }
 }
 
+/**
+ * The repo a `--repo` argument names: `owner/name` or a bare name of the home owner's (writtenRepoOf), or a bare name no repo row
+ * has, which the run reads under the home owner.
+ */
+const namedRepo = (s: string): string => s.includes("/") ? writtenRepoOf(s) : writtenRepo(null, s) ?? (knownOwner(s) === null ? s : writtenRepoOf(s));
+
 async function syncStatus(): Promise<void> {
   const db = await openDb();
   const [repos, tracked, counts] = await db.together(() => Promise.all([loadRepos(db, { all: true }), loadTrackedRepos(db), countItemsByRepo(db)]));
   const rows = [...repos.values()].map((r) => ({ name: r.name, open_prs: r.open_prs, open_issues: r.open_issues, synced_at: r.synced_at, tracked: tracked.has(r.name), n: counts.get(r.name) ?? 0 }));
   console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
   for (const r of rows) {
-    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${String(r.open_prs).padStart(8)} ${String(r.open_issues).padStart(8)} ${String(r.n).padStart(8)}  ${r.synced_at ?? "-"}`);
+    console.log(`${shownRepo(r.name).padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${String(r.open_prs).padStart(8)} ${String(r.open_issues).padStart(8)} ${String(r.n).padStart(8)}  ${r.synced_at ?? "-"}`);
   }
 }
 
 export const commands = {
-  sync: { summary: "mirror issues and PRs of the tracked owners: [--repo NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart] (default: org-wide search for changes when a poll is due, a backstop to the GitHub App webhooks; --poll polls now; --full runs beside it and resumes after the last finished repo)", run: sync },
+  sync: { summary: "mirror issues and PRs of the tracked owners: [--repo [OWNER/]NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart] (default: org-wide search for changes when a poll is due, a backstop to the GitHub App webhooks; --poll polls now; --full runs beside it and resumes after the last finished repo)", run: sync },
   "sync-status": { summary: "per repo: open PRs, open issues, mirrored rows, synced_at", run: syncStatus },
 };
 

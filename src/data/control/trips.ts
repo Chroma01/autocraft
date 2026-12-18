@@ -5,6 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import type { TripRow } from "./types.ts";
+import { shownRepo } from "../../owners.ts";
 
 /** A refused resume; `status` is the HTTP status the dashboard answers with. */
 export class TripError extends Error {
@@ -190,6 +191,7 @@ export const mergeBreakerRepo = (key: string): string | null => (key.startsWith(
 
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
-  if (mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
-  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${key} is not paused by the circuit breaker`);
+  const repo = mergeBreakerRepo(key);
+  if (repo === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
+  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`merge:${shownRepo(repo)} is not paused by the circuit breaker`);
 }

@@ -8,7 +8,7 @@ import { parseDomainClasses } from "../../db/domains.ts";
 import { parseWriteMode, type WriteMode } from "../../db/write-mode.ts";
 import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
 import * as kx from "../../db/kx.ts";
-import { ALLOCATED_KEY } from "../../owners.ts";
+import { ALLOCATED_KEY, shownRepo } from "../../owners.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import { loadStageLimits } from "./limits.ts";
@@ -731,7 +731,7 @@ export async function setTestRepo(db: Db, repo: string, on: boolean, by: string)
       q.get(q.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo)),
       q.get(q.k.selectFrom("main.settings").select("key").where("key", "=", settingKey("test_repo", repo))),
     ]));
-    if (!tracked) throw new Error(`${repo} is not tracked`);
+    if (!tracked) throw new Error(`${shownRepo(repo)} is not tracked`);
     if ((flagged !== undefined) === on) return;
     await saveSettings(db, [{ key: "test_repo", repo, value: on ? "1" : null }], by, { action: "test-repo", target: repo, details: { on } });
   });

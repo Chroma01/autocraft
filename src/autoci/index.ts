@@ -26,7 +26,8 @@ import { createTask, createTaskSet, warmKeyOf } from "../build/tasks.ts";
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain, repoToolchains } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
-import { knownOwner, writtenRepoOf } from "../owners.ts";
+import { knownOwner, shownRepo, writtenRepoOf } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { OWN_CI_BACKOFF_MS, OWN_CI_RERUNS } from "../item/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, failedSteps, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
@@ -86,7 +87,7 @@ export async function ciRepos(db: Db): Promise<Set<string>> {
  * Only a public repo can switch it on: a build pod fetches the source as an anonymous tarball.
  */
 export async function setCi(db: Db, by: string, repo: string, value: "autocraft" | "off"): Promise<boolean> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   if (value === "autocraft" && (await loadRepos(db, { names: [repo] })).get(repo)?.visibility !== "public") {
     throw new Error(`${repo} is not public: a build pod fetches the source as an anonymous tarball, so ${CI_CHECK_NAME} runs only for public repos`);
   }
@@ -606,22 +607,23 @@ export const commands = {
         return;
       }
       if (a && a !== "--repo" && (b === "autocraft" || b === "off") && args.length === 2) {
-        const changed = await setCi(db, "cli", a, b);
+        const changed = await setCi(db, "cli", repoArg(a), b);
         console.log(`${a}: ci ${b}${changed ? "" : " (unchanged)"}`);
         return;
       }
       if (a && a !== "--repo" && b === "scripts" && args.length === 3) {
-        const r = await setCiScripts(db, "cli", a, args[2]!);
-        const tc = await repoToolchain(db, a);
+        const repo = repoArg(a);
+        const r = await setCiScripts(db, "cli", repo, args[2]!);
+        const tc = await repoToolchain(db, repo);
         console.log(`${a}: ci scripts ${extraScriptsText(r.scripts) || "none"}${r.changed ? "" : " (unchanged)"}` +
           (r.scripts.length && !isNodeToolchain(tc.toolchain) ? `; they run only in a Node toolchain, and ${a} builds in ${tc.toolchain}` : ""));
         return;
       }
       if (args.length && !(a === "--repo" && b && args.length === 2)) throw new Error(USAGE);
       const on = await ciRepos(db);
-      const repos = b ? [b] : [...(await loadTrackedRepos(db)).keys()].sort();
+      const repos = b ? [repoArg(b)] : [...(await loadTrackedRepos(db)).keys()].sort();
       const scripts = await ciScriptsOf(db, repos);
-      for (const r of repos) console.log(`${r}: ci ${on.has(r) ? "autocraft" : "off"}${scripts.get(r)!.length ? `, scripts ${extraScriptsText(scripts.get(r)!)}` : ""}`);
+      for (const r of repos) console.log(`${shownRepo(r)}: ci ${on.has(r) ? "autocraft" : "off"}${scripts.get(r)!.length ? `, scripts ${extraScriptsText(scripts.get(r)!)}` : ""}`);
     },
   },
 };

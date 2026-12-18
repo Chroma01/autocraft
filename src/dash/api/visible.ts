@@ -1,5 +1,5 @@
 import type { HiddenRepos } from "../../hidden-sql.ts";
-import { homeOwner, knownOwner, knownSlug } from "../../owners.ts";
+import { homeOwner, knownOwner, knownSlug, shownRepo } from "../../owners.ts";
 import { HttpError } from "../server/util.ts";
 import type { RepoNames } from "../../../web/src/api/types.ts";
 import type { Req, User } from "../types.ts";
@@ -128,7 +128,7 @@ async function scopedHiddenRepos(db: Db, req: Req, repo: string): Promise<Hidden
 
 /** 404 unless the repo is tracked and visible to the requester; the message is the same for both. */
 export async function needVisible(db: Db, req: Req, repo: string): Promise<void> {
-  if (!(await allVisibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${repo} is not a tracked repo`);
+  if (!(await allVisibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repo`);
 }
 
 const namePatterns = new WeakMap<string[], RegExp | null>();

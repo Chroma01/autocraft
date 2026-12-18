@@ -17,6 +17,7 @@ import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { switchOffText, type AutoSwitch } from "../core/scope.ts";
 import { loadTriage, triageRefusal, type Triaged } from "../triage/select.ts";
+import { shownRef, shownRepo } from "../owners.ts";
 
 /** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
 export type By = "pipeline" | { operator: string };
@@ -345,7 +346,7 @@ export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo:
   if ("refused" in g) return g;
   if ((await loadQuiet(db, [`${ref.repo}#${ref.number}`])).size) return { refused: `${ref.repo}#${ref.number}: a quiet pull request files no follow-up` };
   if (repo === ref.repo) return g.repo;
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { refused: `${repo}: not a tracked repo, so ${ref.repo}#${ref.number}'s follow-up is not filed there` };
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { refused: `${shownRepo(repo)}: not a tracked repo, so ${shownRef(ref.repo, ref.number)}'s follow-up is not filed there` };
   if ((await listQuietPrs(db, { repo })).size) return { refused: `${repo}: it has a quiet pull request, so ${ref.repo}#${ref.number}'s follow-up is not filed there` };
   return await guardRepo(db, repo, "comment", "pipeline", as ?? undefined);
 }

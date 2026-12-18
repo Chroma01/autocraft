@@ -16,6 +16,8 @@ import { envVar } from "../env.ts";
 import { limiter } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 export const EXCLUDE_KEY = "workspace_exclude";
 export const EXCLUDE_MAX = 100;
@@ -152,11 +154,11 @@ export async function defaultWorkspace(db: Db): Promise<{ name: string; dir: str
 
 export const commands = {
   "workspace-exclude": {
-    summary: "workspace-exclude [NAME...|none]: show or set the tracked repositories left out of the read-only workspace of Opus calls (default none)",
+    summary: "workspace-exclude [[OWNER/]NAME...|none]: show or set the tracked repositories left out of the read-only workspace of Opus calls (default none)",
     async run(args: string[]): Promise<void> {
       const db = await openDb();
-      if (args.length) await setWorkspaceExcluded(db, args[0] === "none" && args.length === 1 ? [] : args, "cli");
-      console.log(`left out of the workspace: ${(await workspaceExcluded(db)).join(" ") || "none"}`);
+      if (args.length) await setWorkspaceExcluded(db, args[0] === "none" && args.length === 1 ? [] : args.map(repoArg), "cli");
+      console.log(`left out of the workspace: ${(await workspaceExcluded(db)).map(shownRepo).join(" ") || "none"}`);
     },
   },
 };

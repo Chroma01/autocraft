@@ -4,6 +4,7 @@
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
 import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, setMainFixApproval, setRepoSwitch, type HiddenRepos, type RepoSwitchRow } from "../../data/control/index.ts";
+import { shownRepo } from "../../owners.ts";
 import { SWITCH_NAMES, type SwitchName } from "../../core/scope.ts";
 import { addTrustedUser, endSessionById, listAccessBlocks, listSessions, loadOverrides, loadTrustedUsers, removeTrustedUser } from "../../data/access/index.ts";
 import type { GithubUser } from "../../github/users.ts";
@@ -286,7 +287,7 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
 export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
   if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
   const name = await repoNamed(req.query.get("name"));
-  if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${name} is not a known repo`);
+  if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
   return await oneRepo(db, req, name);
 }
 
@@ -320,7 +321,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
 // One repo, for the repo page and the endpoints that change a single repo's settings: no other repo's label plan or counts.
 async function oneRepo(db: Db, req: Req, name: string): Promise<TrackedRepo> {
   const [r] = await repoRows(db, req, name);
-  if (!r) throw new HttpError(404, `${name} is not a known repo`);
+  if (!r) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
   return r;
 }
 
@@ -358,13 +359,13 @@ export const switchesOf = (s: RepoSwitchRow | undefined): Record<SwitchName, boo
 
 async function switchOf(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
   const s = (await loadRepoSwitches(db, [repo])).get(repo);
-  if (!s) throw new HttpError(404, `${repo} is not tracked`);
+  if (!s) throw new HttpError(404, `${shownRepo(repo)} is not tracked`);
   return { repo, on: s.on, by: s.by, at: s.at, switches: s.switches, mayFlip: await maySwitch(req, repo) };
 }
 
 /** GET /api/repos/:repo/switch: one tracked repo's switches, Fix red main among them, for anyone who may see the repo. */
 export async function repoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
-  if (isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
+  if (isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${shownRepo(repo)} is not tracked`);
   return await switchOf(db, req, repo);
 }
 
@@ -553,7 +554,7 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
 async function mergeRepo(db: Db, req: Req): Promise<string> {
   const name = await repoNamed(body(req).name);
   await requireRunRepo(req, name);
-  if (!(await loadTrackedRepos(db, [name])).has(name)) throw new HttpError(404, `${name} is not tracked`);
+  if (!(await loadTrackedRepos(db, [name])).has(name)) throw new HttpError(404, `${shownRepo(name)} is not tracked`);
   return name;
 }
 
@@ -597,7 +598,7 @@ export async function setMergeCheckRoute(db: Db, req: Req): Promise<{ repo: stri
 /** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report; operators and maintainers who see the repo. */
 export async function mergeReportRoute(db: Db, req: Req, repo: string): Promise<MergeReport> {
   if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the merge report");
-  if (!(await visibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${repo} is not a tracked repository you can see`);
+  if (!(await visibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repository you can see`);
   const raw = req.query.get("days");
   const days = raw === null ? 14 : Number(raw);
   if (!Number.isInteger(days) || days < 1 || days > 90) throw new HttpError(400, "days must be a whole number from 1 to 90");
@@ -630,7 +631,7 @@ const trustedOf = async (db: Db, repo: string): Promise<TrustedUser[]> =>
 
 /** A tracked repo the user may run: who may see and change its trusted users. */
 async function trustedRepo(db: Db, req: Req, repo: string): Promise<string> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo) || isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo) || isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${shownRepo(repo)} is not tracked`);
   await requireRunRepo(req, repo);
   return repo;
 }

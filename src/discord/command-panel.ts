@@ -6,7 +6,7 @@
 // never question text or item titles. It is kept current from the live topics that change with it (repos, steps, limits, queue),
 // and re-rendered in full every minute for what has no topic (open questions).
 import { loadRepoSwitches, loadTrackedRepos, loadTrips, pulledBy, pullBreak, resumeStage, setRepoSwitches } from "../data/control/index.ts";
-import { isRepoKey, keyOfWritten } from "../owners.ts";
+import { isRepoKey, keyOfWritten, shownRepo } from "../owners.ts";
 import { loadCommandPanels, setCommandMessage } from "../data/discord/index.ts";
 import { mergeBreakerKey } from "../item/merge-breaker.ts";
 import type { TripRow } from "../data/control/types.ts";
@@ -98,7 +98,7 @@ function repoLine(r: RepoBoard): string {
   if (!r.on) parts.push(`AutoCraft off${r.switchedBy ? ` by ${r.switchedBy}` : ""}${r.switchedAt ? ` ${ago(r.switchedAt)}` : ""}`);
   if (r.queue) parts.push(`${r.queue} queued`);
   if (r.decisions) parts.push(`${r.decisions.count} open decision${r.decisions.count === 1 ? "" : "s"}, oldest ${ago(r.decisions.oldestAt)}`);
-  return `- \`${r.repo}\`: ${parts.join(" · ")}`;
+  return `- \`${shownRepo(r.repo)}\`: ${parts.join(" · ")}`;
 }
 
 /** The select's description for a repo: a short summary Discord shows under its name (100 characters at most). */
@@ -132,13 +132,13 @@ export function renderPanel(board: Board): MessageBody {
   text += repoOverflow(attention.length - kept) + decisionsHeader;
   let shownLogins = 0;
   for (const g of logins) {
-    const row = `\n- ${g.login}: ${g.count}, oldest ${ago(g.oldestAt)}, ${g.kinds.join(", ")}; ${g.repos.map((r) => `\`${r}\``).join(", ")}`;
+    const row = `\n- ${g.login}: ${g.count}, oldest ${ago(g.oldestAt)}, ${g.kinds.join(", ")}; ${g.repos.map((r) => `\`${shownRepo(r)}\``).join(", ")}`;
     if (shownLogins >= LOGINS_MAX || text.length + row.length + loginOverflow(logins.length - shownLogins - 1).length > CONTENT_MAX) break;
     text += row;
     shownLogins++;
   }
   text += loginOverflow(logins.length - shownLogins);
-  const options = attention.filter((r) => r.repo.length <= 100).slice(0, SELECT_MAX).map((r) => ({ label: r.repo, value: r.repo, description: summaryOf(r) || undefined }));
+  const options = attention.filter((r) => r.repo.length <= 100).slice(0, SELECT_MAX).map((r) => ({ label: shownRepo(r.repo), value: r.repo, description: summaryOf(r) || undefined }));
   const components: unknown[] = [];
   if (options.length) components.push({ type: 1, components: [{ type: 3, custom_id: "cpanel:pick", placeholder: "Choose a repo", min_values: 1, max_values: 1, options }] });
   components.push({ type: 1, components: [button("Find a repo", "cpanel:find", 2)] });
@@ -150,8 +150,8 @@ const button = (label: string, custom_id: string, style: 1 | 2 | 3 | 4) => ({ ty
 /** The ephemeral control view for one repo: its state and its buttons. `notice`: what the last action did, or why it did not. */
 export function renderRepoView(board: Board, repo: string, notice?: string): MessageBody {
   const r = board.repos.find((x) => x.repo === repo);
-  if (!r) return { content: `${repo} is not a tracked repo.`, allowed_mentions: { parse: [] }, components: [] };
-  const lines = [`**\`${r.repo}\`**`];
+  if (!r) return { content: `${shownRepo(repo)} is not a tracked repo.`, allowed_mentions: { parse: [] }, components: [] };
+  const lines = [`**\`${shownRepo(r.repo)}\`**`];
   lines.push(r.on
     ? `AutoCraft: on${r.switchedBy ? `, switched on by ${r.switchedBy}` : ""}${r.switchedAt ? `, ${ago(r.switchedAt)}` : ""}`
     : `AutoCraft: off${r.switchedBy ? `, switched off by ${r.switchedBy}` : ""}${r.switchedAt ? `, ${ago(r.switchedAt)}` : ""}`);
@@ -287,12 +287,15 @@ const WRITTEN_REPO = /^(?:[A-Za-z0-9-]{1,39}\/)?[A-Za-z0-9._-]{1,100}$/;
 
 export type PanelDeps = { db: Db; keys: DiscordKeys; rest: CommandRest; log: (l: string) => void; permission?: PermissionFn };
 
-/** Shows the view of a tracked repo to a code-linked operator or maintainer after acknowledging the interaction. */
-async function openView(call: Call, d: PanelDeps, repo: string): Promise<void> {
+/**
+ * Shows the view of a tracked repo to a code-linked operator or maintainer after acknowledging the interaction. `written`: the
+ * repo as the person typed it, for the answer when it names no tracked repo.
+ */
+async function openView(call: Call, d: PanelDeps, repo: string, written = shownRepo(repo)): Promise<void> {
   const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
   if (!who.ok) return void await call.edit({ content: who.why });
   const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
-  if (!tracked) return void await call.edit({ content: `${repo} is not a tracked repo.` });
+  if (!tracked) return void await call.edit({ content: `${written} is not a tracked repo.` });
   await call.edit(renderRepoView(await loadBoard(d.db), repo));
 }
 
@@ -326,7 +329,7 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         const repo = (call.fields().repo ?? "").trim();
         if (!WRITTEN_REPO.test(repo)) return void await call.reply({ content: "Type a repo name: the letters, digits, dots, dashes and underscores of a tracked repo, as owner/name for another owner than the home owner." });
         await call.defer();
-        return await openView(call, d, keyOfWritten(repo));
+        return await openView(call, d, keyOfWritten(repo), repo);
       }
       case "view":
         await call.ack();
@@ -386,7 +389,7 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         let notice: string;
         try {
           const { changed } = await setRepoSwitches(d.db, [{ repo, on, switch: which }], a.login);
-          notice = changed.length ? `${what} ${are} ${on ? "on" : "off"} for ${repo}.` : `${what} ${were} already ${on ? "on" : "off"} for ${repo}.`;
+          notice = changed.length ? `${what} ${are} ${on ? "on" : "off"} for ${shownRepo(repo)}.` : `${what} ${were} already ${on ? "on" : "off"} for ${shownRepo(repo)}.`;
         } catch (e) {
           notice = (e as Error).message;
         }
