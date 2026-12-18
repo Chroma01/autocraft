@@ -133,7 +133,7 @@ export async function steerReview(db: Db, taskId: number, to: string, deps: Stee
  * What a review run's executor knows of its own calls under a steer record: `wrap` wraps the session's turn, and `steeredTo` reads
  * at the run's end the head its result covers.
  */
-export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"]; steeredTo(): Promise<string | null> };
+export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"]; steeredTo(): Promise<string | null>; lintFixLost(callId: string): Promise<void> };
 
 /**
  * The steering of one review run's executor. A turn asked while the run has a steer record (and its commits change the PR's own
@@ -143,7 +143,9 @@ export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"
  * a turn whose calls all took the note marks it `informed`. The marks are kept in the record, so a run that parked or restarted
  * in between still knows them. An adopted call (queued before a restart) is informed only when the record steered it; the fresh
  * call it falls back to gets the note, so a turn that ran as that one is informed. A record that cannot be read or marked counts
- * as not covered: `steeredTo` then claims nothing.
+ * as not covered: `steeredTo` then claims nothing. A run that ends with the report of an earlier call because the lint fix turn
+ * asked of it gave none (`lintFixLost`, SessionDeps.lintFixLost) covers only what that call read: the record in force marks
+ * `untaken` unless that call was steered by it or took its note.
  *
  * `steeredTo`: the record's new head when its writing ended (`done`) and the commits leave the own diff as it was, or else nothing was
  * missed, no call ran past it uninformed, every steered call's message was delivered to the lease that produced the call's reply
@@ -202,6 +204,11 @@ export function steerTracker(db: Db, task: Task, runId: number, read: () => Prom
   };
   return {
     wrap,
+    lintFixLost: async (callId) => {
+      const r = await active();
+      const id = Number(callId);
+      if (r && !steered(r, id) && informed.get(id) !== r.at) await mark(r.at, { untaken: true });
+    },
     steeredTo: async () => {
       const r = await loadSteerRecord(db, runId).catch(() => null);
       if (!r?.done) return null;

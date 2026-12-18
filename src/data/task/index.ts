@@ -9,7 +9,7 @@ import { boundCallsOf, boundCallsQuery, envsColumns, envsOf, envWorkspacesQuery,
 import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
 import { earlierTasksOf, earlierTasksQuery, earlierTriesOf, earlierTriesQuery, liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery, type EarlierTask, type EarlierTry } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
@@ -873,7 +873,7 @@ type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; requested_workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
-  merged_default: string | null; no_log_checks: string | null;
+  merged_default: string | null; no_log_checks: string | null; turn_state: string | null;
 };
 /** Every column but pass_record and steer_record, read on their own where wanted: pass_record by a try that resumes or goes on from an earlier run, and to withdraw a run's calls (loadPassRecord); steer_record by a review run's steering, before and after each of its turns and at its end, and by a try that would go on from that run's passes (loadSteerRecord). */
 const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record" && c !== "steer_record");
@@ -972,7 +972,21 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.merged_default !== null && { mergedDefault: r.merged_default }),
   // SQL NULL is nothing recorded; the JSON text 'null' is a first read that found a log.
   ...(r.no_log_checks !== null && { noLogChecks: parse<string[] | null>(r.no_log_checks, null) }),
+  ...withTurnState(r.turn_state),
 });
+
+/** TaskRun.turnState of the stored JSON, when it reads as one. */
+function withTurnState(text: string | null): { turnState?: TurnState } {
+  const d = parse<Partial<TurnState> | null>(text, null);
+  if (!d || typeof d !== "object" || !Number.isSafeInteger(d.n) || !d.counts || typeof d.counts !== "object" || !Array.isArray(d.again) || !d.again.every((x) => typeof x === "string")) return {};
+  const c = d.counts as Partial<Record<keyof TurnCounts, unknown>>;
+  const k = (v: unknown): number => (Number.isSafeInteger(v) ? v as number : 0);
+  const lint = d.lint && typeof d.lint.call === "string" && d.lint.report && Array.isArray(d.lint.problems) ? d.lint : undefined;
+  return { turnState: {
+    n: d.n!, counts: { refusals: k(c.refusals), reportAsks: k(c.reportAsks), emptyAsks: k(c.emptyAsks), unusableAsks: k(c.unusableAsks), lintAsks: k(c.lintAsks) },
+    again: d.again, ...(lint && { lint }),
+  } };
+}
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, restricted: 0 | 1 = 0): Promise<TaskRun> {
   const q = queryDb(db);
@@ -1071,7 +1085,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   const set = {
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "packages-missing" ? PACKAGES_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
-    ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
+    ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null, turn_state: null,
   };
   const keepsRecord = end.end === "stopped" || end.end === "infra";
   // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra

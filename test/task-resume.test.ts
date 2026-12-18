@@ -296,7 +296,7 @@ test("a later turn's fresh prompt, for a session its runner cannot resume, holds
   await t.close();
 });
 
-test("a lint fix turn taken back after a park keeps the lint's count, and one withdrawn or ended ends with the stripped report, never the task again", async () => {
+test("a lint fix turn taken back after a park keeps the lint's count, and one withdrawn, ended, failed or without its workspace ends with the stripped report, never the task again", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   let seeded = 0;
@@ -308,14 +308,17 @@ test("a lint fix turn taken back after a park keeps the lint's count, and one wi
       s.head = seed.ref;
       return { id: "5", repo: s.item.repo, head: seed.ref! };
     },
-    async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async workspaceAsIs(_d, s, id) { return !wsLost && s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
     async placeInputs() {},
     async readChange() { return null; },
     async releaseWorkspace() {},
   };
+  let wsLost = false;
   const MESSAGE = "cites a manual";
   const report: SessionReport = { outcome: "nothing-to-do", summary: "As the manual says, it already works" };
-  let turns: TurnRequest[] = [], call = 100, earlier: EarlierCall = "open", adopted: "withdrawn" | "reply" = "withdrawn";
+  let turns: TurnRequest[] = [], call = 100, earlier: EarlierCall = "open", adopted: "withdrawn" | "reply" | "failed" = "withdrawn";
+  // The calls whose reports the try ended with for want of a fix (SessionDeps.lintFixLost).
+  const lost: string[] = [];
   let crash: (() => void) | null = null;
   const stages: string[] = [];
   const deps: SessionDeps = {
@@ -324,7 +327,7 @@ test("a lint fix turn taken back after a park keeps the lint's count, and one wi
       // As turnCall does for a follow-up that starts no fresh session (TurnRequest.noFresh): withdrawn, or its call ended.
       if (o.adopt !== undefined) {
         if (adopted === "withdrawn") throw new InfraError("runner", `call ${o.adopt}, a follow-up, was withdrawn (the Task Runner slot holding the session is running another call)`);
-        return { callId: o.adopt, report, cost: 0.1 };
+        return { callId: o.adopt, report: adopted === "failed" ? { outcome: "failed", summary: "could not" } : report, cost: 0.1 };
       }
       const id = String(++call);
       await o.queued?.(id);
@@ -341,6 +344,7 @@ test("a lint fix turn taken back after a park keeps the lint's count, and one wi
       item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
       isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
     },
+    lintFixLost: async (id) => { lost.push(id); },
   };
   const linting: KindModule = {
     ...kind, kind: "review",
@@ -351,6 +355,7 @@ test("a lint fix turn taken back after a park keeps the lint's count, and one wi
   const parkedThenResumed = async (number: number) => {
     turns = [];
     stages.length = 0;
+    lost.length = 0;
     seeded = 0;
     const task = await insertTask(db, { item: { repo: "demo", number }, kind: "review", scope: null, pushes: false, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
     const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
@@ -368,6 +373,7 @@ test("a lint fix turn taken back after a park keeps the lint's count, and one wi
   assert.equal(turns[2]!.adopt, String(call));
   assert.equal(turns[2]!.noFresh, true);
   assert.deepEqual(stages, ["first"]);
+  assert.deepEqual(lost, [String(call - 1)], "the steering hears the report is the first call's");
 
   // The fix reply taken back after the park is linted as the fix it is: no second fix turn.
   adopted = "reply";
@@ -376,14 +382,25 @@ test("a lint fix turn taken back after a park keeps the lint's count, and one wi
   assert.deepEqual(stages, ["first", "fix"], "the lint's count survives the park");
   assert.equal(turns.length, 3);
 
-  // The fix call ended while the job was parked: taken back all the same, so the try does not start again.
-  earlier = "ended";
+  // A fix reply that reports a failure leaves the report it was to fix.
+  adopted = "failed";
+  const failedFix = await parkedThenResumed(34);
+  assert.equal(failedFix.end.end === "outcome" && failedFix.end.outcome, "nothing-to-do");
+  assert.equal(failedFix.summary, "");
+
+  // The fix call ended while the job was parked, or its workspace was lost: the try ends with the end the fix kept, taking no call
+  // back and starting nothing again.
   adopted = "withdrawn";
-  const ended = await parkedThenResumed(33);
-  assert.equal(ended.summary, "");
-  assert.equal(seeded, 1, "the workspace is not seeded again");
-  assert.equal(turns.length, 3);
-  assert.equal(turns[2]!.adopt, String(call));
+  for (const [number, how] of [[33, "ended"], [35, "workspace"]] as const) {
+    earlier = how === "ended" ? "ended" : "open";
+    wsLost = how === "workspace";
+    const ended = await parkedThenResumed(number);
+    assert.equal(ended.end.end === "outcome" && ended.end.outcome, "nothing-to-do", how);
+    assert.equal(ended.summary, "", how);
+    assert.equal(seeded, 1, `${how}: the workspace is not seeded again`);
+    assert.equal(turns.length, 2, `${how}: no turn after the park`);
+    assert.deepEqual(lost, [String(call - 1)], how);
+  }
   await t.close();
 });
 

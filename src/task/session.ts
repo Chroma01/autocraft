@@ -18,7 +18,7 @@ import {
   addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
 } from "../data/task/index.ts";
-import { gateStage, gateStageOf, inStage, stageRef, TURN_STATE_STAGE, turnStateOf, type GateStageData, type GateStageRow, type LintFix, type TurnState } from "./journal.ts";
+import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, adoptCalls, ASK_PROMPT, loadCallOrigin, loadCalls, loadSessionParents, SESSION_FALLBACK_PREFIX, withdrawCalls, type CallOrigin, type CallSummary } from "../data/runners/index.ts";
@@ -53,7 +53,7 @@ import { ownPushLanded, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
-  type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
+  type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem, type LintFix, type TurnState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
@@ -103,9 +103,9 @@ export type TurnRequest = {
   /**
    * The turn notes its call on run `runId` as `queued` does, in the statement that queues it, which queues nothing while the task
    * does not run (the turn's stop check), so the turn reads the task only when it was refused; `told` hears each call so noted. A
-   * turn that takes it uses it in place of `queued`.
+   * turn that takes it uses it in place of `queued`. `turnState`: the turn loop's state the note keeps with the call (TaskRun.turnState).
    */
-  notes?: { runId: number; told?: (callId: string) => void };
+  notes?: { runId: number; told?: (callId: string) => void; turnState?: TurnState };
   /** Added to the prompt of the fresh call a turn taken back (`adopt`) falls back to, when that prompt does not hold it already. */
   freshNote?: string;
   /**
@@ -228,6 +228,11 @@ export type SessionDeps = {
   now?: () => string;
   /** The run's kept rows (RunRows), shared with the kind's own reads of them (a review's steering); runTask makes them when absent. */
   rows?: RunRows;
+  /**
+   * Told when the try ends with the report of call `callId` because the lint fix turn asked of it gave no usable report (LintFix):
+   * the report covers only what that call read (a review's steering, src/task/review/steer.ts).
+   */
+  lintFixLost?: (callId: string) => Promise<void>;
 };
 
 // ---- sessions ---------------------------------------------------------------------------------------------------------
@@ -1006,7 +1011,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const restored = pc ? await pc.restoreTree() : false;
     if (passTurns > 0 && !restored && c.docs.length) await w.placeInputs(db, c.ws, c.input, c.docs);
     const base = plan ? withNotes(plan.prompt, c.ws) : own;
-    const end = await go({ ...c, prompt: first(base), taskPrompt: base, ...(plan && { kind: plan.kind, deps: { ...c.deps, turn: planTurn(c.deps, plan) } }) });
+    const end = await go({ ...c, prompt: first(base), taskPrompt: base, ...(plan && { kind: plan.kind, deps: { ...c.deps, turn: planTurn(c.deps, plan) } }), ...(plan?.finish && { finish: plan.finish }) });
     return plan?.finish ? (ended = plan.finish(end)) : end;
   };
   try {
@@ -1025,6 +1030,16 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const resumed = cut?.go ? resumedSeed(task, kind, cut.go.ws.head) : null;
     if (cut?.go && !resumed) {
       await withdrawRunCalls(db, cut.go.first && "adopt" in cut.go.first ? cut.go.first.adopt : null, cut.record, "the merge its workspace was seeded at could not be made again after the job restarted, so the try starts again");
+    }
+    // A lint fix the try cannot go on from (its call ended, its workspace or the workspace's seed lost) ends the try with the report
+    // it was to fix: that needs no workspace, and starting again would do the whole task again.
+    const lost = cut?.lost ?? (cut?.go && !resumed && cut.go.first && "state" in cut.go.first ? cut.go.first.state?.lint : undefined);
+    if (cut && lost?.end) {
+      session = cut.session;
+      await stopIfEnded();
+      console.log(`task ${task.id}: the lint fix turn of run ${run.id} cannot go on; the report of call ${lost.call} goes on without the texts the lint refused`);
+      await deps.lintFixLost?.(lost.call);
+      return (ended = lost.end);
     }
     if (cut?.go && resumed) {
       session = cut.session;
@@ -1339,7 +1354,7 @@ async function stopNote(db: Db, c: Pick<TurnsCtx, "w" | "ws" | "seed">, lastText
  * The first turn of a try a restart cut off: the reply of its open call (`adopt`), the report asked again of a read call (`ask`),
  * or none for a read call whose report the run's journal holds at its gate stage (`gate`): the try goes on from that stage. An open
  * call that asked its session again for a lost report carries `askAgain`: taken back, it never falls back to a fresh call.
- * `state`: the loop's state the run's journal kept from before that call (TurnState), which the try goes on with.
+ * `state`: the loop's state noted with that call (TaskRun.turnState), which the try goes on with.
  */
 type First = { adopt: string; askAgain?: true; state?: TurnState } | { ask: string; state?: TurnState } | { gate: GateStageRow };
 
@@ -1351,14 +1366,16 @@ type First = { adopt: string; askAgain?: true; state?: TurnState } | { ask: stri
  * try's fresh session or a read-only form would otherwise leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
  * tree is. Read, its reply lost before the try used it: the same harness session is asked for the report again; that session
  * gone, the report is lost and the task tries again from the item (TurnRequest.askAgain). With no call, a
- * call that ended, or the workspace lost (an open call is then withdrawn), the try starts again in that session (`go` null); the
- * call of a lint fix turn that ended is taken back as an open one is, and its turn ends the try with the report it was to fix.
+ * call that ended, or the workspace lost (an open call is then withdrawn), the try starts again in that session (`go` null). A
+ * lint fix turn's call that ended, or one whose workspace is lost, leaves the report it was to fix: `lost` names that fix when it
+ * kept the try's end (LintFix.end), which the try ends with; else the call is taken back as an open one is, and its turn ends the
+ * try with that report.
  * A run with a passes record (`record`, the plan a kind's passes kept) goes on in the workspace as its tree is whatever its last
  * call did, with no call to take back (`first` null) when it had none open or read: the passes take back their own calls, and
  * the workspace is never reseeded under them; with the workspace lost, their open calls are withdrawn too. Null: a run no
  * executor began, or its session ended.
  */
-async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps, rows: RunRows): Promise<{ session: ItemSession; record: PassRecord | null; go: { ws: WorkspaceRef; first: First | null } | null } | null> {
+async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps, rows: RunRows): Promise<{ session: ItemSession; record: PassRecord | null; go: { ws: WorkspaceRef; first: First | null } | null; lost?: LintFix } | null> {
   if (task.sessionId === null) return null;
   // Each read is the wake's (RunRows.wake), or its own when the wake did not read it.
   const session = (rows.sessions() ?? await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
@@ -1369,11 +1386,12 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   if (run.workspaceId === null || (run.callId === null && !record)) return { session, record, go: null };
   const read = deps.earlierCall || run.callId === null ? undefined : rows.call(Number(run.callId));
   const call = run.callId === null ? null : read !== undefined ? earlierOfCall(read) : await (deps.earlierCall ?? earlierCallOf)(db, run.callId);
-  // A stage newer than this build throws NewerStateError: the job is left for a newer worker.
-  const state = call === null ? null : turnStateOf(await loadStage<unknown, unknown>(db, run.id, TURN_STATE_STAGE));
-  // A lint fix turn whose call ended (withdrawn while the job was parked, or failed) is taken back all the same: the try ends with
-  // the report the turn was to fix (turns), instead of starting again.
-  const fixLost = call === "ended" && state?.lint !== undefined;
+  const state = call === null ? null : run.turnState ?? null;
+  // A lint fix turn whose call ended (withdrawn while the job was parked, or failed) ends the try with the report it was to fix,
+  // instead of starting again.
+  const lint = state?.lint;
+  const fixLost = call === "ended" && lint !== undefined;
+  if (fixLost && lint.end) return { session, record, go: null, lost: lint };
   if (call === "ended" && !record && !fixLost) return { session, record, go: null };
   const wokenWs = rows.wokenWorkspace(Number(run.workspaceId)) ?? undefined;
   // A workspace that is not ready is waited for (readyRow, up to READY_LIMIT_MS): the wake's environments, repo and item are read again after it.
@@ -1381,8 +1399,9 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   const ws = w.workspaceAsIs ? await w.workspaceAsIs(db, session, run.workspaceId, wokenWs) : null;
   if (!ws) {
     await withdrawRunCalls(db, call === "open" ? run.callId : null, record, "its workspace was lost while the job restarted, so the try starts again");
-    return { session, record, go: null };
+    return { session, record, go: null, ...(lint?.end && { lost: lint }) };
   }
+  // A stage newer than this build throws NewerStateError: the job is left for a newer worker.
   const row = call === "read" ? await loadStage<unknown, unknown>(db, run.id, gateStage(run.callId!)) : null;
   const gate = row ? gateStageOf(row) : null;
   // A report asked again (TurnRequest.askAgain) is told by its prompt: turns() sends LOST_REPLY_MESSAGE only to ask so.
@@ -1413,6 +1432,8 @@ type TurnsCtx = {
   taskPrompt: string;
   /** The run goes on from a progress stop: its first turn starts a harness session of its own, even in a pushing session. */
   fromStop?: boolean;
+  /** What the loop's plan adds to the try's end (PassPlan.finish), for the end a lint fix keeps (LintFix.end). */
+  finish?: (end: RunEnd) => RunEnd;
   deps: SessionDeps; w: WorkspaceDeps; gateOf: (db: Db, i: GateInput) => Promise<GateResult>;
   record: (db: Db, runId: number, r: GateRecord) => Promise<void>; now: () => string; stopIfEnded: () => Promise<void>;
   /** The try's inputs, and the maintainer documents among its files, written again before every later turn. */
@@ -1481,6 +1502,9 @@ export async function outsideRefusal(task: Task, input: Pick<SessionInput, "diff
   return { end: "outcome", outcome: "nothing-to-do", result: { summary, notInPr: parts } };
 }
 
+/** The report a lint fix was asked of, without the texts the lint refused (KindModule.strip). */
+const strippedOf = (kind: KindModule, fix: LintFix): SessionReport => (kind.strip ? kind.strip(fix.report, fix.problems) : fix.report);
+
 async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   const { task, run, kind, session, ws } = c;
   const readOnly = !task.pushes;
@@ -1513,16 +1537,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     again = [...kept.again];
     fixing = kept.lint ?? null;
   }
-  const stateNow = (): TurnState => ({ n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, again, ...(fixing && { lint: fixing }) });
-  // The state last written (TURN_STATE_STAGE), or "" when the run's journal may hold an older try's: a try that starts again in
-  // its run, or one that goes on from its gate stage.
-  let written = kept ? JSON.stringify(kept) : (!c.first && run.callId !== null) || (c.first && "gate" in c.first) ? "" : JSON.stringify(stateNow());
-  const keepState = async (): Promise<void> => {
-    const st = stateNow(), text = JSON.stringify(st);
-    if (text === written) return;
-    await beginStage(db, run.id, TURN_STATE_STAGE, st, c.now());
-    written = text;
-  };
+  // The state before a turn, noted on the run with the turn's call.
+  const stateNow = (lint: LintFix | null): TurnState => ({ n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, again, ...(lint && { lint }) });
   // The task's runs as the run keeps them, or read when it keeps none.
   const taskRuns = async (): Promise<readonly TaskRun[]> => c.deps.rows?.runs() ?? await runsOf(db, task.id);
   // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
@@ -1616,43 +1632,45 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       if (out) return out;
       continue;
     }
-    if (n >= TRY_TURNS_MAX) return failed(`the turn limit (${TRY_TURNS_MAX}) was reached`);
-    // A turn that queues a call checks the task where it queues it (TurnRequest.notes); one that takes a call back is checked here.
-    if (!c.deps.turnChecksTask || adopt !== undefined) await c.stopIfEnded();
-    // The item's code runs in the pod between turns and could rewrite the maintainers' documents, so they are written again
-    // before a turn that queues its call.
-    if (n > 0 && adopt === undefined && c.docs.length) await c.w.placeInputs(db, ws, c.input, c.docs);
-    // Written before the turn queues its call, so a job that takes the call back goes on from here.
-    await keepState();
-    // A lint fix turn never starts the task again in a fresh session: whatever keeps it from giving a report (withdrawn, given
-    // back, failed, stopped, or a reply that is not the report) ends the try with the report it was to fix, without the refused texts.
+    // A lint fix turn never starts the task again in a fresh session: whatever keeps it from giving a usable report (the turn limit,
+    // withdrawn, given back, failed, stopped, a reply that is not the report or reports a failure) ends the try with the report it
+    // was to fix, without the refused texts.
     const fix = fixing;
     fixing = null;
+    if (n >= TRY_TURNS_MAX && !fix) return failed(`the turn limit (${TRY_TURNS_MAX}) was reached`);
     let r: TurnReply | null = null;
-    try {
-      r = await c.deps.turn({
-        db, session, task, run, workspace: ws, prompt, resume, readOnly, queued: async (callId) => await noteRun(db, run.id, { callId }), notes: { runId: run.id },
-        ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
-        ...(c.input.consumers?.length && { consumers: true }),
-        ...(((prompt === LOST_REPLY_MESSAGE && resume !== null) || adoptAskAgain) && { askAgain: true as const }),
-        ...(fix && { noFresh: true as const }),
-        // A call taken back falls back with it too, from a session its runner no longer holds.
-        ...(!fix && (resume !== null || adopt !== undefined) && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${sessionGoneNote(reviewOnly(task))}\n\n${again.join("\n\n")}` }),
-      });
-    } catch (e) {
-      if (!fix || !(e instanceof InfraError)) throw e;
-      console.log(`task ${task.id}: the lint fix turn gave no reply (${e.message}); the report of call ${fix.call} goes on without the texts the lint refused`);
-    }
-    adopt = undefined;
-    adoptAskAgain = false;
-    if (r) {
-      n++;
-      await turnRecorded(db, r, {
-        sessionId: session.id, session: { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 },
-        runId: run.id, run: { callId: r.callId, addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) },
-      });
-      session.lastCallId = r.callId;
-      resume = r.callId;
+    if (n < TRY_TURNS_MAX) {
+      // A turn that queues a call checks the task where it queues it (TurnRequest.notes); one that takes a call back is checked here.
+      if (!c.deps.turnChecksTask || adopt !== undefined) await c.stopIfEnded();
+      // The item's code runs in the pod between turns and could rewrite the maintainers' documents, so they are written again
+      // before a turn that queues its call.
+      if (n > 0 && adopt === undefined && c.docs.length) await c.w.placeInputs(db, ws, c.input, c.docs);
+      const turnState = stateNow(fix);
+      try {
+        r = await c.deps.turn({
+          db, session, task, run, workspace: ws, prompt, resume, readOnly, queued: async (callId) => await noteRun(db, run.id, { callId, turnState }), notes: { runId: run.id, turnState },
+          ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
+          ...(c.input.consumers?.length && { consumers: true }),
+          ...(((prompt === LOST_REPLY_MESSAGE && resume !== null) || adoptAskAgain) && { askAgain: true as const }),
+          ...(fix && { noFresh: true as const }),
+          // A call taken back falls back with it too, from a session its runner no longer holds.
+          ...(!fix && (resume !== null || adopt !== undefined) && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${sessionGoneNote(reviewOnly(task))}\n\n${again.join("\n\n")}` }),
+        });
+      } catch (e) {
+        if (!fix || !(e instanceof InfraError)) throw e;
+        console.log(`task ${task.id}: the lint fix turn gave no reply (${e.message})`);
+      }
+      adopt = undefined;
+      adoptAskAgain = false;
+      if (r) {
+        n++;
+        await turnRecorded(db, r, {
+          sessionId: session.id, session: { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 },
+          runId: run.id, run: { callId: r.callId, addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) },
+        });
+        session.lastCallId = r.callId;
+        resume = r.callId;
+      }
     }
     if (r?.stopped && !fix) {
       const limit = r.stopped.limit;
@@ -1669,9 +1687,13 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       continue;
     }
     // The call whose report the try goes on with, and the model it ran on.
-    const fixLost = fix !== null && (!r || r.stopped !== undefined || !r.report);
+    const fixLost = fix !== null && (!r || r.stopped !== undefined || !r.report || r.report.outcome === "failed");
+    if (fixLost) {
+      console.log(`task ${task.id}: the lint fix turn gave no usable report; the report of call ${fix.call} goes on without the texts the lint refused`);
+      await c.deps.lintFixLost?.(fix.call);
+    }
     const at: { callId: string; model?: string } = fixLost ? { callId: fix.call, ...(fix.model !== undefined && { model: fix.model }) } : { callId: r!.callId, ...(r!.model !== undefined && { model: r!.model }) };
-    let report = fixLost ? (kind.strip ? kind.strip(fix.report, fix.problems) : fix.report) : r!.report;
+    let report = fixLost ? strippedOf(kind, fix) : r!.report;
     if (!report) {
       if (reportAsks++ >= 1) return failed(`the session's reply was not the report: ${r!.error ?? "unreadable"}`);
       followUp(REPORT_MESSAGE, REPORT_FRESH_MESSAGE);
@@ -1681,7 +1703,11 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       const stage = lintAsks ? "fix" : "first";
       const problems = await kind.lint(db, task, report, { stage, statements: c.input.ownerStatements, login: run.runner?.login ?? null });
       if (problems.length && !lintAsks++) {
-        fixing = { call: at.callId, report, problems, ...(at.model !== undefined && { model: at.model }) };
+        const asked: LintFix = { call: at.callId, report, problems, ...(at.model !== undefined && { model: at.model }) };
+        // The end the try takes if the fix call cannot even be taken back (cutOff): a report to push needs the gate.
+        const stripped = strippedOf(kind, asked);
+        const end = stripped.outcome === "pushed" ? null : withModel(kind.end(task, stripped, c.input), at.model);
+        fixing = { ...asked, ...(end && { end: c.finish ? c.finish(end) : end }) };
         followUp(lintMessage(problems), lintMessage(problems, { fresh: true }));
         continue;
       }
@@ -1877,7 +1903,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     try {
       // A noted call is queued, bound and noted on the run in one write, which reads the call's claim level and refuses while the
       // task does not run: the turn's stop check.
-      const noted = o.notes ? await queueNotedWorkspaceCall(db, await turnCallRequest(db, p, { ...o, prompt }, parent), o.notes.runId) : undefined;
+      const noted = o.notes ? await queueNotedWorkspaceCall(db, await turnCallRequest(db, p, { ...o, prompt }, parent), o.notes.runId, o.notes.turnState && JSON.stringify(o.notes.turnState)) : undefined;
       if (noted === null) {
         const state = (await loadTask(db, o.task.id))?.state ?? null;
         if (state !== "running") throw new TaskStoppedError(o.task.id, state);

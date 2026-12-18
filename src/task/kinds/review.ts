@@ -491,7 +491,7 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
     // The steering reads the run's steer record through the rows the run keeps: one look for each read.
     const rows = deps.session.rows ?? new RunRows(db, task.id, run.id);
     const steer = steerTracker(db, task, run.id, () => rows.steerRecord());
-    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
+    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn), lintFixLost: steer.lintFixLost }), await steer.steeredTo().catch(() => null));
   },
 };
 

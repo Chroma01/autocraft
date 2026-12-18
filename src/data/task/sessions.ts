@@ -8,7 +8,7 @@ import { takeRepliesQuery } from "../runners/calls-read.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
+import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult, TurnState } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
@@ -101,7 +101,7 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
  * Records the workspace and the latest model call of a live run (its first in first_call_id), and adds a turn's cost (`addCostUnreported`: turns that reported none).
  * `fellBack`: a follow-up turn was withdrawn for a fresh session (`from`) and asked again as call `to`; a first_call_id that names
  * `from` names `to` instead, the call that ran. `firstCallId`: a call that may be the run's first but is not its call to resume
- * (a review pass's), noted in first_call_id only, never in call_id. 1 statement.
+ * (a review pass's), noted in first_call_id only, never in call_id. `turnState`: the turn loop's state before that call (TaskRun.turnState). 1 statement.
  */
 export async function noteRun(db: Db, runId: number, p: RunNote): Promise<void> {
   const stmt = runNote(db, runId, p);
@@ -122,15 +122,16 @@ export async function noteRunIfRunning(db: Db, runId: number, p: RunNote): Promi
   return !!(await retryRows(db, () => atomically(db, 1, async () => await q.get(guarded))));
 }
 
-type RunNote = { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
+type RunNote = { callId?: string | null; turnState?: TurnState; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
 
 /** The statement of noteRun; null when `p` notes nothing. */
 function runNote(db: Db, runId: number, p: RunNote) {
-  if (p.callId === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return null;
+  if (p.callId === undefined && p.turnState === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return null;
   const fellBack = p.fellBack;
   const firstCallId = p.callId == null && !fellBack ? p.firstCallId : undefined;
   return queryDb(db).k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
+    ...(p.turnState !== undefined && { turn_state: JSON.stringify(p.turnState) }),
     ...(p.callId != null && !fellBack && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
     ...(firstCallId !== undefined && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(firstCallId)) }),
     ...(fellBack && { first_call_id: eb.case().when("first_call_id", "=", fellBack.from).then(eb.val(fellBack.to)).else(p.callId != null ? eb.fn.coalesce("first_call_id", eb.val(p.callId)) : eb.ref("first_call_id")).end() }),

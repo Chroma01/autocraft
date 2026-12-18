@@ -735,7 +735,27 @@ export type TaskRun = {
    * whose session starts again with logs read afresh records what those show instead.
    */
   noLogChecks?: string[] | null;
+  /** The turn loop's state before the run's latest call (TurnState), noted with that call; absent when none was, and once the run ends. */
+  turnState?: TurnState;
 };
+
+/** The asks a try's turn loop counts, each with its own cap (src/task/session.ts turns). */
+export type TurnCounts = { refusals: number; reportAsks: number; emptyAsks: number; unusableAsks: number; lintAsks: number };
+
+/**
+ * A lint fix turn under way: the call whose report the posted-text lint refused, that report, the problems and the model it ran on.
+ * Whatever keeps the fix turn from giving a usable report ends the try with this report, without the refused texts. `end`: that
+ * end, as the try's plan finishes it, kept for a try that cannot go on from the fix call at all (its workspace lost); absent
+ * for a report the kind would push.
+ */
+export type LintFix = { call: string; report: SessionReport; problems: TextProblem[]; model?: string; end?: RunEnd };
+
+/**
+ * A turn loop's state before a turn: the turns taken, the asks counted, the follow-ups asked so far as a new session reads them
+ * (the fresh prompt's tail), and the lint fix that turn is, if it is one. Noted on the run with the turn's call, so a run that takes
+ * the call back goes on with it.
+ */
+export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
