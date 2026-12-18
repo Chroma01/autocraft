@@ -96,13 +96,13 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "labels", title: "Labels", order: 5, runStage: 4, docSection: "Label", mode: "steps",
-    description: "Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose switch is on. A label a person set is never changed.",
+    description: "Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose Review switch is on. A label a person set is never changed.",
     steps: [{ name: "labels-ensure", maxMin: 10 }, { name: "labels-apply", maxMin: 30, label: "Label", limit: null }],
     lanes: [{ name: "labels", steps: ["labels-apply"], order: 6 }],
     models: [],
     promptIds: [], promptStage: "Label",
     writes: [{ what: "Type, flag and priority labels", approval: "label" }],
-    person: "Automatic work on, or a person's start",
+    person: "Review switch on, or a person's start",
   },
   {
     id: "core", title: "Item work", order: 6, runStage: 6, docSection: "Item work", mode: "steps",
@@ -135,7 +135,7 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "status", title: "Status comments", order: 7, runStage: 6, docSection: "Status comments", mode: "steps",
-    description: "Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's status step queues it and its effects step writes it.",
+    description: "Keeps one status comment per pull request and issue up to date with its state line, in repos whose Review switch is on and on every item a person started or approved. The item work's status step queues it and its effects step writes it.",
     steps: [],
     lanes: [],
     models: [],
