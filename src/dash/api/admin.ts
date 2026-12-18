@@ -3,7 +3,8 @@
 // maintainers also see override notes. The access list and every write here
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
-import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, setMainFixApproval, setRepoSwitches, type HiddenRepos } from "../../data/control/index.ts";
+import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, setMainFixApproval, setRepoSwitch, type HiddenRepos, type RepoSwitchRow } from "../../data/control/index.ts";
+import { SWITCH_NAMES, type SwitchName } from "../../core/scope.ts";
 import { addTrustedUser, endSessionById, listAccessBlocks, listSessions, loadOverrides, loadTrustedUsers, removeTrustedUser } from "../../data/access/index.ts";
 import type { GithubUser } from "../../github/users.ts";
 import { mayRunRepo } from "../repo-access.ts";
@@ -289,8 +290,9 @@ export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
-  const [rows, mainFix, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
+  const [rows, mainFix, plans, optional, seen, shown, switches, repoSw] = await db.together(() => Promise.all([
     listAll(db, only), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
+    loadRepoSwitches(db, tracked),
   ]));
   return await Promise.all(rows.map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
@@ -304,6 +306,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
       mainFixing,
       optionalChecks: t ? optional(r.name) : [], seenChecks: t ? seen.get(r.name) ?? [] : [],
       on: t && !!r.on,
+      switches: switchesOf(t ? repoSw.get(r.name) : undefined),
       canSwitch,
       canManage: canSwitch,
       buildFeatures: t ? shown.map((feature) => ({ feature, on: switches(feature, r.name) })) : [],
@@ -346,33 +349,46 @@ export async function buildFeatureSwitch(db: Db, req: Req): Promise<TrackedRepo>
   return await oneRepo(db, req, name);
 }
 
+/** Each switch of a tracked repo, on or off; all off for a repo that is not tracked. */
+export const switchesOf = (s: RepoSwitchRow | undefined): Record<SwitchName, boolean> =>
+  Object.fromEntries(SWITCH_NAMES.map((n) => [n, !!s?.switches[n].on])) as Record<SwitchName, boolean>;
+
 async function switchOf(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
   const s = (await loadRepoSwitches(db, [repo])).get(repo);
   if (!s) throw new HttpError(404, `${repo} is not tracked`);
-  return { repo, on: s.on, by: s.by, at: s.at, mayFlip: await maySwitch(req, repo) };
+  return { repo, on: s.on, by: s.by, at: s.at, switches: s.switches, mayFlip: await maySwitch(req, repo) };
 }
 
-/** GET /api/repos/:repo/switch: one tracked repo's switch, for anyone who may see the repo. */
+/** GET /api/repos/:repo/switch: one tracked repo's switches, Fix red main among them, for anyone who may see the repo. */
 export async function repoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
   if (isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
   return await switchOf(db, req, repo);
 }
 
-/** POST /api/repos/:repo/switch `{ on }`: on, AutoCraft also works the items nobody started in the repo; off, only what people start runs there. */
+/**
+ * POST /api/repos/:repo/switch `{ switch, on }` (`switch`: review, fix, merge or mainfix; Review when absent): flips one of the repo's
+ * switches (src/data/control/switch.ts setRepoSwitch). Fix and Merge cannot go on while Review is off (409), and Review off turns them off.
+ */
 export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
-  const on = body(req).on;
+  const b = body(req);
+  const on = b.on;
   if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
-  if (!await maySwitch(req, repo)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, switches AutoCraft on or off for it");
-  const changed = await refused(async () => {
-    try {
-      return (await setRepoSwitches(db, [{ repo, on }], req.user.login)).changed.length > 0;
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `AutoCraft is already ${on ? "on" : "off"} for ${repo}`);
+  const name = b.switch ?? "review";
+  if (!SWITCH_NAMES.includes(name as SwitchName)) throw new HttpError(400, `switch must be one of ${SWITCH_NAMES.join(", ")}`);
+  const which = name as SwitchName;
+  if (!await maySwitch(req, repo)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, flips its switches");
+  let changed: boolean;
+  try {
+    changed = await setRepoSwitch(db, repo, which, on, req.user.login);
+  } catch (e) {
+    if (e instanceof RepoSwitchError) throw new HttpError(e.status, e.message);
+    throw e;
+  }
+  if (!changed) throw new HttpError(409, `${SWITCH_LABEL[which]} is already ${on ? "on" : "off"} for ${repo}`);
   return await switchOf(db, req, repo);
 }
+
+const SWITCH_LABEL: Record<SwitchName, string> = { review: "Review", fix: "Fix", merge: "Merge", mainfix: "Fix red main" };
 
 export async function track(db: Db, req: Req, on: boolean): Promise<TrackedRepo[]> {
   requireOperator(req, "manage tracked repos");

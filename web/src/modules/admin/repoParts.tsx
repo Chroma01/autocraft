@@ -1,9 +1,6 @@
 import { useApi } from "../../api/client";
 import type { TrackedRepo } from "../../api/types";
-import { t } from "../../../../src/i18n/index.ts";
-import { Badge } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
-import { Switch } from "../../ui/atoms/Switch";
 import { num, eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
@@ -170,46 +167,6 @@ export function OptionalChecks({ r, write }: { r: TrackedRepo; write: Write }) {
           </Button>
         </div>
       )}
-    </Block>
-  );
-}
-
-/** Fix red main: its own approval beside the repo switch; a person gives it, so it acts whether or not automatic work is on. A switch for whoever may manage the repo, the state for others. */
-export function MainFixing({ r, write }: { r: TrackedRepo; write: Write }) {
-  const api = useApi();
-  const me = useUser().login;
-  const m = r.mainFixing;
-  if (!m) return null;
-  const name = t("Fix red main");
-  const key = `mainFixing:${r.name}`;
-  return (
-    <Block className="mt-4" flush title={name}>
-      <div className="flex items-center gap-x-4 gap-y-2 px-4 py-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-sm text-ink/60">{t("Reruns flaky failed jobs on a red default branch, pushes a fix pull request and opens an issue for an infrastructure failure")}</div>
-          {m.approved && (
-            <div className="num text-xs text-ink/50">
-              {m.approvedBy} {m.approvedAt ? eventTime(m.approvedAt) : ""}
-            </div>
-          )}
-        </div>
-        {r.canManage ? (
-          <Switch
-            on={m.approved}
-            label={name}
-            onChange={(on) =>
-              void write.run(key, () => api.repoAdmin.approveMainFixing(r.name, on), {
-                repo: r.name,
-                patch: () => ({ mainFixing: { approved: on, approvedBy: on ? me : null, approvedAt: null } }),
-              })
-            }
-          />
-        ) : m.approved ? (
-          <Badge tone="ok">{t("Approved")}</Badge>
-        ) : (
-          <Badge>{t("Not approved")}</Badge>
-        )}
-      </div>
     </Block>
   );
 }

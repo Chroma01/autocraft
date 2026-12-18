@@ -1,12 +1,12 @@
 // The automatic merge rule's intake (design 2.4): an idle PR that nobody started and that meets the rule (a small or medium
 // bug fix or infra change by a whitelisted contributor, labelled without an unsure referee or a needs-decision flag, no
-// duplicate, the repo's switch and the global switch on, and a head that changes none of the content a person looks at first:
+// duplicate, the repo's Review and Merge switches and the global switch on, and a head that changes none of the content a person looks at first:
 // README, brand files, CI and build configuration, third-party links, src/core/sensitive.ts) gets `auto-eligible` while a
 // Task Runner that opted in for the repo can review it. The classify step sends it after new verdicts; the sweep sends it again, which covers a runner opting in, a
 // switch going on and a tier changing. The event is keyed by the head, so one head is taken up once. Every later head of a PR
 // the rule approved is checked again before its merge (PrFacts.sensitive, next()).
 import type { Db } from "../db/index.ts";
-import { freshConfig, loadTrackedRepos, SETTINGS } from "../data/control/index.ts";
+import { freshConfig, loadTrackedRepos, repoGates, SETTINGS } from "../data/control/index.ts";
 import { itemsInStates, loadItemRows } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { classifyRun, loadDupeState, loadSettled, prDuplicates } from "../data/triage/index.ts";
@@ -18,11 +18,14 @@ import { isCarryBranch, itemId, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
-/** The idle PRs of `repos` (every tracked repo that is on when absent) that meet the rule's own criteria now. */
+/**
+ * The idle PRs of `repos` (every tracked repo when absent) whose Merge switch lets the rule work (Review and Merge on: gatesOf)
+ * that meet the rule's own criteria now.
+ */
 export async function autoRuleCandidates(db: Db, o: { repos?: string[] } = {}): Promise<{ item: ItemKey; head: string }[]> {
   if (!(await freshConfig(db, [SETTINGS.pipelineEnabled.name])).pipelineEnabled) return [];
   const tracked = await loadTrackedRepos(db, o.repos);
-  const repos = [...tracked.values()].filter((r) => r.on).map((r) => r.name).sort();
+  const repos = [...tracked.values()].filter((r) => repoGates(r).merge).map((r) => r.name).sort();
   const out: { item: ItemKey; head: string }[] = [];
   const run = await classifyRun(db);
   for (const repo of repos) {

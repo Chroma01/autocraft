@@ -116,7 +116,7 @@ test("a post-merge security finding pauses no merge; a merge breaker of other ev
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const at = "2026-11-29T08:00:00.000Z";
-  await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(at);
+  await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline, fix_on, merge_on) VALUES ('demo', 'op', ?, 1, 1, 1)").run(at);
   await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('demo', 'acme', 'main')").run();
   const items = [[7, "MERGED", "Use the new API", null], [31, "OPEN", "Add a menu", null], [33, "OPEN", "Fix red main", redMainBranch("demo", HEAD)]] as const;
   for (const [n, state, title, branch] of items) {

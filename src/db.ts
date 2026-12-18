@@ -24,6 +24,7 @@ import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
 import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
+import { repoGatesSqlite } from "./db/repo-gates.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
@@ -511,6 +512,13 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // Time a build pod run's pods waited, unscheduled, for room on a node, and since when its current pod waits: its deadline counts neither (src/build/launcher.ts).
   ["build_pod_runs", "waited_ms", "INTEGER NOT NULL DEFAULT 0"],
   ["build_pod_runs", "waiting_since", "TEXT"],
+  // The repo's Fix and Merge switches (src/data/control/switch.ts), each with who last flipped it and when; Review is `pipeline`.
+  ["tracked_repos", "fix_on", "INTEGER NOT NULL DEFAULT 0"],
+  ["tracked_repos", "fix_by", "TEXT"],
+  ["tracked_repos", "fix_at", "TEXT"],
+  ["tracked_repos", "merge_on", "INTEGER NOT NULL DEFAULT 0"],
+  ["tracked_repos", "merge_by", "TEXT"],
+  ["tracked_repos", "merge_at", "TEXT"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
@@ -956,6 +964,7 @@ function backfill(db: DatabaseSync): void {
   sonarPrefixSqlite(db);
   repoSwitchSqlite(db);
   switchOffUnapprovedSqlite(db);
+  repoGatesSqlite(db);
   runsRecheckSqlite(db);
   ownersExplicitSqlite(db);
   linksOnRowsSqlite(db);

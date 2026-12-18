@@ -30,7 +30,11 @@ export type CommandRest = {
 /** A tracked repo's state, as the panel shows it. */
 export type RepoBoard = {
   repo: string;
+  /** The Review switch: off, AutoCraft does nothing on its own in the repo. */
   on: boolean;
+  /** The Fix and Merge switches (src/core/scope.ts SwitchName), off while Review is off. */
+  fix: boolean;
+  merge: boolean;
   switchedBy: string | null;
   switchedAt: string | null;
   /** The merge break, while it is pulled (an expired one is not: the trip reader leaves it out). */
@@ -59,6 +63,8 @@ export async function loadBoard(db: Db): Promise<Board> {
     return {
       repo,
       on: sw?.on ?? false,
+      fix: sw?.switches.fix.on ?? false,
+      merge: sw?.switches.merge.on ?? false,
       switchedBy: sw?.by ?? null,
       switchedAt: sw?.at ?? null,
       pulled: trip ? { reason: trip.reason, by: pulledBy(trip), at: trip.trippedAt, until: trip.expiresAt } : null,
@@ -148,6 +154,7 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
   lines.push(r.on
     ? `AutoCraft: on${r.switchedBy ? `, switched on by ${r.switchedBy}` : ""}${r.switchedAt ? `, ${ago(r.switchedAt)}` : ""}`
     : `AutoCraft: off${r.switchedBy ? `, switched off by ${r.switchedBy}` : ""}${r.switchedAt ? `, ${ago(r.switchedAt)}` : ""}`);
+  if (r.on) lines.push(`Automatic fixes: ${r.fix ? "on" : "off"} · Automatic merges: ${r.merge ? "on" : "off"}`);
   lines.push(r.pulled
     ? `Merge break: pulled by ${r.pulled.by ?? "the pipeline"}, ${ago(r.pulled.at)}, ${r.pulled.until ? `until ${ago(r.pulled.until)}` : "until released"}. Reason: "${reasonText(r.pulled.reason)}"`
     : "Merge break: not pulled");
@@ -166,7 +173,12 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
       button("Refresh", refresh, 2),
     );
   } else lines.push("This repo's name is too long for the buttons here; use the dashboard.");
-  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: buttons.length ? [{ type: 1, components: buttons }] : [] };
+  // Fix and Merge go on only while Review is on: their buttons show then, on a row of their own.
+  const fix = `cpanel:switch:${repo}:fix:${r.fix ? "off" : "on"}`, merge = `cpanel:switch:${repo}:merge:${r.merge ? "off" : "on"}`;
+  const gates = r.on && buttons.length && [fix, merge].every((id) => id.length <= CUSTOM_ID_MAX)
+    ? [button(r.fix ? "Turn fixes off" : "Turn fixes on", fix, r.fix ? 4 : 3), button(r.merge ? "Turn merges off" : "Turn merges on", merge, r.merge ? 4 : 3)] : [];
+  const rows = [buttons, gates].filter((b) => b.length).map((components) => ({ type: 1, components }));
+  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
 }
 
 // The watcher and interaction handlers share one Discord client/database in this process. Serialize the read/create/write pass
@@ -359,16 +371,19 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         return;
       }
       case "switch": {
-        const m = /^(.+):(on|off)$/.exec(rest);
+        // `<repo>:<on|off>` flips Review, `<repo>:<fix|merge>:<on|off>` Fix or Merge; a repo name has no colon.
+        const m = /^([^:]+)(?::(fix|merge))?:(on|off)$/.exec(rest);
         if (!m) return;
-        const repo = m[1]!, on = m[2] === "on";
+        const repo = m[1]!, which = (m[2] ?? "review") as "review" | "fix" | "merge", on = m[3] === "on";
+        const what = which === "review" ? "AutoCraft" : which === "fix" ? "Automatic fixes" : "Automatic merges";
+        const are = which === "review" ? "is" : "are", were = which === "review" ? "was" : "were";
         await call.ack();
         const a = await acting(call, d, repo);
         if (!a.ok) return;
         let notice: string;
         try {
-          const { changed } = await setRepoSwitches(d.db, [{ repo, on }], a.login);
-          notice = changed.length ? `AutoCraft is ${on ? "on" : "off"} for ${repo}.` : `AutoCraft was already ${on ? "on" : "off"} for ${repo}.`;
+          const { changed } = await setRepoSwitches(d.db, [{ repo, on, switch: which }], a.login);
+          notice = changed.length ? `${what} ${are} ${on ? "on" : "off"} for ${repo}.` : `${what} ${were} already ${on ? "on" : "off"} for ${repo}.`;
         } catch (e) {
           notice = (e as Error).message;
         }

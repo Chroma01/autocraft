@@ -21,7 +21,8 @@ import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { queuedRouteCands, runLanesOf, type QueuedRouteCand } from "../data/task/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { configOf, heldSettings, loadTrackedRepos, readConfig, setting, SETTINGS } from "../data/control/index.ts";
+import { configOf, heldSettings, loadTrackedRepos, readConfig, repoGates, setting, SETTINGS, type TrackedRepo } from "../data/control/index.ts";
+import { stepSwitch } from "../core/scope.ts";
 import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, modelsOf, REMOTE_MODELS_KEY, tierOfModel } from "../remote/mode.ts";
@@ -921,7 +922,7 @@ export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's.
 
 /**
  * The queued model tasks a routing pass considers, heaviest item first, then the oldest task (claimOrder sorts them by score): none in its backoff,
- * none a switch pauses (automatic work nobody asked for while the pipeline or the repo is off: src/item/facts.ts pausesOf), and a
+ * none a switch pauses (automatic work nobody asked for while the pipeline or the repo's switch of the task's kind is off: src/item/facts.ts pausesOf), and a
  * pushing task only on an item that works or waits for a runner. Each question on a pull request carries whether it is quiet
  * (asksElsewhere). `taskId`: only that task, when it is queued.
  */
@@ -939,7 +940,7 @@ export async function queuedCands(db: Db, now: string, o: { taskId?: number } = 
  * queuedCands over rows read beside other reads (queuedRouteCandsFrom), the tracked repos and the pipeline switch, and the quiet
  * pull requests among the items of quietAsks. Pure.
  */
-export function queuedCandsOf(queued: readonly QueuedRouteCand[], now: string, tracked: ReadonlyMap<string, { on: boolean }>, pipelineEnabled: boolean, quiet: ReadonlySet<string>): RouteCand[] {
+export function queuedCandsOf(queued: readonly QueuedRouteCand[], now: string, tracked: ReadonlyMap<string, SwitchedRepo>, pipelineEnabled: boolean, quiet: ReadonlySet<string>): RouteCand[] {
   const cands = switchedOn(routable(queued, now), tracked, pipelineEnabled), asks = new Set(quietAsks(cands));
   return cands.map((c) => ({ ...c, quiet: asks.has(itemId(c.task.item)) && quiet.has(itemId(c.task.item)) }));
 }
@@ -948,13 +949,16 @@ export function queuedCandsOf(queued: readonly QueuedRouteCand[], now: string, t
 const routable = (queued: readonly QueuedRouteCand[], now: string): QueuedRouteCand[] =>
   queued.filter(({ task }) => !harnessTask(task) && !(task.notBefore !== null && task.notBefore > now));
 
+/** A tracked repo's switches as the routing reads them. */
+type SwitchedRepo = Pick<TrackedRepo, "on" | "fix" | "merge">;
+
 /**
  * Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, or asks while a person asked for
  * the task (besideAsk), heaviest item first, then the oldest task.
  */
-function switchedOn(queued: readonly QueuedRouteCand[], tracked: ReadonlyMap<string, { on: boolean }>, pipelineEnabled: boolean): QueuedRouteCand[] {
+function switchedOn(queued: readonly QueuedRouteCand[], tracked: ReadonlyMap<string, SwitchedRepo>, pipelineEnabled: boolean): QueuedRouteCand[] {
   const switchedOff = (task: Task, row: RouteRow): boolean =>
-    automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
+    automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !repoGates(tracked.get(task.item.repo))[stepSwitch(task.kind)]);
   const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || routesNow(row) || besideAsk(task, row)));
   return cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
 }

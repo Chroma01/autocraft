@@ -51,7 +51,8 @@ import { t } from "../../i18n/index.ts";
 import { availableEntries as listed } from "../../skills/registry.ts";
 import { runnableSkillNames } from "../../commands/skill.ts";
 import { loadQuiet } from "../../data/security/index.ts";
-import { onRepos } from "../../data/control/index.ts";
+import { loadRepoSwitches } from "../../data/control/index.ts";
+import { SWITCH_NAMES, type SwitchName } from "../../core/scope.ts";
 import { loadTrips, readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { getItemV2, myItemsV2, runSkillV2, sendCommandV2, skillsV2 } from "./v2.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
@@ -461,10 +462,14 @@ export const WORKFLOW_COMMAND_TOOLS = [
   },
   {
     name: "set_repo_switch",
-    description: "Switches automatic work on or off for one repository, as your user: on, AutoCraft also triages, reviews, fixes and merges the items nobody started, under the automatic merge rule (what runs on whose Task Runner stays each maintainer's settings); off, only the work people start, approve or command runs there. Operators, and maintainers with write access to the repository.",
+    description: "Switches one of a repository's switches on or off, as your user. review: AutoCraft triages new issues and reviews the pull requests nobody started; off, it does nothing on its own there and fix and merge go off too. fix: AutoCraft pushes fix-ups, CI fixes, conflict updates and implementations on the work it does on its own; off, its findings are suggestions and nothing pushes on its own. merge: the automatic merge rule takes eligible pull requests to the merge queue; with fix off, only those whose review leaves nothing to fix merge. fix and merge go on only while review is on. mainfix: Fix red main, independent of the others. What people start, approve or command runs with every switch off (what runs on whose Task Runner stays each maintainer's settings). Operators, and maintainers with write access to the repository.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "on"],
-      properties: { repo: { type: "string", description: "The repository, e.g. \"photocraft\"." }, on: { type: "boolean" } },
+      properties: {
+        repo: { type: "string", description: "The repository, e.g. \"photocraft\"." },
+        switch: { type: "string", enum: ["review", "fix", "merge", "mainfix"], description: "Which switch; review when left out." },
+        on: { type: "boolean" },
+      },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -982,9 +987,10 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   spend(env);
   const user = await env.user(false);
   const repos = await visibleTo(env.db, user);
-  const on = await onRepos(env.db, repos);
+  const sw = await loadRepoSwitches(env.db, repos);
+  const on = (repo: string): boolean => sw.get(repo)?.on ?? false;
   const req = reqOf(user);
-  if (!canSeeInternals(req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo, on: on.has(repo) })));
+  if (!canSeeInternals(req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo, on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
   // Staff read the Repositories page's settings too, with the breaker of each repo that is paused.
   const [settings, trips, merge] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos)]);
   const byName = new Map(settings.map((r) => [r.name, r]));
@@ -992,7 +998,7 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
     const r = byName.get(repo);
     const trip = trips.get(`merge:${repo}`);
     return {
-      repo, on: on.has(repo), mayManage: r?.canManage ?? false,
+      repo, on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r?.canManage ?? false,
       fixRedMain: r?.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
       optionalChecks: r?.optionalChecks ?? [], seenChecks: r?.seenChecks ?? [],
       buildFeatures: (r?.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
@@ -1314,12 +1320,15 @@ function helpText(): ToolResult {
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
+  const a = args(raw, { repo: "repo", switch: "text", on: "flag" }, ["repo", "on"]);
+  const which = (a.switch ?? "review") as SwitchName;
+  if (!SWITCH_NAMES.includes(which)) throw new BadArgs(`"switch" must be one of ${SWITCH_NAMES.join(", ")}`);
   const user = await env.user(true);
   const repo = a.repo as string;
   if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${repo} is not a repository AutoCraft tracks`);
-  const r = await adm.flipRepoSwitch(env.db, reqOf(user, { method: "POST", params: { repo }, json: { on: a.on as boolean } }), repo);
-  return { text: t("AutoCraft is {state} for {repo}.", { state: r.on ? t("on") : t("off"), repo }) };
+  const r = await adm.flipRepoSwitch(env.db, reqOf(user, { method: "POST", params: { repo }, json: { switch: which, on: a.on as boolean } }), repo);
+  const state = (n: SwitchName) => (r.switches[n].on ? t("on") : t("off"));
+  return { text: t("{repo}: review {review}, fix {fix}, merge {merge}, Fix red main {mainfix}.", { repo, review: state("review"), fix: state("fix"), merge: state("merge"), mainfix: state("mainfix") }) };
 }
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {

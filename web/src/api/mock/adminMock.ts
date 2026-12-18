@@ -22,7 +22,7 @@ import type {
   WhitelistRule,
 } from "../types";
 import { AUTHORS, MOCK_REPO_OWNERS, NOW, REPO_OPEN, REPOS, rng } from "./fixtures";
-import { repoOnMock } from "./repoSwitchMock";
+import { clearSwitchesMock, mainFixingMock, repoOnMock, switchesMock } from "./repoSwitchMock";
 
 const H = 3600_000;
 const D = 24 * H;
@@ -109,18 +109,20 @@ export const MAINTAINER_WRITES = new Set(["designcraft", "craft-libs"]);
 /** Whether the mock user may run the repo: an operator, or a maintainer with write access. */
 export const mayRunMock = (me: { role: string }, repo: string): boolean => me.role === "operator" || (me.role === "maintainer" && MAINTAINER_WRITES.has(repo));
 
+const OFF = { review: false, fix: false, merge: false, mainfix: false };
+
 function buildRepos(role: string): TrackedRepo[] {
   const r = rng(77);
   const tracked = REPO_OPEN.map(([name, open]) => {
     const prs = Math.round(open * (0.3 + r() * 0.2));
     const toAdd = Math.round(prs * (0.4 + r() * 0.3));
     const labels = { toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
-    return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
-      mainFixing: name === "designcraft" ? { approved: true, approvedBy: "ochre-fox", approvedAt: iso(3 * D) } : { approved: false, approvedBy: null, approvedAt: null },
+    return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), switches: switchesMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
+      mainFixing: mainFixingMock(name),
       buildFeatures: [{ feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
         { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
   });
-  const rest = UNTRACKED.map((name) => ({ name, owner: "storytold", tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: false, canManage: false, buildFeatures: [] }));
+  const rest = UNTRACKED.map((name) => ({ name, owner: "storytold", tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [] }));
   return [...tracked, ...rest];
 }
 
@@ -337,6 +339,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         if (me.role === "viewer") throw new Error("only operators and maintainers read the repo settings");
         const r = repos.find((x) => x.name === name);
         if (!r) throw new Error(`${name} is not a known repo`);
+        if (r.tracked) Object.assign(r, { on: repoOnMock(name), switches: switchesMock(name), mainFixing: mainFixingMock(name) });
         // A repo's settings read its label plan, the slowest read of the page.
         return wait(r, 800);
       },
@@ -346,7 +349,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         if (!/^[A-Za-z0-9._-]{1,100}$/.test(bare)) throw new Error("Not a repo name.");
         let r = repos.find((x) => x.name === bare);
         if (r?.tracked) throw new Error(`${name} is already tracked`);
-        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: operator, canManage: operator,
+        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: operator, canManage: operator,
           buildFeatures: (["push-tests", "batch-build", "implement"] as const).map((feature) => ({ feature, on: false })) }));
         r.tracked = true;
         r.labels ??= { toAdd: 0, skipped: 0, conflicts: 0 };
@@ -363,6 +366,8 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         r.labels = null;
         r.mainFixing = null;
         r.on = false;
+        r.switches = OFF;
+        clearSwitchesMock(name);
         log("repo-untrack", name);
         changed();
         return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
@@ -399,16 +404,6 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         trusted.set(name, trustedOf(name).filter((x) => x !== u));
         log("trusted-remove", name, { login: u.login, githubId: u.githubId });
         return write(trustedOf(name));
-      },
-      async approveMainFixing(name, approved) {
-        requireRun(name);
-        const r = repos.find((x) => x.name === name);
-        if (!r?.tracked || !r.mainFixing) throw new Error(`${name} is not tracked`);
-        if (r.mainFixing.approved === approved) throw new Error(`${name} is ${approved ? "already" : "not"} approved for fixing a red main`);
-        r.mainFixing = approved ? { approved, approvedBy: me.login, approvedAt: new Date().toISOString() } : { approved, approvedBy: null, approvedAt: null };
-        log(approved ? "mainfix-approve" : "mainfix-revoke", name);
-        changed();
-        return wait(structuredClone(r), 40);
       },
       async setBuildFeature(name, feature, on) {
         const r = repos.find((x) => x.name === name);

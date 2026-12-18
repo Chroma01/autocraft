@@ -590,7 +590,7 @@ describe("next() on a pull request", () => {
     const { openBatch, recordEjections } = await import("../src/data/merge/index.ts");
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), OLD = "9".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40), MOVED = "e".repeat(40);
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', '');`);
     const item = { repo: "app", number: 5 };
@@ -636,7 +636,7 @@ describe("next() on a pull request", () => {
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40), TIP2 = "f".repeat(40), MOVED = "e".repeat(40);
     const T2 = "2026-11-29T11:00:00.000Z", T3 = "2026-11-29T12:00:00.000Z";
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', '');`);
     await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
@@ -1176,7 +1176,7 @@ describe("next() on a pull request", () => {
     const { insertTask, moveTask } = await import("../src/data/task/index.ts");
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), UP = "b".repeat(40), MAIN = "c".repeat(40), H2 = "d".repeat(40);
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1), ('lib', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
       INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${NOW}'), ('lib', 'app', 'm2', '[]', '${NOW}');
       INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${MAIN}', 'main', 'green', '[]', '[]', '${NOW}', '${NOW}', '${NOW}', '${NOW}');
@@ -1282,7 +1282,7 @@ describe("next() on a pull request", () => {
     const { OFF_DEFAULT_MOVES } = await import("../src/item/contract.ts");
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), UP = "b".repeat(40), X = "3".repeat(40), MAIN = "c".repeat(40);
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1), ('lib', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
       INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${NOW}');
       INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${MAIN}', 'main', 'green', '[]', '[]', '${NOW}', '${NOW}', '${NOW}', '${NOW}');
@@ -1390,7 +1390,7 @@ describe("next() on a pull request", () => {
     const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
     const db = await connectDb(":memory:");
     const t = (h: number) => `2026-11-29T0${h}:00:00.000Z`;
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, review_decision) VALUES
         ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'five', 'acme/app', '', NULL), ('app', 6, 'pr', 'OPEN', '${"b".repeat(40)}', 'six', 'acme/app', '', NULL),
@@ -1465,7 +1465,7 @@ describe("next() on a pull request", () => {
     const db = await connectDb(":memory:");
     const HEAD = "a".repeat(40);
     const REVIEWED = "2026-11-20T09:00:00.000Z", BEFORE = "2026-11-20T21:00:00.000Z", AFTER = "2026-11-21T10:00:00.000Z";
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('off', 0);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1), ('off', 0, 0, 0);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('off', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, author) VALUES
         ('app', 5, 'pr', 'OPEN', '${HEAD}', 'five', 'acme/app', '', 'lee'), ('app', 6, 'pr', 'OPEN', '${HEAD}', 'six', 'acme/app', '', 'lee'),
@@ -1568,7 +1568,7 @@ describe("next() on a pull request", () => {
     const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
     const db = await connectDb(":memory:");
     const REVIEWED = "2026-11-20T09:00:00.000Z", NOW = "2026-11-20T12:00:00.000Z";
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, author) VALUES ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'five', 'acme/app', '', 'lee');`);
     const app5 = { repo: "app", number: 5 };

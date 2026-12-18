@@ -19,7 +19,8 @@ export async function loadMainFixApprovals(db: Db, repos: readonly string[] | "a
 }
 
 /**
- * Gives or revokes Fix red main for a tracked repo (throws for an untracked one), audited as `mainfix-approve` or `mainfix-revoke`.
+ * Gives or revokes Fix red main for a tracked repo (throws for an untracked one), audited as `mainfix-approve` or `mainfix-revoke`
+ * with details `{ switch: "mainfix" }`, as the repo's other switches name theirs.
  * Returns false when it was already in that state.
  */
 export async function setMainFixApproval(db: Db, by: string, repo: string, approved: boolean): Promise<boolean> {
@@ -32,7 +33,7 @@ export async function setMainFixApproval(db: Db, by: string, repo: string, appro
         .onConflict((oc) => oc.columns(["repo", "step"]).doNothing()).returning("repo"))
       : await q.all(q.k.deleteFrom("main.repo_step_approvals").where("repo", "=", repo).where("step", "=", MAINFIX_APPROVAL_STEP).returning("repo"));
     if (!changed.length) return false;
-    await addAudit(db, [{ login: by, action: `mainfix-${approved ? "approve" : "revoke"}`, target: repo, at }]);
+    await addAudit(db, [{ login: by, action: `mainfix-${approved ? "approve" : "revoke"}`, target: repo, at, details: { switch: "mainfix" } }]);
     return true;
   });
 }

@@ -1,15 +1,18 @@
-// Repos: each repository with its counts and its switch for automatic work; a repository page with, folded, its settings.
+// Repos: each repository with its counts and its switches; a repository page with its switches and, folded, its settings.
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { t } from "../../../../src/i18n/index.ts";
+import { CheckIcon, XIcon } from "@phosphor-icons/react";
+import { t, tk } from "../../../../src/i18n/index.ts";
 import { useApi, useQuery } from "../../api/client";
-import type { MaintainRepo, TrackedRepo } from "../../api/types";
+import type { MaintainRepo, RepoSwitch, SwitchName, TrackedRepo } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
+import { Badge } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { Input } from "../../ui/atoms/Input";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { RepoOnOff } from "../../ui/molecules/RepoOnOff";
-import { useRepoFlip, useWrite } from "../../lib/hooks";
+import { useRepoFlip, useRepoSwitch, useWrite } from "../../lib/hooks";
+import { eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
 import { RepoSettings } from "../admin/repoDetail";
 import { TrustedUsers } from "../admin/trustedUsers";
@@ -19,8 +22,53 @@ import { Fold, List, Loading, RefPage } from "./parts";
 
 const counts = (r: MaintainRepo) => t("{open} open · {started} started · {waiting} waiting · {merged} merged this week", { open: r.open, started: r.started, waiting: r.waiting, merged: r.mergedWeek });
 
-function OnOff({ r, flip, label }: { r: MaintainRepo; flip: ReturnType<typeof useRepoFlip>; label?: string }) {
-  return <RepoOnOff repo={r.name} on={r.on} mayFlip={r.canRun} label={label} onFlip={(on) => void flip.flip(r.name, on)} />;
+const SWITCHES: { name: SwitchName; title: string; text: string }[] = [
+  { name: "review", title: tk("Review"), text: tk("Triages new issues and reviews pull requests nobody started. Off: AutoCraft does nothing on its own in this repo.") },
+  { name: "fix", title: tk("Fix"), text: tk("Pushes fix-ups for its findings, CI fixes and conflict updates on items it works on its own. Off: findings are posted as suggestions only.") },
+  { name: "merge", title: tk("Merge"), text: tk("Takes eligible pull requests to the merge queue without a merge command.") },
+  { name: "mainfix", title: tk("Fix red main"), text: tk("Reruns flaky failed jobs on a red default branch, pushes a fix pull request and opens an issue for an infrastructure failure.") },
+];
+
+/** Fix and Merge act only on what Review takes on. */
+const needsReview = (name: SwitchName) => name === "fix" || name === "merge";
+
+/** A repo's switches, each with what it does and who last flipped it; Fix and Merge cannot be switched while Review is off. */
+function Switches({ s, flip }: { s: RepoSwitch; flip: ReturnType<typeof useRepoFlip> }) {
+  return (
+    <section aria-label={t("Switches")}>
+      <List>
+        {SWITCHES.map(({ name, title, text }) => {
+          const w = s.switches[name];
+          return (
+            <li key={name} className="flex items-center gap-4 px-3 py-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-md font-medium">{t(title)}</div>
+                <p className="text-sm text-ink/70">{t(text)}</p>
+                {w.by && <p className="num text-xs text-ink/70">{w.by}{w.at ? ` · ${eventTime(w.at)}` : ""}</p>}
+              </div>
+              <RepoOnOff repo={s.repo} on={w.on} mayFlip={s.mayFlip} disabled={needsReview(name) && !s.switches.review.on} label={t(title)} onFlip={(on) => void flip.flip(s.repo, name, on)} />
+            </li>
+          );
+        })}
+      </List>
+    </section>
+  );
+}
+
+/** The repos list's compact state of each switch. */
+function SwitchMarks({ s }: { s: Record<SwitchName, boolean> }) {
+  return (
+    <ul aria-label={t("Switches")} className="flex flex-wrap gap-1.5">
+      {SWITCHES.map(({ name, title }) => (
+        <li key={name}>
+          <Badge tone={s[name] ? "ok" : "neutral"} icon={s[name] ? <CheckIcon aria-hidden weight="bold" /> : <XIcon aria-hidden />}>
+            {t(title)}
+            <span className="sr-only">: {s[name] ? t("On") : t("Off")}</span>
+          </Badge>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 /** Operators: adds a repo to the tracked ones; it syncs at the next sync. */
@@ -75,23 +123,22 @@ function Paused({ r, refetch }: { r: MaintainRepo; refetch: () => void }) {
 function ReposList() {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
-  const flip = useRepoFlip();
   return (
     <RefPage title={t("Repos")}>
-      <ErrorLine error={flip.error ?? q.error?.message} />
+      <ErrorLine error={q.error?.message} />
       {user.role === "operator" && <TrackRepo onDone={q.refetch} />}
       {!q.data ? (
         <Loading />
       ) : (
         <List>
           {q.data.map((r) => (
-            <li key={r.name} className="flex items-center gap-3 px-3 py-2.5">
-              <div className="min-w-0 flex-1">
+            <li key={r.name} className="flex flex-col gap-1.5 px-3 py-2.5">
+              <div className="min-w-0">
                 <Link to={`/repos/${r.name}`} className="code rounded text-md font-semibold hover:underline">{r.name}</Link>
                 <p className="text-sm text-ink/70">{counts(r)}</p>
                 {r.trips.length > 0 && <p className="text-sm text-warn">{t("{n} paused", { n: r.trips.length })}</p>}
               </div>
-              <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
+              <SwitchMarks s={r.switches} />
             </li>
           ))}
         </List>
@@ -127,36 +174,33 @@ function Settings({ name }: { name: string }) {
 function RepoPage({ name }: { name: string }) {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
+  const sw = useRepoSwitch(name);
   const flip = useRepoFlip();
   const r = q.data?.find((x) => x.name === name);
   return (
     <RefPage title={<span className="code text-xl">{name}</span>} back={{ to: "/repos", label: t("Repos") }}>
-      <ErrorLine error={flip.error ?? q.error?.message} />
-      {!q.data ? (
-        <Loading />
-      ) : !r ? (
+      <ErrorLine error={flip.error ?? sw.error?.message ?? q.error?.message} />
+      {q.data && !r ? (
         <p className="text-sm">{t("No such repo.")}</p>
       ) : (
         <>
-          <p className="text-sm text-ink/80">
-            {counts(r)} · <Link to={`/items?repo=${encodeURIComponent(name)}`} className="rounded text-accent-ink underline underline-offset-2">{t("Items")}</Link>
-          </p>
-          <div className="flex min-h-11 items-center justify-between gap-3 text-md">
-            <span className="flex flex-col">
-              <span>{t("Automatic work")}</span>
-              <span className="text-sm text-ink/70">{t("Triage, reviews, fixes and merges of items nobody started")}</span>
-            </span>
-            <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
-          </div>
-          <Paused r={r} refetch={q.refetch} />
-          <RepoGuidanceSection repo={name} />
-          <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">
-            <p className="py-2 text-sm">
-              {t("Small and medium bug fixes from listed authors run without a maintainer. The rule and the author lists are on")}{" "}
-              <Link to="/contributors" className="rounded text-accent-ink underline underline-offset-2">{t("Contributors")}</Link>.
-            </p>
-          </Fold>
-          {user.role !== "viewer" && r.canRun && <Settings name={name} />}
+          {sw.data ? <Switches s={sw.data} flip={flip} /> : !sw.error && <Loading />}
+          {r && (
+            <>
+              <p className="text-sm text-ink/80">
+                {counts(r)} · <Link to={`/items?repo=${encodeURIComponent(name)}`} className="rounded text-accent-ink underline underline-offset-2">{t("Items")}</Link>
+              </p>
+              <Paused r={r} refetch={q.refetch} />
+              <RepoGuidanceSection repo={name} />
+              <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">
+                <p className="py-2 text-sm">
+                  {t("Small and medium bug fixes from listed authors run without a maintainer. The rule and the author lists are on")}{" "}
+                  <Link to="/contributors" className="rounded text-accent-ink underline underline-offset-2">{t("Contributors")}</Link>.
+                </p>
+              </Fold>
+              {user.role !== "viewer" && r.canRun && <Settings name={name} />}
+            </>
+          )}
         </>
       )}
     </RefPage>
