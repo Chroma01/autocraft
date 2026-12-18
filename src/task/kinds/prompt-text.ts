@@ -3,7 +3,7 @@
 // prompt (src/prompts/tasks.ts), run as its active revision with the repository's guidance; the kind writes only the task's own
 // data block. Text from GitHub, CI logs and the review is untrusted and goes in JSON blocks.
 import type { ItemKey, Part } from "../../item/contract.ts";
-import { CONSUMERS_TOOLS_NOTE, renderClaude, repoGuidance } from "../../prompts/index.ts";
+import { CONSUMERS_TOOLS_NOTE, renderClaude, repoGuidance, repoReviewInstructions } from "../../prompts/index.ts";
 import type { TaskPromptId } from "../../prompts/tasks.ts";
 import { REVIEW_SCOPES, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
@@ -56,10 +56,10 @@ export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId |
 
 /**
  * A task's turn message: the kind's prompt as it runs now (its active revision, which ensurePrompts brought up to date) with the
- * repository's guidance in its slot, and the kind's data block last.
+ * repository's guidance in its slot (and a review prompt with the repository's review instructions after it), and the kind's data block last.
  */
 export const turnText = (id: TaskPromptId, item: ItemKey, task: string): string =>
-  renderClaude(id, [{ ref: `${item.repo}#${item.number}`, task, repo_guidance: repoGuidance(item.repo) }]);
+  renderClaude(id, [{ ref: `${item.repo}#${item.number}`, task, repo_guidance: repoGuidance(item.repo), repo_review: repoReviewInstructions(item.repo) }]);
 
 const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state, ...(p.notMade && { checkFoundNotMade: p.notMade }) });
 

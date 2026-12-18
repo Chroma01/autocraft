@@ -284,6 +284,12 @@ export function createHttpApi(): Api {
       save: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/guidance`, body),
       rollback: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/guidance/rollback`, body),
     },
+    reviewInstructions: {
+      get: (repo) => get(`/api/repos/${encodeURIComponent(repo)}/review-instructions`),
+      check: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/review-instructions/check`, body),
+      save: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/review-instructions`, body),
+      rollback: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/review-instructions/rollback`, body),
+    },
     async signOut() {
       await call("POST", "/api/signout");
       location.assign("/auth/signed-out");

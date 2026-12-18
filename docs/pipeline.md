@@ -265,7 +265,7 @@ A review that posts on its item (full, issue and investigation reviews always; d
 2. The verdict line.
 3. The summary: a few sentences on what the change does and what the review concluded.
 4. For an investigation, the root cause, its locations and the failing test.
-5. The findings, blocking first, then high, medium and low severity. Each has a heading line `**<n>. <Severity> · <class>** <title>`, its file and line, the explanation, the fix and, when the review gave one, the exact replacement of a few lines.
+5. The findings, blocking first, then high, medium and low severity. Each has a heading line `**<n>. <Severity> · <class>** <title>`, its file and line, the explanation, the fix and, when the review gave one, the exact replacement of at most 10 lines (the prompt asks for one only for a short fix the model is confident is correct; a longer one is dropped without a word).
 6. What the reviewer read and traced, folded in a `<details>` block.
 7. `Reviewed at <head>.`, then `Recommendation: …` as the last line.
 
@@ -279,6 +279,18 @@ On a pull request the text is one GitHub pull request review (event `COMMENT`) a
 - GitHub refuses the review for good, such as an anchor outside the diff. A rate limit, the secondary limit's HTTP 403 included, is not a refusal: the review waits for the limit.
 
 A replacement the cleaning would change (a mention or a NUL in its code) is left out, as the applied change would differ; its finding is then anchored on its own line. An empty replacement deletes the lines. Replies to AutoCraft's inline comments reach the next review as discussion threads. Issue reviews and investigations are always one comment, and post-merge reviews and fix checks post nothing on the item.
+
+#### Review instructions
+
+Each repository may have review instructions (prompt id `repo.review`): Markdown, at most 4,000 characters, stored as revisions like its guidance and edited on its repo page by operators and by maintainers with write access on the repo. Only the review prompts receive them (every `task.review.*` and `task.investigate`), in a `<review_instructions>` block after the repo's guidance. They steer what a review looks at, what it leaves out and how it writes its findings. They pass the checks of guidance text (no placeholders, lock brackets, control characters or credentials), and a tag that would close their block is escaped.
+
+The instructions never change how the review is posted:
+
+- the report format the review returns, with the file and line of each finding, and the lint that checks it;
+- findings on lines of the diff as inline comments, and what was checked folded;
+- the cleaning of posted text (no mentions, raw HTML or links outside the repository's owner);
+- the note line naming the model, and `Recommendation: …` as the last line;
+- which findings block, and the merge and fix decisions the pipeline makes from the findings.
 
 ### The gate
 

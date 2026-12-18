@@ -36,7 +36,8 @@ const DETAIL_CHARS = PROSE_CHARS;
 const TEXT_CHARS = PROSE_CHARS;
 const WHY_CHARS = 300;
 /** The most lines a finding's suggested replacement may replace, and the characters of its code. */
-export const SUGGESTION_LINES = 40;
+/** The most lines a suggested change replaces or holds: a longer one is not posted. */
+export const SUGGESTION_LINES = 10;
 const SUGGESTION_CHARS = 8_000;
 
 const scopeOf = (task: Task): ReviewScope => ((REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full");
@@ -87,8 +88,9 @@ function placementOf(v: unknown, upstreams: readonly string[]): Placement | unde
 const prose = (v: unknown, max: number): string => (typeof v === "string" ? v.replace(/\r\n?/g, "\n").trim().slice(0, max) : "");
 
 /**
- * A finding's suggested replacement: lines `start` to `end` of its file (a whole number each, `end` from `start` and at most
- * SUGGESTION_LINES lines on) and the code that replaces them, which may be empty (the lines go). Undefined for anything else.
+ * A finding's suggested replacement: lines `start` to `end` of its file (a whole number each, at most SUGGESTION_LINES lines) and
+ * the code that replaces them, at most SUGGESTION_LINES lines, which may be empty (the lines go). Undefined for anything else: the
+ * finding is then posted without one, and nothing says so.
  */
 function suggestionOf(v: unknown): Suggestion | undefined {
   const o = v as Record<string, unknown> | null;
@@ -96,7 +98,7 @@ function suggestionOf(v: unknown): Suggestion | undefined {
   const { start, end = start } = o;
   if (typeof start !== "number" || typeof end !== "number" || !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end - start >= SUGGESTION_LINES) return undefined;
   const code = o.code.replace(/\r\n?/g, "\n").replace(/\n$/, "");
-  return code.length > SUGGESTION_CHARS ? undefined : { start, end, code };
+  return code.length > SUGGESTION_CHARS || code.split("\n").length > SUGGESTION_LINES ? undefined : { start, end, code };
 }
 
 /**
