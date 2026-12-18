@@ -1,6 +1,6 @@
 // Ended cars leave nothing behind: integration PRs still open are closed, and branches of merged, superseded and failed cars are
-// deleted through the write wrapper (branch_gone records it), except a branch and PR a rebuilt car took over. Cars from before the
-// train are swept the same way.
+// deleted through the write wrapper (branch_gone records it), except a branch and PR a rebuilt car took over, and a spare PR while
+// queued PRs wait for a car. Cars from before the train are swept the same way.
 import { loadCars, loadEndedCarBranches, markCarBranchesGone } from "../../data/merge/index.ts";
 import { guardRepo } from "../../github/guard.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
@@ -8,11 +8,14 @@ import { ghDeleteOwnBranch, refusedForGood, WritePacedError, type Writer } from 
 import { movedFrom } from "./outside.ts";
 import type { PassCtx, Train } from "./types.ts";
 
+/** How long a spare integration PR stays open for queued PRs that wait for a car, from when its car ended. */
+export const SPARE_PR_KEEP_MS = 60 * 60_000;
+
 /** Most integration branches one pass deletes; the rest go in the next passes. */
 export const BRANCH_SWEEP = 10;
 
 /**
- * Closes the PR of each ended car that is still open (a close that failed when the car ended is tried again here; a merged car's PR
+ * Closes the PR of each ended car that is still open, but a spare one while queued PRs wait for a car (SPARE_PR_KEEP_MS; a merged car's PR
  * GitHub marks merged once its tip is on the default branch, so it is left to that), then deletes the integration branches of ended
  * cars whose PR is merged or closed, or that never opened one, but the red car a moved car came from (failure.ts moveRed). A delete GitHub refuses for good (a branch on a fork the app cannot write to, 403/404/422) ends the attempt: the branch is left in place and
  * recorded as gone. A transient failure (5xx, network, rate limit, paced) is tried again in the next pass. Cleanup of
@@ -39,7 +42,14 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
   if (!ended.length) return;
   const prs = [...new Set(ended.flatMap((b) => (b.prNumber === null ? [] : [b.prNumber])))];
   const live = new Map((prs.length ? await refreshChecks(ctx.db, ctx.deps.querier, repo, prs) : []).map((c) => [c.number, c.state]));
-  const stillOpen = ended.filter((b) => b.prNumber !== null && b.state !== "merged" && (live.get(b.prNumber) ?? "OPEN") === "OPEN");
+  // A spare PR (one no active car uses, outside.ts prSlots) stays open while queued PRs wait for a car, which takes it when it starts,
+  // for at most SPARE_PR_KEEP_MS from when its car ended: PRs held off the train that long do not keep it open.
+  const inCar = new Set(train.cars.flatMap((c) => c.members.map((m) => m.number)));
+  const waits = ctx.queue.some((w) => !inCar.has(w.item.number) && !ctx.gone?.has(`${w.item.number}@${w.head}`));
+  const endedAt = new Map<string, number>();
+  for (const b of ended) endedAt.set(b.branch, Math.max(endedAt.get(b.branch) ?? 0, Date.parse(b.endedAt)));
+  const spare = (b: { branch: string }): boolean => waits && ctx.now.getTime() - (endedAt.get(b.branch) ?? 0) < SPARE_PR_KEEP_MS;
+  const stillOpen = ended.filter((b) => b.prNumber !== null && b.state !== "merged" && (live.get(b.prNumber) ?? "OPEN") === "OPEN" && !spare(b));
   if (stillOpen.length) {
     const cars = await loadCars(ctx.db, stillOpen.map((b) => b.id));
     for (const b of stillOpen) {

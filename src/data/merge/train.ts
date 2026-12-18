@@ -549,15 +549,31 @@ export async function loadPublishFailures(db: Db, repo: string, since: string, p
   return { count, inRow, lastAt, lastInRowAt };
 }
 
-/** An ended car whose integration branch was pushed and is not deleted yet. */
-export type EndedCarBranch = { id: number; branch: string; fork: string; prNumber: number | null; state: BatchState };
+/** An ended car whose integration branch was pushed and is not deleted yet; `endedAt`: when its row last changed. */
+export type EndedCarBranch = { id: number; branch: string; fork: string; prNumber: number | null; state: BatchState; endedAt: string };
 
 /** The repo's ended cars whose integration branch was pushed and not deleted yet, oldest first, at most `limit`. 1 statement. */
 export async function loadEndedCarBranches(db: Db, repo: string, limit: number): Promise<EndedCarBranch[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "branch", "fork", "pr_number", "state"]).where("repo", "=", repo)
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "branch", "fork", "pr_number", "state", "updated_at"]).where("repo", "=", repo)
     .where("state", "not in", ACTIVE_BATCH).where("fork", "is not", null).where("branch_gone", "=", 0).orderBy("id").limit(limit));
-  return rows.map((r) => ({ id: Number(r.id), branch: r.branch, fork: r.fork!, prNumber: numOrNull(r.pr_number), state: r.state as BatchState }));
+  return rows.map((r) => ({ id: Number(r.id), branch: r.branch, fork: r.fork!, prNumber: numOrNull(r.pr_number), state: r.state as BatchState, endedAt: r.updated_at }));
+}
+
+/** The integration PR an ended car left on its branch: the newest such car of the branch. */
+export type EndedCarPr = { id: number; branch: string; fork: string; pr: number };
+
+/**
+ * The integration PRs ended cars of the repo left open as far as the rows know (a PR on a branch not deleted, of a car that did not
+ * land), one per branch (its newest car's), oldest PR first. 1 statement.
+ */
+export async function loadEndedCarPrs(db: Db, repo: string): Promise<EndedCarPr[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "branch", "fork", "pr_number"]).where("repo", "=", repo)
+    .where("state", "not in", [...ACTIVE_BATCH, "merged"]).where("fork", "is not", null).where("pr_number", "is not", null).where("branch_gone", "=", 0).orderBy("id"));
+  const byBranch = new Map<string, EndedCarPr>();
+  for (const r of rows) byBranch.set(r.branch, { id: Number(r.id), branch: r.branch, fork: r.fork!, pr: Number(r.pr_number) });
+  return [...byBranch.values()].sort((a, b) => a.pr - b.pr);
 }
 
 /** Records that the integration branches of cars of `repo` are deleted. 1 statement. */

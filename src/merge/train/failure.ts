@@ -51,7 +51,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { liveCars, movedFrom, movedOnTop, pausedMembers, pausedOnStart, rebuildFrom, reusePrs, stackOf, type RebuildOptions } from "./outside.ts";
+import { liveCars, movedFrom, movedOnTop, pausedMembers, pausedOnStart, prSlots, rebuildFrom, reusePrs, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -74,7 +74,7 @@ export type StartInput = {
   why: string;
   /**
    * The cars the parts replace: ended in the write that opens the parts, whose open integration PRs the parts reuse (outside.ts
-   * reusePrs); the PRs no part takes are closed after its commit.
+   * reusePrs); the PRs no part takes are spare after its commit.
    */
   ends: CarEnd[];
   /** The car builder and merge identity (FailureOptions.rebuild); with a builder of its own, no repin is checked. */
@@ -402,8 +402,8 @@ const list = (ns: readonly number[]): string => ns.map((n) => `#${n}`).join(", "
 
 /**
  * The default StartLayers: builds the parts in the cache, opens them as one burst in the write that ends `input.ends`, on the ended
- * cars' open integration PRs (outside.ts reusePrs), closes the PRs no part takes and starts each part's CI. A stop or failure before
- * that write leaves the ended cars as they were.
+ * cars' open integration PRs and the spare ones (outside.ts prSlots, reusePrs), cancels the runs of the ended cars and starts each
+ * part's CI. A stop or failure before that write leaves the ended cars as they were.
  */
 export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[]> {
   const layers = input.layers;
@@ -441,9 +441,10 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
       break;
     }
   }
-  const taken = reusePrs(input.ends.map((e) => e.car), news);
+  const ended = input.ends.map((e) => e.car);
+  const taken = reusePrs(await prSlots(ctx.db, ctx.repo, ended, (await loadTrain(ctx.db, ctx.repo)).cars), news);
   const cars = await replaceCars(ctx.db, ctx.repo, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
-  await closeEnded(ctx, input.ends, taken);
+  await cancelEnded(ctx, input.ends, taken);
   const live = await liveCars(ctx.db, (await loadTrain(ctx.db, ctx.repo)).cars);
   for (const c of cars) await ctx.git.keepCar(c.id, c.tip, live);
   const of = input.belowCount + cars.length;
@@ -465,17 +466,16 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
 }
 
 /**
- * Closes the integration PRs of ended cars (which cancels their runs), but those a new car reuses (`taken`, as outside.ts reusePrs
- * returns it), whose runs are cancelled unless the new car is at the same tip; one that fails to close is left to the sweep.
+ * Cancels the runs of ended cars, but of those whose PR a new car took at the same tip (`taken`, as outside.ts reusePrs returns it).
+ * A PR no new car took is spare: the next car to start takes it, or the sweep closes it.
  */
-async function closeEnded(ctx: PassCtx, ends: readonly CarEnd[], taken: ReadonlyMap<number, boolean> = new Map()): Promise<void> {
+async function cancelEnded(ctx: PassCtx, ends: readonly CarEnd[], taken: ReadonlyMap<number, boolean> = new Map()): Promise<void> {
   for (const c of ends) {
     if (taken.get(c.car.id)) continue;
     try {
-      if (taken.has(c.car.id)) await ctx.ci.cancel(c.car);
-      else await ctx.ci.close(c.car, c.summary);
+      await ctx.ci.cancel(c.car);
     } catch (e) {
-      ctx.log(`  ${c.car.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
+      ctx.log(`  ${c.car.branch}: could not cancel its runs: ${String((e as Error).message ?? e).slice(0, 160)}`);
     }
   }
 }
@@ -867,7 +867,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   if (layers.length) await start(ctx, { below, belowCount: idx, base: car.base, root: car.root, layers, splitOf: car.id, why: `a part of ${car.branch}, which failed with no PR named`, ends, ...(o.rebuild ? { rebuild: o.rebuild } : {}) });
   else {
     await updateCars(ctx.db, ctx.repo, endRows(ends, ctx.now.toISOString()));
-    await closeEnded(ctx, ends);
+    await cancelEnded(ctx, ends);
   }
   for (const m of car.members) if (!still(m)) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: "it left the queue or has a new head" });
   // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left.

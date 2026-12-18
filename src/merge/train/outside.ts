@@ -12,22 +12,24 @@
 // decided.
 //
 // A rebuild of any cause (`rebuildFrom`: an outside move, a member that left, the ejections of a red car, a move of a red car to the
-// top) reuses the open integration PRs of the old cars it replaces (`reusePrs`), so a PR, once opened, stays open until a car on it
-// lands: a rebuilt car built at an old car's very tip takes that car's PR, whose CI goes on with nothing pushed; the other rebuilt
-// cars, bottom first, take the remaining PRs oldest first, so the oldest open integration PR is always the bottom car's. Only cars
-// past those PRs open new ones. Red and moved cars' PRs are reused too: everything read of a red car after it ends goes by its
-// stored tip (the cache keeps it, `liveCars`; GitHub keeps a commit's checks and run logs after its branch moves on). A rebuilt car
-// is a new merge_batches row on the old car's branch. Its start (ci.ts) finds the open PR of the branch on the pipeline's fork,
-// rewrites its title and body first (a text it cannot rewrite fails the start, so the publish retry tries again and the PR never
-// lists PRs it does not run), then force-pushes the new tip, so the PR runs it. The old rows hand the branch over
-// (handOverCarBranch) once a car started on that PR and fork; until then the sweep leaves the branch alone while an active car
-// uses it on that fork. A packing rebuild builds at least as many cars as it has PRs to reuse, as far as its PRs and the free runs
-// allow; only the PRs no rebuilt car takes are closed, and a reused PR's runs are cancelled. The rebuild of a car no check reported
-// on (`silent`) opens new PRs: the PR itself may be why nothing ran.
+// top) runs its cars on integration PRs already open (`prSlots`, `reusePrs`), so a PR, once opened, stays open until a car on it
+// lands or it is spare while nothing waits: the PRs of the old cars it replaces (red and moved cars' too, and the PR a car that waits
+// to start took, known from the ended car it took it from) and the spare PRs ended cars left, bottom first, oldest PR first. A
+// rebuilt car that gets the PR of an old car at its very tip has nothing pushed and its CI goes on. Only cars past those PRs open
+// new ones. Everything read of a red car after it ends goes by its stored tip (the cache keeps it, `liveCars`; GitHub keeps a
+// commit's checks and run logs after its branch moves on). A rebuilt car is a new merge_batches row on that branch. Its start
+// (ci.ts) finds the open PR of the branch on the pipeline's fork, rewrites its title and body first (a text it cannot rewrite fails
+// the start, so the publish retry tries again and the PR never lists PRs it does not run), then force-pushes the new tip, so the PR
+// runs it. The ended rows hand the branch over (handOverCarBranch) once a car started on that PR and fork; until then the sweep
+// leaves the branch alone while an active car uses it on that fork. A packing rebuild builds at least as many cars as it has PRs to
+// reuse, as far as its PRs and the free runs allow. A PR no rebuilt car takes is spare: its runs are cancelled, the next car to
+// start (pass.ts buildAndStart, failure.ts startLayers, a rebuild) takes it, and the sweep closes it only while no queued PR waits
+// for a car (sweep.ts SPARE_PR_KEEP_MS). The rebuild of a car no check reported on (`silent`) closes that car's PR and opens a new
+// one for it: the PR itself may be why nothing ran.
 //
 // `rebuildUnder` is the rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
-import { handOverCarBranch, loadCars, loadOutsideState, replaceCars, saveMainMark, saveOutsideState, updateCars } from "../../data/merge/index.ts";
+import { handOverCarBranch, loadCars, loadEndedCarPrs, loadOutsideState, replaceCars, saveMainMark, saveOutsideState, updateCars } from "../../data/merge/index.ts";
 import { liveOwnSideResolutions, loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
@@ -314,8 +316,9 @@ export async function pausedOnStart(ctx: PassCtx, car: Pick<Car, "branch" | "mem
 
 /**
  * Ends the stack's cars from index `from` up (the rows superseded, their runs cancelled, and the integration PRs no rebuilt car
- * reuses closed with `why.text`) and rebuilds their PRs that are still queued at the same head on `base`, one layer per old car, as
- * one layered batch whose CI starts at once, the rebuilt cars on the old cars' open PRs (reusePrs). A PR in
+ * reuses left spare; a silent car's closed with `why.text`) and rebuilds their PRs that are still queued at the same head on `base`,
+ * one layer per old car, as one layered batch whose CI starts at once, the rebuilt cars on the old cars' open PRs and the spare ones
+ * (prSlots, reusePrs). A PR in
  * `o.drop`, or no longer queued at its car head, leaves (`left-car`); a PR that conflicts onto its new base with no resolution there
  * asks for one (`needs-resolution`). `why.cause` is stored on the superseded cars (the Overview page counts rebuilds by it). Returns
  * the train after.
@@ -333,8 +336,12 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
   const superseded = old.map((c) => ({ id: c.id, at, set: { state: "superseded" as const, summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH }));
-  // The old cars whose PR a rebuilt car reuses (reusePrs: true when at the same tip); the others have their PRs closed. Ended once
-  // their rows are superseded, before the rebuilt cars start, or when the rebuild fails after that.
+  // The silent car's PR is the one thing a silent rebuild does not reuse: the PR itself may be why no check ran.
+  const silentCar = o.silent ? old[0]!.id : null;
+  const slots = (await prSlots(ctx.db, repo, old, train.cars)).filter((s) => s.car !== silentCar);
+  // The old cars whose PR a rebuilt car reuses (reusePrs: true when at the same tip). The others' PRs are spare: their runs are
+  // cancelled and the next car to start takes them, or the sweep closes them. Ended once their rows are superseded, before the
+  // rebuilt cars start, or when the rebuild fails after that.
   const taken = new Map<number, boolean>();
   let committed = false;
   let ended = false;
@@ -345,7 +352,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       // A car at the same tip runs the same commit: its CI goes on for the rebuilt car.
       if (taken.get(c.id)) continue;
       try {
-        if (c.pr && !taken.has(c.id)) await ctx.ci.close(c, reason);
+        if (c.pr && c.id === silentCar) await ctx.ci.close(c, reason);
         else await ctx.ci.cancel(c);
       } catch (e) {
         ctx.log(`  ${c.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
@@ -389,8 +396,8 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       const running = kept.filter((c) => c.prAt !== null).length;
       // The car on top (onTop) runs too: it takes one of the free slots, so the cars started never exceed the runs allowed.
       const free = ctx.params.runs - running - (o.onTop?.members.length ? 1 : 0);
-      // As many cars as there are PRs to reuse, so none of them is closed while PRs are there to run on it.
-      const atLeast = o.silent ? 0 : reusable(old).length - (o.onTop?.members.length ? 1 : 0);
+      // As many cars as there are PRs to reuse, so none of them is left spare while PRs are there to run on it.
+      const atLeast = slots.length - (o.onTop?.members.length ? 1 : 0);
       const packed = fresh.length && (free >= 1 || !o.onTop?.members.length) ? orderLayers(fresh, { on: "quiet", layer: ctx.params.layer, freeSlots: free, atLeast }) : [];
       const inPack = new Set(packed.flat().map((w) => w.item.number));
       for (const l of layers) {
@@ -452,7 +459,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const notQueued = (c: Pick<Car, "members">): boolean => c.members.some((m) => queued.get(m.number)?.head !== m.head);
     const waits = (c: Pick<Car, "tip" | "members">): boolean => heldTips.has(c.tip) || notQueued(c);
     // A car that waits takes a PR too: its start (pass.ts startPending) finds the PR open on its branch.
-    if (!o.silent) for (const [id, same] of reusePrs(old, cars)) taken.set(id, same);
+    for (const [id, same] of reusePrs(slots, cars.filter((c) => c.parentId !== silentCar))) taken.set(id, same);
     const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`);
     committed = true;
     const live = await liveCars(ctx.db, [...kept, ...opened]);
@@ -472,33 +479,43 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   }
 }
 
-/** The old cars whose integration PR a rebuilt car can reuse: open on a branch of their own, oldest PR first. */
-const reusable = (old: readonly Car[]): Car[] =>
-  old.filter((c) => c.pr !== null && c.fork !== null && !c.branchGone).sort((a, b) => a.pr!.number - b.pr!.number);
+/** An open integration PR a new car can run on: an old car's (`car`, with its tip when known), or a spare one an ended car left. */
+export type PrSlot = { car: number | null; branch: string; pr: number; tip: string | null };
 
 /**
- * Gives the rebuilt cars `cars` (bottom first) the branches, and so the open integration PRs, of the old cars `old` they replace. A
- * car built at an old car's tip takes that car's PR, so its CI goes on and nothing is pushed; the others take the rest bottom first,
- * oldest PR first, so the oldest open integration PR stays the bottom car's. A car at its own base (nothing merged) takes none: a
- * push of a commit the default branch holds would read as the PR merged. Returns the old cars taken, by id, with whether the car
- * that took it is at the same tip.
+ * The integration PRs new cars can run on, oldest first: those of the old cars `old` they replace (a car that took a PR and has not
+ * started yet has it on the ended car it took it from), and the spare PRs ended cars left on branches no car of `active` or `old`
+ * uses. Read-only.
  */
-export function reusePrs(old: readonly Car[], cars: readonly Pick<NewCar, "tip" | "base" | "branch">[]): Map<number, boolean> {
-  const free = reusable(old);
-  const taken = new Map<number, boolean>();
-  const left = cars.filter((car) => car.tip !== car.base);
-  const take = (car: (typeof left)[number], c: Car): void => {
-    taken.set(c.id, c.tip === car.tip);
-    car.branch = c.branch;
-    left.splice(left.indexOf(car), 1);
-  };
-  for (const car of [...left]) {
-    const same = free.find((c) => !taken.has(c.id) && c.tip === car.tip);
-    if (same) take(car, same);
+export async function prSlots(db: PassCtx["db"], repo: string, old: readonly Car[], active: readonly Car[]): Promise<PrSlot[]> {
+  const ended = await loadEndedCarPrs(db, repo);
+  const slots: PrSlot[] = [];
+  for (const c of old) {
+    if (c.branchGone) continue;
+    if (c.pr && c.fork) { slots.push({ car: c.id, branch: c.branch, pr: c.pr.number, tip: c.tip }); continue; }
+    const left = c.pr ? undefined : ended.find((e) => e.branch === c.branch);
+    if (left) slots.push({ car: c.id, branch: c.branch, pr: left.pr, tip: null });
   }
-  for (const car of [...left]) {
-    const next = free.find((c) => !taken.has(c.id));
-    if (next) take(car, next);
+  const used = new Set([...active, ...old].map((c) => c.branch));
+  for (const e of ended) if (!used.has(e.branch)) slots.push({ car: null, branch: e.branch, pr: e.pr, tip: null });
+  return slots.sort((a, b) => a.pr - b.pr);
+}
+
+/**
+ * Gives the new cars `cars` (bottom first) the branches, and so the open integration PRs, of `slots`, oldest PR first, so the
+ * oldest of them goes to the bottom car. A car that gets the PR of an old car at its very tip has nothing pushed and its CI goes
+ * on. A car at its own base (nothing merged) takes none: a push of a commit the default branch holds would read as the PR merged.
+ * Returns the old cars whose PR a car took, by id, with whether that car is at the same tip.
+ */
+export function reusePrs(slots: readonly PrSlot[], cars: readonly Pick<NewCar, "tip" | "base" | "branch">[]): Map<number, boolean> {
+  const taken = new Map<number, boolean>();
+  const free = [...slots];
+  for (const car of cars) {
+    if (car.tip === car.base) continue;
+    const s = free.shift();
+    if (!s) break;
+    car.branch = s.branch;
+    if (s.car !== null) taken.set(s.car, s.tip === car.tip);
   }
   return taken;
 }
