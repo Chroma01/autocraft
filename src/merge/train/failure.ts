@@ -399,7 +399,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const repin = repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
   const fix = carFixLookup(ctx.db, ctx.repo, ctx.git);
   const authors = await queueAuthors(ctx.db, ctx.queue);
-  const asks = resolutionAsks(ctx.repo, ctx.git, () => liveOwnSideResolutions(ctx.db, ctx.repo), ctx.queue);
+  const asks = resolutionAsks(ctx.repo, ctx.git, () => liveOwnSideResolutions(ctx.db, ctx.repo, ctx.now.toISOString()), ctx.queue);
   const news: NewCar[] = [];
   const held = new Set<number>();
   let cur = input.base;

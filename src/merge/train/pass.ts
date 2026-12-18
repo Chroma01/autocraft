@@ -28,12 +28,12 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { handleOutside, isOutsidePush, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
-import { carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf } from "./resolve.ts";
+import { behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { BRANCH_SWEEP, sweep } from "./sweep.ts";
-import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, QueueWait, Train, TrainDeps, Waiting } from "./types.ts";
+import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, InFlight, NewCar, Params, PassCtx, QueueWait, Train, TrainDeps, Waiting } from "./types.ts";
 
 export type PassOptions = {
   /** The merge job that holds the repo's merge lane for this pass (PassCtx.lane). */
@@ -210,14 +210,17 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     }
   }
   // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed. A PR
-  // whose head the builder could not read twice in a row stays out of it for a while (TrainMarks `unreadable`).
+  // the builder would leave out for a known reason stays out of it, so its slot goes to a PR a car can take: one whose head the
+  // builder could not read twice in a row, for a while (TrainMarks `unreadable`), and one whose resolution waits for another's
+  // that is being made (resolve.ts behindLiveResolutions).
   await forgetUnreadable(ctx, stale.changed);
+  const behindLive = await behindLiveResolutions(db, repo, ctx.queue, now.toISOString());
   const waitingOf = (t: Train): Waiting[] => {
     const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
-    return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`) && !setAside(ctx, w, now));
+    return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`) && !setAside(ctx, w, now) && !behindLive.has(w.item.number));
   };
   const decision = closeOf(train, waitingOf(train), params, now);
-  let wait: CloseWait | null = decision.close ? null : decision.wait;
+  let wait: QueueWait | null = decision.close ? null : decision.wait;
   const redStays = red !== null && train.cars.some((c) => c.id === red!.id);
   const backoff = decision.close && !dryRun && !redStays ? await publishBackoff(ctx, train) : null;
   if (decision.close && redStays) {
@@ -231,11 +234,25 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     log(`merge ${repo}: ${backoff.failures} cars in a row did not publish; the next car starts once new code is released, the default branch moves or a PR is queued`);
     wait = { kind: "publish" };
   } else if (decision.close) {
-    const built = await buildAndStart(ctx, train, decision.layers, train.main?.sha ?? mainHead, branch, rebuild.who);
+    const main = train.main?.sha ?? mainHead;
+    // One asker for both builds: a PR the second build leaves out waits for a resolution the first asked for.
+    const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(db, repo, now.toISOString()), ctx.queue);
+    let built = await buildAndStart(ctx, train, decision.layers, main, branch, asks, rebuild.who);
+    let again: CloseDecision | null = null;
+    if (built.empty) {
+      // The build left out every PR the car took, each for a reason of its own (a resolution asked or waited for, a head it could not
+      // read). The close rule runs once more over the PRs that build did not take, so the slots those took go to PRs below them now,
+      // not a pass later. Once only: a pass builds at most twice.
+      const tried = new Set(decision.layers.flat().map((w) => w.item.number));
+      again = closeOf(train, waitingOf(train).filter((w) => !tried.has(w.item.number)), params, now);
+      if (again.close) built = await buildAndStart(ctx, train, again.layers, main, branch, asks, rebuild.who);
+    }
     train = built.train;
     const after = closeOf(train, waitingOf(train), params, now);
+    // With no car started there is no pace to wait for: the PRs wait for the close rule over the rest, else for the next pass.
     wait = built.retry ? { kind: "pace", until: new Date(now.getTime() + CAR_PUBLISH_RETRY_MIN[0]! * 60_000).toISOString() }
       : built.repin ? { kind: "repin" }
+      : built.empty ? (again && !again.close && again.wait ? again.wait : { kind: "next-pass" })
       : after.close ? { kind: "pace", until: new Date(now.getTime() + params.paceMs).toISOString() } : after.wait;
   }
   if (dryRun) return { events, cars: [] };
@@ -244,7 +261,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // not told yet wait for the next pass (placeNew marks only those told), which starts at the first of them; every pass tells
   // at least one, so the whole queue is told however late each job's passes run.
   const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
-  const behind = await resolutionWaitsOf(db, repo, ctx.queue, train.cars);
+  const behind = await resolutionWaitsOf(db, repo, ctx.queue, train.cars, now.toISOString());
   for (const w of ctx.queue) {
     const u = unreadableWait(ctx, w) ?? behind.get(w.item.number) ?? null;
     if (u && places.get(w.item.number)?.in !== "car") places.set(w.item.number, { in: "queue", wait: u });
@@ -267,7 +284,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     await emit({ kind: "car-place", item: w.item, head: w.head, place });
   }
   if (!left) placeFrom.delete(repo);
-  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}), ...(wait?.until ? { wakeAt: wait.until } : {}) };
+  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}) };
 }
 
 /** The sweep of ended cars. Cleanup only: a failure here never undoes or hides what the pass did. */
@@ -709,9 +726,10 @@ async function saveMarks(ctx: PassCtx): Promise<void> {
 /**
  * Builds the closed layers on the top of the stack (or the default branch) and starts their CI, one car per layer, as one layered
  * batch. A red-main PR's layer is built apart, so a conflict of its own never moves it into the last car. PRs that need a
- * resolution ask for one; PRs the builder put off stay queued. `retry`: nothing was built because git failed; the next pass tries again.
+ * resolution ask for one (`asks`); PRs the builder put off stay queued. `retry`: nothing was built because git failed; the next pass
+ * tries again. `empty`: the build left out every PR of the layers.
  */
-async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], main: string, branch: string, author?: { name: string; email: string }): Promise<{ train: Train; retry: boolean; repin?: true }> {
+async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], main: string, branch: string, asks: ResolutionAsks, author?: { name: string; email: string }): Promise<{ train: Train; retry: boolean; repin?: true; empty?: true }> {
   const repo = ctx.repo;
   const stack = stackOf(train);
   const top = stack.length ? stack[stack.length - 1]! : null;
@@ -736,7 +754,6 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     const repin = repinHook(await repinEnvFor(ctx, top ? top.root : base, { name: who.name, email: who.email }));
     const fix = carFixLookup(ctx.db, repo, ctx.git);
     const authors = await queueAuthors(ctx.db, ctx.queue);
-    const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo), ctx.queue);
     let cur = base;
     for (const g of groups) {
       if (!g.length) continue;
@@ -753,7 +770,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     ctx.log(`merge ${repo}: the car could not be built: ${errorOf(e)}; waits`);
     return { train, retry: true };
   }
-  if (!built.length) return { train, retry: false };
+  if (!built.length) return { train, retry: false, empty: true };
   const of = stack.length + built.length;
   if (ctx.dryRun) {
     for (const [i, c] of built.entries()) {
