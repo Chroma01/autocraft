@@ -14,7 +14,7 @@ import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import type { MessageBody } from "../src/discord/rest.ts";
 import { listChannelBriefs, listChannelRows, loadCommandPanels, markCommand, saveChannels } from "../src/data/discord/index.ts";
 import { expireTrips, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
-import { openDecisions } from "../src/data/item/decisions.ts";
+import { openDecisions } from "../src/data/item/index.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { SCRATCH } from "./scratch.ts";

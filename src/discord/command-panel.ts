@@ -9,8 +9,8 @@ import { loadRepoSwitches, loadTrackedRepos, loadTrips, pulledBy, pullBreak, res
 import { loadCommandPanels, setCommandMessage } from "../data/discord/index.ts";
 import { mergeBreakerKey } from "../item/merge-breaker.ts";
 import type { TripRow } from "../data/control/types.ts";
-import { activeBatchCounts } from "../data/merge/batches.ts";
-import { openDecisions, type DecisionLogin, type DecisionRepo } from "../data/item/decisions.ts";
+import { activeBatchCounts } from "../data/merge/index.ts";
+import { openDecisions, type DecisionLogin, type DecisionRepo } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
 import type { Interactions, Call } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";

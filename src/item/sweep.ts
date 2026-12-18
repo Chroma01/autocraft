@@ -102,6 +102,8 @@ export type SweepDeps = {
   mergeCallsLive: typeof mergeCallsLive;
   /** Lifts the merge breakers left by post-merge reviews, which no longer pause merges (src/item/merge-breaker.ts). */
   liftPostMergeTrips: (db: Db) => Promise<string[]>;
+  /** Clears the manual breaks whose expiry has passed (src/data/control/trips.ts). */
+  expireTrips: (db: Db) => Promise<{ key: string; reason: string }[]>;
   /** Open mirror items of tracked repos with no row (I1), at most `limit`. */
   openItemsWithoutRow: typeof itemData.openItemsWithoutRow;
   /** Idle and parked rows with a live task or an open question: the only ones of them whose invariants the schema does not hold. */
@@ -123,7 +125,7 @@ export const SWEEP_DEPS: SweepDeps = {
   dryRecheck: (db, item, at, loaded) => sweepDry(db, item, at, loaded),
   recheckItem: (db, item, at, o) => recheckItem(db, item, at, "sweep", o),
   recheckRound: (db, items, at, stop) => reduceRound(db, items.map((item) => ({ item, events: [], at, kind: "sweep" })), undefined, { ownIfLoadFails: true, ...(stop ? { stop } : {}) }),
-  mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), rowsOffMirror: itemData.rowsOffMirror,
+  mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), expireTrips: (db) => expireTrips(db), rowsOffMirror: itemData.rowsOffMirror,
   strandedTasks: taskData.strandedTasks,
   reduceItem: (db, event) => reduceItem(db, event),
 };
@@ -145,7 +147,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   // slice ends); the others are re-run by the sweep that reaches them.
   await d.liftPostMergeTrips(db);
   // A manual break whose expiry passed ends here, and the items it paused are re-run by this pass or the sweep that reaches them.
-  await expireTrips(db);
+  await d.expireTrips(db);
 
   // Rows in any state whose end or reopening on GitHub never reached the core (a lost event, a write that sent none): the
   // event the mirror shows, applied first so the re-runs below see the result.
