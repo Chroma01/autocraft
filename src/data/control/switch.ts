@@ -10,7 +10,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
-import { gatesOf, GATES_OFF, repoInScope, type AutoSwitch, type RepoGates, type SwitchName } from "../../core/scope.ts";
+import { gatesOf, GATES_OFF, repoInScope, type RepoGates, type SwitchName } from "../../core/scope.ts";
 import { repoScopeCols, repoScopeOf } from "./scope.ts";
 import { MAINFIX_APPROVAL_STEP, setMainFixApproval } from "./mainfix-approval.ts";
 import { SETTINGS } from "./settings.ts";

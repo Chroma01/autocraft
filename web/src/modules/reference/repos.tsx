@@ -11,7 +11,8 @@ import { Button } from "../../ui/atoms/Button";
 import { Input } from "../../ui/atoms/Input";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { RepoOnOff } from "../../ui/molecules/RepoOnOff";
-import { useRepoFlip, useRepoSwitch, useWrite } from "../../lib/hooks";
+import { cn } from "../../ui/cn";
+import { useRepoFlip, useRepoSwitch } from "../../lib/hooks";
 import { eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
 import { RepoSettings } from "../admin/repoDetail";
@@ -23,6 +24,8 @@ import { Fold, List, Loading, RefPage } from "./parts";
 const counts = (r: MaintainRepo) => t("{open} open · {started} started · {waiting} waiting · {merged} merged this week", { open: r.open, started: r.started, waiting: r.waiting, merged: r.mergedWeek });
 
 const SWITCHES: { name: SwitchName; title: string; text: string }[] = [
+  { name: "enabled", title: tk("AutoCraft Enabled"), text: tk("Off: AutoCraft starts nothing and writes nothing to GitHub in this repo, and refuses commands. It keeps reading the repo.") },
+  { name: "train", title: tk("Merge train"), text: tk("Off: nothing lands in this repo and merge commands are refused. Approved and queued pull requests wait until it is on.") },
   { name: "review", title: tk("Review"), text: tk("Triages new issues and reviews pull requests nobody started. Off: AutoCraft does nothing on its own in this repo.") },
   { name: "fix", title: tk("Fix"), text: tk("Pushes fix-ups for its findings, CI fixes and conflict updates on items it works on its own. Off: findings are posted as suggestions only.") },
   { name: "merge", title: tk("Merge"), text: tk("Takes eligible pull requests to the merge queue without a merge command.") },
@@ -32,21 +35,24 @@ const SWITCHES: { name: SwitchName; title: string; text: string }[] = [
 /** Fix and Merge act only on what Review takes on. */
 const needsReview = (name: SwitchName) => name === "fix" || name === "merge";
 
-/** A repo's switches, each with what it does and who last flipped it; Fix and Merge cannot be switched while Review is off. */
+/** A repo's switches, each with what it does and who last flipped it; Fix and Merge cannot be switched while Review is off, and the
+ * switches below AutoCraft Enabled show as inactive while it is off. */
 function Switches({ s, flip }: { s: RepoSwitch; flip: ReturnType<typeof useRepoFlip> }) {
   return (
     <section aria-label={t("Switches")}>
       <List>
         {SWITCHES.map(({ name, title, text }) => {
           const w = s.switches[name];
+          const inactive = name !== "enabled" && !s.switches.enabled.on;
+          const flipped = [w.by, w.at ? eventTime(w.at) : null, !w.on ? w.note : null].filter(Boolean).join(" · ");
           return (
             <li key={name} className="flex items-center gap-4 px-3 py-2.5">
-              <div className="min-w-0 flex-1">
+              <div className={cn("min-w-0 flex-1", inactive && "text-ink/60")}>
                 <div className="text-md font-medium">{t(title)}</div>
                 <p className="text-sm text-ink/70">{t(text)}</p>
-                {w.by && <p className="num text-xs text-ink/70">{w.by}{w.at ? ` · ${eventTime(w.at)}` : ""}</p>}
+                {flipped && <p className="num break-words text-xs text-ink/70">{flipped}</p>}
               </div>
-              <RepoOnOff repo={s.repo} on={w.on} mayFlip={s.mayFlip} disabled={needsReview(name) && !s.switches.review.on} label={t(title)} onFlip={(on) => void flip.flip(s.repo, name, on)} />
+              <RepoOnOff repo={s.repo} on={w.on} mayFlip={s.mayFlip} disabled={needsReview(name) && !s.switches.review.on} label={t(title)} className={inactive ? "opacity-60" : undefined} onFlip={(on) => void flip.flip(s.repo, name, on)} />
             </li>
           );
         })}
@@ -55,13 +61,14 @@ function Switches({ s, flip }: { s: RepoSwitch; flip: ReturnType<typeof useRepoF
   );
 }
 
-/** The repos list's compact state of each switch. */
+/** The repos list's compact state of each switch: AutoCraft Enabled or Merge train off is a warning; the rest show as off while AutoCraft is off. */
 function SwitchMarks({ s }: { s: Record<SwitchName, boolean> }) {
+  const tone = (name: SwitchName) => (s[name] ? (name === "enabled" || s.enabled ? "ok" : "neutral") : name === "enabled" || name === "train" ? "warn" : "neutral");
   return (
     <ul aria-label={t("Switches")} className="flex flex-wrap gap-1.5">
       {SWITCHES.map(({ name, title }) => (
         <li key={name}>
-          <Badge tone={s[name] ? "ok" : "neutral"} icon={s[name] ? <CheckIcon aria-hidden weight="bold" /> : <XIcon aria-hidden />}>
+          <Badge tone={tone(name)} icon={s[name] ? <CheckIcon aria-hidden weight="bold" /> : <XIcon aria-hidden />}>
             {t(title)}
             <span className="sr-only">: {s[name] ? t("On") : t("Off")}</span>
           </Badge>
@@ -99,27 +106,6 @@ function TrackRepo({ onDone }: { onDone: () => void }) {
   );
 }
 
-/** A repo's paused merge breakers, each with Resume for whoever runs the repo. */
-function Paused({ r, refetch }: { r: MaintainRepo; refetch: () => void }) {
-  const api = useApi();
-  const write = useWrite();
-  if (!r.trips.length) return null;
-  return (
-    <section aria-label={t("Paused")} className="flex flex-col gap-2 border-t border-line pt-4">
-      <h2 className="text-md font-semibold">{t("Paused")}</h2>
-      <ErrorLine error={write.error} />
-      {r.trips.map((p) => (
-        <div key={p.key} className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="min-w-0 flex-1 break-words">{p.text}</span>
-          {p.canResume && (
-            <Button className="h-11" loading={write.busy === `resume:${p.key}`} onClick={() => void write.run(`resume:${p.key}`, () => api.pipeline.resumeTrip(p.key)).then((ok) => ok && refetch())}>{t("Resume")}</Button>
-          )}
-        </div>
-      ))}
-    </section>
-  );
-}
-
 function ReposList() {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
@@ -136,7 +122,6 @@ function ReposList() {
               <div className="min-w-0">
                 <Link to={`/repos/${r.name}`} className="code rounded text-md font-semibold hover:underline">{r.name}</Link>
                 <p className="text-sm text-ink/70">{counts(r)}</p>
-                {r.trips.length > 0 && <p className="text-sm text-warn">{t("{n} paused", { n: r.trips.length })}</p>}
               </div>
               <SwitchMarks s={r.switches} />
             </li>
@@ -190,7 +175,6 @@ function RepoPage({ name }: { name: string }) {
               <p className="text-sm text-ink/80">
                 {counts(r)} · <Link to={`/items?repo=${encodeURIComponent(name)}`} className="rounded text-accent-ink underline underline-offset-2">{t("Items")}</Link>
               </p>
-              <Paused r={r} refetch={q.refetch} />
               <RepoGuidanceSection repo={name} />
               <RepoGuidanceSection repo={name} kind="review" />
               <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">

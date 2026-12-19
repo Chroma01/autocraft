@@ -32,6 +32,8 @@ function world(kind: "pr" | "issue" = "pr") {
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
+    disabled: async () => new Set(),
+    trainOff: async () => null,
     facts: async () => ({ item: ITEM, kind, row, question: null, live: { pushing: null, readOnly: [] }, github: { head: kind === "pr" ? "h1" : null, author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts,
     question: async () => null,
     questions: async () => [],
