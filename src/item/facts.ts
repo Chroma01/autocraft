@@ -47,7 +47,6 @@ import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { GATE_CHECK } from "../task/ci-logs.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
-import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, namedFailure, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { isAncestor } from "../deps/history.ts";
@@ -2588,11 +2587,14 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const as = runsAs(row);
     const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
     const inFlight = row.mergeStarted && row.mergeStarted.head === head && ask({ kind: "merge-call", item: k, started: row.mergeStarted }) ? { head, since: row.mergeStarted.at } : null;
-    // A CI refusal stops counting once the default branch's head or state moved from the one it was judged against.
+    // A landing's refusal stops counting once the default branch moved from the head it was refused at (with no head mirrored yet
+    // it counts). A refusal of a car's landing holds only while the PR is in that car, except one only a person can clear: the PR
+    // leaves its car once it asks, and the refusal holds until a yes, a new head or a move of the default branch, so no new car
+    // tries the same push.
+    const mainNow = latestMain.get(k.repo)?.head_sha;
     const r = row.mergeRefused && row.mergeRefused.head === head
-      && (row.mergeRefused.main === undefined || row.mergeRefused.main === mainMark(latestMain.get(k.repo)))
-      // A refusal of a car's landing holds only while the PR is in that car.
-      && (row.mergeRefused.batch === undefined || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
+      && (row.mergeRefused.main === undefined || mainNow === undefined || row.mergeRefused.main === mainNow)
+      && (row.mergeRefused.batch === undefined || !row.mergeRefused.canClear || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;

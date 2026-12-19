@@ -694,7 +694,7 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
 /**
  * The last landing the mechanics refused (MergeEvent `refused`), or the train's finding that the head does not merge onto a car's
  * base (`needs-resolution`), as next() reads it (design 3.6). `retryAt`: the landing is tried again then, whatever else happens.
- * `main`: a refusal for CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `conflict`: the head,
+ * `main`: the default branch head the landing was refused at; the refusal counts only while the branch stays there. `conflict`: the head,
  * or its conflict resolution `commit` (`Landing.resolution`; null for none), does not merge onto `conflict.main`, so the core makes
  * a resolution onto it. `batch`: the car whose landing was refused. `carFix`: car `batch` failed with no culprit in its log
  * (`needs-car-fix`), and the core starts its triage on the car's `tip`, whose clear fix is kept for the head onto `base`. `repin`: the

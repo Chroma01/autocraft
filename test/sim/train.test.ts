@@ -158,6 +158,34 @@ test("a car whose tip stays missing from the git cache is rebuilt on its base at
   assert.deepEqual(core, ["merged", "merged"]);
 });
 
+test("a landing GitHub's repository rules refuse is pushed once: its PRs ask a person with the rule's text and no later pass pushes it again", async () => {
+  const pushes: string[] = [];
+  let questions: { number: number; kind: string; text: string }[] = [];
+  const { real, core } = await run(null, async (s) => {
+    s.github.pushMain = async (_repo, _expected, tip) => {
+      pushes.push(tip);
+      return { ok: false, why: [
+        "remote: error: GH013: Repository rule violations found for refs/heads/main.",
+        "remote: Review all repository rules at https://github.com/sim/app/rules?ref=refs%2Fheads%2Fmain",
+        "remote: ",
+        "remote: - New changes require approval from someone other than the last pusher.",
+        "remote: ",
+        " ! [remote rejected] main (push declined due to repository rule violations)",
+      ].join("\n") };
+    };
+    // The PRs' heads no longer descend from the default branch: they land through a car.
+    await s.github.mainMoves(REPO);
+  }, { pass: runTrainPass, after: async (db) => {
+    const q = queryDb(db);
+    questions = (await q.all(q.k.selectFrom("questions").select(["number", "kind", "text"]).where("repo", "=", REPO).where("state", "=", "open"))).map((r) => ({ number: Number(r.number), kind: r.kind, text: r.text }));
+  } });
+  assert.deepEqual([...real.unknown.keys()], []);
+  assert.equal(pushes.length, 1, "the refused push is not made again with nothing changed");
+  assert.deepEqual(core, ["asking", "asking"]);
+  assert.equal(questions.length, 2);
+  for (const x of questions) assert.ok(x.kind === "cannot" && x.text.includes("approval from someone other than the last pusher"), x.text);
+});
+
 test("a car whose tip is missing under a running car is built again in place: the car above keeps its PR and both land", async () => {
   const t = await testDatabase("", "sqlite");
   const db = await t.open({ app: true });
