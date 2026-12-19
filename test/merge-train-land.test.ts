@@ -504,13 +504,14 @@ test("a held PR leaves its built car on the next pass: the car and those above a
   const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"] };
   const after = await leftQueue(ctx, await loadTrain(w.db, REPO), { build: buildOf(w, built) as never, who: { name: "t", email: "t@example.com" } });
 
-  // The rebuilt car of PR 2 takes over its old car's branch and PR: only the car that disappears has its PR closed.
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[0]!.id], "only the held PR's car is closed");
-  assert.ok(calls.some((c) => c.op === "cancel" && c.car === cars[1]!.id), "the taken-over car's runs are cancelled");
-  assert.equal(after.cars[0]!.branch, cars[1]!.branch, "the rebuilt car pushes to the old car's branch");
+  // The rebuilt car of PR 2 reuses the oldest open integration PR, the bottom car's; the other is spare: its runs are cancelled and
+  // the rebuild closes no PR (the sweep closes a spare once nothing waits for a car).
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [], "no PR is closed");
+  assert.deepEqual(calls.filter((c) => c.op === "cancel").map((c) => c.car).sort(), cars.map((c) => c.id).sort(), "the runs of both old cars are cancelled");
+  assert.equal(after.cars[0]!.branch, cars[0]!.branch, "the rebuilt car pushes to the bottom car's branch");
   const old = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason", "branch_gone"]).where("id", "in", cars.map((c) => c.id)).orderBy("id").execute();
   assert.ok(old.every((r) => r.state === "superseded" && r.rebuild_reason === "left"), "they are superseded as rebuilt because a PR left");
-  assert.deepEqual(old.map((r) => r.branch_gone), [0, 1], "the taken-over car handed its branch over, so the sweep leaves its PR; the other is swept");
+  assert.deepEqual(old.map((r) => r.branch_gone), [1, 0], "the reused car handed its branch over, so the sweep leaves its PR; the other is swept");
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[2]], "the PR above rides on without the held one");
   assert.equal(after.cars[0]!.base, m0, "rebuilt from the held PR's car");
   assert.equal(after.cars[0]!.state, "open", "its CI started");
@@ -718,7 +719,7 @@ test("a paused PR that is then held still leaves its car, and the cars above are
   assert.equal(paused.size, 0, "the hold cleared the pause mark");
   const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"], paused };
   const after = await leftQueue(ctx, await loadTrain(w.db, REPO), { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[0]!.id], "the held PR's car is closed; the rebuilt car takes over the other's PR");
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [], "the rebuilt car reuses the oldest PR, the held PR's car's; the other is left spare, not closed");
   const old = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
   assert.ok(old.every((r) => r.state === "superseded" && r.rebuild_reason === "left"));
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[2]], "the PR above rides on without the held one");
@@ -1114,7 +1115,7 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   assert.equal(await isOutsidePush(ctx, train, cars[0]!.tip), false, "a car's own tip is the train's landing, not an outside push");
   const after = await handleOutside(ctx, train, outside, { build: build as never, who: { name: "t", email: "t@example.com" } });
 
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[1]!.id], "the car that disappears is closed; the rebuilt car takes over the other");
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [], "the rebuilt car reuses the oldest PR; the PR of the car that disappears is left spare, not closed");
   const old = await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
   assert.ok(old.every((r) => r.state === "superseded"));
   assert.ok(old.every((r) => r.rebuild_reason === "outside"), "the Overview counts them as rebuilt for a push outside the queue");
@@ -1500,7 +1501,7 @@ test("a merge pause started during a split keeps the new car's summary intact wh
   const start: CarCi["start"] = async () => ({ ok: false, error: NOT_GRANTED });
   const events: MergeEvent[] = [];
   const ctx = ctxOf(w, waiting, new Map([[1, pr1]]), { ...ci, start }, events);
-  const cars = await startLayers(ctx, { base: m0, root: m0, below: null, belowCount: 0, splitOf: 1, why: "rebuilt after #2 was ejected", layers: [[{ number: 1, head: pr1 }]] });
+  const cars = await startLayers(ctx, { base: m0, root: m0, below: null, belowCount: 0, splitOf: 1, why: "rebuilt after #2 was ejected", layers: [[{ number: 1, head: pr1 }]], ends: [] });
   assert.equal(cars.length, 1);
   const row = await w.db.k.selectFrom("merge_batches").select(["state", "summary"]).where("id", "=", cars[0]!.id).executeTakeFirstOrThrow();
   assert.deepEqual(row, { state: "checking", summary: "rebuilt after #2 was ejected" }, "keeps the split reason without appending a start failure");

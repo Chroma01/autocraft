@@ -199,6 +199,7 @@ function RepoPage({ name }: { name: string }) {
               </p>
               <Paused r={r} refetch={q.refetch} />
               <RepoGuidanceSection repo={name} />
+              <RepoGuidanceSection repo={name} kind="review" />
               <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">
                 <p className="py-2 text-sm">
                   {t("Small and medium bug fixes from listed authors run without a maintainer. The rule and the author lists are on")}{" "}

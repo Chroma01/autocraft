@@ -347,6 +347,13 @@ export interface Api {
     save(repo: RepoName, body: PromptSaveBody): Promise<PromptSaveReply>;
     rollback(repo: RepoName, body: { rev: number; note: string }): Promise<PromptSaveReply>;
   };
+  /** Each repository's review instructions, added to its review prompts only; reads and writes as for guidance. */
+  reviewInstructions: {
+    get(repo: RepoName): Promise<RepoGuidance>;
+    check(repo: RepoName, body: PromptSaveBody): Promise<PromptCheckReply>;
+    save(repo: RepoName, body: PromptSaveBody): Promise<PromptSaveReply>;
+    rollback(repo: RepoName, body: { rev: number; note: string }): Promise<PromptSaveReply>;
+  };
   signOut(): Promise<void>;
   /** Called after any write so open views can refetch. Returns an unsubscribe function. */
   subscribe(fn: () => void): () => void;

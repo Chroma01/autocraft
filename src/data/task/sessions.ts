@@ -91,10 +91,22 @@ export async function liveSessions(db: Db): Promise<ItemSession[]> {
 export const liveSessionsQuery = (db: Db) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions")).where("state", "=", "live").orderBy("id");
 export const sessionRowsOf = (rows: readonly Record<string, unknown>[]): ItemSession[] => rows.map(sessionOf);
 
-/** Records the session a task runs in (tasks.session_id). 1 statement. */
+/**
+ * Records the session a task runs in (tasks.session_id). The task's row is among its item's facts, so on Postgres the write also
+ * takes the item's row lock shared, in a CTE the update waits on, and waits for a reducer step that holds it (lockItemRow): the
+ * step's facts, read under that lock and followed in memory after its own writes (src/item/apply-plan.ts), stay what the item
+ * holds until the step commits. 1 statement.
+ */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
   const q = queryDb(db);
-  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId))));
+  await retryRows(db, () => atomically(db, 1, async () => {
+    if (db.dialect !== "postgres") return await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId));
+    const lock = q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "t.repo").onRef("st.number", "=", "t.number"))
+      .select("st.repo").where("t.id", "=", taskId).forKeyShare("st");
+    // The count runs the locking CTE in full and is always true, so a task whose item has no item_state row is still bound.
+    await q.run(q.k.with("l", () => lock).updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId)
+      .where((eb) => eb(eb.selectFrom("l").select(eb.fn.countAll().as("n")), ">=", 0)));
+  }));
 }
 
 /**

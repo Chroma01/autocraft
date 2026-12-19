@@ -69,6 +69,14 @@ export async function loadTask(db: Db, id: number): Promise<Task | null> {
   return r ? taskOf(r as TaskDbRow) : null;
 }
 
+/** The repo's merge train car triages (ci-fix with TaskTrigger.carFix) done at or after `since`, oldest first. */
+export async function carTriagesDone(db: Db, repo: string, since: string): Promise<Task[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("state", "=", "done").where("ended_at", ">=", since)
+    .where("repo", "=", repo).where("kind", "=", "ci-fix").orderBy("id"), { label: "task.carTriagesDone" });
+  return rows.map((r) => taskOf(r as TaskDbRow)).filter((t) => t.trigger.carFix);
+}
+
 /** The item's live tasks (queued or running), oldest first. */
 export async function liveTasks(db: Db, item: ItemKey): Promise<Task[]> {
   const q = queryDb(db);

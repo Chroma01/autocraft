@@ -29,6 +29,7 @@ import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { weightAutoSqlite } from "./db/weight-auto.ts";
+import { carPrsRetiredSqlite } from "./db/car-prs-retired.ts";
 import { workspacesOffSqlite } from "./db/workspaces-off.ts";
 import { passRecordsEndedSqlite } from "./db/pass-records-ended.ts";
 import { inboxKeysSqlite } from "./db/inbox-keys.ts";
@@ -794,6 +795,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
   // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
   ["merge_batches", "rerun_refused_at", "TEXT"],
+  // 1: the car's integration PR is closed or merged, or is being closed (a silent car's, a sweep's close): no new car reuses it as a
+  // spare PR (src/merge/train/outside.ts prSlots), and the sweep closes it whatever waits. Set on every car row with that PR number.
+  ["merge_batches", "pr_retired", "INTEGER NOT NULL DEFAULT 0"],
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],
@@ -846,6 +850,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
   // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
   ["item_state", "answers", "TEXT"],
+  // JSON AutoReviewMark: the repo's automatic review of the PR was decided, once (src/item/contract.ts ItemRow.autoReview).
+  ["item_state", "auto_review", "TEXT"],
+  // When a sync last saw the PR marked ready for review (src/item/contract.ts ItemRow.readyAt).
+  ["item_state", "ready_at", "TEXT"],
   // `github`: AutoCraft added the login as a maintainer because GitHub grants it write access to a tracked repo (src/dash/server/write-access.ts);
   // NULL: an operator set the row. `source_checked_at`: when GitHub last confirmed that write access for a `github` row.
   ["access", "source", "TEXT"],
@@ -923,7 +931,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 39;
+const MIGRATION_VERSION = 40;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -973,6 +981,7 @@ function backfill(db: DatabaseSync): void {
   ownersExplicitSqlite(db);
   linksOnRowsSqlite(db);
   weightAutoSqlite(db);
+  carPrsRetiredSqlite(db);
   workspacesOffSqlite(db);
   passRecordsEndedSqlite(db);
   inboxKeysSqlite(db);

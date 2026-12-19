@@ -329,7 +329,7 @@ describe("next() on a pull request", () => {
     assert.ok(n.type === "merge", "the car on the current default branch decides");
     assert.equal(endsWithoutProgress({ kind: "ci-fix", scope: null, pushes: true }, "nothing-to-do", { summary: "", landing: { why: "fork-workflows", detail: ".github/workflows/ci.yml" } }), false, "that fix is no failed try");
     // The train ejected the head from a car as the culprit of its failure: that failure is the PR's own, and gets the CI fix.
-    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: null, failing: [{ id: "lint", check: "lint" }], onMain: null } };
+    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: null, failing: [{ id: "lint", check: "lint" }], onMain: null, source: "trace" as const, held: false } };
     const fixed = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...red }, merge: alone, landing: viaFix }));
     assert.ok(fixed.type === "start-task" && fixed.task.kind === "ci-fix" && fixed.task.trigger.failedBatch?.id === 8);
   });
@@ -502,7 +502,7 @@ describe("next() on a pull request", () => {
   test("a PR the train ejected from a car goes to its CI fix, and a re-approval keeps the full review", () => {
     const covered = { ...pr().review, finalCovered: true };
     const failing = [{ id: "test suite::adds", check: "test" }, { id: "test suite::subs", check: "test" }];
-    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: "named by the failure's trace", failing, onMain: null as string | null } };
+    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: "named by the failure's trace", failing, onMain: null as string | null, source: "trace" as const, held: false } };
     // Its own CI is green: without the ejection it would go into the next car.
     const stale = pr().ci;
     const fix = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone }));
@@ -683,6 +683,64 @@ describe("next() on a pull request", () => {
     const held = decide(pr({ row: approved(), review: { ...pr().review, finalCovered: true }, merge: { ...pr().merge, ejected: merge.ejected }, tries }));
     assert.ok(held.type === "ask" && held.ask.cause.kind === "failed-twice", JSON.stringify(held));
     assert.equal(held.ask.cause.batch, car9);
+  });
+
+  test("a CI fix that finds nothing of the PR's does not set aside an ejection a car triage made or one that held: it counts as a failed try", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { openBatch, recordEjections } = await import("../src/data/merge/index.ts");
+    const { endRun, insertRun, insertTask, liveTasks, moveTask } = await import("../src/data/task/index.ts");
+    const { reduceItem } = await import("../src/item/reduce.ts");
+    const { saveSettings, SETTINGS } = await import("../src/data/control/index.ts");
+    const db = await connectDb(":memory:");
+    const H = "a".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, base_ref, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', 'main', '');`);
+    await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+    const item = { repo: "app", number: 5 };
+    await ensureItemRow(db, item, "pr", NOW);
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
+    const { id: car } = await openBatch(db, { repo: "app", baseSha: BASE, commitSha: TIP, parentId: null, taskId: null, members: [{ number: 5, head_oid: H }], at: NOW, build: null, runId: "1", prs: [5] });
+    await recordEjections(db, [{ repo: "app", number: 5, head: H, car, at: NOW, source: "triage", reason: "the car's triage names it" }]);
+    const facts = async (at: string) => { const f = await loadFacts(db, item, at); assert.ok(f?.kind === "pr"); return f; };
+    // Each try: a CI fix of the car (the one a step queued, else a new one) runs and finds the failure is not the PR's.
+    const notMine = async (at: string) => {
+      const t = (await liveTasks(db, item)).find((x) => x.kind === "ci-fix" && x.trigger.failedBatch?.id === car)
+        ?? await insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { failedBatch: { id: car, summary: null }, ciAt: TIP }, requestedBy: null, headAtStart: H }, NOW);
+      await moveTask(db, t.id, ["queued"], { state: "running", at });
+      const run = await insertRun(db, { taskId: t.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+      await endRun(db, run.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "cannot reproduce", notThePrs: true } }, { at });
+      await reduceItem(db, { item, at, kind: "run-ended", taskId: t.id, runId: run.id }, { prefetchSensitive: async () => {}, prefetchReads: async () => new Map() });
+    };
+    await notMine("2026-11-29T11:00:00.000Z");
+    const once = await facts("2026-11-29T11:00:00.000Z");
+    assert.equal(once.merge.ejected?.car, car, "the ejection still holds the head");
+    assert.equal(once.tries["ci-fix"]?.work, 1, "the end counts as a failed try");
+    const decideOn = (f: PrFacts) => decide(pr({ row: approved(), review: { ...pr().review, finalCovered: true }, merge: { ...pr().merge, ejected: f.merge.ejected }, tries: f.tries }));
+    const again = decideOn(once);
+    assert.ok(again.type === "start-task" && again.task.kind === "ci-fix" && again.task.trigger.failedBatch?.id === car, JSON.stringify(again));
+    await notMine("2026-11-29T12:00:00.000Z");
+    const twice = await facts("2026-11-29T12:00:00.000Z");
+    assert.equal(twice.merge.ejected?.car, car);
+    const asked = decideOn(twice);
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "failed-twice", "the second such end asks a person");
+
+    // The same holds for an ejection the trace made once the car rebuilt without the PR ran green (outcome held); a trace
+    // ejection that did not hold is still set aside by the first such end.
+    const fixTask = task("ci-fix", { id: 50, state: "running", headAtStart: "aaa1111", trigger: { failedBatch: { id: 8, summary: null } } });
+    const end = { end: "outcome" as const, outcome: "nothing-to-do" as const, result: { summary: "cannot reproduce", notThePrs: true } };
+    const ejection = (held: boolean) => ({ car: 8, commit: "ddd4444", reason: null, failing: [], onMain: null, source: "trace" as const, held });
+    const ended = (held: boolean) => { const f = pr({ row: approved(), merge: { ...pr().merge, ejected: ejection(held) } }); return applyIntent(f.row, { item: f.item, at: NOW, kind: "run-ended", taskId: 50, runId: 1 }, { facts: f, task: fixTask, end }); };
+    assert.equal(ended(true).release, null);
+    assert.equal(ended(false).release?.batch, 8);
+    // A CI fix on the moved default branch that finds the failure gone there sets a triage's ejection aside: the triage's
+    // evidence is of the car's base.
+    const onMainTask = task("ci-fix", { id: 51, state: "running", headAtStart: "aaa1111", trigger: { failedBatch: { id: 8, summary: null }, onMain: "eee5555" } });
+    const triaged = pr({ row: approved(), merge: { ...pr().merge, ejected: { ...ejection(false), source: "triage" as const, onMain: "eee5555" } } });
+    assert.equal(applyIntent(triaged.row, { item: triaged.item, at: NOW, kind: "run-ended", taskId: 51, runId: 1 }, { facts: triaged, task: onMainTask, end }).release?.batch, 8);
   });
 
   test("a CI fix that finds the failure not the PR's is no failed try: the branch takes the default branch, the failed jobs rerun, and only then a person is asked", async () => {

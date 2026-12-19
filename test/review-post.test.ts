@@ -50,3 +50,20 @@ test("a posted review keeps the model's paragraphs and lists, strips mentions an
   assert.doesNotMatch(pr.body, /When a fails/, "the body points at the inline finding instead of repeating it");
   assert.equal(pr.head, HEAD);
 });
+
+test("a suggested change longer than ten lines is not posted, and its finding stays inline without a word about it", () => {
+  loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  const long = Array.from({ length: 11 }, (_, i) => `  step_${i}();`).join("\n");
+  const report = {
+    outcome: "replied", summary: "Adds b.",
+    findings: [{ title: "b drops the result of a", detail: "When a fails, b goes on.", class: "regression", why: "It breaks callers.", file: "src/lib.rs", line: 2, suggestion: { start: 2, end: 2, code: long } }],
+    recommendation: { text: "Fix 1, then merge.", commands: "fix 1, then merge" },
+  } as unknown as SessionReport;
+  const end = reviewKind.end(task, report, input);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const pr = end.result.prReview;
+  assert.ok(pr && pr.comments.length === 1, "the finding is still an inline comment on its line");
+  for (const body of [pr.comments[0]!.body, end.result.reply ?? ""]) {
+    assert.doesNotMatch(body, /step_0|suggest/i, "no suggested change and no remark about one");
+  }
+});
