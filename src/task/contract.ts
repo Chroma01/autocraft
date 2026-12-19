@@ -6,6 +6,7 @@ import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
 import type { InputDeps, SessionDeps, TurnAs, TurnReply } from "./session.ts";
 import type { UpstreamClones } from "./upstreams.ts";
+import type { EjectSource } from "../merge/train/types.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -1024,6 +1025,12 @@ export type KindContext = {
    * bug (src/task/investigate.ts investigationLines), its root cause and the test that failed before the fix.
    */
   investigation?: string;
+  /**
+   * A ci-fix's of a car the PR was ejected from (TaskTrigger.failedBatch), at the head it was ejected at: what named the PR
+   * (merge_ejections; its reason is the trigger's failedBatch summary), whether the cars rebuilt without it ran green with its
+   * failure gone (outcome `held`), and, when a car triage named it, the triage's cause and the commands it ran.
+   */
+  ejection?: { source: EjectSource; held: boolean; triage: { why: string; ran: string | null } | null };
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */

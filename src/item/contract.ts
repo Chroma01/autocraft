@@ -5,7 +5,7 @@ import type { Command, ReadRecord } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
-import type { QueueWait } from "../merge/train/types.ts";
+import type { EjectSource, QueueWait } from "../merge/train/types.ts";
 
 /** What the merge train tells the item core (src/merge/train/events.ts). */
 export type MergeEvent = TrainEvent;
@@ -1251,9 +1251,11 @@ export type MergeFacts = {
    * ejection, or once the train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. A later
    * ejection at the same head shows again, whatever was set aside before it. `onMain`: once a CI fix of
    * the car ended at this head and the default branch moved past the car's base, that branch's head, which the next CI fix merges
-   * the PR with in place of the base (TaskTrigger.onMain); null before then.
+   * the PR with in place of the base (TaskTrigger.onMain); null before then. `source`: what named the PR (merge_ejections.source);
+   * `held`: the car rebuilt without it ran green with its failure gone (outcome `held`). A triage ejection or a held one is not
+   * set aside by a CI fix that finds nothing of the PR's: the failure was reproduced with the PR, or left with it.
    */
-  ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[]; onMain: string | null } | null;
+  ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[]; onMain: string | null; source: EjectSource; held: boolean } | null;
   /**
    * The car the PR is in asked for its triage on this PR at its head (MergeRefused `carFix`): its log traced the failure to no PR.
    * Null once a ci-fix of that car was started (it runs, or ended), or the PR left the car.

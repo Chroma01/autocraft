@@ -799,9 +799,14 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks. A ci-fix on the moved default branch (`onMain`) counts its own tries
       // (`ci-fix:main`), so its first such end sets the batch aside even after the ci-fix on the car's base failed twice.
+      // An ejection a car triage made (the triage reproduced the failure with the PR in the car) or one that held (the cars rebuilt
+      // without the PR ran green) is not set aside so on the car's base: that evidence outweighs a session that could not reproduce
+      // the failure, and the end counts as a failed try, so the next try runs and a second one asks failed-twice. The evidence is
+      // of the car's base, so a CI fix on the moved default branch that finds the failure gone there still sets it aside.
       const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
-      if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && f.merge.ejected?.car === batch.id
-        && task.headAtStart === f.github.head && triesOf(f, task).work === 0) {
+      const ejected = batch && f?.kind === "pr" ? f.merge.ejected : null;
+      if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && ejected?.car === batch.id
+        && (task.trigger.onMain !== undefined || (ejected.source !== "triage" && !ejected.held)) && task.headAtStart === f.github.head && triesOf(f, task).work === 0) {
         it.release = { batch: batch.id, head: f.github.head, by: "core", why: end.result?.notThePrs ? "the CI fix found the failure is not the PR's" : "the CI fix found nothing to fix" };
       }
       break;
