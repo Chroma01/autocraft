@@ -4,7 +4,7 @@ import { queueWhy, type QueueWhy } from "./sched/build-queue-why.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/step-title.ts";
 import { itemPath } from "../web/src/lib/links.ts";
-import { knownOwner } from "./owners.ts";
+import { knownSlug } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
@@ -427,7 +427,7 @@ function pollBehind(nowMs: number, f: HealthFacts): Check | null {
 }
 
 /** `owner/name` for a check's text; a repo without a known owner still gets its check, never a throw that fails every check. */
-const shownSlug = (repo: string): string => `${knownOwner(repo) ?? "(owner unknown)"}/${repo}`;
+const shownSlug = (repo: string): string => knownSlug(repo) ?? `(owner unknown)/${repo}`;
 
 async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const errors = f.repoErrors;

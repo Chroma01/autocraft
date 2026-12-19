@@ -15,6 +15,7 @@ import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
 import { MergeTrains } from "./MergeTrain";
 import { labelText, StateLine } from "./StateLine";
+import { repoLabel } from "../../../lib/links";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
 const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <ItemRef repo={k.repo} number={k.number} title={title} github={false} className="w-auto flex-none" />;
@@ -68,7 +69,7 @@ export function HomeV2View(_: ViewProps) {
         {d.repos.length === 0 ? <Empty text={t("No tracked repositories.")} /> : (
           <Rows>{d.repos.map((r) => (
             <li key={r.repo} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2.5 text-sm">
-              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{r.repo}</Link>
+              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{repoLabel(r.repo)}</Link>
               <span className="text-ink/70">{t("{n} queued", { n: r.queued })} · {t("{n} working", { n: r.working })} · {t("{n} asking", { n: r.asking })} · {t("{n} waiting", { n: r.waiting })}</span>
             </li>
           ))}</Rows>

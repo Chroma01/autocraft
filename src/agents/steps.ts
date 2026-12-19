@@ -16,6 +16,7 @@ import { lintGroomReply, parseGroomReply, type GroomAction, type GroomInput } fr
 import { referenceProblems, type SemanticDeps } from "../reference-lint.ts";
 import { dropTexts } from "../replylint.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { shownOf } from "../owners.ts";
 
 /** The part of `xs` whose key is in `missing`, or undefined when none is: the `rest` of a batch parse. */
 export function leftOf<T>(xs: T[], key: (x: T) => string, missing: string[]): T[] | undefined {
@@ -162,7 +163,7 @@ export const REFERENCE_HAIKU: ClaudeStep<ReferenceLintInput[], boolean> = {
     // An unreadable reply is asked for again.
     const arr = wholeReplyJson(text);
     const o = Array.isArray(arr) ? arr[0] as { ref?: unknown; refers?: unknown } | undefined : undefined;
-    return o && o.ref === input[0]!.ref && typeof o.refers === "boolean" ? { value: o.refers } : null;
+    return o && o.ref === shownOf(input[0]!.ref) && typeof o.refers === "boolean" ? { value: o.refers } : null;
   },
 };
 

@@ -15,6 +15,7 @@ import { Block } from "../../ui/molecules/Block";
 import { ItemRef } from "../../ui/molecules/ItemRef";
 import { Page } from "../../ui/organisms/Page";
 import { Columns, type Column } from "../progress/charts";
+import { repoLabel } from "../../lib/links";
 
 const POLL_MS = 15_000;
 const OURS = "var(--st-c1)";
@@ -187,7 +188,7 @@ function Trains({ trains, waitMinutes }: { trains: OverviewResponse["train"]; wa
       {trains.length === 0 && <Note>{t("Nothing is queued to merge.")}</Note>}
       {trains.map((r) => (
         <div key={r.repo} className="mb-4 last:mb-0">
-          <Sub>{r.repo}</Sub>
+          <Sub>{repoLabel(r.repo)}</Sub>
           <Facts>
             <Row label={t("PRs queued")}><N c={{ n: r.queued, link: r.link }} what={t("PRs queued in {repo}", { repo: r.repo })} /></Row>
             <Row label={t("Cars in CI")} sub={r.minutesLeft !== null ? t("about {m} minutes of CI left", { m: r.minutesLeft }) : undefined}>

@@ -26,7 +26,7 @@ import { exec as defaultExec, type Exec } from "./git.ts";
 import { SYNC_RESERVE, backgroundWritesApplied, type Querier } from "../mirror.ts";
 import { readItemNow, type ItemReadNow } from "./item-read.ts";
 import { LOGIN } from "../access.ts";
-import { ownedBy, ownerOf, slugOf } from "../owners.ts";
+import { ghRepo, ownerOf, slugOf, writtenRepo } from "../owners.ts";
 import { appPermission, type AppPermission } from "../remote/permission.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { actRefusal, appSlug, githubIdentity, isOwnLogin, ownLogins } from "./identity.ts";
@@ -174,7 +174,7 @@ type PrNode = {
  * suite and no other signal shows a change: the push time cannot be told yet.
  */
 export async function prSince(q: Querier, repo: string, number: number, since: string): Promise<PrNow | null> {
-  const data = await q.query(PR_SINCE, { owner: ownerOf(repo), name: repo, number }) as { repository?: { pullRequest?: PrNode | null } | null };
+  const data = await q.query(PR_SINCE, { ...ghRepo(repo), number }) as { repository?: { pullRequest?: PrNode | null } | null };
   const pr = data.repository?.pullRequest;
   if (!pr?.headRefOid) return null;
   const t = Date.parse(since);
@@ -265,9 +265,8 @@ const pinned = (r: { pr: number; parsed: string | null }): boolean => pinsHead(r
 /** The written item is the comment's own: `name#n` or `owner/name#n` for the tracked repo `repo`. */
 const isOwnItem = (i: ItemRef, repo: string, number: number): boolean => {
   if (i.number !== number) return false;
-  if (i.repo === repo) return true;
   const [owner, name] = i.repo.includes("/") ? i.repo.split("/", 2) as [string, string] : [null, i.repo];
-  return name === repo && (owner === null || ownedBy(repo, owner));
+  return writtenRepo(owner, name) === repo;
 };
 
 /**

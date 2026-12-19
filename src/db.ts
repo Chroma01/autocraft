@@ -860,6 +860,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["access", "source_checked_at", "TEXT"],
   // The blocked row's GitHub account, so a renamed account stays blocked (src/dash/server/write-access.ts); NULL when it never signed in.
   ["access_blocks", "github_id", "INTEGER"],
+  // GitHub's repo identity (src/owners.ts keyById, keyOf): its databaseId, and its current name when that is not the key `name`.
+  ["repos", "github_id", "INTEGER"],
+  ["repos", "gh_name", "TEXT"],
   // The repo's AutoCraft Enabled switch (src/data/control/switch.ts), with who last flipped it and when: 0, AutoCraft starts and writes nothing there.
   ["tracked_repos", "enabled", "INTEGER NOT NULL DEFAULT 1"],
   ["tracked_repos", "enabled_by", "TEXT"],
@@ -906,6 +909,7 @@ const STATE_INDEXES = [
   // The issue in work whose PR an item is (src/data/control/started.ts startedExpr): without it Postgres may scan the repo's
   // item_state rows once per row it scopes, which took the label plan past the statement timeout.
   "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.repos_github_id ON repos(github_id)",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
@@ -1224,7 +1228,7 @@ function stampOf(db: DatabaseSync): string | null {
 }
 
 const ownerRows = (db: DatabaseSync): OwnerTable => ({
-  rows: db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[],
+  rows: db.prepare("SELECT name, owner, github_id, gh_name FROM main.repos").all() as OwnerRow[],
   home: (db.prepare("SELECT value FROM main.settings WHERE key = ?").get(HOME_OWNER_KEY) as { value: string } | undefined)?.value ?? null,
 });
 

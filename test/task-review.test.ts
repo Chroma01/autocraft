@@ -219,7 +219,7 @@ test("a full review's breaks keep the listed consumers with a positive whole num
   };
   const report = (breaks?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "Renames to_hex.", recommendation: { text: "Merge.", commands: "merge" }, ...(breaks !== undefined && { breaks }) })) as SessionReport;
   const end = reviewKind.end(fullTask, report([
-    { consumer: "Storytold/PhotoCraft", uses: 12 }, { consumer: "photocraft", uses: 3 }, { consumer: "unlisted-app", uses: 4 },
+    { consumer: "Home-Org/PhotoCraft", uses: 12 }, { consumer: "photocraft", uses: 3 }, { consumer: "unlisted-app", uses: 4 },
     { consumer: "soundcraft", uses: 0 }, { consumer: "soundcraft", uses: -2 }, { consumer: "soundcraft", uses: 1.5 }, { consumer: "soundcraft", uses: "7" },
   ]), input);
   assert.ok(end.end === "outcome" && end.outcome === "replied");

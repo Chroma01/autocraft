@@ -8,6 +8,7 @@ import { parseDomainClasses } from "../../db/domains.ts";
 import { parseWriteMode, type WriteMode } from "../../db/write-mode.ts";
 import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
 import * as kx from "../../db/kx.ts";
+import { ALLOCATED_KEY, shownRepo } from "../../owners.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import { loadStageLimits } from "./limits.ts";
@@ -47,6 +48,7 @@ export const SOURCE_MAX_MIB_MAX = 16_384;
 /** GitHub's login rules: letters, digits and single hyphens, not starting or ending with one, at most 39 characters. */
 const MENTION = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*$/;
 const REPO_LIST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const repoListKey = (s: string): boolean => REPO_LIST_NAME.test(s) || ALLOCATED_KEY.test(s);
 const stepParallelText = (raw: string | undefined): string => {
   if (raw === "none") return raw;
   const n = Number(raw);
@@ -218,7 +220,7 @@ export const SETTINGS = {
   warmReposExcluded: reg<string[]>("warm_repos_excluded", "json", [], { owner: "build" }, (r) => strings(jsonOf(r ?? "[]")).sort()),
   workspaceExclude: reg<string[]>("workspace_exclude", "json", [], { owner: "sandbox" }, (r) => {
     const v = jsonOf(r);
-    return Array.isArray(v) && v.every((x) => typeof x === "string" && REPO_LIST_NAME.test(x)) ? [...new Set((v as string[]).map((n) => n.trim()))].sort() : [];
+    return Array.isArray(v) && v.every((x) => typeof x === "string" && repoListKey(x)) ? [...new Set((v as string[]).map((n) => n.trim()))].sort() : [];
   }),
   /** The reusable workflow a repo's CI calls for its build environment (`owner/repo/.github/workflows/<file>.yml`); null: no repo has a gate. */
   buildGateWorkflow: reg<string | null>("build_gate_workflow", "text", null, { owner: "build" }, (r) => { const v = r?.trim(); return v && parseGateWorkflow(v) ? v : null; }),
@@ -273,7 +275,7 @@ export const SETTINGS = {
   /** Where model-call transcripts are stored (src/transcripts): JSON with the bucket's secret sealed; read through src/transcripts only. */
   transcriptStore: reg<string | null>("transcript_store", "json", null, { owner: "inference", shown: false }, (r) => r ?? null),
   /** The tracked repo the hourly self-evaluation reads and files its issues on (src/eval); null: the evaluation is off. */
-  evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && REPO_LIST_NAME.test(v) ? v : null; }),
+  evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && repoListKey(v) ? v : null; }),
   /** Issues the self-evaluation's grooming closes in one run, as fixed or as duplicates together (src/eval/groom.ts); 0: it closes none. */
   evalGroomCloses: reg("eval_groom_closes", "int", 5, { owner: "eval" }, (r) => intIn(r, 0, 100, 5)),
   /** The instance-wide build feature switch (`build_feature:scan-tests`). */
@@ -751,7 +753,7 @@ export async function setTestRepo(db: Db, repo: string, on: boolean, by: string)
       q.get(q.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo)),
       q.get(q.k.selectFrom("main.settings").select("key").where("key", "=", settingKey("test_repo", repo))),
     ]));
-    if (!tracked) throw new Error(`${repo} is not tracked`);
+    if (!tracked) throw new Error(`${shownRepo(repo)} is not tracked`);
     if ((flagged !== undefined) === on) return;
     await saveSettings(db, [{ key: "test_repo", repo, value: on ? "1" : null }], by, { action: "test-repo", target: repo, details: { on } });
   });

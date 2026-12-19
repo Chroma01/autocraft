@@ -7,7 +7,7 @@ import { keepMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSucce
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
-import { ownerOf } from "../../owners.ts";
+import { ghNameOf, ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
@@ -100,7 +100,7 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
   if (train.cars.length || !first || first.resolution) return { kind: "none" };
   let head: string;
   try {
-    head = await ctx.git.fetchPr(ownerOf(ctx.repo), ctx.repo, first.item.number);
+    head = await ctx.git.fetchPr(ownerOf(ctx.repo), ghNameOf(ctx.repo), first.item.number);
   } catch (e) {
     ctx.log(`  ${ctx.repo}#${first.item.number}: its head could not be fetched: ${String((e as Error).message ?? e).slice(0, 160)}`);
     return { kind: "none" };

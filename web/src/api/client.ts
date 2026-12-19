@@ -48,6 +48,7 @@ import type {
   PromptSaveReply,
   RepoGuidance,
   RepoName,
+  RepoNames,
   Role,
   RulePreview,
   SearchHit,
@@ -87,8 +88,8 @@ export interface Api {
     };
   };
   repos(): Promise<RepoName[]>;
-  /** Owners of the visible repos that are not storytold's, by repo name. */
-  repoOwners(): Promise<Record<string, string>>;
+  /** Each visible repo's owner and `owner/name` on GitHub, by repo key. */
+  repoOwners(): Promise<RepoNames>;
   /** Sends a browser error report; never throws, and sends nothing before the session's token is known. */
   reportError(report: WebErrorReport): Promise<void>;
   /** What needs attention on the instance. */

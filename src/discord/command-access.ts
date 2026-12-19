@@ -8,6 +8,7 @@ import type { Db } from "../db/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { writeAccess } from "../remote/permission.ts";
 import type { PermissionFn } from "../remote/permission.ts";
+import { shownRepo } from "../owners.ts";
 
 export type Access = { ok: true; login: string } | { ok: false; why: string };
 
@@ -23,7 +24,7 @@ export async function commandAccess(db: Db, keys: DiscordKeys, discordUserId: st
   if (!login) return { ok: false, why: NOT_LINKED };
   if (!await mayRunCommands(db, keys, discordUserId!, login)) return { ok: false, why: NO_ROLE };
   if (repo === null) return { ok: true, login };
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { ok: false, why: `${repo} is not a tracked repo.` };
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { ok: false, why: `${shownRepo(repo)} is not a tracked repo.` };
   const write = writeAccess(db, login, permission);
   if (await write.canWrite(repo)) return { ok: true, login };
   const unknown = await write.writeError(repo);

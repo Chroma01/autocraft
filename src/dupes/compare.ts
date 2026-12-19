@@ -15,7 +15,7 @@ import { runModelStep } from "../agents/step.ts";
 import { COMPARE_ISSUES, COMPARE_PRS } from "../agents/steps.ts";
 import { add, askClaude, pool, type Usage } from "../classify/run.ts";
 import type { UsageRow } from "../data/inference/types.ts";
-import { ownerOf } from "../owners.ts";
+import { ghRepo, writtenRepoOf } from "../owners.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { checksOfAll } from "../github/pr-checks.ts";
@@ -101,7 +101,7 @@ export const liveQuery = (numbers: number[]) => `query($owner: String!, $name: S
 /** Live state and head of the items; an item GitHub returned null for is left out. */
 async function liveOf(q: Querier, repo: string, numbers: number[]): Promise<Map<number, { state: string; head: string | null }>> {
   const out = new Map<number, { state: string; head: string | null }>();
-  const data = await q.query(liveQuery(numbers), { owner: ownerOf(repo), name: repo }) as { repository?: Record<string, { state?: string; headRefOid?: string } | null> };
+  const data = await q.query(liveQuery(numbers), { ...ghRepo(repo) }) as { repository?: Record<string, { state?: string; headRefOid?: string } | null> };
   for (const n of numbers) {
     const x = data.repository?.[`i${n}`];
     if (x?.state) out.set(n, { state: x.state, head: x.headRefOid ?? null });
@@ -388,10 +388,10 @@ export const commands = {
     async run(args: string[]): Promise<void> {
       const db = await openDb();
       if (args[0] === "again") {
-        const m = /^([\w.-]+)#(\d+)$/.exec(args[1] ?? "");
+        const m = /^((?:[\w.-]+\/)?[\w.-]+)#(\d+)$/.exec(args[1] ?? "");
         const by = args[2] === "--by" && args[3] ? args[3] : "cli";
-        if (!m || args.length !== (args[2] ? 4 : 2)) throw new Error("usage: autocraft-server dupe-compare again <repo>#<number> [--by <login>]");
-        const n = await compareAgain(db, by, m[1]!, Number(m[2]));
+        if (!m || args.length !== (args[2] ? 4 : 2)) throw new Error("usage: autocraft-server dupe-compare again [<owner>/]<repo>#<number> [--by <login>]");
+        const n = await compareAgain(db, by, writtenRepoOf(m[1]!), Number(m[2]));
         console.log(n ? `${args[1]}: ${n} comparison${n === 1 ? "" : "s"} marked; the next dupe-compare step compares again` : `${args[1]}: no stored comparison includes it`);
         return;
       }

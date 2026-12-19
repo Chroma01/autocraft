@@ -8,7 +8,7 @@ import { t } from "../../../../../src/i18n/index.ts";
 import type { CarLanding, QueueCarShape, QueueEntryShape, QueueResponse, QueueWaitShape } from "../../../api/v2";
 import type { ItemState } from "../../../api/types";
 import { clock, day } from "../../../lib/format";
-import { itemPath } from "../../../lib/links";
+import { itemPath, repoLabel } from "../../../lib/links";
 import { useNow } from "../../../lib/useNow";
 import { useUser } from "../../../shell/UserContext";
 import { useScope } from "../../../api/scope";
@@ -190,7 +190,7 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
   return (
     <section aria-label={t("Merge train of {repo}", { repo: r.repo })} className="flex flex-col gap-2">
       <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-        {showName && <span className="text-sm font-semibold">{r.repo}</span>}
+        {showName && <span className="text-sm font-semibold">{repoLabel(r.repo)}</span>}
         <span className="num text-xs text-ink/60">{summary}{red > 0 && <span className="text-bad"> · {red === 1 ? t("1 car red") : t("{n} cars red", { n: red })}</span>}</span>
       </h2>
       <ol aria-label={t("Cars of {repo}, the next to land first", { repo: r.repo })} className="divide-y divide-line overflow-hidden rounded border border-line bg-panel">
@@ -275,8 +275,8 @@ export function MergeTrains({ repos, onAdded }: { repos: Repo[]; onAdded: () => 
         {any && picker && (
           <Select size="sm" aria-label={t("Repo")} value={repo} onChange={(e) => set("repo", e.target.value)}>
             {!pick && <option value="">{t("All repos")}</option>}
-            {queued.map((r) => <option key={r.repo} value={r.repo}>{r.repo}</option>)}
-            {repo && !queued.some((r) => r.repo === repo) && <option value={repo}>{repo}</option>}
+            {queued.map((r) => <option key={r.repo} value={r.repo}>{repoLabel(r.repo)}</option>)}
+            {repo && !queued.some((r) => r.repo === repo) && <option value={repo}>{repoLabel(repo)}</option>}
           </Select>
         )}
         {any && <div className="min-w-[12rem] flex-1"><SearchField label={t("Find a PR")} placeholder={t("Title, number or login")} value={q} onChange={(v) => set("q", v)} /></div>}

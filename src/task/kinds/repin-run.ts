@@ -15,7 +15,7 @@ import { pinCommit } from "../../deps/on-default.ts";
 import { repoToolchain } from "../../build/toolchain-choice.ts";
 import { awaitBuildTask, gateTaskOnce } from "../build-check.ts";
 import { commitDiff } from "../workspace.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { t } from "../../i18n/index.ts";
 import type { GateInput, RunEnd, Task, TaskRun } from "../contract.ts";
 import { gate, gateDeps } from "../gate.ts";
@@ -46,7 +46,7 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const reader = READERS.find((r) => r.repin)!;
     const git = new BatchGit(exec, fixupDir(), repo);
     await git.init();
-    if (!await git.fetchCommit(ownerOf(repo), repo, head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
+    if (!await git.fetchCommit(ownerOf(repo), ghNameOf(repo), head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
     const paths = (await git.must(["ls-tree", "-r", "-z", "--name-only", head])).split("\0").filter((p) => reader.repin!.manifest(p));
     const pins = (await pinsAt(git, head, reader, new Set(paths))).filter((p) => p.repo === slug);
     const moves = pins.filter((p) => (p.how === "rev" && pinCommit(p) !== pin.commit) || (p.how === "branch" && pin.branch !== undefined && p.ref === pin.branch));
@@ -63,7 +63,7 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const targets = [{ ...targetOf(reader, pin.dep.repo, slug, pin.commit, pins), ...(pin.branch && { branch: pin.branch }) }];
     const branch = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
     if (!branch) throw new InfraError("github", `the default branch of ${repo} is not in the mirror yet`);
-    const root = await git.fetchMain(ownerOf(repo), repo, branch);
+    const root = await git.fetchMain(ownerOf(repo), ghNameOf(repo), branch);
     const job = await jobInput({ git, root, toolchain: (await repoToolchain(db, repo)).toolchain }, head, { targets });
     if ("why" in job) return failed(t("Nothing was repinned: {why}.", { why: job.why }));
     const locks = locksOf({ targets });

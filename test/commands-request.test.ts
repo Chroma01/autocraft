@@ -12,6 +12,10 @@ import { availableEntries } from "../src/skills/registry.ts";
 import { failedTwiceAsk } from "../src/item/next.ts";
 import type { Db } from "../src/db/index.ts";
 import { SerializationGaveUp } from "../src/db/write-mode.ts";
+import { ownersOnly, TEST_OWNER } from "./helpers/repos.ts";
+
+// Bare names in these commands are the home owner's repos; soundcraft is another owner's.
+ownersOnly({ photocraft: TEST_OWNER, lib: TEST_OWNER, soundcraft: "acme" });
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -390,6 +394,26 @@ test("ignore drops a link to a pull request the item waits on, and is refused fo
   const other = await send("ignore lib#213", a);
   assert.notEqual(other.kind, "applied", "a pull request the item does not wait on is refused");
   assert.equal(a.events.length, 1);
+});
+
+test("another owner's repo of a tracked name is never the tracked item: its ignore drops no link, and refusing it skips no tracked item", async (t) => {
+  const a = world(rowOf(), null);
+  a.store.facts = async () => ({ ...factsOf(a.now().row, null), links: { waitsOn: [{ item: { repo: "lib", number: 212 }, source: "body", state: "open", pin: null, head: null, atHead: true, repinRan: false }], neededBy: [], neededByPeople: [], depsUnread: false } }) as Facts;
+  assert.notEqual((await send("ignore other/lib#212", a)).kind, "applied");
+  assert.equal(a.events.length, 0);
+  assert.equal((await send("ignore home-org/lib#212", a)).kind, "applied");
+
+  const b = world(rowOf(), null);
+  const r = await send("hold", b, { on: null, items: [{ repo: "other/photocraft", number: 12 }, ITEM] });
+  assert.equal(r.kind, "applied");
+  const results = r.kind === "applied" ? r.items : [];
+  assert.ok(results.some((x) => !x.ok && x.code === "not-tracked"));
+  assert.ok(results.some((x) => x.ok && x.item.repo === "photocraft"), "the tracked item still runs");
+
+  const c = world(rowOf(), null);
+  c.store.tracked = async () => new Set(["photocraft", "soundcraft"]);
+  assert.equal((await send("merge #5", c, { on: { repo: "soundcraft", number: 9 } })).kind, "applied");
+  assert.deepEqual(c.events.map((e) => e.item), [{ repo: "soundcraft", number: 5 }], "a bare #n on another owner's tracked repo is that repo's item");
 });
 
 test("review and implement on an issue reviews it first, and implement: words become the implementation's instructions", async () => {

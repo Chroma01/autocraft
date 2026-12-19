@@ -24,6 +24,8 @@ import { t } from "../i18n/index.ts";
 import { envVar } from "../env.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { openDb } from "../db/open.ts";
+import { shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 export { MERGE_CHECK_NAME };
 
@@ -55,7 +57,7 @@ async function checkRepos(db: Db): Promise<{ on: Set<string>; dry: Set<string> }
 
 /** Turns the repo's merge check on or off, audited as `merge-check-setting`. Returns false when nothing changed. */
 export async function setMergeCheck(db: Db, by: string, repo: string, on: boolean): Promise<boolean> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   if ((await mergeCheckOn(db, repo)) === on) return false;
   await saveSettings(db, [{ key: def().name, repo, value: on ? "on" : null }], by, { action: "merge-check-setting", target: repo, details: { on } });
   if (!on) await clearMergeCheckUnseen(db, repo);
@@ -393,14 +395,14 @@ export const commands = {
       const db = await openDb();
       const [a, b] = args;
       if (a && a !== "--repo" && (b === "on" || b === "off") && args.length === 2) {
-        const changed = await setMergeCheck(db, "cli", a, b === "on");
+        const changed = await setMergeCheck(db, "cli", repoArg(a), b === "on");
         console.log(`${a}: merge check ${b}${changed ? "" : " (unchanged)"}`);
         return;
       }
       if (args.length && !(a === "--repo" && b && args.length === 2)) throw new Error(USAGE);
       const on = await mergeCheckRepos(db);
-      const repos = b ? [b] : [...(await loadTrackedRepos(db)).keys()].sort();
-      for (const r of repos) console.log(`${r}: merge check ${on.has(r) ? "on" : "off"}`);
+      const repos = b ? [repoArg(b)] : [...(await loadTrackedRepos(db)).keys()].sort();
+      for (const r of repos) console.log(`${shownRepo(r)}: merge check ${on.has(r) ? "on" : "off"}`);
     },
   },
 };

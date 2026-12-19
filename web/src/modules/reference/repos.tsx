@@ -16,6 +16,7 @@ import { cn } from "../../ui/cn";
 import { useRepoFlip, useRepoSwitch } from "../../lib/hooks";
 import { eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
+import { repoLabel, repoOfSlug, repoPath } from "../../lib/links";
 import { RepoSettings } from "../admin/repoDetail";
 import { TrustedUsers } from "../admin/trustedUsers";
 import { Toggle, useRepoWrite } from "../admin/repoParts";
@@ -107,6 +108,12 @@ function TrackRepo({ onDone }: { onDone: () => void }) {
   );
 }
 
+/** The repos as the list shows them: the home owner's by name first (their label has no owner), then the others by owner/name. */
+function byShownName<T extends { name: string }>(repos: readonly T[]): T[] {
+  const rank = (r: T): [number, string] => { const label = repoLabel(r.name); return [label.includes("/") ? 1 : 0, label.toLowerCase()]; };
+  return repos.map((r) => ({ r, k: rank(r) })).sort((a, b) => a.k[0] - b.k[0] || (a.k[1] < b.k[1] ? -1 : a.k[1] > b.k[1] ? 1 : 0)).map((x) => x.r);
+}
+
 function ReposList() {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
@@ -118,10 +125,10 @@ function ReposList() {
         <Loading />
       ) : (
         <List>
-          {q.data.map((r) => (
+          {byShownName(q.data).map((r) => (
             <li key={r.name} className="flex flex-col gap-1.5 px-3 py-2.5">
               <div className="min-w-0">
-                <Link to={`/repos/${r.name}`} className="code rounded text-md font-semibold hover:underline">{r.name}</Link>
+                <Link to={repoPath(r.name)} className="code rounded text-md font-semibold hover:underline">{repoLabel(r.name)}</Link>
                 <p className="text-sm text-ink/70">{counts(r)}</p>
               </div>
               <SwitchMarks s={r.switches} />
@@ -164,7 +171,7 @@ function RepoPage({ name }: { name: string }) {
   const flip = useRepoFlip();
   const r = q.data?.find((x) => x.name === name);
   return (
-    <RefPage title={<span className="code text-xl">{name}</span>} back={{ to: "/repos", label: t("Repos") }}>
+    <RefPage title={<span className="code text-xl">{repoLabel(name)}</span>} back={{ to: "/repos", label: t("Repos") }}>
       <ErrorLine error={flip.error ?? sw.error?.message ?? q.error?.message} />
       {q.data && !r ? (
         <p className="text-sm">{t("No such repo.")}</p>
@@ -194,5 +201,5 @@ function RepoPage({ name }: { name: string }) {
 }
 
 export function ReposView({ params }: ViewProps) {
-  return params.name ? <RepoPage name={params.name} /> : <ReposList />;
+  return params.owner && params.name ? <RepoPage name={repoOfSlug(params.owner, params.name)} /> : <ReposList />;
 }

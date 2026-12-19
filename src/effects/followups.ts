@@ -14,7 +14,7 @@ import { pipelineLogin } from "../github/pipeline-account.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { gateRepo } from "../github/guard.ts";
 import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
-import { knownOwner } from "../owners.ts";
+import { knownSlug } from "../owners.ts";
 import { classless, classTitle, classVariants, findingKey, followUpKey, followUpOf, issueBody, issueTitle, isNamedClass, listedPartText, locationOf, refusal, upstreamSource } from "./followup-template.ts";
 export { findingKey } from "./followup-template.ts";
 import { FINDING_CLASSES, severityOf, type FindingClass, type FollowUp, type Severity, type TaskResult } from "../task/contract.ts";
@@ -178,7 +178,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   // first line). A regression part's issue is `regression` as a post-merge one is: its automatic fix starts and the daily cap does not
   // hold it back (only one filed in the item's own repo: the fix targets that repo's issue number). Other classes are not, so no automatic fix starts for them.
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string, cls?: FindingClass): void => {
-    const from = repo ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
+    const from = repo ? upstreamSource(item.repo, item.number, knownSlug(item.repo)) : undefined;
     const f = followUpOf({ number: item.number, title, text: bodyText, file, line, login, ...(from && { from }), ...(cls && { cls }) });
     const t = f.title, body = f.body;
     if (f.refused) {

@@ -15,7 +15,7 @@ import { loadTask } from "../data/task/index.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { exec, fixupDir, Git, GitKilledError } from "../github/git.ts";
 import { Client } from "../mirror.ts";
-import { ownerOf } from "../owners.ts";
+import { ghNameOf, ownerOf } from "../owners.ts";
 import { t } from "../i18n/index.ts";
 import { readReviewTexts, type ReviewText } from "../merge/changes-requested.ts";
 import type { StandingReview } from "../item/contract.ts";
@@ -73,7 +73,7 @@ export const takeoverDeps: TakeoverDeps = {
     const base = (await loadItems(db, [task.item], "pr")).get(refKey(repo, task.item.number))?.base_ref
       ?? (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
     if (!base) throw new InfraError("github", `the base branch of ${repo}#${task.item.number} is not in the mirror yet`);
-    return await treeAt(new Git(exec, fixupDir(), repo), ownerOf(repo), repo, base, from, head);
+    return await treeAt(new Git(exec, fixupDir(), repo), ownerOf(repo), ghNameOf(repo), base, from, head);
   },
   session: (db, task, run, kind, deps) => runTask(db, task, run, kind, deps),
 };

@@ -6,7 +6,7 @@ import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import type { ItemKey, Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
 import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
-import { knownOwner } from "../owners.ts";
+import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
 import { fenceFor } from "../task/investigate.ts";
 
@@ -40,7 +40,7 @@ export type PartsShown = {
 function refusedPart(item: ItemKey, p: Pick<Part, "title" | "detail" | "file" | "line" | "placement" | "class">, login: string): boolean {
   const up = p.placement?.upstream;
   const elsewhere = up !== undefined && up !== item.repo && p.placement?.issueIn === "upstream"
-    ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
+    ? upstreamSource(item.repo, item.number, knownSlug(item.repo)) : undefined;
   const texts = up === undefined ? [{ named: false, from: undefined }]
     : [true, false].flatMap((named) => [undefined, elsewhere].map((from) => ({ named, from })));
   return texts.some(({ named, from }) => followUpOf({

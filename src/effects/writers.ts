@@ -35,7 +35,7 @@ import { NO_PERMISSION } from "../merge/ci-approval.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
-import { slugOf } from "../owners.ts";
+import { ghNameOf, slugOf } from "../owners.ts";
 import { envVar } from "../env.ts";
 import { readKeyFile, readTokenFile, type DiscordKeys } from "../discord/keys.ts";
 import type { ThreadRest } from "../discord/threads.ts";
@@ -488,7 +488,7 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
   const w = { db, login: ACTOR };
   const { repo, number } = e.item;
   if (e.assign) return { assigned: await claimForWork(w, g.item, q, repo, number, it.kind, me, { effect: row.id }, (line) => console.log(line), true) };
-  const info = await (it.kind === "pr" ? pullRequestInfo(q, ownerOf(repo), repo, number) : issueInfo(q, ownerOf(repo), repo, number));
+  const info = await (it.kind === "pr" ? pullRequestInfo(q, ownerOf(repo), ghNameOf(repo), number) : issueInfo(q, ownerOf(repo), ghNameOf(repo), number));
   return { unassigned: await releaseItem(w, g.item, q, repo, number, info, me, { effect: row.id }) };
 }
 

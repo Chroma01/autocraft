@@ -80,7 +80,12 @@ export type DiffFactsKey = { ref: RefKey; head: string };
 export type RepoCiSignals = { known: boolean; noCi: boolean };
 
 export type RepoRow = Selectable<DB["repos"]>;
-export type RepoMeta = { name: string; owner: string; visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
+/**
+ * A repo as GitHub answered for it: its current `owner` and `name`, and its id. `key` is the row a read by name asked about, when it
+ * was one (GitHub follows a rename or transfer and answers with the repo's current owner and name).
+ */
+export type RepoSeen = { key?: string; owner: string; name: string; github_id?: number | null };
+export type RepoMeta = RepoSeen & { visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
 export type SyncPlan = { repos: Map<string, RepoRow>; synced: Set<string>; broken: Set<string>; /** Every repo with a failure on record. */ failing: Set<string>; state: SyncState };
 
 /** The one `sync_state` row. */

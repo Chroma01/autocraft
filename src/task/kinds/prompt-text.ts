@@ -11,12 +11,13 @@ import { PR_DIFF_PATH } from "../workspace.ts";
 import type { DepPin } from "../../deps/reader.ts";
 import type { Upstream, UpstreamClones } from "../upstreams.ts";
 import { repinSteps } from "./repin-manifest.ts";
+import { shownRef, shownRepo } from "../../owners.ts";
 
 export const BODY_CAP = 8000;
 
 const json = (v: unknown): string => JSON.stringify(v, null, 1);
 const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\n[cut at ${n} characters]` : s);
-const ref = (i: SessionInput): string => `${i.task.item.repo}#${i.task.item.number}`;
+const ref = (i: SessionInput): string => shownRef(i.task.item.repo, i.task.item.number);
 export const listOf = (ns: readonly (number | string)[]): string => ns.length <= 1 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`;
 
 /**
@@ -72,7 +73,7 @@ const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detai
 export const DROPPED_LINE = 'When these instructions leave a part of this item out of the pull request (it is not to be made or checked for), give its number in "dropped": [n, ...] in your report, whatever the outcome. AutoCraft then drops that part, so no later fix-up makes it and no check asks for it. Name only parts the instructions leave out.';
 
 export function consumersLines(i: SessionInput): string[] {
-  return i.consumers?.length ? [CONSUMERS_TOOLS_NOTE, `Consumers of ${i.task.item.repo}: ${i.consumers.join(", ")}.`] : [];
+  return i.consumers?.length ? [CONSUMERS_TOOLS_NOTE, `Consumers of ${shownRepo(i.task.item.repo)}: ${i.consumers.join(", ")}.`] : [];
 }
 
 /** The sections every task message ends with: trusted instructions first, then the item's untrusted data. */

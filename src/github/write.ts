@@ -20,7 +20,7 @@ import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from ".
 import { byUs, commentMade, issueMade, reviewMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
 import { editedBody } from "./edited-body.ts";
-import { knownOwner, ownerOf, slugOf } from "../owners.ts";
+import { ghNameOf, ghRepo, knownOwner, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId, RepoDisabledError } from "../agents/call.ts";
@@ -93,15 +93,16 @@ const inAppLane = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Pro
  * Never falls back to the box account: a failure is a clear error.
  */
 async function appEnv(w: Writer, g: AnyGrant, scope?: TokenScope): Promise<Record<string, string>> {
-  // A filing grant names its owner: a filing-only repo has no `repos` row.
-  const owner = g.scope === "filing" ? g.owner : ownerOf(g.repo);
+  // A filing grant names its owner and GitHub name: a filing-only repo has no `repos` row.
+  const { owner, name } = g.scope === "filing" ? { owner: g.owner, name: g.repo } : ghRepo(g.repo);
+  const named = scope?.also && g.scope !== "filing" ? { ...scope, also: scope.also.map((r) => ghNameOf(r)) } : scope;
   try {
-    return appChildEnv(await (w.mint ?? installationToken)(owner, g.repo, scope));
+    return appChildEnv(await (w.mint ?? installationToken)(owner, name, named));
   } catch (e) {
     const fix = "install it on the repository or set the repository's identity back to legacy";
     if (e instanceof AppNotInstalledError) throw markUnsent(new AppNoAccessError(`app identity: the GitHub App is not installed on ${owner}; ${fix}`));
-    if (e instanceof RepoNotInInstallationError) throw markUnsent(new AppNoAccessError(`app identity: ${owner}/${g.repo} is not in the GitHub App's installation; ${fix}`));
-    throw markUnsent(new Error(`app identity: no installation token for ${owner}/${g.repo}: ${oneLine(String((e as Error).message ?? e))}`));
+    if (e instanceof RepoNotInInstallationError) throw markUnsent(new AppNoAccessError(`app identity: ${owner}/${name} is not in the GitHub App's installation; ${fix}`));
+    throw markUnsent(new Error(`app identity: no installation token for ${owner}/${name}: ${oneLine(String((e as Error).message ?? e))}`));
   }
 }
 
@@ -1384,11 +1385,11 @@ export async function createBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o:
   let r: ExecResult;
   let found: string | undefined;
   try {
-    r = await recorded(w, idOf(w, g), "discord-issue-bot", o.repo, {}, () => asBot(w, g, exec, ["issue", "create", "--repo", `${g.owner}/${g.repo}`, "--title", title, "--body-file", "-"], body),
+    r = await recorded(w, idOf(w, g), "discord-issue-bot", o.repo, {}, () => asBot(w, g, exec, ["issue", "create", "--repo", `${g.owner}/${g.ghName}`, "--title", title, "--body-file", "-"], body),
       (x) => { const m = x.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/); return m ? { url: m[0], number: Number(m[1]) } : {}; },
       (x) => (x.code === 0 && /https:\/\/github\.com\/\S+\/issues\/\d+/.test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
       { key: onceKey(o.repo, title, body), replay: ghReplay, find: async (since, taken) => {
-        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
+        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: g.ghName, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
         if (made) found = since;
         return made;
       } }, g.owner);
@@ -1406,7 +1407,7 @@ export async function labelBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o: 
   try {
     covers(g, o.repo);
     const r = await recorded(w, idOf(w, g), "discord-issue-label", refOf(o.repo, o.number), { label: o.label },
-      () => asBot(w, g, exec, ["issue", "edit", String(o.number), "--repo", `${g.owner}/${g.repo}`, "--add-label", o.label]), undefined, (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`), undefined, g.owner);
+      () => asBot(w, g, exec, ["issue", "edit", String(o.number), "--repo", `${g.owner}/${g.ghName}`, "--add-label", o.label]), undefined, (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`), undefined, g.owner);
     return r.code === 0;
   } catch {
     return false;

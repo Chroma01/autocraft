@@ -504,7 +504,7 @@ test("a task cancelled just before a turn queues its call gets no call: the queu
   try {
     const db = await t.open({ app: true });
     await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
-    await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: item.repo, owner: "home-org", visibility: "public" });
     const now = new Date().toISOString();
     await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD1, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
@@ -537,7 +537,7 @@ test("a task cancelled between a pass turn's stop check and its queue gets its c
   try {
     const db = await t.open({ app: true });
     await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
-    await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: item.repo, owner: "home-org", visibility: "public" });
     const now = new Date().toISOString();
     await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD1, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
