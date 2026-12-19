@@ -105,7 +105,8 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
     if (db.dialect !== "postgres") return await q.run(set(q.k.updateTable("main.tasks")));
     const lock = q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "t.repo").onRef("st.number", "=", "t.number"))
       .select("st.repo").where("t.id", "=", taskId).forKeyShare("st");
-    await q.run(set(q.k.with("l", () => lock).updateTable("main.tasks")).where(sql<boolean>`exists (select 1 from l)`));
+    // The count runs the locking CTE in full and is always true, so a task whose item has no item_state row is still bound.
+    await q.run(set(q.k.with("l", () => lock).updateTable("main.tasks")).where(sql<boolean>`(select count(*) from l) >= 0`));
   }));
 }
 
