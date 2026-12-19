@@ -1381,7 +1381,7 @@ function linkNext(f: PrFacts): Next | null {
     return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: first.item, why: "upstream-pr", ...hidden } }, [], `${ref} is open: ${how}`);
   }
   // A pin on a commit is left to the default-branch rules below: a merge commit brings it onto the default branch, and the
-  // landing-queue car repins once for all its members; a squash or rebase merge leaves it off, and it is repinned there.
+  // merge-train car repins once for all its members; a squash or rebase merge leaves it off, and it is repinned there.
   const repin = links.find((l) => l.state === "merged" && l.source === "manifest" && l.atHead && !l.repinRan && !(l.pin !== null && /^[0-9a-f]{40}$/.test(l.pin)));
   if (repin) {
     const spec: TaskSpec = {
@@ -1582,7 +1582,7 @@ function resolutionHolds(f: PrFacts): boolean {
 function ownSideConflict(f: PrFacts, onto: string | null): Next {
   const t = f.tries.conflict;
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
-  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the landing queue: it is resolved onto it`
+  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
   return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto } : {}) }, why);
 }
@@ -1885,18 +1885,18 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
 }
 
 /**
- * How repin-failed refusals stored before the rename to "landing queue" open (src/merge/train/repin.ts REPIN_ASK now says
- * "the landing queue could not repin"); the question reads them with the new name. The rule itself comes from the refusal's `repin`.
+ * How repin-failed refusals stored while the page was named "Landing queue" open (src/merge/train/repin.ts REPIN_ASK says
+ * "the merge train could not repin"); the question reads them with that name. The rule itself comes from the refusal's `repin`.
  */
-const REPIN_ASK_BEFORE = /^the merge train could not repin\b/;
+const REPIN_ASK_BEFORE = /^the landing queue could not repin\b/;
 
 /** The phrase where the train puts it, right after the upstreams: the reason goes on to quote the build log, which may hold it too. */
 const MANY_TARGETS = new RegExp(`^[^:]* for its car: the lockfile rebuild of [^:;]+ ${REPIN_MANY_TARGETS}: `);
 
 function humanRuleText(rule: CannotRule, stored: string | undefined): string {
-  const reason = rule === "repin-failed" ? stored?.replace(REPIN_ASK_BEFORE, "the landing queue could not repin") : stored;
+  const reason = rule === "repin-failed" ? stored?.replace(REPIN_ASK_BEFORE, "the merge train could not repin") : stored;
   if (rule === "repin-failed") {
-    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The landing queue could not repin this PR's dependency pins with the rest of its car";
+    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The merge train could not repin this PR's dependency pins with the rest of its car";
     if (reason && MANY_TARGETS.test(reason)) {
       return `${what}. The lockfile rebuild of this upstream fails the same way for more than one target commit, not only for this PR's, so the PR left its car. The fix is the lock command or its environment, not this PR or the other PRs that move the pin; once that is fixed, a yes tries again.`;
     }

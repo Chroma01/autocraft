@@ -208,25 +208,25 @@ export function waitLine(wait: Wait, locale?: string): string {
 
 /** A PR in the merge queue: what the close rule waits for before a car takes it (CiWait `close`), when the train told it. */
 function queueSaid(close: QueueWait | undefined): Draft {
-  const head = t("Waiting in the landing queue for the next car");
-  if (!close) return said(t("Waiting in the landing queue for the next car; ends when a car takes it."), head);
+  const head = t("Waiting in the merge train for the next car");
+  if (!close) return said(t("Waiting in the merge train for the next car; ends when a car takes it."), head);
   if (close.kind === "unreadable") {
     const line = close.until
-      ? t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) })
-      : t("Waiting in the landing queue: cars are built without it because {why}; a new head or a new AutoCraft release ends it.", { why: close.why });
-    return said(line, t("Waiting in the landing queue: its head could not be read"));
+      ? t("Waiting in the merge train: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) })
+      : t("Waiting in the merge train: cars are built without it because {why}; a new head or a new AutoCraft release ends it.", { why: close.why });
+    return said(line, t("Waiting in the merge train: its head could not be read"));
   }
   if (close.kind === "resolution") {
-    return said(t("Waiting in the landing queue: its changes conflict with #{n}'s, whose conflict resolution comes first; ends when that resolution is in a car or its task ended, and its own is asked.", { n: close.behind }), t("Waiting in the landing queue for #{n}'s conflict resolution", { n: close.behind }));
+    return said(t("Waiting in the merge train: its changes conflict with #{n}'s, whose conflict resolution comes first; ends when that resolution is in a car or its task ended, and its own is asked.", { n: close.behind }), t("Waiting in the merge train for #{n}'s conflict resolution", { n: close.behind }));
   }
-  if (close.kind === "next-pass") return said(t("Waiting in the landing queue for the next car; the next merge pass closes one; ends when a car takes it."), head);
+  if (close.kind === "next-pass") return said(t("Waiting in the merge train for the next car; the next merge pass closes one; ends when a car takes it."), head);
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
     : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved")
     : close.kind === "publish" ? t("cars to publish again: a new AutoCraft release, a move of the default branch or a newly queued PR") : t("a running car to finish");
   return close.until
-    ? said(t("Waiting in the landing queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
-    : said(t("Waiting in the landing queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
+    ? said(t("Waiting in the merge train for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
+    : said(t("Waiting in the merge train for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
 }
 
 /** A wait's sentence; publicly a case shows its own words only when it opts in, else its kind's generic form (WAIT_PUBLIC). */
@@ -526,7 +526,7 @@ function waitDraft(wait: Wait): Draft {
 function cannotWhy(rule: string | null): string {
   switch (rule) {
     case "human-review": return t("A person must review this on GitHub");
-    case "repin-failed": return t("The landing queue could not repin its dependency");
+    case "repin-failed": return t("The merge train could not repin its dependency");
     case "protected-file": return t("The fix needs a protected file only a person can change");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
