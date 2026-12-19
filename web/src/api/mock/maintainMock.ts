@@ -9,6 +9,8 @@ const REPOS: Omit<MaintainRepo, "on" | "switches" | "trips">[] = [
   { name: "wordcraft", canRun: false, open: 41, started: 0, waiting: 0, mergedWeek: 6 },
   { name: "deckcraft", canRun: false, open: 32, started: 1, waiting: 0, mergedWeek: 3 },
   { name: "craft-anything", canRun: false, open: 12, started: 0, waiting: 0, mergedWeek: 1 },
+  { name: "example-org+craft-libs", canRun: false, open: 3, started: 0, waiting: 0, mergedWeek: 0 },
+  { name: "craft-libs", canRun: false, open: 9, started: 0, waiting: 0, mergedWeek: 2 },
   { name: "font-preview-service", canRun: false, open: 7, started: 0, waiting: 0, mergedWeek: 0 },
 ];
 

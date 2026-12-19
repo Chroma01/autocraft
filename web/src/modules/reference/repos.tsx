@@ -121,6 +121,12 @@ function Paused({ r, refetch }: { r: MaintainRepo; refetch: () => void }) {
   );
 }
 
+/** The repos as the list shows them: the home owner's by name first (their label has no owner), then the others by owner/name. */
+function byShownName<T extends { name: string }>(repos: readonly T[]): T[] {
+  const rank = (r: T): [number, string] => { const label = repoLabel(r.name); return [label.includes("/") ? 1 : 0, label.toLowerCase()]; };
+  return repos.map((r) => ({ r, k: rank(r) })).sort((a, b) => a.k[0] - b.k[0] || (a.k[1] < b.k[1] ? -1 : a.k[1] > b.k[1] ? 1 : 0)).map((x) => x.r);
+}
+
 function ReposList() {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
@@ -132,7 +138,7 @@ function ReposList() {
         <Loading />
       ) : (
         <List>
-          {q.data.map((r) => (
+          {byShownName(q.data).map((r) => (
             <li key={r.name} className="flex flex-col gap-1.5 px-3 py-2.5">
               <div className="min-w-0">
                 <Link to={repoPath(r.name)} className="code rounded text-md font-semibold hover:underline">{repoLabel(r.name)}</Link>
