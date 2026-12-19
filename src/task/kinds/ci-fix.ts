@@ -20,11 +20,11 @@
 // PR's branch. Every car fix is reviewed by a model in front of the push check (src/task/review/resolution.ts), as it rides into the
 // default branch inside the PR's merge.
 import type { Db } from "../../db/index.ts";
-import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
+import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindContext, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { loadBatches } from "../../data/merge/index.ts";
+import { loadBatches, loadEjectionsAt } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
+import { carTriagesDone, pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
 import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
@@ -47,7 +47,30 @@ export const ciFixKind: KindModule = {
   scopeSentence: () => SCOPE_SENTENCES["ci-fix"]!,
   end: (task, report) => pushingEnd(report, task.item.repo, {}, report.notThePrs === true && !onRedMain(task) ? { notThePrs: true } : {}),
   run: (db, task, run, deps) => runCiFix(db, task, run, { session: deps.session, gate: deps.gate }),
+  context: ejectionContext,
 };
+
+/** How far before an ejection the car triage that named the PR may have ended (the train acts on a verdict for a day). */
+const TRIAGE_LOOKBACK_MS = 24 * 3600_000;
+
+/**
+ * The evidence of the ejection a CI fix of a car the PR was ejected from works on (KindContext.ejection): the ejection at the
+ * task's head from that car, and the car triage that named the PR when a triage made it. None for any other CI fix, or once the
+ * ejection is gone (found wrong, or the head is not the one ejected).
+ */
+async function ejectionContext(db: Db, task: Task): Promise<KindContext> {
+  const none: KindContext = { text: null, files: [] };
+  const batch = task.trigger.failedBatch;
+  if (!batch || task.trigger.carFix || !task.headAtStart) return none;
+  const key = { repo: task.item.repo, number: task.item.number, head: task.headAtStart };
+  const e = (await loadEjectionsAt(db, [key])).get(`${key.repo}#${key.number}@${key.head}`);
+  if (!e || e.car !== batch.id) return none;
+  // The newest triage that ended before the ejection and named the PR.
+  const triages = e.source === "triage" ? await carTriagesDone(db, key.repo, new Date(Date.parse(e.at) - TRIAGE_LOOKBACK_MS).toISOString()) : [];
+  const said = triages.map((t) => (t.endedAt !== null && t.endedAt <= e.at ? t.result?.carTriage : undefined))
+    .filter((c): c is CarTriage => c?.verdict === "culprits" && c.culprits.includes(key.number)).pop() ?? null;
+  return { ...none, ejection: { source: e.source, reason: e.reason, held: e.outcome === "held", triage: said ? { why: said.why, ran: said.ran } : null } };
+}
 
 /**
  * What the failing CI runs at a PR head tested: `merge` when one of them is a pull_request run (it tests the head merged with
