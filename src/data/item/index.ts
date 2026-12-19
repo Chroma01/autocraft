@@ -236,7 +236,7 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
 
 /**
  * What lockItemRowApplied read with the row. `applied`: the keys of `eventKeys` applied to the item (eventApplied). With `live`,
- * also what decides whether facts read before the lock still hold: the item's live tasks as `<id>:<state>` in id order, and its
+ * also what decides whether facts read before the lock still hold: the item's live tasks (liveSignature), and its
  * open question's id (null: none).
  */
 export type LockedRow = { row: ItemRow | null; applied: ReadonlySet<string>; live?: string; question?: number | null };
@@ -254,7 +254,7 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
     .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
       .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
     .$if(o.live === true, (b) => b
-      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state", "t.session_id"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
         .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question")))
@@ -264,7 +264,7 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
   const applied = new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key));
   return {
     row: itemRowOf(r), applied,
-    ...(o.live ? { live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
+    ...(o.live ? { live: liveSignature(kx.parseJsonRows<LiveRow>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
   };
 }
 
@@ -283,7 +283,7 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
     const sel = q.k.selectFrom("item_state as st").select(STATE_COLS.map((c) => `st.${c}` as const))
       .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
         .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
-      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state", "t.session_id"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
         .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question"))
@@ -302,7 +302,7 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
       const own = wanted.get(id) ?? new Set<string>();
       out.set(id, {
         row, applied: new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key).filter((k) => own.has(k))),
-        live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live)), question: r.question === null ? null : Number(r.question),
+        live: liveSignature(kx.parseJsonRows<LiveRow>(r.live)), question: r.question === null ? null : Number(r.question),
       });
     }
   }
@@ -331,7 +331,7 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
     .select(["st.repo", "st.number"]).orderBy("st.repo").orderBy("st.number").forUpdate("st"));
   const held = k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
     .select(["st.repo", "st.number"]).whereRef("st.version", "=", "v.ver")
-    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), ",", "t.id").as("s"))
+    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat(kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), kx.literal(":")), eb.fn.coalesce(eb.cast("t.session_id", "text"), eb.val(""))), ",", "t.id").as("s"))
       .whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number").where(kx.literalIn("t.state", ["queued", "running"])), eb.val("")), "=", eb.ref("v.live")))
     .where((eb: any) => eb(eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
       .where("qn.state", "=", "open").orderBy("qn.id").limit(1), "is not distinct from", eb.ref("v.qid")))
@@ -341,9 +341,16 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
   await q.defer(k.with("g", () => held).selectNoFrom([kx.deferredCheck("g", rows.length, "round guard")]));
 }
 
-/** Live tasks as LockedRow.live gives them: `<id>:<state>` in id order. */
-export const liveSignature = (tasks: readonly { id: number | string; state: string }[]): string =>
-  tasks.map((t) => ({ id: Number(t.id), state: t.state })).sort((a, b) => a.id - b.id).map((t) => `${t.id}:${t.state}`).join(",");
+/** A live task as the lock's statement reads it for LockedRow.live. */
+type LiveRow = { id: number | string; state: string; session_id: number | string | null };
+
+/**
+ * Live tasks as LockedRow.live gives them: `<id>:<state>:<session id or empty>` in id order. The session is in it because a
+ * task's session is bound outside the item's lock (bindTaskSession): facts read before the lock hold only while it is unchanged.
+ */
+export const liveSignature = (tasks: readonly (LiveRow | { id: number; state: string; sessionId: number | null })[]): string =>
+  tasks.map((t) => ({ id: Number(t.id), state: t.state, session: "sessionId" in t ? t.sessionId : t.session_id })).sort((a, b) => a.id - b.id)
+    .map((t) => `${t.id}:${t.state}:${t.session === null ? "" : Number(t.session)}`).join(",");
 
 /** Creates the row of an item the mirror sees for the first time (state idle); an existing row is left as it is. */
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {

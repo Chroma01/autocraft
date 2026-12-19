@@ -91,10 +91,22 @@ export async function liveSessions(db: Db): Promise<ItemSession[]> {
 export const liveSessionsQuery = (db: Db) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions")).where("state", "=", "live").orderBy("id");
 export const sessionRowsOf = (rows: readonly Record<string, unknown>[]): ItemSession[] => rows.map(sessionOf);
 
-/** Records the session a task runs in (tasks.session_id). 1 statement. */
+/**
+ * Records the session a task runs in (tasks.session_id). The task's row is among its item's facts, so on Postgres the write first
+ * takes the item's row lock shared and waits for a reducer step that holds it (lockItemRow): the step's facts, read under that
+ * lock and followed in memory after its own writes (src/item/apply-plan.ts), stay what the item holds until the step commits.
+ * 2 statements on Postgres, 1 on SQLite, whose writes run one at a time.
+ */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
   const q = queryDb(db);
-  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId))));
+  const pg = db.dialect === "postgres";
+  await retryRows(db, () => atomically(db, pg ? 2 : 1, async () => {
+    if (pg) {
+      await q.all(q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "t.repo").onRef("st.number", "=", "t.number"))
+        .select("st.repo").where("t.id", "=", taskId).forKeyShare("st"));
+    }
+    await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId));
+  }));
 }
 
 /**
