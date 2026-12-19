@@ -316,7 +316,7 @@ export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "c
 /** `until` only for a limit, and always there (design I7): a switch or breaker pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "disabled"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
@@ -1003,10 +1003,13 @@ export type PodFacts = {
   readyAt?: string;
 };
 
-/** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
+/**
+ * A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). `disabled`:
+ * the repo's AutoCraft Enabled switch is off (ref `switch:<repo>`), which no person's request passes.
+ */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker" | "disabled"; step?: string; until?: never };
 
 /**
  * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether

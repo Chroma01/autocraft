@@ -3,6 +3,7 @@ import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
+import { TRAIN_NAME } from "../../../../src/core/scope.ts";
 import { COMMANDS, CONTROLS, ENTRY_LABEL, HELP_COMMANDS, WEIGHT_HELP, type HelpCommand } from "../../../../src/commands/vocab.ts";
 import type { Entry } from "../../../../src/commands/parsed.ts";
 import type { QuestionKind } from "../../../../src/item/contract.ts";
@@ -331,7 +332,7 @@ function After() {
           <li>{t("AutoCraft makes every fix the merge needs: the review's blocking findings, red CI with new failures, and conflicts. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge too. Other findings go to follow-up issues and never hold the merge.")}</li>
           <li>{t("The merge queue lands pull requests in cars: each car stacks the waiting pull requests on the default branch or on the car before it, and CI runs once for the car. A car lands only when CI passed on that exact commit, and every pull request keeps its own commits. Cars are named by their place in landing order, with their integration pull request: car 1 (#130) lands first.")}</li>
           <li>{t("A red default branch stops no merge: a pull request merges when its CI adds no failing test of its own.")}</li>
-          <li>{t("With a repo's Merge train switch off, nothing lands there and merge commands are refused. Approvals stay, and queued pull requests land once it is on again.")}</li>
+          <li>{t("With a repo's {train} switch off, nothing lands there and merge commands are refused. Approvals stay, and queued pull requests land once it is on again.", { train: TRAIN_NAME })}</li>
           <li>{t("With a repo's AutoCraft Enabled switch off, AutoCraft starts nothing there, writes nothing to GitHub and refuses commands; on GitHub they get no reply and do not run later.")}</li>
           <li>{t("The approval stays through AutoCraft's own fixes and through a hold. It ends with backlog or close, and when the approver loses write access.")}</li>
           <li>{t("An approved item comes back only where AutoCraft cannot get to the merge:")}</li>

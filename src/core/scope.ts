@@ -31,6 +31,9 @@ export function repoInScope(r: RepoScope | undefined, what: ScopeFor): boolean {
 export const taskInScope = (r: Pick<RepoScope, "on"> | undefined, refs: readonly string[], started: ReadonlySet<string>): boolean =>
   !!r?.on || (refs.length > 0 && refs.every((ref) => started.has(ref)));
 
+/** Why AutoCraft does nothing in a repo whose AutoCraft Enabled switch is off, as a person reads it. */
+export const repoDisabledText = (repo: string): string => `AutoCraft is off for ${repo}`;
+
 /** Why AutoCraft does no automatic work in a repo whose switch is off, as a person reads it. */
 export const repoOffText = (repo: string): string => `Automatic work is off for ${repo}`;
 
@@ -46,7 +49,9 @@ export const repoOffText = (repo: string): string => `Automatic work is off for 
  * `mainfix` (Fix red main) is an approval of its own, independent of them. What people start, approve or command runs with all off.
  */
 export type SwitchName = "enabled" | "train" | "review" | "fix" | "merge" | "mainfix";
-export const SWITCH_NAMES: readonly SwitchName[] = ["enabled", "train", "review", "fix", "merge", "mainfix"];
+export const SWITCH_NAMES: readonly SwitchName[] = ["enabled", "review", "fix", "merge", "train", "mainfix"];
+/** The name people see for the `train` switch, in every surface's text. */
+export const TRAIN_NAME = "Merge train";
 /** The switches of automatic work. */
 export type AutoSwitch = "review" | "fix" | "merge";
 export const AUTO_SWITCHES: readonly AutoSwitch[] = ["review", "fix", "merge"];

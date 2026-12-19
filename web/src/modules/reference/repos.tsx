@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { CheckIcon, XIcon } from "@phosphor-icons/react";
 import { t, tk } from "../../../../src/i18n/index.ts";
+import { TRAIN_NAME } from "../../../../src/core/scope.ts";
 import { useApi, useQuery } from "../../api/client";
 import type { MaintainRepo, RepoSwitch, SwitchName, TrackedRepo } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
@@ -25,10 +26,10 @@ const counts = (r: MaintainRepo) => t("{open} open · {started} started · {wait
 
 const SWITCHES: { name: SwitchName; title: string; text: string }[] = [
   { name: "enabled", title: tk("AutoCraft Enabled"), text: tk("Off: AutoCraft starts nothing and writes nothing to GitHub in this repo, and refuses commands. It keeps reading the repo.") },
-  { name: "train", title: tk("Merge train"), text: tk("Off: nothing lands in this repo and merge commands are refused. Approved and queued pull requests wait until it is on.") },
   { name: "review", title: tk("Review"), text: tk("Triages new issues and reviews pull requests nobody started. Off: AutoCraft does nothing on its own in this repo.") },
   { name: "fix", title: tk("Fix"), text: tk("Pushes fix-ups for its findings, CI fixes and conflict updates on items it works on its own. Off: findings are posted as suggestions only.") },
   { name: "merge", title: tk("Merge"), text: tk("Takes eligible pull requests to the merge queue without a merge command.") },
+  { name: "train", title: TRAIN_NAME, text: tk("Off: nothing lands in this repo and merge commands are refused. Approved and queued pull requests wait until it is on.") },
   { name: "mainfix", title: tk("Fix red main"), text: tk("Reruns flaky failed jobs on a red default branch, pushes a fix pull request and opens an issue for an infrastructure failure.") },
 ];
 
@@ -61,9 +62,9 @@ function Switches({ s, flip }: { s: RepoSwitch; flip: ReturnType<typeof useRepoF
   );
 }
 
-/** The repos list's compact state of each switch: AutoCraft Enabled or Merge train off is a warning; the rest show as off while AutoCraft is off. */
+/** The repos list's compact state of each switch: AutoCraft Enabled off is a warning, and the rest show as off while it is off. */
 function SwitchMarks({ s }: { s: Record<SwitchName, boolean> }) {
-  const tone = (name: SwitchName) => (s[name] ? (name === "enabled" || s.enabled ? "ok" : "neutral") : name === "enabled" || name === "train" ? "warn" : "neutral");
+  const tone = (name: SwitchName) => (s[name] ? (name === "enabled" || s.enabled ? "ok" : "neutral") : name === "enabled" ? "warn" : "neutral");
   return (
     <ul aria-label={t("Switches")} className="flex flex-wrap gap-1.5">
       {SWITCHES.map(({ name, title }) => (

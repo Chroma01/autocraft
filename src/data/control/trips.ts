@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
+import { TRAIN_NAME } from "../../core/scope.ts";
 import type { TripRow } from "./types.ts";
 
 /** A refused resume; `status` is the HTTP status the dashboard answers with. */
@@ -200,7 +201,7 @@ export async function trainBreak(db: Db, repo: string): Promise<TripRow | undefi
 export function trainOffText(repo: string, t: Pick<TripRow, "evidence" | "reason"> & { expiresAt?: string | null }): string {
   const until = t.expiresAt ? `, until ${t.expiresAt.slice(0, 16).replace("T", " ")} UTC` : "";
   const reason = t.reason && t.reason !== TRAIN_OFF_REASON ? `: ${t.reason}` : "";
-  return `Merge train off for ${repo} by ${pulledBy(t) ?? "AutoCraft"}${until}${reason}`;
+  return `${TRAIN_NAME} off for ${repo} by ${pulledBy(t) ?? "AutoCraft"}${until}${reason}`;
 }
 
 /** The reason a break pulled with the Merge train switch carries. */
@@ -213,5 +214,5 @@ export const mergeBreakerRepo = (key: string): string | null => (key.startsWith(
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
   const repo = mergeBreakerRepo(key);
   if (repo === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
-  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`The merge train is already on for ${repo}`);
+  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${TRAIN_NAME} is already on for ${repo}`);
 }

@@ -13,8 +13,8 @@ import { resolveKeys, type KeySource } from "../keys.ts";
 import { gatesOf, GATES_OFF, repoInScope, type RepoGates, type SwitchName } from "../../core/scope.ts";
 import { repoScopeCols, repoScopeOf } from "./scope.ts";
 import { MAINFIX_APPROVAL_STEP, setMainFixApproval } from "./mainfix-approval.ts";
-import { SETTINGS } from "./settings.ts";
-import { loadTrackedRepos, RepoSwitchError, setRepoSwitches } from "./repos.ts";
+import { SETTINGS, snapshotTrackedRepos } from "./settings.ts";
+import { RepoSwitchError, setRepoSwitches } from "./repos.ts";
 import { loadTrips, mergeBreakerKey, pullBreak, pulledBy, resumeStage, TRAIN_OFF_REASON, TripError, tripsOf, tripsQuery } from "./trips.ts";
 import type { RepoGuard, RepoSwitchRow, SwitchedOn, SwitchState, TrackedRepo, TripRow } from "./types.ts";
 
@@ -54,12 +54,12 @@ export async function loadRepoSwitches(db: Db, repos: RepoKeys | "all"): Promise
 }
 
 /**
- * The Merge train switch of a repo's merge breaker row: off while it is active, with who pulled it (null for a trip AutoCraft made)
- * and when; on after a resume, with who resumed it. `note`: the break's reason.
+ * The Merge train switch of a repo's merge breaker row: off while it is active, with who switched it off (AutoCraft for a trip it
+ * made, with its reason as the `note`) and when; on after a resume, with who switched it on.
  */
 function trainState(t: TripRow | undefined): SwitchState {
   if (!t) return { on: true, by: null, at: null };
-  if (t.active) return { on: false, by: pulledBy(t), at: t.trippedAt, note: t.reason };
+  if (t.active) return { on: false, by: pulledBy(t) ?? "AutoCraft", at: t.trippedAt, ...(t.reason !== TRAIN_OFF_REASON ? { note: t.reason } : {}) };
   return { on: true, by: t.clearedBy, at: t.clearedAt };
 }
 
@@ -102,9 +102,10 @@ export async function onRepos(db: Db, repos: readonly string[] | "all"): Promise
   return new Set([...await loadRepoSwitches(db, repos === "all" ? repos : [...repos])].filter(([, s]) => s.on).map(([name]) => name));
 }
 
-/** The tracked repos of `repos` whose AutoCraft Enabled switch is off (served from the held tracked-repo reading). */
+/** The tracked repos of `repos` whose AutoCraft Enabled switch is off, read once per settings snapshot (snapshotTrackedRepos). */
 export async function disabledRepos(db: Db, repos?: readonly string[]): Promise<Set<string>> {
-  return new Set([...(await loadTrackedRepos(db, repos ? [...repos] : undefined)).values()].filter((r) => !r.enabled).map((r) => r.name));
+  const want = repos && new Set(repos);
+  return new Set([...(await snapshotTrackedRepos(db)).values()].filter((r) => !r.enabled && (!want || want.has(r.name))).map((r) => r.name));
 }
 
 /** Whether the tracked repo's AutoCraft Enabled switch is off (false for an untracked repo). */

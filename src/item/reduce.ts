@@ -2785,7 +2785,7 @@ function mergePauseOf(n: Next): boolean {
   const w = n.wait;
   if (w.kind === "paused") {
     const d = w.detail;
-    return (d.by === "switch" || d.by === "breaker" || d.by === "limit") && d.step === "merge";
+    return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";
   }
   return w.kind === "github" && w.detail.what === "deps";
 }

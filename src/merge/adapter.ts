@@ -2,7 +2,8 @@
 // ready items; the train reports what it did as events, which the reducer applies. Nothing in src/merge reads the core's state any
 // other way.
 import type { Db } from "../db/index.ts";
-import { setting, SETTINGS, trainBreak, trainOffText } from "../data/control/index.ts";
+import { setting, SETTINGS, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
+import { repoDisabledText } from "../core/scope.ts";
 import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
@@ -102,6 +103,8 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
   // Merge train off: no car starts, nothing lands; the queue and its cars stay as they are until it is switched on (breakersChanged wakes the lane).
   const off = await trainBreak(db, repo);
   if (off) { log(`merge ${repo}: ${trainOffText(repo, off)}; its queue waits`); return { events: [], batches: [] }; }
+  // AutoCraft off for the repo: the same, until it is switched on (switchesChanged wakes the lane).
+  if ((await snapshotTrackedRepos(db)).get(repo)?.enabled === false) { log(`merge ${repo}: ${repoDisabledText(repo)}; its queue waits`); return { events: [], batches: [] }; }
   const held = !!deps.held;
   const events: MergeEvent[] = [];
   const apply: ApplyMergeEvent = deps.apply ?? (async (e) => { events.push(e); });

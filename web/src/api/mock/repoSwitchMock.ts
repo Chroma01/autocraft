@@ -16,7 +16,7 @@ const START: Record<string, SwitchName[]> = {
 
 /** Who switched a switch off, with its reason, for the repos that start with it off. */
 const OFF: Record<string, Partial<Record<SwitchName, { by: string; note?: string }>>> = {
-  designcraft: { train: { by: "ochre-fox", note: "Merges paused while the release branch is cut." } },
+  designcraft: { train: { by: "AutoCraft", note: "A post-merge review found a regression." } },
   wordcraft: { enabled: { by: "ochre-fox" }, train: { by: "ochre-fox" } },
 };
 
@@ -79,7 +79,7 @@ export function createRepoSwitchMock(me: User, changed: () => void): Pick<Api, "
         if (on && (name === "fix" || name === "merge") && !e.review.on) throw new Error(`Review is off on ${repo}; switch it on first.`);
         const at = new Date().toISOString();
         const flip = (n: SwitchName, v: boolean) => {
-          if (e[n].on !== v) e[n] = { on: v, by: me.login, at, ...(n === "train" && !v ? { note: "Merge train switched off" } : {}) };
+          if (e[n].on !== v) e[n] = { on: v, by: me.login, at };
         };
         flip(name, on);
         if (name === "review" && !on) for (const n of ["fix", "merge"] as const) flip(n, false);

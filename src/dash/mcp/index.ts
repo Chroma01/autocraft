@@ -52,7 +52,7 @@ import { availableEntries as listed } from "../../skills/registry.ts";
 import { runnableSkillNames } from "../../commands/skill.ts";
 import { loadQuiet } from "../../data/security/index.ts";
 import { loadRepoSwitches } from "../../data/control/index.ts";
-import { SWITCH_NAMES, type SwitchName } from "../../core/scope.ts";
+import { SWITCH_NAMES, TRAIN_NAME, type SwitchName } from "../../core/scope.ts";
 import { loadTrips, pulledBy, readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { getItemV2, myItemsV2, runSkillV2, sendCommandV2, skillsV2 } from "./v2.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
@@ -2061,7 +2061,7 @@ async function resumeBreaker(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { breaker: "id" }, ["breaker"]);
   await pipelineApi.resumeTrip(env.db, reqOf(await env.user(true), { method: "POST", params: { stage: a.breaker as string } }));
   const b = a.breaker as string;
-  return { text: b.startsWith("merge:") ? `Merge train on for ${b.slice("merge:".length)}.` : `Resumed ${b}.` };
+  return { text: b.startsWith("merge:") ? `${TRAIN_NAME} on for ${b.slice("merge:".length)}.` : `Resumed ${b}.` };
 }
 
 // ---- connector tokens ------------------------------------------------------------------

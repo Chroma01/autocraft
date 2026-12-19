@@ -10,6 +10,7 @@ import { jobItem } from "../runner/job-items.ts";
 import { referenceDir } from "../reference.ts";
 import { defaultSemanticDeps, type SemanticDeps } from "../reference-lint.ts";
 import { poolRoom, takersFirst } from "../agents/call.ts";
+import { disabledRepos } from "../data/control/index.ts";
 import { runModelStep } from "../agents/step.ts";
 import { COMPARE_ISSUES, COMPARE_PRS } from "../agents/steps.ts";
 import { add, askClaude, pool, type Usage } from "../classify/run.ts";
@@ -272,8 +273,9 @@ export async function runDupeCompare(db: Db, params: CompareParams = {}, log: (l
   if (params.limit !== undefined && !(Number.isInteger(params.limit) && params.limit >= 0)) throw new Error("limit must be a whole number ≥ 0");
   const d = deps ?? defaultCompareDeps(db);
   const s: CompareSummary = { due: 0, compared: 0, byRule: 0, closedWins: 0, single: 0, dropped: 0, dryRun: !!params.dryRun };
-  const state = await loadDupeState(db, { repo: params.repo });
-  const sets = dueSets(state, d.now().getTime()).sets;
+  const [state, off] = await db.together(() => Promise.all([loadDupeState(db, { repo: params.repo }), disabledRepos(db)]));
+  // No model compares the sets of a repo whose AutoCraft Enabled switch is off.
+  const sets = dueSets(state, d.now().getTime()).sets.filter((x) => !off.has(x.repo));
   s.due = sets.length;
   if (params.dryRun) {
     log(`dupe-compare: ${sets.length} sets to compare; dry run, nothing written`);
