@@ -132,7 +132,7 @@ export function createHttpApi(): Api {
       statsCost: (days) => get(`/api/v2/stats/cost${qs({ days })}`),
       statsRates: (window) => get(`/api/v2/stats/rates${qs({ window })}`),
       overview: () => get("/api/v2/overview"),
-      request: (body) => post("/api/v2/request", body),
+      request: (body) => post("/api/v2/request", { ...body, items: body.items.map((i) => ({ repo: apiRepo(i.repo), number: i.number })) }),
     },
     mainCi: () => get("/api/main-ci"),
     contributors: {
