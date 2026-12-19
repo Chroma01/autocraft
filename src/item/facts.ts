@@ -2587,13 +2587,16 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const as = runsAs(row);
     const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
     const inFlight = row.mergeStarted && row.mergeStarted.head === head && ask({ kind: "merge-call", item: k, started: row.mergeStarted }) ? { head, since: row.mergeStarted.at } : null;
-    // A landing's refusal stops counting once the default branch moved from the head it was refused at (with no head mirrored yet
-    // it counts). A refusal of a car's landing holds only while the PR is in that car, except one only a person can clear: the PR
-    // leaves its car once it asks, and the refusal holds until a yes, a new head or a move of the default branch, so no new car
-    // tries the same push.
-    const mainNow = latestMain.get(k.repo)?.head_sha;
-    const r = row.mergeRefused && row.mergeRefused.head === head
-      && (row.mergeRefused.main === undefined || mainNow === undefined || row.mergeRefused.main === mainNow)
+    // A landing's refusal stops counting once the default branch moved from the head it was refused at, as a poll after the refusal
+    // read it: a mirror that lags the live read the landing made, or whose polls fail, moved nothing. A refusal of a car's landing
+    // holds only while the PR is in that car, except one only a person can clear: the PR leaves its car once it asks, and the
+    // refusal holds, so no new car tries the same push, until a yes, a new head, a move of the default branch, an approving review
+    // or a change of GitHub's mergeable state (reduce.ts).
+    const mainNow = latestMain.get(k.repo);
+    const refusedMain = row.mergeRefused?.main;
+    const mainMoved = refusedMain !== undefined && mainNow !== undefined && mainNow.head_sha !== refusedMain
+      && Date.parse(mainNow.updated_at) > Date.parse(row.mergeRefused!.at);
+    const r = row.mergeRefused && row.mergeRefused.head === head && !mainMoved
       && (row.mergeRefused.batch === undefined || !row.mergeRefused.canClear || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));

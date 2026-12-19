@@ -162,8 +162,10 @@ test("a landing GitHub's repository rules refuse is pushed once: its PRs ask a p
   const pushes: string[] = [];
   let questions: { number: number; kind: string; text: string }[] = [];
   const { real, core } = await run(null, async (s) => {
-    s.github.pushMain = async (_repo, _expected, tip) => {
+    s.github.pushMain = async (_repo, expected, tip) => {
       pushes.push(tip);
+      // The CI poll has not read the head the landing read live: the mirror still shows the head before it.
+      await s.state.q.run(s.state.q.k.deleteFrom("main.main_ci").where("repo", "=", REPO).where("head_sha", "=", expected));
       return { ok: false, why: [
         "remote: error: GH013: Repository rule violations found for refs/heads/main.",
         "remote: Review all repository rules at https://github.com/sim/app/rules?ref=refs%2Fheads%2Fmain",
