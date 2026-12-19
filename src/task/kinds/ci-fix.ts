@@ -24,7 +24,7 @@ import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type K
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches, loadEjectionsAt } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { carTriagesDone, pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
+import { loadTask, pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
 import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
@@ -50,14 +50,14 @@ export const ciFixKind: KindModule = {
   context: ejectionContext,
 };
 
-/** How far before an ejection the car triage that named the PR may have ended (the train acts on a verdict for a day). */
-const TRIAGE_LOOKBACK_MS = 24 * 3600_000;
-
 /**
  * The evidence of the ejection a CI fix of a car the PR was ejected from works on (KindContext.ejection): the ejection at the
- * task's head from that car, and the car triage that named the PR when a triage made it. None for any other CI fix, or once the
- * ejection is gone (found wrong, or the head is not the one ejected).
+ * task's head from that car, and the car triage that named the PR when a triage made it (the task its reason names,
+ * failure.ts). None for any other CI fix, or once the ejection is gone (found wrong, or the head is not the one ejected).
  */
+/** The triage task a triage ejection's reason names (failure.ts: "... names it (task #N)"). */
+const TRIAGE_TASK = /\(task #(\d+)\)$/;
+
 async function ejectionContext(db: Db, task: Task): Promise<KindContext> {
   const none: KindContext = { text: null, files: [] };
   const batch = task.trigger.failedBatch;
@@ -65,11 +65,10 @@ async function ejectionContext(db: Db, task: Task): Promise<KindContext> {
   const key = { repo: task.item.repo, number: task.item.number, head: task.headAtStart };
   const e = (await loadEjectionsAt(db, [key])).get(`${key.repo}#${key.number}@${key.head}`);
   if (!e || e.car !== batch.id) return none;
-  // The newest triage that ended before the ejection and named the PR.
-  const triages = e.source === "triage" ? await carTriagesDone(db, key.repo, new Date(Date.parse(e.at) - TRIAGE_LOOKBACK_MS).toISOString()) : [];
-  const said = triages.map((t) => (t.endedAt !== null && t.endedAt <= e.at ? t.result?.carTriage : undefined))
-    .filter((c): c is CarTriage => c?.verdict === "culprits" && c.culprits.includes(key.number)).pop() ?? null;
-  return { ...none, ejection: { source: e.source, reason: e.reason, held: e.outcome === "held", triage: said ? { why: said.why, ran: said.ran } : null } };
+  const id = e.source === "triage" ? Number(TRIAGE_TASK.exec(e.reason ?? "")?.[1] ?? NaN) : NaN;
+  const t = Number.isSafeInteger(id) ? await loadTask(db, id) : null;
+  const said = t?.trigger.carFix && t.item.repo === key.repo && t.result?.carTriage?.culprits.includes(key.number) ? t.result.carTriage : null;
+  return { ...none, ejection: { source: e.source, held: e.outcome === "held", triage: said ? { why: said.why, ran: said.ran } : null } };
 }
 
 /**

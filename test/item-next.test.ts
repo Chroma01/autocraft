@@ -736,6 +736,11 @@ describe("next() on a pull request", () => {
     const ended = (held: boolean) => { const f = pr({ row: approved(), merge: { ...pr().merge, ejected: ejection(held) } }); return applyIntent(f.row, { item: f.item, at: NOW, kind: "run-ended", taskId: 50, runId: 1 }, { facts: f, task: fixTask, end }); };
     assert.equal(ended(true).release, null);
     assert.equal(ended(false).release?.batch, 8);
+    // A CI fix on the moved default branch that finds the failure gone there sets a triage's ejection aside: the triage's
+    // evidence is of the car's base.
+    const onMainTask = task("ci-fix", { id: 51, state: "running", headAtStart: "aaa1111", trigger: { failedBatch: { id: 8, summary: null }, onMain: "eee5555" } });
+    const triaged = pr({ row: approved(), merge: { ...pr().merge, ejected: { ...ejection(false), source: "triage" as const, onMain: "eee5555" } } });
+    assert.equal(applyIntent(triaged.row, { item: triaged.item, at: NOW, kind: "run-ended", taskId: 51, runId: 1 }, { facts: triaged, task: onMainTask, end }).release?.batch, 8);
   });
 
   test("a CI fix that finds the failure not the PR's is no failed try: the branch takes the default branch, the failed jobs rerun, and only then a person is asked", async () => {

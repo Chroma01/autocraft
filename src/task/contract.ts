@@ -1022,11 +1022,11 @@ export type KindContext = {
    */
   investigation?: string;
   /**
-   * A ci-fix's of a car the PR was ejected from (TaskTrigger.failedBatch), at the head it was ejected at: what named the PR and
-   * why (merge_ejections), whether the cars rebuilt without it ran green with its failure gone (outcome `held`), and, when a car
-   * triage named it, the triage's cause and the commands it ran.
+   * A ci-fix's of a car the PR was ejected from (TaskTrigger.failedBatch), at the head it was ejected at: what named the PR
+   * (merge_ejections; its reason is the trigger's failedBatch summary), whether the cars rebuilt without it ran green with its
+   * failure gone (outcome `held`), and, when a car triage named it, the triage's cause and the commands it ran.
    */
-  ejection?: { source: EjectSource; reason: string | null; held: boolean; triage: { why: string; ran: string | null } | null };
+  ejection?: { source: EjectSource; held: boolean; triage: { why: string; ran: string | null } | null };
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
