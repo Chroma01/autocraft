@@ -641,6 +641,13 @@ test("a moved car's triage culprits are ejected at the next pass, before its fre
     // The PR still in the queue snapshot at that head is not ejected twice.
     await handleFailures(ctx, out.train, new Map(out.train.cars.map((c) => [c.id, running])), t.o);
     assert.equal(t.w.events.filter((e) => e.kind === "ejected").length, 1);
+
+    // The car rebuilt without #1 fails the test the triage diagnosed on the red car, though the car #1 was ejected from never failed:
+    // the ejection was wrong.
+    const rebuilt = out.train.cars.find((c) => c.parentId === plain.id)!;
+    t.w.failing.set(rebuilt.tip, [{ id: "check:docs", check: "docs" }]);
+    await handleFailures(ctx, out.train, new Map(out.train.cars.map((c) => [c.id, c.id === rebuilt.id ? failed(LATER) : running])), t.o);
+    assert.deepEqual((await loadEjections(t.db, REPO)).filter((e) => e.number === 1).map((e) => e.outcome), ["wrong"]);
   } finally {
     for (const db of dbs) await db.close();
   }
