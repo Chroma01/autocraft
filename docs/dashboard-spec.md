@@ -73,7 +73,7 @@ links to the list behind it; a part only operators and maintainers may see says 
   the car below ended), and the car CI jobs and runs still queued more than 10 minutes, each named.
 - **AutoCraft queues**: tasks queued and running (links to Agents), pipeline jobs running against the job ceiling, pending GitHub
   writes and the oldest, the GitHub write budget used per identity and owner in the last hour against its limit (operators and
-  maintainers), the jobs that failed in the last hour per step (links to Pipeline's failed jobs), tripped breakers (links to
+  maintainers), the jobs that failed in the last hour per step (links to Pipeline's failed jobs), merge trains switched off (links to
   Pipeline).
 - **Service** (operators and maintainers): runner copies (the leader and its standbys), database connections against the limit and
   the writer-lock wait p50 from the runner's latest scale reading, build and workspace pods in use against their slots (links to

@@ -193,11 +193,14 @@ export async function trainBreak(db: Db, repo: string): Promise<TripRow | undefi
   return (await loadTrips(db, { keys: [mergeBreakerKey(repo)] })).get(mergeBreakerKey(repo));
 }
 
-/** Why the repo's Merge train is off, as a person reads it: who switched it off, and the break's reason when it is not the switch's own. */
-export function trainOffText(repo: string, t: Pick<TripRow, "evidence" | "reason">): string {
-  const by = pulledBy(t);
+/**
+ * The repo's Merge train off, as a person reads it: who switched it off (AutoCraft for a trip it made), until when, and the
+ * reason when it is not the switch's own: "Merge train off for app by mira, until 2026-12-20 10:00 UTC: release cut".
+ */
+export function trainOffText(repo: string, t: Pick<TripRow, "evidence" | "reason"> & { expiresAt?: string | null }): string {
+  const until = t.expiresAt ? `, until ${t.expiresAt.slice(0, 16).replace("T", " ")} UTC` : "";
   const reason = t.reason && t.reason !== TRAIN_OFF_REASON ? `: ${t.reason}` : "";
-  return `The merge train is off for ${repo}${by ? ` (switched off by ${by})` : ""}${reason}`;
+  return `Merge train off for ${repo} by ${pulledBy(t) ?? "AutoCraft"}${until}${reason}`;
 }
 
 /** The reason a break pulled with the Merge train switch carries. */
@@ -208,6 +211,7 @@ export const mergeBreakerRepo = (key: string): string | null => (key.startsWith(
 
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
-  if (mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
-  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${key} is not paused by the circuit breaker`);
+  const repo = mergeBreakerRepo(key);
+  if (repo === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
+  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`The merge train is already on for ${repo}`);
 }

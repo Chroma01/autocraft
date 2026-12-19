@@ -53,7 +53,7 @@ import { runnableSkillNames } from "../../commands/skill.ts";
 import { loadQuiet } from "../../data/security/index.ts";
 import { loadRepoSwitches } from "../../data/control/index.ts";
 import { SWITCH_NAMES, type SwitchName } from "../../core/scope.ts";
-import { loadTrips, readConfig, setting, SETTINGS } from "../../data/control/index.ts";
+import { loadTrips, pulledBy, readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { getItemV2, myItemsV2, runSkillV2, sendCommandV2, skillsV2 } from "./v2.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
 import * as promptApi from "../api/prompts.ts";
@@ -264,7 +264,7 @@ const FORMAT = { type: "string", enum: ["text", "json"], description: "text (def
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked repositories you can see, each with its four switches (review, fix, merge, mainfix: on means AutoCraft does that kind of work on items nobody started; off means only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, a paused merge breaker, and whether your user may change them.",
+    description: "The tracked repositories you can see, each with its six switches (enabled: off, AutoCraft starts and writes nothing there; train: the merge train, off, nothing lands there and merge commands are refused; review, fix, merge, mainfix: on means AutoCraft does that kind of work on items nobody started; off means only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, who switched the merge train off and why, and whether your user may change them.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -289,7 +289,7 @@ export const TOOLS = [
   },
   {
     name: "overview",
-    description: "Whether AutoCraft is healthy or stuck, as on the dashboard's Overview page, over the repositories you can see: capacity (connected Task Runners, call slots in total, in use now and on average over the last hour and day, per model family, staff only; model calls waiting for a slot and the oldest wait), the flow of work (items working, waiting by wait kind, needing an answer and held, the oldest of each and how many did not move for 2 hours), the last 24 hours' throughput (PRs merged by AutoCraft and by others per hour and repo, approval-to-merge p50 and p90 in minutes, reviews, fix-ups and implementations finished), each landing queue (PRs queued, cars in CI and minutes left, cars rebuilt by reason, car CI jobs waiting for a runner over 10 minutes), AutoCraft's queues (tasks, jobs against the job ceiling, pending GitHub writes, the write budget per owner (staff only), failed jobs of the last hour by step, tripped breakers) and, for staff, the service (runner copies, database connections, writer-lock wait, build and workspace pods, when the runner started). Each count comes with the dashboard link of the list behind it.",
+    description: "Whether AutoCraft is healthy or stuck, as on the dashboard's Overview page, over the repositories you can see: capacity (connected Task Runners, call slots in total, in use now and on average over the last hour and day, per model family, staff only; model calls waiting for a slot and the oldest wait), the flow of work (items working, waiting by wait kind, needing an answer and held, the oldest of each and how many did not move for 2 hours), the last 24 hours' throughput (PRs merged by AutoCraft and by others per hour and repo, approval-to-merge p50 and p90 in minutes, reviews, fix-ups and implementations finished), each landing queue (PRs queued, cars in CI and minutes left, cars rebuilt by reason, car CI jobs waiting for a runner over 10 minutes), AutoCraft's queues (tasks, jobs against the job ceiling, pending GitHub writes, the write budget per owner (staff only), failed jobs of the last hour by step, merge trains switched off) and, for staff, the service (runner copies, database connections, writer-lock wait, build and workspace pods, when the runner started). Each count comes with the dashboard link of the list behind it.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -541,7 +541,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "resume_breaker",
-    description: `Resumes a tripped circuit breaker, as the Pipeline page does. merge:<repo> is a repository's merge breaker, which pauses its merges while it is open (nothing trips it now): operators, and maintainers with write access to the repository. list_repos shows a paused merge breaker.`,
+    description: `Switches a repository's merge train back on (merge:<repo>), as set_repo_switch with train on does: operators, and maintainers with write access to the repository. list_repos shows who switched it off and why.`,
     inputSchema: { type: "object", additionalProperties: false, required: ["breaker"], properties: { breaker: { type: "string", description: "merge:<repo>, e.g. merge:photocraft." } } },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
@@ -991,7 +991,7 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   const on = (repo: string): boolean => sw.get(repo)?.on ?? false;
   const req = reqOf(user);
   if (!canSeeInternals(req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo, on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
-  // Staff read the Repositories page's settings too, with the breaker of each repo that is paused.
+  // Staff read the Repositories page's settings too, with who switched each repo's merge train off.
   const [settings, trips, merge] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos)]);
   const byName = new Map(settings.map((r) => [r.name, r]));
   const rows = repos.map((repo) => {
@@ -1003,7 +1003,7 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
       optionalChecks: r?.optionalChecks ?? [], seenChecks: r?.seenChecks ?? [],
       buildFeatures: (r?.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
       merge: merge.get(repo) ?? null,
-      ...(trip && { mergeBreaker: { breaker: trip.stage, reason: trip.reason, trippedAt: trip.trippedAt } }),
+      ...(trip && { mergeTrainOff: { by: pulledBy(trip) ?? "AutoCraft", reason: trip.reason, since: trip.trippedAt, until: trip.expiresAt } }),
     };
   });
   return show(`${rows.length} repositories with their settings (merge: the landing queue's settings, dry run and merge check). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_trusted_user, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker).`, "repositories", rows);
@@ -2060,7 +2060,8 @@ async function resumeBreaker(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
   const a = args(raw, { breaker: "id" }, ["breaker"]);
   await pipelineApi.resumeTrip(env.db, reqOf(await env.user(true), { method: "POST", params: { stage: a.breaker as string } }));
-  return { text: `Resumed ${a.breaker as string}.` };
+  const b = a.breaker as string;
+  return { text: b.startsWith("merge:") ? `Merge train on for ${b.slice("merge:".length)}.` : `Resumed ${b}.` };
 }
 
 // ---- connector tokens ------------------------------------------------------------------

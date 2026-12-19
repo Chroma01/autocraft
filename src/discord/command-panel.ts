@@ -99,7 +99,7 @@ const reasonText = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0,
 /** One repo's line for the panel: what needs attention, in short. */
 function repoLine(r: RepoBoard): string {
   const parts: string[] = [];
-  if (r.pulled) parts.push(`merge train off by ${r.pulled.by ?? "the pipeline"}${r.pulled.until ? `, until ${ago(r.pulled.until)}` : ", until switched on"}: "${reasonText(r.pulled.reason)}"`);
+  if (r.pulled) parts.push(`merge train off by ${r.pulled.by ?? "AutoCraft"}${r.pulled.until ? `, until ${ago(r.pulled.until)}` : ", until switched on"}: "${reasonText(r.pulled.reason)}"`);
   if (!r.enabled) parts.push(`AutoCraft off${r.enabledBy ? ` by ${r.enabledBy}` : ""}${r.enabledAt ? ` ${ago(r.enabledAt)}` : ""}`);
   else if (!r.on) parts.push(`reviews off${r.switchedBy ? ` by ${r.switchedBy}` : ""}${r.switchedAt ? ` ${ago(r.switchedAt)}` : ""}`);
   if (r.queue) parts.push(`${r.queue} queued`);
@@ -161,7 +161,7 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
   const flipped = (on: boolean, by: string | null, at: string | null) => `${on ? "on" : "off"}${by ? `, switched ${on ? "on" : "off"} by ${by}` : ""}${at ? `, ${ago(at)}` : ""}`;
   lines.push(`AutoCraft: ${flipped(r.enabled, r.enabledBy, r.enabledAt)}`);
   lines.push(r.pulled
-    ? `Merge train: off, switched off by ${r.pulled.by ?? "the pipeline"}, ${ago(r.pulled.at)}, ${r.pulled.until ? `until ${ago(r.pulled.until)}` : "until switched on"}. Reason: "${reasonText(r.pulled.reason)}"`
+    ? `Merge train: off, switched off by ${r.pulled.by ?? "AutoCraft"}, ${ago(r.pulled.at)}, ${r.pulled.until ? `until ${ago(r.pulled.until)}` : "until switched on"}. Reason: "${reasonText(r.pulled.reason)}"`
     : "Merge train: on");
   lines.push(`Reviews: ${flipped(r.on, r.switchedBy, r.switchedAt)}`);
   if (r.on) lines.push(`Automatic fixes: ${r.fix ? "on" : "off"} · Automatic merges: ${r.merge ? "on" : "off"}`);

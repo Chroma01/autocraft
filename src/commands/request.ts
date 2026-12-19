@@ -1003,7 +1003,7 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
     || (applied.row.approved !== null && applied.row.approved.login !== row.approved?.login);
   if (approves) {
     const off = await s.trainOff(db, key.repo);
-    if (off) return { ok: false, code: "train-off", line: t("{why}. Nothing ran on {ref}.", { why: off, ref: refOf(key) }) };
+    if (off) return { ok: false, code: "train-off", line: t("{why}. Merge commands are refused until it is switched on; nothing ran on {ref}.", { why: off, ref: refOf(key) }) };
   }
   return { ok: true, applied, question, seen, commands, again: taskAgain(question, facts.asker) !== null };
 }
