@@ -33,6 +33,7 @@ import { keepSnapshot } from "../itemtools/keeper.ts";
 import { writeSync } from "node:fs";
 import { watchStalls } from "./stalls.ts";
 import { watchJobStalls } from "./job-run.ts";
+import { TRAIN_NAME } from "../core/scope.ts";
 
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
@@ -488,7 +489,7 @@ async function pipeline(args: string[]): Promise<void> {
     if (rest.length !== 1) die(PIPELINE_USAGE);
     try {
       await resumeStage(db, rest[0]!, "cli");
-      console.log(`${rest[0]} resumed`);
+      console.log(rest[0]!.startsWith("merge:") ? `${TRAIN_NAME} on for ${rest[0]!.slice("merge:".length)}` : `${rest[0]} resumed`);
     } catch (e) {
       if (e instanceof TripError) die(e.message);
       throw e;

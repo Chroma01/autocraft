@@ -6,7 +6,7 @@ import type { Command } from "../commands/contract.ts";
 import type { QueueWait } from "../merge/train/types.ts";
 import type { Task } from "../task/contract.ts";
 import { locale as activeLocale, setLocale, t } from "../i18n/index.ts";
-import { stepSwitch } from "../core/scope.ts";
+import { stepSwitch, TRAIN_NAME } from "../core/scope.ts";
 
 /** Runs `fn` with the given locale active (the i18n module holds one process-wide locale), then restores the previous one. */
 function inLocale<T>(locale: string | undefined, fn: () => T): T {
@@ -470,6 +470,10 @@ function waitDraft(wait: Wait): Draft {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));
       }
+      if (wait.detail.by === "disabled") {
+        const repo = refTail(wait.ref);
+        return shown(said(t("AutoCraft is off for {repo}: it starts nothing and writes nothing there; ends when a maintainer switches it on.", { repo }), t("AutoCraft is off for {repo}", { repo })));
+      }
       if (wait.detail.by === "switch") {
         if (wait.ref === "switch:*") return shown(said(t("Automatic work is switched off everywhere; ends when an operator switches it on."), t("Automatic work is switched off everywhere")));
         const repo = refTail(wait.ref);
@@ -481,7 +485,7 @@ function waitDraft(wait: Wait): Draft {
       }
       if (wait.detail.by === "breaker" && wait.ref.startsWith("breaker:merge:")) {
         const repo = wait.ref.slice("breaker:merge:".length);
-        return said(t("Merges of {repo} are paused by a breaker; ends when a maintainer resumes the merges.", { repo }), t("Merges of {repo} are paused by a breaker", { repo }));
+        return said(t("{train} off for {repo}; it goes on when a maintainer switches it on.", { train: TRAIN_NAME, repo }), t("{train} off for {repo}", { train: TRAIN_NAME, repo }));
       }
       const step = refTail(wait.ref);
       return said(t("The {step} breaker is open; ends when a maintainer resumes it.", { step }), t("The {step} breaker is open", { step }));

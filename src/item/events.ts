@@ -241,6 +241,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "closed": return `closed:${event.at}`;
     case "reopened": return `reopened:${event.at}`;
     case "auto-eligible": return `auto-eligible:${event.at}`;
+    case "auto-review": return `auto-review:${event.at}`;
     case "effect-failed": return `effect-failed:${event.effectId}`;
     case "comment": return `comment:${event.commentId}`;
     case "files-read": return `files:${event.head}`;
@@ -310,6 +311,7 @@ function what(event: ItemEvent): string {
     case "proposal": return `${event.by.login}: ${event.text}`;
     case "withdraw": return `${event.by.login} withdrew ${event.from === event.by.login ? "their" : `${event.from}'s`} message`;
     case "auto-eligible": return "Started by the automatic merge rule";
+    case "auto-review": return event.skipped ? "Automatic review: author not a writer, trusted user or listed contributor" : "Taken up for AutoCraft's automatic review";
     case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
     case "carried": return `Carries ${event.from.repo}#${event.from.number} by ${event.author ?? "its author"}, whose commits it keeps`;
     case "carry-ended": return `Not carried to a pull request of AutoCraft's own: ${event.why}`;

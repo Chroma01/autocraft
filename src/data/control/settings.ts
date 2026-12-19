@@ -12,14 +12,14 @@ import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
-import { dropHeld, holdSettings, processSettings, readingMark, type Held } from "./held.ts";
+import { dropHeld, holdSettings, processSettings, processTracked, readingMark, type Held } from "./held.ts";
 import { loadTrips } from "./trips.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
 import { SOURCE_MAX_MIB_DEFAULT } from "../../worker/tarball.ts";
-import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
+import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType, TrackedRepo } from "./types.ts";
 import { outsideJob } from "../../runner/job-scope.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
@@ -389,6 +389,8 @@ type Store = {
   writes: number;
   /** The reading of each open transaction that found the snapshot due, for that transaction alone; `writes` as of that reading. */
   tx: WeakMap<object, { read: Promise<SettingsSnapshot>; map?: SettingsSnapshot; writes: number }>;
+  /** The tracked repos read for this reading of the snapshot (snapshotTrackedRepos); dropped when the snapshot is read again. */
+  tracked?: Promise<Map<string, TrackedRepo>>;
 };
 
 /** The snapshot of the pass running in the current async context, for the handle it was read on. */
@@ -399,8 +401,9 @@ const pass = new AsyncLocalStorage<Store>();
 // wrote. A planner pass writes its cursors through writeSetting, which keeps its map current.
 onControlWrite((db, table) => {
   dropHeld(db);
-  if (table !== "settings") return;
   const s = pass.getStore();
+  if (s?.db === db) s.tracked = undefined;
+  if (table !== "settings") return;
   if (s?.watch && s.db === db) {
     s.dirty = true;
     s.writes++;
@@ -427,6 +430,7 @@ const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string
       s.map = new Map(held.value);
       s.from = held;
       s.at = held.at;
+      s.tracked = undefined;
     }
   }
   const read = (): Promise<SettingsSnapshot> => db.fresh(() => readSettingsSnapshot(db));
@@ -444,7 +448,7 @@ const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string
   while (s.dirty || s.reread) {
     if (!s.reread) {
       s.dirty = false;
-      s.reread = read().then((m) => { s.map = m; s.at = Date.now(); s.from = undefined; }, (e) => { s.dirty = true; throw e; }).finally(() => { s.reread = undefined; });
+      s.reread = read().then((m) => { s.map = m; s.at = Date.now(); s.from = undefined; s.tracked = undefined; }, (e) => { s.dirty = true; throw e; }).finally(() => { s.reread = undefined; });
     }
     await s.reread;
   }
@@ -522,6 +526,24 @@ export async function settingsReading(db: Db): Promise<SettingsSnapshot> {
  */
 const servedOf = async (db: Db, keys: readonly string[]): Promise<ReadonlyMap<string, string | null> | undefined> =>
   (await snapshotOf(db, ...keys)) ?? processSettings(db, keys)?.value;
+
+/**
+ * The tracked repos for a check made before each of many writes: the process's held reading while it is current (no statement),
+ * else one reading per reading of the settings snapshot serving `db` here, which is read again when due and after a write to the
+ * settings or the tracked repos on its handle. Outside a snapshot, and inside a transaction, loadTrackedRepos.
+ */
+export async function snapshotTrackedRepos(db: Db): Promise<Map<string, TrackedRepo>> {
+  const s = pass.getStore();
+  if (s?.db !== db || db.transaction() || processTracked(db)) return await loadTrackedRepos(db);
+  await snapshotOf(db);
+  const read = s.tracked ??= loadTrackedRepos(db);
+  try {
+    return await read;
+  } catch (e) {
+    if (s.tracked === read) s.tracked = undefined;
+    throw e;
+  }
+}
 
 /** The stored value, undefined when the key has no row. */
 export async function setting(db: Db, key: string): Promise<string | undefined> {

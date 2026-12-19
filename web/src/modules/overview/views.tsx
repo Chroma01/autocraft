@@ -4,6 +4,7 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { t, tk } from "../../../../src/i18n/index.ts";
+import { TRAIN_NAME } from "../../../../src/core/scope.ts";
 import { useQuery } from "../../api/client";
 import type { OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "../../api/v2";
 import { num, span } from "../../lib/format";
@@ -245,12 +246,12 @@ function Queues({ q }: { q: OverviewResponse["queues"] }) {
           {q.failedJobs.map((j) => <Row key={j.step} label={<span className="code">{j.step}</span>}><N c={{ n: j.n, link: j.link }} what={t("failed {step} jobs", { step: j.step })} /></Row>)}
         </Facts>
       )}
-      <Sub>{t("Tripped breakers")}</Sub>
+      <Sub>{t("{train} off", { train: TRAIN_NAME })}</Sub>
       {q.breakers.length === 0 ? <Note>{t("None.")}</Note> : (
         <ul className="flex flex-col gap-1 text-sm">
           {q.breakers.map((b) => (
             <li key={b.key}>
-              <Link to={b.link} className="code text-accent-ink underline-offset-2 hover:underline">{b.key}</Link> <TimeAgo iso={b.since} className="text-ink/60" />
+              <Link to={b.link} className="code text-accent-ink underline-offset-2 hover:underline">{b.key.startsWith("merge:") ? b.key.slice("merge:".length) : b.key}</Link> <TimeAgo iso={b.since} className="text-ink/60" />
               {b.reason && <div className="text-xs text-ink/60">{b.reason}</div>}
             </li>
           ))}

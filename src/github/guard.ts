@@ -4,7 +4,7 @@
 import type { Querier } from "../mirror.ts";
 import { refreshChecks } from "./pr-checks.ts";
 import { isRateLimited } from "./unsent.ts";
-import { loadRepoGuards, loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
+import { loadRepoGuards, loadTrackedRepos, setting, SETTINGS, trainBreak, trainOffText } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
@@ -107,6 +107,11 @@ export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
  * runs in a repo that is off or while the pipeline is off. `login`: the person pressing a button right now, who acts as themselves.
  */
 export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[]; reads?: Pick<GuardReads, "repoGate"> } = {}): Promise<GuardedRepo | Refused> {
+  // A merge's writes (a car's branch and PR) wait while the repo's Merge train is off, whoever approved its members.
+  if (need === "merge") {
+    const off = await trainBreak(db, repo);
+    if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
+  }
   const members = o.members ?? [];
   const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment" || need === "labels") && members.length > 0 && members.every((m) => m.ok);
   // What people started or approved is not automatic work: neither the global switch nor the repo's refuses it.
@@ -154,7 +159,8 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
 }
 
 /**
- * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
+ * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the repo's
+ * Merge train is on, the PR is
  * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds), the merge train did not eject it
  * at that head as a culprit (an ejection not found wrong and not set aside at or after it, as the item core reads it), and it is still open there
  * on GitHub. It is made as the approver, or as the app for the automatic merge rule, whose merge also needs the global switch and
@@ -163,6 +169,8 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
 export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
   const name = `${ref.repo}#${ref.number}`;
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
+  const off = await trainBreak(db, ref.repo);
+  if (off) return { refused: `${name}: ${trainOffText(ref.repo, off)}`, code: "train-off" };
   const queued = await queuedAt(db, ref);
   if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
   // The automatic rule's merge, nobody's approval, needs the global switch and the repo's Merge switch now, not only when it was queued.
@@ -199,11 +207,14 @@ export type GuardedLand = GuardedRepo & { readonly land: readonly { number: numb
 
 /**
  * The item core's grant to land merge train cars (a car with the cars below it, or a car of one): every member passes
- * guardQueuedMerge at the head it was built with. Made as the app, since one push lands PRs that several people approved. A refusal
+ * guardQueuedMerge at the head it was built with, and the repo's Merge train is on. Made as the app, since one push lands PRs that several people approved. A refusal
  * names the first member that does not pass (`number`).
  */
 export async function guardLand(db: Db, repo: string, members: readonly { number: number; head: string }[], live: Live): Promise<GuardedLand | (Refused & { number?: number })> {
   if (!members.length) return { refused: `${repo}: nothing to land` };
+  // Refused for the repo, not a member, so the landing leaves every car as it is (src/merge/train/land.ts).
+  const off = await trainBreak(db, repo);
+  if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
   for (const m of members) {
     const r = await guardQueuedMerge(db, { repo, number: m.number }, m.head, live);
     if ("refused" in r) return { ...r, number: m.number };

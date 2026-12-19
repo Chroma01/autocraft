@@ -412,7 +412,7 @@ export type ControlDef = { control: Control; name: string; short: string };
 
 /** State changes panels need beyond the skills; each is a registered command, so the agent can do it too. */
 export const CONTROLS: readonly ControlDef[] = [
-  { control: "resume-breaker", name: tk("Resume"), short: tk("Resume a step its circuit breaker paused.") },
+  { control: "resume-breaker", name: tk("Turn merge train on"), short: tk("Switch a repo's merge train back on.") },
   { control: "release-outside", name: tk("Release"), short: tk("Release an outside author's held items.") },
   { control: "set-automatic", name: tk("Automatic"), short: tk("Turn automatic work on a repository on or off.") },
   { control: "runner-settings", name: tk("Task Runner settings"), short: tk("Choose what your Task Runner takes.") },

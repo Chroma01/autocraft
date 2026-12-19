@@ -28,6 +28,7 @@ import { loadMadePushes, readConfig, repoGates, REPO_SETTINGS, settingKey, SETTI
 import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
+import type { EjectSource } from "../merge/train/types.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
@@ -46,7 +47,6 @@ import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { GATE_CHECK } from "../task/ci-logs.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
-import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, namedFailure, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { isAncestor } from "../deps/history.ts";
@@ -1349,19 +1349,21 @@ const WRITE = new Set(["write", "maintain", "admin"]);
 export { automatic };
 
 /**
- * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switches pause only automatic
+ * The pause covering each step (design 5.1 paused). The repo's AutoCraft Enabled switch off (`enabled` false) pauses every step of
+ * every item, whoever started, approved or asked for it (`by: "disabled"`). The global pipeline switch and the repo's switches pause only automatic
  * work, each step by the repo's switch of its kind (src/core/scope.ts stepSwitch: Review, Fix or Merge, as gates); the repo's merge
- * breaker and the merge's daily limit pause any merge, the breaker not the red-main PR (`endsBreaker`). A task a person asked for
+ * breaker (its Merge train switched off) and the merge's daily limit pause any merge. A task a person asked for
  * passes the switch pauses of its kind (queuedHold). The global switch's ref is `switch:*`, every repo switch's `switch:<repo>`.
  */
-export function pausesOf(o: { row: ItemRow; repo: string; gates: RepoGates; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
+export function pausesOf(o: { row: ItemRow; repo: string; enabled?: boolean; gates: RepoGates; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
-    if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
+    if (o.enabled === false) out[step] = { ref: refs.switch(o.repo), by: "disabled", step };
+    else if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.gates[stepSwitch(step)]) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
-    // The repo's merge breaker (nothing trips it now; src/item/merge-breaker.ts) pauses every merge of the repo but the red-main PR's.
-    else if (step === "merge" && !o.endsBreaker && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
+    // The repo's merge breaker, its Merge train switched off (src/data/control/switch.ts), pauses every merge of the repo.
+    else if (step === "merge" && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }
   return out;
@@ -2130,12 +2132,12 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const tries = tries1 ?? triesOfMany(triesRows, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt);
   // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`) at or after that ejection: a
   // set-aside covers only the ejections made before it, so a second ejection at the same head holds the PR again.
-  const aloneOf = new Map<string, { item: ItemKey; car: number; reason: string | null }>();
+  const aloneOf = new Map<string, { item: ItemKey; car: number; reason: string | null; source: EjectSource; held: boolean }>();
   for (const k of prKeys) {
     const head = headOfItem(k);
     if (!head) continue;
     const ref = headOf(k.repo, k.number, head), e = ejections.get(ref);
-    if (e && !ejectionReleased(released, ref, e)) aloneOf.set(keyOf(k), { item: k, car: e.car, reason: e.reason });
+    if (e && !ejectionReleased(released, ref, e)) aloneOf.set(keyOf(k), { item: k, car: e.car, reason: e.reason, source: e.source, held: e.outcome === "held" });
   }
   const cars = [...new Set([...aloneOf.values()].map((a) => a.car))];
   const aloneBatches = !aloneOf.size ? new Map<number, never>() : round && cars.every((c) => round.asked.has(`batches:${c}`)) ? pickBy(round.batches, cars) : await loadBatches(db, cars);
@@ -2362,7 +2364,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   };
   const ejectedOf = new Map([...aloneOf].map(([key, a]) => {
     const failing = failingOf(ejectedLines.get(key) ?? [], a.car);
-    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing, onMain: onMainOf(key, a) }] as const;
+    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing, onMain: onMainOf(key, a), source: a.source, held: a.held }] as const;
   }));
   // The review takeover (src/task/takeover.ts) of the standing reviews: due review_takeover_hours after the latest of them and the
   // author's last activity, for an item in the workflow (takeoverBase).
@@ -2451,7 +2453,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const liveTasks = liveOf(liveList);
     const isRedMain = redHeads.has(key);
     const { runner, ownRunners } = itemRoutes(ahead, row, liveTasks, { quiet: quiet.has(key), redMain: isRedMain });
-    const paused = pausesOf({ row, repo: k.repo, gates: repoGates(tracked.get(k.repo)), pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
+    const paused = pausesOf({ row, repo: k.repo, enabled: tracked.get(k.repo)?.enabled, gates: repoGates(tracked.get(k.repo)), pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};
@@ -2587,11 +2589,17 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const as = runsAs(row);
     const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
     const inFlight = row.mergeStarted && row.mergeStarted.head === head && ask({ kind: "merge-call", item: k, started: row.mergeStarted }) ? { head, since: row.mergeStarted.at } : null;
-    // A CI refusal stops counting once the default branch's head or state moved from the one it was judged against.
-    const r = row.mergeRefused && row.mergeRefused.head === head
-      && (row.mergeRefused.main === undefined || row.mergeRefused.main === mainMark(latestMain.get(k.repo)))
-      // A refusal of a car's landing holds only while the PR is in that car.
-      && (row.mergeRefused.batch === undefined || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
+    // A landing's refusal stops counting once the default branch moved from the head it was refused at, as a poll after the refusal
+    // read it: a mirror that lags the live read the landing made, or whose polls fail, moved nothing. A refusal of a car's landing
+    // holds only while the PR is in that car, except one only a person can clear: the PR leaves its car once it asks, and the
+    // refusal holds, so no new car tries the same push, until a yes, a new head, a move of the default branch, an approving review
+    // or a change of GitHub's mergeable state (reduce.ts).
+    const mainNow = latestMain.get(k.repo);
+    const refusedMain = row.mergeRefused?.main;
+    const mainMoved = refusedMain !== undefined && mainNow !== undefined && mainNow.head_sha !== refusedMain
+      && Date.parse(mainNow.updated_at) > Date.parse(row.mergeRefused!.at);
+    const r = row.mergeRefused && row.mergeRefused.head === head && !mainMoved
+      && (row.mergeRefused.batch === undefined || !row.mergeRefused.canClear || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;

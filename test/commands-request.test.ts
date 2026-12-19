@@ -37,7 +37,9 @@ const factsOf = (row: ItemRow, question: Question | null, asker: Task | null = n
   ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
 
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
-function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task } = {}) {
+function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task; disabled?: boolean; trainOff?: string } = {}) {
+  const disabled = new Set(o.disabled ? ["photocraft"] : []);
+  const trainOff = o.trainOff ?? null;
   const events: ItemEvent[] = [];
   const tasks: TaskSpec[] = [];
   const notes: string[][] = [];
@@ -46,6 +48,8 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
+    disabled: async () => disabled,
+    trainOff: async () => trainOff,
     facts: async () => factsOf(state.row, state.question, o.asker),
     question: async (_db, id) => (o.asked?.id === id ? o.asked : null),
     questions: async () => (o.asked ? [o.asked] : []),
@@ -95,6 +99,27 @@ test("merge approves without a full review; review and merge asks for one first"
   const b = world(rowOf(), null);
   await send("review and merge", b);
   assert.deepEqual([b.now().row.goal, b.now().row.approved?.login, b.now().row.fullReview], ["merge", "mira", true]);
+});
+
+test("with the merge train off a merge command or a yes to a merge is refused and the approval given before stays; with AutoCraft off every command is refused", async () => {
+  const off = "The merge train is off for photocraft (switched off by ola)";
+  const a = world(rowOf(), null, { trainOff: off });
+  const ra = await send("merge", a);
+  assert.equal(ra.kind, "refused");
+  assert.ok(ra.kind === "refused" && ra.code === "train-off" && ra.line.includes("switched off by ola"));
+  assert.deepEqual([a.events.length, a.now().row.approved], [0, null], "nothing is recorded or approved");
+
+  const b = world(rowOf({ goal: "review", state: "asking", parts: [part(1, "Seam normals"), part(2, "Export dialog")] }), recommendation(), { trainOff: off });
+  assert.equal((await send("yes", b)).kind, "refused", "a yes to a recommendation that ends in a merge is a merge approval");
+
+  const approved = { login: "mira", at: AT, via: "github" as const };
+  const c = world(rowOf({ goal: "merge", approved }), null, { trainOff: off });
+  assert.equal((await send("review", c)).kind, "applied", "a command that approves no merge runs");
+
+  const d = world(rowOf(), null, { disabled: true });
+  const rd = await send("review", d);
+  assert.ok(rd.kind === "refused" && rd.code === "repo-disabled");
+  assert.equal(d.events.length, 0);
 });
 
 test("a command whose write gives up on contention is run again and recorded once", async (t) => {

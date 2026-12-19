@@ -2,7 +2,7 @@
 // heartbeats while it runs and submits the reply. The rows and their writers live in the runners module
 // (src/data/runners); this file holds the rules: the claim order, eligibility, the lease routes' checks and the caller's poll.
 import type { ItemRef } from "../../web/src/api/types.ts";
-import { allocation, callQueue, GivenBackError, ItemWithdrawnError, NoTakerError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
+import { allocation, callQueue, GivenBackError, ItemWithdrawnError, NoTakerError, RepoDisabledError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
 import { packPrompt } from "../agents/runs.ts";
 import { scrubError } from "../agents/text.ts";
 import type { Usage } from "../classify/run.ts";
@@ -14,7 +14,7 @@ import { joinParts, TASK_BUDGET_CLAUDE, taskBudgetOf, withoutTaskBudget, withTas
 import { TURN_LIMIT_SUBTYPE } from "./turn-limit.ts";
 import { scrub } from "../runner/scrub.ts";
 import { remoteToolRows } from "../agents/tools.ts";
-import { setting, SETTINGS } from "../data/control/index.ts";
+import { setting, SETTINGS, snapshotTrackedRepos } from "../data/control/index.ts";
 import { loadPublicNamesOf, pruneReviewStarts } from "../data/discord/index.ts";
 import { CALL_WAIT_LIMIT, onWake, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import * as runners from "../data/runners/index.ts";
@@ -156,8 +156,17 @@ export const enqueueDomain = (promptId: string): string => runners.jobCallsDomai
  * resumed job (src/runner/resuming.ts) it adopts an equal call of the job's earlier run instead: the reply a Task Runner
  * sends, or sent during the restart, lands there.
  */
+/** Starts no model call for a tracked repo whose AutoCraft Enabled switch is off: its items' repos and the job's. */
+async function refuseDisabled(db: Db, items: readonly { repo: string }[], jobRepo: string | null): Promise<void> {
+  const repos = new Set([...items.map((i) => i.repo), ...(jobRepo ? [jobRepo] : [])]);
+  if (!repos.size) return;
+  const tracked = await snapshotTrackedRepos(db);
+  for (const r of repos) if (tracked.get(r)?.enabled === false) throw new RepoDisabledError(r);
+}
+
 export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()): Promise<number> {
   const s = stepOf(c.promptId), q = callQueue(c.promptId);
+  await refuseDisabled(db, c.items, q.repo);
   const { dataRepos, ...call } = c;
   const repos = c.promptId.startsWith("discord.") ? await privateRepos(db, [...c.items.map((i) => i.repo), ...(q.repo ? [q.repo] : []), ...(dataRepos ?? [])]) : undefined;
   const id = await runners.enqueueCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo }, ...(repos && { repos }) }, nowMs);
@@ -172,6 +181,7 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
  */
 export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[]; turnState?: string }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
   const s = stepOf(c.promptId), q = callQueue(c.promptId);
+  await refuseDisabled(db, c.items, q.repo);
   const { dataRepos: _, ...call } = c;
   const r = await runners.enqueueBoundCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo } }, { ...o, locks: [runners.jobCallsDomain(s.jobId), ...o.locks] }, nowMs);
   if ("id" in r) unitCalled();
