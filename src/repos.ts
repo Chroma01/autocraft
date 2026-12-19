@@ -195,9 +195,9 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     const name = need(a, "untrack <name | owner/name>");
     console.log(await untrackRepo(await openDb(), "cli", name) ? `untracked ${name}; its rows stay in the mirror (repos purge ${name} deletes them)` : `${name} was not tracked`);
   },
-  // The repo's switches (src/core/scope.ts SwitchName): Review, Fix and Merge gate automatic work, Fix red main (mainfix) is its own.
+  // The repo's switches (src/core/scope.ts SwitchName): AutoCraft Enabled and Merge train stop all work and all landing, Review, Fix and Merge gate automatic work, Fix red main (mainfix) is its own.
   switch: async (a) => {
-    const usage = "switch <name | owner/name> [review|fix|merge|mainfix] [on|off]";
+    const usage = "switch <name | owner/name> [enabled|train|review|fix|merge|mainfix] [on|off]";
     const name = need(a, usage);
     const which = SWITCH_NAMES.includes(a[1] as SwitchName) ? a[1] as SwitchName : null;
     const state = which ? a[2] : a[1];
@@ -288,7 +288,7 @@ export const commands = {
     },
   },
   repos: {
-    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [review|fix|merge|mainfix] [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>, each <name> as owner/name or a bare name of the home owner's; as the shell user, with no per-user role check (box operators only)",
+    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [enabled|train|review|fix|merge|mainfix] [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>, each <name> as owner/name or a bare name of the home owner's; as the shell user, with no per-user role check (box operators only)",
     run: async (args: string[]) => {
       const f = args[0] ? sub[args[0]] : undefined;
       if (!f) {

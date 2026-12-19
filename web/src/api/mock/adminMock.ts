@@ -109,7 +109,7 @@ export const MAINTAINER_WRITES = new Set(["designcraft", "craft-libs"]);
 /** Whether the mock user may run the repo: an operator, or a maintainer with write access. */
 export const mayRunMock = (me: { role: string }, repo: string): boolean => me.role === "operator" || (me.role === "maintainer" && MAINTAINER_WRITES.has(repo));
 
-const OFF = { review: false, fix: false, merge: false, mainfix: false };
+const OFF = { enabled: false, train: false, review: false, fix: false, merge: false, mainfix: false };
 
 function buildRepos(role: string): TrackedRepo[] {
   const r = rng(77);

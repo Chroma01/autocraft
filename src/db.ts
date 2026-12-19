@@ -863,6 +863,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // GitHub's repo identity (src/owners.ts keyById, keyOf): its databaseId, and its current name when that is not the key `name`.
   ["repos", "github_id", "INTEGER"],
   ["repos", "gh_name", "TEXT"],
+  // The repo's AutoCraft Enabled switch (src/data/control/switch.ts), with who last flipped it and when: 0, AutoCraft starts and writes nothing there.
+  ["tracked_repos", "enabled", "INTEGER NOT NULL DEFAULT 1"],
+  ["tracked_repos", "enabled_by", "TEXT"],
+  ["tracked_repos", "enabled_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [

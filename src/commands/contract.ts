@@ -124,7 +124,7 @@ export type Request = {
   at?: string;
 };
 
-export type RefusedCode = "not-signed-in" | "no-write-access" | "not-tracked" | "not-found" | "already-answered" | "not-applicable" | "core-off" | "no-runner";
+export type RefusedCode = "not-signed-in" | "no-write-access" | "not-tracked" | "not-found" | "already-answered" | "not-applicable" | "core-off" | "no-runner" | "repo-disabled" | "train-off";
 
 /** One item's result. `line` is the same one-line confirmation (or refusal) on every surface. */
 export type ItemResult =

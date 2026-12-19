@@ -15,7 +15,7 @@ import { guardRepo } from "../github/guard.ts";
 import { ghCheckRun, WritePacedError, type CheckAnnotation, type Writer } from "../github/write.ts";
 import { appDenied } from "../merge/check.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
-import { REPO_SETTINGS, addAudit, listAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
+import { REPO_SETTINGS, addAudit, disabledRepos, listAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
 import {
   AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, clearCiCheckDenied, insertCiRuns, saveCiCheckDenied, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadStepTails, logTailKey, loadOpenCiRuns, loadTasks, restartCiRun, restartCiRuns, TERMINAL,
   updateCiRun, updateCiRuns, type CiConclusion, type CiRunPatch, type CiRunRow, type NewTask, type TaskRecord,
@@ -189,7 +189,9 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   const log = deps.log ?? (() => {});
   const nowMs = (): number => deps.now?.() ?? Date.now();
   const iso = (): string => new Date(nowMs()).toISOString();
-  const [on, open] = await db.together(() => Promise.all([ciRepos(db), loadOpenCiRuns(db)]));
+  const [ciOn, allOpen, off] = await db.together(() => Promise.all([ciRepos(db), loadOpenCiRuns(db), disabledRepos(db)]));
+  // A repo whose AutoCraft Enabled switch is off gets no run, task or check; its open runs wait as they are until it is on again.
+  const on = new Set([...ciOn].filter((r) => !off.has(r))), open = allOpen.filter((r) => !off.has(r.repo));
   if (!on.size && !open.length) return report;
   // The open runs' tasks: a run created or restarted below has none, and those ended for a newer head are left out once ended.
   const [{ targets, mains, isPublic }, tasks] = await db.together(() => Promise.all([

@@ -5,7 +5,7 @@
 // header and the body size on POSTs.
 import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, setMainFixApproval, setRepoSwitch, type HiddenRepos, type RepoSwitchRow } from "../../data/control/index.ts";
 import { shownRepo } from "../../owners.ts";
-import { SWITCH_NAMES, type SwitchName } from "../../core/scope.ts";
+import { SWITCH_NAMES, TRAIN_NAME, type SwitchName } from "../../core/scope.ts";
 import { addTrustedUser, endSessionById, listAccessBlocks, listSessions, loadOverrides, loadTrustedUsers, removeTrustedUser } from "../../data/access/index.ts";
 import type { GithubUser } from "../../github/users.ts";
 import { mayRunRepo } from "../repo-access.ts";
@@ -392,7 +392,7 @@ export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<Re
   return await switchOf(db, req, repo);
 }
 
-const SWITCH_LABEL: Record<SwitchName, string> = { review: "Review", fix: "Fix", merge: "Merge", mainfix: "Fix red main" };
+const SWITCH_LABEL: Record<SwitchName, string> = { enabled: "AutoCraft", train: TRAIN_NAME, review: "Review", fix: "Fix", merge: "Merge", mainfix: "Fix red main" };
 
 export async function track(db: Db, req: Req, on: boolean): Promise<TrackedRepo[]> {
   requireOperator(req, "manage tracked repos");

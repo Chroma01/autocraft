@@ -36,6 +36,7 @@ import { watchJobStalls } from "./job-run.ts";
 import { mergeBreakerKey } from "../item/merge-breaker.ts";
 import { repoArg } from "../cli-repo.ts";
 import { shownRepo } from "../owners.ts";
+import { TRAIN_NAME } from "../core/scope.ts";
 
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
@@ -495,7 +496,7 @@ async function pipeline(args: string[]): Promise<void> {
     const breaker = rest[0]!.startsWith("merge:") ? mergeBreakerKey(repoArg(rest[0]!.slice("merge:".length))) : rest[0]!;
     try {
       await resumeStage(db, breaker, "cli");
-      console.log(`${rest[0]} resumed`);
+      console.log(breaker.startsWith("merge:") ? `${TRAIN_NAME} on for ${rest[0]!.slice("merge:".length)}` : `${rest[0]} resumed`);
     } catch (e) {
       if (e instanceof TripError) die(e.message);
       throw e;

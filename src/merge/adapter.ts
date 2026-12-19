@@ -2,7 +2,8 @@
 // ready items; the train reports what it did as events, which the reducer applies. Nothing in src/merge reads the core's state any
 // other way.
 import type { Db } from "../db/index.ts";
-import { setting, SETTINGS } from "../data/control/index.ts";
+import { setting, SETTINGS, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
+import { repoDisabledText } from "../core/scope.ts";
 import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
@@ -107,6 +108,9 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
   if (passing.has(repo)) { busy(); return { events, batches }; }
   passing.add(repo);
   let left = false;
+  // Merge train or AutoCraft off for the repo (read with the queue): no car starts and nothing lands; the queue and its cars stay
+  // as they are until it is switched on (breakersChanged and switchesChanged wake the lane).
+  let stopped = false;
   try {
     for (let round = 1; ; round++) {
       if (round > 1 && deps.timeUp && (await deps.timeUp())) { log(`merge ${repo}: the job's time is up; what was queued meanwhile waits for the next pass`); left = true; break; }
@@ -119,15 +123,21 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         // merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused). Item steps take
         // no queue lease, so both are read in one snapshot: a PR whose pause starts or lifts meanwhile is in one of them.
         // One wave reads one snapshot (Db.together).
-        const [queued, paused, dryRun] = await db.together(() => Promise.all([mergeQueueRows(db, repo), mergePausedRows(db, repo), mergeDryRun(db, repo)]));
-        rows = queued;
-        seen = new Set(rows.map(markOf));
-        const queue = await rankedQueue(db, repo, rows);
-        const o: PassOptions = { emit: apply, log, dryRun, ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
-        const pass = await trainPass(db, repo, queue.entries, o, deps.train);
-        batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
-        if (pass.left) left = true;
-        wakeAt = pass.wakeAt;
+        const [queued, paused, dryRun, off, tracked] = await db.together(() => Promise.all([mergeQueueRows(db, repo), mergePausedRows(db, repo), mergeDryRun(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db)]));
+        seen = new Set(queued.map(markOf));
+        const why = tracked.get(repo)?.enabled === false ? repoDisabledText(repo) : off ? trainOffText(repo, off) : null;
+        if (why !== null) {
+          log(`merge ${repo}: ${why}; its queue waits`);
+          stopped = true;
+        } else {
+          rows = queued;
+          const queue = await rankedQueue(db, repo, rows);
+          const o: PassOptions = { emit: apply, log, dryRun, ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
+          const pass = await trainPass(db, repo, queue.entries, o, deps.train);
+          batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
+          if (pass.left) left = true;
+          wakeAt = pass.wakeAt;
+        }
       } finally {
         try {
           await deps.flush?.();
@@ -135,6 +145,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           if (!held) await release(db, queueLease(repo), job.id);
         }
       }
+      if (stopped) break;
       if (held) return { events, batches, ...(left ? { left: true as const } : {}), queued: rows.map(markOf), ...(wakeAt ? { wakeAt } : {}) };
       if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
       if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }
