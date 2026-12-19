@@ -462,12 +462,12 @@ export const WORKFLOW_COMMAND_TOOLS = [
   },
   {
     name: "set_repo_switch",
-    description: "Switches one of a repository's switches on or off, as your user. review: AutoCraft triages new issues and reviews the pull requests nobody started; off, it does nothing on its own there and fix and merge go off too. fix: AutoCraft pushes fix-ups, CI fixes, conflict updates and implementations on the work it does on its own; off, its findings are suggestions and nothing pushes on its own. merge: the automatic merge rule takes eligible pull requests to the merge queue; with fix off, only those whose review leaves nothing to fix merge. fix and merge go on only while review is on. mainfix: Fix red main, independent of the others. What people start, approve or command runs with every switch off (what runs on whose Task Runner stays each maintainer's settings). Operators, and maintainers with write access to the repository.",
+    description: "Switches one of a repository's switches on or off, as your user. enabled (AutoCraft Enabled): off, AutoCraft starts nothing and writes nothing to GitHub in the repository and refuses commands there; it keeps reading it. train (Merge train): off, nothing lands in the repository and merge commands are refused; approvals stay and queued pull requests wait until it is on. review: AutoCraft triages new issues and reviews the pull requests nobody started; off, it does nothing on its own there and fix and merge go off too. fix: AutoCraft pushes fix-ups, CI fixes, conflict updates and implementations on the work it does on its own; off, its findings are suggestions and nothing pushes on its own. merge: the automatic merge rule takes eligible pull requests to the merge queue; with fix off, only those whose review leaves nothing to fix merge. fix and merge go on only while review is on. mainfix: Fix red main, independent of the others. What people start, approve or command runs with review, fix and merge off (what runs on whose Task Runner stays each maintainer's settings). Operators, and maintainers with write access to the repository.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "on"],
       properties: {
         repo: { type: "string", description: "The repository, e.g. \"photocraft\"." },
-        switch: { type: "string", enum: ["review", "fix", "merge", "mainfix"], description: "Which switch; review when left out." },
+        switch: { type: "string", enum: ["enabled", "train", "review", "fix", "merge", "mainfix"], description: "Which switch; review when left out." },
         on: { type: "boolean" },
       },
     },
