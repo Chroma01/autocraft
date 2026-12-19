@@ -1732,7 +1732,14 @@ async function sync(args: string[]): Promise<void> {
     // The periodic process runs the same passes in its lanes (src/sync/lanes.ts); this command is a run by hand.
     setDbRole("periodic");
     const db = await openDb();
-    opts.only = opts.only.map(namedRepo);
+    try {
+      opts.only = opts.only.map(namedRepo);
+    } catch (e) {
+      // A --repo that names no repo ends the run with what to write instead; the lock is released below.
+      console.error((e as Error).message);
+      process.exitCode = 1;
+      return;
+    }
     // Its paths' minutes (poll pages, delivery checks), written once a minute and at the end of the run.
     paths = startPathFlush(db, "sync");
     const client = new Client(reserve);
@@ -1968,8 +1975,8 @@ async function chore(name: string, fn: () => Promise<void>, stuck: string[], whe
 }
 
 /**
- * The repo a `--repo` argument names: `owner/name` or a bare name of the home owner's (writtenRepoOf), or a bare name no repo row
- * has, which the run reads under the home owner.
+ * The repo a `--repo` argument names: `owner/name` or a bare name of the home owner's (writtenRepoOf, whose error says what to write
+ * instead), or a bare name no repo row has, which the run reads under the home owner.
  */
 const namedRepo = (s: string): string => s.includes("/") ? writtenRepoOf(s) : writtenRepo(null, s) ?? (knownOwner(s) === null ? s : writtenRepoOf(s));
 
