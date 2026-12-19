@@ -52,10 +52,19 @@ export function homeRepoOf(name: string): string | null {
   return key.includes("/") ? null : key;
 }
 
-/** A repo written in a URL, `owner/name` or an older link's bare name: its key (repoOfSlug, homeRepoOf); a bare name with no home repo stays as given. */
+/**
+ * The repo key an older link's bare name stands for. Older links were written with repo keys, which are unique, so a name that is a
+ * key the API named an owner for is that repo, whoever owns it; otherwise the home owner's repo of that name (homeRepoOf). Null when
+ * there is neither.
+ */
+export function oldLinkRepoOf(name: string): string | null {
+  return Object.hasOwn(owners, name) ? name : homeRepoOf(name);
+}
+
+/** A repo written in a URL, `owner/name` or an older link's bare name: its key (repoOfSlug, oldLinkRepoOf); a bare name that names none stays as given. */
 export function repoOfRef(ref: string): string {
   const i = ref.indexOf("/");
-  return i < 0 ? homeRepoOf(ref) ?? ref : repoOfSlug(ref.slice(0, i), ref.slice(i + 1));
+  return i < 0 ? oldLinkRepoOf(ref) ?? ref : repoOfSlug(ref.slice(0, i), ref.slice(i + 1));
 }
 
 /** A repo as route segments, `owner/name`; the key alone when its owner is not known. */

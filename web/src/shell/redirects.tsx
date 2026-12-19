@@ -1,7 +1,7 @@
 // Paths that moved or went: bookmarks, and links posted on GitHub and Discord, open the page that has their content now.
 import type { ReactElement } from "react";
 import { Navigate, Route, useLocation, useParams } from "react-router-dom";
-import { decisionItem, homeRepoOf, itemPath, repoPath } from "../lib/links";
+import { decisionItem, itemPath, oldLinkRepoOf, repoPath } from "../lib/links";
 import { ALL } from "../api/scope";
 import { useUser } from "./UserContext";
 import { NoRoute } from "./parts";
@@ -14,19 +14,20 @@ function RedirectTo({ to, search }: { to: string; search?: string }) {
 
 /**
  * Old item links, which name the repo by a bare name: `/items/<repo>/<n>`, `/item/<repo>/<n>` and the `<repo>/<n>` form of a
- * decision link. A bare name is the home owner's repo (homeRepoOf); a name no home repo has is not found.
+ * decision link. A bare name is the repo whose key it is, else the home owner's repo of that name (oldLinkRepoOf); a name that is
+ * neither is not found.
  */
 function ItemRedirect() {
   const { repo, number } = useParams();
   const n = Number(number);
   if (!(Number.isInteger(n) && n > 0)) return <RedirectTo to="/" />;
-  const key = repo ? homeRepoOf(repo) : null;
+  const key = repo ? oldLinkRepoOf(repo) : null;
   return key === null ? <NoRoute hidden={[]} /> : <RedirectTo to={itemPath(key, n)} />;
 }
 
-/** An old repo page link, `/repos/<repo>`: the home owner's repo of that name, as ItemRedirect. */
+/** An old repo page link, `/repos/<repo>`: the repo that bare name stands for, as ItemRedirect. */
 function RepoRedirect() {
-  const key = homeRepoOf(useParams().repo ?? "");
+  const key = oldLinkRepoOf(useParams().repo ?? "");
   return key === null ? <NoRoute hidden={[]} /> : <RedirectTo to={repoPath(key)} />;
 }
 
