@@ -16,7 +16,7 @@ import { semanticHits } from "./similarFixtures";
 import type { DiscordFilingAdded, DiscordSetup } from "../types";
 import { downloadsReport } from "./downloadsMock";
 import { mainCi } from "./mainCiMock";
-import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, progress, type MockRole } from "./fixtures";
+import { MOCK_HOME, MOCK_USERS, mockOwnerOf, mockSlugOf, NOW, REPOS, SEARCH_POOL, progress, type MockRole } from "./fixtures";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const nowIso = () => new Date(NOW).toISOString();
@@ -101,6 +101,8 @@ export function createMockApi(): Api {
         watched: new URLSearchParams(location.search).get("inuse") === "1" && i === 3,
         review: false,
         runner: false,
+        command: false,
+        alerts: false,
         defaultRepo: null,
         category: i % 10 < 5 ? "Community" : "Development",
       };
@@ -119,7 +121,7 @@ export function createMockApi(): Api {
       settings: mcpMock.meSettings,
     }),
     repos: () => wait(REPOS, 10),
-    repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
+    repoOwners: () => wait({ owners: Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), slugs: Object.fromEntries(REPOS.map((r) => [r, mockSlugOf(r)])), home: MOCK_HOME }, 10),
     reportError: async () => {},
     discord: {
       setup: () => wait(structuredClone(discord)),
@@ -138,6 +140,18 @@ export function createMockApi(): Api {
       setChannelRunner(channelId, runner) {
         if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
         discord.channels.find((c) => c.channelId === channelId)!.runner = runner;
+        changed();
+        return wait(structuredClone(discord));
+      },
+      setChannelCommand(channelId, command) {
+        if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
+        discord.channels.find((c) => c.channelId === channelId)!.command = command;
+        changed();
+        return wait(structuredClone(discord));
+      },
+      setChannelAlerts(channelId, alerts) {
+        if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
+        discord.channels.find((c) => c.channelId === channelId)!.alerts = alerts;
         changed();
         return wait(structuredClone(discord));
       },

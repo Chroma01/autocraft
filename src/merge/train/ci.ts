@@ -524,8 +524,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         const links = car.members.map((m) => `- [${repo}#${m.number}](https://github.com/${slugOf(repo)}/pull/${m.number})${approvalText(granted.rows.get(`${repo}#${m.number}`)?.approved ?? null)}`).join("\n");
         const body = `${on}Lands ${car.members.length} approved pull request${car.members.length === 1 ? "" : "s"} together. Each one is merged with its own commits.\n\n${links}\n`;
         const title = `Integration batch ${car.branch}`;
-        // The open PR of this branch on the pipeline's fork: one a rebuilt car took over from the car it replaces (outside.ts
-        // rebuildFrom), or one a crash after `gh pr create` left, adopted instead of failing on "already exists". Its text is
+        // The open PR of this branch on the pipeline's fork: one a rebuilt car reuses from a car it replaces (outside.ts
+        // reusePrs), or one a crash after `gh pr create` left, adopted instead of failing on "already exists". Its text is
         // rewritten for this car before the push: a text that cannot be rewritten fails the start, so the PR never runs a tip whose
         // PRs and approvals it does not list, and the publish retry tries again.
         const owner = fork.split("/")[0]!;

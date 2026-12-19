@@ -5,6 +5,7 @@
 // rename anyone's. Sending commands is granted on the rule of command connector tokens
 // (mcp.ts): by an operator or a maintainer.
 // Removing deletes the credential: a lease it holds goes back to the queue at its next heartbeat (liveLease).
+import { isAddedStaff } from "./staff.ts";
 import { audit } from "../audit.ts";
 import { revokeToken, setRunnerScopes, type Scopes } from "../mcp/tokens.ts";
 import { HttpError, RateLimiter, share } from "../server/util.ts";
@@ -27,6 +28,7 @@ const body = (req: Req): Record<string, unknown> => {
 
 const staffOnly = (req: Req): void => {
   if (req.user.role === "viewer") throw new HttpError(403, "viewers cannot add Task Runners");
+  if (!isAddedStaff(req.user)) throw new HttpError(403, "only operators and maintainers an operator added add Task Runners");
 };
 
 /** Runs `find` on a user code; a code that finds nothing counts against the login's lookups. */
@@ -47,7 +49,7 @@ async function byCode<T>(req: Req, raw: unknown, find: (code: string) => Promise
 }
 
 /** Whether the signed-in user may let a runner answer. */
-const mayGrantAnswer = (req: Req): boolean => req.user.role === "operator" || req.user.role === "maintainer";
+const mayGrantAnswer = (req: Req): boolean => isAddedStaff(req.user);
 
 /** The `agent` and `answer` ticks of a request body, checked; `hadAnswer`: the runner answers already, so keeping it grants nothing. */
 async function scopesOf(db: Db, req: Req, b: Record<string, unknown>, hadAnswer = false): Promise<Scopes> {

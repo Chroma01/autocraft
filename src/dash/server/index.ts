@@ -18,6 +18,7 @@ import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
 import { visibleTo } from "../api/visible.ts";
+import { resolveRepoArgs } from "../api/item-ref.ts";
 import { t } from "../../i18n/index.ts";
 import { ITEMS_MAX } from "../api/v2/request.ts";
 import { allowedImage, ImageProxy, imageTokenSource, registerImageRepos } from "./images.ts";
@@ -38,6 +39,8 @@ import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
+import { grantHolds, signInAccess } from "./write-access.ts";
+import { isAddedStaff } from "../api/staff.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission, unreadWhy } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
@@ -498,6 +501,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const wait = commandItems.take(session.login.toLowerCase(), route.items(json));
       if (wait) return out({ status: 429, json: { error: tooManyItems(wait) }, headers: { "retry-after": String(wait) } });
     }
+    await resolveRepoArgs(params!, url.searchParams);
     const run = async (): Promise<Res> => await route.handler(db, {
       method, path: url.pathname, params: params!, query: url.searchParams, form: new URLSearchParams(), json,
       user: makeUser(db, box, provider, session, writes, await githubIdentity(db) === "app", read?.permissions),
@@ -611,10 +615,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const problem = plainSignIn ? await signInProblem() : null;
       if (problem) return { r: errorPage(nonce, 503, "Sign-in unavailable", problem), cookies: clear };
       if (await changed()) return { r: errorPage(nonce, 400, "Sign-in failed", "The GitHub identity changed during sign-in. Start again."), cookies: clear };
-      let tokens: Tokens | null, who: GithubUser | null;
+      let tokens: Tokens | null, who: GithubUser | null, signInProvider: Provider | null = null;
       try {
         const p = setupReturn ? setupProvider : row.return_to?.startsWith(AUTHORIZE_PREFIX) ? (appProviderNow() ?? provider) : opts.provider || config.devAuth ? provider : providerFor(config, async () => startedAs);
         if (!p) return { r: noSetup(nonce), cookies: clear };
+        signInProvider = p;
         tokens = await p.exchange(code, row.verifier, callbackUrl);
         who = tokens ? await p.identity(tokens.access) : null;
       } catch (e) {
@@ -641,11 +646,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return { r: { redirect: safeReturnTo(row.return_to.slice(AUTHORIZE_PREFIX.length)) }, cookies: clear };
       }
       const login = who.login;
-      const access = await getAccess(db, login);
-      if (!access) {
-        await auditRefusedSignIn(db, login, { ip });
-        return { r: errorPage(nonce, 403, "Not authorised", `The GitHub account ${login} is not on this dashboard's access list.`), cookies: clear };
+      const signIn = await signInAccess(db, signInProvider!, tokens.access, who, async () => await githubIdentity(db) === "app");
+      if (!signIn.ok && signIn.why === "github") return { r: errorPage(nonce, 502, "Sign-in failed", "GitHub did not answer. Try again in a minute."), cookies: clear };
+      if (!signIn.ok) {
+        await auditRefusedSignIn(db, login, { ip, ...(signIn.why === "not-listed" ? {} : { reason: signIn.why }) });
+        const why = signIn.why === "renamed"
+          ? `The GitHub account ${login} is on this dashboard's access list under an earlier login. An operator can add it under this one.`
+          : `The GitHub account ${login} is not on this dashboard's access list.`;
+        return { r: errorPage(nonce, 403, "Not authorised", why), cookies: clear };
       }
+      const access = signIn.row;
       if (await checkGithubId(db, access.login, who.id) === "mismatch") {
         await auditRefusedSignIn(db, login, { ip, reason: "github-id-mismatch" });
         return { r: errorPage(nonce, 403, "Not authorised", `The GitHub account ${login} is not the account that was added to this dashboard's access list.`), cookies: clear };
@@ -710,10 +720,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return { r: errorPage(nonce, 404, "Not found", "No such page.") };
   }
 
-  /** A request with an operator's or maintainer's session: /healthz/checks gives them its times and counts. */
+  /** A request with the session of an operator or of a maintainer an operator added: /healthz/checks gives them its times and counts. */
   const staffCaller = async (req: IncomingMessage): Promise<boolean> => {
-    const role = (await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE)))?.role;
-    return role === "operator" || role === "maintainer";
+    const s = await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE));
+    return !!s && isAddedStaff(s);
   };
 
   /**
@@ -851,7 +861,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   /** The requests that need a session: the API, the live stream, images and the app's pages. */
   async function withSession(req: IncomingMessage, res: ServerResponse, url: URL, nonce: string, cookieId: string | undefined, isRead: boolean): Promise<void> {
     const method = req.method;
-    const { session, read } = await requestReads(cookieId, isRead ? url.pathname : null);
+    const reads = await requestReads(cookieId, isRead ? url.pathname : null);
+    const { read } = reads;
+    let { session } = reads;
+    if (session && !await grantHolds(db, box, provider, session, async () => await githubIdentity(db) === "app")) {
+      known.note(cookieId, null);
+      session = null;
+    }
     if (!session) {
       const wantsPage = method === "GET" && /text\/html/.test(String(req.headers.accept ?? ""));
       if (wantsPage) {
@@ -929,7 +945,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       ...(opts.vectors && { vectors: opts.vectors }),
-      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
+      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite, { auto: caller.auto }),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
       ...(waiting && { wait: waiting.opts }),
@@ -938,7 +954,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // reads as one, and a read ahead that failed is left to the code that needs it.
     const out = mcpWrites(m) || mcpExternal(m) ? await answer(await hasFreshRunner(db, caller.login)) : await db.shareReads(() => db.together(async () => {
       const [settings, reader, fresh] = await Promise.allSettled([
-        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
+        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false, { auto: caller.auto }), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
       ]);
       const runs = settled(fresh) ?? await hasFreshRunner(db, caller.login), snapshot = settled(settings);
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));

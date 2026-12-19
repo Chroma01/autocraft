@@ -32,23 +32,32 @@ export const redeemLinkCode = async (db: Db, keys: DiscordKeys, code: string, di
 export const loginOf = async (db: Db, keys: DiscordKeys, discordUserId: string): Promise<string | null> =>
   (await access.loginsOfLinks(db, [userHash(keys, discordUserId)])).get(userHash(keys, discordUserId)) ?? null;
 
+/** The login of a Discord account whose link was made with a dashboard code (a verify link proves only the GitHub account), or null. */
+export async function codeLoginOf(db: Db, keys: DiscordKeys, discordUserId: string): Promise<string | null> {
+  const [code, login] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), loginOf(db, keys, discordUserId)]);
+  return code ? login : null;
+}
+
 /**
  * GitHub actors need an AutoCraft login as well as write access to run commands: the Discord account's link must have been made
- * with a dashboard code (a link from the /verify pages proves only the GitHub account), and the login must have an access row.
+ * with a dashboard code (a link from the /verify pages proves only the GitHub account), and the login must have an access row whose
+ * role counts (access.loadLiveAccess). The request's act rule then needs GitHub write access on each item's repo, read live or
+ * cached for at most PERM_READ_TTL (src/remote/permission.ts writeAccess).
  */
 export async function mayCommand(db: Db, keys: DiscordKeys, discordUserId: string, login: string): Promise<boolean> {
-  const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadAccess(db, [login])]);
+  const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadLiveAccess(db, [login])]);
   return code && rows.has(login.toLowerCase());
 }
 
 /**
- * Whether the sender's commands can run: mayCommand, and the access row's role is operator or maintainer (a viewer's commands are
- * refused, as request()'s act rule does).
+ * Whether the sender's commands can run: mayCommand, and an operator gave the access row the role operator or maintainer (a viewer's
+ * commands are refused, as request()'s act rule does). A maintainer by GitHub write access (source `github`) is left out: its
+ * rights are scoped per repo by its dashboard session, and the control panel shows every tracked repo.
  */
 export async function mayRunCommands(db: Db, keys: DiscordKeys, discordUserId: string, login: string): Promise<boolean> {
-  const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadAccess(db, [login])]);
-  const role = rows.get(login.toLowerCase())?.role;
-  return code && (role === "operator" || role === "maintainer");
+  const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadLiveAccess(db, [login])]);
+  const row = rows.get(login.toLowerCase());
+  return code && !!row && row.source === null && (row.role === "operator" || row.role === "maintainer");
 }
 
 // A restricted Task Runner holds only while the Discord account that connected it stays linked to its login: each removal of a link

@@ -18,6 +18,7 @@ import { reader, refOf, veilItem } from "./common.ts";
 import { itemRunnerReasons } from "./runners.ts";
 import { itemState } from "../shown.ts";
 import type { ItemDuplicate, ItemQuestionShape, ItemResponse } from "./shapes.ts";
+import { shownRef } from "../../../owners.ts";
 
 export const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
   !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" || e.end === "unread" || e.end === "source-size" || e.end === "clone-incomplete" || e.end === "packages-missing" || e.end === "cancelled" ? e.error : e.outcome === "failed" ? e.why : null;
@@ -51,7 +52,7 @@ export async function notesRead(db: Db, req: Req): Promise<{ read: number }> {
 export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<ItemResponse> {
   await needVisible(db, req, item.repo);
   const v = await view(db, item, { waits: true });
-  if (!v) throw new HttpError(404, `no item ${refOf(item)} on the core`);
+  if (!v) throw new HttpError(404, `no item ${shownRef(item.repo, item.number)} on the core`);
   const [r, cards, canAct, duplicates, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item), loadHoldStatus(db, [item])]);
   const [talk, runners] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : null, r.staff ? itemRunnerReasons(db, item) : undefined]);
   return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null, runners });

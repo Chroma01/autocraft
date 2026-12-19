@@ -16,7 +16,7 @@ import { loadCalls } from "../data/runners/index.ts";
 import type { Db } from "../db/index.ts";
 
 /** The access row of a login (compared without case), or null. */
-const accessOf = async (db: Db, login: string): Promise<{ login: string; role: string } | null> => [...(await loadAccess(db, [login])).values()][0] ?? null;
+const accessOf = async (db: Db, login: string): Promise<{ login: string; role: string; source: string | null } | null> => [...(await loadAccess(db, [login])).values()][0] ?? null;
 
 export const commands = {
   remote: {
@@ -87,9 +87,14 @@ async function makeToken(args: string[]): Promise<void> {
     process.exit(1);
   }
   const db = await openDb();
-  const role = (await accessOf(db, login))?.role;
+  const listed = await accessOf(db, login);
+  const role = listed?.role;
   if (role !== "maintainer" && role !== "operator") {
     console.error(`refused: ${login} is ${role ? `a ${role}` : "not on the access list"}; only maintainers and operators run model calls`);
+    process.exit(1);
+  }
+  if (listed?.source === "github") {
+    console.error(`refused: ${login} is a maintainer by GitHub write access; an operator makes the row theirs first (access role ${login} maintainer)`);
     process.exit(1);
   }
   let made: Awaited<ReturnType<typeof createToken>>;

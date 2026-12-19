@@ -7,7 +7,7 @@ import { keepMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSucce
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
-import { ownerOf } from "../../owners.ts";
+import { ghNameOf, ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
@@ -26,6 +26,16 @@ const short = (sha: string): string => sha.slice(0, 7);
  * landing's PRs ask a person (`canClear: false`).
  */
 export const PERSON_REFUSAL = /\breviews? (is |are )?required|approving reviews?|code ?owners?|review from|rule violations?|rulesets?\b|repository rules?|base branch policy|protected branch|must be made through|merge queue|required status checks? .*(is|are) expected|signed commits?|linear history|refusing to allow .* to (create or update|update) workflow/i;
+
+/**
+ * The reason of a push GitHub refused for repository rules (GH013), with the rules it names, or null for any other refusal. Pushing
+ * the same commit again gets the same answer: only a person changing the rules or the app's bypass clears it.
+ */
+function ruleRefusal(text: string): string | null {
+  if (!/\bGH013\b|repository rule violations/i.test(text)) return null;
+  const rules = text.split("\n").map((l) => l.replace(/^\s*remote:\s*/, "").trim()).filter((l) => l.startsWith("- ")).map((l) => l.slice(2).trim().replace(/\.$/, ""));
+  return `GitHub's repository rules refused the push to the default branch${rules.length ? `: ${rules.join("; ")}` : ""}`;
+}
 
 /** The summary of a car of one: no integration branch, the PR's head lands as it is. */
 export const SINGLE_NOTE = "car of one: the PR's own CI is green on its head, which descends from the default branch";
@@ -90,7 +100,7 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
   if (train.cars.length || !first || first.resolution) return { kind: "none" };
   let head: string;
   try {
-    head = await ctx.git.fetchPr(ownerOf(ctx.repo), ctx.repo, first.item.number);
+    head = await ctx.git.fetchPr(ownerOf(ctx.repo), ghNameOf(ctx.repo), first.item.number);
   } catch (e) {
     ctx.log(`  ${ctx.repo}#${first.item.number}: its head could not be fetched: ${String((e as Error).message ?? e).slice(0, 160)}`);
     return { kind: "none" };
@@ -213,7 +223,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       return train;
     }
     if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return train;
-    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the landing queue: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
+    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the merge train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
   }
 
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
@@ -257,7 +267,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
       // above the landing that waits for its triage, the car is left as it is until the triage ends.
       if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) return train;
-      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the landing queue: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
+      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the merge train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     // The check a ruleset may require, as success on exactly the tip that lands now (src/merge/check.ts). Without it the landing
@@ -268,7 +278,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // and the push, leaves the success to the status pass (src/merge/check.ts wantedCheck) and to the next pass's landedAlready.
     const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
     if (checked) {
-      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's landing queue lands this commit"), details: { car: topCar.branch } });
+      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's merge train lands this commit"), details: { car: topCar.branch } });
       if (!posted.ok) {
         const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
         ctx.log(`  ${topCar.branch}: not landed: ${why}`);
@@ -294,14 +304,16 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       throw e;
     }
     if (r.code !== 0) {
-      const why = (r.stderr || r.stdout).replace(/\s+/g, " ").trim().slice(0, 300) || `exit code ${r.code}`;
+      const rules = ruleRefusal(`${r.stderr}\n${r.stdout}`);
+      const why = (rules ?? (r.stderr || r.stdout).replace(/\s+/g, " ").trim()).slice(0, 300) || `exit code ${r.code}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
       await reopen();
       if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400), rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
       else await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
-      // A push the rules refuse waits for a person; any other refusal (the default branch moved, GitHub or the network) is read
-      // again by the next pass, which sees the new head as an outside push if it moved.
-      const person = PERSON_REFUSAL.test(why);
+      // A push the rules refuse waits for a person: each PR asks, leaves the queue and so its car, and is not landed again until a
+      // yes, a new head or a move of the default branch (src/item/facts.ts). Any other refusal (the default branch moved, GitHub or
+      // the network) is read again by the next pass, which sees the new head as an outside push if it moved.
+      const person = rules !== null || PERSON_REFUSAL.test(why);
       for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: !person, main: plan.expected, batch: topCar.id });
       return train;
     }

@@ -42,6 +42,7 @@ import { t } from "../i18n/index.ts";
 import { itemId, type View } from "../item/contract.ts";
 import { views as loadViews } from "../item/view.ts";
 import { partLine, partsShown, type PartsShown } from "../prstatus/status.ts";
+import { pipelineLogin } from "../github/pipeline-account.ts";
 import { commentStatuses } from "../public/status.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
@@ -49,6 +50,8 @@ import { MISSING_ACCESS, RestError, THREAD_ARCHIVED, UNKNOWN_CHANNEL, UNKNOWN_ME
 import { parseResult, type ResultAsk, type ResultLine, type ResultPart } from "./result-ask.ts";
 import { followsOf, resultAad as sealAad, sendToFollow, statusAad, type Follow } from "./threads.ts";
 import { discordDetail, type DiscordDetail } from "./visibility.ts";
+import { keyOrWritten } from "../owners.ts";
+import { fitText } from "./repo-ids.ts";
 
 /** Discord allows 2000 characters per message; a result is kept under this. */
 export const RESULT_MAX = 1900;
@@ -100,7 +103,7 @@ export const modelSummary = async (db: Db, a: ResultAsk): Promise<ResultLine[] |
   return r.ok ? r.value : null;
 };
 
-const shortKey = (i: ItemRef): string => `${i.repo.split("/").pop()!}#${i.number}`;
+const shortKey = (i: ItemRef): string => `${keyOrWritten(i.repo)}#${i.number}`;
 const hash = (s: string): string => createHash("sha256").update(s).digest("base64url").slice(0, 22);
 /** Text from GitHub or a model in a message: no mention or link syntax, one line. */
 const plain = (s: string): string => s.replace(/[<>]/g, " ").replace(/\s+/g, " ").trim();
@@ -120,14 +123,14 @@ export function statusOf(v: Pick<View, "state" | "label" | "public">): string {
 export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<string, Glance>> {
   const out = new Map<string, Glance>();
   if (!refs.length) return out;
-  const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
-  const [shown, detail, commentIds] = await db.together(() => Promise.all([loadViews(db, keys), discordDetail(db, refs), loadStatusCommentIds(db, keys.map(itemId))]));
+  const keys = refs.map((r) => ({ repo: keyOrWritten(r.repo), number: r.number }));
+  const [shown, detail, commentIds, login] = await db.together(() => Promise.all([loadViews(db, keys), discordDetail(db, refs), loadStatusCommentIds(db, keys.map(itemId)), pipelineLogin(db)]));
   for (const k of keys) {
     const key = itemId(k);
     const v = shown.get(key);
     const d = detail.get(key) ?? "status", commentId = commentIds.get(key);
     // What is posted: the public form, and the state line only as a question's recommendation.
-    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify([v.parts, partsShown(v)]))}|${v.question?.id ?? ""}` : "-";
+    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify([v.parts, partsShown(v, { login })]))}|${v.question?.id ?? ""}` : "-";
     out.set(key, { v, detail: d, commentId, sig: `${seen}|${d}|${commentId ?? ""}` });
   }
   return out;
@@ -137,8 +140,8 @@ export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<str
 export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<string, Glance>): Promise<Map<string, ItemView>> {
   const out = new Map<string, ItemView>();
   if (!refs.length) return out;
-  const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
-  const [g, statuses, mirror] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs), loadItems(db, keys, "pr")]);
+  const keys = refs.map((r) => ({ repo: keyOrWritten(r.repo), number: r.number }));
+  const [g, statuses, mirror, login] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs), loadItems(db, keys, "pr"), pipelineLogin(db)]);
   for (const ref of refs) {
     const key = shortKey(ref);
     const status = statuses.get(key), at = g.get(key);
@@ -149,7 +152,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
     const view: ItemView = {
       ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: statusOf(v), detail, state: v.state,
       head: v.kind === "pr" ? mirror.get(key)?.head_oid ?? "" : "",
-      result: asking && detail === "full" ? { key: "", asked: v.question!.id, parts, rec: v.line, shown: partsShown(v) } : null,
+      result: asking && detail === "full" ? { key: "", asked: v.question!.id, parts, rec: v.line, shown: partsShown(v, { login }) } : null,
     };
     // Keyed by the text the post shows: the same question asked again posts nothing, a changed one posts anew.
     if (view.result) view.result.key = `q:${hash(shortResult(view))}`;
@@ -158,7 +161,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
   return out;
 }
 
-const button = (label: string, url: string): unknown => ({ type: 2, style: 5, label: label.slice(0, 80), url });
+const button = (label: string, url: string): unknown => ({ type: 2, style: 5, label: fitText(label, 80), url });
 const rows = (buttons: unknown[]): unknown[] => {
   const out: unknown[] = [];
   for (let i = 0; i < buttons.length && out.length < 5; i += ROW_BUTTONS) out.push({ type: 1, components: buttons.slice(i, i + ROW_BUTTONS) });

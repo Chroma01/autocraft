@@ -8,7 +8,7 @@ import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
 import { guardReads, type GuardReads } from "../github/guard.ts";
 import { loadStatusCommentIds } from "../data/github/index.ts";
-import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type EffectClaim, type HeldWrites, type WriteBudget } from "../github/write.ts";
+import { flushHeld, releaseHeld, RepoDisabledError, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type EffectClaim, type HeldWrites, type WriteBudget } from "../github/write.ts";
 import { comparedIssuesOf, FollowUpCapError, followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
@@ -57,7 +57,7 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
       ? (await memo("guard:items", () => loadItemRows(db, items))).get(itemId(ref)) ?? null
       : await one.itemRow(ref)),
     repoGate: async (repo) => (repos.includes(repo)
-      ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, pipelineOn: false, mainFix: false }
+      ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false }
       : await one.repoGate(repo)),
   };
   return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)), ...clock };
@@ -333,6 +333,12 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
         out.capped = (out.capped ?? 0) + 1;
         if (wasPaced(row)) noteHeld(out, row);
       }
+      return false;
+    }
+    // AutoCraft was switched off for the repo since the row was read: no try counted, pending, and left out of the due rows
+    // (dueEffects) until the repo is switched on again.
+    if (e instanceof RepoDisabledError) {
+      await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt: now, error: e.message }));
       return false;
     }
     // The read-only mode refused a write (it was turned on after sendOne looked): final, with no retry, below.

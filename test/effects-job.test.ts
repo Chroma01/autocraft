@@ -71,10 +71,10 @@ function install(exec: Exec): void {
 
 /**
  * Statements each write may add: the item's claim, the identity the write is made as (read for its lane and its audit row), the
- * audit row added before the call, and its finish with the settle after it. The round reads the grant's switches and rows, and
- * books the write budget, once.
+ * tracked repos for the AutoCraft Enabled check (on Postgres the process's held reading serves it), the audit row added before
+ * the call, and its finish with the settle after it. The round reads the grant's switches and rows, and books the write budget, once.
  */
-const PER_WRITE = 6;
+const PER_WRITE = 7;
 
 /**
  * A status comment's writer also reads the PR's status row and item row and its repo's grant (two), saves the status row, and
@@ -116,11 +116,12 @@ test("a merge check costs a fixed number of statements, however many one run sen
 });
 
 /**
- * Statements one write sent alone may cost: the read of what was posted, the guard, the audit around the call and the save. A
+ * Statements one write sent alone may cost: the read of what was posted, the guard, the tracked repos for the AutoCraft Enabled
+ * check, the audit around the call and the save. A
  * comment's audit also reads its earlier tries and the write pace (src/github/write.ts), and a new status comment is stored in
  * the mirror (two, after three reads of the names a comment addresses the pipeline by); neither reads the item's state or view.
  */
-const ONE_WRITE = { "merge-check": 8, "status-comment": 16 } as const;
+const ONE_WRITE = { "merge-check": 9, "status-comment": 17 } as const;
 
 /** Item #1's pending row of `kind`, as the outbox reads it. */
 async function rowOf(w: World, kind: "merge-check" | "status-comment"): Promise<EffectRow> {
@@ -563,10 +564,12 @@ test("a car that forms re-checks its members, not every PR waiting in the repo's
   await expectFlat(async (size) => {
     // queuedSetup: maintainer approval and a session environment (without one next() holds the members on the workspace layer).
     const w = await queuedSetup(size);
-    // Each queued PR's final and pre-merge reviews are done at its head, so next() holds its merge on the queue, or on the car it joined.
+    // Each queued PR's final and pre-merge reviews are done at its head, and state its change as a bug fix, so next() holds its merge
+    // on the queue, or on the car it joined.
+    const change = JSON.stringify({ change: { publicApi: false, defaultChange: false, feature: false, why: "a bug fix" } });
     for (let n = 1; n <= size; n++) for (const scope of ["final", "pre-merge"]) {
-      await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
-        VALUES ('app', ?, 'review', ?, 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, scope, `${n}`.padEnd(40, "a"), T0, T0);
+      await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, result, created_at, ended_at)
+        VALUES ('app', ?, 'review', ?, 0, '{}', ?, 'done', 'replied', ?, ?, ?)`).run(n, scope, `${n}`.padEnd(40, "a"), change, T0, T0);
     }
     const members = Array.from({ length: k }, (_, i) => ({ number: i + 1, head: `${i + 1}`.padEnd(40, "a"), resolved: false }));
     const [car] = await openBurst(w.db, [{ repo: "app", base: "b".repeat(40), tip: "c".repeat(40), below: null, root: "b".repeat(40), members, state: "open" }], AT, "t");

@@ -5,6 +5,7 @@
 import type { StandingReview } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS, type Task, type TakeoverPoint } from "./contract.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { shownOf } from "../owners.ts";
 
 const HOUR_MS = 3_600_000;
 
@@ -84,7 +85,7 @@ const cut = (s: string, n = BODY_MAX): string => (s.length > n ? `${s.slice(0, n
 /** The classification's input as its prompt shows it: JSON with `<` escaped, so no text closes the block. */
 export const takeoverClassifyValue = (c: TakeoverClassifyInput): string =>
   JSON.stringify({
-    ref: c.ref, title: c.title,
+    ref: shownOf(c.ref), title: c.title,
     reviews: c.reviews.map((r) => ({ ...r, body: cut(r.body), threads: r.threads.map((t) => ({ ...t, comments: t.comments.map((x) => ({ ...x, body: cut(x.body, 2_000) })) })) })),
   }, null, 1).replace(/</g, "\\u003c");
 
@@ -157,7 +158,7 @@ export const takeoverProofValue = (c: TakeoverProofInput): string => {
     files.push({ path: f.path, content: n.text });
   }
   return JSON.stringify({
-    ref: c.ref, head: c.head, points: c.points.map((text, i) => ({ n: i + 1, text })), ...(diffCut && { diffCut }), diff,
+    ref: shownOf(c.ref), head: c.head, points: c.points.map((text, i) => ({ n: i + 1, text })), ...(diffCut && { diffCut }), diff,
     ...(!!c.claims?.length && { claims: c.claims }), ...(files.length > 0 && { files }), ...(left.length > 0 && { filesLeftOut: left }),
   }, null, 1).replace(/</g, "\\u003c");
 };

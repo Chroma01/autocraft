@@ -1,4 +1,5 @@
 import type { Api } from "./client";
+import { apiRepo } from "../lib/links";
 import { requestProject, SCOPE_HEADER } from "./scope";
 import type { MySettings, MySettingsChange, PendingRunnerLogin, User, WebErrorReport } from "./types";
 
@@ -7,7 +8,8 @@ function qs(f: object): string {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(f)) {
     if (v === undefined || v === null || v === "") continue;
-    q.set(k, typeof v === "boolean" ? (v ? "1" : "0") : String(v));
+    // The API reads every `repo` parameter as `owner/name`, or bare for the home owner's repo.
+    q.set(k, typeof v === "boolean" ? (v ? "1" : "0") : k === "repo" ? apiRepo(String(v)) : String(v));
   }
   const s = q.toString();
   return s ? `?${s}` : "";
@@ -117,20 +119,20 @@ export function createHttpApi(): Api {
     v2: {
       enabled: () => get("/api/v2/enabled"),
       items: (q) => get(`/api/v2/items${qs(q)}`),
-      item: (repo, number) => get(`/api/v2/items/${encodeURIComponent(repo)}/${number}`),
+      item: (repo, number) => get(`/api/v2/items/${encodeURIComponent(apiRepo(repo))}/${number}`),
       home: () => get("/api/v2/home"),
       queue: (repo) => get(`/api/v2/queue${qs({ repo })}`),
       agents: () => get("/api/v2/agents"),
-      github: (repo, number) => get(`/api/v2/items/${encodeURIComponent(repo)}/${number}/github`),
-      events: (repo, number, before) => get(`/api/v2/items/${encodeURIComponent(repo)}/${number}/events${qs({ before })}`),
-      notesRead: (repo, number) => post(`/api/v2/items/${encodeURIComponent(repo)}/${number}/notes/read`, {}),
-      withdraw: (repo, number, key) => post(`/api/v2/items/${encodeURIComponent(repo)}/${number}/withdraw`, { key }),
+      github: (repo, number) => get(`/api/v2/items/${encodeURIComponent(apiRepo(repo))}/${number}/github`),
+      events: (repo, number, before) => get(`/api/v2/items/${encodeURIComponent(apiRepo(repo))}/${number}/events${qs({ before })}`),
+      notesRead: (repo, number) => post(`/api/v2/items/${encodeURIComponent(apiRepo(repo))}/${number}/notes/read`, {}),
+      withdraw: (repo, number, key) => post(`/api/v2/items/${encodeURIComponent(apiRepo(repo))}/${number}/withdraw`, { key }),
       stats: () => get("/api/v2/stats"),
       statsHeadline: (days) => get(`/api/v2/stats/headline${qs({ days })}`),
       statsCost: (days) => get(`/api/v2/stats/cost${qs({ days })}`),
       statsRates: (window) => get(`/api/v2/stats/rates${qs({ window })}`),
       overview: () => get("/api/v2/overview"),
-      request: (body) => post("/api/v2/request", body),
+      request: (body) => post("/api/v2/request", { ...body, items: body.items.map((i) => ({ repo: apiRepo(i.repo), number: i.number })) }),
     },
     mainCi: () => get("/api/main-ci"),
     contributors: {
@@ -140,16 +142,18 @@ export function createHttpApi(): Api {
       override: (login, input) => post(`/api/contributors/${encodeURIComponent(login)}/override`, input),
     },
     repoSwitch: {
-      get: (repo) => get(`/api/repos/${encodeURIComponent(repo)}/switch`),
-      set: (repo, on) => post(`/api/repos/${encodeURIComponent(repo)}/switch`, { on }),
+      get: (repo) => get(`/api/repos/${encodeURIComponent(apiRepo(repo))}/switch`),
+      set: (repo, name, on) => post(`/api/repos/${encodeURIComponent(apiRepo(repo))}/switch`, { switch: name, on }),
     },
     repoAdmin: {
-      list: () => get("/api/repos/all"),
+      settings: (name) => get(`/api/repos/settings?name=${encodeURIComponent(apiRepo(name))}`),
       track: (name) => post("/api/repos/track", { name }),
       untrack: (name) => post("/api/repos/untrack", { name }),
-      setOptionalCheck: (name, check, on) => post(on ? "/api/repos/optional-check-add" : "/api/repos/optional-check-remove", { name, check }),
-      approveMainFixing: (name, approved) => post(approved ? "/api/repos/mainfix-approve" : "/api/repos/mainfix-revoke", { name }),
-      setBuildFeature: (name, feature, on) => post("/api/repos/build-feature", { name, feature, on }),
+      setOptionalCheck: (name, check, on) => post(on ? "/api/repos/optional-check-add" : "/api/repos/optional-check-remove", { name: apiRepo(name), check }),
+      setBuildFeature: (name, feature, on) => post("/api/repos/build-feature", { name: apiRepo(name), feature, on }),
+      trustedUsers: (name) => get(`/api/repos/${encodeURIComponent(apiRepo(name))}/trusted`),
+      addTrustedUser: (name, login) => post(`/api/repos/${encodeURIComponent(apiRepo(name))}/trusted/add`, { login }),
+      removeTrustedUser: (name, githubId) => post(`/api/repos/${encodeURIComponent(apiRepo(name))}/trusted/remove`, { githubId }),
     },
     inference: {
       get: () => get("/api/settings/inference"),
@@ -200,6 +204,8 @@ export function createHttpApi(): Api {
       setChannel: (channelId, watched) => put("/api/admin/discord/channel", { channelId, watched }),
       setChannelReview: (channelId, review) => put("/api/admin/discord/channel", { channelId, review }),
       setChannelRunner: (channelId, runner) => put("/api/admin/discord/channel", { channelId, runner }),
+      setChannelCommand: (channelId, command) => put("/api/admin/discord/channel", { channelId, command }),
+      setChannelAlerts: (channelId, alerts) => put("/api/admin/discord/channel", { channelId, alerts }),
       setRunnerRoles: (guildId, roleIds) => put("/api/admin/discord/runner-roles", { guildId, roleIds }),
       setChannelRepo: (channelId, repo) => put("/api/admin/discord/channel-repo", { channelId, repo }),
       setContact: (contact) => put("/api/admin/discord/contact", { contact }),
@@ -275,10 +281,16 @@ export function createHttpApi(): Api {
     },
     guidance: {
       list: () => get("/api/prompt-guidance"),
-      get: (repo) => get(`/api/repos/${encodeURIComponent(repo)}/guidance`),
-      check: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/guidance/check`, body),
-      save: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/guidance`, body),
-      rollback: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/guidance/rollback`, body),
+      get: (repo) => get(`/api/repos/${encodeURIComponent(apiRepo(repo))}/guidance`),
+      check: (repo, body) => post(`/api/repos/${encodeURIComponent(apiRepo(repo))}/guidance/check`, body),
+      save: (repo, body) => post(`/api/repos/${encodeURIComponent(apiRepo(repo))}/guidance`, body),
+      rollback: (repo, body) => post(`/api/repos/${encodeURIComponent(apiRepo(repo))}/guidance/rollback`, body),
+    },
+    reviewInstructions: {
+      get: (repo) => get(`/api/repos/${encodeURIComponent(repo)}/review-instructions`),
+      check: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/review-instructions/check`, body),
+      save: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/review-instructions`, body),
+      rollback: (repo, body) => post(`/api/repos/${encodeURIComponent(repo)}/review-instructions/rollback`, body),
     },
     async signOut() {
       await call("POST", "/api/signout");

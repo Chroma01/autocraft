@@ -13,7 +13,7 @@ import { sameDefect, type DupeReading } from "../src/effects/followup-dupes.ts";
 import { issueBody, locationOf } from "../src/effects/followup-template.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { effectsOf } from "../src/data/item/index.ts";
-import type { EffectRow } from "../src/effects/contract.ts";
+import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import type { Exec } from "../src/github/git.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
@@ -34,6 +34,50 @@ async function approvedRow(db: Db): Promise<ItemRow> {
   assert.ok(await writeItemRow(db, row, r.version));
   return (await loadItemRow(db, ITEM))!;
 }
+
+test("a listed part the filing refuses is noted on the item and logged, not dropped silently", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "AutoCraft retries forever", source: "review", blocking: true, state: "listed" }]);
+  const unfiled: string[] = [];
+  const logged: string[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+  try {
+    assert.deepEqual(await followUpEffects(db, ITEM, AT, [], [], unfiled), []);
+  } finally {
+    console.log = log;
+  }
+  assert.equal(unfiled.length, 1);
+  assert.match(unfiled[0]!, /AutoCraft retries forever/);
+  assert.ok(logged.some((line) => /listed part 1 of .* is not filed/.test(line)), "the refusal is logged");
+  await tdb.close();
+});
+
+test("a listed part's class names its filed issue as a post-merge finding's is, and starts no automatic fix", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Token is written to the log", source: "review", blocking: true, class: "security", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "security");
+  assert.ok(e.title.includes("Token is written to the log") && e.title !== "Token is written to the log", "the title names the class");
+  assert.ok(!e.regression, "a pre-merge part is no regression: no automatic fix starts");
+  await tdb.close();
+});
+
+test("a listed regression part is filed as a regression, so its automatic fix starts as a post-merge one's does", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Drops the last row", source: "review", blocking: true, class: "regression", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "regression");
+  assert.equal(e.regression, true, "a pre-merge regression is a regression: the automatic fix and the daily-cap exemption apply");
+  await tdb.close();
+});
 
 test("a listed part is filed once and a post-merge review is due only after AutoCraft pushed", async () => {
   const tdb = await testDatabase();
@@ -112,7 +156,7 @@ test("a post-merge review's classed blocking findings, security and data loss to
   await enqueue(db, effects, AT);
   // The repo is tracked and the mirror has the issues as they are filed, so the reducer applies each automatic fix's command.
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: ITEM.repo, added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: ITEM.repo, added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   for (let i = 41; i <= 45; i++) await q.run(q.k.insertInto("main.items").values({ repo: ITEM.repo, number: i, kind: "issue", state: "OPEN", author: "lee", title: `Issue ${i}`, body: "" }));
   let n = 40;
   const numbers = new Map<string, number>();
@@ -168,7 +212,7 @@ test("a comment effect sent again after its lease ran out finds the comment its 
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   const item = { repo: "app", number: 1 };
@@ -248,6 +292,24 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "private" }]);
   const [hidden] = await followUpEffects(db, app, AT);
   assert.ok(hidden?.kind === "open-issue" && !hidden.body.includes("in corelib"), "a public repo's follow-up never names a private upstream");
+  await tdb.close();
+});
+
+test("a regression part filed in an upstream repo starts no automatic fix: that fix targets an issue of the PR's own repo", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const app = { repo: "widget", number: 9 };
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
+  for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
+  await writeSetting(db, "pipeline_enabled", "1");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
+  const r = await ensureItemRow(db, app, "pr", AT);
+  const parts = [{ n: 1, title: "The colour parser drops the alpha channel", detail: "Broken.", source: "review" as const, blocking: true, class: "regression" as const, placement: { upstream: "corelib", issueIn: "upstream" as const }, state: "listed" as const }];
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
+  const [up] = await followUpEffects(db, app, AT);
+  assert.ok(up?.kind === "open-issue" && up.repo === "corelib", "filed upstream");
+  assert.equal(up.class, "regression");
+  assert.ok(!up.regression, "an upstream issue number is no issue of the PR's repo");
   await tdb.close();
 });
 
@@ -384,7 +446,7 @@ test("a follow-up that is the same defect as an open follow-up of its file becom
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));
@@ -437,7 +499,7 @@ async function setupCapFixture(o: { max: string; match: (title: string, issue: n
   await writeSetting(db, "core_v2", "1");
   await writeSetting(db, "followup_daily_max", o.max);
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));

@@ -1,5 +1,6 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
+import { MOCK_HOME } from "./fixtures";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS, updatedRange } from "../../../../src/core/item-query.ts";
@@ -37,7 +38,7 @@ const rows: ItemsRow[] = [
     { priority: "P2", comments: 4, reactions: 7, discord: 1, labels: ["bug", "export", "color", "needs-repro"], updatedAt: "2026-11-29T09:58:00Z" }),
   row("photocraft", 12025, "pr", "Rework layer blending", "jo", { state: "parked" as never, label: "Waiting", delayed: true, line: "Waiting for mira's Task Runner (offline since 11-23 14:02)", task: task(4, "review", "mira") },
     { waitsForRunner: true, priority: "P2", size: "L", ci: "green", comments: 12, reactions: 1, labels: ["rendering"], team: true, updatedAt: "2026-11-29T09:40:00Z" }),
-  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/storytold/craft-libs/pull/131" } } } },
+  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/acme/craft-libs/pull/131" } } } },
     { priority: "P1", size: "M", ci: "pending", comments: 2, linked: 897, labels: ["dependencies"], team: true, updatedAt: "2026-11-29T09:31:00Z" }),
   row("texturecraft", 861, "pr", "Normal map baking leaves seams on mirrored UVs", "rin", { state: "author" as never, label: "Waiting for author", line: "Waiting for rin: the review asks for a test scene that shows the seam." },
     { priority: "P2", size: "M", ci: "red", comments: 5, labels: ["bug", "baking"], updatedAt: "2026-11-29T09:12:00Z" }),
@@ -53,6 +54,10 @@ const rows: ItemsRow[] = [
     { priority: "P2", size: "S", ci: "red", comments: 3, linked: 11990, labels: ["export"], updatedAt: "2026-11-28T17:30:00Z" }),
   row("texturecraft", 858, "pr", "Draft: procedural noise node graph", "rin", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
     { size: "XL", draft: true, updatedAt: "2026-11-28T15:12:00Z" }),
+  row("font-preview-service", 44, "pr", "Render previews of variable fonts at their default axes", "noor", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", size: "S", ci: "green", comments: 1, labels: ["preview"], updatedAt: "2026-11-28T14:05:00Z" }),
+  row("craft-anything", 73, "issue", "Sandbox loses its scratch files on restart", "kai", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", comments: 2, labels: ["bug"], updatedAt: "2026-11-28T12:40:00Z" }),
 ];
 const GH_BODY = `The chunk reader stops one byte short when a chunk ends exactly on a buffer boundary, so the CRC check reads the next chunk's length byte.
 
@@ -397,7 +402,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
     },
     train: [{
-      repo: "photocraft", link: "/landing-queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      repo: "photocraft", link: "/merge-train?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
       rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
       waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
     }],
@@ -406,7 +411,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       tasks: { queued: c(9, "/agents"), running: c(17, "/agents") },
       jobs: { queued: 4, running: 38, ceiling: staff ? 60 : null },
       effects: { n: 2, oldest: ago(1) },
-      writeBudget: staff ? [{ identity: "app", owner: "storytold", used: 212, limit: 500 }, { identity: "user:mira", owner: "storytold", used: 18, limit: 500 }] : null,
+      writeBudget: staff ? [{ identity: "app", owner: MOCK_HOME, used: 212, limit: 500 }, { identity: "user:mira", owner: MOCK_HOME, used: 18, limit: 500 }] : null,
       failedJobs: [{ step: "review", n: 2, link: "/pipeline?state=failed" }],
       breakers: [],
     },

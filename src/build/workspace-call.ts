@@ -167,9 +167,10 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
 /**
  * queueWorkspaceCall for a call that holds its workspace alone (no sibling), noted as the latest call of task run `runId` in the
  * same write (src/remote/calls.ts enqueueBoundCall): on Postgres one round trip. Null, queuing nothing, when the run's task no longer
- * runs or the run ended; a 409 when the workspace is not live or another call holds it.
+ * runs or the run ended; a 409 when the workspace is not live or another call holds it. `turnState`: the turn loop's state the
+ * note keeps with the call (TaskRun.turnState), as JSON.
  */
-export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, runId: number): Promise<number | null> {
+export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, runId: number, turnState?: string): Promise<number | null> {
   if (r.sibling || r.forLogin === undefined) throw new BuildError(400, "a noted workspace call holds its workspace alone, on a bound Task Runner");
   const { bundle, referenceRepo } = workspaceCallBundle(r);
   // The claim level is read in the queueing statement, from the call's item.
@@ -178,7 +179,7 @@ export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, r
     ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
     forLogin: r.forLogin, boundSlot: r.boundSlot === true, ...(r.restricted && { restricted: true }), ...(r.lane && { lane: r.lane }),
     bundle, workspaceId: r.workspaceId,
-  }, { runId, locks: [workspaceDomain(r.workspaceId)], liveStates: LIVE_STATES });
+  }, { runId, locks: [workspaceDomain(r.workspaceId)], liveStates: LIVE_STATES, ...(turnState !== undefined && { turnState }) });
   if ("id" in out) return out.id;
   const why = out.refused;
   if (why.why === "stopped") return null;

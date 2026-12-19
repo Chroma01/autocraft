@@ -75,8 +75,8 @@ test("a real defect is filed once; new evidence becomes one comment a day on tha
   const gh: { args: string[]; input: string }[] = [];
   const exec: Exec = async (_cmd, args, o) => {
     gh.push({ args, input: String((o as { input?: string } | undefined)?.input ?? "") });
-    if (args[0] === "issue" && args[1] === "create") return { code: 0, stdout: "https://github.com/storytold/app/issues/501\n", stderr: "" };
-    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: "https://github.com/storytold/app/issues/501#issuecomment-1\n", stderr: "" };
+    if (args[0] === "issue" && args[1] === "create") return { code: 0, stdout: "https://github.com/home-org/app/issues/501\n", stderr: "" };
+    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: "https://github.com/home-org/app/issues/501#issuecomment-1\n", stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   };
   const file = (now: number) => runEvalFiling(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, { exec, now: () => new Date(now) });
@@ -151,7 +151,7 @@ test("posted text carries no known login (bare, mentioned, in code or a path), h
   }]);
   const posted: string[] = [];
   const exec: Exec = async (_cmd, args, o) => {
-    if (args[0] === "issue" && args[1] === "create") { posted.push(args.join(" "), String((o as { input?: string } | undefined)?.input ?? "")); return { code: 0, stdout: "https://github.com/storytold/app/issues/9\n", stderr: "" }; }
+    if (args[0] === "issue" && args[1] === "create") { posted.push(args.join(" "), String((o as { input?: string } | undefined)?.input ?? "")); return { code: 0, stdout: "https://github.com/home-org/app/issues/9\n", stderr: "" }; }
     return { code: 0, stdout: "", stderr: "" };
   };
   try {
@@ -415,7 +415,7 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   const gh: { args: string[]; input: string }[] = [];
   const exec: Exec = async (_cmd, args, o) => {
     gh.push({ args, input: String((o as { input?: string } | undefined)?.input ?? "") });
-    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: `https://github.com/storytold/app/issues/${args[2]}#issuecomment-${gh.length}\n`, stderr: "" };
+    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: `https://github.com/home-org/app/issues/${args[2]}#issuecomment-${gh.length}\n`, stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   };
   const closes: { id: string; reason?: string; dup?: string }[] = [];
@@ -527,7 +527,7 @@ test("causes whose detector misreads its records file one issue per detector, an
   await saveEvalCauses(db, [startGap("fix", NOW - H, "detector-wrong"), startGap("review", NOW - 2 * H, "detector-wrong")]);
   const created: string[] = [];
   const exec: Exec = async (_cmd, args, o) => {
-    if (args[0] === "issue" && args[1] === "create") { created.push(String((o as { input?: string } | undefined)?.input ?? "")); return { code: 0, stdout: `https://github.com/storytold/app/issues/${600 + created.length}\n`, stderr: "" }; }
+    if (args[0] === "issue" && args[1] === "create") { created.push(String((o as { input?: string } | undefined)?.input ?? "")); return { code: 0, stdout: `https://github.com/home-org/app/issues/${600 + created.length}\n`, stderr: "" }; }
     return { code: 0, stdout: "", stderr: "" };
   };
   const file = (now: number) => runEvalFiling(db, { repo: "app", by: { operator: OPERATOR } }, () => {}, { exec, now: () => new Date(now) });
@@ -573,7 +573,7 @@ test("an investigation gets the head and the commits since the cause was first s
   const read: { repo: string; head: string; since: string }[] = [];
   let created = 0;
   const exec: Exec = async (_cmd, args) => {
-    if (args[0] === "issue" && args[1] === "create") { created++; return { code: 0, stdout: "https://github.com/storytold/app/issues/700\n", stderr: "" }; }
+    if (args[0] === "issue" && args[1] === "create") { created++; return { code: 0, stdout: "https://github.com/home-org/app/issues/700\n", stderr: "" }; }
     return { code: 0, stdout: "", stderr: "" };
   };
   const deps: EvalDeps = {
@@ -657,7 +657,7 @@ test("a detector's issue is not quiet while its causes are misread, a new one ga
     if (args[0] === "issue" && args[1] === "create") {
       if (fail) return { code: 1, stdout: "", stderr: "HTTP 422: Validation Failed" };
       created.push(String((o as { input?: string } | undefined)?.input ?? ""));
-      return { code: 0, stdout: `https://github.com/storytold/app/issues/${600 + created.length}\n`, stderr: "" };
+      return { code: 0, stdout: `https://github.com/home-org/app/issues/${600 + created.length}\n`, stderr: "" };
     }
     return { code: 0, stdout: "", stderr: "" };
   };

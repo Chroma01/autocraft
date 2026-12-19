@@ -8,6 +8,7 @@ import { loadPermissions, permKey, PERM_READ_TTL, PERM_WRITE_TTL, savePermission
 import { loadRepos } from "../data/mirror/index.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 import { t } from "../i18n/index.ts";
+import { ghNameOf } from "../owners.ts";
 
 export const APP_PERMISSION_TTL = 60_000;
 
@@ -54,7 +55,7 @@ async function lookup(db: Db, login: string, repo: string, deps: PermissionDeps)
     return { kind: "unavailable" };
   }
   try {
-    const r = await call(deps.apiBase ?? GITHUB_API, `/repos/${encodeURIComponent(row.owner)}/${encodeURIComponent(repo)}/collaborators/${encodeURIComponent(login)}/permission`, token) as { permission?: unknown; role_name?: unknown };
+    const r = await call(deps.apiBase ?? GITHUB_API, `/repos/${encodeURIComponent(row.owner)}/${encodeURIComponent(ghNameOf(repo))}/collaborators/${encodeURIComponent(login)}/permission`, token) as { permission?: unknown; role_name?: unknown };
     const role = typeof r.role_name === "string" ? r.role_name : "";
     const permission = WRITE_PERMISSIONS.has(role) ? role : typeof r.permission === "string" ? r.permission : "none";
     await savePermissions(db, [{ login, repo, permission, checkedAt: new Date().toISOString() }]);

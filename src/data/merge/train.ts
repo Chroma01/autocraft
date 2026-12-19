@@ -194,6 +194,17 @@ export async function updateCars(db: Db, repo: string, rows: readonly CarUpdate[
 }
 
 /**
+ * Ends cars (`ended`, as updateCars) and opens the layered batch that replaces them (`cars`, as openBurst) in one write, under the
+ * repo's merge domain: a stop before the commit leaves the old cars as they were, never ended with no cars in their place.
+ */
+export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdate[], cars: readonly NewCar[], at: string, runId: string): Promise<Car[]> {
+  return await db.write(async () => {
+    await updateCars(db, repo, ended);
+    return await openBurst(db, cars, at, runId);
+  }, { locks: [mergeDomain(repo)] });
+}
+
+/**
  * Records that car `car` landed: the car merged at `mainSha`, a `merges` row, the mirror's merged state, a stage event and a `merge`
  * audit row per member. A `merges` row's path is read from the member's item row in the same statement: `maintainer` when a person
  * approved the merge, `rule` when the automatic merge rule did, and `rule` when the row names no person, so a merge nobody can be
@@ -246,20 +257,55 @@ export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promis
 }
 
 /** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
-export type OutsideSeen = { head: string; at: string; first: string };
+export type OutsideSeen = { head: string; at: string; first: string; ready?: true };
+
+/** The repo's outside push waited on, or null, with the outside pushes it kept (outside_history; empty when none): the pass's one read of both. 1 statement. */
+export async function loadOutsideSeries(db: Db, repo: string): Promise<{ seen: OutsideSeen | null; history: OutsidePush[] }> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first", "outside_history"]).where("repo", "=", repo));
+  const stored = parseOutsideHistory(r?.outside_history);
+  const history = stored.map(({ head, at }) => ({ head, at }));
+  if (!r?.outside_sha || !r.outside_at || !r.outside_first) return { seen: null, history };
+  const seen = { head: r.outside_sha, at: r.outside_at, first: r.outside_first };
+  return { seen: stored.some((p) => p.head === seen.head && p.readySince === seen.first) ? { ...seen, ready: true } : seen, history };
+}
 
 /** The repo's outside push waited on, or null. 1 statement. */
 export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen | null> {
-  const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first"]).where("repo", "=", repo));
-  return r?.outside_sha && r.outside_at && r.outside_first ? { head: r.outside_sha, at: r.outside_at, first: r.outside_first } : null;
+  return (await loadOutsideSeries(db, repo)).seen;
 }
 
-/** Sets or clears (null) the repo's outside push waited on. 1 statement. */
-export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string): Promise<void> {
+/** An outside push the train saw: the default branch head, and when it was first seen (src/merge/train/outside.ts withOutsidePush). */
+export type OutsidePush = { head: string; at: string };
+
+// Preserve the existing history-array format; only the current pending head carries a readiness marker.
+type StoredOutsidePush = OutsidePush & { readySince?: string };
+
+function parseOutsideHistory(raw: string | null | undefined): StoredOutsidePush[] {
+  try {
+    const v = JSON.parse(raw ?? "[]") as unknown;
+    return Array.isArray(v) ? v.filter((p): p is StoredOutsidePush => typeof p?.head === "string" && typeof p?.at === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The outside pushes the repo's series kept (outside_history; the series' ending does not clear them). Empty when none. 1 statement. */
+export async function loadOutsideHistory(db: Db, repo: string): Promise<OutsidePush[]> {
+  return (await loadOutsideSeries(db, repo)).history;
+}
+
+/**
+ * Sets or clears (null) the repo's outside push waited on, and, when given, stores the outside pushes seen (`history`) in the same
+ * write. 1 statement. Without `history` the stored pushes are kept.
+ */
+export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string, history?: readonly OutsidePush[]): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  const values = { repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null };
+  const recorded = history?.map(({ head, at }) => seen?.ready && seen.head === head ? { head, at, readySince: seen.first } : { head, at });
+  const row = recorded ? { ...values, outside_history: JSON.stringify(recorded) } : values;
+  const set = history ? kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at", "outside_history"]) : kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"]);
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values(row).onConflict((oc) => oc.column("repo").doUpdateSet(set))), { locks: [mergeDomain(repo)] });
 }
 
 /** The train's outside rebuilds within the rebuild cap's window (src/merge/train/outside.ts outsideCap): when each ran. */
@@ -298,15 +344,12 @@ export async function handOverCarBranch(db: Db, repo: string, o: { branch: strin
 /**
  * What the train remembers of the repo's PRs from pass to pass, by PR number: `unreadable`, a head its clone could not read (src/merge/train/pass.ts
  * unreadable heads: `fails` in a row, out of cars until `until`, null past the last period); `single`, the PR head and default branch
- * head of the last car-of-one try; `stale`, the stale CI check's answer (src/merge/train/risk.ts staleRisk): the PR head and default branch
- * head it was read at, and why the PR's CI is stale, or null. `at`: when each was noted. `version`: the code version that noted them (a
- * release forgets them, except `stale`: a git read of the PR head, which no release changes).
+ * head of the last car-of-one try. `at`: when each was noted. `version`: the code version that noted them (a release forgets them).
  */
 export type TrainMarks = {
   version: string | null;
   unreadable: Record<string, { head: string; why: string; fails: number; until: string | null; at: string }>;
   single: Record<string, { head: string; main: string; at: string }>;
-  stale: Record<string, { head: string; main: string; text: string | null }>;
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */
@@ -315,9 +358,9 @@ export async function loadTrainMarks(db: Db, repo: string): Promise<TrainMarks> 
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["train_marks"]).where("repo", "=", repo));
   try {
     const v = JSON.parse(r?.train_marks ?? "{}") as Partial<TrainMarks>;
-    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {}, stale: v.stale ?? {} };
+    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {} };
   } catch {
-    return { version: null, unreadable: {}, single: {}, stale: {} };
+    return { version: null, unreadable: {}, single: {} };
   }
 }
 
@@ -506,15 +549,46 @@ export async function loadPublishFailures(db: Db, repo: string, since: string, p
   return { count, inRow, lastAt, lastInRowAt };
 }
 
-/** An ended car whose integration branch was pushed and is not deleted yet. */
-export type EndedCarBranch = { id: number; branch: string; fork: string; prNumber: number | null; state: BatchState };
+/**
+ * An ended car whose integration branch was pushed and is not deleted yet; `endedAt`: when its row last changed; `retired`: its PR is
+ * closed, merged or being closed (retireCarPrs).
+ */
+export type EndedCarBranch = { id: number; branch: string; fork: string; prNumber: number | null; state: BatchState; endedAt: string; retired: boolean };
 
 /** The repo's ended cars whose integration branch was pushed and not deleted yet, oldest first, at most `limit`. 1 statement. */
 export async function loadEndedCarBranches(db: Db, repo: string, limit: number): Promise<EndedCarBranch[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "branch", "fork", "pr_number", "state"]).where("repo", "=", repo)
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "branch", "fork", "pr_number", "state", "updated_at", "pr_retired"]).where("repo", "=", repo)
     .where("state", "not in", ACTIVE_BATCH).where("fork", "is not", null).where("branch_gone", "=", 0).orderBy("id").limit(limit));
-  return rows.map((r) => ({ id: Number(r.id), branch: r.branch, fork: r.fork!, prNumber: numOrNull(r.pr_number), state: r.state as BatchState }));
+  return rows.map((r) => ({ id: Number(r.id), branch: r.branch, fork: r.fork!, prNumber: numOrNull(r.pr_number), state: r.state as BatchState, endedAt: r.updated_at, retired: !!Number(r.pr_retired) }));
+}
+
+/** The integration PR an ended car left on its branch: the newest such car of the branch. */
+export type EndedCarPr = { id: number; branch: string; fork: string; pr: number };
+
+/**
+ * The integration PRs ended cars of the repo left open as far as the rows know (a PR on a branch not deleted, of a car that did not
+ * land, not retired), one per branch (its newest car's), oldest PR first. 1 statement.
+ */
+export async function loadEndedCarPrs(db: Db, repo: string): Promise<EndedCarPr[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "branch", "fork", "pr_number", "pr_retired"]).where("repo", "=", repo)
+    .where("state", "not in", [...ACTIVE_BATCH, "merged"]).where("fork", "is not", null).where("pr_number", "is not", null).where("branch_gone", "=", 0).orderBy("id"));
+  // The newest PR of a branch is the one that can be open on it: an older one there was closed when the newer one opened.
+  const byBranch = new Map<string, EndedCarPr & { retired: boolean }>();
+  for (const r of rows) byBranch.set(r.branch, { id: Number(r.id), branch: r.branch, fork: r.fork!, pr: Number(r.pr_number), retired: !!Number(r.pr_retired) });
+  return [...byBranch.values()].filter((e) => !e.retired).map(({ retired: _r, ...e }) => e).sort((a, b) => a.pr - b.pr);
+}
+
+/**
+ * Records that the integration PRs `prs` of `repo` are closed, merged or being closed, on every car row that names them: no new car
+ * reuses them (loadEndedCarPrs), and the sweep closes one still open. 1 statement.
+ */
+export async function retireCarPrs(db: Db, repo: string, prs: readonly number[]): Promise<void> {
+  if (!prs.length) return;
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.updateTable("merge_batches").set({ pr_retired: 1 }).where("repo", "=", repo).where(kx.inList(db, "pr_number", [...prs], "bigint"))),
+    { locks: [mergeDomain(repo)] });
 }
 
 /** Records that the integration branches of cars of `repo` are deleted. 1 statement. */

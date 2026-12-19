@@ -819,7 +819,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       await send(state, { kind: "breaker-changed", ref: `breaker:${key}`, at: now(), keys: [{ kind: "paused", ref: `breaker:${key}` }] });
     },
     async switchRepo(repo, on, by) {
-      await setRepoSwitches(state.db, [{ repo, on }], by);
+      // On turns every switch of automatic work on, off turns Review off, which takes Fix and Merge with it.
+      await setRepoSwitches(state.db, on ? [{ repo, on }, { repo, on, switch: "fix" }, { repo, on, switch: "merge" }] : [{ repo, on }], by);
       await send(state, { kind: "switch-changed", at: now(), repo, keys: [{ kind: "paused", ref: refs.switch(repo) }] });
     },
     failNextBatch(repo) {

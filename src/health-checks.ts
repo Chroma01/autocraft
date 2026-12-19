@@ -4,7 +4,7 @@ import { queueWhy, type QueueWhy } from "./sched/build-queue-why.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/step-title.ts";
 import { itemPath } from "../web/src/lib/links.ts";
-import { knownOwner } from "./owners.ts";
+import { knownSlug } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
@@ -427,7 +427,7 @@ function pollBehind(nowMs: number, f: HealthFacts): Check | null {
 }
 
 /** `owner/name` for a check's text; a repo without a known owner still gets its check, never a throw that fails every check. */
-const shownSlug = (repo: string): string => `${knownOwner(repo) ?? "(owner unknown)"}/${repo}`;
+const shownSlug = (repo: string): string => knownSlug(repo) ?? `(owner unknown)/${repo}`;
 
 async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const errors = f.repoErrors;
@@ -850,11 +850,11 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
     for (const n of names) e.checks.add(n);
   }
   const out: Check[] = [...byRepo].map(([repo, e]) => ({
-    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/landing-queue",
-    text: `The landing queue in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
-    brief: "A landing queue waits for a required check",
+    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/merge-train",
+    text: `The merge train in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
+    brief: "A merge train waits for a required check",
   }) satisfies Check);
-  return out.length ? out : [ok("train-checks", "/landing-queue", { group: "steps" })];
+  return out.length ? out : [ok("train-checks", "/merge-train", { group: "steps" })];
 }
 
 /**
@@ -1016,12 +1016,16 @@ async function webhookFailuresCheck({ f }: CheckCtx): Promise<Check[]> {
  * The p99 of the time from GitHub's creation of an item to its `opened` event in the core, over the items opened in the last hour:
  * ok with it as the text, warn when it passes the new-items path's target.
  */
+/** What new items should take to reach the core when nothing fails: the webhook's re-read. The check warns only over the target. */
+const NEW_ITEM_GOAL_MS = 10_000;
+
 async function newItemLatencyCheck({ f }: CheckCtx): Promise<Check[]> {
   const xs = [...f.newItemLatencies].sort((a, b) => a - b);
   if (!xs.length) return [ok("new-item-latency", "/pipeline")];
-  const p99 = xs[Math.min(xs.length - 1, Math.ceil(0.99 * xs.length) - 1)]!;
+  const at = (q: number): number => xs[Math.min(xs.length - 1, Math.max(0, Math.ceil(q * xs.length) - 1))]!;
+  const p99 = at(0.99);
   const target = PATHS["new-items"]!.targetMs!;
-  const text = `New items reached the core ${seconds(p99)} after GitHub created them (p99 of ${xs.length} in the last hour)`;
+  const text = `New items reached the core ${seconds(p99)} after GitHub created them (p99 of ${xs.length} in the last hour; median ${seconds(at(0.5))}, goal ${seconds(NEW_ITEM_GOAL_MS)})`;
   return [p99 > target
     ? { id: "new-item-latency", state: "warn", since: null, count: xs.length, to: "/pipeline", brief: "New items reach AutoCraft late", text: `${text}, over the target of ${seconds(target)}` }
     : ok("new-item-latency", "/pipeline", { text, count: xs.length })];

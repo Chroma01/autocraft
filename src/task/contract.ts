@@ -6,6 +6,7 @@ import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
 import type { InputDeps, SessionDeps, TurnAs, TurnReply } from "./session.ts";
 import type { UpstreamClones } from "./upstreams.ts";
+import type { EjectSource } from "../merge/train/types.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -81,6 +82,11 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
+  /**
+   * `review` (final) of a fresh check (Part.verify): the parts the check reads at the head. A finding that names a target confirms
+   * it; a separate, explicit clearance can clear it (src/item/reduce.ts verifyEnds).
+   */
+  verify?: number[];
   /**
    * `fix`: the parts to make. A push `do` that answers a review's recommendation (src/commands/apply.ts): the open parts that
    * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
@@ -268,8 +274,22 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
  * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
+ * `fix`: how to fix it, in the review's words. `suggestion`: the exact replacement of lines `start` to `end` of `file` at the reviewed
+ * head, for a small fix inside the diff; posted as a suggested change.
  */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass };
+export type Finding = {
+  title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass;
+  fix?: string; suggestion?: Suggestion;
+};
+/** A finding's replacement for lines `start` to `end` (1-based, inclusive) of its file at the reviewed head. */
+export type Suggestion = { start: number; end: number; code: string };
+
+/**
+ * A review posted on a pull request as one GitHub pull request review at `head`: `body`, and one comment per finding anchored on a
+ * line of the PR's diff (`line`, or the range `startLine` to `line`). Its effect's comment body is the same review as one comment,
+ * which is posted instead when GitHub refuses the anchors or the head moved.
+ */
+export type PrReview = { head: string; body: string; comments: { path: string; line: number; startLine?: number; body: string }[] };
 /**
  * Work a task found beside its own, filed as a follow-up issue after the merge: `file` and `line` say where (the issue's
  * Location), `severity` how much it matters (a low one is noted on the item, not filed).
@@ -376,6 +396,10 @@ export type TaskResult = {
   summary: string;
   /** `replied`: the reply text, posted on the item's conversation and on the surface that asked. */
   reply?: string;
+  /** A review of a pull request: the reply as a pull request review with inline comments, posted in place of `reply` on GitHub. */
+  prReview?: PrReview;
+  /** Reviews: the reviewer's account of what it read and traced, posted folded under the findings. */
+  checked?: string;
   /** Reviews: findings become parts. */
   findings?: Finding[];
   /** Non-blocking work filed as follow-up issues. */
@@ -385,6 +409,13 @@ export type TaskResult = {
    * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
    */
   uncovered?: string[];
+  /** Verification review: targeted parts explicitly found absent after checking the current source. */
+  verifiedClear?: number[];
+  /**
+   * Reviews of automatic work in a repo whose Fix switch is off (ItemStanding.fixesOff): the findings are posted as suggestions, and
+   * the closing recommendation says AutoCraft pushes no fix of its own.
+   */
+  suggestions?: true;
   /**
    * Reviews of a pull request: what the code does by type, whatever its label says (ChangeType). The automatic merge rule merges
    * only a head whose reviews state it and find none of the three.
@@ -728,7 +759,27 @@ export type TaskRun = {
    * whose session starts again with logs read afresh records what those show instead.
    */
   noLogChecks?: string[] | null;
+  /** The turn loop's state before the run's latest call (TurnState), noted with that call; absent when none was, and once the run ends. */
+  turnState?: TurnState;
 };
+
+/** The asks a try's turn loop counts, each with its own cap (src/task/session.ts turns). */
+export type TurnCounts = { refusals: number; reportAsks: number; emptyAsks: number; unusableAsks: number; lintAsks: number };
+
+/**
+ * A lint fix turn under way: the call whose report the posted-text lint refused, that report, the problems and the model it ran on.
+ * Whatever keeps the fix turn from giving a usable report ends the try with this report, without the refused texts. `end`: that
+ * end, as the try's plan finishes it, kept for a try that cannot go on from the fix call at all (its workspace lost); absent
+ * for a report the kind would push.
+ */
+export type LintFix = { call: string; report: SessionReport; problems: TextProblem[]; model?: string; end?: RunEnd };
+
+/**
+ * A turn loop's state before a turn: the turns taken, the asks counted, the follow-ups asked so far as a new session reads them
+ * (the fresh prompt's tail), and the lint fix that turn is, if it is one. Noted on the run with the turn's call, so a run that takes
+ * the call back goes on with it.
+ */
+export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
@@ -911,8 +962,15 @@ export type DiscussionEntry = {
   maintainer?: boolean;
 };
 
-/** Who started the item and who approved its merge, as a task's prompt states them. */
-export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved">;
+/**
+ * Who started the item and who approved its merge, as a task's prompt states them. `fixesOff`: the item is automatic work and its
+ * repo's Fix switch is off (src/core/scope.ts gatesOf), so AutoCraft pushes no fix of its own to it.
+ */
+export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved"> & {
+  fixesOff?: boolean;
+  /** The item is the repo's automatic review (src/item/auto-review.ts): the name people address AutoCraft by, for its post's last note. */
+  autoReview?: { mention: string };
+};
 
 export type SessionInput = {
   task: Task;
@@ -967,6 +1025,12 @@ export type KindContext = {
    * bug (src/task/investigate.ts investigationLines), its root cause and the test that failed before the fix.
    */
   investigation?: string;
+  /**
+   * A ci-fix's of a car the PR was ejected from (TaskTrigger.failedBatch), at the head it was ejected at: what named the PR
+   * (merge_ejections; its reason is the trigger's failedBatch summary), whether the cars rebuilt without it ran green with its
+   * failure gone (outcome `held`), and, when a car triage named it, the triage's cause and the commands it ran.
+   */
+  ejection?: { source: EjectSource; held: boolean; triage: { why: string; ran: string | null } | null };
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */

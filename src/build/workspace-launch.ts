@@ -58,7 +58,7 @@ import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
 import { exec, failReason, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
 import { CloneIncompleteError, repairClone, SourceArchiveError, type RepairFetch } from "./clone-repair.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reportWorkspaceSlots, reviewWorkspaceJob } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
@@ -1188,7 +1188,7 @@ export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Pr
 
 /** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
 const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
-  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
+  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${slugOf(repo)}.git`, `+${sha}:refs/workspace/${ref}`]);
 };
 
 /**
