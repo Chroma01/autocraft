@@ -352,10 +352,10 @@ describe("next() on a pull request", () => {
 
     const human = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, humanRule: "human-review" } }));
     assert.ok(human.type === "ask" && human.ask.kind === "cannot");
-    // A repin-failed refusal stored before the rename to "landing queue" still asks, in the new name.
-    const oldRepin = { reason: "the merge train could not repin dep to 12345678 for its car: lockfile", canClear: false, at: NOW };
+    // A repin-failed refusal stored stored while the page was named "Landing queue" still asks, in the current name.
+    const oldRepin = { reason: "the landing queue could not repin dep to 12345678 for its car: lockfile", canClear: false, at: NOW };
     const repin = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, refused: oldRepin, humanRule: "repin-failed" } }));
-    assert.ok(repin.type === "ask" && repin.ask.kind === "cannot" && repin.ask.text.includes("landing queue could not repin dep") && !repin.ask.text.includes("merge train"));
+    assert.ok(repin.type === "ask" && repin.ask.kind === "cannot" && repin.ask.text.includes("merge train could not repin dep") && !repin.ask.text.includes("landing queue"));
 
     // Two failed tries of ci-fix at this head: a question, never a third try.
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], noNewFailures: false as const };
@@ -1298,7 +1298,7 @@ describe("next() on a pull request", () => {
       DELETE FROM pr_files WHERE repo = 'app' AND number = 5;
       UPDATE items SET changed_files = NULL WHERE repo = 'app' AND number = 5`);
 
-    // The upstream merges with its commit on the default branch: no autorepin of the PR, the landing-queue car repins it.
+    // The upstream merges with its commit on the default branch: no autorepin of the PR, the merge-train car repins it.
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for a pin on a commit");
     await db.script(`UPDATE items SET head_oid = '${"1".repeat(40)}' WHERE repo = 'app' AND number = 5`);

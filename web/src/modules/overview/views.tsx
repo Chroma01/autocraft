@@ -184,7 +184,7 @@ function Throughput({ d }: { d: OverviewResponse["throughput"] }) {
 
 function Trains({ trains, waitMinutes }: { trains: OverviewResponse["train"]; waitMinutes: number }) {
   return (
-    <Block title={t("Landing queues")}>
+    <Block title={t("Merge trains")}>
       {trains.length === 0 && <Note>{t("Nothing is queued to merge.")}</Note>}
       {trains.map((r) => (
         <div key={r.repo} className="mb-4 last:mb-0">

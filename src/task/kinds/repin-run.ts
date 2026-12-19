@@ -1,7 +1,7 @@
 // The autorepin preset's run (design 7.1): no model. The harness finds the commit (autorepin.ts repinPin), sets every manifest's
 // pins on the upstream to it, rebuilds the lockfile in a build task with the merge train's lock step (src/merge/train/repin.ts),
 // and pushes the one repin commit through the gate, whose pin-only rule accepts it. A PR approved for merge whose pins on the
-// upstream are all commits on its default branch is left to its landing-queue car, which repins once for every member.
+// upstream are all commits on its default branch is left to its merge-train car, which repins once for every member.
 import type { Db } from "../../db/index.ts";
 import { addGateRecord } from "../../data/task/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
@@ -58,7 +58,7 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     // The car repins a PR approved for merge once, with every other member, when its pins are commits on the default branch.
     const row = await loadItemRow(db, task.item);
     if (row?.goal === "merge" && moves.every((p) => p.how === "rev") && await allOnBranch(pinDeps, pin.dep, pin.main, moves.map((p) => pinCommit(p)))) {
-      return reply(t("Nothing was repinned here: this pull request pins {up} at commits on its default branch, so its landing-queue car repins {up} once for all its pull requests, at the oldest {main} commit that holds every pin.", { up, main: pin.main }));
+      return reply(t("Nothing was repinned here: this pull request pins {up} at commits on its default branch, so its merge-train car repins {up} once for all its pull requests, at the oldest {main} commit that holds every pin.", { up, main: pin.main }));
     }
     const targets = [{ ...targetOf(reader, pin.dep.repo, slug, pin.commit, pins), ...(pin.branch && { branch: pin.branch }) }];
     const branch = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
