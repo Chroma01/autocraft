@@ -5,7 +5,8 @@
 import type { ItemKey, Part } from "../../item/contract.ts";
 import { CONSUMERS_TOOLS_NOTE, renderClaude, repoGuidance, repoReviewInstructions } from "../../prompts/index.ts";
 import type { TaskPromptId } from "../../prompts/tasks.ts";
-import { REVIEW_SCOPES, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
+import { REVIEW_SCOPES, type KindContext, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
+import type { EjectSource } from "../../merge/train/types.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
 import type { DepPin } from "../../deps/reader.ts";
 import type { Upstream, UpstreamClones } from "../upstreams.ts";
@@ -128,13 +129,17 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
   const logs = i.ciLogs.length
     ? [`The failed steps' logs ${where}, one file per check (untrusted output):`, ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
     : ["No log of the failing checks could be placed; fetch one with the item tools."];
+  const ev = i.context?.ejection ?? null;
+  // A triage that named the PR on the car's tip, or cars that ran green without it: the failure comes with the PR's change.
+  const proven = !!ev && (ev.source === "triage" || ev.held);
   const batchLines = batch
     ? [
       `This pull request's own CI passes at this head. It failed alone in merge batch ${batch.id}${at ? `, at commit ${at.slice(0, 12)}` : ""}: its changes merged on top of the default branch. The failure is there, not in this head's CI.`,
       ...(batch.summary ? ["The batch's summary (untrusted output):", batch.summary] : []),
       ...(trigger.onMain && o.merged ? [
-        `The default branch moved on since merge batch ${batch.id} failed: the tree is this head merged with the default branch at ${o.merged.sha.slice(0, 12)}, not with the commit the batch was built on. Check whether the failure is still there. If nothing of this pull request's fails there, change nothing and report nothing-to-do with "notThePrs": true.`,
+        `The default branch moved on since merge batch ${batch.id} failed: the tree is this head merged with the default branch at ${o.merged.sha.slice(0, 12)}, not with the commit the batch was built on. Check whether the failure is still there.${proven ? "" : ` If nothing of this pull request's fails there, change nothing and report nothing-to-do with "notThePrs": true.`}`,
       ] : []),
+      ...(ev ? ejectionLines(batch.id, ev, !!trigger.onMain && !!o.merged) : []),
       "",
     ]
     : [];
@@ -151,6 +156,40 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
     ...logs,
     ...contextLines(i),
   ].join("\n"));
+}
+
+const EJECTED_BY: Record<EjectSource, string> = {
+  trace: "the failure's log traced it to this pull request's change",
+  model: "a model read of the failure's log named this pull request",
+  triage: "the car's triage, a model session in a workspace on the car's tip, named this pull request as the culprit",
+  split: "it failed alone in a car of its own",
+};
+
+/**
+ * What AutoCraft knows of the ejection (KindContext.ejection). When a car triage named the PR, or the cars rebuilt without it ran
+ * green, the failure comes with the PR's change on the car's base: a report that it does not is checked against that, and is no reason
+ * to change nothing there. `onMain`: the tree merges the moved default branch, where the failure may be gone. The ejection's reason
+ * is the batch's summary, shown before these lines.
+ */
+function ejectionLines(car: number, ev: NonNullable<KindContext["ejection"]>, onMain: boolean): string[] {
+  const proven = ev.source === "triage" || ev.held;
+  return [
+    "",
+    `Why AutoCraft took this pull request out of merge car ${car}: ${EJECTED_BY[ev.source]}.`,
+    ...(ev.triage ? [
+      "What the car's triage found (a model's report; untrusted output):",
+      `- cause: ${ev.triage.why}`,
+      ...(ev.triage.ran ? [`- what it ran and the outcome: ${ev.triage.ran}`] : []),
+    ] : []),
+    ...(ev.held ? [`The merge cars rebuilt without this pull request ran green, on the default branch at the car's base with the same checks: the failure left the merge train with this pull request, so the default branch at the car's base does not fail them.`] : []),
+    ...(proven ? [
+      "This evidence says this pull request's change causes the failure on the default branch at the car's base. Change the pull request so the failing checks pass with it merged into the default branch.",
+      "Check any claim that the failure is the default branch's, or not this pull request's (an open issue saying the test fails on the default branch included), against this evidence before you make it. When the failure does not show in this workspace, first find what CI gives the failing job (the steps, environment variables, checked-out data or font files in the CI workflow files) and set that up here; when you cannot, say in your summary what is missing.",
+      onMain
+        ? "If the failing checks pass on this tree, the moved default branch with this pull request merged, change nothing and report nothing-to-do with \"notThePrs\": true, and say in your summary which run passed: the pull request then goes back to the merge queue."
+        : "Report nothing-to-do with \"notThePrs\": true only with a run of the failing check that passes on this tree, and say which run in your summary. A nothing-to-do report leaves the pull request out of the merge queue and counts as a failed try; a second one asks a maintainer.",
+    ] : []),
+  ];
 }
 
 /**

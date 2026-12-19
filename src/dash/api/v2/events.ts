@@ -22,7 +22,7 @@ export const EVENTS_LIMIT = 100;
 export const EVENTS_LIMIT_MAX = 200;
 
 const GITHUB_KINDS: ReadonlySet<EventKind> = new Set(["opened", "checks-changed", "draft-changed", "base-changed", "mergeable-changed", "merged", "closed", "reopened"]);
-const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "permissions-granted", "carried", "carry-ended", "carry-back", "run-lost", "task-stranded", "merge-event", "effect-failed"]);
+const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "auto-review", "permissions-granted", "carried", "carry-ended", "carry-back", "run-lost", "task-stranded", "merge-event", "effect-failed"]);
 
 /**
  * The group of a history line. A comment or review line, AutoCraft's own push, a run's claim and end and every re-check are

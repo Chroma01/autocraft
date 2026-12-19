@@ -616,6 +616,43 @@ test("the verdict of a moved car's triage is carried out on it: culprits are eje
   }
 });
 
+test("a moved car's triage culprits are ejected at the next pass, before its fresh CI fails, also when a PR leaving rebuilt it as a plain car first", async () => {
+  const dbs: Db[] = [];
+  try {
+    const t = await triageWorld(dbs, "p", { moved: false, waiting: [4] });
+    const moved = (await movedOf(t.db, t.red))!;
+    await t.end("nothing-to-do", { verdict: "culprits", culprits: [1], why: "#1 breaks the docs build", ran: "make docs: failed; without #1: passed" });
+    // Before a pass reads the verdict, #2 gets a new head and leaves the queue, and #5 is approved: the moved car is rebuilt without
+    // #2 as leftQueue rebuilds it, and its other PRs are packed as plain cars, with none of its triage.
+    const ctx = { ...t.w.ctx, queue: [...t.w.ctx.queue.filter((w) => w.item.number !== 2), { ...waiting(5), head: "head5p" }] };
+    const train = await loadTrain(t.db, REPO);
+    await rebuildUnder(ctx, train, train.cars.findIndex((c) => c.id === moved.id), moved.base, { text: "#2 left the merge queue", cause: "left" }, { ...REBUILD, drop: new Set([2]), pack: true });
+    const plain = (await loadTrain(t.db, REPO)).cars.find((c) => c.members.some((m) => m.number === 1))!;
+    assert.ok(plain && !plain.moved && plain.fixTask === null && plain.members.some((m) => m.number === 5));
+
+    const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
+    const out = await handleFailures(ctx, await loadTrain(t.db, REPO), new Map((await loadTrain(t.db, REPO)).cars.map((c) => [c.id, running])), t.o);
+    const ejected = t.w.events.filter((e) => e.kind === "ejected");
+    assert.ok(ejected.length === 1 && ejected[0]!.kind === "ejected" && ejected[0]!.item.number === 1 && ejected[0]!.car === plain.id && ejected[0]!.source === "triage", "#1 is ejected from the car it rides in");
+    assert.ok(ejected[0]!.kind === "ejected" && ejected[0]!.failing.some((f) => f.id === "check:docs"), "with the failure the triage diagnosed");
+    assert.ok(!out.train.cars.some((c) => c.members.some((m) => m.number === 1)), "#1 rides in no car");
+    assert.deepEqual(out.train.cars.find((c) => c.parentId === plain.id)?.members.map((m) => m.number), [5], "the car is rebuilt without it");
+
+    // The PR still in the queue snapshot at that head is not ejected twice.
+    await handleFailures(ctx, out.train, new Map(out.train.cars.map((c) => [c.id, running])), t.o);
+    assert.equal(t.w.events.filter((e) => e.kind === "ejected").length, 1);
+
+    // The car rebuilt without #1 fails the test the triage diagnosed on the red car, though the car #1 was ejected from never failed:
+    // the ejection was wrong.
+    const rebuilt = out.train.cars.find((c) => c.parentId === plain.id)!;
+    t.w.failing.set(rebuilt.tip, [{ id: "check:docs", check: "docs" }]);
+    await handleFailures(ctx, out.train, new Map(out.train.cars.map((c) => [c.id, c.id === rebuilt.id ? failed(LATER) : running])), t.o);
+    assert.deepEqual((await loadEjections(t.db, REPO)).filter((e) => e.number === 1).map((e) => e.outcome), ["wrong"]);
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
+
 test("a red car whose triage already runs moves once PRs wait: the PR in triage goes with it, the car starts once the triage ended, and a wait that ran out ends the triage of the red car", async () => {
   const db = await migrated();
   try {

@@ -36,7 +36,8 @@ import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunC
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
-import { emitAutoEligible } from "../item/auto-rule.ts";
+import { emitAutoEligible, type IdleCache } from "../item/auto-rule.ts";
+import { emitAutoReview } from "../item/auto-review.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRow, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
@@ -1210,7 +1211,11 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   const left = r.resumeAfter ? `stopped after ${itemId(r.resumeAfter)} at its time slice; the rest go in the next sweep` : null;
   if (left) log(`sweep: ${left}`);
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
-  const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
+  // The automatic review of PRs that became ready and are not decided yet (a runner opted in, a classification or a permission read
+  // since), after the rule, from the same read of the idle PRs.
+  const idle: IdleCache = new Map();
+  const eligible = await emitAutoEligible(db, now, { idle }).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
+  await emitAutoReview(db, now, { idle }).catch((e) => (log(`automatic review: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
