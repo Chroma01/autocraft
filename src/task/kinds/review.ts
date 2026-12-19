@@ -469,7 +469,8 @@ type Layout = { body: string; comments: PrReview["comments"] };
  * investigation, the root cause; the findings, blocking first and then by severity, each under a heading line
  * (`**<n>. <severity> · <class>** <title>`) with its place, explanation, fix and suggested change; what the reviewer checked,
  * folded; the reviewed head; and the recommendation, always last. With `hunks` (a pull request's diff), a finding a hunk holds
- * becomes an inline comment on its line and the body keeps its heading and a pointer to it. Model text is cleaned (cleanBlock),
+ * becomes an inline comment on its line and the body keeps its heading and a pointer to it; any other finding keeps its whole
+ * text in the body, as a review's comments take only lines of the diff. Model text is cleaned (cleanBlock),
  * and a suggested change the cleaning would change (a mention in its code) is left out, as the change applied would differ. The body's
  * parts around the folded block, the folded text and each inline comment are cleaned once more as a whole, so no text of one
  * field reaches into the next: the recommendation stays the last line and the folded block stays closed.
