@@ -39,6 +39,7 @@ import { CAR_FIX_WAIT_MIN_MS, RED_HOLD_MIN_MS } from "../../stages/registry.ts";
 import { handOverCarBranch, loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, replaceCars, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
+import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { ciReportBoundMs, type FailingTest } from "../../item/contract.ts";
 import { END_WRITE_SPAN_MS } from "../../autoci/index.ts";
 import { checkFamily, mainFailingKnown } from "../../mainci/no-new.ts";
@@ -350,8 +351,9 @@ async function triagedFailures(ctx: PassCtx, ejections: readonly Ejection[]): Pr
  * CI nor the cars below are waited for. A PR ejected at that head since the session started is not ejected again (an ejection found
  * wrong sends it back at that head). A PR whose car, or a car above it, reads green in `readings` is left to land. PRs in cars are
  * ejected from their car, as a red car's culprits are (applyVerdict), and the lowest such car and every car above it are rebuilt
- * without them; a PR in no car, while the train has cars, is ejected from the car that failed. A verdict with a PR left out for
- * another reason than its ejection gets one job-log line. Returns the train after.
+ * without them; a PR in no car, while the train has cars, is ejected from the car that failed. A verdict with a PR left out while
+ * it is open at that head (out of the merge queue, or in a car that lands green) gets one job-log line; a PR merged, closed or with a
+ * new head is out of the verdict's reach, and skipped with none. Returns the train after.
  */
 export async function carryOutTriages(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions = {}): Promise<Train> {
   // With no car in the train nothing is read (a pass of a quiet queue costs no statement for it): a PR a verdict names is ejected
@@ -365,15 +367,25 @@ export async function carryOutTriages(ctx: PassCtx, train: Train, readings: Read
   // A car that reads green lands with every car below it.
   const greenAt = stack.reduce((at, c, i) => (readings.get(c.id)?.state === "green" ? i : at), -1);
   const heads = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
+  const due = (t: TriageCulprits, m: CarMember): boolean => !ctx.gone?.has(`${m.number}@${m.head}`)
+    && !done.some((e) => e.number === m.number && e.head === m.head && e.at >= t.task.createdAt);
+  // A named PR out of the merge queue (not paused there at its head) is read from the mirror: one merged, closed or pushed to since
+  // is out of the verdict's reach, and silent.
+  const outside = [...new Set(triages.flatMap((t) => t.named.filter((m) => due(t, m) && !heads.has(m.number) && ctx.paused?.get(m.number) !== m.head).map((m) => m.number)))];
+  const mirror = outside.length ? await loadItems(ctx.db, outside.map((number) => ({ repo: ctx.repo, number })), "pr") : new Map<string, never>();
+  const openAt = (m: CarMember): boolean => {
+    if (ctx.paused?.get(m.number) === m.head) return true;
+    const pr = mirror.get(refKey(ctx.repo, m.number));
+    return pr?.state === "OPEN" && pr.head_oid === m.head;
+  };
   const culprits: { culprit: Culprit; failing: FailingTest[] }[] = [];
   for (const t of triages) {
     const out: string[] = [];
     for (const m of t.named) {
       const key = `${m.number}@${m.head}`;
-      if (ctx.gone?.has(key) || culprits.some((c) => c.culprit.number === m.number)) continue;
-      if (done.some((e) => e.number === m.number && e.head === m.head && e.at >= t.task.createdAt)) continue;
+      if (!due(t, m) || culprits.some((c) => c.culprit.number === m.number)) continue;
       const head = heads.get(m.number);
-      if (head !== m.head) { out.push(`#${m.number} ${head === undefined ? "is not in the merge queue" : "has a new head"}`); continue; }
+      if (head !== m.head) { if (head === undefined && openAt(m)) out.push(`#${m.number} is out of the merge queue at that head`); continue; }
       const car = holder.get(key);
       if (car && stack.indexOf(car) <= greenAt) { out.push(`#${m.number} rides in ${car.branch}, which lands green`); continue; }
       const failed = await failedOf(ctx, t);
