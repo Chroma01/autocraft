@@ -17,6 +17,7 @@ import type { Db } from "../../../db/index.ts";
 import { historyFor, reader, refOf, veiled } from "./common.ts";
 import { endText, questionOf } from "./item.ts";
 import type { EventGroup, EventRunShape, ItemEntry, ItemEventsResponse } from "./shapes.ts";
+import { shownRef } from "../../../owners.ts";
 
 export const EVENTS_LIMIT = 100;
 export const EVENTS_LIMIT_MAX = 200;
@@ -104,7 +105,7 @@ export async function get(db: Db, req: Req): Promise<ItemEventsResponse> {
 export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: Cursor | null; limit: number }): Promise<ItemEventsResponse> {
   await needVisible(db, req, item.repo);
   const [r, cards] = await Promise.all([reader(db, req), loadCards(db, [item])]);
-  if (!cards.has(refOf(item))) throw new HttpError(404, `no item ${refOf(item)}`);
+  if (!cards.has(refOf(item))) throw new HttpError(404, `no item ${shownRef(item.repo, item.number)}`);
   if (veiled(r, item)) return { item, entries: [], older: null, cost: 0 };
   // One more row than a page from each source tells whether anything is left before the page.
   const log = await loadItemLog(db, item, { atMost: o.before?.at ?? null, limit: o.limit + 1 });

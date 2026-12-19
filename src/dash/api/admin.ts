@@ -388,7 +388,7 @@ export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<Re
     if (e instanceof RepoSwitchError) throw new HttpError(e.status, e.message);
     throw e;
   }
-  if (!changed) throw new HttpError(409, `${SWITCH_LABEL[which]} is already ${on ? "on" : "off"} for ${repo}`);
+  if (!changed) throw new HttpError(409, `${SWITCH_LABEL[which]} is already ${on ? "on" : "off"} for ${shownRepo(repo)}`);
   return await switchOf(db, req, repo);
 }
 

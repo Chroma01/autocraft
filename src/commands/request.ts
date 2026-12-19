@@ -33,7 +33,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import { commentLines } from "../github/comment-lines.ts";
 import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
-import { keyOfWritten, sameRepo, writtenFormOf, writtenRepo } from "../owners.ts";
+import { keyOfWritten, sameRepo, shownRef, shownRepo, writtenFormOf, writtenRepo } from "../owners.ts";
 import { loadFacts, loadFactsMany } from "../item/facts.ts";
 import { MISSING_READ_WAIT_MS, readMissing } from "../github/read-after.ts";
 import { taskRoute } from "../item/next.ts";
@@ -172,7 +172,7 @@ export type RequestOptions = {
 const refusalLines: Record<string, (login: string, repo: string) => string> = {
   "no-login": (login) => t("{login} has no AutoCraft login. Sign in to AutoCraft to send commands.", { login }),
   "no-role": () => t("Only maintainers and operators send commands to AutoCraft."),
-  "no-write": (login, repo) => t("{login} has no write access to {repo}.", { login, repo }),
+  "no-write": (login, repo) => t("{login} has no write access to {repo}.", { login, repo: shownRepo(repo) }),
   "box-identity": () => t("Commands wait until AutoCraft acts on GitHub as the person, through the GitHub App."),
 };
 
@@ -297,7 +297,8 @@ const noReaderLine = (): string =>
   t("Nothing runs: reading this message needs a Task Runner, and none was free to read it. Commands such as merge or hold run without one.");
 
 
-const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
+/** An item as a reply or a reader names it (shownRef), which keyRefOf and keyOfWritten read back. */
+const refOf = (k: ItemKey): string => shownRef(k.repo, k.number);
 const noRecordLine = (k: ItemKey): string => t("AutoCraft has no record of {ref}.", { ref: refOf(k) });
 const readingLine = (k: ItemKey): string => t("AutoCraft is reading {ref} from GitHub and has no copy of it yet. Send it again shortly.", { ref: refOf(k) });
 
@@ -644,7 +645,7 @@ async function refusalOf(db: Db, s: RequestStore, o: RequestOptions, login: stri
   const why = r.noWrite && o.permissionError ? await o.permissionError(repo).catch(() => null) : null;
   return {
     code: r.code,
-    line: why ? t("AutoCraft could not read {login}'s write access to {repo} ({why}), so nothing runs.", { login, repo, why }) : r.line,
+    line: why ? t("AutoCraft could not read {login}'s write access to {repo} ({why}), so nothing runs.", { login, repo: shownRepo(repo), why }) : r.line,
   };
 }
 
@@ -898,11 +899,11 @@ export async function afterRefusal(item: ItemKey, row: ItemRow, on: readonly Ite
   };
   const shown = async (k: ItemKey): Promise<string> => ((await hidden(k)) ? t("a private repository's item") : refOf(k));
   for (const k of on) {
-    if ((await hidden(k)) || !g.known.has(refOf(k))) return t("AutoCraft has not read {other}, so {ref} cannot wait for it.", { other: refOf(k), ref: refOf(item) });
+    if ((await hidden(k)) || !g.known.has(itemId(k))) return t("AutoCraft has not read {other}, so {ref} cannot wait for it.", { other: refOf(k), ref: refOf(item) });
   }
   if (on.some((k) => sameItem(k, item))) return t("{ref} cannot wait for itself.", { ref: refOf(item) });
-  const earlier = new Set((row.after ?? []).map(refOf));
-  const edges = [...g.edges.filter((e) => !(sameItem(e.item, item) && earlier.has(refOf(e.on)))), ...on.map((k) => ({ item, on: k }))];
+  const earlier = new Set((row.after ?? []).map(itemId));
+  const edges = [...g.edges.filter((e) => !(sameItem(e.item, item) && earlier.has(itemId(e.on)))), ...on.map((k) => ({ item, on: k }))];
   const chain = findCycle(edges, item);
   if (!chain) return null;
   return t("{ref} cannot wait for {other}: the waits would come back to it ({chain}).", { ref: refOf(item), other: on.map(refOf).join(", "), chain: (await Promise.all([...chain, item].map(shown))).join(" → ") });
