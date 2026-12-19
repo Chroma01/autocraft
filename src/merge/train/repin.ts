@@ -47,10 +47,12 @@ import type { PassCtx } from "./types.ts";
 export const REPIN_STEP = "merge-repin";
 /**
  * The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed, which the refusal's
- * `repin` picks, not this text). Reasons stored while the page was named "Landing queue" say "the landing queue could not repin"; src/item/next.ts
- * (REPIN_ASK_BEFORE) reads those with these words.
+ * `repin` picks, not this text). Reasons stored while the page was named "Landing queue" say "the landing queue could not repin"; this
+ * file (REPIN_ASK_BEFORE) and src/item/next.ts read those with these words.
  */
 export const REPIN_ASK = "the merge train could not repin";
+/** The start of the same reason as stored while the page was named "Landing queue"; the train still reads it. */
+const REPIN_ASK_BEFORE = "the landing queue could not repin";
 
 const short = (sha: string): string => sha.slice(0, 8);
 const oneLine = (s: string, n = 200): string => s.replace(/\s+/g, " ").trim().slice(0, n);
@@ -420,10 +422,11 @@ async function endedRepins(env: RepinEnv): Promise<Ended> {
 
 /** The upstreams a repin-failed reason (repinFailedText) names. */
 function askedUpstreams(reason: string): string[] {
-  if (!reason.startsWith(`${REPIN_ASK} `)) return [];
+  const ask = [REPIN_ASK, REPIN_ASK_BEFORE].find((a) => reason.startsWith(`${a} `));
+  if (!ask) return [];
   const end = reason.indexOf(" for its car:");
   if (end < 0) return [];
-  return reason.slice(REPIN_ASK.length + 1, end).split(", ").map((p) => p.replace(/ to [0-9a-f?]+$/, "")).filter(Boolean);
+  return reason.slice(ask.length + 1, end).split(", ").map((p) => p.replace(/ to [0-9a-f?]+$/, "")).filter(Boolean);
 }
 
 /** Whether open repin-failed questions of `repo` already name every upstream of `plan`. */
