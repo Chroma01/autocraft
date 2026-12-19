@@ -30,16 +30,15 @@ export async function repos(db: Db, req: Req): Promise<MaintainRepo[]> {
     mirror.countItems(db, { repos: names, states: ["OPEN"] }, "repo"),
     mirror.countItems(db, { repos: names, mergedBetween: [since, FAR] }, "repo"),
     liveCountsByRepo(db, names),
-    control.loadTrips(db, { keys: names.map((n) => `merge:${n}`) }),
+    control.loadTrips(db, { keys: names.map(control.mergeBreakerKey) }),
     control.loadMainFixApprovals(db, names),
   ]));
   const out: MaintainRepo[] = [];
   for (const r of [...tracked.values()].sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const c = live.get(r.name);
-    const key = `merge:${r.name}`;
     const canRun = await mayRunRepo(req.user, r.name);
-    const trip = trips.get(key);
-    out.push({ name: r.name, on: r.on, switches: { review: r.on, fix: r.fix, merge: r.merge, mainfix: mainFix.has(r.name) }, canRun, trips: trip ? [{ key, text: trip.reason, canResume: canRun }] : [], open: open.get(r.name) ?? 0, started: c?.started ?? 0, waiting: c?.waiting ?? 0, mergedWeek: mergedWeek.get(r.name) ?? 0 });
+    const trip = trips.get(control.mergeBreakerKey(r.name));
+    out.push({ name: r.name, on: r.on, switches: { enabled: r.enabled, train: !trip, review: r.on, fix: r.fix, merge: r.merge, mainfix: mainFix.has(r.name) }, canRun, open: open.get(r.name) ?? 0, started: c?.started ?? 0, waiting: c?.waiting ?? 0, mergedWeek: mergedWeek.get(r.name) ?? 0 });
   }
   return out;
 }

@@ -17,7 +17,7 @@ import { actorOf, trustedUser, type AccessRow, type TrustedUser } from "../data/
 import { loadItemRows } from "../data/item/index.ts";
 import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { addAudit, setting, SETTINGS } from "../data/control/index.ts";
+import { addAudit, repoDisabled, setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
 import { loadCommandWork, loadNudges, oldestQueuedCommandAt, pruneCommands as pruneCommandRows, queueCommands, recordNudges, refusalAnsweredSince, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
@@ -335,6 +335,13 @@ const isStaff = (a: AccessRow | null): boolean => a?.role === "operator" || a?.r
  */
 async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: Date): Promise<Outcome> {
   const clock = deps.now ?? (() => new Date());
+  // AutoCraft off for the repo: the command is refused with no reply (nothing is written there) and not run when it is switched on.
+  if (await repoDisabled(db, r.repo)) {
+    const why = t("AutoCraft is off for {repo}.", { repo: r.repo });
+    await settle(db, d, r, "refused", why, now);
+    await addAudit(db, [{ login: r.login, action: "command-refused", target: refOf(r), details: { comment: Number(r.comment_id), reason: why } }]);
+    return "settled";
+  }
   const bound = await boundAccess(db, r);
   // The trusted list is read only for a commenter the act rule refuses, so a maintainer's command costs nothing more.
   const trusted = () => trustedUser(db, r.repo, Number(r.github_id));

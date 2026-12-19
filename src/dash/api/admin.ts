@@ -388,7 +388,7 @@ export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<Re
   return await switchOf(db, req, repo);
 }
 
-const SWITCH_LABEL: Record<SwitchName, string> = { review: "Review", fix: "Fix", merge: "Merge", mainfix: "Fix red main" };
+const SWITCH_LABEL: Record<SwitchName, string> = { enabled: "AutoCraft", train: "Merge train", review: "Review", fix: "Fix", merge: "Merge", mainfix: "Fix red main" };
 
 export async function track(db: Db, req: Req, on: boolean): Promise<TrackedRepo[]> {
   requireOperator(req, "manage tracked repos");

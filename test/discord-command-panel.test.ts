@@ -243,7 +243,7 @@ test("decisions are counted per maintainer and per repo, oldest first, with no q
 /** A board of repos with the given states, for the panel's text. */
 function boardOf(repos: Partial<RepoBoard>[], logins: Board["logins"] = [], decisionTotal = 0): Board {
   return {
-    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
+    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, enabled: true, enabledBy: null, enabledAt: null, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
     logins, decisionTotal,
   };
 }
@@ -298,16 +298,15 @@ test("the panel keeps the complete overflow and decision footers within Discord'
 });
 
 test("the control view shows the repo's state and the buttons it can press", () => {
-  const board = boardOf([{ repo: "app", on: false, pulled: null, queue: 1 }]);
+  const board = boardOf([{ repo: "app", enabled: false, on: false, pulled: null, queue: 1 }]);
   const off = renderRepoView(board, "app");
-  const buttons = ((off.components as { components: { custom_id: string; label: string }[] }[])[0]!).components;
-  assert.deepEqual(buttons.map((b) => b.custom_id), ["cpanel:pull:app", "cpanel:switch:app:on", "cpanel:view:app"]);
+  const rows = (off.components as { components: { custom_id: string; label: string }[] }[]).map((r) => r.components.map((b) => b.custom_id));
+  assert.deepEqual(rows, [["cpanel:switch:app:on", "cpanel:pull:app", "cpanel:view:app"], ["cpanel:switch:app:review:on"]]);
   assert.match(off.content ?? "", /AutoCraft: off/);
-  const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "r", by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } }]), "app", "Break pulled.");
+  const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "r", by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } }]), "app", "Merge train off.");
   const ids = ((pulled.components as { components: { custom_id: string }[] }[])[0]!).components.map((b) => b.custom_id);
-  assert.deepEqual(ids, ["cpanel:release:app", "cpanel:pull:app", "cpanel:switch:app:off", "cpanel:view:app"], "a pulled break can be released or replaced");
-  assert.match(pulled.content ?? "", /until released/);
-  assert.match(pulled.content ?? "", /Break pulled\./);
+  assert.deepEqual(ids, ["cpanel:switch:app:off", "cpanel:release:app", "cpanel:pull:app", "cpanel:view:app"], "a merge train switched off can be switched on, or its reason changed");
+  assert.match(pulled.content ?? "", /Merge train: off.*until switched on/);
 });
 
 test("the panel is posted once and edited in place, and removed from a channel the flag left", async () => {

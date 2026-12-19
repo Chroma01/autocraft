@@ -2,7 +2,7 @@
 // ready items; the train reports what it did as events, which the reducer applies. Nothing in src/merge reads the core's state any
 // other way.
 import type { Db } from "../db/index.ts";
-import { setting, SETTINGS } from "../data/control/index.ts";
+import { setting, SETTINGS, trainBreak, trainOffText } from "../data/control/index.ts";
 import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
@@ -99,6 +99,9 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
   const log = deps.log ?? console.log;
   // Until the cut-over the planner merges; the item core's queue acts only once it is switched on.
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) { log(`merge ${repo}: the item core is off; its queue is not merged`); return { events: [], batches: [] }; }
+  // Merge train off: no car starts, nothing lands; the queue and its cars stay as they are until it is switched on (breakersChanged wakes the lane).
+  const off = await trainBreak(db, repo);
+  if (off) { log(`merge ${repo}: ${trainOffText(repo, off)}; its queue waits`); return { events: [], batches: [] }; }
   const held = !!deps.held;
   const events: MergeEvent[] = [];
   const apply: ApplyMergeEvent = deps.apply ?? (async (e) => { events.push(e); });

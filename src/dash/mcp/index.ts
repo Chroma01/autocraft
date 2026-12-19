@@ -1328,7 +1328,7 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${repo} is not a repository AutoCraft tracks`);
   const r = await adm.flipRepoSwitch(env.db, reqOf(user, { method: "POST", params: { repo }, json: { switch: which, on: a.on as boolean } }), repo);
   const state = (n: SwitchName) => (r.switches[n].on ? t("on") : t("off"));
-  return { text: t("{repo}: review {review}, fix {fix}, merge {merge}, Fix red main {mainfix}.", { repo, review: state("review"), fix: state("fix"), merge: state("merge"), mainfix: state("mainfix") }) };
+  return { text: t("{repo}: AutoCraft {enabled}, merge train {train}, review {review}, fix {fix}, merge {merge}, Fix red main {mainfix}.", { repo, enabled: state("enabled"), train: state("train"), review: state("review"), fix: state("fix"), merge: state("merge"), mainfix: state("mainfix") }) };
 }
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {

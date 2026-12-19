@@ -1352,17 +1352,17 @@ export { automatic };
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switches pause only automatic
  * work, each step by the repo's switch of its kind (src/core/scope.ts stepSwitch: Review, Fix or Merge, as gates); the repo's merge
- * breaker and the merge's daily limit pause any merge, the breaker not the red-main PR (`endsBreaker`). A task a person asked for
+ * breaker (its Merge train switched off) and the merge's daily limit pause any merge. A task a person asked for
  * passes the switch pauses of its kind (queuedHold). The global switch's ref is `switch:*`, every repo switch's `switch:<repo>`.
  */
-export function pausesOf(o: { row: ItemRow; repo: string; gates: RepoGates; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
+export function pausesOf(o: { row: ItemRow; repo: string; gates: RepoGates; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.gates[stepSwitch(step)]) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
-    // The repo's merge breaker (nothing trips it now; src/item/merge-breaker.ts) pauses every merge of the repo but the red-main PR's.
-    else if (step === "merge" && !o.endsBreaker && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
+    // The repo's merge breaker, its Merge train switched off (src/data/control/switch.ts), pauses every merge of the repo.
+    else if (step === "merge" && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }
   return out;
@@ -2452,7 +2452,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const liveTasks = liveOf(liveList);
     const isRedMain = redHeads.has(key);
     const { runner, ownRunners } = itemRoutes(ahead, row, liveTasks, { quiet: quiet.has(key), redMain: isRedMain });
-    const paused = pausesOf({ row, repo: k.repo, gates: repoGates(tracked.get(k.repo)), pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
+    const paused = pausesOf({ row, repo: k.repo, gates: repoGates(tracked.get(k.repo)), pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};

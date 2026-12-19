@@ -35,16 +35,20 @@ export const taskInScope = (r: Pick<RepoScope, "on"> | undefined, refs: readonly
 export const repoOffText = (repo: string): string => `Automatic work is off for ${repo}`;
 
 /**
- * A tracked repo's switches. Three gate automatic work, the work nobody started, approved or asked for:
+ * A tracked repo's switches. Two stop work whoever asked for it:
+ * - `enabled` (AutoCraft Enabled): off, AutoCraft starts nothing and writes nothing to GitHub in the repo; the mirror keeps syncing;
+ * - `train` (Merge train): off, nothing lands in the repo and every merge command is refused; it is the repo's merge breaker
+ *   (`merge:<repo>`, src/data/control/trips.ts), so a break pulled elsewhere shows as the train off.
+ * Three gate automatic work, the work nobody started, approved or asked for:
  * - `review`: triage of new issues and the review of pull requests nobody started (`tracked_repos.pipeline`);
  * - `fix`: AutoCraft's own pushes on that work: fix-ups, CI fixes, conflict updates, plans and implementations;
  * - `merge`: the automatic merge rule takes eligible pull requests to the merge queue.
  * `mainfix` (Fix red main) is an approval of its own, independent of them. What people start, approve or command runs with all off.
  */
-export type SwitchName = "review" | "fix" | "merge" | "mainfix";
-export const SWITCH_NAMES: readonly SwitchName[] = ["review", "fix", "merge", "mainfix"];
+export type SwitchName = "enabled" | "train" | "review" | "fix" | "merge" | "mainfix";
+export const SWITCH_NAMES: readonly SwitchName[] = ["enabled", "train", "review", "fix", "merge", "mainfix"];
 /** The switches of automatic work. */
-export type AutoSwitch = Exclude<SwitchName, "mainfix">;
+export type AutoSwitch = "review" | "fix" | "merge";
 export const AUTO_SWITCHES: readonly AutoSwitch[] = ["review", "fix", "merge"];
 
 /** Whether each switch of automatic work lets it run. */

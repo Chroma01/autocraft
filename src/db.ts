@@ -860,6 +860,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["access", "source_checked_at", "TEXT"],
   // The blocked row's GitHub account, so a renamed account stays blocked (src/dash/server/write-access.ts); NULL when it never signed in.
   ["access_blocks", "github_id", "INTEGER"],
+  // The repo's AutoCraft Enabled switch (src/data/control/switch.ts), with who last flipped it and when: 0, AutoCraft starts and writes nothing there.
+  ["tracked_repos", "enabled", "INTEGER NOT NULL DEFAULT 1"],
+  ["tracked_repos", "enabled_by", "TEXT"],
+  ["tracked_repos", "enabled_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [

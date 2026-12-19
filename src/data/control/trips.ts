@@ -185,6 +185,24 @@ export async function pullBreak(db: Db, key: string, o: { reason: string; by: st
   return out;
 }
 
+/** The breaker key of a repo's merges (stage_trips.stage): the repo's Merge train switch (switch.ts); its paused wait's ref is `breaker:merge:<repo>`. */
+export const mergeBreakerKey = (repo: string): string => `merge:${repo}`;
+
+/** The repo's merge break while it is pulled, its Merge train switched off: nothing lands in the repo then. Undefined while the train is on. */
+export async function trainBreak(db: Db, repo: string): Promise<TripRow | undefined> {
+  return (await loadTrips(db, { keys: [mergeBreakerKey(repo)] })).get(mergeBreakerKey(repo));
+}
+
+/** Why the repo's Merge train is off, as a person reads it: who switched it off, and the break's reason when it is not the switch's own. */
+export function trainOffText(repo: string, t: Pick<TripRow, "evidence" | "reason">): string {
+  const by = pulledBy(t);
+  const reason = t.reason && t.reason !== TRAIN_OFF_REASON ? `: ${t.reason}` : "";
+  return `The merge train is off for ${repo}${by ? ` (switched off by ${by})` : ""}${reason}`;
+}
+
+/** The reason a break pulled with the Merge train switch carries. */
+export const TRAIN_OFF_REASON = "Merge train switched off";
+
 /** A repo's merge breaker (`merge:<repo>`), which pauses its merges while it is open; nothing trips it now (src/item/merge-breaker.ts); null for any other key. */
 export const mergeBreakerRepo = (key: string): string | null => (key.startsWith("merge:") && key.length > "merge:".length ? key.slice("merge:".length) : null);
 
