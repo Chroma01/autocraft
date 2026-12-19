@@ -18,6 +18,7 @@ import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import { takeoverText } from "../task/takeover-text.ts";
 import { namedFailure } from "../merge/flakes.ts";
+import { TRAIN_NAME } from "../core/scope.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -559,7 +560,7 @@ export function nextPr(f: PrFacts): Next {
     return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), again), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
   }
   const paused = f.paused.merge;
-  if (paused) return wait(pausedWait(f, paused), [], `Merging is paused by ${paused.ref}`);
+  if (paused) return wait(pausedWait(f, paused), [], paused.by === "breaker" ? `${TRAIN_NAME} off` : `Merging is paused by ${paused.ref}`);
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");

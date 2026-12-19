@@ -111,7 +111,7 @@ test("a blocking finding neither reader could class stays blocking with no class
   await t.close();
 });
 
-test("a post-merge security finding pauses no merge; a merge breaker of other evidence spares the red-main PR, and post-merge trips are lifted", async () => {
+test("a post-merge security finding pauses no merge; a merge breaker of other evidence holds every merge, the red-main PR's too, and post-merge trips are lifted", async () => {
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const t = await testDatabase();
   const db = await t.open({ app: true });
@@ -140,10 +140,10 @@ test("a post-merge security finding pauses no merge; a merge breaker of other ev
   assert.equal((await loadTrips(db, { active: true })).has("merge:demo"), false, "the security finding trips no merge breaker");
   assert.equal(await pausedMerge(31), null, "another PR of the repo merges");
 
-  // An operator's pause holds every merge of the repo but the red-main PR's, and the post-merge lift leaves it.
+  // An operator's pause (the Merge train off) holds every merge of the repo, the red-main PR's too, and the post-merge lift leaves it.
   await tripStage(db, [{ key: "merge:demo", reason: "merges paused by an operator", evidence: ["operator:op"], at }]);
   assert.ok(await pausedMerge(31), "a plain PR waits on the pause");
-  assert.equal(await pausedMerge(33), null, "the red-main PR still merges");
+  assert.ok(await pausedMerge(33), "the red-main PR waits too");
   assert.deepEqual(await liftPostMergeTrips(db), []);
   assert.ok((await loadTrips(db, { active: true })).has("merge:demo"));
 

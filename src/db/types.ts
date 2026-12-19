@@ -3423,6 +3423,9 @@ export interface TrackedRepos {
   merge_on: Generated<number>;
   merge_by: string | null;
   merge_at: string | null;
+  enabled: Generated<number>;
+  enabled_by: string | null;
+  enabled_at: string | null;
 }
 
 export interface TranscriptWaits {
@@ -4457,7 +4460,7 @@ export const COLUMNS = {
   task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "restricted", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "steer_record", "job_ends", "requested_workspace_id", "merged_default", "no_log_checks", "turn_state"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at", "restricted"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
-  tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at"],
+  tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at", "enabled", "enabled_by", "enabled_at"],
   transcript_waits: ["secret_hash", "run_id", "call_id", "attempt", "outcome", "root", "until_ms"],
   user_settings: ["login", "key", "value", "updated_at"],
   user_token_revocations: ["id", "login", "token_enc", "queued_at", "kind", "aad", "attempts"],

@@ -182,7 +182,7 @@ test("a refused pick is acknowledged and then answered ephemerally with its reas
   assert.deepEqual(edits, [NOT_LINKED]);
 });
 
-test("opening the break form does not wait on GitHub; its submission checks write access after deferring", async () => {
+test("a Merge train press checks write access after acknowledging and changes nothing without it", async () => {
   await track("app");
   await linked("op-async", "doris", "operator");
   const events: string[] = [];
@@ -197,21 +197,15 @@ test("opening the break form does not wait on GitHub; its submission checks writ
   };
   const ix = new Interactions(fake as never, (l) => assert.fail(l));
   installCommandPanel(ix, { db, keys, rest, log: () => {}, permission: async () => { events.push("permission"); return await READ_ONLY(); } });
-  const i: Interaction = {
-    id: "open-form", token: "form", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
-    member: { user: { id: "op-async" }, roles: [] }, data: { custom_id: "cpanel:pull:app" },
-  };
-  ix.dispatch("INTERACTION_CREATE", i);
-  for (let k = 0; k < 500 && !events.length; k++) await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(events, ["ack:9"]);
-  ix.dispatch("INTERACTION_CREATE", { ...i, id: "submitted", type: 5, data: {
-    custom_id: "cpanel:pullform:app",
-    components: [{ component: { custom_id: "reason", value: "routine maintenance" } }, { component: { custom_id: "duration", value: "until" } }],
-  } });
+  ix.dispatch("INTERACTION_CREATE", {
+    id: "press", token: "press", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
+    member: { user: { id: "op-async" }, roles: [] }, data: { custom_id: "cpanel:switch:app:train:off" },
+  } satisfies Interaction);
   for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(events, ["ack:9", "ack:5", "permission"]);
+  assert.equal(events[0]?.startsWith("ack:"), true, "acknowledged before GitHub is read");
+  assert.ok(events.includes("permission"));
   assert.match(edits[0] ?? "", /no write access to app/);
-  assert.ok(!await loadTrip(db, "merge:app"), "no break was created");
+  assert.ok(!await loadTrip(db, "merge:app"), "the merge train stays on");
 });
 
 test("decisions are counted per maintainer and per repo, oldest first, with no question text", async () => {
@@ -243,21 +237,22 @@ test("decisions are counted per maintainer and per repo, oldest first, with no q
 /** A board of repos with the given states, for the panel's text. */
 function boardOf(repos: Partial<RepoBoard>[], logins: Board["logins"] = [], decisionTotal = 0): Board {
   return {
-    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
+    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, enabled: true, enabledBy: null, enabledAt: null, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
     logins, decisionTotal,
   };
 }
 
-test("the attention list puts a pulled break first, then a switched-off repo, then decisions oldest first", () => {
+test("the attention list puts AutoCraft off first, then a switch that stops work, then decisions oldest first", () => {
   const board = boardOf([
     { repo: "quiet" },
     { repo: "queued", queue: 2 },
     { repo: "decided-new", decisions: { repo: "decided-new", count: 1, oldestAt: "2026-03-01T00:00:00.000Z", kinds: ["decision"] } },
     { repo: "decided-old", decisions: { repo: "decided-old", count: 1, oldestAt: "2026-01-01T00:00:00.000Z", kinds: ["decision"] } },
     { repo: "off", on: false },
-    { repo: "pulled", pulled: { reason: "stop", by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } },
+    { repo: "pulled", pulled: { reason: null, by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } },
+    { repo: "disabled", enabled: false },
   ]);
-  assert.deepEqual(attentionOf(board).map((r) => r.repo), ["pulled", "off", "decided-old", "decided-new", "queued"]);
+  assert.deepEqual(attentionOf(board).map((r) => r.repo), ["disabled", "off", "pulled", "decided-old", "decided-new", "queued"]);
 });
 
 test("the panel lists attention repos, collapses the rest to a count, and caps the decisions board", () => {
@@ -298,16 +293,15 @@ test("the panel keeps the complete overflow and decision footers within Discord'
 });
 
 test("the control view shows the repo's state and the buttons it can press", () => {
-  const board = boardOf([{ repo: "app", on: false, pulled: null, queue: 1 }]);
+  const board = boardOf([{ repo: "app", enabled: false, on: false, pulled: null, queue: 1 }]);
   const off = renderRepoView(board, "app");
-  const buttons = ((off.components as { components: { custom_id: string; label: string }[] }[])[0]!).components;
-  assert.deepEqual(buttons.map((b) => b.custom_id), ["cpanel:pull:app", "cpanel:switch:app:on", "cpanel:view:app"]);
+  const rows = (off.components as { components: { custom_id: string; label: string }[] }[]).map((r) => r.components.map((b) => b.custom_id));
+  assert.deepEqual(rows, [["cpanel:switch:app:on", "cpanel:view:app"], ["cpanel:switch:app:review:on", "cpanel:switch:app:train:off"]]);
   assert.match(off.content ?? "", /AutoCraft: off/);
-  const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "r", by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } }]), "app", "Break pulled.");
-  const ids = ((pulled.components as { components: { custom_id: string }[] }[])[0]!).components.map((b) => b.custom_id);
-  assert.deepEqual(ids, ["cpanel:release:app", "cpanel:pull:app", "cpanel:switch:app:off", "cpanel:view:app"], "a pulled break can be released or replaced");
-  assert.match(pulled.content ?? "", /until released/);
-  assert.match(pulled.content ?? "", /Break pulled\./);
+  const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "a post-merge regression", by: null, at: "2026-01-01T00:00:00.000Z", until: null } }]), "app");
+  const ids = (pulled.components as { components: { custom_id: string }[] }[]).flatMap((r) => r.components.map((b) => b.custom_id));
+  assert.ok(ids.includes("cpanel:switch:app:train:on"), "a merge train switched off is one toggle like the others");
+  assert.match(pulled.content ?? "", /Merge train off by AutoCraft .*: "a post-merge regression"/);
 });
 
 test("the panel is posted once and edited in place, and removed from a channel the flag left", async () => {

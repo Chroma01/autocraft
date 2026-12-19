@@ -93,7 +93,7 @@ type Switched = Record<SwitchName, boolean>;
 const pressed = (was: Switched, name: SwitchName, on: boolean): Switched =>
   name === "review" && !on ? { ...was, review: false, fix: false, merge: false } : { ...was, [name]: on };
 
-const flat = (s: Record<SwitchName, SwitchState>): Switched => ({ review: s.review.on, fix: s.fix.on, merge: s.merge.on, mainfix: s.mainfix.on });
+const flat = (s: Record<SwitchName, SwitchState>): Switched => ({ enabled: s.enabled.on, train: s.train.on, review: s.review.on, fix: s.fix.on, merge: s.merge.on, mainfix: s.mainfix.on });
 
 /** Flips one of a repo's switches: every cached view of the repo shows the new state at once, and a failed newest press reads the state again. */
 export function useRepoFlip() {

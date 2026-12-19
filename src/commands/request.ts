@@ -26,7 +26,7 @@ import { isConflict, isLockTimeout } from "../db/errors.ts";
 import { serialBackoffMs } from "../db/write-mode.ts";
 import { t } from "../i18n/index.ts";
 import { canActMany, permKey, PERM_READ_TTL } from "../data/access/index.ts";
-import { loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
+import { disabledRepos, loadTrackedRepos, setting, SETTINGS, trainBreak, trainOffText } from "../data/control/index.ts";
 import { addNotes, eventApplied, loadMessage, saidEventOf, noteAudience, questionsOf, loadQuestion } from "../data/item/index.ts";
 import { enqueueJobs } from "../data/jobs/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -61,6 +61,10 @@ import { YES_TRAILERS } from "./vocab.ts";
 export type RequestStore = {
   enabled(db: Db): Promise<boolean>;
   tracked(db: Db): Promise<ReadonlySet<string>>;
+  /** The tracked repos whose AutoCraft Enabled switch is off. */
+  disabled(db: Db): Promise<ReadonlySet<string>>;
+  /** Why the repo's Merge train is off, or null while it is on. */
+  trainOff(db: Db, repo: string): Promise<string | null>;
   facts(db: Db, item: ItemKey, now: string): Promise<Facts | null>;
   /** The facts of several items in one load, by item id; an item with none is left out. */
   factsOf(db: Db, items: ItemKey[], now: string): Promise<Map<string, Facts>>;
@@ -179,6 +183,8 @@ const refusalLines: Record<string, (login: string, repo: string) => string> = {
 const STORE: RequestStore = {
   enabled: async (db) => SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name)),
   tracked: async (db) => new Set((await loadTrackedRepos(db)).keys()),
+  disabled: async (db) => await disabledRepos(db),
+  trainOff: async (db, repo) => { const off = await trainBreak(db, repo); return off ? trainOffText(repo, off) : null; },
   facts: loadFacts,
   factsOf: loadFactsMany,
   missing: async (db, item, now, waitMs) => {
@@ -675,7 +681,7 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
 
   // The items: a list in the text, else the selected rows, else the item the text was written on; on a surface with none, the
   // items free text names (the router reads it with them as its own items).
-  const tracked = await s.tracked(db);
+  const [tracked, disabled] = await Promise.all([s.tracked(db), s.disabled(db)]);
   const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on]
     : first?.kind === "ambiguous" ? refsIn(req.text).slice(0, READ_OWN_MAX) : [];
   if (!written.length) return no("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
@@ -692,6 +698,7 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
     if (seen.some((x) => sameItem(x.key, key))) continue;
     if (!repo) { seen.push({ key, out: { item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) } }); continue; }
+    if (disabled.has(repo)) { seen.push({ key, out: { item: key, ok: false, code: "repo-disabled", line: t("AutoCraft is off for {repo}.", { repo }) } }); continue; }
     // A review-only or trusted user's request was checked by its surface: who may ask for it there is the surface's rule, not write access.
     const refusal = o.reviewOnly || o.trusted ? null : await refusalOf(db, s, o, login, repo, now);
     seen.push({ key, out: refusal ? { item: key, ok: false, ...refusal } : null });
@@ -991,6 +998,13 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null, reason: req.text,
     holds: holdsOf(facts), implementationPr: implementationPrOf(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
+  // Merge train off: a merge command, or an answer that approves a merge, is refused; an approval given before stays.
+  const approves = runs.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge))
+    || (applied.row.approved !== null && applied.row.approved.login !== row.approved?.login);
+  if (approves) {
+    const off = await s.trainOff(db, key.repo);
+    if (off) return { ok: false, code: "train-off", line: t("{why}. Merge commands are refused until it is switched on; nothing ran on {ref}.", { why: off, ref: refOf(key) }) };
+  }
   return { ok: true, applied, question, seen, commands, again: taskAgain(question, facts.asker) !== null };
 }
 

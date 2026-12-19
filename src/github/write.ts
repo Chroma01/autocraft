@@ -23,7 +23,8 @@ import { editedBody } from "./edited-body.ts";
 import { knownOwner, ownerOf, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
-import { currentJobId } from "../agents/call.ts";
+import { currentJobId, RepoDisabledError } from "../agents/call.ts";
+import { repoDisabledText } from "../core/scope.ts";
 import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-scope.ts";
 import { resumedRun } from "../runner/resuming.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -31,11 +32,12 @@ import { createHash } from "node:crypto";
 import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, type WritePace } from "../data/control/index.ts";
+import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 import { retryRows } from "../db/rows.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
+export { RepoDisabledError } from "../agents/call.ts";
 export { unclearWrite } from "./unsent.ts";
 export type { Note } from "./note.ts";
 
@@ -519,12 +521,40 @@ function untrack(id: number): void {
 }
 
 /**
+ * The writes whose audit target names no repo: an organization (`github-app-manager`), an account (`app-install-removed`) and a
+ * webhook delivery's GUID (`webhook-redeliver`). Every other write's target starts with the repo it writes to: `repo`, `repo#12`,
+ * `repo:branch`, `repo:<commit>`.
+ */
+const NOT_REPO_ACTIONS: ReadonlySet<string> = new Set(["github-app-manager", "app-install-removed", "webhook-redeliver"]);
+const repoOfWrite = (action: string, target: string): string | null => (NOT_REPO_ACTIONS.has(action) ? null : target.split(/[#:]/)[0]!);
+
+/**
+ * Refuses writes to a tracked repo whose AutoCraft Enabled switch is off, whoever asked for them and whatever their grant: each is
+ * audited as failed and not sent, and RepoDisabledError is thrown, a stop that job code ends on without a failure.
+ */
+async function refuseDisabled(w: Writer, action: string, rows: readonly { target: string; details: Details }[]): Promise<void> {
+  if (rows.every((r) => repoOfWrite(action, r.target) === null)) return;
+  const tracked = await snapshotTrackedRepos(w.db);
+  const off = rows.flatMap((r) => {
+    const repo = repoOfWrite(action, r.target);
+    return repo !== null && tracked.get(repo)?.enabled === false ? [{ ...r, repo }] : [];
+  });
+  if (!off.length) return;
+  await addAudit(w.db, off.map((r) => {
+    const { paceOwner: _, ...details } = r.details;
+    return { login: w.login, action, target: r.target, details: { ...details, ...jobOf(), state: "failed", sent: false, refused: "repo-disabled", error: `refused: ${repoDisabledText(r.repo)}` } };
+  }));
+  throw markUnsent(new RepoDisabledError(off[0]!.repo));
+}
+
+/**
  * Adds the row before the write, so a crash during the call leaves a "started" row: an unknown outcome. Paces the write;
  * throws WritePacedError when the wait would pass the bound. After stopWrites it parks instead, once `beforePark` has undone
  * what the caller began (the rows of a batch it added before this one).
  */
 async function begin(w: Writer, action: string, target: string, details: Details, owner?: string | null, beforePark?: () => Promise<void>): Promise<number> {
   refuseEnded();
+  await refuseDisabled(w, action, [{ target, details }]);
   const g = gate();
   // The caller is past the bookkeeping of its earlier write.
   g.owed = Math.max(0, g.owed - 1);
@@ -568,6 +598,7 @@ async function beginMany(w: Writer, action: string, rows: readonly { target: str
     return;
   }
   refuseEnded();
+  await refuseDisabled(w, action, rows);
   const g = gate();
   g.owed = Math.max(0, g.owed - 1);
   g.wake?.();
@@ -787,6 +818,7 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const t0 = clock();
   refuseEnded();
+  await refuseDisabled(w, action, [{ target, details: { ...details, identity } }]);
   for (;;) {
     if (gate().stoppedWhy !== null) return await park();
     if (!pace) break;

@@ -922,7 +922,8 @@ export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's.
 
 /**
  * The queued model tasks a routing pass considers, heaviest item first, then the oldest task (claimOrder sorts them by score): none in its backoff,
- * none a switch pauses (automatic work nobody asked for while the pipeline or the repo's switch of the task's kind is off: src/item/facts.ts pausesOf), and a
+ * none a switch pauses (any work in a repo whose AutoCraft Enabled switch is off, and automatic work nobody asked for while the pipeline
+ * or the repo's switch of the task's kind is off: src/item/facts.ts pausesOf), and a
  * pushing task only on an item that works or waits for a runner. Each question on a pull request carries whether it is quiet
  * (asksElsewhere). `taskId`: only that task, when it is queued.
  */
@@ -950,15 +951,15 @@ const routable = (queued: readonly QueuedRouteCand[], now: string): QueuedRouteC
   queued.filter(({ task }) => !harnessTask(task) && !(task.notBefore !== null && task.notBefore > now));
 
 /** A tracked repo's switches as the routing reads them. */
-type SwitchedRepo = Pick<TrackedRepo, "on" | "fix" | "merge">;
+type SwitchedRepo = Pick<TrackedRepo, "on" | "fix" | "merge"> & Partial<Pick<TrackedRepo, "enabled">>;
 
 /**
  * Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, or asks while a person asked for
  * the task (besideAsk), heaviest item first, then the oldest task.
  */
 function switchedOn(queued: readonly QueuedRouteCand[], tracked: ReadonlyMap<string, SwitchedRepo>, pipelineEnabled: boolean): QueuedRouteCand[] {
-  const switchedOff = (task: Task, row: RouteRow): boolean =>
-    automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !repoGates(tracked.get(task.item.repo))[stepSwitch(task.kind)]);
+  const switchedOff = (task: Task, row: RouteRow): boolean => tracked.get(task.item.repo)?.enabled === false ||
+    (automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !repoGates(tracked.get(task.item.repo))[stepSwitch(task.kind)]));
   const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || routesNow(row) || besideAsk(task, row)));
   return cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
 }
