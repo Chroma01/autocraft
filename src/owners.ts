@@ -165,12 +165,21 @@ export function knownOwner(repo: string): string | null {
  */
 export async function ensureOwner(repo: string): Promise<string | null> {
   const o = knownOwner(repo);
-  if (o !== null || !asyncSource) return o;
+  if (o !== null) return o;
+  await rereadOwners();
+  return cache.get(repo) ?? null;
+}
+
+/**
+ * For a process on an async reader (Postgres): reads the owners again and waits for it, after a miss the cache could not answer
+ * (a repo another process tracked or renamed a moment ago). Concurrent misses share one read; a failed read leaves the cache as it
+ * is, and the background refresh tries again.
+ */
+export async function rereadOwners(): Promise<void> {
+  if (!asyncSource) return;
   const read = asyncSource;
   missRead ??= detached(() => reloadOwners(read)).finally(() => { missRead = null; });
-  // A failed read answers from the cache as it is; the background refresh tries again.
   await missRead.catch(() => undefined);
-  return cache.get(repo) ?? null;
 }
 
 const slugKey = (owner: string, name: string): string => `${owner.toLowerCase()}/${name.toLowerCase()}`;
@@ -204,9 +213,7 @@ export async function resolveRepo(r: { id?: number | null; owner: string; name: 
   const find = (): string | null => (r.id != null ? keyById(r.id) : null) ?? keyOf(r.owner, r.name, r.id);
   const hit = find();
   if (hit !== null || !asyncSource) return hit;
-  const read = asyncSource;
-  missRead ??= detached(() => reloadOwners(read)).finally(() => { missRead = null; });
-  await missRead.catch(() => undefined);
+  await rereadOwners();
   return find();
 }
 

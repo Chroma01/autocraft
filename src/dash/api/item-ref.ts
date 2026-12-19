@@ -1,4 +1,4 @@
-import { ensureOwner, homeOwner, knownOwner, writtenRepo, writtenRepoOf } from "../../owners.ts";
+import { homeOwner, knownOwner, rereadOwners, writtenRepo, writtenRepoOf } from "../../owners.ts";
 
 /** `https://github.com/<owner>/<repo>/pull/<n>` (or `/issues/<n>`), `<owner>/<repo>#<n>`, or `<repo>#<n>` of the home owner's repo. */
 export function parseItemRef(input: unknown): { repo: string; number: number } {
@@ -23,10 +23,13 @@ export function writtenKey(written: string): string {
   return owner === null && knownOwner(name) !== null ? [homeOwner() ?? "", name].join("/") : written;
 }
 
-/** writtenKey, after reading the repos again on a miss (a repo another process tracked a moment ago). */
+/**
+ * writtenKey, after reading the repos again on a miss (a repo another process tracked or renamed a moment ago), also when the bare
+ * name is already another owner's key in the cache.
+ */
 export async function repoKeyOf(written: string): Promise<string> {
   const { owner, name } = splitWritten(written);
-  if (writtenRepo(owner, name) === null) await ensureOwner(name);
+  if (writtenRepo(owner, name) === null) await rereadOwners();
   return writtenKey(written);
 }
 
