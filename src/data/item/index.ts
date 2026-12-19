@@ -264,10 +264,13 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
   // Inside a write the row is locked by a statement of its own first: a READ COMMITTED statement that waits for a row lock
   // reads the locked row as it is after the wait, but its subqueries (the events, the live tasks, the question) as they were
   // when it started. The read after the lock starts later and sees what the lock's holder committed (a task's session bind).
-  if (lock && db.inTransaction("write")) {
-    await q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where("st.repo", "=", item.repo).where("st.number", "=", item.number).forUpdate("st"));
-  }
-  const r = (await q.get(lock ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
+  // Both are issued before either is awaited, so a pipelined write sends them in one message, in this order.
+  const locking = lock && db.inTransaction("write")
+    ? q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where("st.repo", "=", item.repo).where("st.number", "=", item.number).forUpdate("st"))
+    : null;
+  const reading = q.get(lock ? sel.forUpdate("st") : sel);
+  const [, got] = await Promise.all([locking, reading]);
+  const r = got as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
   if (!r) return { row: null, applied: new Set() };
   const applied = new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key));
   return {

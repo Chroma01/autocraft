@@ -11,7 +11,6 @@ import type { ItemKey } from "../../item/contract.ts";
 import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult, TurnState } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { sql } from "../../db/sql.ts";
 
 type Raw = Record<string, any>;
 const str = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
@@ -100,13 +99,13 @@ export const sessionRowsOf = (rows: readonly Record<string, unknown>[]): ItemSes
  */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
   const q = queryDb(db);
-  const set = (b: ReturnType<typeof q.k.updateTable<"main.tasks">>) => b.set({ session_id: sessionId }).where("id", "=", taskId);
   await retryRows(db, () => atomically(db, 1, async () => {
-    if (db.dialect !== "postgres") return await q.run(set(q.k.updateTable("main.tasks")));
+    if (db.dialect !== "postgres") return await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId));
     const lock = q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "t.repo").onRef("st.number", "=", "t.number"))
       .select("st.repo").where("t.id", "=", taskId).forKeyShare("st");
     // The count runs the locking CTE in full and is always true, so a task whose item has no item_state row is still bound.
-    await q.run(set(q.k.with("l", () => lock).updateTable("main.tasks")).where(sql<boolean>`(select count(*) from l) >= 0`));
+    await q.run(q.k.with("l", () => lock).updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId)
+      .where((eb) => eb(eb.selectFrom("l").select(eb.fn.countAll().as("n")), ">=", 0)));
   }));
 }
 
