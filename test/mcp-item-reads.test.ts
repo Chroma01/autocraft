@@ -9,6 +9,7 @@ import { toBlob } from "../src/embed/store.ts";
 import { VectorIndex } from "../src/embed/vectors.ts";
 import { readAfter } from "../src/github/read-after.ts";
 import { trackRepo } from "../src/repos.ts";
+import { keyOf } from "../src/owners.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { itemRow } from "./data/mirror-fixture.ts";
@@ -356,4 +357,33 @@ test("get_item gives a pull request's head, which command and run_skill take bac
   assert.equal(data(pr.text).head, "a1");
   const issue = await call("get_item", { item: "photocraft#3" });
   assert.equal(data(issue.text).head, null);
+});
+
+test("every item ref search_items, read_item and get_item give is one they take back: owner/name for another owner's repo, its allocated key's included", async () => {
+  await trackRepo(db, "op", "other-org/notecraft");
+  await trackRepo(db, "op", "other-org/photocraft");
+  const allocated = keyOf("other-org", "photocraft")!;
+  assert.notEqual(allocated, "photocraft");
+  await putRepos(db, [{ name: "notecraft", owner: "other-org", visibility: "public" }, { name: allocated, owner: "other-org", visibility: "public" }]);
+  await db.write(async () => {
+    await db.run(db.k.insertInto("main.items").values([
+      itemRow("notecraft", 7, { kind: "issue", author: "alice", updated_at: T, title: "Round trip one" }),
+      itemRow(allocated, 8, { kind: "pr", author: "alice", head_oid: "b2", updated_at: T, title: "Round trip two" }),
+    ] as never));
+    await db.run(db.k.insertInto("main.item_state").values([
+      { repo: "notecraft", number: 7, kind: "issue", state: "idle", updated_at: T },
+      { repo: allocated, number: 8, kind: "pr", state: "idle", updated_at: T },
+    ] as never));
+    await db.run(db.k.insertInto("main.item_reads").values([{ repo: "notecraft", number: 7, synced_at: T }, { repo: allocated, number: 8, synced_at: T }]));
+  });
+  const shown = refs((await search({ query: "Round trip" })).items);
+  assert.deepEqual(shown, ["other-org/notecraft#7", "other-org/photocraft#8"]);
+  for (const ref of shown) {
+    const read = await call("read_item", { item: ref });
+    assert.equal(read.isError, false, read.text);
+    assert.equal(data(read.text).item, ref);
+    const got = await call("get_item", { item: ref });
+    assert.equal(got.isError, false, got.text);
+    assert.equal(data(got.text).item, ref);
+  }
 });

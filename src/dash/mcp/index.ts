@@ -6,7 +6,7 @@
 // send commands, which the act rule (write access on the repo) checks as on GitHub.
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
 import { itemPath } from "../../../web/src/lib/links.ts";
-import { homeOwner, knownOwner, knownSlug, OWNER, slugOf } from "../../owners.ts";
+import { homeOwner, knownOwner, knownSlug, OWNER, shownRef, shownRepo, slugOf } from "../../owners.ts";
 import { frame } from "../../itemtools/server/tools.ts";
 import * as modelQueue from "../api/model-queue.ts";
 import * as userSettings from "../api/user-settings.ts";
@@ -19,7 +19,7 @@ import { githubUser } from "../../github/users.ts";
 import * as discordApi from "../api/discord.ts";
 import { AccessError, AGENT_LIMIT, listAccess, setAgentLimits } from "../../access.ts";
 import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
-import { MERGE_CHECK_NAME } from "../../item/contract.ts";
+import { itemId, MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, STEPS, tokens, withTerm, type StepValue } from "../../core/item-query.ts";
@@ -1006,7 +1006,7 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   const sw = await loadRepoSwitches(env.db, repos);
   const on = (repo: string): boolean => sw.get(repo)?.on ?? false;
   const req = reqOf(user);
-  if (!canSeeInternals(req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo, on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
+  if (!canSeeInternals(req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
   // Staff read the Repositories page's settings too, with the breaker of each repo that is paused.
   const [settings, trips, merge] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos)]);
   const byName = new Map(settings.map((r) => [r.name, r]));
@@ -1014,7 +1014,7 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
     const r = byName.get(repo);
     const trip = trips.get(`merge:${repo}`);
     return {
-      repo, on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r?.canManage ?? false,
+      repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r?.canManage ?? false,
       fixRedMain: r?.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
       optionalChecks: r?.optionalChecks ?? [], seenChecks: r?.seenChecks ?? [],
       buildFeatures: (r?.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
@@ -1104,8 +1104,8 @@ async function workspaceBaseTool(env: McpEnv, raw: unknown): Promise<ToolResult>
   await needVisible(env.db, reqOf(user), repo);
   await requireBuilder(user, repo);
   const b = await aw.currentBase(env.db, repo);
-  if (!b) return { text: `AutoCraft has recorded no default-branch commit of ${repo} yet.`, isError: true };
-  return format === "json" ? asJson({ repo, ...b }) : { text: `${repo} ${b.branch} is at ${b.sha} (Main CI: ${b.state}).` };
+  if (!b) return { text: `AutoCraft has recorded no default-branch commit of ${shownRepo(repo)} yet.`, isError: true };
+  return format === "json" ? asJson({ repo: shownRepo(repo), ...b }) : { text: `${shownRepo(repo)} ${b.branch} is at ${b.sha} (Main CI: ${b.state}).` };
 }
 
 /**
@@ -1133,7 +1133,7 @@ const resumeNote = (restored: string): string =>
 function workspaceText(v: aw.WorkspaceView): string {
   const calls = v.recentCalls.map((c) => `  call ${c.id} ${c.tool} ${c.state}${c.summary ? `: ${c.summary}` : ""}`);
   return [
-    `Workspace ${v.id} of ${v.repo} at ${v.base} on ${v.environment}, owned by ${v.owner}: ${v.state}${v.error ? ` (${v.error})` : ""}.`,
+    `Workspace ${v.id} of ${shownRepo(v.repo)} at ${v.base} on ${v.environment}, owned by ${v.owner}: ${v.state}${v.error ? ` (${v.error})` : ""}.`,
     `  created ${v.createdAt}${v.lastCallAt ? `, last call ${v.lastCallAt}` : ""}, ends by ${v.endsBy}; parks after ${v.parksAfterIdleMin} min without a call`,
     `  patch: ${v.patch}`,
     ...(v.restored === null ? [] : [`  resumed ${v.restoredAt}: ${resumeNote(v.restored)}`]),
@@ -1289,7 +1289,8 @@ const itemArg = (s: unknown): { repo: string; number: number } => {
     throw new BadArgs(e instanceof Error ? e.message : "not an item");
   }
 };
-const refText = (r: { repo: string; number: number }): string => `${r.repo}#${r.number}`;
+/** An item as MCP shows it and reads it back (shownRef). */
+const refText = (r: { repo: string; number: number }): string => shownRef(r.repo, r.number);
 /** The items of a command or skill call: `item`, or the `items` list; exactly one of them. */
 const itemsArg = (a: Record<string, unknown>): { repo: string; number: number }[] => {
   if ((a.item === undefined) === (a.items === undefined)) throw new BadArgs(`give "item" or "items", not both or neither`);
@@ -1341,10 +1342,10 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (!SWITCH_NAMES.includes(which)) throw new BadArgs(`"switch" must be one of ${SWITCH_NAMES.join(", ")}`);
   const user = await env.user(true);
   const repo = a.repo as string;
-  if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${repo} is not a repository AutoCraft tracks`);
+  if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${shownRepo(repo)} is not a repository AutoCraft tracks`);
   const r = await adm.flipRepoSwitch(env.db, reqOf(user, { method: "POST", params: { repo }, json: { switch: which, on: a.on as boolean } }), repo);
   const state = (n: SwitchName) => (r.switches[n].on ? t("on") : t("off"));
-  return { text: t("{repo}: review {review}, fix {fix}, merge {merge}, Fix red main {mainfix}.", { repo, review: state("review"), fix: state("fix"), merge: state("merge"), mainfix: state("mainfix") }) };
+  return { text: t("{repo}: review {review}, fix {fix}, merge {merge}, Fix red main {mainfix}.", { repo: shownRepo(repo), review: state("review"), fix: state("fix"), merge: state("merge"), mainfix: state("mainfix") }) };
 }
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1434,15 +1435,15 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const page = all.slice(offset, offset + limit);
   const next = offset + limit < all.length ? String(offset + limit) : null;
   const prs = page.map((e) => ({
-    item: `${e.item.repo}#${e.item.number}`, title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight,
+    item: refText(e.item), title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight,
     car: e.car ? e.car.index : null, carPr: e.car?.pr ?? null, approvedBy: e.approver, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
   }));
-  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
+  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: shownRepo(r.repo), car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => shownRef(r.repo, n)), minutesLeft: c.minutesLeft,
     waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
     feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })),
     lands: c.lands && { at: c.lands.at, latest: c.lands.late, lastCheck: c.lands.last, after: c.lands.via, fromCars: c.lands.cars } })));
   // The next car of each repo's PRs in no car: when it leaves (null: no end time known) and lands.
-  const nextCars = queue.repos.flatMap((r) => (r.next ? [{ repo: r.repo, waits: r.next.waits, leaves: r.next.leaves, lands: r.next.at, latest: r.next.late, fromCars: r.next.cars }] : []));
+  const nextCars = queue.repos.flatMap((r) => (r.next ? [{ repo: shownRepo(r.repo), waits: r.next.waits, leaves: r.next.leaves, lands: r.next.at, latest: r.next.late, fromCars: r.next.cars }] : []));
   const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
   return show(header, "merge queue", { total: all.length, prs, next, cars, nextCars });
 }
@@ -1451,7 +1452,7 @@ async function listModelCalls(env: McpEnv, raw: unknown): Promise<ToolResult> {
   args(raw, {});
   const q = await modelQueue.get(env.db, reqOf(await env.user(false)));
   const calls = q.calls.map((c) => ({
-    id: String(c.id), items: c.items.map((i) => ({ item: `${i.repo}#${i.number}`, title: i.title })), step: c.kind, tier: c.tier, model: c.model, estCostUsd: c.estCostUsd,
+    id: String(c.id), items: c.items.map((i) => ({ item: refText(i), title: i.title })), step: c.kind, tier: c.tier, model: c.model, estCostUsd: c.estCostUsd,
     waitedMinutes: Math.round(c.waitedMs / 60_000), why: c.why.text, picked: c.picked === null ? null : c.picked.login ?? "a user", pickable: c.pickable,
     ...(c.followUp && { followUp: true }), ...(c.lastError && { lastError: c.lastError }),
   }));
@@ -1523,7 +1524,7 @@ async function listPrompts(env: McpEnv, raw: unknown): Promise<ToolResult> {
       e.sameAs && `runs the text of ${e.sameAs}`, e.guidanceSlot && "receives repo guidance", e.mayEdit && "you may edit"].filter(Boolean).join(", ");
     return `- ${p.id} (${p.stage}, ${p.runner}): ${state}`;
   });
-  const guided = g.repos.map((x) => `- ${x.repo}: r${x.rev} by ${x.author}${x.mayEdit ? ", you may edit" : ""}`);
+  const guided = g.repos.map((x) => `- ${shownRepo(x.repo)}: r${x.rev} by ${x.author}${x.mayEdit ? ", you may edit" : ""}`);
   return { text: [`${r.prompts.length} prompts${r.commit ? ` at commit ${r.commit.slice(0, 10)}` : ""}. ${may ? "Your user may change them with edit_prompt." : "Your user may read them only."}`, ...lines, "",
     `Repository guidance (${GUIDANCE_PROMPT_ID}; received by ${g.prompts.join(", ")}): ${guided.length ? "" : "none yet."}`, ...guided].join("\n") };
 }
@@ -1541,8 +1542,8 @@ async function getPrompt(env: McpEnv, raw: unknown): Promise<ToolResult> {
     if (!query.repo) throw new BadArgs(`${GUIDANCE_PROMPT_ID} needs repo`);
     const g = await promptApi.guidance(env.db, reqOf(user, { params: { repo: query.repo } }));
     if (a.raw) return { text: g.text };
-    const head = `${g.repo} guidance: ${g.rev === null ? "none yet" : `r${g.rev} by ${g.author} at ${g.at}: ${g.note}`}. Received by ${g.prompts.join(", ")}. ${g.mayEdit ? "Your user may edit it." : "Your user may read it only."}`;
-    return { text: `${head}\n\n${promptText(`${g.repo}'s guidance`, g.text || "(none)")}` };
+    const head = `${shownRepo(g.repo)} guidance: ${g.rev === null ? "none yet" : `r${g.rev} by ${g.author} at ${g.at}: ${g.note}`}. Received by ${g.prompts.join(", ")}. ${g.mayEdit ? "Your user may edit it." : "Your user may read it only."}`;
+    return { text: `${head}\n\n${promptText(`${shownRepo(g.repo)}'s guidance`, g.text || "(none)")}` };
   }
   if (query.repo) throw new BadArgs(`a repository has one guidance text: id ${GUIDANCE_PROMPT_ID} with repo`);
   const p = await promptApi.prompt(env.db, reqOf(user, { params }));
@@ -1662,7 +1663,7 @@ async function myWork(env: McpEnv, raw: unknown): Promise<ToolResult> {
   start.setUTCHours(0, 0, 0, 0);
   const rows = (await loadUserRuns(env.db, login, start.toISOString(), 200))
     .map((r) => ({
-      promptId: r.promptId, items: r.items.slice(0, 6).map((i) => `${i.repo}#${i.number}`), state: r.state, startedAt: r.startedAt,
+      promptId: r.promptId, items: r.items.slice(0, 6).map(refText), state: r.state, startedAt: r.startedAt,
       tokens: { input: r.tokens.input, output: r.tokens.output, cacheRead: r.tokens.cacheRead, cacheWrite: r.tokens.cacheWrite }, costUsd: r.costUsd,
     }));
   // The user's Task Runners with their last status: whether each takes calls now, and why not.
@@ -1706,8 +1707,8 @@ async function readItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   // synced_at is cut to the second, so a read that started in the cutoff's second counts as one after it.
   const cutoff = a.refresh ? now : maxAge !== undefined ? now - maxAge * 60_000 : null;
   const after = cutoff === null ? null : new Date(Math.floor(cutoff / 1000) * 1000 - 1);
-  const read = after ? await readAfter(env.db, r, after, wait * 1000, env.wait) : { readAt: (await loadItemReads(env.db, [r])).get(ref) ?? null, fresh: null, queued: false };
-  const row = (await loadItems(env.db, [r], "text")).get(ref);
+  const read = after ? await readAfter(env.db, r, after, wait * 1000, env.wait) : { readAt: (await loadItemReads(env.db, [r])).get(itemId(r)) ?? null, fresh: null, queued: false };
+  const row = (await loadItems(env.db, [r], "text")).get(itemId(r));
   if (!row) {
     const why = after === null ? "Call again with refresh to read it from GitHub."
       : read.queued ? "A read from GitHub is asked for; if a later call still finds no copy, GitHub has no such issue or pull request, or AutoCraft could not read it."
@@ -1720,8 +1721,8 @@ async function readItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
     : " It is older than asked: the read from GitHub finished without a newer copy.";
   const header = `${ref} from AutoCraft's copy of GitHub, last read from GitHub ${read.readAt ?? "at an unknown time"}.${asked}`;
   if (veiled(await reader(env.db, reqOf(user)), r)) return show(header, `item ${ref}`, { item: ref, kind: row.kind, state: row.state, ...freshness });
-  const pr = row.kind === "pr" ? (await loadPrMirror(env.db, [r])).get(ref) : undefined;
-  const comments = (await loadComments(env.db, [r], { order: "created", body: true })).get(ref) ?? [];
+  const pr = row.kind === "pr" ? (await loadPrMirror(env.db, [r])).get(itemId(r)) : undefined;
+  const comments = (await loadComments(env.db, [r], { order: "created", body: true })).get(itemId(r)) ?? [];
   const data = {
     item: ref, kind: row.kind, state: row.state, stateReason: row.state_reason, title: row.title, author: row.author, github: row.url, link: link(env, itemPath(r.repo, r.number)),
     labels: jsonList(row.labels), assignees: jsonList(row.assignees), createdAt: row.created_at, updatedAt: row.updated_at, closedAt: row.closed_at,
@@ -1730,7 +1731,7 @@ async function readItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
       mergedAt: row.merged_at, mergedBy: row.merged_by, draft: pr.item.is_draft === 1, head: pr.item.head_oid, headRef: pr.item.head_ref, headRepo: pr.item.head_repo, baseRef: pr.item.base_ref,
       mergeable: pr.item.mergeable, reviewDecision: pr.item.review_decision, ci: pr.checks?.overall ?? pr.item.ci_state, ciHead: pr.checks?.head_oid ?? null,
       additions: pr.item.additions, deletions: pr.item.deletions, changedFiles: pr.item.changed_files,
-      closes: jsonList(pr.item.closing_issues).filter((n): n is number => typeof n === "number").map((n) => `${r.repo}#${n}`),
+      closes: jsonList(pr.item.closing_issues).filter((n): n is number => typeof n === "number").map((n) => shownRef(r.repo, n)),
     }),
     comments: row.comments_count ?? comments.length,
     latestComments: comments.slice(-30).map((c) => ({ author: c.author, at: c.created_at, kind: c.kind, reviewState: c.review_state, text: cut(c.body, COMMENT_MAX) })),
@@ -1802,7 +1803,7 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const items = page.rows.map((x) => {
     const ref = refText(x.item);
     const hide = veiled(r, x.item);
-    const wait = states.get(ref)?.wait?.kind ?? null;
+    const wait = states.get(itemId(x.item))?.wait?.kind ?? null;
     return {
       item: ref, kind: x.kind, title: x.title, state: x.label, stateLine: x.line, step: hide ? null : stepOfRow(x),
       waitsOn: hide ? null : x.state === "asking" ? "answer" : x.state === "waiting" ? wait : null, updatedAt: x.updatedAt, url: x.url,
@@ -1830,7 +1831,7 @@ async function findRelatedItems(env: McpEnv, raw: unknown): Promise<ToolResult> 
   if (!env.vectors) throw new HttpError(503, NO_VECTORS);
   const hits = await semanticSearch(env.db, req, env.vectors);
   // The search has no score threshold, so an empty answer for a repo none of whose items is embedded yet is no judgement on the intent.
-  if (!hits.length && repo !== undefined && !env.vectors.hasRepo(repo)) throw new HttpError(503, `No item of ${repo} is embedded yet, so it cannot be searched by meaning; try again once the embed step has run.`);
+  if (!hits.length && repo !== undefined && !env.vectors.hasRepo(repo)) throw new HttpError(503, `No item of ${shownRepo(repo)} is embedded yet, so it cannot be searched by meaning; try again once the embed step has run.`);
   const items = hits.map((h) => ({ item: refText(h), kind: h.kind, title: h.title, state: h.state, stateReason: h.stateReason, score: h.score }));
   const where = repo === undefined ? "the repositories you can see" : repo;
   const header = items.length
@@ -1878,15 +1879,15 @@ async function exportItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
     item: refText(x.item), kind: x.kind, title: x.title, state: x.label, stateLine: x.line, step: hidden ? null : stepOfRow(x),
     waitsOn: hidden ? null : x.state === "asking" ? "answer" : x.state === "waiting" ? e.wait : null, updatedAt: x.updatedAt, url: x.url,
     author: x.author, labels: x.labels, draft: hidden ? null : x.draft, mergeable: e.mergeable, ci: x.ci,
-    closingIssues: e.closingIssues, linkedIssues: e.linkedIssues, linkedPr: x.kind === "issue" && x.linked !== null ? `${repo}#${x.linked}` : null,
+    closingIssues: e.closingIssues, linkedIssues: e.linkedIssues, linkedPr: x.kind === "issue" && x.linked !== null ? shownRef(repo, x.linked) : null,
     discord: hidden ? null : { count: x.discord, lastAt: e.discordLastAt }, weight: hidden ? null : x.weight, recommendation: x.question?.text ?? null,
     createdAt: x.createdAt, closedAt: e.closedAt, mergedAt: e.mergedAt,
   }));
-  const data = { repo, since, items, next: page.next };
+  const data = { repo: shownRepo(repo), since, items, next: page.next };
   if (format === "json") return asJson(data);
   const which = since ? `open, or closed or merged at or after ${since}` : "open";
   const more = page.next ? ` More: call export_items again with the same arguments and cursor from next.` : " This is the last page.";
-  return show(`${items.length} item${items.length === 1 ? "" : "s"} of ${repo} that are ${which}, by number.${more}`, "items", data);
+  return show(`${items.length} item${items.length === 1 ? "" : "s"} of ${shownRepo(repo)} that are ${which}, by number.${more}`, "items", data);
 }
 
 // ---- item history, notes and stats ----------------------------------------------
@@ -1957,7 +1958,7 @@ async function monitor(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (format === "json") return asJson(m);
   const top = m.findings[0];
   const nowMs = Date.parse(m.now);
-  const header = `${m.findings.length} problem${m.findings.length === 1 ? "" : "s"}${m.repo ? ` on ${m.repo}` : ""}${m.since ? ` last seen since ${m.since}` : ""}${top ? `; the top one: ${top.key}, ${top.blockedCount} blocked for ${Math.round(top.ageMs / 60_000)} min` : ""}.`;
+  const header = `${m.findings.length} problem${m.findings.length === 1 ? "" : "s"}${m.repo ? ` on ${shownRepo(m.repo)}` : ""}${m.since ? ` last seen since ${m.since}` : ""}${top ? `; the top one: ${top.key}, ${top.blockedCount} blocked for ${Math.round(top.ageMs / 60_000)} min` : ""}.`;
   const lines = monitorLines(m, nowMs);
   // The evidence notes and the items' state sentences carry text from items and logs: they stay inside the frame, as untrusted text.
   return { text: [header, MONITOR_LEGEND, ...(lines.length ? [frame("monitor", lines.join("\n"))] : []),
@@ -1982,7 +1983,7 @@ async function settingsRepo(env: McpEnv, raw: unknown, spec: Record<string, Kind
   const a = args(raw, spec, required);
   const user = await env.user(true);
   const repo = a.repo as string;
-  if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${repo} is not a repository AutoCraft tracks`);
+  if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${shownRepo(repo)} is not a repository AutoCraft tracks`);
   // The settings routes take the repo as written (`name` in their body); its owner/name resolves back to this key.
   return { a, user, repo, slug: slugOf(repo) };
 }
@@ -1991,14 +1992,14 @@ async function settingsRepo(env: McpEnv, raw: unknown, spec: Record<string, Kind
 async function setFixRedMain(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
   await adm.mainFixApproval(env.db, reqOf(user, { method: "POST", json: { name: slug } }), a.on as boolean);
-  return { text: a.on ? `Fix red main is approved for ${repo}.` : `Fix red main is revoked for ${repo}.` };
+  return { text: a.on ? `Fix red main is approved for ${shownRepo(repo)}.` : `Fix red main is revoked for ${shownRepo(repo)}.` };
 }
 
 /** set_optional_check: POST /api/repos/optional-check-add or optional-check-remove. */
 async function setOptionalCheck(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", check: "id", optional: "flag" }, ["repo", "check", "optional"]);
   const r = await adm.optionalCheck(env.db, reqOf(user, { method: "POST", json: { name: slug, check: a.check } }), a.optional as boolean);
-  return { text: `${a.check as string} is ${a.optional ? "now" : "no longer"} an optional check of ${repo}. Optional checks: ${r.optionalChecks.length ? r.optionalChecks.join(", ") : "none"}.` };
+  return { text: `${a.check as string} is ${a.optional ? "now" : "no longer"} an optional check of ${shownRepo(repo)}. Optional checks: ${r.optionalChecks.length ? r.optionalChecks.join(", ") : "none"}.` };
 }
 
 /** set_trusted_user: POST /api/repos/:repo/trusted/add or trusted/remove. */
@@ -2012,7 +2013,7 @@ async function setTrustedUser(env: McpEnv, raw: unknown): Promise<ToolResult> {
     if (!id) throw new BadArgs(`${a.login as string} is not a GitHub user; give the trusted user's GitHub id`);
     list = await adm.trustedRemove(env.db, reqOf(user, { method: "POST", json: { githubId: id } }), repo);
   }
-  return { text: `${a.login as string} is ${a.trusted ? "now" : "no longer"} a trusted user of ${repo}. Trusted users: ${list.length ? list.map((u) => u.login).join(", ") : "none"}.` };
+  return { text: `${a.login as string} is ${a.trusted ? "now" : "no longer"} a trusted user of ${shownRepo(repo)}. Trusted users: ${list.length ? list.map((u) => u.login).join(", ") : "none"}.` };
 }
 
 /** set_build_feature: POST /api/repos/build-feature. */
@@ -2020,7 +2021,7 @@ async function setBuildFeature(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", feature: "id", on: "flag" }, ["repo", "feature", "on"]);
   if (!(BUILD_FEATURES as readonly string[]).includes(a.feature as string)) throw new BadArgs(`"feature" must be one of ${BUILD_FEATURES.join(", ")}`);
   await adm.buildFeatureSwitch(env.db, reqOf(user, { method: "POST", json: { name: slug, feature: a.feature, on: a.on } }));
-  return { text: `${a.feature as string} is ${a.on ? "on" : "off"} for ${repo}.` };
+  return { text: `${a.feature as string} is ${a.on ? "on" : "off"} for ${shownRepo(repo)}.` };
 }
 
 /** set_merge_settings: POST /api/repos/merge-settings. */
@@ -2033,21 +2034,21 @@ async function setMergeSettingsTool(env: McpEnv, raw: unknown): Promise<ToolResu
   };
   const r = await adm.setMergeSettings(env.db, reqOf(user, { method: "POST", json }));
   const text = (x: typeof r.now) => `quiet ${x.quietMinutes} min, hold ${x.holdMinutes === null ? "auto" : `${x.holdMinutes} min`}, runs ${x.runs}, beta ${x.beta}, review takeover ${takeoverHoursText(x.takeoverHours)}`;
-  return { text: `The landing queue of ${repo}: ${text(r.now)} (was ${text(r.was)}).` };
+  return { text: `The landing queue of ${shownRepo(repo)}: ${text(r.now)} (was ${text(r.was)}).` };
 }
 
 /** set_merge_dry_run: POST /api/repos/merge-dry-run. */
 async function setMergeDryRunTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
   const r = await adm.setMergeDryRunRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, on: a.on } }));
-  return { text: r.dryRun ? `The merge queue of ${repo} runs dry: nothing is pushed, opened or merged.` : `The merge queue of ${repo} is live.` };
+  return { text: r.dryRun ? `The merge queue of ${shownRepo(repo)} runs dry: nothing is pushed, opened or merged.` : `The merge queue of ${shownRepo(repo)} is live.` };
 }
 
 /** set_merge_check: POST /api/repos/merge-check. */
 async function setMergeCheckTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
   const r = await adm.setMergeCheckRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, on: a.on } }));
-  return { text: `The "${MERGE_CHECK_NAME}" check is ${r.on ? "on" : "off"} for ${repo}${r.changed ? "" : " (unchanged)"}.` };
+  return { text: `The "${MERGE_CHECK_NAME}" check is ${r.on ? "on" : "off"} for ${shownRepo(repo)}${r.changed ? "" : " (unchanged)"}.` };
 }
 
 /** get_merge_report: GET /api/repos/:repo/merge-report. */
@@ -2057,7 +2058,7 @@ async function getMergeReport(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const user = await env.user(false);
   const days = a.days as number | undefined;
   const r = await adm.mergeReportRoute(env.db, reqOf(user, { params: { repo: a.repo as string }, query: { days: days === undefined ? undefined : String(days) } }), a.repo as string);
-  return show(`The merge report of ${r.repo}, ${r.since} to ${r.until} (UTC days; minutes as p50/p90).`, "merge report", r);
+  return show(`The merge report of ${shownRepo(r.repo)}, ${r.since} to ${r.until} (UTC days; minutes as p50/p90).`, "merge report", r);
 }
 
 /** resume_breaker: POST /api/pipeline/trips/:stage/resume. */
@@ -2153,7 +2154,7 @@ async function listTasksTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { repo: "repo", state: "id", limit: "limit", cursor: "cursor" });
   const r = await buildApi.tasks(env.db, reqOf(await env.user(false), { query: { repo: a.repo as string | undefined, state: a.state as string | undefined, limit: String((a.limit as number | undefined) ?? 10), cursor: a.cursor as string | undefined } }));
   const tasks = r.tasks.map((t) => ({
-    id: t.id, step: t.step, repo: t.repo, item: t.number === null ? null : `${t.repo}#${t.number}`, state: t.state, env: t.envLabel, queuedAt: t.queuedAt, startedAt: t.startedAt, endedAt: t.endedAt,
+    id: t.id, step: t.step, repo: shownRepo(t.repo), item: t.number === null ? null : shownRef(t.repo, t.number), state: t.state, env: t.envLabel, queuedAt: t.queuedAt, startedAt: t.startedAt, endedAt: t.endedAt,
     ...(t.cancelRequested && { cancelRequested: true }), summary: t.summary,
   }));
   return show(`${tasks.length} build task${tasks.length === 1 ? "" : "s"}.${r.next ? ` More: call again with cursor "${r.next}".` : ""}`, "tasks", { tasks, next: r.next });
