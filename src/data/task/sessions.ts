@@ -11,6 +11,7 @@ import type { ItemKey } from "../../item/contract.ts";
 import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult, TurnState } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
+import { sql } from "../../db/sql.ts";
 
 type Raw = Record<string, any>;
 const str = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
@@ -92,20 +93,19 @@ export const liveSessionsQuery = (db: Db) => queryDb(db).k.selectFrom("main.item
 export const sessionRowsOf = (rows: readonly Record<string, unknown>[]): ItemSession[] => rows.map(sessionOf);
 
 /**
- * Records the session a task runs in (tasks.session_id). The task's row is among its item's facts, so on Postgres the write first
- * takes the item's row lock shared and waits for a reducer step that holds it (lockItemRow): the step's facts, read under that
- * lock and followed in memory after its own writes (src/item/apply-plan.ts), stay what the item holds until the step commits.
- * 2 statements on Postgres, 1 on SQLite, whose writes run one at a time.
+ * Records the session a task runs in (tasks.session_id). The task's row is among its item's facts, so on Postgres the write also
+ * takes the item's row lock shared, in a CTE the update waits on, and waits for a reducer step that holds it (lockItemRow): the
+ * step's facts, read under that lock and followed in memory after its own writes (src/item/apply-plan.ts), stay what the item
+ * holds until the step commits. 1 statement.
  */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
   const q = queryDb(db);
-  const pg = db.dialect === "postgres";
-  await retryRows(db, () => atomically(db, pg ? 2 : 1, async () => {
-    if (pg) {
-      await q.all(q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "t.repo").onRef("st.number", "=", "t.number"))
-        .select("st.repo").where("t.id", "=", taskId).forKeyShare("st"));
-    }
-    await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId));
+  const set = (b: ReturnType<typeof q.k.updateTable<"main.tasks">>) => b.set({ session_id: sessionId }).where("id", "=", taskId);
+  await retryRows(db, () => atomically(db, 1, async () => {
+    if (db.dialect !== "postgres") return await q.run(set(q.k.updateTable("main.tasks")));
+    const lock = q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "t.repo").onRef("st.number", "=", "t.number"))
+      .select("st.repo").where("t.id", "=", taskId).forKeyShare("st");
+    await q.run(set(q.k.with("l", () => lock).updateTable("main.tasks")).where(sql<boolean>`exists (select 1 from l)`));
   }));
 }
 
