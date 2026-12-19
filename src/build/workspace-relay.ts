@@ -562,7 +562,8 @@ export class WorkspaceServer {
 
   /**
    * Claims and starts the queued calls. One serve runs at a time: one asked for meanwhile runs once more after it (a call queued
-   * after its claim), and every caller waits for that.
+   * after its claim), and every caller waits for that. A pass that fails does not end the serve while another was asked for: the
+   * last pass's outcome is every caller's, so a caller is never answered with the failure of a claim that began before it asked.
    */
   async serve(): Promise<void> {
     if (this.#serving) {
@@ -571,10 +572,18 @@ export class WorkspaceServer {
     }
     this.#serving = (async () => {
       try {
+        let failure: { e: unknown } | null;
         do {
           this.#again = false;
-          await this.#serveOnce();
+          failure = null;
+          try {
+            await this.#serveOnce();
+          } catch (e) {
+            if (isFenced(e)) throw e;
+            failure = { e };
+          }
         } while (this.#again);
+        if (failure) throw failure.e;
       } finally {
         this.#serving = null;
       }

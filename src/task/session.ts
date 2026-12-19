@@ -58,7 +58,7 @@ import {
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
-import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
+import { callVersionOf, claudeParts, claudePromptOf, repoGuidance, repoReviewInstructions } from "../prompts/index.ts";
 import { listOf, taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
 import { inPrDiff, inReadDiff, notInPr, partsNaming } from "./pr-scope.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
@@ -1836,7 +1836,7 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
 
 /**
  * What a task's turns run with: the system text of item.session, and the id, model and effort of the task's own prompt. The
- * version names both texts as they run now (the task prompt's with the repo's guidance, then item.session's), so an edit of
+ * version names both texts as they run now (the task prompt's with the repo's guidance and review instructions, then item.session's), so an edit of
  * either shows on the calls.
  */
 /** `chain`: the repo's toolchain as the run read it (TurnRequest.toolchain); read here when absent. */
@@ -1848,7 +1848,7 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs, toolcha
   const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}`, toolchain: kindOf }], false);
   if (as && !p.models.includes(as.model)) throw new HarnessFault(`task ${task.id}: prompt ${id} does not run on ${as.model}`);
   return {
-    id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: as?.model ?? p.models[0]!, effort: as?.effort ?? p.effort, system: system.system ?? "",
+    id, version: `${callVersionOf(id, repoGuidance(task.item.repo), repoReviewInstructions(task.item.repo))}.s${system.version}`, model: as?.model ?? p.models[0]!, effort: as?.effort ?? p.effort, system: system.system ?? "",
   };
 }
 

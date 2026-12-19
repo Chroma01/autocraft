@@ -5908,7 +5908,7 @@ const OPERATOR_WHY = () => "only operators see and set agents' per-login limits 
  * `lists`: the command that lists the valid values, which a usage error prints; `jsonFormat`: --json asks the tool for
  * `format: "json"` and prints its text as it is, without the MCP result around it.
  * Options not named here pass through as `--<argument>`. Help is built from these entries (see COMMAND_DOCS).
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], rest?: string, images?: boolean, jsonFormat?: true, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], optional?: string[], rest?: string, images?: boolean, jsonFormat?: true, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
@@ -5954,8 +5954,8 @@ export const CLI_COMMANDS = [
   { path: ["items", "export"], tool: "export_items", jsonFormat: true, usage: "--repo R [--since T] [--cursor C] [--format json]", summary: "every open issue and PR of a repository, plus those closed or merged since T (a day, or an ISO time with Z or an offset), up to 1,000 per page with the facts a dashboard shows; --json prints the JSON alone", example: `autocraft items export --repo designcraft --since 2026-12-01T00:00:00Z --json` },
   { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older", example: `autocraft items show designcraft#1557` },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you", example: `autocraft commands` },
-  { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
-  { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch automatic work on or off for a repository: off, only what people start runs there", why: repoWhy, needs: N_REPO, example: `autocraft repos switch designcraft off` },
+  { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their four switches (review, fix, merge, mainfix); for maintainers and operators, their settings" },
+  { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "switch", "on"], optional: ["switch"], usage: "<repo> [review|fix|merge|mainfix] on|off", summary: "switch one of a repository's four switches on or off: review, fix, merge or mainfix (Fix red main); review when left out", why: repoWhy, needs: N_REPO, example: `autocraft repos switch designcraft merge on` },
   { path: ["repos", "fix-red-main"], tool: "set_fix_red_main", args: ["repo", "on"], usage: "<repo> on|off", summary: "approve or revoke Fix red main for a repository", why: repoWhy, needs: N_REPO, example: `autocraft repos fix-red-main designcraft on` },
   { path: ["repos", "optional-check"], tool: "set_optional_check", args: ["repo", "check", "optional"], usage: "<repo> <check> on|off", summary: "add or remove a check whose failure does not stop a merge", why: repoWhy, needs: N_REPO, example: `autocraft repos optional-check designcraft Lint on` },
   { path: ["repos", "trusted"], tool: "set_trusted_user", args: ["repo", "login", "trusted"], usage: "<repo> <login> on|off", summary: "add or remove a GitHub user who may send only review, investigate and fix-up on a repository's items from GitHub comments", why: repoWhy, needs: N_REPO, example: `autocraft repos trusted designcraft octocat on` },
@@ -6234,7 +6234,9 @@ export function parseToolArgs(tool, argv, cmd) {
     args[key] = t === "array" ? [...(Array.isArray(args[key]) ? /** @type {unknown[]} */ (args[key]) : []), ...v] : v;
   }
   if (cmd) {
-    const names = cmd.args ?? [];
+    // Named words in `optional` may be left out; with fewer words than names they are skipped, so `<repo> on` and `<repo> merge on` both fit.
+    let names = cmd.args ?? [];
+    for (const o of cmd.optional ?? []) if (positional.length < names.length && names.includes(o)) names = names.filter((k) => k !== o);
     // The words past the named ones, each one value of the `rest` array as written (no comma split).
     const extra = cmd.rest ? positional.splice(names.length) : [];
     if (cmd.rest && extra.length) args[cmd.rest] = [...(Array.isArray(args[cmd.rest]) ? /** @type {unknown[]} */ (args[cmd.rest]) : []), ...extra];

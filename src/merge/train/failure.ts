@@ -35,7 +35,7 @@
 import { addCarFix, carFixesAt, carFixesByIds, retireCarFixes } from "../../data/landing/index.ts";
 import { liveOwnSideResolutions, loadTask, tasksOf } from "../../data/task/index.ts";
 import { CAR_FIX_WAIT_MIN_MS, RED_HOLD_MIN_MS } from "../../stages/registry.ts";
-import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
+import { handOverCarBranch, loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, replaceCars, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ciReportBoundMs, type FailingTest } from "../../item/contract.ts";
@@ -51,7 +51,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { movedFrom, movedOnTop, pausedMembers, pausedOnStart, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
+import { liveCars, movedFrom, movedOnTop, pausedMembers, pausedOnStart, prSlots, rebuildFrom, reusePrs, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -72,7 +72,21 @@ export type StartInput = {
   splitOf: number;
   /** One public-safe line: why the cars were built. */
   why: string;
+  /**
+   * The cars the parts replace: ended in the write that opens the parts, whose open integration PRs the parts reuse (outside.ts
+   * reusePrs); the PRs no part takes are spare after its commit.
+   */
+  ends: CarEnd[];
+  /** The car builder and merge identity (FailureOptions.rebuild); with a builder of its own, no repin is checked. */
+  rebuild?: Pick<RebuildOptions, "build" | "who">;
 };
+
+/** A car a split ends, with the state and summary it ends with. */
+export type CarEnd = { car: Car; state: "failed" | "split" | "superseded"; summary: string; rebuildReason?: RebuildReason };
+
+/** The car updates that record `ends`. */
+export const endRows = (ends: readonly CarEnd[], at: string): CarUpdate[] =>
+  ends.map((c) => ({ id: c.car.id, at, set: { state: c.state, summary: c.summary, ...(c.rebuildReason ? { rebuildReason: c.rebuildReason } : {}) }, onlyIf: ACTIVE_BATCH }));
 
 /** Builds and starts cars; tests and the simulator may replace it. Returns the cars opened. */
 export type StartLayers = (ctx: PassCtx, input: StartInput) => Promise<Car[]>;
@@ -386,7 +400,11 @@ const WAIT_NOTE: Record<Extract<FailureVerdict, { kind: "wait" }>["why"], string
 
 const list = (ns: readonly number[]): string => ns.map((n) => `#${n}`).join(", ");
 
-/** The default StartLayers: builds the parts in the cache, opens them as one burst and starts each car's CI. */
+/**
+ * The default StartLayers: builds the parts in the cache, opens them as one burst in the write that ends `input.ends`, on the ended
+ * cars' open integration PRs and the spare ones (outside.ts prSlots, reusePrs), cancels the runs of the ended cars and starts each
+ * part's CI. A stop or failure before that write leaves the ended cars as they were.
+ */
 export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[]> {
   const layers = input.layers;
   if (ctx.dryRun) {
@@ -394,9 +412,10 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     return [];
   }
   const at = ctx.now.toISOString();
-  const actor = await pipelineActor(ctx.db, ctx.repo, ctx.deps.exec, ctx.deps.bot);
+  const build = input.rebuild?.build ?? buildCar;
+  const actor = input.rebuild?.who ?? await pipelineActor(ctx.db, ctx.repo, ctx.deps.exec, ctx.deps.bot);
   const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git);
-  const repin = repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
+  const repin = input.rebuild?.build ? undefined : repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
   const fix = carFixLookup(ctx.db, ctx.repo, ctx.git);
   const authors = await queueAuthors(ctx.db, ctx.queue);
   const asks = resolutionAsks(ctx.repo, ctx.git, () => liveOwnSideResolutions(ctx.db, ctx.repo, ctx.now.toISOString()), ctx.queue);
@@ -405,7 +424,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   let cur = input.base;
   for (const [i, layer] of layers.entries()) {
     if (!layer.length) continue;
-    const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, authors, resolution, repin, fix });
+    const built = await build(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, authors, resolution, fix, ...(repin ? { repin } : {}) });
     const { asks: ask, waits } = await asks.of(built);
     for (const e of ask) await ctx.emit(e);
     for (const l of [...built.later, ...waits]) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
@@ -422,15 +441,20 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
       break;
     }
   }
-  const cars = await openBurst(ctx.db, news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
-  const live = [...(await loadTrain(ctx.db, ctx.repo)).cars.map((c) => c.id)];
+  const ended = input.ends.map((e) => e.car);
+  const taken = reusePrs(await prSlots(ctx.db, ctx.repo, ended, (await loadTrain(ctx.db, ctx.repo)).cars), news);
+  const cars = await replaceCars(ctx.db, ctx.repo, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
+  await cancelEnded(ctx, input.ends, taken);
+  const live = await liveCars(ctx.db, (await loadTrain(ctx.db, ctx.repo)).cars);
   for (const c of cars) await ctx.git.keepCar(c.id, c.tip, live);
   const of = input.belowCount + cars.length;
   for (const [i, car] of cars.entries()) {
     // Held for its repin: the pass's start step starts it once the repin commit is written.
     const r = held.has(i) ? null : await ctx.ci.start(car);
-    if (r?.ok) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
-    else if (r && !await pausedOnStart(ctx, car, r.error)) {
+    if (r?.ok) {
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
+      await handOverCarBranch(ctx.db, ctx.repo, { branch: car.branch, fork: r.fork, pr: r.pr.number }, car.id);
+    } else if (r && !await pausedOnStart(ctx, car, r.error)) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `${input.why}; its CI did not start: ${r.error.replace(/\s+/g, " ").slice(0, 200)}` }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: its CI did not start: ${r.error.slice(0, 200)}`);
     }
@@ -441,10 +465,19 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   return cars;
 }
 
-/** Ends cars: closes their integration PRs (which cancels their runs) and records their end state. */
-async function endCars(ctx: PassCtx, cars: readonly { car: Car; state: "failed" | "split" | "superseded"; summary: string; rebuildReason?: RebuildReason }[]): Promise<void> {
-  for (const c of cars) await ctx.ci.close(c.car, c.summary);
-  await updateCars(ctx.db, ctx.repo, cars.map((c): CarUpdate => ({ id: c.car.id, at: ctx.now.toISOString(), set: { state: c.state, summary: c.summary, ...(c.rebuildReason ? { rebuildReason: c.rebuildReason } : {}) }, onlyIf: ACTIVE_BATCH })));
+/**
+ * Cancels the runs of ended cars, but of those whose PR a new car took at the same tip (`taken`, as outside.ts reusePrs returns it).
+ * A PR no new car took is spare: the next car to start takes it, or the sweep closes it.
+ */
+async function cancelEnded(ctx: PassCtx, ends: readonly CarEnd[], taken: ReadonlyMap<number, boolean> = new Map()): Promise<void> {
+  for (const c of ends) {
+    if (taken.get(c.car.id)) continue;
+    try {
+      await ctx.ci.cancel(c.car);
+    } catch (e) {
+      ctx.log(`  ${c.car.branch}: could not cancel its runs: ${String((e as Error).message ?? e).slice(0, 160)}`);
+    }
+  }
 }
 
 /** The wrongly ejected PRs go back to the queue, and their ejections are settled `wrong`. */
@@ -823,17 +856,22 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   if (ctx.dryRun) return dry(`split car ${car.branch} into ${parts.length} stacked parts`);
   await requeue(ctx, facts.wrong);
   const summary = `its CI failed and no PR was named; split into ${parts.length} stacked parts`;
-  await endCars(ctx, [
+  const ends: CarEnd[] = [
     { car, state: "split", summary },
     ...above.map((c) => ({ car: c, state: "superseded" as const, summary: `the car below it (${car.branch}) failed and was split`, rebuildReason: "below" as const })),
-  ]);
+  ];
   const byNumber = new Map(ctx.queue.map((w) => [w.item.number, w]));
   const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head;
+  // The cars end with the parts opened in their place (startLayers), so a split stopped before that write is decided again.
+  const layers = parts.map((p) => p.filter(still).map((m) => ({ number: m.number, head: m.head }))).filter((l) => l.length);
+  if (layers.length) await start(ctx, { below, belowCount: idx, base: car.base, root: car.root, layers, splitOf: car.id, why: `a part of ${car.branch}, which failed with no PR named`, ends, ...(o.rebuild ? { rebuild: o.rebuild } : {}) });
+  else {
+    await updateCars(ctx.db, ctx.repo, endRows(ends, ctx.now.toISOString()));
+    await cancelEnded(ctx, ends);
+  }
   for (const m of car.members) if (!still(m)) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: "it left the queue or has a new head" });
   // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left.
   for (const c of above) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: `the car below it (${car.branch}) failed and was split` });
-  const layers = parts.map((p) => p.filter(still).map((m) => ({ number: m.number, head: m.head }))).filter((l) => l.length);
-  if (layers.length) await start(ctx, { below, belowCount: idx, base: car.base, root: car.root, layers, splitOf: car.id, why: `a part of ${car.branch}, which failed with no PR named` });
   return await loadTrain(ctx.db, ctx.repo);
 }
 
