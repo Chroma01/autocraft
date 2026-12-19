@@ -17,7 +17,8 @@ import { world } from "./world-db.ts";
 const reviewTask = { id: 1, item: { repo: "app", number: 3 }, kind: "review", scope: "full", trigger: {}, headAtStart: "abc1234" } as Task;
 const review = (point: string) => {
   loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
-  return reviewPost(reviewTask, { summary: "", findings: [{ title: "Finding", detail: point, blocking: false }] });
+  // A blocking finding's text is not folded, so the post has no tag of its own.
+  return reviewPost(reviewTask, { summary: "", findings: [{ title: "Finding", detail: point, blocking: true }] });
 };
 
 test("posted model text keeps no mention, tag, link or issue reference, however it is nested, and cleaning it again changes nothing", () => {
@@ -49,15 +50,15 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
   // Legitimate text stays readable: code keeps its brackets, a link and a commit under the repo's owner stay.
   assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3) and acme/app@abcdef1, ask a@b.example"), /^`Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\) and acme\/app@abcdef1, ask \(address removed\)$/m);
 
-  // No field reaches into the next, beside a field that leaves a fence open: the folded block stays closed and the
-  // recommendation stays the last line, outside code.
+  // No field reaches into the next, beside a field that leaves a fence open: the finding's folded text and what was checked stay
+  // closed, each in its own block, and the recommendation stays the last line, outside code.
   for (const t of [...nasty, "```\n</details>\n```", "text\n```"]) {
     for (const field of ["summary", "detail", "fix", "checked"]) {
       const f = { title: "Finding", detail: "d", blocking: false, ...(field === "detail" || field === "fix" ? { [field]: t } : {}) };
       const out = reviewPost(reviewTask, { summary: field === "summary" ? t : "```\nopen", checked: field === "checked" ? t : "```\nopen", findings: [f] });
       const text = codeParts(out).filter((_p, i) => i % 2 === 0).join("\n");
       const where = `${field}: ${JSON.stringify(out)}`;
-      assert.deepEqual(text.match(/<\/?[A-Za-z][^>]*>/g), ["<details>", "<summary>", "</summary>", "</details>"], where);
+      assert.deepEqual(text.match(/<\/?[A-Za-z][^>]*>/g), ["<details>", "<summary>", "</summary>", "</details>", "<details>", "<summary>", "</summary>", "</details>"], where);
       assert.ok(codeParts(out).at(-1)!.endsWith(`\n${out.split("\n").at(-1)}`) && /^Recommendation: /.test(out.split("\n").at(-1)!), where);
     }
   }
