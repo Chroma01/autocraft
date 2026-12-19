@@ -242,9 +242,10 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
 export type LockedRow = { row: ItemRow | null; applied: ReadonlySet<string>; live?: string; question?: number | null };
 
 /**
- * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement; with `live`
- * (a step that reuses facts read before its lock), the item's live tasks and open question too (LockedRow). `applied` is empty
- * without keys, and when the item has no row (the caller reads it again once it made the row).
+ * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement, or two inside
+ * a write on Postgres (the lock, then the read); with `live` (a step that reuses facts read before its lock), the item's live
+ * tasks and open question too (LockedRow). `applied` is empty without keys, and when the item has no row (the caller reads it
+ * again once it made the row).
  */
 export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: readonly string[], o: { live?: boolean } = {}): Promise<LockedRow> {
   const q = queryDb(db);
@@ -259,7 +260,14 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question")))
     .where("st.repo", "=", item.repo).where("st.number", "=", item.number);
-  const r = (await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
+  const lock = db.dialect === "postgres" && !db.inTransaction("read");
+  // Inside a write the row is locked by a statement of its own first: a READ COMMITTED statement that waits for a row lock
+  // reads the locked row as it is after the wait, but its subqueries (the events, the live tasks, the question) as they were
+  // when it started. The read after the lock starts later and sees what the lock's holder committed (a task's session bind).
+  if (lock && db.inTransaction("write")) {
+    await q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where("st.repo", "=", item.repo).where("st.number", "=", item.number).forUpdate("st"));
+  }
+  const r = (await q.get(lock ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
   if (!r) return { row: null, applied: new Set() };
   const applied = new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key));
   return {
