@@ -544,7 +544,9 @@ export class AgentWorkspaceServer {
           const patch = (args as { patch?: unknown } | null)?.patch;
           if (typeof patch !== "string") await this.#settle(r.id, "failed", refusal("the setup has no patch"));
           // The shell result says whether git applied it. A WorkspaceSession has settled the row already; the conditional settle keeps its result.
-          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id));
+          // The setup waits for the workspace and the seed's fetch until their own limits, not the call wait limit, so the patch
+          // goes onto the fetched base tree, and a fetch that fails or passes its deadline fails the setup.
+          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id, { ownLimits: true }));
         } else if (r.tool === BUILD_TOOL) {
           let input: BuildInput | null = null;
           try { input = parseBuild((args ?? {}) as Record<string, unknown>); } catch (e) { await this.#settle(r.id, "failed", refusal((e as Error).message)); }
