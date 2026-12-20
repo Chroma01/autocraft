@@ -661,7 +661,8 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
  * it, which only a branch gone back leaves behind once the accepted head has moved on from there), and no full or final review that read code
  * was created after it (such a review judged the whole head since, so the `do`'s parts are judged there; a delta review reads only
  * the commits after the `do`, so it does not). `doHead` is its push.
- * A fix-up that pushed nothing but claimed parts a check had found not made (`claimed`) owes a check of those parts at the head.
+ * A fix-up that pushed nothing but claimed parts a check had found not made (`claimed`) owes a check of those parts at the head, and
+ * so does one that settled outside findings (src/item/reduce.ts outsideEnds); a fix-up's check also checks the outside parts it settled.
  */
 function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
   const checked = fixesChecked(tasks);
@@ -676,11 +677,14 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
   const claimed = (t: Task): number[] => (t.kind === "fix" && t.outcome === "nothing-to-do" && t.headAtStart !== null
     ? row.parts.filter((p) => p.state === "fixed" && p.fixedAt === t.headAtStart && (p.checkFailed ?? 0) > 0 && !!t.trigger.parts?.includes(p.n)).map((p) => p.n)
     : []);
-  const due = tasks.filter((t) => owesCheck(row, t) && !checked.has(t.id) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0))
+  // The outside parts a fix settled (src/item/reduce.ts outsideEnds) are checked with its parts: one it fixed like a part, one it
+  // did not change or made a follow-up by its reason. One planned again since is no longer the fix's to answer for.
+  const outside = (t: Task): number[] => (t.kind === "fix" ? row.parts.filter((p) => p.outside !== undefined && p.taskId === t.id && p.state !== "planned").map((p) => p.n) : []);
+  const due = tasks.filter((t) => owesCheck(row, t) && !checked.has(t.id) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0 || (t.outcome === "nothing-to-do" && outside(t).length > 0)))
     .sort((a, b) => a.id - b.id)[0];
   if (!due) return undefined;
-  if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: claimed(due) };
-  return { fixTask: due.id, parts: [...(due.trigger.parts ?? [])], ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
+  if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: [...claimed(due), ...outside(due)] };
+  return { fixTask: due.id, parts: [...(due.trigger.parts ?? []), ...outside(due)], ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
 }
 
 /**

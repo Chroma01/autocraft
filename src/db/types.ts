@@ -2314,6 +2314,27 @@ export interface OutsideAdmitted {
   at: string;
 }
 
+export interface OutsideFindings {
+  task_id: number;
+  finding_id: string;
+  kind: string;
+  repo: string;
+  number: number;
+  n: number;
+  login: string;
+  url: string | null;
+  path: string | null;
+  line: number | null;
+  text: string;
+  last_at: string;
+  read_at: string;
+  outcome: string | null;
+  reason: string | null;
+  lens: string | null;
+  head: string | null;
+  settled_at: string | null;
+}
+
 export interface OutsideHolds {
   repo: string;
   number: number;
@@ -3820,6 +3841,7 @@ export interface DB {
   opus_review_history: OpusReviewHistory;
   opus_reviews: OpusReviews;
   outside_admitted: OutsideAdmitted;
+  outside_findings: OutsideFindings;
   outside_holds: OutsideHolds;
   outside_released: OutsideReleased;
   overlap_tries: OverlapTries;
@@ -4097,6 +4119,7 @@ export interface DB {
   "main.opus_review_history": OpusReviewHistory;
   "main.opus_reviews": OpusReviews;
   "main.outside_admitted": OutsideAdmitted;
+  "main.outside_findings": OutsideFindings;
   "main.outside_holds": OutsideHolds;
   "main.outside_released": OutsideReleased;
   "main.overlap_tries": OverlapTries;
@@ -4378,6 +4401,7 @@ export const COLUMNS = {
   opus_review_history: ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "trigger", "job_id", "decision", "doubts", "lifted_at"],
   opus_reviews: ["repo", "number", "head_oid", "run_id", "at", "model", "mode", "base_head", "verdict", "sure", "reason", "fixes", "risks", "base_ref", "seen_at", "disc_hash", "public_review", "summary", "why", "conflicts", "claims", "blocked_by", "workflow", "size_cap", "decision", "doubts"],
   outside_admitted: ["repo", "number", "at"],
+  outside_findings: ["task_id", "finding_id", "kind", "repo", "number", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
   outside_released: ["repo", "number", "by", "at"],
   overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "onto_tree", "tree", "at"],

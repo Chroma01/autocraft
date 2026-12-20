@@ -72,10 +72,31 @@ export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "
  * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where the filing files
  * it: on an item approved for merge, which files it at the merge, or when a yes merges without it, and not one it does not file (PartsShown.unfiled).
  */
-export const partLine = (p: Pick<Part, "n" | "title" | "state">, s: PartsShown): string => {
+export const partLine = (p: Pick<Part, "n" | "title" | "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "fixedAt" | "filedAs" | "filedIn">>, s: PartsShown): string => {
   const followUp = p.state === "listed" && !s.fix.includes(p.n) && !s.unfiled.includes(p.n) && (s.approved || s.merges);
+  if (p.outside) return `- **${p.n}** ${plain(p.title)} (${outsideTag(p, followUp)})`;
   return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
 };
+
+/** The characters of a not-changed reason the status comment shows; the item page shows it whole. */
+const OUTSIDE_REASON_SHOWN = 300;
+
+/**
+ * An outside part's tag: who raised it, linked to the thread or review, and the outcome the fix-up gave it (fixed in its push, not
+ * changed with the reason, a follow-up with its issue once filed). AutoCraft answers outside findings here, never in their threads.
+ */
+function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "fixedAt" | "filedAs" | "filedIn">>, followUp: boolean): string {
+  const o = p.outside!;
+  const from = o.url ? t("from [{login}]({url})", { login: o.login, url: o.url }) : t("from {login}", { login: o.login });
+  if (p.state === "fixed") return p.fixedAt ? t("{from}; fixed in {sha}", { from, sha: p.fixedAt.slice(0, 7) }) : t("{from}; fixed", { from });
+  if (p.state === "dropped") {
+    const why = plain((p.droppedWhy ?? "").replace(/\s+/g, " ").trim());
+    return t("{from}; not changed: {reason}", { from, reason: why.length > OUTSIDE_REASON_SHOWN ? `${why.slice(0, OUTSIDE_REASON_SHOWN - 1)}…` : why });
+  }
+  if (p.state === "listed" && p.filedAs !== undefined) return t("{from}; follow-up {ref}", { from, ref: p.filedIn ? `${p.filedIn}#${p.filedAs}` : `#${p.filedAs}` });
+  if (followUp) return t("{from}; follow-up", { from });
+  return from;
+}
 
 /** A plan of more lines than this is folded under its heading. */
 export const PLAN_OPEN_LINES = 8;

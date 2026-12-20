@@ -1061,6 +1061,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       if (head && row.kind === "pr" && task.kind !== "implement" && !task.trigger.carFix && startAccepted) row.acceptedHead = head;
       const fixed = fixedBy(task, result);
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
+      outsideEnds(row, task, result, head, at);
       if (result.openedPr !== undefined && row.kind === "issue") {
         row.prNumber = result.openedPr;
         // The person parts the run never saw went to its PR (handOver), which makes them before the merge.
@@ -1111,6 +1112,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // (src/item/facts.ts fixCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
+      outsideEnds(row, task, result, task.headAtStart, at);
       describeEnds(it, task, result, ownPr);
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
       // nobody: its dismissal or its question says what it found.
@@ -1640,6 +1642,37 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
   return new Set(narrowed.length ? narrowed : scope);
 }
 
+/** The characters of an outside finding's first line its part takes as its title. */
+const OUTSIDE_TITLE_CHARS = 120;
+
+/**
+ * The outside findings a fix settled (TaskResult.outside, src/task/outside.ts) become outside parts of the item, numbered as the run
+ * listed them (or after the item's parts, when a part added since holds that number): one it fixed is fixed at the head the run
+ * ended at (its push, or the head it found it made at); a follow-up is listed, filed at the merge as AutoCraft's own listed parts are;
+ * one it did not change is dropped with its reason. Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the item
+ * already has at the same newest comment is not added again. Pure.
+ */
+function outsideEnds(row: ItemRow, task: Task, result: TaskResult, head: string | null, at: string): void {
+  const given = task.kind === "fix" && !result.reportLost ? result.outside ?? [] : [];
+  if (!given.length) return;
+  const taken = new Set(row.parts.map((p) => p.n));
+  const known = new Set(row.parts.flatMap((p) => (p.outside ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
+  for (const o of given) {
+    if (known.has(`${o.id}\u0000${o.at}`)) continue;
+    const n = taken.has(o.n) ? Math.max(0, ...taken) + 1 : o.n;
+    taken.add(n);
+    const first = o.text.split("\n").find((l) => l.trim())?.trim() ?? o.login;
+    const title = first.length > OUTSIDE_TITLE_CHARS ? `${first.slice(0, OUTSIDE_TITLE_CHARS - 1)}…` : first;
+    const part: Part = {
+      n, title, detail: o.text, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
+      outside: { id: o.id, login: o.login, url: o.url, at: o.at, ...(o.lens && { lens: o.lens }) }, state: "listed",
+    };
+    row.parts.push(o.outcome === "fixed" ? { ...part, state: "fixed", ...(head && { fixedAt: head }) }
+      : o.outcome === "follow-up" ? { ...part, ...(o.severity && { severity: o.severity }) }
+        : { ...part, state: "dropped", droppedAt: at, droppedWhy: o.reason ?? "" });
+  }
+}
+
 /**
  * A review's findings become parts, each numbered as the review's commands name it: the number its prompt gave (`Finding.n`),
  * or after the item's parts for a finding without one, or when a part added since the prompt holds that number (the commands
@@ -1767,7 +1800,8 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * part stays planned (next.ts causeHolds). A finding that restates a targeted part (its title, file and line) names it. A finding that
  * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
  * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
- * (`notMade`) for the fix-up that makes it again.
+ * (`notMade`) for the fix-up that makes it again. The targeted parts include the outside parts the fix-up settled (outsideEnds):
+ * a finding that names one it did not change (dropped with its reason) or made a follow-up plans it the same way.
  * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
  * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
  */
@@ -1776,7 +1810,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const targeted = new Set(task.trigger.parts ?? []);
   const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
-  // One that restates a part a person dropped names it too, and a dropped part is never planned again (below).
+  // One that restates a part a person dropped names it too, and such a part is never planned again (below); an outside part the fix-up did not change is dropped with its reason, and a finding that names it plans it.
   const restated = new Map(row.parts.filter((p) => targeted.has(p.n)).map((p) => [partKey(p), p.n] as const));
   const findings = (result.findings ?? []).map((f) => { const n = f.part === undefined ? restated.get(partKey(f)) : undefined; return n === undefined ? f : { ...f, part: n }; });
   const twice: number[] = [];
@@ -1807,10 +1841,12 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     });
   } else {
     row.parts = row.parts.map((p) => {
-      if (!reasons.has(p.n) || p.state === "dropped") return p;
+      // An outside part the fix-up did not change is dropped with its reason; a check that finds the reason wrong plans it.
+      if (!reasons.has(p.n) || (p.state === "dropped" && (p.outside === undefined || !targeted.has(p.n)))) return p;
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
-      return { ...p, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+      const { droppedAt: _a, droppedWhy: _w, droppedBy: _b, ...rest } = p;
+      return { ...(p.outside ? rest : p), state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
     });
   }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);

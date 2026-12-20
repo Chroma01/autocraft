@@ -3936,6 +3936,35 @@ CREATE TABLE IF NOT EXISTS task_run_stages (
   PRIMARY KEY (run_id, stage)
 );
 
+-- The outside findings a fix task listed beside its own parts (src/task/outside.ts): open review threads and review bodies on
+-- the pull request by anyone but AutoCraft, read live when the task's first try starts. One row per finding the task listed, so
+-- a later try lists the same ones under the same numbers. finding_id: GitHub's id of the thread or review; kind: thread |
+-- review; n: the part number the task gave it; text: what it says, as the session got it; last_at: its newest comment when read. outcome (fixed | not-changed | follow-up), reason, lens and head
+-- (the head the fix-up ended at) are written when the run that settled it ends; NULL while unsettled. A count of the real ones
+-- (fixed, follow-up) per repo and lens measures what AutoCraft's own review misses.
+CREATE TABLE IF NOT EXISTS outside_findings (
+  task_id INTEGER NOT NULL,
+  finding_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('thread', 'review')),
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  n INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  url TEXT,
+  path TEXT,
+  line INTEGER,
+  text TEXT NOT NULL,
+  last_at TEXT NOT NULL,
+  read_at TEXT NOT NULL,
+  outcome TEXT CHECK (outcome IN ('fixed', 'not-changed', 'follow-up')),
+  reason TEXT,
+  lens TEXT,
+  head TEXT,
+  settled_at TEXT,
+  PRIMARY KEY (task_id, finding_id)
+);
+CREATE INDEX IF NOT EXISTS outside_findings_item ON outside_findings(repo, number);
+
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.
 CREATE TABLE IF NOT EXISTS item_sessions (

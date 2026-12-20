@@ -121,12 +121,23 @@ export type DroppedWork = { by: string; words: string; why: string; at: string; 
  * dropped it. `fixed`: a push made it.
  */
 export type PartState = "planned" | "listed" | "dropped" | "fixed";
+/**
+ * Where an outside part came from. `id`: GitHub's id of the review thread or review; `at`: its newest comment when the fix-up read
+ * it, so a later comment lists it again; `lens`: the review lens that would have caught it, as the fix-up named it for a real one.
+ */
+export type OutsideSource = { id: string; login: string; url: string | null; at: string; lens?: string };
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;
   title: string;
   detail?: string;
-  source: "review" | "person" | "implement";
+  source: "review" | "person" | "implement" | "outside";
+  /**
+   * An outside finding (source `outside`): an open review thread or review body on the pull request by anyone but AutoCraft, which a
+   * fix-up listed beside its own parts and settled (src/task/outside.ts): fixed, not changed (dropped, with the reason in
+   * droppedWhy) or a follow-up (listed, filed at the merge as AutoCraft's own listed parts are).
+   */
+  outside?: OutsideSource;
   /** Blocks the merge: regression, security, data loss, or the PR does not do what it says (owner, 11-26). */
   blocking: boolean;
   /** Why it blocks, as the review classed it. */

@@ -42,7 +42,7 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRow, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { claimRun, nextRunId, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadRun, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobColumns, taskJobRows, taskJobRowsOfCarried, type CarriedColumns, type TaskJobRows } from "../data/task/index.ts";
+import { claimRun, nextRunId, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadRun, loadTask, pruneStages, settleOutside, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobColumns, taskJobRows, taskJobRowsOfCarried, type CarriedColumns, type TaskJobRows } from "../data/task/index.ts";
 import { configOf, freshConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { claimMergeLanes, finishMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, mergeLanesDue, wakeMergeLanes, type ClaimedLane, type LaneHolder } from "../data/merge/index.ts";
 import { release, take } from "./leases.ts";
@@ -768,7 +768,7 @@ async function finishRun(db: Db, task: Task, runId: number, given: RunEnd, at: s
       await reduceItem(db, event, undefined, { pre });
       return true;
     }, { locks, pipeline: true });
-    if (wrote) await readMoved(db, task, end, at);
+    if (wrote) await Promise.all([readMoved(db, task, end, at), noteOutside(db, task, end, at)]);
     return wrote;
   } catch (e) {
     if (e instanceof RunAlreadyEnded) return false;
@@ -778,10 +778,22 @@ async function finishRun(db: Db, task: Task, runId: number, given: RunEnd, at: s
     try {
       await emit(db, event);
     } finally {
-      await readMoved(db, task, end, at);
+      await Promise.all([readMoved(db, task, end, at), noteOutside(db, task, end, at)]);
     }
     return true;
   }
+}
+
+/**
+ * The record of the outside findings a fix's run settled (outside_findings, src/task/outside.ts), written after the run's end. The
+ * item's outside parts already hold each outcome (src/item/reduce.ts outsideEnds); this is the count per repo and lens, so a failed
+ * write is logged and goes on.
+ */
+async function noteOutside(db: Db, task: Task, end: RunEnd, at: string): Promise<void> {
+  if (task.kind !== "fix" || end.end !== "outcome" || (end.outcome !== "pushed" && end.outcome !== "nothing-to-do") || !end.result.outside?.length) return;
+  const head = end.outcome === "pushed" ? end.pushedHead ?? null : task.headAtStart;
+  await settleOutside(db, task.id, end.result.outside, head, at)
+    .catch((e: unknown) => console.error(`core: outside findings of task ${task.id} not recorded: ${e instanceof Error ? e.message : String(e)}`));
 }
 
 /**

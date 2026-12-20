@@ -80,6 +80,22 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
   implement: "Implements the issue as planned.",
 };
 
+/**
+ * An outside finding as a fix-up reads it live (src/task/outside.ts): an open review thread or a review body on the pull request by
+ * anyone but AutoCraft. `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
+ * latest replies, cut to its budget (untrusted).
+ */
+export type OutsideFinding = { id: string; kind: "thread" | "review"; login: string; url: string | null; at: string; file?: string; line?: number; text: string };
+/** An outside finding a fix task lists as its part `n`. */
+export type OutsidePart = OutsideFinding & { n: number };
+export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
+/**
+ * The outcome a fix-up gave an outside part: `fixed` in its change (or already made at its head); `not-changed`, with the reason
+ * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose. `lens`: the review lens that would
+ * have caught a real one.
+ */
+export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string };
+
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
   /**
@@ -92,6 +108,11 @@ export type TaskTrigger = {
    * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
    */
   parts?: number[];
+  /**
+   * `fix`: the outside findings the run lists beside its parts (src/task/outside.ts), each under the part number it gives it. Set
+   * for the run by the fix kind's beforeRun from the rows it listed for the task (outside_findings); not stored with the task.
+   */
+  outside?: OutsidePart[];
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];
@@ -433,6 +454,11 @@ export type TaskResult = {
   accepted?: boolean;
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
+  /**
+   * `fix` (pushed, nothing-to-do): the outside findings the run listed and the outcome the session gave each (src/task/outside.ts);
+   * one with no readable outcome is left out, so the next fix-up lists it again. The reducer adds them as outside parts.
+   */
+  outside?: OutsideOutcome[];
   /**
    * `fix`, `do` a person asked for with instructions: the parts of the item those instructions leave out of the pull request, as
    * the session read them (SessionReport.dropped). The reducer drops each one the instructions name by number (personDrops).
@@ -1132,4 +1158,4 @@ export type ReviewSteer = { from: string; to: string; at: number; calls: { id: n
 /** A car triage session's verdict (TaskResult.carTriage). */
 export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
 
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown; outside?: unknown };

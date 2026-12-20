@@ -20,6 +20,7 @@ import type { Effect } from "../src/effects/contract.ts";
 import { viewOf } from "../src/item/view.ts";
 import { statusText } from "../src/prstatus/status.ts";
 import { testDatabase } from "./test-db.ts";
+import { outsideFindings, type LivePr } from "../src/task/review/discussion.ts";
 
 const item = { repo: "org/app", number: 7 };
 const HEAD = "1".repeat(40), PUSHED = "2".repeat(40);
@@ -187,6 +188,58 @@ test("fix: a push marks the trigger's parts; a fix that finds them already made 
     const { w: w3 } = await nothingTwice(db, fixKind, { parts: [2] }, { outcome: "replied", summary: "Which rows?", reply: "Which rows?" });
     assert.equal(w3.s.row.parts.find((p) => p.n === 2)!.state, "planned");
     assert.equal(w3.s.asked[0]?.kind, "failed-twice");
+  } finally {
+    await t.close();
+  }
+});
+
+test("fix: open outside findings become outside parts with their outcomes, and one settled since its newest comment is not listed again", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const own = (login: string | null) => login === "autocraft-bot";
+    const bot = { login: "reviewbot", __typename: "Bot" };
+    const thread = (id: string, by: { login: string; __typename?: string }, body: string, o: { resolved?: boolean; reply?: string } = {}) => ({
+      id, isResolved: o.resolved ?? false, isOutdated: false, path: "src/png.rs", line: 3,
+      head: { nodes: [{ id: `${id}c`, url: `https://github.com/org/app/pull/7#${id}`, author: by, createdAt: at(1), body }] },
+      tail: { nodes: [{ id: `${id}c`, author: by, createdAt: at(1), body }, ...(o.reply ? [{ id: `${id}r`, author: { login: "alice" }, createdAt: at(30), body: o.reply }] : [])] },
+    });
+    let pr: LivePr = {
+      reviews: { nodes: [{ id: "R1", url: "https://github.com/org/app/pull/7#R1", author: bot, createdAt: at(0), body: "Walkthrough of the change.", state: "COMMENTED" }] },
+      reviewThreads: { nodes: [
+        thread("T1", bot, "Row width overflows u16 on 16-bit input."),
+        thread("T2", bot, "Already handled.", { resolved: true }),
+        thread("T3", { login: "autocraft-bot" }, "AutoCraft's own finding."),
+      ] },
+    };
+    const w = world("fix", { parts: [2] });
+    const prompts: string[] = [], gates: GateInput[] = [];
+    const deps = (replies: SessionReport[]): SessionDeps => {
+      const d = sessionDeps(replies, prompts, gates);
+      return { ...d, inputs: { ...d.inputs, parts: async () => structuredClone(w.s.row.parts),
+        item: async (_db, _item, o) => ({ title: "Decode 16-bit PNGs", body: "", comments: [], ...(o && { outside: outsideFindings(pr, own, o.settled) }) }) } };
+    };
+    await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, deps([{
+      outcome: "pushed", summary: "Checked empty rows and widened the row width",
+      outside: [{ n: 3, outcome: "not-changed", reason: "A summary with no claim about the code; src/png.rs:3 is unchanged by it" }, { n: 4, outcome: "fixed", lens: "errors" }],
+    }]));
+    assert.ok(prompts[0]!.includes("Row width overflows u16") && !prompts[0]!.includes("Already handled") && !prompts[0]!.includes("AutoCraft's own finding"), "only open findings by others are listed");
+    assert.match(gates[0]!.scopeSentence, /\b4\b/, "the push check counts the outside findings among the parts");
+    const fixed = w.s.row.parts.find((p) => p.outside?.id === "T1")!;
+    assert.equal(fixed.state, "fixed");
+    assert.equal(fixed.fixedAt, PUSHED);
+    assert.equal(fixed.outside?.lens, "errors");
+    const kept = w.s.row.parts.find((p) => p.outside?.id === "R1")!;
+    assert.equal(kept.state, "dropped");
+    assert.match(kept.droppedWhy ?? "", /src\/png\.rs:3/);
+
+    // A later fix-up lists neither settled finding again; a new comment in a thread lists that one again.
+    w.s.row.parts = w.s.row.parts.map((p) => (p.n === 1 ? { ...p, state: "planned" } : p));
+    pr = { ...pr, reviewThreads: { nodes: [thread("T1", bot, "Row width overflows u16 on 16-bit input.", { reply: "Still overflows at width 65535." })] } };
+    await runAndReduce(db, w, fixKind, w.add({ ...w.spec(), trigger: { parts: [1] } }, at(40)), 2, deps([{ outcome: "pushed", summary: "Renamed the helper", outside: [{ n: 5, outcome: "follow-up", severity: "medium", lens: "correctness" }] }]));
+    assert.ok(prompts[1]!.includes("Still overflows at width 65535") && !prompts[1]!.includes("Walkthrough of the change"));
+    const again = w.s.row.parts.filter((p) => p.outside?.id === "T1");
+    assert.deepEqual(again.map((p) => p.state), ["fixed", "listed"], "the reopened thread becomes a new outside part, a follow-up");
   } finally {
     await t.close();
   }
