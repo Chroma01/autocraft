@@ -9,7 +9,7 @@ import { addLogin } from "../src/data/access/roles.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { createLinkCode, redeemLinkCode } from "../src/discord/links.ts";
 import { NO_ROLE, NOT_LINKED, commandAccess } from "../src/discord/command-access.ts";
-import { attentionOf, ensureCommandPanels, installCommandPanel, renderPanel, renderRepoView, type Board, type CommandRest, type RepoBoard } from "../src/discord/command-panel.ts";
+import { attentionOf, ensureCommandPanels, installCommandPanel, loadBoard, renderPanel, renderRepoView, type Board, type CommandRest, type RepoBoard } from "../src/discord/command-panel.ts";
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import type { MessageBody } from "../src/discord/rest.ts";
 import { listChannelBriefs, listChannelRows, loadCommandPanels, markCommand, saveChannels } from "../src/data/discord/index.ts";
@@ -238,7 +238,7 @@ test("decisions are counted per maintainer and per repo, oldest first, with no q
 /** A board of repos with the given states, for the panel's text. */
 function boardOf(repos: Partial<RepoBoard>[], logins: Board["logins"] = [], decisionTotal = 0): Board {
   return {
-    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, enabled: true, enabledBy: null, enabledAt: null, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
+    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, enabled: true, enabledBy: null, enabledAt: null, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, merged: 0, redMain: false, decisions: null, ...r })),
     logins, decisionTotal,
   };
 }
@@ -254,6 +254,68 @@ test("the attention list puts AutoCraft off first, then a switch that stops work
     { repo: "disabled", enabled: false },
   ]);
   assert.deepEqual(attentionOf(board).map((r) => r.repo), ["disabled", "off", "pulled", "decided-old", "decided-new", "queued"]);
+});
+
+test("the board counts merged PRs of the last 24 hours, cars in the merge queue and red main, per repo", async () => {
+  const now = Date.parse("2026-12-20T12:00:00.000Z");
+  const at = (hoursAgo: number) => new Date(now - hoursAgo * 3_600_000).toISOString();
+  await track("app");
+  await track("lib");
+  const item = (repo: string, number: number, state: string, mergedAt: string | null) => ({
+    repo, number, kind: "pr", state, title: `PR ${number}`, author: "someone", additions: 1, deletions: 0, head_oid: "a".repeat(40), head_ref: `b${number}`,
+    head_repo: `someone/${repo}`, base_ref: "main", created_at: at(40), updated_at: at(1), merged_at: mergedAt,
+  });
+  await db.run(db.k.insertInto("main.items").values([
+    item("app", 101, "MERGED", at(1)), item("app", 102, "MERGED", at(30)), item("app", 103, "OPEN", null), item("lib", 201, "MERGED", at(2)),
+  ] as never[]));
+  await db.run(db.k.insertInto("merge_batches").values({
+    id: 9001, repo: "app", branch: "integration-app-9001", state: "open", base_sha: "b", commit_sha: "c", pr_number: 9001, created_at: at(1), updated_at: at(1), pr_at: at(1),
+  } as never));
+  await db.run(db.k.insertInto("main.main_ci").values({
+    repo: "app", head_sha: "d".repeat(40), branch: "main", state: "red", failing: '[{"name":"gate / test"}]', checks: "[]", first_seen_at: at(2), state_changed_at: at(1), updated_at: at(1),
+  } as never));
+  try {
+    const board = await loadBoard(db, now);
+    const byRepo = new Map(board.repos.map((r) => [r.repo, r]));
+    assert.equal(byRepo.get("app")?.merged, 1, "a PR merged 30 hours ago is not in the last 24");
+    assert.equal(byRepo.get("lib")?.merged, 1);
+    assert.equal(byRepo.get("app")?.queue, 1, "the queue counts cars still being worked on");
+    assert.equal(byRepo.get("lib")?.queue, 0);
+    assert.equal(byRepo.get("app")?.redMain, true);
+    assert.equal(byRepo.get("lib")?.redMain, false);
+
+    const panel = renderPanel(board).content ?? "";
+    assert.match(panel, /Last 24 hours: 2 merged · 1 car in merge queue · main branch red in 1 repo/, "the totals are over every tracked repo");
+    assert.match(panel, /`app`: .*main branch red.*1 car in merge queue/, "a red repo is listed with its state");
+
+    const view = renderRepoView(board, "app").content ?? "";
+    assert.match(view, /Merged in the last 24 hours: 1/);
+    assert.match(view, /Merge queue: 1 car being worked on/);
+    assert.match(view, /Main branch: red/);
+    assert.match(renderRepoView(board, "lib").content ?? "", /Main branch: not red/);
+  } finally {
+    await db.run(db.k.deleteFrom("main.main_ci").where("repo", "=", "app"));
+    await db.run(db.k.deleteFrom("merge_batches").where("id", "=", 9001));
+    await db.run(db.k.deleteFrom("main.items").where("repo", "in", ["app", "lib"]));
+  }
+});
+
+test("switch labels say which work AutoCraft starts itself and which a person starts, with no bare 'reviews off'", () => {
+  const off = renderRepoView(boardOf([{ repo: "app", on: false }]), "app").content ?? "";
+  assert.match(off, /Automatic reviews: off/);
+  assert.match(off, /AutoCraft chooses the items it reviews .* Reviews people ask for still run/, "the switch says human reviews still run");
+  assert.equal(off.replace(/automatic reviews off/gi, "").includes("reviews off"), false, "no bare 'reviews off'");
+  const on = renderRepoView(boardOf([{ repo: "app", on: true, fix: true, merge: false }]), "app");
+  const labels = (on.components as { components: { label: string }[] }[]).flatMap((r) => r.components.map((b) => b.label));
+  assert.ok(labels.includes("Turn automatic reviews off"));
+  assert.ok(labels.includes("Turn automatic fixes off"));
+  assert.ok(labels.includes("Turn automatic merges on"));
+  assert.ok(labels.includes("Turn merge train off"));
+  const train = renderRepoView(boardOf([{ repo: "app" }]), "app").content ?? "";
+  assert.match(train, /whole merge queue.*whoever asks, app manager included/, "the merge train's help says it is the whole queue");
+  const queued = renderPanel(boardOf([{ repo: "app", on: false, queue: 2 }])).content ?? "";
+  assert.match(queued, /automatic reviews off/);
+  assert.match(queued, /2 cars in merge queue/);
 });
 
 test("the panel lists attention repos, collapses the rest to a count, and caps the decisions board", () => {

@@ -70,6 +70,16 @@ A private GitHub App can be installed only on the account that owns it. To let a
 
 The bot's repo select offers every public tracked repo. An operator hides one with `autocraft-server discord offer list | hide <name> | show <name>` or with its switch under "Offered in Discord" on the Discord page (audited as `discord-offer-hide` and `discord-offer-show`; table `discord_hidden_repos`). A hidden repo stays tracked: Discord search, ping replies and channel default repos still use it, but the bot no longer offers it for a new issue and refuses "Submit for me" there. Filing-only repos are removed, not hidden. The page shows how many of the select's 25 places the offered and filing-only repos fill.
 
+#### Discord control panel
+
+In a channel an operator marks as the command channel, AutoCraft keeps one pinned panel, edited in place. Its counts cover the last 24 hours: pull requests merged, cars in the merge queue and repos with a red main branch; each repo's control view has its own. Its switches are named by what they stop:
+
+- **AutoCraft** (per repo): off, AutoCraft starts and writes nothing in the repo, and requests from people do not run either.
+- **Automatic reviews**: off, AutoCraft no longer chooses the items it reviews or triages new issues by itself. Reviews people ask for still run. **Automatic fixes** and **Automatic merges** are AutoCraft's own work on those items and go with it.
+- **Merge train** (the repo's whole merge queue): off, no merge lands in the repo, whoever asks, app managers included.
+
+The full behaviour, the permission checks and the audit entries are in docs/pipeline.md, Discord mentions, replies and search (Control panel).
+
 #### Webhooks
 
 Webhooks bring changes in seconds, and the org-wide poll becomes a backstop (below). Without them the sync polls every minute. Setup, in the app's GitHub settings under General (an app manager does this):
