@@ -30,7 +30,7 @@ import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effect
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { queueSteers } from "../task/review/steer.ts";
 import { noteStep } from "./step-stats.ts";
-import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
+import { actorOf, emit, eventKeyOf, eventLine, headMoveWords, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { JobEndedError } from "../runner/job-scope.ts";
 import { hasConnectionLost, isConflict, isConnectionLost, neverSent } from "../db/errors.ts";
 import { itemDomain } from "../db/domains.ts";
@@ -576,10 +576,10 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         // The automatic review is once per PR: commits after it get none of AutoCraft's own, and its recommendation was about the
         // code before them. The PR is nobody's again; a person's `review` reviews it.
         Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, parked: null, answers: null });
-        it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)} after AutoCraft's automatic review: later pushes are reviewed when a person asks`;
+        it.line = `${headMoveWords(event)} after AutoCraft's automatic review: later pushes are reviewed when a person asks`;
       }
       if (!event.own) {
-        if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
+        if (row.authorAsk && event.at > row.authorAsk.at) row.authorAsk = null;
         // Answers given about the code before it carry no further: the new commits are not what they answered.
         if (row.answers?.length) row.answers = null;
         // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
@@ -598,7 +598,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           row.acceptedHead = event.head;
           const again = row.parts.filter((p) => p.state === "fixed" && p.fixedAt !== undefined && dropped.has(p.fixedAt)).map((p) => p.n);
           if (again.length) row.parts = row.parts.map((p) => (again.includes(p.n) ? { ...p, state: "planned", fixedAt: undefined } : p));
-          it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
+          it.line = `${headMoveWords(event)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
         }
         if (goesOn.length) {
           // Its live calls are sent the new commits after the commit when steering can reach them (steerKeptReviews); otherwise, or
@@ -608,7 +608,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           const many = goesOn.length > 1;
           const after = `${which}; its calls are sent the new commits where they can take them, and the commits are reviewed after ${many ? "them" : "it"} where ${many ? "they" : "it"} cannot`;
           // The branch going back sets a line of its own: the review's goes after it.
-          it.line = it.line === null ? `${event.pusher ?? "Someone"} pushed ${short(event.head)}; ${after}` : `${it.line}; ${after}`;
+          it.line = it.line === null ? `${headMoveWords(event)}; ${after}` : `${it.line}; ${after}`;
         }
       }
       clearable();
