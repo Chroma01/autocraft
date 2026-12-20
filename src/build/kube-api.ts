@@ -203,7 +203,8 @@ async function kubeletRetried<T>(call: () => Promise<T>, waits: readonly number[
       return await call();
     } catch (e) {
       if (!(e instanceof KubeError) || !kubeletUnreachable(e)) throw e;
-      if (i >= waits.length || signal?.aborted) {
+      if (signal?.aborted) throw e;
+      if (i >= waits.length) {
         const host = /while dialing \[?([^\s\]]+?)\]?:10250\b/.exec(e.message)?.[1];
         if (host) unreachable?.(host);
         throw e;

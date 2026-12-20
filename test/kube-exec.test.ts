@@ -172,6 +172,7 @@ test("an exec the API server cannot pass to the kubelet is tried again before it
   assert.deepEqual(marked, ["10.0.0.9"], "only the exec whose tries ran out marks its kubelet");
   const nodes = [{ metadata: { name: "node-x" }, status: { addresses: [{ type: "InternalIP", address: "10.0.0.9" }] } }, { metadata: { name: "node-y" } }];
   const marks = new Map(marked.map((a) => [a, Date.now()]));
-  assert.deepEqual([...unreachableNodes(nodes, NO_LOST_NODES, marks).keys()], ["node-x"], "a mark by address names its node");
-  assert.equal(unreachableNodes(nodes.slice(0, 1), NO_LOST_NODES, marks).size, 0, "when every node reads as unreachable, none is");
+  assert.deepEqual([...unreachableNodes(nodes, NO_LOST_NODES, marks, () => true).keys()], ["node-x"], "a mark by address names its node");
+  // node-y is one our pods never go on (a control-plane node, say).
+  assert.equal(unreachableNodes(nodes, NO_LOST_NODES, marks, (n) => n.metadata.name !== "node-y").size, 0, "when every node our pods can use is marked, none is");
 });

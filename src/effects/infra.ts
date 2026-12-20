@@ -96,12 +96,12 @@ async function tryWorkspace(db: Db, api: KubeApi, id: number): Promise<boolean |
  */
 async function workspaceExecs(db: Db): Promise<boolean> {
   if (!(await sessionEnvUsable(db))) return false;
-  const [{ sessionEnv }, { loadWorkspaces }, { inClusterApi }] = await Promise.all([
-    import("../task/workspace.ts"), import("../data/build/index.ts"), import("../build/kube-api.ts"),
+  const [{ sessionEnv }, { loadWorkspaces }, { inClusterApi }, { kubeletMarker }] = await Promise.all([
+    import("../task/workspace.ts"), import("../data/build/index.ts"), import("../build/kube-api.ts"), import("../build/lost-nodes.ts"),
   ]);
   const ready = [...(await loadWorkspaces(db, { env: await sessionEnv(db), states: ["ready"] })).keys()].sort((a, b) => b - a).slice(0, 2);
   if (!ready.length) return true;
-  const api = inClusterApi();
+  const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   if (!api) return false;
   let failed = false;
   for (const id of ready) {

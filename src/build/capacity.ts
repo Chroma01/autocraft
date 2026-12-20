@@ -95,6 +95,18 @@ const resOf = (r: Record<string, string> | undefined): Res => ({ cpu: cpuOf(r?.c
 /** The first taint of a node that keeps a pod without tolerations off it (NoSchedule or NoExecute), or undefined. */
 const refusingTaint = (n: KNode) => n.spec?.taints?.find((t) => t.effect === "NoSchedule" || t.effect === "NoExecute");
 
+/** Whether our pods can go on a node of arch label `archLabel` now: Ready, uncordoned and without a taint they do not tolerate. */
+export const takesPods = (n: CapNode, archLabel: string): boolean => n.ready && !n.unschedulable && !n.tainted && n.arch === archLabel;
+
+/**
+ * The nodes our pods can go on and reach: takesPods and not `unreachable`, unless every node that takesPods is unreachable
+ * (then the API server's view is failing, and leaving them all out would help nothing).
+ */
+export function eligibleNodes(nodes: readonly CapNode[], archLabel: string): CapNode[] {
+  const open = nodes.filter((n) => takesPods(n, archLabel));
+  return open.every((n) => n.unreachable) ? open : open.filter((n) => !n.unreachable);
+}
+
 export function toCapNode(n: KNode): CapNode {
   const ready = n.status?.conditions?.find((c) => c.type === "Ready")?.status === "True";
   return {
@@ -257,9 +269,7 @@ export function computeCapacity(input: CapacityInput): Capacity {
   }
   for (const [node, r] of input.reservations) add(node, r);
 
-  const nodes: NodeFree[] = input.nodes
-    // Only nodes that take our pods now: Ready, uncordoned, without a taint they do not tolerate, and reachable.
-    .filter((n) => n.ready && !n.unschedulable && !n.tainted && !n.unreachable && n.arch === settings.archLabel)
+  const nodes: NodeFree[] = eligibleNodes(input.nodes, settings.archLabel)
     .map((n) => {
       const u = used.get(n.name) ?? { cpu: 0, mem: 0 };
       return {

@@ -55,51 +55,70 @@ export async function markKubeletUnreachable(db: Db, nameOrAddress: string, nowM
   let marks = lastMark.get(db);
   if (!marks) lastMark.set(db, marks = new Map());
   if (nowMs - (marks.get(nameOrAddress) ?? -Infinity) < MARK_EVERY_MS) return;
-  marks.set(nameOrAddress, nowMs);
   await saveKubeletUnreachable(db, nameOrAddress, nowMs, KUBELET_UNREACHABLE_MS);
+  marks.set(nameOrAddress, nowMs);
 }
 
 /** The kube client's hook for an exec or log read whose kubelet stayed unreachable (kube-api.ts kubeApi): marks it in `db`. */
 export const kubeletMarker = (db: Db) => (address: string): void => void markKubeletUnreachable(db, address, Date.now()).catch(() => {});
 
+/** Marks by node name or kubelet address, with when each spell began (epoch ms). */
+export type KubeletMarks = ReadonlyMap<string, number>;
+
+/** A launcher's last marks read, which stand while the database cannot be read. */
+export type LastMarks = { marks: KubeletMarks };
+
+/** The current marks, kept in `last`; while they cannot be read, the last ones read (`known` false). */
+export async function currentMarks(db: Db, nowMs: number, last: LastMarks): Promise<{ marks: KubeletMarks; known: boolean }> {
+  const marks = await loadKubeletUnreachable(db, nowMs, KUBELET_UNREACHABLE_MS).catch(() => null);
+  if (marks) last.marks = marks;
+  return { marks: last.marks, known: marks !== null };
+}
+
 /** Nodes whose kubelet the API server cannot reach, by name, with when the spell began (ISO). */
 export type UnreachableNodes = ReadonlyMap<string, string>;
 
-/**
- * The nodes among `nodes`, lost ones aside, that `marks` (key: node name or address; value: when its spell began, epoch ms) names.
- * When every other node reads as unreachable, none is, as for lostNodes.
- */
-export function unreachableNodes(nodes: readonly KNode[], lost: LostNodes, marks: ReadonlyMap<string, number>): UnreachableNodes {
+/** The nodes among `nodes`, lost ones aside, that `marks` names. */
+export function markedNodes(nodes: readonly KNode[], lost: LostNodes, marks: KubeletMarks): UnreachableNodes {
   const out = new Map<string, string>();
-  const live = nodes.filter((n) => !lost.has(n.metadata.name));
-  for (const n of live) {
+  for (const n of nodes) {
+    if (lost.has(n.metadata.name)) continue;
     const since = Math.min(...[n.metadata.name, ...(n.status?.addresses ?? []).map((a) => a.address)].map((k) => marks.get(k) ?? Infinity));
     if (since !== Infinity) out.set(n.metadata.name, new Date(since).toISOString());
   }
-  return out.size === live.length ? NO_LOST_NODES : out;
+  return out;
 }
 
-/** The unreachable nodes among `nodes`, read from `db`; none when it cannot be read. */
-export async function readUnreachable(db: Db, nodes: readonly KNode[], lost: LostNodes, nowMs: number): Promise<UnreachableNodes> {
-  const marks = await loadKubeletUnreachable(db, nowMs, KUBELET_UNREACHABLE_MS).catch(() => new Map<string, number>());
-  return unreachableNodes(nodes, lost, marks);
+/**
+ * markedNodes, unless every node our pods can go on (`usable`) is marked: then none is, as for lostNodes. Nodes our pods never
+ * use (control plane, tainted, cordoned, another arch) count neither way.
+ */
+export function unreachableNodes(nodes: readonly KNode[], lost: LostNodes, marks: KubeletMarks, usable: (n: KNode) => boolean): UnreachableNodes {
+  const out = markedNodes(nodes, lost, marks);
+  const open = nodes.filter((n) => usable(n) && !lost.has(n.metadata.name));
+  return open.length && open.every((n) => out.has(n.metadata.name)) ? NO_LOST_NODES : out;
 }
 
-/** The lost and the unreachable nodes. */
-export type NodeTrouble = { lost: LostNodes; unreachable: UnreachableNodes };
+/** The lost and the unreachable nodes; `marksKnown` false when the marks are the last ones read (currentMarks). */
+export type NodeTrouble = { lost: LostNodes; unreachable: UnreachableNodes; marksKnown: boolean };
 
-const NO_NODE_TROUBLE: NodeTrouble = { lost: NO_LOST_NODES, unreachable: NO_LOST_NODES };
+const NO_NODE_TROUBLE: NodeTrouble = { lost: NO_LOST_NODES, unreachable: NO_LOST_NODES, marksKnown: false };
 
-/** The lost and unreachable nodes, or none when the nodes cannot be read (the launchers then wait as before). */
-export async function readNodeTrouble(api: { listNodes(): Promise<KNode[]> } | null | undefined, db: Db, nowMs: number): Promise<NodeTrouble> {
+/**
+ * The lost and unreachable nodes, or none when the nodes cannot be read (the launchers then wait as before). `usable`: the nodes
+ * the caller's pods can go on; `last`: its last marks read.
+ */
+export async function readNodeTrouble(api: { listNodes(): Promise<KNode[]> } | null | undefined, db: Db, nowMs: number, usable: (n: KNode) => boolean, last: LastMarks): Promise<NodeTrouble> {
   if (!api) return NO_NODE_TROUBLE;
+  let nodes: KNode[];
   try {
-    const nodes = await api.listNodes();
-    const lost = lostNodes(nodes, nowMs);
-    return { lost, unreachable: await readUnreachable(db, nodes, lost, nowMs) };
+    nodes = await api.listNodes();
   } catch {
     return NO_NODE_TROUBLE;
   }
+  const lost = lostNodes(nodes, nowMs);
+  const { marks, known } = await currentMarks(db, nowMs, last);
+  return { lost, unreachable: unreachableNodes(nodes, lost, marks, usable), marksKnown: known };
 }
 
 /** The node a claim's volume is pinned to, or null while none is picked. */

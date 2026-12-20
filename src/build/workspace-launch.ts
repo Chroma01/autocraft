@@ -66,14 +66,14 @@ import { slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reportWorkspaceSlots, reviewWorkspaceJob } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
-import { feedbackCapacity, nodeRefusal, poolRoom, type Capacity, type Res } from "./capacity.ts";
+import { feedbackCapacity, nodeRefusal, poolRoom, takesPods, toCapNode, type Capacity, type Res } from "./capacity.ts";
 import { envSettings, workspaceSlotsOf } from "./envs.ts";
 import { KubeError, kubeletUnreachable, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { waitsOnVolume } from "./volumes.ts";
-import { hhmm, lostNodeOf, markKubeletUnreachable, NO_LOST_NODES, NODE_LOST_MS, onLostNode, readNodeTrouble, type LostNodes, type UnreachableNodes } from "./lost-nodes.ts";
+import { hhmm, lostNodeOf, markKubeletUnreachable, NO_LOST_NODES, NODE_LOST_MS, onLostNode, readNodeTrouble, type LastMarks, type LostNodes, type NodeTrouble, type UnreachableNodes } from "./lost-nodes.ts";
 import { podPhases, recordPodPhases, SEEDED_PHASE } from "./pod-phases.ts";
 import type { CapView, LauncherDeps } from "./launcher.ts";
-import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
+import { ARCH_LABEL, CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
 import { repoWarmTarget } from "./sizing.ts";
 import { RESIZE_HOLD_MS, resizePending, workspaceCpu } from "./workspace-cpu.ts";
 import { warmKeyOf } from "./tasks.ts";
@@ -171,6 +171,8 @@ const CHECKPOINT_SH = diffScript("checkpoint");
  */
 export class WorkspaceState {
   busy = new Map<number, Promise<void>>();
+  /** The last kubelet-unreachable marks read (src/build/lost-nodes.ts currentMarks), which stand while the database cannot be read. */
+  kubeletMarks: LastMarks = { marks: new Map() };
   /** Since when each workspace's pod has been in phase Unknown, and its environment. */
   unknownSince = new Map<number, { since: number; env: string }>();
   /** When each workspace's last checkpoint was tried, so a failing one is retried on the same schedule, not every pass; and its environment. */
@@ -252,7 +254,9 @@ type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; 
   unusable: Promise<ReadonlyMap<string, string>> | null;
   /** The cluster's lost nodes and those whose kubelet the API server cannot reach (src/build/lost-nodes.ts), read at the start of the pass. */
   lost: LostNodes;
-  unreachable: UnreachableNodes };
+  unreachable: UnreachableNodes;
+  /** False while the marks behind `unreachable` are the last ones read: the database could not be read. */
+  marksKnown: boolean };
 
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 const errText = (e: unknown): string => clean(e instanceof Error ? e.message : String(e));
@@ -280,7 +284,7 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
     const s = envSettings(env);
     if (s.warmWriter) continue;
     passed.add(env.id);
-    const c: Ctx = { d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null, lost: NO_LOST_NODES, unreachable: NO_LOST_NODES };
+    const c: Ctx = { d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null, lost: NO_LOST_NODES, unreachable: NO_LOST_NODES, marksKnown: false };
     try {
       await envPass(c);
     } catch (e) {
@@ -311,7 +315,7 @@ async function envPass(c: Ctx): Promise<void> {
   // The agent build share: slots whose build pod ended or never came go back.
   await syncAgentBuildSlots(c.d.db, c.env.id, pods, c.now()).catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: agent build slots: ${errText(e)}`));
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
-  ({ lost: c.lost, unreachable: c.unreachable } = await readNodeTrouble(c.d.capacity, c.d.db, c.now()));
+  ({ lost: c.lost, unreachable: c.unreachable, marksKnown: c.marksKnown } = await nodeTrouble(c));
   markFull(c, pods);
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
@@ -1037,7 +1041,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     }
     // Kept off nodes of which one is reachable again, and placed nowhere else: made again without that, as a create would now.
     const avoided = avoidedNodes(pod);
-    if (avoided.some((n) => !c.unreachable.has(n)) && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > AVOID_STALE_MS) {
+    if (c.marksKnown && avoided.some((n) => !c.unreachable.has(n)) && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > AVOID_STALE_MS) {
       const name = workspaceName(w.id, now.toString(36));
       const at = new Date(now).toISOString();
       if (!await patchIf(c, w, ["starting"], { pod: w.pod }, { pod: name, create_tries: 0, pod_created_at: null, updated_at: at })) return;
@@ -1457,6 +1461,12 @@ async function seed(c: Ctx, id: number): Promise<void> {
   }
 }
 
+/** The lost and unreachable nodes among those the environment's workspace pods can go on. */
+function nodeTrouble(c: Ctx): Promise<NodeTrouble> {
+  const archLabel = ARCH_LABEL[c.s.arch];
+  return readNodeTrouble(c.d.capacity, c.d.db, c.now(), (n) => takesPods(toCapNode(n), archLabel), c.state.kubeletMarks);
+}
+
 /** How long a pod kept off a node that is no longer unreachable may stay unscheduled before it is made again without that. */
 const AVOID_STALE_MS = 2 * 60_000;
 
@@ -1479,7 +1489,7 @@ const KUBELET_MOVES = 2;
 async function unreachableReseat(c: Ctx, w: WorkspaceRow, e: unknown): Promise<boolean> {
   if (!kubeletUnreachable(e) || w.volume_fresh !== 1 || !w.node || w.kubelet_moves >= KUBELET_MOVES) return false;
   await markKubeletUnreachable(c.d.db, w.node, c.now()).catch(() => {});
-  if (!(await readNodeTrouble(c.d.capacity, c.d.db, c.now())).unreachable.has(w.node)) return false;
+  if (!(await nodeTrouble(c)).unreachable.has(w.node)) return false;
   const name = workspaceName(w.id, c.now().toString(36));
   const why = `the cluster's API server cannot reach node ${w.node} (${errText(e)})`;
   const set = { pod: name, pvc: name, node: null, create_tries: 0, pod_created_at: null, kubelet_moves: w.kubelet_moves + 1, ...lostWarm(w, why) };
