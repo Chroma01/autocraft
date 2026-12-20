@@ -1,72 +1,94 @@
 // Outside findings in a fix-up (owner design, 2026-12-20): AutoCraft's reviews stay blind to other reviewers, but when a fix-up
 // runs it lists the pull request's open outside findings beside its own parts: every unresolved review thread whose code is current
-// and every review body by anyone but AutoCraft, bots and people alike, read live (src/task/review/discussion.ts outsideFindings).
-// The session checks each one as a claim: it fixes a real one within the pull request's purpose, gives the reason with the file:line
-// that shows it when it changes nothing, or makes it a follow-up when it is real but outside that purpose. The run's end adds each
-// one it settled as an outside part (src/item/reduce.ts outsideEnds), which its fix-check checks with the fix-up's own parts, and a
-// finding settled since its newest comment is not listed again. AutoCraft writes nothing in the outside threads themselves.
+// and every review body with text by anyone but AutoCraft, bots and people alike, read live (src/task/review/discussion.ts
+// outsideFindings). The session checks each one as a claim: it fixes a real one within the pull request's purpose, gives the reason
+// with the file:line that shows it when it changes nothing, or makes it a follow-up when it is real but outside that purpose. The
+// run's end adds each one it settled as an outside part (src/item/reduce.ts outsideEnds), which its fix-check checks with the
+// fix-up's own parts, and a finding settled since its newest comment is not listed again. AutoCraft writes nothing in the outside
+// threads themselves. An outside part's title names only who raised it and where (outsideTitle): the finding's text reaches no
+// prompt but the fix's and the fix-check's, and there only as a claim.
 //
-// The merge of an approved pull request waits for a reading of its open outside findings at its head (outside_reads): a fix task's
-// listing, the planner's outside-read effect (src/effects/writers.ts) and the merge train's landing (src/merge/train/land.ts) store
-// one. A finding there that is neither settled nor listed by a fix task at its newest comment is fresh: it starts a fix-up even when
-// AutoCraft's own review planned nothing (src/item/next.ts), and a fresh one at the landing takes the PR out of its car. After
-// OUTSIDE_ROUNDS_MAX such fix-ups on code AutoCraft's own fix-ups wrote since the approval, the next one changes no file for
-// outside findings (TaskTrigger.outsideLast): each becomes a reason or a follow-up, and a blocking one asks a person.
+// Nothing waits on a reading. A pull request approved for merge gets one read per new head (the planner's outside-read effect,
+// src/effects/writers.ts); a fix task's listing and the merge train's landing (src/merge/train/land.ts) store readings too
+// (outside_reads). A finding of a reading at the head that no outside part settles is fresh (freshOutside): it starts a fix-up
+// before the merge even when AutoCraft's own review planned nothing (src/item/next.ts), and a fresh one at the landing takes the PR
+// out of its car. Neither happens while the repo's Fix switch is off or once OUTSIDE_SESSIONS_MAX fix-ups ran for outside findings
+// alone since the approval (outsideLeft): the merge goes on and the status comment names the findings no fix-up worked through.
+// After OUTSIDE_ROUNDS_MAX finished fix-ups that listed outside findings on code AutoCraft's own fix-ups wrote, the next fix-up
+// changes no file for outside findings (TaskTrigger.outsideLast): each becomes a reason or a follow-up, and a blocking one asks a
+// person.
 import type { Db } from "../db/index.ts";
 import type { ItemKey, Part } from "../item/contract.ts";
 import type { Querier } from "../mirror.ts";
 import { ghRepo } from "../owners.ts";
 import { ownLoginTest } from "../github/identity.ts";
+import { emit } from "../item/events.ts";
 import { insertListedOutside, loadListedOutside, maxOutsideN, saveOutsideRead } from "../data/task/index.ts";
 import { REVIEW_LENSES } from "../prompts/tasks.ts";
 import { findingClassOf } from "./review/blocking-ask.ts";
 import { OUTSIDE_QUERY, openFindings, type LivePr } from "./review/discussion.ts";
-import { OUTSIDE_OUTCOMES, severityOf, type OutsideOutcome, type OutsidePart, type SessionReport, type Task } from "./contract.ts";
+import { OUTSIDE_OUTCOMES, outsideTitle, severityOf, type OutsideOutcome, type OutsidePart, type OutsideRef, type SessionReport, type Task } from "./contract.ts";
 import type { InputDeps } from "./session.ts";
 
-/** The fix-ups for outside findings on code AutoCraft's own fix-ups wrote since the approval, after which the next changes no file for them. */
+/** Finished fix-ups for outside findings on code AutoCraft's own fix-ups wrote since the approval, after which the next changes no file for them. */
 export const OUTSIDE_ROUNDS_MAX = 2;
+/** Fix-ups started for outside findings alone since the approval (TaskTrigger.outsideOnly), whatever their outcome: no more start for them. */
+export const OUTSIDE_SESSIONS_MAX = 2;
 
-/**
- * The open outside findings (`open`, a reading's [{id, at}]) that start a fix-up: not settled on the item (settledBy) and not
- * listed by a fix task at their newest comment (`listedAt`: each finding's newest comment when a fix task last listed it).
- */
-export const freshOutside = (open: readonly { id: string; at: string }[], parts: readonly Part[], listedAt: ReadonlyMap<string, string>): string[] => {
+/** The open outside findings (a reading's `open`) that no outside part settles (settledBy): they start a fix-up. */
+export const freshOutside = <T extends Pick<OutsideRef, "id" | "at">>(open: readonly T[], parts: readonly Part[]): T[] => {
   const settled = settledBy(parts);
-  return open.filter((f) => !settled(f.id, f.at) && listedAt.get(f.id) !== f.at).map((f) => f.id);
+  return open.filter((f) => !settled(f.id, f.at));
 };
 
 /**
- * The fix-ups for outside findings that count toward OUTSIDE_ROUNDS_MAX: the fix tasks that listed any (`listing`), created after
- * the approval (`approvedAt`), that started at a head one of AutoCraft's own tasks pushed after the approval.
+ * The fix-ups for outside findings since the approval (`approvedAt`). `sessions`: fix tasks created since for outside findings alone
+ * (TaskTrigger.outsideOnly), whatever their outcome (OUTSIDE_SESSIONS_MAX). `rounds`: fix tasks created since that listed outside
+ * findings (TaskResult.outsideN), ended pushed or with nothing to do, and started at a head a fix-up of AutoCraft's pushed since
+ * the approval (OUTSIDE_ROUNDS_MAX).
  */
-export function outsideRounds(tasks: readonly Pick<Task, "id" | "kind" | "createdAt" | "endedAt" | "headAtStart" | "pushedHead">[], listing: ReadonlySet<number>, approvedAt: string): number {
-  const pushed = new Set(tasks.flatMap((t) => (t.pushedHead !== null && (t.endedAt ?? t.createdAt) >= approvedAt ? [t.pushedHead] : [])));
-  return tasks.filter((t) => t.kind === "fix" && listing.has(t.id) && t.createdAt >= approvedAt && t.headAtStart !== null && pushed.has(t.headAtStart)).length;
+export function outsideCounts(tasks: readonly Pick<Task, "kind" | "trigger" | "result" | "outcome" | "createdAt" | "endedAt" | "headAtStart" | "pushedHead">[], approvedAt: string): { sessions: number; rounds: number } {
+  const since = tasks.filter((t) => t.kind === "fix" && t.createdAt >= approvedAt);
+  const pushed = new Set(since.flatMap((t) => (t.pushedHead !== null ? [t.pushedHead] : [])));
+  const rounds = since.filter((t) => t.result?.outsideN !== undefined && (t.outcome === "pushed" || t.outcome === "nothing-to-do") && t.headAtStart !== null && pushed.has(t.headAtStart)).length;
+  return { sessions: since.filter((t) => t.trigger.outsideOnly === true).length, rounds };
 }
 
+/** Why fresh outside findings start no fix-up: the repo's Fix switch is off (`fixesOff`), or the approval's outside fix-ups are used up. */
+export const outsideLeft = (counts: { sessions: number }, fixesOff: boolean): "fixes-off" | "used-up" | undefined =>
+  (fixesOff ? "fixes-off" : counts.sessions >= OUTSIDE_SESSIONS_MAX ? "used-up" : undefined);
+
+/** Whether a fix-up changes no file for outside findings (TaskTrigger.outsideLast): their rounds are used up. */
+export const outsideCapped = (counts: { rounds: number }): boolean => counts.rounds >= OUTSIDE_ROUNDS_MAX;
+
 /**
- * Reads a pull request's open outside findings live (OUTSIDE_QUERY) and stores the reading at the head GitHub gives (`head` when
- * it gives none): `ok` with the findings, or, when the read fails, the failures in a row at `head` with the error. A read GitHub's
- * rate limit held back is thrown, as `limits` says (src/github/unsent.ts isRateLimited), and counts no failure.
+ * Reads a pull request's open outside findings live (OUTSIDE_QUERY) and stores the reading at `head`: `ok` with the findings, or,
+ * when the read fails or GitHub gives another head, the failures in a row at `head` with the error. A read GitHub's rate limit
+ * held back is thrown, as `limits` says (src/github/unsent.ts isRateLimited), and counts no failure.
  */
-export async function readOutside(db: Db, q: Querier, item: ItemKey, head: string, at: string, limits?: (e: unknown) => boolean): Promise<{ ok: true; head: string; open: { id: string; at: string }[] } | { ok: false; failures: number; error: string }> {
+export async function readOutside(db: Db, q: Querier, item: ItemKey, head: string, at: string, limits?: (e: unknown) => boolean): Promise<{ ok: true; open: OutsideRef[] } | { ok: false; failures: number; error: string }> {
   let pr: LivePr | null | undefined;
   try {
     const res = (await q.query(OUTSIDE_QUERY, { ...ghRepo(item.repo), number: item.number })) as { repository?: { pullRequest?: LivePr | null } | null } | null;
     pr = res?.repository?.pullRequest;
     if (!pr) throw new Error("the pull request was not returned");
+    if (pr.headRefOid && pr.headRefOid !== head) throw new Error(`GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`);
   } catch (e) {
     if (limits?.(e)) throw e;
     const error = String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200);
     return { ok: false, failures: await saveOutsideRead(db, item, head, null, at), error };
   }
   const own = await ownLoginTest(db, item.repo);
-  const open = openFindings(pr, own).map((f) => ({ id: f.id, at: f.at }));
-  const now = pr.headRefOid ?? head;
-  await saveOutsideRead(db, item, now, open, at);
-  return { ok: true, head: now, open };
+  const open = openFindings(pr, own).map(refOnly);
+  await saveOutsideRead(db, item, head, open, at);
+  return { ok: true, open };
 }
+
+/** An outside finding without its text. */
+const refOnly = (f: OutsideRef & { text?: string }): OutsideRef => {
+  const { text: _, ...ref } = f;
+  return ref;
+};
 
 /** The characters of a not-changed reason kept on the part and in the record. */
 export const OUTSIDE_REASON_CHARS = 1000;
@@ -83,28 +105,34 @@ export const settledBy = (parts: readonly Part[]) => (id: string, at: string): b
 
 /**
  * The outside findings fix task `task` lists. A task lists once: its first run reads them live, keeps those not settled on the item,
- * numbers them after every part and outside finding the item has had, and records them (none at all is recorded too). Every later
- * run of the task, a try or a continuation of its session, lists what was recorded, so no run adds a finding its session never saw.
- * A read that fails lists none: it is logged, and the next fix-up lists them. The first run's read is also the PR's outside
- * reading at the task's head (saveOutsideRead), a failed one counted as such.
+ * numbers them after every part and outside finding the item has had, and records them (none at all is recorded too); the numbers
+ * go to the item at once (ItemEvent `outside-listed`), so no part added while the task runs takes one. Every later run of the task,
+ * a try or a continuation of its session, lists what was recorded, so no run adds a finding its session never saw. A read that
+ * fails lists none: it is logged, and the next fix-up lists them. The first run's read is also the PR's outside reading at the
+ * task's head (saveOutsideRead), a failed one counted as such. Nothing here fails the run: a failed write of the reading is logged.
  */
 export async function listOutside(db: Db, task: Task, inputs: Pick<InputDeps, "item" | "parts">, at: string): Promise<OutsidePart[]> {
   const listed = await loadListedOutside(db, task.id);
   if (listed) return listed;
   const parts = await inputs.parts(db, task.item);
   const head = task.headAtStart;
+  const where = `${task.item.repo}#${task.item.number}`;
+  const store = async (open: readonly OutsideRef[] | null): Promise<void> => {
+    if (head) await saveOutsideRead(db, task.item, head, open, at).catch((e: unknown) => console.error(`core: outside reading of ${where} not stored for task ${task.id}: ${e instanceof Error ? e.message : String(e)}`));
+  };
   const found = await inputs.item(db, task.item, { settled: settledBy(parts) }).then(async (r) => {
     const outside = r.outside ?? [];
-    if (head) await saveOutsideRead(db, task.item, head, r.open ?? outside, at);
+    await store((r.open ?? outside).map(refOnly));
     return outside;
   }, async (e: unknown) => {
-    console.error(`core: outside findings of ${task.item.repo}#${task.item.number} not read for task ${task.id}; it lists none: ${e instanceof Error ? e.message : String(e)}`);
-    if (head) await saveOutsideRead(db, task.item, head, null, at);
+    console.error(`core: outside findings of ${where} not read for task ${task.id}; it lists none: ${e instanceof Error ? e.message : String(e)}`);
+    await store(null);
     return [];
   });
   const first = found.length ? Math.max(0, ...parts.map((p) => p.n), await maxOutsideN(db, task.item)) + 1 : 0;
   const out = found.map((f, i) => ({ ...f, n: first + i }));
   await insertListedOutside(db, task.id, task.item, out, at);
+  if (out.length) await emit(db, { item: task.item, at, key: `outside-listed:${task.id}`, kind: "outside-listed", taskId: task.id, n: out[out.length - 1]!.n });
   return out;
 }
 
@@ -144,10 +172,6 @@ export function outsideOutcomes(r: SessionReport, listed: readonly OutsidePart[]
 
 const cutText = (s: string, max: number): string => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
 
-/** Where an outside finding is, as the item history and the prompts name it. */
-export const outsideWhere = (p: Pick<OutsidePart, "kind" | "login" | "file" | "line">): string =>
-  `${p.kind === "thread" ? "review thread" : "review"} by ${p.login}${p.file ? ` on ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`;
-
 /** The lines the run's summary ends with: each listed outside part and its outcome, so the item history shows every one. */
 export function outsideSummary(listed: readonly OutsidePart[], outcomes: readonly OutsideOutcome[]): string {
   if (!listed.length) return "";
@@ -155,7 +179,7 @@ export function outsideSummary(listed: readonly OutsidePart[], outcomes: readonl
   const lines = listed.map((p) => {
     const o = by.get(p.n);
     const what = !o ? "no outcome given; listed again at the next fix-up" : o.outcome === "not-changed" ? `not changed: ${o.reason}` : o.outcome === "follow-up" ? `follow-up: ${o.title}` : "fixed";
-    return `- ${p.n} (${outsideWhere(p)}): ${what}`;
+    return `- ${p.n} (${outsideTitle(p)}): ${what}`;
   });
   return `Outside findings:\n${lines.join("\n")}`;
 }

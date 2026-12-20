@@ -58,7 +58,7 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
 
 /**
  * Tracked repo "app" with open PRs 1..n, approved for merge, each by its own author: three commits, two comments, five changed
- * files, a done review and a failed CI fix with two runs at its head, a pending comment effect and a done rerun, and on every
+ * files, a done review, a reading of other reviewers' findings (none) and a failed CI fix with two runs at its head, a pending comment effect and a done rerun, and on every
  * other PR an open question. Every fifth PR's head is red.
  */
 async function setup(n: number, way: "loaders" | "one"): Promise<World> {
@@ -77,6 +77,7 @@ async function setup(n: number, way: "loaders" | "one"): Promise<World> {
     ]), i);
     await run(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
       VALUES ('app', ?, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?)`, i, T0, head, T0);
+    await run("INSERT INTO outside_reads (repo, number, head, read_at, open, failures) VALUES ('app', ?, ?, ?, '[]', 0)", i, head, T0);
     for (const [c, oid] of [`${i}`.padEnd(40, "c"), `${i}`.padEnd(40, "d"), head].entries()) {
       await run("INSERT INTO pr_commits (repo, number, oid, committed_at, author, first_seen_at) VALUES ('app', ?, ?, ?, ?, ?)", i, oid, at(c), author, at(c));
     }

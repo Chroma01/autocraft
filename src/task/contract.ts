@@ -85,7 +85,19 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
  * anyone but AutoCraft. `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
  * latest replies, cut to its budget (untrusted).
  */
-export type OutsideFinding = { id: string; kind: "thread" | "review"; login: string; url: string | null; at: string; file?: string; line?: number; text: string };
+export type OutsideFinding = OutsideRef & { text: string };
+/**
+ * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
+ * (outside_reads) and what the status comment names for one no fix-up worked through.
+ */
+export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; url: string | null; at: string; file?: string; line?: number };
+/**
+ * An outside part's title: who raised it and where, never what it says ("finding by <login> at <file>:<line>", "review by
+ * <login>"). Its text stays in OutsideSource.text.
+ */
+export const outsideTitle = (p: Pick<OutsideRef, "kind" | "login" | "file" | "line">): string =>
+  (p.kind === "review" ? `review by ${p.login}` : `finding by ${p.login}${p.file ? ` at ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`);
+
 /** An outside finding a fix task lists as its part `n`. */
 export type OutsidePart = OutsideFinding & { n: number };
 export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
@@ -114,10 +126,13 @@ export type TaskTrigger = {
    * for the run by the fix kind's beforeRun from the rows it listed for the task (outside_findings); not stored with the task.
    */
   outside?: OutsidePart[];
+  /** `fix`: started for open outside findings alone, with no part of the item to make (src/item/next.ts). */
+  outsideOnly?: true;
   /**
-   * `fix`: started after OUTSIDE_ROUNDS_MAX fix-ups for outside findings on code AutoCraft's own fix-ups wrote since the approval
-   * (src/task/outside.ts): it changes no file for outside findings, and gives each a reason or a follow-up, a blocking one with its
-   * class, which asks a person (src/item/reduce.ts outsideEnds).
+   * `fix`: started once outside findings had their fix-ups since the approval (src/task/outside.ts outsideCapped): it changes no
+   * file for outside findings, and gives each a reason or a follow-up, a blocking one with its class, which asks a person
+   * (src/item/reduce.ts outsideEnds). Its fix-check carries it too: a reason the check rejects becomes a follow-up, not a part to
+   * make (fixCheckEnds).
    */
   outsideLast?: true;
   /** `ci-fix`: the failing checks and tests at the head. */

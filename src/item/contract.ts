@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type OutsideRef, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { EjectSource, QueueWait } from "../merge/train/types.ts";
@@ -137,7 +137,8 @@ export type Part = {
    * An outside finding (source `outside`): an open review thread or review body on the pull request by anyone but AutoCraft, which a
    * fix-up listed beside its own parts and settled (src/task/outside.ts): fixed, not changed (dropped, with the reason in
    * droppedWhy) or a follow-up (listed, filed at the merge as AutoCraft's own listed parts are). A follow-up's title and detail are
-   * the fix-up's own words for its issue; the other outside parts take the title from the finding's first line. AutoCraft's reviews
+   * the fix-up's own words for its issue; the other outside parts have a neutral title that names who raised it and where
+   * (outsideTitle). The finding's own text stays in OutsideSource.text, which only the fix and fix-check prompts show, as a claim. AutoCraft's reviews
    * never read outside parts, except the fix-check of the fix-up that settled them (src/task/review/prompts.ts).
    */
   outside?: OutsideSource;
@@ -319,11 +320,8 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * counted from the head being seen, or from the newest answer or command of a person on the item (the row's `triesSince`), ends; the time-due re-check (waitsDue) re-plans the item then, and past it next() asks
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
  * "ci-read" existed is read the same way.
- * `what: "outside"`: the merge waits for a reading of the PR's open outside findings at `head` (src/task/outside.ts); the
- * outside-read effect the wait sends reads them live and stores the reading, whose ItemEvent `outside-read` ends the wait. A failed
- * read sends another, until REVIEW_READ_FAILURES failed at the head; then the merge goes on without a reading.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry" | "outside"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -389,7 +387,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
   ci: { waitsFor: "Checks at the head, a batch's CI, or the default branch's CI that fails the head's checks", endsOn: "Check results settle; the head changes; the default branch's head settles", recheck: "Checks webhook; mirror poll; the default branch's CI event", delayedAfter: "ci-median-x2" },
   runner: { waitsFor: "A Task Runner that may take the task", endsOn: "A runner claims it", recheck: "Runner heartbeat, a runner's status going stale, settings or opt-in change", delayedAfter: 30 * 60_000 },
   pod: { waitsFor: "A workspace or build pod", endsOn: "The pod is ready", recheck: "Pod events; capacity freed", delayedAfter: 30 * 60_000 },
-  github: { waitsFor: "Data or permission GitHub has not given", endsOn: "The data arrives; the rule clears", recheck: "Any mirror event on the item; the registered poll; the reading an outside-read effect stores", delayedAfter: 30 * 60_000 },
+  github: { waitsFor: "Data or permission GitHub has not given", endsOn: "The data arrives; the rule clears", recheck: "Any mirror event on the item; the registered poll", delayedAfter: 30 * 60_000 },
   author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
   item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
   access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
@@ -870,6 +868,11 @@ export type ItemRow = {
    * A new part is numbered after it as after the item's parts, so a part and an outside finding never share a number.
    */
   outsideN?: number;
+  /**
+   * The open outside findings at the head no fix-up works through before the merge (ReviewFacts.outside `left`): automatic fixes
+   * are off for the repo, or the approval's outside fix-ups are used up. The status comment names them. Absent: none.
+   */
+  outsideLeft?: { why: "fixes-off" | "used-up"; head: string; findings: OutsideRef[] };
   version: number;
   updatedAt: string;
 };
@@ -1228,7 +1231,7 @@ export type ReviewFacts = {
    * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
    * parts it answered.
    */
-  fixCheck?: { fixTask: number; parts: number[]; doHead?: string };
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string; outsideLast?: true };
   /**
    * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
    * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.
@@ -1236,13 +1239,12 @@ export type ReviewFacts = {
    */
   personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
   /**
-   * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: the stored reading at the head
-   * (null: none there); `at` null while the latest read there failed, `failures` such reads in a row. `fresh`: the findings in a
-   * reading that worked that are neither settled nor listed by a fix task at their newest comment, which start a fix-up.
-   * `rounds`: the fix-ups for outside findings on code AutoCraft's own fix-ups wrote since the approval (outsideRounds); `capped`
-   * at OUTSIDE_ROUNDS_MAX, a fix-up changes no file for outside findings (TaskTrigger.outsideLast).
+   * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: a reading is stored at the head (a
+   * failed read counts: nothing waits on it), or the read was sent there (src/item/next.ts outsideReadEffect). `fresh`: the findings of a reading there that worked that no outside part
+   * settles (freshOutside). `left`: why none of them starts a fix-up (Fix switch off, or the approval's outside fix-ups used up);
+   * absent when they do. `capped`: a fix-up changes no file for outside findings (TaskTrigger.outsideLast, outsideCapped).
    */
-  outside?: { read: { at: string | null; failures: number } | null; fresh: number; rounds: number; capped: boolean };
+  outside?: { read: boolean; fresh: OutsideRef[]; left?: "fixes-off" | "used-up"; capped: boolean };
 };
 
 /**
@@ -1675,6 +1677,11 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "files-read"; head: string }
   /** A live read of the PR's open outside findings was stored at `head` (src/task/outside.ts readOutside), worked or failed. */
   | { kind: "outside-read"; head: string; readAt: string }
+  /**
+   * Fix task `taskId` listed outside findings under part numbers up to `n` (src/task/outside.ts listOutside): ItemRow.outsideN
+   * takes it, so no part added while the task runs takes one of those numbers.
+   */
+  | { kind: "outside-listed"; taskId: number; n: number }
   | { kind: "draft-changed"; draft: boolean }
   /** The PR's base branch changed on GitHub: next() re-reads the base, so a base question whose cause is gone is withdrawn. */
   | { kind: "base-changed"; base: string }
@@ -1837,6 +1844,8 @@ export type View = {
    */
   question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true; planFeedback?: true } | null;
   parts: Part[];
+  /** Open outside findings at the head no fix-up works through before the merge (ItemRow.outsideLeft); absent for none. */
+  outsideLeft?: NonNullable<ItemRow["outsideLeft"]>;
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).

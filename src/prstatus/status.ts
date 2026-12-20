@@ -8,6 +8,7 @@ import type { ItemKey, Part, View, ViewInvestigation, ViewPlan } from "../item/c
 import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
 import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
+import { outsideTitle } from "../task/contract.ts";
 import { fenceFor } from "../task/investigate.ts";
 
 export const MARKER = "<!-- autocraft:pr-status -->";
@@ -87,7 +88,8 @@ const OUTSIDE_REASON_SHOWN = 300;
  */
 function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "fixedAt" | "filedAs" | "filedIn">>, followUp: boolean): string {
   const o = p.outside!;
-  const from = o.url ? t("from [{login}]({url})", { login: o.login, url: o.url }) : t("from {login}", { login: o.login });
+  const login = outsideProse(o.login);
+  const from = o.url && SAFE_URL.test(o.url) ? t("from [{login}]({url})", { login, url: o.url }) : t("from {login}", { login });
   if (p.state === "fixed") return p.fixedAt ? t("{from}; fixed in {sha}", { from, sha: p.fixedAt.slice(0, 7) }) : t("{from}; fixed", { from });
   if (p.state === "dropped") {
     const why = (p.droppedWhy ?? "").replace(/\s+/g, " ").trim();
@@ -97,6 +99,22 @@ function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "dro
   if (followUp) return t("{from}; follow-up", { from });
   return from;
 }
+
+/**
+ * The open outside findings no fix-up worked through before the merge (View.outsideLeft): why, then each one by who raised it and
+ * where, linked to its thread or review. None of the finding's own text is shown.
+ */
+export function outsideLeftLines(l: NonNullable<View["outsideLeft"]>): string {
+  const head = l.why === "fixes-off" ? t("Open findings of other reviewers that no fix-up worked through (automatic fixes are off for this repository):")
+    : t("Open findings of other reviewers that no fix-up worked through (their fix-ups for this approval are used up):");
+  return [head, ...l.findings.map((f) => {
+    const where = outsideProse(outsideTitle(f));
+    return `- ${f.url && SAFE_URL.test(f.url) ? `[${where}](${f.url})` : where}`;
+  })].join("\n");
+}
+
+/** A link an outside finding's own address may take in the comment: a plain https address. */
+const SAFE_URL = /^https:\/\/[^\s<>()[\]`]+$/;
 
 /** A plan of more lines than this is folded under its heading. */
 export const PLAN_OPEN_LINES = 8;
@@ -141,11 +159,13 @@ export const INVESTIGATION_PROSE_MAX = 1500;
 export const INVESTIGATION_PROSE_TOTAL = 10_000;
 
 /**
- * Text that came from another reviewer, or a model's words about it, in the comment: prose, with no link either. Brackets are escaped,
- * so no Markdown link forms, and an address is shown as code, so GitHub does not link it.
+ * Text that came from another reviewer, or a model's words about it, in the comment: prose, with no link either. Brackets and
+ * backticks are escaped, so no Markdown link or code span forms, and a web or email address is shown as code (a backtick in a web
+ * address as %60, which names the same address), so GitHub does not link it.
  */
 const outsideProse = (s: string): string => prose(s)
-  .replace(/((?<![A-Za-z0-9])(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s`]*)|[[\]]/gi, (m: string, url: string | undefined) => (url ? `\`${url}\`` : `\\${m}`));
+  .replace(/((?<![A-Za-z0-9])(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S*)|([\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)|[[\]`]/gi,
+    (m: string, url: string | undefined, mail: string | undefined) => (url ? `\`${url.replace(/`/g, "%60")}\`` : mail ? `\`${mail}\`` : `\\${m}`));
 
 /** Model prose in the comment: one line, no mentions or HTML, and no item reference (`#12`), which would link and notify that item. */
 const prose = (s: string): string => plain(s.replace(/\s+/g, " ").trim()).replace(/(?<![A-Za-z0-9&/])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
@@ -263,6 +283,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
     const s = partsShown(v, { login: o.login });
     out.push([t("Parts:"), ...v.parts.map((p) => partLine(p, s))].join("\n"));
   }
+  if (v.outsideLeft) out.push(outsideLeftLines(v.outsideLeft));
   if (v.breaks?.length) out.push(breaksLine(v.breaks));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {

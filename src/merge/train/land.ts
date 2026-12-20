@@ -19,8 +19,10 @@ import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { loadItemRow } from "../../data/item/index.ts";
-import { loadOutsideListed } from "../../data/task/index.ts";
-import { freshOutside, readOutside } from "../../task/outside.ts";
+import { tasksOf } from "../../data/task/index.ts";
+import { loadTrackedRepos, repoGates } from "../../data/control/index.ts";
+import { automatic } from "../../item/contract.ts";
+import { freshOutside, outsideCounts, outsideLeft, readOutside } from "../../task/outside.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
@@ -343,8 +345,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     const topCar = landing[landing.length - 1]!;
     // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the landing for
     // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. So do other
-    // reviewers' new open findings, read live beside it (src/task/outside.ts): the planner starts their fix-up. Their read failing
-    // REVIEW_READ_FAILURES times at the head lets the PR land without it. A PR that leaves does so as an ejected one does: the
+    // reviewers' new open findings that would start a fix-up, read live beside it (src/task/outside.ts): the planner starts it. A
+    // failed read of them skips the pass, and after REVIEW_READ_FAILURES failed at the head the PR lands without them; it never
+    // leaves for them. A PR that leaves does so as an ejected one does: the
     // cars from its own are rebuilt without it, and a car of one ends. Not under a car held for its triage (keptForTriage): the PR
     // stays in its car and nothing lands until the triage ends.
     const reviews = await reviewBlocks(ctx, members);
@@ -476,7 +479,8 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
  * Each member's live review read (src/merge/changes-requested.ts liveGateChecked), with the reviewer's own later instructions on
  * the item from the queue, then its live read of other reviewers' open findings (src/task/outside.ts readOutside), stored as its
  * outside reading. `out`: the members that leave and why: a writer's review holds them, their review reads failed
- * REVIEW_READ_FAILURES times in a row, or a finding is fresh (freshOutside). `unread`: members whose read failed fewer times, and
+ * REVIEW_READ_FAILURES times in a row, or a finding is fresh (freshOutside) and would start a fix-up (outsideLeft: the repo's Fix
+ * switch is on for it and the approval's outside fix-ups are not used up). `unread`: members whose read failed fewer times, and
  * what was not read; the landing waits for the next pass. A member whose outside reads failed REVIEW_READ_FAILURES times at its
  * head lands without them.
  */
@@ -484,6 +488,7 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promis
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
   const out = new Map<number, string>(), unread = new Map<number, string>();
   const at = ctx.now.toISOString();
+  let gates: ReturnType<typeof repoGates> | undefined;
   for (const m of members) {
     const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at });
     if ("failures" in r) {
@@ -499,8 +504,10 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promis
       else ctx.log(`  ${ctx.repo}#${m.number}: its outside review findings could not be read ${o.failures} times in a row (${o.error}); it lands without them`);
       continue;
     }
-    const [row, listed] = await Promise.all([loadItemRow(ctx.db, item), loadOutsideListed(ctx.db, item, [])]);
-    if (freshOutside(o.open, row?.parts ?? [], listed.listedAt).length) out.set(m.number, "new outside review findings wait for a fix-up");
+    const row = await loadItemRow(ctx.db, item);
+    if (!row?.approved || !freshOutside(o.open, row.parts).length) continue;
+    gates ??= repoGates((await loadTrackedRepos(ctx.db, [ctx.repo])).get(ctx.repo));
+    if (!outsideLeft(outsideCounts(await tasksOf(ctx.db, item), row.approved.at), automatic(row) && !gates.fix)) out.set(m.number, "new outside review findings wait for a fix-up");
   }
   return { out, unread };
 }

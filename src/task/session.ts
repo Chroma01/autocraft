@@ -54,7 +54,7 @@ import { loadTrackedRepos, ownPushLanded, readConfig, repoGates, REPO_SETTINGS, 
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
-  type OutsideFinding, type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem, type LintFix, type TurnState,
+  type OutsideFinding, type OutsideRef, type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem, type LintFix, type TurnState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
@@ -166,7 +166,7 @@ export type InputDeps = {
    * from the mirror. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
    * and every open one with its newest comment (`open`, openFindings).
    */
-  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: { id: string; at: string }[] }>;
+  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[] }>;
   /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
@@ -341,7 +341,7 @@ export const inputDeps: InputDeps = {
       : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
         .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
     const outside = pr && o ? outsideFindings(pr, own, o.settled) : [];
-    const open = pr && o ? openFindings(pr, own).map((f) => ({ id: f.id, at: f.at })) : undefined;
+    const open: OutsideRef[] | undefined = pr && o ? openFindings(pr, own) : undefined;
     return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }), ...(open && { open }) };
   },
   async standing(db, item) {

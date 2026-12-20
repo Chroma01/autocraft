@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
-import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
+import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -15,7 +15,7 @@ import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landin
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -616,6 +616,9 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     }
     case "checks-changed":
       clearable();
+      break;
+    case "outside-listed":
+      row.outsideN = Math.max(row.outsideN ?? 0, event.n);
       break;
     case "mergeable-changed": case "review-submitted": {
       clearable();
@@ -1642,9 +1645,6 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
   return new Set(narrowed.length ? narrowed : scope);
 }
 
-/** The characters of an outside finding's first line its part takes as its title. */
-const OUTSIDE_TITLE_CHARS = 120;
-
 /** The number a new part of `row` takes after the item's parts and its outside findings (ItemRow.outsideN), given `taken` numbers. */
 const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, row.outsideN ?? 0, ...taken) + 1;
 
@@ -1652,8 +1652,8 @@ const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, 
  * The outside findings a fix settled (TaskResult.outside, src/task/outside.ts) become outside parts of the item, numbered as the run
  * listed them (or after the item's parts, when a part added since holds that number): one it fixed is fixed at the head the run
  * ended at (its push, or the head it found it made at); a follow-up is listed, under the title and body the session wrote for its
- * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The part keeps
- * the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
+ * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The other
+ * parts' titles name who raised the finding and where (outsideTitle); the part keeps the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
  * item already has at the same newest comment is not added again. The highest number the run listed is kept (ItemRow.outsideN), so
  * no later part takes the number of a finding the run left unsettled. A fix-up that changed no file for outside findings
  * (TaskTrigger.outsideLast) plans a blocking follow-up instead: a blocking part with its class that counts as found not made twice,
@@ -1672,8 +1672,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
     const n = taken.has(o.n) ? nextFree(row, taken) : o.n;
     taken.add(n);
-    const first = o.text.split("\n").find((l) => l.trim())?.trim() ?? o.login;
-    const title = first.length > OUTSIDE_TITLE_CHARS ? `${first.slice(0, OUTSIDE_TITLE_CHARS - 1)}…` : first;
+    const title = outsideTitle(o);
     const part: Part = {
       n, title, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
       outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }) }, state: "listed",
@@ -1817,6 +1816,8 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
  * (`notMade`) for the fix-up that makes it again. The targeted parts include the outside parts the fix-up settled (outsideEnds):
  * a finding that names one it did not change (dropped with its reason) or made a follow-up plans it the same way; one a person dropped stays dropped.
+ * The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none again: a finding that names one
+ * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link.
  * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
  * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
  */
@@ -1865,11 +1866,16 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       // An outside part the fix-up did not change is dropped with its reason; a check that finds the reason wrong plans it. A part
       // a person dropped stays dropped, an outside one too.
       if (!reasons.has(p.n) || (p.state === "dropped" && (p.outside === undefined || !targeted.has(p.n) || p.droppedBy !== undefined))) return p;
+      const { droppedAt: _a, droppedWhy: _w, ...rest } = p;
+      // The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none of them again: one it
+      // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
+      if (p.outside && task.trigger.outsideLast) {
+        if (p.state !== "dropped" && p.state !== "fixed") return p;
+        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed" };
+      }
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
-      // An outside part planned again takes the check's title: the other reviewer's words stay only in its source, as a claim.
-      const { droppedAt: _a, droppedWhy: _w, ...rest } = p;
-      return { ...rest, ...(p.outside && { title: titles.get(p.n) ?? p.title }), state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+      return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
     });
   }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
@@ -2013,6 +2019,19 @@ function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: stri
  * for them any more, so the facts' `after` links (itemsAfter) stop reading them. An item closed without landing stays: it still
  * holds (holdsOf). The row itself when nothing landed.
  */
+/** The most open outside findings ItemRow.outsideLeft names. */
+const OUTSIDE_LEFT_MAX = 30;
+
+/**
+ * ItemRow.outsideLeft from the facts: an open PR's fresh outside findings at the head that start no fix-up (ReviewFacts.outside
+ * `left`). A merged or closed PR keeps what it had, so its status comment still names them. Pure.
+ */
+function outsideLeftOf(row: ItemRow, f: Facts): Pick<ItemRow, "outsideLeft"> {
+  if (f.kind !== "pr" || f.row.state === "merged" || f.row.state === "closed") return row.outsideLeft ? { outsideLeft: row.outsideLeft } : {};
+  const o = f.review?.outside;
+  return o?.left && o.fresh.length ? { outsideLeft: { why: o.left, head: f.github.head, findings: o.fresh.slice(0, OUTSIDE_LEFT_MAX) } } : {};
+}
+
 function withoutLandedAfter(row: ItemRow, f: Facts): ItemRow {
   if (!row.after?.length) return row;
   const landed = new Set((f.links?.waitsOn ?? []).filter((l) => l.hold && l.state === "merged").map((l) => itemId(l.item)));
@@ -2702,6 +2721,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
     const assign = assignmentEffect(item, fresh ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
     if (assign) effects.push(assign);
+    // An approved PR's outside findings are read once at each new head, beside whatever next() decided (outsideReadEffect).
+    const outsideRead = outsideReadEffect(facts);
+    if (outsideRead) effects.push(outsideRead);
     // I4: no merge is requested while a question is open, also while a person's work runs beside it.
     const send = state === "asking" || beside ? effects.filter((e) => e.kind !== "request-merge") : effects;
     // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.
@@ -2709,9 +2731,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);
     if (send.length) await d.enqueue(db, send, at);
 
+    const { outsideLeft: _left, ...kept } = withoutLandedAfter(row2, facts);
     const final: ItemRow = {
-      ...withoutLandedAfter(row2, facts), state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, ...(paused || row2.mergePaused ? { mergePaused: paused } : {}),
-      redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at,
+      ...kept, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, ...(paused || row2.mergePaused ? { mergePaused: paused } : {}),
+      redMain: facts.kind === "pr" ? facts.redMain : null, ...outsideLeftOf(row2, facts), updatedAt: at,
     };
     const rowWritten = !sameRow(final, stored);
     if (rowWritten) await writeRow(db, d, final, version);

@@ -324,7 +324,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         if (!found.length) return no(typeof c.part === "number" ? t("{ref} has no part {n}.", { ref, n: c.part }) : t("No open part of {ref} matches “{words}”.", { ref, words: c.part }));
         if (found.length > 1) return no(t("“{words}” names parts {parts} of {ref}: drop them by number.", { ref, words: String(c.part), parts: listOf(found.map((p) => p.n)) }));
         if (found[0]!.state === "fixed") return no(t("Part {n} of {ref} is fixed already.", { ref, n: found[0]!.n }));
-        if (found[0]!.verify?.verdict === "confirmed") return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
+        if (found[0]!.verify?.verdict === "confirmed" && !found[0]!.outside) return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
         break;
       }
       case "resume":
@@ -679,6 +679,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "drop": {
         const [p] = partNamed(r, c.part);
         if (!p || p.state === "fixed") break;
+        // An outside part is dropped at once in the person's name: it came from another reviewer, so no fresh review is asked first.
+        if (p.outside) {
+          p.state = "dropped";
+          p.droppedBy = by.login;
+          p.droppedAt = by.at;
+          delete p.verify;
+          lines.push(t("Dropped: part {n}.", { n: p.n }));
+          break;
+        }
         // A classed blocker is dropped only once a fresh review of the head has read it (Part.verify): that review drops it, or confirms it.
         if (verifiedClass(p) && p.verify === undefined) {
           p.verify = { want: "drop", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };

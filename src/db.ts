@@ -859,6 +859,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "ready_at", "TEXT"],
   // The highest part number a fix-up gave one of the PR's outside findings (src/item/contract.ts ItemRow.outsideN).
   ["item_state", "outside_n", "INTEGER"],
+  // The open outside findings no fix-up works through before the merge, JSON (src/item/contract.ts ItemRow.outsideLeft).
+  ["item_state", "outside_left", "TEXT"],
   // `github`: AutoCraft added the login as a maintainer because GitHub grants it write access to a tracked repo (src/dash/server/write-access.ts);
   // NULL: an operator set the row. `source_checked_at`: when GitHub last confirmed that write access for a `github` row.
   ["access", "source", "TEXT"],

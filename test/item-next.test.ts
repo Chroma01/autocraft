@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, keptBeside, next, queuedHold } from "../src/item/next.ts";
+import { causeHolds, keptBeside, next, outsideReadEffect, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
 import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
@@ -15,7 +15,7 @@ import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind, TaskResult } from "../src/task/contract.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
-import { outsideRounds } from "../src/task/outside.ts";
+import { outsideCounts } from "../src/task/outside.ts";
 import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -84,36 +84,37 @@ function decide(f: Facts): Next {
 const approved = (over: Partial<ItemRow> = {}) => row({ goal: "merge", approved: MIRA, started: MIRA, ...over });
 
 describe("next() on a pull request", () => {
-  test("an approved PR's open outside findings start a fix-up before the merge, and the merge waits for their reading", () => {
+  test("an approved PR's open outside findings start a fix-up before the merge; nothing waits on their reading", () => {
     const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
-    const read = { at: NOW, failures: 0 };
-    const at = (outside: PrFacts["review"]["outside"]) => decide(pr({ row: approved(), review: { ...covered, outside } }));
-    assert.equal(at({ read, fresh: 0, rounds: 0, capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
+    const facts = (outside: PrFacts["review"]["outside"]) => pr({ row: approved(), review: { ...covered, outside } });
+    const at = (outside: PrFacts["review"]["outside"]) => decide(facts(outside));
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", url: null, at: NOW }));
+    assert.equal(at({ read: true, fresh: [], capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
 
-    // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up with no parts, before any merge step.
-    const fix = at({ read, fresh: 10, rounds: 0, capped: false });
-    assert.ok(fix.type === "start-task" && fix.task.kind === "fix", JSON.stringify(fix));
-    assert.deepEqual(fix.task.trigger.parts, []);
+    // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up for them alone, before any merge step.
+    const fix = at({ read: true, fresh: ten, capped: false });
+    assert.ok(fix.type === "start-task" && fix.task.kind === "fix" && fix.task.trigger.outsideOnly === true, JSON.stringify(fix));
     assert.equal(fix.task.trigger.outsideLast, undefined);
-    const last = at({ read, fresh: 3, rounds: 2, capped: true });
-    assert.ok(last.type === "start-task" && last.task.kind === "fix" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
+    const last = at({ read: true, fresh: ten, capped: true });
+    assert.ok(last.type === "start-task" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
+    for (const left of ["fixes-off", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
 
-    const unread = at({ read: null, fresh: 0, rounds: 0, capped: false });
-    assert.ok(unread.type === "wait" && unread.wait.kind === "github" && unread.wait.detail.what === "outside" && unread.effects.some((e) => e.kind === "outside-read"), JSON.stringify(unread));
-    const failedOnce = at({ read: { at: null, failures: 1 }, fresh: 0, rounds: 0, capped: false });
-    assert.ok(failedOnce.type === "wait" && failedOnce.effects[0]?.key !== (unread.type === "wait" && unread.effects[0]?.key), "a failed read asks again");
-    assert.equal(at({ read: { at: null, failures: 3 }, fresh: 0, rounds: 0, capped: false }).type, "merge", "after the failed reads the merge goes on without one");
+    // No reading at the head holds nothing: the read is sent beside the merge, once per head.
+    assert.equal(at({ read: false, fresh: [], capped: false }).type, "merge", "an unread head merges");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false }))?.kind, "outside-read");
+    assert.equal(outsideReadEffect(facts({ read: true, fresh: [], capped: false })), null, "one read per head");
 
-    // Rounds: fix-ups that listed outside findings after the approval, at a head an AutoCraft task pushed after it.
-    const approvedAt = MIRA.at;
+    // Sessions: fix-ups for outside findings alone since the approval, whatever their outcome. Rounds: finished fix-ups that listed
+    // outside findings, at a head a fix-up of AutoCraft's pushed since the approval.
+    const listed = { summary: "", outsideN: 9 };
     const tasks = [
-      task("fix", { id: 1, createdAt: "2026-11-29T08:00:00.000Z", headAtStart: "aaa1111", pushedHead: "bbb2222", endedAt: "2026-11-29T08:30:00.000Z" }),
-      task("fix", { id: 2, createdAt: "2026-11-29T09:10:00.000Z", headAtStart: "aaa1111", pushedHead: "ccc3333", endedAt: "2026-11-29T09:20:00.000Z" }),
-      task("fix", { id: 3, createdAt: "2026-11-29T09:30:00.000Z", headAtStart: "ccc3333", pushedHead: "ddd4444", endedAt: "2026-11-29T09:40:00.000Z" }),
-      task("fix", { id: 4, createdAt: "2026-11-29T09:50:00.000Z", headAtStart: "ddd4444" }),
-      task("fix", { id: 5, createdAt: "2026-11-29T09:55:00.000Z", headAtStart: "ddd4444" }),
+      task("fix", { id: 1, createdAt: "2026-11-29T08:00:00.000Z", headAtStart: "aaa1111", pushedHead: "bbb2222", endedAt: "2026-11-29T08:30:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 2, createdAt: "2026-11-29T09:10:00.000Z", headAtStart: "aaa1111", pushedHead: "ccc3333", endedAt: "2026-11-29T09:20:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 3, createdAt: "2026-11-29T09:30:00.000Z", headAtStart: "ccc3333", pushedHead: "ddd4444", endedAt: "2026-11-29T09:40:00.000Z", outcome: "pushed", result: listed, trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 4, createdAt: "2026-11-29T09:50:00.000Z", headAtStart: "ddd4444", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 5, createdAt: "2026-11-29T09:55:00.000Z", headAtStart: "ddd4444", outcome: "nothing-to-do", result: { summary: "" } }),
     ];
-    assert.equal(outsideRounds(tasks, new Set([1, 2, 3, 4]), approvedAt), 2, "neither a fix-up before the approval nor one on the author's head counts, nor one that listed none");
+    assert.deepEqual(outsideCounts(tasks, MIRA.at), { sessions: 2, rounds: 1 }, "a failed one counts as a session, not a round; neither one before the approval nor one that listed none is a round");
   });
 
   test("walks an approved PR from the command to the merge", () => {
