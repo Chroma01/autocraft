@@ -21,6 +21,7 @@ import { Duplicates } from "./Duplicates";
 import { ItemBody, type DockSide } from "./ItemBody";
 import { StateLine } from "./StateLine";
 import { RunnerReasons } from "./RunnerReasons";
+import { isNotFound, loadErrorText } from "./itemLoad";
 
 export type ItemPaneProps = {
   item: ItemKey;
@@ -106,7 +107,11 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
       <div ref={bodyRef} className="min-h-0 flex-1">
         {d ? (width > 0 && <ItemBody d={d} me={login} narrow={narrow} dockView={dockView} onDockView={setDockView} dockOpen={dockOpen} onDockOpen={setDockOpen} onChange={refetch} />) : error ? (
           <div role="alert" className="flex flex-wrap items-center gap-3 p-4 text-sm">
-            <span className="text-ink/80">{t("{item} is not tracked by AutoCraft, or you cannot see it.", { item: `${repoLabel(repo)}#${number}` })}</span>
+            {isNotFound(error) ? (
+              <span className="text-ink/80">{t("{item} is not tracked by AutoCraft, or you cannot see it.", { item: `${repoLabel(repo)}#${number}` })}</span>
+            ) : (
+              <span className="text-bad">{t("Could not load {item}: {error}", { item: `${repoLabel(repo)}#${number}`, error: loadErrorText(error) })}</span>
+            )}
             <Button onClick={() => refetch()}>{t("Retry")}</Button>
           </div>
         ) : (
