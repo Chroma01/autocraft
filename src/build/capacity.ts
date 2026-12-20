@@ -365,10 +365,10 @@ export const WARM_RUNS_SLACK = 1;
  * The order a new run's node is tried in (Capacity.take's `prefer`): the warm nodes first, unless one holds more than
  * WARM_RUNS_SLACK build runs above the least busy node, then the rest; within each, fewer build runs first (`runs`, every
  * environment's runs placed there), then less CPU in use where the metrics API reports it for both (`cpuUse`, millicores),
- * then the most free room. `avoid` is left out.
+ * then the most free room. The nodes in `avoid` are left out.
  */
-export function placeOrder(nodes: readonly NodeFree[], warm: readonly string[], runs: ReadonlyMap<string, number>, cpuUse: ReadonlyMap<string, number> | null, avoid?: string | null): string[] {
-  const eligible = nodes.filter((n) => n.name !== avoid);
+export function placeOrder(nodes: readonly NodeFree[], warm: readonly string[], runs: ReadonlyMap<string, number>, cpuUse: ReadonlyMap<string, number> | null, avoid: ReadonlySet<string> = new Set()): string[] {
+  const eligible = nodes.filter((n) => !avoid.has(n.name));
   const count = (n: string) => runs.get(n) ?? 0;
   const least = Math.min(...eligible.map((n) => count(n.name)));
   const order = (a: NodeFree, b: NodeFree): number => {

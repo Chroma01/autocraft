@@ -103,7 +103,8 @@ export function workspacePvcSpec(s: KubeSettings, envId: string, id: number, nam
 export type WorkspaceCiLayout = { checkout: string; prepared: WorkspacePrepared; copy: WarmUse | null };
 
 /** `toolchain`: the one the workspace was made with (workspaces.toolchain); a Node one adds the pnpm settings (nodeWorkspaceEnv). */
-export type WorkspacePodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; limits: WorkspaceLimits; pod?: string; pvc?: string; ci?: WorkspaceCiLayout };
+/** `avoid`: nodes the pod must not go on (those whose kubelet the API server cannot reach, src/build/lost-nodes.ts). */
+export type WorkspacePodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; limits: WorkspaceLimits; pod?: string; pvc?: string; ci?: WorkspaceCiLayout; avoid?: readonly string[] };
 
 /** Layout 2's mounts of the workspace volume at the CI paths, beside /work. */
 const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
@@ -193,6 +194,7 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
       // A parked workspace's next pod lands on its volume's node by itself: local-path pins the volume there. A pod that
       // copies a warm version mounts that node's warm claim, which pins it to that node.
       affinity: preferWorkers({
+        ...(c.avoid?.length ? { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "NotIn", values: [...c.avoid] }] }] } } } : {}),
         podAntiAffinity: {
           preferredDuringSchedulingIgnoredDuringExecution: [{
             weight: 50,

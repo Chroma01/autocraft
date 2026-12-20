@@ -38,6 +38,8 @@
 // Lost nodes (src/build/lost-nodes.ts): a node not Ready for over NODE_LOST_MS holds nothing that comes back. A run whose pod or
 // volume is on one starts again from its first stage on a new volume elsewhere, without using an attempt or a restart; pods
 // there are deleted with no grace; its claims are no stall, and the environment's health carries the lost nodes.
+// Unreachable nodes (the API server cannot reach their kubelet, src/build/lost-nodes.ts): new runs are placed on the others,
+// runs there go on as they are, and the environment's health carries them too.
 import { podsFailing, podsReady } from "./core-events.ts";
 import type { RepairFetch } from "./clone-repair.ts";
 import { randomBytes } from "node:crypto";
@@ -49,7 +51,7 @@ import { capRequest, computeCapacity, feedbackCapacity, heldByRuns, overQuota, p
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { volumeStall, volumeWaitText, waitsOnVolume, type VolumeStall } from "./volumes.ts";
-import { claimNode, hhmm, lostNodeOf, lostNodesText, NO_LOST_NODES, onLostNode, readLostNodes, type LostNodes } from "./lost-nodes.ts";
+import { claimNode, hhmm, lostNodeOf, NO_LOST_NODES, nodeTroubleText, onLostNode, readNodeTrouble, type LostNodes, type UnreachableNodes } from "./lost-nodes.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
 import { decideCargoWarm, decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
@@ -368,8 +370,9 @@ type EnvCtx = {
   /** The environment's volume claims, build and workspace, and their provisioner's stall when there is one. */
   pvcs: KPvc[];
   stall: VolumeStall | null;
-  /** The cluster's lost nodes (src/build/lost-nodes.ts). */
+  /** The cluster's lost nodes and the nodes whose kubelet the API server cannot reach (src/build/lost-nodes.ts). */
   lost: LostNodes;
+  unreachable: UnreachableNodes;
   /** Capacity `cluster` with node and quota reads available. */
   cluster: boolean;
   /** What this pass's claim read: the sizings of the queued tasks' repos and the other environments. */
@@ -412,7 +415,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (env.health?.state !== "fail" && health?.state === "fail") await podsFailing(db);
   };
   const image = s.image ?? d.defaultImage;
-  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, lost: NO_LOST_NODES, requests: new Map(), tasks: new Map() };
+  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, lost: NO_LOST_NODES, unreachable: NO_LOST_NODES, requests: new Map(), tasks: new Map() };
   let first: Run[] | null = firstRuns;
   const runs = async (): Promise<Run[]> => {
     if (first) {
@@ -448,7 +451,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     await offline(`The Kubernetes API did not answer: ${(e as Error).message}`);
     return null;
   }
-  ctx.lost = await readLostNodes(d.capacity, now());
+  ({ lost: ctx.lost, unreachable: ctx.unreachable } = await readNodeTrouble(d.capacity, now()));
   // A claim pinned to a lost node waits on the node, not on the provisioner: its run starts again elsewhere (advance).
   const stall = ctx.stall = volumeStall(ctx.pvcs.filter((v) => !ctx.lost.has(claimNode(v) ?? "")), now(), ns);
   // Claims need the capabilities, before any health is known.
@@ -634,9 +637,12 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
       : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
       : null;
-    // Lost nodes ride on whatever the health says, for the `nodes` check; alone they are a warning.
+    // Lost and unreachable nodes ride on whatever the health says, for the `nodes` check; alone they are a warning.
     const lostNodes = [...ctx.lost].map(([node, since]) => ({ node, since }));
-    await report(!lostNodes.length ? health : health ? { ...health, lostNodes } : { state: "warn", text: lostNodesText(lostNodes.map((n) => n.node)), lostNodes }, true);
+    const unreachableNodes = [...ctx.unreachable].map(([node, since]) => ({ node, since }));
+    const nodes = { ...(lostNodes.length ? { lostNodes } : {}), ...(unreachableNodes.length ? { unreachableNodes } : {}) };
+    await report(!lostNodes.length && !unreachableNodes.length ? health : health ? { ...health, ...nodes }
+      : { state: "warn", text: nodeTroubleText(lostNodes.map((n) => n.node), unreachableNodes.map((n) => n.node)), ...nodes }, true);
   };
   return { ctx, head: claims && cluster && env.enabled ? { writer } : null, claim };
 }
@@ -1123,7 +1129,8 @@ async function warmTargetOf(c: EnvCtx, t: TaskRow) {
 
 /**
  * Places a run under cluster capacity: picks its node in placeOrder (warm nodes first unless they hold more build runs than
- * the others, then fewer build runs, less CPU in use, more free room; with `avoid`, any other node that fits before it) and
+ * the others, then fewer build runs, less CPU in use, more free room; never `avoid` or a node whose kubelet the API server cannot
+ * reach) and
  * records node and reservation; the task pod prefers that node, and the run moves to the node the scheduler picks (advance).
  * Without a view the node is left to the scheduler, whose choice the task pod's preference keeps away from heavy step pods
  * (pods.ts AWAY_FROM_HEAVY), and learnt from the pod. Books the room against the workspace pass's views (book) and returns the
@@ -1133,7 +1140,7 @@ async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoi
   const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
   let node: string | null = null;
   if (view && !("error" in view)) {
-    node = view.cap.take(res, placeOrder(view.cap.nodes, warmNodes(c, t), view.runs, view.cpuUse, avoid));
+    node = view.cap.take(res, placeOrder(view.cap.nodes, warmNodes(c, t), view.runs, view.cpuUse, new Set([...c.unreachable.keys(), ...(avoid ? [avoid] : [])])));
     if (node) view.runs.set(node, (view.runs.get(node) ?? 0) + 1);
   }
   const booking: Booking | null = node === null ? null : { ns: c.s.namespace, node, res };

@@ -6,6 +6,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { wsConnect, WsHandshakeError, type WsConn } from "./ws-client.ts";
 import { fakeKubeApi } from "./kube-fake.ts";
+import { markKubeletUnreachable } from "./lost-nodes.ts";
 
 export const SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
 
@@ -51,7 +52,7 @@ export type KPvc = {
 export type KNode = {
   metadata: { name: string; labels?: Record<string, string> };
   spec?: { unschedulable?: boolean; taints?: { key: string; value?: string; effect: string }[] };
-  status?: { conditions?: { type: string; status: string; lastTransitionTime?: string }[]; allocatable?: Record<string, string> };
+  status?: { conditions?: { type: string; status: string; lastTransitionTime?: string }[]; allocatable?: Record<string, string>; addresses?: { type: string; address: string }[] };
 };
 export type KResourceQuota = { metadata: { name: string }; status?: { hard?: Record<string, string>; used?: Record<string, string> } };
 export type KConfigMap = { metadata: { name: string; labels?: Record<string, string>; resourceVersion?: string }; data?: Record<string, string> };
@@ -177,6 +178,36 @@ export class KubeError extends Error {
   }
 }
 
+/**
+ * Whether an error is the API server failing to reach a pod's kubelet ("error dialing backend", "while dialing <ip>:10250"):
+ * the call never reached the pod, so making it again is safe.
+ */
+export const kubeletUnreachable = (e: unknown): boolean => /error dialing backend|while dialing \S+:10250\b/.test(e instanceof Error ? e.message : String(e));
+
+/** The waits between the tries of an exec or log read whose kubelet the API server could not reach; one try more than waits. */
+export const KUBELET_RETRY_MS: readonly number[] = [1000, 2000, 2000];
+
+/**
+ * `call`, made again after each of `waits` while it fails with kubeletUnreachable: an API server whose tunnel to that kubelet
+ * is gone answers so, and the next try may reach another one that has it. When the tries run out, the kubelet's address
+ * is marked unreachable (src/build/lost-nodes.ts).
+ */
+async function kubeletRetried<T>(call: () => Promise<T>, waits: readonly number[], signal?: AbortSignal): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await call();
+    } catch (e) {
+      if (!(e instanceof KubeError) || !kubeletUnreachable(e)) throw e;
+      if (i >= waits.length || signal?.aborted) {
+        const host = /while dialing \[?([^\s\]]+?)\]?:10250\b/.exec(e.message)?.[1];
+        if (host) markKubeletUnreachable(host, Date.now());
+        throw e;
+      }
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
+}
+
 /** A KubeError status of a failure that passes: no connection or answer (0), a timeout, a conflict, a rate limit, a 5xx. */
 export const passingStatus = (status: number): boolean => status === 0 || status === 408 || status === 409 || status === 429 || status >= 500;
 
@@ -212,7 +243,7 @@ function statusMessage(text: string): string {
 }
 
 /** The client for an explicit API server; `conn` is called at each request, so credentials may rotate. */
-export function kubeApi(conn: KubeConn | (() => KubeConn)): KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi {
+export function kubeApi(conn: KubeConn | (() => KubeConn), retryMs: readonly number[] = KUBELET_RETRY_MS): KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi {
   const get = typeof conn === "function" ? conn : () => conn;
 
   function call(method: string, path: string, body?: object, accept = "application/json", contentType = "application/json"): Promise<string> {
@@ -262,7 +293,7 @@ export function kubeApi(conn: KubeConn | (() => KubeConn)): KubeApi & ConfigMapA
     deletePod: (ns, name, opts) => call("DELETE", `${pods(ns)}/${enc(name)}?gracePeriodSeconds=${Math.max(0, Math.floor(opts?.graceSec ?? 5))}`).then(() => {}, gone),
     resizePodCpu: async (ns, name, container, cpu) => JSON.parse(await call("PATCH", `${pods(ns)}/${enc(name)}/resize`,
       { spec: { containers: [{ name: container, resources: { requests: { cpu } } }] } }, "application/json", "application/strategic-merge-patch+json")) as KPod,
-    podLog: (ns, name, container, limitBytes, opts) => call("GET", `${pods(ns)}/${enc(name)}/log?container=${enc(container)}&limitBytes=${Math.max(1, limitBytes)}${opts?.timestamps ? "&timestamps=true" : ""}${opts?.sinceTime ? `&sinceTime=${enc(opts.sinceTime)}` : ""}`, undefined, "*/*"),
+    podLog: (ns, name, container, limitBytes, opts) => kubeletRetried(() => call("GET", `${pods(ns)}/${enc(name)}/log?container=${enc(container)}&limitBytes=${Math.max(1, limitBytes)}${opts?.timestamps ? "&timestamps=true" : ""}${opts?.sinceTime ? `&sinceTime=${enc(opts.sinceTime)}` : ""}`, undefined, "*/*"), retryMs),
     listPvcs: async (ns, selector) => (JSON.parse(await call("GET", `${pvcs(ns)}?labelSelector=${enc(selector)}`)) as { items: KPvc[] }).items,
     createPvc: async (ns, pvc) => void (await call("POST", pvcs(ns), pvc)),
     deletePvc: (ns, name) => call("DELETE", `${pvcs(ns)}/${enc(name)}`).then(() => {}, gone),
@@ -298,20 +329,22 @@ export function kubeApi(conn: KubeConn | (() => KubeConn)): KubeApi & ConfigMapA
     exec: async (ns, pod, container, argv, opts) => {
       const c = get();
       const query = [`container=${enc(container)}`, "stdout=true", "stderr=true", "stdin=true", ...argv.map((a) => `command=${enc(a)}`)].join("&");
-      let ws: WsConn;
-      try {
-        ws = await wsConnect({
-          tls: c.tls !== false, host: c.host, port: c.port, path: `${pods(ns)}/${enc(pod)}/exec?${query}`,
-          ca: c.ca, cert: c.cert, key: c.key,
-          headers: c.token ? { authorization: `Bearer ${c.token}` } : {},
-          protocol: EXEC_PROTOCOL,
-          connectTimeoutMs: opts.connectTimeoutMs ?? 10_000,
-        });
-      } catch (e) {
-        const status = e instanceof WsHandshakeError ? e.status : 0;
-        const detail = e instanceof WsHandshakeError && e.body ? `${e.message} ${statusMessage(e.body)}` : (e as Error).message;
-        throw new KubeError(status, `exec in ${pod}: ${clean(detail)}`);
-      }
+      // Only the upgrade is tried again: up to it the command has not started, and the stdin is not read yet.
+      const ws = await kubeletRetried(async () => {
+        try {
+          return await wsConnect({
+            tls: c.tls !== false, host: c.host, port: c.port, path: `${pods(ns)}/${enc(pod)}/exec?${query}`,
+            ca: c.ca, cert: c.cert, key: c.key,
+            headers: c.token ? { authorization: `Bearer ${c.token}` } : {},
+            protocol: EXEC_PROTOCOL,
+            connectTimeoutMs: opts.connectTimeoutMs ?? 10_000,
+          });
+        } catch (e) {
+          const status = e instanceof WsHandshakeError ? e.status : 0;
+          const detail = e instanceof WsHandshakeError && e.body ? `${e.message} ${statusMessage(e.body)}` : (e as Error).message;
+          throw new KubeError(status, `exec in ${pod}: ${clean(detail)}`);
+        }
+      }, retryMs, opts.signal);
       return execStream(ws, opts);
     },
   };
