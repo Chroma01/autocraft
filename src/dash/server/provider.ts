@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import type { Config } from "./config.ts";
 import { pkceChallenge, randomToken, safeEqual } from "./crypto.ts";
-import { knownOwner, ownerOf } from "../../owners.ts";
+import { knownOwner, knownSlug, slugOf } from "../../owners.ts";
 export type Permission = "admin" | "maintain" | "write" | "triage" | "read" | "none";
 export const WRITE_PERMISSIONS: ReadonlySet<string> = new Set(["admin", "maintain", "write"]);
 
@@ -141,12 +141,12 @@ export class GitHubProvider implements Provider {
     return typeof body.login === "string" && typeof body.id === "number" && Number.isSafeInteger(body.id) ? { login: body.login, id: body.id } : null;
   }
   async permission(access: string, repo: string): Promise<Permission | "unauthorized"> {
-    const r = await this.#api(access, `/repos/${ownerOf(repo)}/${encodeURIComponent(repo)}`);
+    const r = await this.#api(access, `/repos/${slugOf(repo)}`);
     if (r.status === 401) return "unauthorized";
     // A private repo the token can't see answers 404. A 403 is usually a rate
     // limit, so it throws rather than caching "none".
     if (r.status === 404) return "none";
-    if (!r.ok) throw new Error(`GET /repos/${ownerOf(repo)}/${repo}: HTTP ${r.status}`);
+    if (!r.ok) throw new Error(`GET /repos/${slugOf(repo)}: HTTP ${r.status}`);
     return permissionOf(((await r.json()) as { permissions?: Record<string, boolean> }).permissions);
   }
   // One listing of the user's repos (owned, collaborator, organization member) instead of a request per repo. A repo the whole
@@ -155,7 +155,7 @@ export class GitHubProvider implements Provider {
   // as is every repo past REPO_PAGES_MAX pages; a repo whose own read fails is left out.
   async permissions(access: string, repos: readonly string[], readAlone: ReadonlySet<string>): Promise<Map<string, Permission> | "unauthorized"> {
     const want = new Map<string, string>();
-    for (const r of repos) { const o = knownOwner(r); if (o) want.set(`${o}/${r}`.toLowerCase(), r); }
+    for (const r of repos) { const slug = knownSlug(r); if (slug) want.set(slug.toLowerCase(), r); }
     const out = new Map<string, Permission>();
     let path: string | null = "/user/repos?per_page=100&affiliation=owner,collaborator,organization_member";
     let pages = 0;

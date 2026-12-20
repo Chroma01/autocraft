@@ -21,7 +21,7 @@ import type {
   User,
   WhitelistRule,
 } from "../types";
-import { AUTHORS, MOCK_REPO_OWNERS, NOW, REPO_OPEN, REPOS, rng } from "./fixtures";
+import { AUTHORS, MOCK_HOME, MOCK_REPO_OWNERS, NOW, REPO_OPEN, REPOS, rng } from "./fixtures";
 import { clearSwitchesMock, mainFixingMock, repoOnMock, switchesMock } from "./repoSwitchMock";
 
 const H = 3600_000;
@@ -109,7 +109,7 @@ export const MAINTAINER_WRITES = new Set(["designcraft", "craft-libs"]);
 /** Whether the mock user may run the repo: an operator, or a maintainer with write access. */
 export const mayRunMock = (me: { role: string }, repo: string): boolean => me.role === "operator" || (me.role === "maintainer" && MAINTAINER_WRITES.has(repo));
 
-const OFF = { review: false, fix: false, merge: false, mainfix: false };
+const OFF = { enabled: false, train: false, review: false, fix: false, merge: false, mainfix: false };
 
 function buildRepos(role: string): TrackedRepo[] {
   const r = rng(77);
@@ -117,12 +117,12 @@ function buildRepos(role: string): TrackedRepo[] {
     const prs = Math.round(open * (0.3 + r() * 0.2));
     const toAdd = Math.round(prs * (0.4 + r() * 0.3));
     const labels = { toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
-    return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), switches: switchesMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
+    return { name, owner: MOCK_REPO_OWNERS[name] ?? MOCK_HOME, tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), switches: switchesMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
       mainFixing: mainFixingMock(name),
       buildFeatures: [{ feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
         { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
   });
-  const rest = UNTRACKED.map((name) => ({ name, owner: "storytold", tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [] }));
+  const rest = UNTRACKED.map((name) => ({ name, owner: MOCK_HOME, tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [] }));
   return [...tracked, ...rest];
 }
 
@@ -197,13 +197,13 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   const repos = buildRepos(me.role);
   const access = structuredClone(ACCESS);
   const setupLinks: GithubSetupLink[] = [
-    { id: "l1", org: "storytold", createdBy: me.login, createdAt: new Date(NOW - 2 * H).toISOString(), expiresAt: new Date(NOW + 7 * D - 2 * H).toISOString() },
+    { id: "l1", org: MOCK_HOME, createdBy: me.login, createdAt: new Date(NOW - 2 * H).toISOString(), expiresAt: new Date(NOW + 7 * D - 2 * H).toISOString() },
     { id: "l2", org: "glasswing", createdBy: me.login, createdAt: new Date(NOW - 3 * D).toISOString(), expiresAt: new Date(NOW + 4 * D).toISOString() },
   ];
-  /** The allowed owners: glasswing, storytold and harborlight (not installed yet); the app's installation on lumenworks is not allowed. */
+  /** The allowed owners: glasswing, the home org and harborlight (not installed yet); the app's installation on lumenworks is not allowed. */
   const appOwners: { login: string; addedBy: string; addedAt: string }[] = [
     { login: "glasswing", addedBy: me.login, addedAt: new Date(NOW - 5 * D).toISOString() },
-    { login: "storytold", addedBy: me.login, addedAt: new Date(NOW - 5 * D).toISOString() },
+    { login: MOCK_HOME, addedBy: me.login, addedAt: new Date(NOW - 5 * D).toISOString() },
     { login: "harborlight", addedBy: me.login, addedAt: new Date(NOW - 1 * D).toISOString() },
   ];
   /** The app's owner and owners of tracked repos, which stay allowed. */
@@ -213,7 +213,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     return r ? `${r.owner} owns the tracked repo ${r.name}` : null;
   };
   const isAllowed = (login: string) => appOwners.some((o) => o.login.toLowerCase() === login.toLowerCase());
-  /** The mock app: registered unless removed (?unregistered shows the registration form), installed on storytold for two repos. */
+  /** The mock app: registered unless removed (?unregistered shows the registration form), installed on the home org for two repos. */
   const appStatus = (): GithubAppStatus => {
     const registered = !appRemoved && (typeof location === "undefined" || !location.search.includes("unregistered"));
     return {
@@ -222,7 +222,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       links: [...setupLinks],
       installations: registered ? [
         { id: 101, owner: "glasswing", type: "Organization" as const, selection: "selected" as const, repos: ["glasswing/photocraft", "glasswing/designcraft", "glasswing/filmcraft"], createdAt: new Date(NOW - 40 * D).toISOString() },
-        { id: 102, owner: "storytold", type: "Organization" as const, selection: "selected" as const, repos: ["storytold/filmcraft", "storytold/designcraft"], createdAt: new Date(NOW - 30 * D).toISOString() },
+        { id: 102, owner: MOCK_HOME, type: "Organization" as const, selection: "selected" as const, repos: [`${MOCK_HOME}/filmcraft`, `${MOCK_HOME}/designcraft`], createdAt: new Date(NOW - 30 * D).toISOString() },
         { id: 103, owner: "lumenworks", type: "Organization" as const, selection: "all" as const, repos: ["lumenworks/inkwell", "lumenworks/lantern"], createdAt: new Date(NOW - 2 * H).toISOString() },
       ].map((i) => ({ ...i, allowed: isAllowed(i.owner), protected: keptWhy(i.owner) !== null })) : [],
       allowedOwners: appOwners.map((o) => ({ ...o, kept: keptWhy(o.login) })),
@@ -345,7 +345,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       },
       async track(name) {
         requireOperator("manage tracked repos");
-        const [owner, bare] = name.includes("/") ? name.split("/") as [string, string] : ["storytold", name];
+        const [owner, bare] = name.includes("/") ? name.split("/") as [string, string] : [MOCK_HOME, name];
         if (!/^[A-Za-z0-9._-]{1,100}$/.test(bare)) throw new Error("Not a repo name.");
         let r = repos.find((x) => x.name === bare);
         if (r?.tracked) throw new Error(`${name} is already tracked`);
@@ -358,10 +358,11 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         changed();
         return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
       },
-      async untrack(name) {
+      async untrack(written) {
         requireOperator("manage tracked repos");
-        const r = repos.find((x) => x.name === name);
-        if (!r?.tracked) throw new Error(`${name} is not tracked`);
+        const [owner, name] = written.includes("/") ? written.split("/") as [string, string] : [MOCK_HOME, written];
+        const r = repos.find((x) => x.name === name && (x.owner ?? owner) === owner);
+        if (!r?.tracked) throw new Error(`${written} is not tracked`);
         r.tracked = false;
         r.labels = null;
         r.mainFixing = null;

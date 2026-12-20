@@ -4,7 +4,7 @@ import { queueWhy, type QueueWhy } from "./sched/build-queue-why.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/step-title.ts";
 import { itemPath } from "../web/src/lib/links.ts";
-import { knownOwner } from "./owners.ts";
+import { knownSlug } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
@@ -427,7 +427,7 @@ function pollBehind(nowMs: number, f: HealthFacts): Check | null {
 }
 
 /** `owner/name` for a check's text; a repo without a known owner still gets its check, never a throw that fails every check. */
-const shownSlug = (repo: string): string => `${knownOwner(repo) ?? "(owner unknown)"}/${repo}`;
+const shownSlug = (repo: string): string => knownSlug(repo) ?? `(owner unknown)/${repo}`;
 
 async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const errors = f.repoErrors;
@@ -850,11 +850,11 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
     for (const n of names) e.checks.add(n);
   }
   const out: Check[] = [...byRepo].map(([repo, e]) => ({
-    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/landing-queue",
-    text: `The landing queue in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
-    brief: "A landing queue waits for a required check",
+    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/merge-train",
+    text: `The merge train in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
+    brief: "A merge train waits for a required check",
   }) satisfies Check);
-  return out.length ? out : [ok("train-checks", "/landing-queue", { group: "steps" })];
+  return out.length ? out : [ok("train-checks", "/merge-train", { group: "steps" })];
 }
 
 /**

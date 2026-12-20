@@ -14,7 +14,7 @@ import { queueStatusEffects } from "../prstatus/write.ts";
 import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { handLate } from "../task/kinds/implement.ts";
-import { harnessTask, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
+import { GIVEN_BACK, harnessTask, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
@@ -28,7 +28,7 @@ import { workspaceSlotsOf } from "../build/envs.ts";
 import { queuedHold } from "../item/next.ts";
 import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
-import { StoppedError } from "../agents/call.ts";
+import { RepoDisabledError, StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
 import { countReviewStart, reviewChannelMarks } from "../data/discord/index.ts";
 import { restrictedStarter } from "../remote/restricted.ts";
@@ -36,7 +36,8 @@ import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunC
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
-import { emitAutoEligible } from "../item/auto-rule.ts";
+import { emitAutoEligible, type IdleCache } from "../item/auto-rule.ts";
+import { emitAutoReview } from "../item/auto-review.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRow, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
@@ -670,13 +671,17 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try. A stop because the task no longer runs
     // (TaskStoppedError: it was cancelled) is a cancelled end, no try and no layer's failure; any other stop of the job (the
-    // pipeline switched off) is a runner-layer infra end, and the task is tried again.
+    // pipeline switched off) is a runner-layer infra end, and the task is tried again. A stop because AutoCraft was switched off for
+    // the repo (RepoDisabledError) gives the task back with no infra failure counted: it waits on the repo's switch (queuedHold)
+    // and runs at once when it is on again.
     const message = e instanceof Error ? e.message : String(e);
     end = e instanceof HarnessFault
       ? { end: "fault", error: `AutoCraft's own fault: ${message}` }
-      : e instanceof TaskStoppedError
-        ? { end: "cancelled", error: `the job was stopped: ${message}` }
-        : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
+      : e instanceof RepoDisabledError
+        ? { end: "infra", layer: "runner", error: `${GIVEN_BACK} ${message}` }
+        : e instanceof TaskStoppedError
+          ? { end: "cancelled", error: `the job was stopped: ${message}` }
+          : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
   } finally {
     executing.delete(run.id);
   }
@@ -1210,7 +1215,11 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   const left = r.resumeAfter ? `stopped after ${itemId(r.resumeAfter)} at its time slice; the rest go in the next sweep` : null;
   if (left) log(`sweep: ${left}`);
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
-  const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
+  // The automatic review of PRs that became ready and are not decided yet (a runner opted in, a classification or a permission read
+  // since), after the rule, from the same read of the idle PRs.
+  const idle: IdleCache = new Map();
+  const eligible = await emitAutoEligible(db, now, { idle }).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
+  await emitAutoReview(db, now, { idle }).catch((e) => (log(`automatic review: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));

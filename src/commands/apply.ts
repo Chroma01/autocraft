@@ -7,7 +7,7 @@ import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
 import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import { ownedBy } from "../owners.ts";
+import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
@@ -235,16 +235,18 @@ export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? [])
 export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
   (f?.links?.waitsOn ?? []).flatMap((l) => (l.hold && (l.state === "open" || l.state === "closed") ? [{ item: l.item, source: l.source === "after" ? "after" as const : "body" as const }] : []));
 
-/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
+/** The pins among `pins` a target `[owner/]<repo>@<commit>` names (parsePinRef; writtenRepo's rules for the repo). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
   const m = parsePinRef(target);
-  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && (m.owner === null || ownedBy(p.upstream, m.owner)) && p.commit.startsWith(m.commit)) : [];
+  const repo = m && writtenRepo(m.owner, m.name);
+  return m && repo ? pins.filter((p) => p.upstream === repo && p.commit.startsWith(m.commit)) : [];
 }
 
-/** The links among `linked` to the pull request a target as written names. */
+/** The links among `linked` to the pull request a target as written names (writtenRepo's rules for the repo). */
 function linkedNamed(linked: readonly Linked[], target: string): Linked[] {
   const ref = parsePrRef(target);
-  return ref ? linked.filter((l) => l.item.repo.toLowerCase() === ref.name.toLowerCase() && l.item.number === ref.number) : [];
+  const repo = ref && writtenRepo(ref.owner, ref.name);
+  return ref && repo ? linked.filter((l) => l.item.repo === repo && l.item.number === ref.number) : [];
 }
 
 /** An autorepin target's upstream in a tracked repo and its `via` branch, for the task's trigger; none for `off` or another repo. */

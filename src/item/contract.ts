@@ -5,7 +5,7 @@ import type { Command, ReadRecord } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
-import type { QueueWait } from "../merge/train/types.ts";
+import type { EjectSource, QueueWait } from "../merge/train/types.ts";
 
 /** What the merge train tells the item core (src/merge/train/events.ts). */
 export type MergeEvent = TrainEvent;
@@ -316,7 +316,7 @@ export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "c
 /** `until` only for a limit, and always there (design I7): a switch or breaker pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "disabled"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
@@ -694,7 +694,7 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
 /**
  * The last landing the mechanics refused (MergeEvent `refused`), or the train's finding that the head does not merge onto a car's
  * base (`needs-resolution`), as next() reads it (design 3.6). `retryAt`: the landing is tried again then, whatever else happens.
- * `main`: a refusal for CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `conflict`: the head,
+ * `main`: the default branch head the landing was refused at; the refusal stops counting once a poll after it reads another head. `conflict`: the head,
  * or its conflict resolution `commit` (`Landing.resolution`; null for none), does not merge onto `conflict.main`, so the core makes
  * a resolution onto it. `batch`: the car whose landing was refused. `carFix`: car `batch` failed with no culprit in its log
  * (`needs-car-fix`), and the core starts its triage on the car's `tip`, whose clear fix is kept for the head onto `base`. `repin`: the
@@ -837,9 +837,26 @@ export type ItemRow = {
    * Absent or null: none.
    */
   answers?: KeptAnswer[] | null;
+  /**
+   * The repo's automatic review of the PR was decided (src/item/auto-review.ts), once per PR: set by the reducer when an `auto-review`
+   * event took the PR up or skipped it for its author, or a person's command or withdraw on the PR spent it; a reopen clears it, so a
+   * reopened PR may be reviewed once more when ready. Absent or null: not decided.
+   */
+  autoReview?: AutoReviewMark | null;
+  /**
+   * When a sync last saw the PR marked ready for review (ItemEvent `draft-changed` to ready), which the automatic review reads with
+   * GitHub's creation time (src/item/auto-review.ts). Absent or null: never seen marked ready.
+   */
+  readyAt?: string | null;
   version: number;
   updatedAt: string;
 };
+
+/**
+ * The automatic review's decision on a PR (ItemRow.autoReview): when, and whether it took the PR up or skipped it for its author; `by`:
+ * the person whose command or withdraw spent it instead.
+ */
+export type AutoReviewMark = { at: string; taken: boolean; by?: string };
 
 /** A person's answer in their own words (ItemRow.answers): who gave it, when, to which question, and the words as they wrote them. */
 export type KeptAnswer = { login: string; at: string; questionId: number | null; words: string };
@@ -986,10 +1003,13 @@ export type PodFacts = {
   readyAt?: string;
 };
 
-/** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
+/**
+ * A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). `disabled`:
+ * the repo's AutoCraft Enabled switch is off (ref `switch:<repo>`), which no person's request passes.
+ */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker" | "disabled"; step?: string; until?: never };
 
 /**
  * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether
@@ -1234,9 +1254,11 @@ export type MergeFacts = {
    * ejection, or once the train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. A later
    * ejection at the same head shows again, whatever was set aside before it. `onMain`: once a CI fix of
    * the car ended at this head and the default branch moved past the car's base, that branch's head, which the next CI fix merges
-   * the PR with in place of the base (TaskTrigger.onMain); null before then.
+   * the PR with in place of the base (TaskTrigger.onMain); null before then. `source`: what named the PR (merge_ejections.source);
+   * `held`: the car rebuilt without it ran green with its failure gone (outcome `held`). A triage ejection or a held one is not
+   * set aside by a CI fix that finds nothing of the PR's: the failure was reproduced with the PR, or left with it.
    */
-  ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[]; onMain: string | null } | null;
+  ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[]; onMain: string | null; source: EjectSource; held: boolean } | null;
   /**
    * The car the PR is in asked for its triage on this PR at its head (MergeRefused `carFix`): its log traced the failure to no PR.
    * Null once a ci-fix of that car was started (it runs, or ended), or the PR left the car.
@@ -1638,6 +1660,12 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | ProposalEvent
   | WithdrawEvent
   | { kind: "auto-eligible" }
+  /**
+   * The repo's automatic review of a PR nobody started (src/item/auto-review.ts): taken up as goal review by the automatic rule's actor,
+   * or `skipped` for its author, which the item's history shows; either sets ItemRow.autoReview, so it is decided once. A take no
+   * runner can start now changes nothing and keeps no key: it is sent again.
+   */
+  | { kind: "auto-review"; skipped?: "author" }
   /**
    * The dependency links of `from` (this item, or one linked to it) changed, or `from` started, stopped or parked work that
    * waits on its links: what the item waits on, what waits on it and a cycle through it are read again.

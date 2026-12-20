@@ -26,7 +26,7 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { commitIdentity } from "../github/identity.ts";
 import { pipelineAccount } from "../github/pipeline-account.ts";
 import { workspaceDiff } from "./diff.ts";
-import { ownerOf } from "../owners.ts";
+import { slugOf } from "../owners.ts";
 import type { GateInput, ItemSession, KindModule, SessionInput } from "./contract.ts";
 import { cloneUpstreams, type UpstreamClones } from "./upstreams.ts";
 import { PARK_RECHECK_MS, parkPoint, wakeKey } from "../runner/park.ts";
@@ -462,7 +462,7 @@ export async function hasChange(repo: string, commit: string): Promise<boolean> 
 async function commitOf(g: Git, repo: string, base: string, diff: string, message: string, who: { name: string; email: string }): Promise<{ commit: string } | { unusable: string }> {
   if ((await g.git(["cat-file", "-e", `${base}^{commit}`])).code !== 0) {
     try {
-      await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${base}:refs/item-session/base`]);
+      await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${slugOf(repo)}.git`, `+${base}:refs/item-session/base`]);
     } catch (e) {
       throw new InfraError("github", (e as Error).message);
     }

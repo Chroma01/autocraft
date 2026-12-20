@@ -1634,6 +1634,8 @@ export interface ItemState {
   merge_paused: string | null;
   review_asked_at: string | null;
   answers: string | null;
+  auto_review: string | null;
+  ready_at: string | null;
 }
 
 export interface ItemStatus {
@@ -2951,6 +2953,8 @@ export interface Repos {
   open_issues: number | null;
   synced_at: string | null;
   high_water: string | null;
+  github_id: number | null;
+  gh_name: string | null;
   reconciled_at: string | null;
 }
 
@@ -3421,6 +3425,9 @@ export interface TrackedRepos {
   merge_on: Generated<number>;
   merge_by: string | null;
   merge_at: string | null;
+  enabled: Generated<number>;
+  enabled_by: string | null;
+  enabled_at: string | null;
 }
 
 export interface TranscriptWaits {
@@ -4324,7 +4331,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "review_asked_at", "answers"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "review_asked_at", "answers", "auto_review", "ready_at"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -4421,7 +4428,7 @@ export const COLUMNS = {
   repo_trusted_users: ["repo", "github_id", "login", "added_by", "added_at"],
   reporter_states: ["state_hash", "reporter", "expires_at", "verifier"],
   reporter_tokens: ["reporter", "github_id", "login", "token_enc", "version", "updated_at", "status"],
-  repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "reconciled_at"],
+  repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "github_id", "gh_name", "reconciled_at"],
   resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
   resource_estimates: ["resource", "repo", "kind", "stage", "n", "p50", "p90", "cpu_millicores", "memory_bytes", "computed_at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
@@ -4455,7 +4462,7 @@ export const COLUMNS = {
   task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "restricted", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "steer_record", "job_ends", "requested_workspace_id", "merged_default", "no_log_checks", "turn_state"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at", "restricted"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
-  tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at"],
+  tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at", "enabled", "enabled_by", "enabled_at"],
   transcript_waits: ["secret_hash", "run_id", "call_id", "attempt", "outcome", "root", "until_ms"],
   user_settings: ["login", "key", "value", "updated_at"],
   user_token_revocations: ["id", "login", "token_enc", "queued_at", "kind", "aad", "attempts"],

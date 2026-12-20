@@ -99,8 +99,8 @@ export function listedPartText(text: string, o: { upstream?: string; named: bool
 }
 
 /** The source PR as named in an upstream filing. A same-repo filing uses the bare number instead. */
-export const upstreamSource = (repo: string, number: number, owner: string | null): string =>
-  owner ? `${owner}/${repo}#${number}` : `pull request ${number} of ${repo}`;
+export const upstreamSource = (repo: string, number: number, slug: string | null): string =>
+  slug ? `${slug}#${number}` : `pull request ${number} of ${repo}`;
 
 /** Words that change no finding's meaning; negations stay. */
 const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);

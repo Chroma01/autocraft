@@ -222,7 +222,7 @@ export async function putLimit(db: Db, req: Req) {
 /** An operator, or a maintainer with write permission on its repo, clears a repo's merge breaker. */
 export async function resumeTrip(db: Db, req: Req) {
   const repo = mergeBreakerRepo(req.params.stage);
-  if (repo !== null && !(await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo, resumes a merge breaker");
+  if (repo !== null && !(await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo, switches its merge train on");
   try {
     await resumeStage(db, req.params.stage, req.user.login);
   } catch (e) {

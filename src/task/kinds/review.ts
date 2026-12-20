@@ -4,7 +4,7 @@
 // review's non-blocking ones in files the PR changes are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, STOP_CLASSES, type StopClass, type Suggestion, type PrReview, type Task, type TaskResult, type ChangeType } from "../contract.ts";
+import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, STOP_CLASSES, type StopClass, type Suggestion, type PrReview, type Task, type TaskResult, type ChangeType, type ItemStanding } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
@@ -469,12 +469,15 @@ type Layout = { body: string; comments: PrReview["comments"] };
  * investigation, the root cause; the findings, blocking first and then by severity, each under a heading line
  * (`**<n>. <severity> · <class>** <title>`) with its place, explanation, fix and suggested change; what the reviewer checked,
  * folded; the reviewed head; and the recommendation, always last. With `hunks` (a pull request's diff), a finding a hunk holds
- * becomes an inline comment on its line and the body keeps its heading and a pointer to it. Model text is cleaned (cleanBlock),
- * and a suggested change the cleaning would change (a mention in its code) is left out, as the change applied would differ. The body's
- * parts around the folded block, the folded text and each inline comment are cleaned once more as a whole, so no text of one
- * field reaches into the next: the recommendation stays the last line and the folded block stays closed.
+ * becomes an inline comment on its line and the body keeps its heading and a pointer to it; any other finding stays in the body,
+ * as a review's comments take only lines of the diff. A finding in the body shows its heading and place; its explanation, fix and
+ * suggested change are folded under them, except a blocking finding's, which show, so why the PR is held reads without a click.
+ * Without `hunks` (the review as one comment) every finding is in the body, folded the same way. Model text is cleaned (cleanBlock),
+ * and a suggested change the cleaning would change (a mention in its code) is left out, as the change applied would differ. Each
+ * run of the body's shown text between folded blocks, each folded text and each inline comment are cleaned once more as a whole,
+ * so no text of one field reaches into the next: the recommendation stays the last line and every folded block stays closed.
  */
-function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
+function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemStanding | null): Layout {
   const scope = scopeOf(task);
   const owner = knownOwner(task.item.repo) ?? undefined;
   const clean = (s: string, max?: number): string => cleanLine(stripLinks(s.replace(/\s+/g, " "), owner), max);
@@ -484,7 +487,8 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
     : r.steeredTo ? t("Reviewed at {head}, with the commits pushed up to {to}.", { head: short(task.headAtStart), to: short(r.steeredTo) })
     : t("Reviewed at {head}.", { head: short(task.headAtStart) });
   const comments: Layout["comments"] = [];
-  const entry = (f: Finding): string => {
+  // A finding as the body shows it, and the text folded under it (whole), if any.
+  const entry = (f: Finding): { shown: string; folded: string } => {
     const kind = f.class ? classWord(f.class) : f.stop ? stopWord(f.stop) : "";
     const heading = `**${f.n !== undefined ? `${f.n}. ` : ""}${severityWord(f)}${kind ? ` · ${kind}` : ""}** ${clean(f.title)}`;
     const file = f.file?.replace(/`/g, "");
@@ -502,9 +506,10 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
     ];
     if (anchor && file) {
       comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: whole([heading, ...text(true)]) });
-      return `${heading}\n${t("See the comment on {where}.", { where })}`;
+      return { shown: `${heading}\n${t("See the comment on {where}.", { where })}`, folded: "" };
     }
-    return [where ? `${heading}\n${where}` : heading, ...text(false)].filter(Boolean).join("\n\n");
+    const shown = where ? `${heading}\n${where}` : heading;
+    return f.blocking ? { shown: [shown, ...text(false)].filter(Boolean).join("\n\n"), folded: "" } : { shown, folded: whole(text(false)) };
   };
   const findings = (r.findings ?? []).map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f }) => entry(f));
   // An investigation names where the bug goes wrong, and the test that shows it.
@@ -514,16 +519,38 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null): Layout {
     inv.rootCause.locations.map((l) => `- \`${l.file.replace(/`/g, "")}:${l.line}\`${l.evidence ? `: ${clean(l.evidence)}` : ""}`).join("\n"),
     inv.test ? t("Failing test: {path}", { path: `\`${inv.test.path.replace(/`/g, "")}\`` }) : "",
   ] : [];
+  // Folded text is cleaned as a whole before it is wrapped, so the wrapping tags are the post's own and its text cannot close them.
+  const fold = (summary: string, text: string): string => text ? `<details><summary>${summary}</summary>\n\n${text}\n\n</details>` : "";
+  // Each run of shown text between folded blocks is cleaned as a whole.
+  const parts: string[] = [];
+  let run: string[] = [restrictedLabel(task), verdictLine(scope, task, r), block(r.summary), ...cause];
+  for (const e of findings) {
+    run.push(e.shown);
+    if (!e.folded) continue;
+    parts.push(whole(run), fold(t("Details"), e.folded));
+    run = [];
+  }
   const checked = r.checked ? block(r.checked) : "";
-  const folded = checked ? `<details><summary>${t("What was checked")}</summary>\n\n${whole([checked])}\n\n</details>` : "";
-  // A body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply), fenced blocks closed and reopened.
-  const body = [whole([restrictedLabel(task), verdictLine(scope, task, r), block(r.summary), ...cause, ...findings]), folded, whole([foot, closingLine(scope, r, clean)])].filter(Boolean).join("\n\n");
+  // A body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply, commentPieces), fenced and
+  // folded blocks closed and reopened.
+  const body = [...parts, whole(run), fold(t("What was checked"), checked && whole([checked])), whole([foot]), laterPushes(task, standing), whole([closingLine(scope, r, clean)])].filter(Boolean).join("\n\n");
   return { body, comments };
 }
 
+/**
+ * The note on the repo's automatic review (ItemStanding.autoReview), its full review of a PR: it is the only one, and later pushes
+ * are reviewed when someone allowed to asks. It goes before the closing line, never after it. Our own text, outside the model text's cleaning, which would take the mention's `@`; the
+ * name is a valid GitHub login (src/github/slugs.ts), in a code span, which notifies nobody. Empty for any other review.
+ */
+function laterPushes(task: Task, standing: ItemStanding | null | undefined): string {
+  const mention = standing?.autoReview?.mention;
+  if (!mention || scopeOf(task) !== "full" || task.requestedBy !== null) return "";
+  return t("Later pushes are reviewed when someone with permission comments `@{mention} review`.", { mention });
+}
+
 /** The review as one comment, every finding in its body (layout). */
-export function reviewPost(task: Task, r: TaskResult): string {
-  return layout(task, r, null).body;
+export function reviewPost(task: Task, r: TaskResult, standing?: ItemStanding | null): string {
+  return layout(task, r, null, standing).body;
 }
 
 /**
@@ -532,17 +559,17 @@ export function reviewPost(task: Task, r: TaskResult): string {
  * the reviewed head by the time it posts; a review without a head or diff; and one steered to commits pushed after its head (its
  * lines may be of a later commit than its diff).
  */
-export function reviewOnPr(task: Task, r: TaskResult, diff: string | null | undefined): PrReview | undefined {
+export function reviewOnPr(task: Task, r: TaskResult, diff: string | null | undefined, standing?: ItemStanding | null): PrReview | undefined {
   const scope = scopeOf(task);
   if (scope === "issue" || scope === "investigate" || scope === "post-merge" || scope === "fix-check" || !task.headAtStart || r.steeredTo || diff == null) return undefined;
-  const { body, comments } = layout(task, r, hunksOf(diff));
+  const { body, comments } = layout(task, r, hunksOf(diff), standing);
   return { head: task.headAtStart, body, comments };
 }
 
 /** Sets the review's posted text on its result: the comment, and on a pull request its review form. */
 function withPost(task: Task, result: TaskResult, input?: SessionInput): void {
-  result.reply = reviewPost(task, result);
-  const pr = reviewOnPr(task, result, input?.diff);
+  result.reply = reviewPost(task, result, input?.standing);
+  const pr = reviewOnPr(task, result, input?.diff, input?.standing);
   if (pr) result.prReview = pr;
 }
 

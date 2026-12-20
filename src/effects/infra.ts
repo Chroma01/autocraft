@@ -140,8 +140,8 @@ const probes = new Map<InfraLayer, LayerProbe>([
     return await api.canI(ns, "create", "pods");
   }],
   ["github", async (db) => {
-    const [{ loadTrackedRepos }, { coreRate }] = await Promise.all([import("../data/control/index.ts"), import("../task/review/diff.ts")]);
-    const owner = [...(await loadTrackedRepos(db)).keys()].find((r) => r.includes("/"))?.split("/")[0];
+    const [{ loadTrackedRepos }, { coreRate }, { knownOwner }] = await Promise.all([import("../data/control/index.ts"), import("../task/review/diff.ts"), import("../owners.ts")]);
+    const owner = [...(await loadTrackedRepos(db)).keys()].map(knownOwner).find((o) => o !== null);
     return owner === undefined || (await coreRate(owner)) !== null;
   }],
   ["workspace", workspaceExecs],

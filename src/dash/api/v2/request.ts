@@ -9,6 +9,7 @@ import { mentionNames } from "../../../github/slugs.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
+import { repoKeyOf } from "../item-ref.ts";
 import type { Db } from "../../../db/index.ts";
 import { itemResponse } from "./item.ts";
 import type { RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
@@ -33,9 +34,10 @@ export function itemCount(json: unknown): number {
   return Array.isArray(raw) && raw.length >= 1 && raw.length <= ITEMS_MAX ? raw.length : 1;
 }
 
-function itemOf(v: unknown): ItemKey {
+/** A body item: `repo` written as `owner/name`, or bare for the home owner's, resolved to its key as every route's repo is (repoKeyOf). */
+async function itemOf(v: unknown): Promise<ItemKey> {
   const o = obj(v);
-  if (typeof o.repo === "string" && o.repo && Number.isInteger(o.number) && (o.number as number) > 0) return { repo: o.repo, number: o.number as number };
+  if (typeof o.repo === "string" && o.repo && Number.isInteger(o.number) && (o.number as number) > 0) return { repo: await repoKeyOf(o.repo), number: o.number as number };
   throw new HttpError(400, "each item is { repo, number }");
 }
 
@@ -48,7 +50,7 @@ async function requestOf(db: Db, req: Req): Promise<Request> {
   const raw = body.items ?? [];
   if (!Array.isArray(raw)) throw new HttpError(400, "items is a list");
   if (raw.length > ITEMS_MAX) throw new HttpError(400, `at most ${ITEMS_MAX} items`);
-  const items = raw.map(itemOf);
+  const items = await Promise.all(raw.map(itemOf));
   for (const repo of new Set(items.map((i) => i.repo))) await needVisible(db, req, repo);
   const head = typeof body.head === "string" && /^[0-9a-f]{7,64}$/i.test(body.head) ? body.head : undefined;
   const questionId = Number.isInteger(body.questionId) ? (body.questionId as number) : undefined;

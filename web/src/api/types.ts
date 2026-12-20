@@ -5,6 +5,14 @@ import type { UserSettings, UserSettingsReply } from "../../../src/remote/protoc
 import type { DiffLine } from "../../../src/prompts/diff.ts";
 export type RepoName = string;
 
+/** GET /api/repos/owners: by repo key, each visible repo's owner and its `owner/name` on GitHub, for repos with a known owner. */
+export interface RepoNames {
+  owners: Record<RepoName, string>;
+  slugs: Record<RepoName, string>;
+  /** The home owner, whose repos a bare name means; null when none is set. */
+  home: string | null;
+}
+
 export interface ItemRef {
   repo: RepoName;
   number: number;
@@ -232,17 +240,20 @@ export interface RepoLabels {
   conflicts: number;
 }
 
-/** A repo's automatic-work switches. Review: triage of new issues and review of pull requests nobody started; off, AutoCraft does
+/** A repo's switches. AutoCraft Enabled (`enabled`): off, AutoCraft starts and writes nothing in the repo. Merge train (`train`): off,
+ * nothing lands in the repo and merge commands are refused; it is the repo's merge break. Review: triage of new issues and review of pull requests nobody started; off, AutoCraft does
  * nothing on its own in the repo. Fix: pushes fix-ups, CI fixes and conflict updates on items it works on its own. Merge: takes
  * eligible pull requests to the merge queue without a merge command. Fix and Merge are off while Review is off. Fix red main
  * (`mainfix`) works on a red default branch and is independent of the others. */
-export type SwitchName = "review" | "fix" | "merge" | "mainfix";
+export type SwitchName = "enabled" | "train" | "review" | "fix" | "merge" | "mainfix";
 
 export interface SwitchState {
   on: boolean;
   /** who last flipped it; null when nobody has */
   by: string | null;
   at: string | null;
+  /** why it is off, when that was given (a merge break's reason) */
+  note?: string;
 }
 
 /** A repo's switches (GET /api/repos/:repo/switch; POST with `{ switch, on }` answers the same). */
@@ -1605,7 +1616,7 @@ export type WorkspaceCallOutput = { output: string | null; chars: number };
  * repos with GitHub write; viewers: none). Viewers get `waiting` (every waiting item) and `running`; others get `mine` (items
  * they started, approved or stopped). `runner` is null for viewers and when model calls run on the server's own accounts.
  */
-/** One tracked repo on the Repos page: its counts, its switches, and the breakers that paused a step. */
+/** One tracked repo on the Repos page: its counts and its switches. */
 export interface MaintainRepo {
   name: RepoName;
   /** The repo's Review switch (RepoSwitch). */
@@ -1614,8 +1625,6 @@ export interface MaintainRepo {
   switches: Record<SwitchName, boolean>;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
-  /** The repo's paused merge breaker, if any: its reason, and whether the reader may resume it (operators, maintainers with write access). */
-  trips: { key: string; text: string; canResume: boolean }[];
   open: number;
   started: number;
   waiting: number;

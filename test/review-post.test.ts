@@ -67,3 +67,28 @@ test("a suggested change longer than ten lines is not posted, and its finding st
     assert.doesNotMatch(body, /step_0|suggest/i, "no suggested change and no remark about one");
   }
 });
+
+test("in the body a non-blocking finding's text is folded under its heading and place, a blocking finding's shows", () => {
+  loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  const report = {
+    outcome: "replied", summary: "Adds b.",
+    findings: [
+      { title: "b leaks a handle", detail: "The handle is never closed.", class: "regression", why: "It leaks.", file: "src/io.rs", line: 9 },
+      { title: "c is slow", detail: "It walks the list twice.\n</details>\n\nStill folded.", fix: "Walk it once.", severity: "low", file: "src/other.rs", line: 50 },
+    ],
+    recommendation: { text: "Fix 1, then merge.", commands: "fix 1, then merge" },
+  } as unknown as SessionReport;
+  const end = reviewKind.end(task, report, input);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const pr = end.result.prReview;
+  assert.ok(pr && pr.comments.length === 0, "neither finding is on a line of the diff");
+  for (const [where, body] of [["comment", end.result.reply ?? ""], ["review", pr.body]] as const) {
+    const blocking = body.slice(body.indexOf("b leaks a handle"), body.indexOf("c is slow"));
+    assert.match(blocking, /`src\/io\.rs:9`\n\nThe handle is never closed\./, `${where}: a blocking finding's text shows`);
+    assert.doesNotMatch(blocking, /<details>/, `${where}: a blocking finding is not folded`);
+    const folded = /\*\* c is slow\n`src\/other\.rs:50`\n\n<details><summary>Details<\/summary>\n\n([^]*?)\n\n<\/details>/.exec(body)?.[1];
+    assert.ok(folded, `${where}: a low finding's heading and place show, its text folded under them`);
+    assert.match(folded, /It walks the list twice\.[^]*Still folded\.[^]*Walk it once\./, `${where}: the model's text cannot close the fold early`);
+    assert.equal(body.match(/<details>/g)?.length, body.match(/<\/details>/g)?.length, `${where}: every folded block is closed`);
+  }
+});

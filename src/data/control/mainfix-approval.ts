@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import type { SwitchedOn } from "./types.ts";
+import { shownRepo } from "../../owners.ts";
 
 export const MAINFIX_APPROVAL_STEP = "mainfix";
 
@@ -26,7 +27,7 @@ export async function loadMainFixApprovals(db: Db, repos: readonly string[] | "a
 export async function setMainFixApproval(db: Db, by: string, repo: string, approved: boolean): Promise<boolean> {
   const q = queryDb(db);
   return await db.write(async () => {
-    if (!await q.get(q.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo))) throw new Error(`${repo} is not tracked`);
+    if (!await q.get(q.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo))) throw new Error(`${shownRepo(repo)} is not tracked`);
     const at = new Date().toISOString();
     const changed = approved
       ? await q.all(q.k.insertInto("main.repo_step_approvals").values({ repo, step: MAINFIX_APPROVAL_STEP, by, at })

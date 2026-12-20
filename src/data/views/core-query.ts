@@ -8,7 +8,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemOfValue, KINDS, updatedRange, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
-import { ownedBy } from "../../owners.ts";
+import { keyOfWritten, writtenRepo } from "../../owners.ts";
 import { heldExpr } from "../intake/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
 import { hasSecurityVerdict, isDuplicateClose } from "../triage/fragments.ts";
@@ -173,7 +173,8 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
     case "priority": return e("x.priority", "in", vs);
     case "size": return e("x.size", "in", vs);
     case "kind": return e("x.classified", "in", vs.map((v) => KINDS[v]!));
-    case "repo": return kx.inList(db, "x.repo", vs);
+    // `owner/name`, or a bare name of the home owner's repo (keyOfWritten): another owner's repo of that name matches nothing.
+    case "repo": return kx.inList(db, "x.repo", vs.map(keyOfWritten));
     case "author": return any(vs.map((v) => kx.ciEq(db, "x.author", eb.val(v))));
     case "area": {
       const named = vs.filter((v) => v !== "none");
@@ -201,10 +202,11 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
       return e.and([e("x.gh_updated", "is not", null), ...(gte ? [e("x.gh_updated", ">=", gte)] : []), ...(lt ? [e("x.gh_updated", "<", lt)] : [])]);
     }));
     case "items": {
-      // A written owner must be the tracked repo's owner; an item of another owner's repo of the same name matches nothing.
+      // writtenRepo's rules: an item of another owner's repo of the same name, or a bare name of a non-home repo, matches nothing.
       const refs = vs.flatMap((v) => {
         const i = itemOfValue(v);
-        return i && (!i.owner || ownedBy(i.repo, i.owner)) ? [[i.repo, i.number] as const] : [];
+        const repo = i && writtenRepo(i.owner, i.repo);
+        return i && repo ? [[repo, i.number] as const] : [];
       });
       return kx.refIn(db, "x", refs);
     }

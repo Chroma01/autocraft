@@ -6,7 +6,7 @@ import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import type { ItemKey, Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
 import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
-import { knownOwner } from "../owners.ts";
+import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
 import { fenceFor } from "../task/investigate.ts";
 
@@ -40,7 +40,7 @@ export type PartsShown = {
 function refusedPart(item: ItemKey, p: Pick<Part, "title" | "detail" | "file" | "line" | "placement" | "class">, login: string): boolean {
   const up = p.placement?.upstream;
   const elsewhere = up !== undefined && up !== item.repo && p.placement?.issueIn === "upstream"
-    ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
+    ? upstreamSource(item.repo, item.number, knownSlug(item.repo)) : undefined;
   const texts = up === undefined ? [{ named: false, from: undefined }]
     : [true, false].flatMap((named) => [undefined, elsewhere].map((from) => ({ named, from })));
   return texts.some(({ named, from }) => followUpOf({
@@ -194,9 +194,9 @@ export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, m
 
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
-  if (q.car) return t("In car {index} of the landing queue.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+  if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
-  return q.place <= QUEUE_EXACT ? t("Place {place} in the landing queue.", { place: q.place }) : t("In the landing queue.");
+  return q.place <= QUEUE_EXACT ? t("Place {place} in the merge train.", { place: q.place }) : t("In the merge train.");
 }
 
 /** The downstream consumers the newest full review found the change breaks: "Breaks: app (12 uses), tool (1 use)." */

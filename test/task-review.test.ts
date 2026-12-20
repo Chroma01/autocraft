@@ -219,7 +219,7 @@ test("a full review's breaks keep the listed consumers with a positive whole num
   };
   const report = (breaks?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "Renames to_hex.", recommendation: { text: "Merge.", commands: "merge" }, ...(breaks !== undefined && { breaks }) })) as SessionReport;
   const end = reviewKind.end(fullTask, report([
-    { consumer: "Storytold/PhotoCraft", uses: 12 }, { consumer: "photocraft", uses: 3 }, { consumer: "unlisted-app", uses: 4 },
+    { consumer: "Home-Org/PhotoCraft", uses: 12 }, { consumer: "photocraft", uses: 3 }, { consumer: "unlisted-app", uses: 4 },
     { consumer: "soundcraft", uses: 0 }, { consumer: "soundcraft", uses: -2 }, { consumer: "soundcraft", uses: 1.5 }, { consumer: "soundcraft", uses: "7" },
   ]), input);
   assert.ok(end.end === "outcome" && end.outcome === "replied");
@@ -253,7 +253,7 @@ test("a full review posts its summary and every finding in full, and keeps the d
 
 test("a review over GitHub's comment limit is posted in several comments that together hold every line", () => {
   const fullTask: Task = { ...task, scope: "full", trigger: {} };
-  const findings = Array.from({ length: 30 }, (_, i) => ({ title: `Finding ${i + 1}`, detail: prose(`f${i}`, 5000), file: "src/lib.rs", line: i + 1, class: null }));
+  const findings = Array.from({ length: 30 }, (_, i) => ({ title: `Finding ${i + 1}`, detail: prose(`f${i}`, 5000), file: "src/lib.rs", line: i + 1, blocking: true }));
   const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "Many findings.", recommendation: { text: "Fix them all.", commands: "fix 1, then merge" }, findings })) as SessionReport;
   const end = reviewKind.end(fullTask, report);
   assert.ok(end.end === "outcome" && end.outcome === "replied");
@@ -268,6 +268,12 @@ test("a review over GitHub's comment limit is posted in several comments that to
   const bodies = effect.kind === "comment" ? [effect.body, ...(effect.more ?? [])] : [];
   for (const b of bodies) assert.ok(`${note}\n\n${b}`.length <= GITHUB_COMMENT_MAX, "each comment fits with its note line");
   assert.equal(bodies.join("\n"), reply, "the pieces hold every line, in order");
+  // Non-blocking findings fold their text: a split inside a finding's folded block closes it and reopens it in the next piece.
+  const foldedEnd = reviewKind.end(fullTask, { ...report, findings: findings.map((f) => ({ ...f, blocking: false })) } as SessionReport);
+  assert.ok(foldedEnd.end === "outcome" && foldedEnd.outcome === "replied");
+  const foldedPieces = commentPieces(foldedEnd.result.reply ?? "");
+  assert.ok(foldedPieces.length > 1);
+  for (const p of foldedPieces) assert.equal((p.match(/^<details>/gm) ?? []).length, (p.match(/^<\/details>$/gm) ?? []).length, "each piece closes the folded blocks it opens");
 
   const line = prose("long", GITHUB_COMMENT_MAX * 2);
   const pieces = commentPieces(line);

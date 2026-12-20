@@ -48,6 +48,7 @@ import type {
   PromptSaveReply,
   RepoGuidance,
   RepoName,
+  RepoNames,
   Role,
   RulePreview,
   SearchHit,
@@ -87,8 +88,8 @@ export interface Api {
     };
   };
   repos(): Promise<RepoName[]>;
-  /** Owners of the visible repos that are not storytold's, by repo name. */
-  repoOwners(): Promise<Record<string, string>>;
+  /** Each visible repo's owner and `owner/name` on GitHub, by repo key. */
+  repoOwners(): Promise<RepoNames>;
   /** Sends a browser error report; never throws, and sends nothing before the session's token is known. */
   reportError(report: WebErrorReport): Promise<void>;
   /** What needs attention on the instance. */
@@ -120,7 +121,7 @@ export interface Api {
     statsCost(days: number): Promise<CostResponse>;
     /** Model calls per step per hour (24h) or day (7d). */
     statsRates(window: "24h" | "7d"): Promise<RatesResponse>;
-    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, landing queues, other queues and service. */
+    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, merge trains, other queues and service. */
     overview(): Promise<OverviewResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;

@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -50,7 +50,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; answers?: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; answers?: string | null; auto_review?: string | null; ready_at?: string | null; version: number | string; updated_at: string;
 };
 
 /** ItemRow.after as stored: absent when it names nothing. */
@@ -106,6 +106,8 @@ function itemRowOf(r: StateDbRow): ItemRow {
     headLeft: parse<HeadLeft | null>(r.head_left ?? null, null),
     reviewAskedAt: r.review_asked_at ?? null,
     answers: parse<KeptAnswer[] | null>(r.answers ?? null, null),
+    autoReview: parse<AutoReviewMark | null>(r.auto_review ?? null, null),
+    readyAt: r.ready_at ?? null,
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -135,7 +137,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), review_asked_at: row.reviewAskedAt ?? null, answers: row.answers?.length ? json(row.answers) : null, updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), review_asked_at: row.reviewAskedAt ?? null, answers: row.answers?.length ? json(row.answers) : null, auto_review: jsonOrNull(row.autoReview ?? null), ready_at: row.readyAt ?? null, updated_at: row.updatedAt,
   };
 }
 
@@ -236,15 +238,16 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
 
 /**
  * What lockItemRowApplied read with the row. `applied`: the keys of `eventKeys` applied to the item (eventApplied). With `live`,
- * also what decides whether facts read before the lock still hold: the item's live tasks as `<id>:<state>` in id order, and its
+ * also what decides whether facts read before the lock still hold: the item's live tasks (liveSignature), and its
  * open question's id (null: none).
  */
 export type LockedRow = { row: ItemRow | null; applied: ReadonlySet<string>; live?: string; question?: number | null };
 
 /**
- * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement; with `live`
- * (a step that reuses facts read before its lock), the item's live tasks and open question too (LockedRow). `applied` is empty
- * without keys, and when the item has no row (the caller reads it again once it made the row).
+ * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement, or two inside
+ * a write on Postgres (the lock, then the read); with `live` (a step that reuses facts read before its lock), the item's live
+ * tasks and open question too (LockedRow). `applied` is empty without keys, and when the item has no row (the caller reads it
+ * again once it made the row).
  */
 export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: readonly string[], o: { live?: boolean } = {}): Promise<LockedRow> {
   const q = queryDb(db);
@@ -254,17 +257,27 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
     .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
       .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
     .$if(o.live === true, (b) => b
-      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state", "t.session_id"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
         .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question")))
     .where("st.repo", "=", item.repo).where("st.number", "=", item.number);
-  const r = (await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
+  const lock = db.dialect === "postgres" && !db.inTransaction("read");
+  // Inside a write the row is locked by a statement of its own first: a READ COMMITTED statement that waits for a row lock
+  // reads the locked row as it is after the wait, but its subqueries (the events, the live tasks, the question) as they were
+  // when it started. The read after the lock starts later and sees what the lock's holder committed (a task's session bind).
+  // Both are issued before either is awaited, so a pipelined write sends them in one message, in this order.
+  const locking = lock && db.inTransaction("write")
+    ? q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where("st.repo", "=", item.repo).where("st.number", "=", item.number).forUpdate("st"))
+    : null;
+  const reading = q.get(lock ? sel.forUpdate("st") : sel);
+  const [, got] = await Promise.all([locking, reading]);
+  const r = got as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
   if (!r) return { row: null, applied: new Set() };
   const applied = new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key));
   return {
     row: itemRowOf(r), applied,
-    ...(o.live ? { live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
+    ...(o.live ? { live: liveSignature(kx.parseJsonRows<LiveRow>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
   };
 }
 
@@ -283,7 +296,7 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
     const sel = q.k.selectFrom("item_state as st").select(STATE_COLS.map((c) => `st.${c}` as const))
       .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
         .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
-      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state", "t.session_id"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
         .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question"))
@@ -302,7 +315,7 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
       const own = wanted.get(id) ?? new Set<string>();
       out.set(id, {
         row, applied: new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key).filter((k) => own.has(k))),
-        live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live)), question: r.question === null ? null : Number(r.question),
+        live: liveSignature(kx.parseJsonRows<LiveRow>(r.live)), question: r.question === null ? null : Number(r.question),
       });
     }
   }
@@ -331,7 +344,7 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
     .select(["st.repo", "st.number"]).orderBy("st.repo").orderBy("st.number").forUpdate("st"));
   const held = k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
     .select(["st.repo", "st.number"]).whereRef("st.version", "=", "v.ver")
-    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), ",", "t.id").as("s"))
+    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat(kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), kx.literal(":")), eb.fn.coalesce(eb.cast("t.session_id", "text"), eb.val(""))), ",", "t.id").as("s"))
       .whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number").where(kx.literalIn("t.state", ["queued", "running"])), eb.val("")), "=", eb.ref("v.live")))
     .where((eb: any) => eb(eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
       .where("qn.state", "=", "open").orderBy("qn.id").limit(1), "is not distinct from", eb.ref("v.qid")))
@@ -341,9 +354,16 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
   await q.defer(k.with("g", () => held).selectNoFrom([kx.deferredCheck("g", rows.length, "round guard")]));
 }
 
-/** Live tasks as LockedRow.live gives them: `<id>:<state>` in id order. */
-export const liveSignature = (tasks: readonly { id: number | string; state: string }[]): string =>
-  tasks.map((t) => ({ id: Number(t.id), state: t.state })).sort((a, b) => a.id - b.id).map((t) => `${t.id}:${t.state}`).join(",");
+/** A live task as the lock's statement reads it for LockedRow.live. */
+type LiveRow = { id: number | string; state: string; session_id: number | string | null };
+
+/**
+ * Live tasks as LockedRow.live gives them: `<id>:<state>:<session id or empty>` in id order. The session is in it because a
+ * task's session is bound outside the item's lock (bindTaskSession): facts read before the lock hold only while it is unchanged.
+ */
+export const liveSignature = (tasks: readonly (LiveRow | { id: number; state: string; sessionId: number | null })[]): string =>
+  tasks.map((t) => ({ id: Number(t.id), state: t.state, session: "sessionId" in t ? t.sessionId : t.session_id })).sort((a, b) => a.id - b.id)
+    .map((t) => `${t.id}:${t.state}:${t.session === null ? "" : Number(t.session)}`).join(",");
 
 /** Creates the row of an item the mirror sees for the first time (state idle); an existing row is left as it is. */
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {
@@ -576,6 +596,21 @@ export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Prom
       .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
       .whereRef("t.head_at_start", "=", "i.head_oid"));
     for (const r of rows) out.add(keyOf({ repo: r.repo as string, number: Number(r.number) }));
+  }
+  return out;
+}
+
+/**
+ * The PRs of `prs` a review of AutoCraft's own ever ended on, by `repo#number`, for the automatic review (src/item/auto-review.ts). One
+ * on its author's own restricted Task Runner decides nothing and does not count. 1 statement per chunk.
+ */
+export async function reviewedPrs(db: Db, prs: readonly ItemKey[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!prs.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
+    const rows = await q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0));
+    for (const r of rows) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
   }
   return out;
 }

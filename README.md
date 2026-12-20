@@ -4,7 +4,7 @@ AutoCraft is a model harness for maintaining GitHub repositories with a large ba
 
 Each item has one state (not started, working, waiting, needs answer, on hold, merged, closed). Every wait names what ends it, and every question carries one recommendation that a maintainer answers in words. The models' only way to change a repository is a push through one gate; all GitHub writes go through one write module with `safe-merge`-style checks. Actions run automatically where the rules say they are safe, and otherwise a person starts or approves them. The system is built around maintainers' judgement, which is the limited resource, not around token cost.
 
-Originally written for the [storytold](https://github.com/storytold) craft apps, AutoCraft can also track repositories owned by other GitHub organizations or users via `autocraft-server repos track owner/name` without requiring source edits. See [Track repos and sync](#track-repos-and-sync) for naming and GitHub App sync limitations.
+Originally written for the craft apps, AutoCraft can also track repositories owned by other GitHub organizations or users via `autocraft-server repos track owner/name` without requiring source edits. See [Track repos and sync](#track-repos-and-sync) for naming and GitHub App sync limitations.
 
 ## How it works
 
@@ -47,11 +47,11 @@ flowchart TD
 - Untrusted code runs only in a separate build environment (a worker as another OS user, with rootless Podman), never where GitHub or Claude credentials are.
 - Model calls that use tools run inside a bubblewrap sandbox. They get `Read`, `Grep` and `Glob` on read-only checkouts of the public tracked repos, a Haiku explorer subagent, and read-only item tools (search, item, similar items, PR diff) over a snapshot of the public items. Other calls run without tools.
 - Only `src/github/write.ts` writes to GitHub. Every write is recorded in an audit table, and a test fails if another file writes.
-- A person's command is its own approval of the merge, pushes or close it asks for, for that item alone, in any tracked repo. Automatic work, on items nobody started, needs the repo's switch of its kind to be On. An operator, or a maintainer with write access to the repo, flips the switches on the repo page, with `GET/POST /api/repos/:repo/switch`, `autocraft-server repos switch <name> [review|fix|merge|mainfix] [on|off]` or the MCP tool `set_repo_switch`; the CLI switches Fix red main only off, since its PRs merge as approved by the person who switched it on.
+- A person's command is its own approval of the merge, pushes or close it asks for, for that item alone, in any tracked repo. Automatic work, on items nobody started, needs the repo's switch of its kind to be On. An operator, or a maintainer with write access to the repo, flips the switches on the repo page, with `GET/POST /api/repos/:repo/switch`, `autocraft-server repos switch <name> [enabled|train|review|fix|merge|mainfix] [on|off]` or the MCP tool `set_repo_switch`; the CLI switches Fix red main only off, since its PRs merge as approved by the person who switched it on. Two switches stop all of a repo's work, whoever asked for it: AutoCraft Enabled (`enabled`) off, AutoCraft starts and writes nothing there; Merge train (`train`) off, nothing lands there and merge commands are refused.
 - The dashboard needs GitHub sign-in. A `maintainer` starts, answers, approves and holds any item, and flips the switches, of the repos they have GitHub write access to. An `operator` does so everywhere and keeps the instance's settings: access, the global switch and limits, prompts, build environments and the GitHub identity. A `viewer` reads.
 - Contributors' own agents reach AutoCraft through an MCP server on the dashboard (`POST /mcp`) with a personal token. They act as their user, with that user's role and repo access, and send the same commands the user can send on GitHub or the dashboard.
 - Each repo has four switches for automatic work, all Off when it is first tracked. With all four Off, AutoCraft runs only what people start, approve or command there, with all its GitHub writes.
-  - **Review**: triages and reviews the items nobody started. Off, those items get no triage beyond the sync, and Fix and Merge go Off too.
+  - **Review**: triages the items nobody started, and reviews a pull request nobody started once, when it becomes ready for review, if its author is a writer on the repo, a trusted user or a listed contributor. Later pushes are reviewed when someone sends `review`. Off, those items get no triage beyond the sync, and Fix and Merge go Off too.
   - **Fix**: pushes fix-ups, CI fixes and conflict updates on the work AutoCraft does on its own. Off, its findings are posted as suggestions only. Needs Review On.
   - **Merge**: the automatic merge rule takes eligible pull requests nobody started to the merge queue. Needs Review On.
   - **Fix red main**: reruns flaky jobs on a red default branch and opens a fix pull request or an issue, whatever the other three say.
@@ -149,7 +149,7 @@ autocraft-server repos list
 autocraft-server sync                   # first sync of the tracked repos
 ```
 
-Repo names are unique across owners and case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
+Two owners may each have a tracked repo of one name. Names are case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
 
 Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd unit (`deploy/systemd/autocraft-periodic.service`, one long-lived process that also reads webhook items again) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
 

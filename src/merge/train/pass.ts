@@ -14,7 +14,7 @@ import { fixupDir } from "../../github/git.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
-import { ownerOf } from "../../owners.ts";
+import { ghNameOf, ownerOf } from "../../owners.ts";
 import { codeVersion, loadCoreHealth } from "../../runner/core-health.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
@@ -61,7 +61,7 @@ export type PassOptions = {
 };
 
 /** The closing comment of the cars the code before the train built: the first pass supersedes them. */
-export const CUTOVER_NOTE = "the merge queue moved to the landing queue";
+export const CUTOVER_NOTE = "the merge queue moved to the merge train";
 /** The summary start of a car that ended because its CI did not start (registry "Car publish retry"); the backoff counts them. */
 export const PUBLISH_FAILED_NOTE = "its CI did not start after";
 
@@ -535,7 +535,7 @@ async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Pr
     await ctx.git.init();
     if (!await ctx.git.hasCommit(car.base)) {
       if (below) await ctx.git.haveCar({ id: below.id, commit_sha: below.tip, branch: below.branch, fork: below.fork });
-      else await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
+      else await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await branchOf(ctx.db, ctx.repo));
     }
     if (await ctx.git.hasCommit(car.base)) return null;
     return `its base ${short(car.base)} could not be fetched`;
@@ -745,7 +745,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     if (r && r.from === top.tip && r.state !== "done") return { train, retry: false, repin: true };
   }
   try {
-    if (!await ctx.git.hasCommit(base)) await ctx.git.fetchMain(ownerOf(repo), repo, branch);
+    if (!await ctx.git.hasCommit(base)) await ctx.git.fetchMain(ownerOf(repo), ghNameOf(repo), branch);
   } catch (e) {
     ctx.log(`merge ${repo}: the default branch could not be fetched: ${errorOf(e)}; waits`);
     return { train, retry: true };

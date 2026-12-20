@@ -4,7 +4,8 @@
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
 import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, setMainFixApproval, setRepoSwitch, type HiddenRepos, type RepoSwitchRow } from "../../data/control/index.ts";
-import { SWITCH_NAMES, type SwitchName } from "../../core/scope.ts";
+import { shownRepo } from "../../owners.ts";
+import { SWITCH_NAMES, TRAIN_NAME, type SwitchName } from "../../core/scope.ts";
 import { addTrustedUser, endSessionById, listAccessBlocks, listSessions, loadOverrides, loadTrustedUsers, removeTrustedUser } from "../../data/access/index.ts";
 import type { GithubUser } from "../../github/users.ts";
 import { mayRunRepo } from "../repo-access.ts";
@@ -33,6 +34,7 @@ import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type M
 import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
+import { repoKeyOf } from "./item-ref.ts";
 
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
@@ -42,7 +44,7 @@ export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWi
     "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key"].includes(a);
 export const AUDIT_ACTIONS = [
   "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces", "access-agent-limits",
-  "session-revoke", "mcp-token-create", "mcp-token-revoke", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "call-steer", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
+  "session-revoke", "mcp-token-create", "mcp-token-revoke", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "call-steer", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "repo-renamed", "repo-duplicate", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
   "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "home-owner", "owners-explicit", "review-post", "review-edit", "batch-again", "main-fast-forward", "main-merge", "reopen", "backlog-bulk", "withdraw",
   "single-merge-max", "merge-train-depth", "merge-train-note", "merge-dry-run", "merge-settings", "flake-forget", "merge-train-depth", "merge-train-note", "merge-check", "merge-check-update", "merge-check-setting", "ci-check", "ci-check-update", "ci-check-end", "ci-setting", "ci-rerun", "label-create", "batch-pr-close", "batch-pr-edit", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
   "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "ci-cancel", "ci-restart", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-edit", "groom-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
@@ -80,6 +82,8 @@ const required = (v: unknown, what: string): string => {
   if (typeof v !== "string" || !v.trim()) throw new HttpError(400, `${what} is required`);
   return v.trim();
 };
+/** The key of the repo a request's `name` writes as `owner/name`, or bare for the home owner's; an unknown one as repoKeyOf keeps it. */
+const repoNamed = async (v: unknown): Promise<string> => await repoKeyOf(required(v, "name"));
 
 // Library errors (AccessError, RepoError, setRule's range checks) are messages
 // for the operator.
@@ -282,8 +286,8 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
 /** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who read every repo's (allRepos). */
 export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
   if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
-  const name = required(req.query.get("name"), "name");
-  if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${name} is not a known repo`);
+  const name = await repoNamed(req.query.get("name"));
+  if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
   return await oneRepo(db, req, name);
 }
 
@@ -317,7 +321,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
 // One repo, for the repo page and the endpoints that change a single repo's settings: no other repo's label plan or counts.
 async function oneRepo(db: Db, req: Req, name: string): Promise<TrackedRepo> {
   const [r] = await repoRows(db, req, name);
-  if (!r) throw new HttpError(404, `${name} is not a known repo`);
+  if (!r) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
   return r;
 }
 
@@ -342,7 +346,7 @@ const maySwitch = async (req: Req, repo: string): Promise<boolean> => await mayR
 /** One repo's build feature switch (src/dash/api/build.ts switchFeature holds the rule). */
 export async function buildFeatureSwitch(db: Db, req: Req): Promise<TrackedRepo> {
   const b = body(req);
-  const name = required(b.name, "name");
+  const name = await repoNamed(b.name);
   if (!isFeature(b.feature)) throw new HttpError(400, "feature is not a build feature");
   if (typeof b.on !== "boolean") throw new HttpError(400, "on must be true or false");
   await switchFeature(db, req, b.feature, b.on, name);
@@ -355,13 +359,13 @@ export const switchesOf = (s: RepoSwitchRow | undefined): Record<SwitchName, boo
 
 async function switchOf(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
   const s = (await loadRepoSwitches(db, [repo])).get(repo);
-  if (!s) throw new HttpError(404, `${repo} is not tracked`);
+  if (!s) throw new HttpError(404, `${shownRepo(repo)} is not tracked`);
   return { repo, on: s.on, by: s.by, at: s.at, switches: s.switches, mayFlip: await maySwitch(req, repo) };
 }
 
 /** GET /api/repos/:repo/switch: one tracked repo's switches, Fix red main among them, for anyone who may see the repo. */
 export async function repoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
-  if (isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
+  if (isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${shownRepo(repo)} is not tracked`);
   return await switchOf(db, req, repo);
 }
 
@@ -384,11 +388,11 @@ export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<Re
     if (e instanceof RepoSwitchError) throw new HttpError(e.status, e.message);
     throw e;
   }
-  if (!changed) throw new HttpError(409, `${SWITCH_LABEL[which]} is already ${on ? "on" : "off"} for ${repo}`);
+  if (!changed) throw new HttpError(409, `${SWITCH_LABEL[which]} is already ${on ? "on" : "off"} for ${shownRepo(repo)}`);
   return await switchOf(db, req, repo);
 }
 
-const SWITCH_LABEL: Record<SwitchName, string> = { review: "Review", fix: "Fix", merge: "Merge", mainfix: "Fix red main" };
+const SWITCH_LABEL: Record<SwitchName, string> = { enabled: "AutoCraft", train: TRAIN_NAME, review: "Review", fix: "Fix", merge: "Merge", mainfix: "Fix red main" };
 
 export async function track(db: Db, req: Req, on: boolean): Promise<TrackedRepo[]> {
   requireOperator(req, "manage tracked repos");
@@ -530,7 +534,7 @@ export async function auditLog(db: Db, req: Req): Promise<AuditPage> {
 
 // An operator, or a maintainer with write access to the repo, sets the checks whose failure does not stop a merge.
 export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
+  const name = await repoNamed(body(req).name);
   await requireRunRepo(req, name);
   const check = required(body(req).check, "check");
   const changed = await refused(async () => {
@@ -548,9 +552,9 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
 
 /** A tracked repo the request may run (an operator, or a maintainer with write access to it), from the body's `name`. */
 async function mergeRepo(db: Db, req: Req): Promise<string> {
-  const name = required(body(req).name, "name");
+  const name = await repoNamed(body(req).name);
   await requireRunRepo(req, name);
-  if (!(await loadTrackedRepos(db, [name])).has(name)) throw new HttpError(404, `${name} is not tracked`);
+  if (!(await loadTrackedRepos(db, [name])).has(name)) throw new HttpError(404, `${shownRepo(name)} is not tracked`);
   return name;
 }
 
@@ -594,7 +598,7 @@ export async function setMergeCheckRoute(db: Db, req: Req): Promise<{ repo: stri
 /** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report; operators and maintainers who see the repo. */
 export async function mergeReportRoute(db: Db, req: Req, repo: string): Promise<MergeReport> {
   if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the merge report");
-  if (!(await visibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${repo} is not a tracked repository you can see`);
+  if (!(await visibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repository you can see`);
   const raw = req.query.get("days");
   const days = raw === null ? 14 : Number(raw);
   if (!Number.isInteger(days) || days < 1 || days > 90) throw new HttpError(400, "days must be a whole number from 1 to 90");
@@ -604,7 +608,7 @@ export async function mergeReportRoute(db: Db, req: Req, repo: string): Promise<
 // An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo (rerun failed jobs,
 // push a fix PR, open an issue for an infrastructure failure), whether or not the repo's automatic work is on.
 export async function mainFixApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
+  const name = await repoNamed(body(req).name);
   await requireRunRepo(req, name);
   const changed = await refused(async () => {
     try {
@@ -627,7 +631,7 @@ const trustedOf = async (db: Db, repo: string): Promise<TrustedUser[]> =>
 
 /** A tracked repo the user may run: who may see and change its trusted users. */
 async function trustedRepo(db: Db, req: Req, repo: string): Promise<string> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo) || isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo) || isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${shownRepo(repo)} is not tracked`);
   await requireRunRepo(req, repo);
   return repo;
 }

@@ -13,10 +13,11 @@ import { attentionOf, ensureCommandPanels, installCommandPanel, renderPanel, ren
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import type { MessageBody } from "../src/discord/rest.ts";
 import { listChannelBriefs, listChannelRows, loadCommandPanels, markCommand, saveChannels } from "../src/data/discord/index.ts";
-import { expireTrips, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
+import { expireTrips, loadRepoSwitches, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
 import { openDecisions } from "../src/data/item/index.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { queryDb } from "../src/db/query-db.ts";
+import { loadOwners } from "../src/owners.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -182,7 +183,7 @@ test("a refused pick is acknowledged and then answered ephemerally with its reas
   assert.deepEqual(edits, [NOT_LINKED]);
 });
 
-test("opening the break form does not wait on GitHub; its submission checks write access after deferring", async () => {
+test("a Merge train press checks write access after acknowledging and changes nothing without it", async () => {
   await track("app");
   await linked("op-async", "doris", "operator");
   const events: string[] = [];
@@ -197,21 +198,15 @@ test("opening the break form does not wait on GitHub; its submission checks writ
   };
   const ix = new Interactions(fake as never, (l) => assert.fail(l));
   installCommandPanel(ix, { db, keys, rest, log: () => {}, permission: async () => { events.push("permission"); return await READ_ONLY(); } });
-  const i: Interaction = {
-    id: "open-form", token: "form", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
-    member: { user: { id: "op-async" }, roles: [] }, data: { custom_id: "cpanel:pull:app" },
-  };
-  ix.dispatch("INTERACTION_CREATE", i);
-  for (let k = 0; k < 500 && !events.length; k++) await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(events, ["ack:9"]);
-  ix.dispatch("INTERACTION_CREATE", { ...i, id: "submitted", type: 5, data: {
-    custom_id: "cpanel:pullform:app",
-    components: [{ component: { custom_id: "reason", value: "routine maintenance" } }, { component: { custom_id: "duration", value: "until" } }],
-  } });
+  ix.dispatch("INTERACTION_CREATE", {
+    id: "press", token: "press", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
+    member: { user: { id: "op-async" }, roles: [] }, data: { custom_id: "cpanel:switch:app:train:off" },
+  } satisfies Interaction);
   for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(events, ["ack:9", "ack:5", "permission"]);
+  assert.equal(events[0]?.startsWith("ack:"), true, "acknowledged before GitHub is read");
+  assert.ok(events.includes("permission"));
   assert.match(edits[0] ?? "", /no write access to app/);
-  assert.ok(!await loadTrip(db, "merge:app"), "no break was created");
+  assert.ok(!await loadTrip(db, "merge:app"), "the merge train stays on");
 });
 
 test("decisions are counted per maintainer and per repo, oldest first, with no question text", async () => {
@@ -243,21 +238,22 @@ test("decisions are counted per maintainer and per repo, oldest first, with no q
 /** A board of repos with the given states, for the panel's text. */
 function boardOf(repos: Partial<RepoBoard>[], logins: Board["logins"] = [], decisionTotal = 0): Board {
   return {
-    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
+    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, enabled: true, enabledBy: null, enabledAt: null, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
     logins, decisionTotal,
   };
 }
 
-test("the attention list puts a pulled break first, then a switched-off repo, then decisions oldest first", () => {
+test("the attention list puts AutoCraft off first, then a switch that stops work, then decisions oldest first", () => {
   const board = boardOf([
     { repo: "quiet" },
     { repo: "queued", queue: 2 },
     { repo: "decided-new", decisions: { repo: "decided-new", count: 1, oldestAt: "2026-03-01T00:00:00.000Z", kinds: ["decision"] } },
     { repo: "decided-old", decisions: { repo: "decided-old", count: 1, oldestAt: "2026-01-01T00:00:00.000Z", kinds: ["decision"] } },
     { repo: "off", on: false },
-    { repo: "pulled", pulled: { reason: "stop", by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } },
+    { repo: "pulled", pulled: { reason: null, by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } },
+    { repo: "disabled", enabled: false },
   ]);
-  assert.deepEqual(attentionOf(board).map((r) => r.repo), ["pulled", "off", "decided-old", "decided-new", "queued"]);
+  assert.deepEqual(attentionOf(board).map((r) => r.repo), ["disabled", "off", "pulled", "decided-old", "decided-new", "queued"]);
 });
 
 test("the panel lists attention repos, collapses the rest to a count, and caps the decisions board", () => {
@@ -298,16 +294,52 @@ test("the panel keeps the complete overflow and decision footers within Discord'
 });
 
 test("the control view shows the repo's state and the buttons it can press", () => {
-  const board = boardOf([{ repo: "app", on: false, pulled: null, queue: 1 }]);
+  const board = boardOf([{ repo: "app", enabled: false, on: false, pulled: null, queue: 1 }]);
   const off = renderRepoView(board, "app");
-  const buttons = ((off.components as { components: { custom_id: string; label: string }[] }[])[0]!).components;
-  assert.deepEqual(buttons.map((b) => b.custom_id), ["cpanel:pull:app", "cpanel:switch:app:on", "cpanel:view:app"]);
+  const rows = (off.components as { components: { custom_id: string; label: string }[] }[]).map((r) => r.components.map((b) => b.custom_id));
+  assert.deepEqual(rows, [["cpanel:switch:app:on", "cpanel:view:app"], ["cpanel:switch:app:review:on", "cpanel:switch:app:train:off"]]);
   assert.match(off.content ?? "", /AutoCraft: off/);
-  const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "r", by: "alice", at: "2026-01-01T00:00:00.000Z", until: null } }]), "app", "Break pulled.");
-  const ids = ((pulled.components as { components: { custom_id: string }[] }[])[0]!).components.map((b) => b.custom_id);
-  assert.deepEqual(ids, ["cpanel:release:app", "cpanel:pull:app", "cpanel:switch:app:off", "cpanel:view:app"], "a pulled break can be released or replaced");
-  assert.match(pulled.content ?? "", /until released/);
-  assert.match(pulled.content ?? "", /Break pulled\./);
+  const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "a post-merge regression", by: null, at: "2026-01-01T00:00:00.000Z", until: null } }]), "app");
+  const ids = (pulled.components as { components: { custom_id: string }[] }[]).flatMap((r) => r.components.map((b) => b.custom_id));
+  assert.ok(ids.includes("cpanel:switch:app:train:on"), "a merge train switched off is one toggle like the others");
+  assert.match(pulled.content ?? "", /Merge train off by AutoCraft .*: "a post-merge regression"/);
+});
+
+test("a repo whose name another owner's repo has is shown as owner/name, never by its key", () => {
+  loadOwners(() => ({ rows: [{ name: "app", owner: "home" }, { name: "other+app", owner: "other", gh_name: "app" }], home: "home" }));
+  const board = boardOf([{ repo: "other+app", pulled: { reason: "r", by: "alice", at: PAST, until: null } }, { repo: "app", queue: 1 }]);
+  const panel = renderPanel(board);
+  const view = renderRepoView(board, "other+app");
+  const select = ((panel.components as { components: { options?: { label: string; value: string }[] }[] }[])[0]!).components[0]!;
+  for (const text of [panel.content ?? "", view.content ?? "", ...select.options!.map((o) => o.label)]) assert.equal(text.includes("other+app"), false, text);
+  assert.ok(panel.content?.includes("`other/app`") && panel.content.includes("`app`"), "each repo is listed by its shown name");
+  assert.match(view.content ?? "", /`other\/app`/);
+});
+
+test("a repo whose owner/name is longer than Discord's limits gets ids and labels within them that act on that repo", async () => {
+  const owner = "o".repeat(39), name = "n".repeat(100), key = `${owner}+${name}`;
+  loadOwners(() => ({ rows: [{ name: "app", owner: "home" }, { name: key, owner, gh_name: name }], home: "home" }));
+  await track(key);
+  await track("app");
+  await linked("op-long", "lena", "operator");
+  const board = boardOf([{ repo: key, queue: 1 }, { repo: "app", queue: 1 }]);
+  const select = ((renderPanel(board).components as { components: { options?: { label: string; value: string }[] }[] }[])[0]!).components[0]!;
+  const view = (renderRepoView(board, key).components as { components: { custom_id: string; label: string }[] }[]).flatMap((r) => r.components);
+  for (const o of select.options!) assert.ok(o.label.length <= 100 && o.value.length <= 100, o.label);
+  for (const b of view) assert.ok(b.custom_id.length <= 100 && b.label.length <= 80, b.custom_id);
+  assert.equal(new Set(select.options!.map((o) => o.value)).size, 2, "each repo keeps its own value");
+  const edits: (string | undefined)[] = [];
+  const rest: CommandRest = { createMessage: async () => ({ id: "m1" }), editMessage: async () => {}, deleteMessage: async () => {}, pinMessage: async () => {} };
+  const fake = { ...rest, interactionCallback: async () => {}, editInteractionResponse: async (_a: string, _t: string, b: { content?: string }) => { edits.push(b.content); } };
+  const ix = new Interactions(fake as never, (l) => assert.fail(l));
+  installCommandPanel(ix, { db, keys, rest, log: () => {}, permission: WRITE });
+  const off = view.find((b) => b.label === "Turn AutoCraft off")!.custom_id;
+  ix.dispatch("INTERACTION_CREATE", { id: "long", token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
+    member: { user: { id: "op-long" }, roles: [] }, data: { custom_id: off } });
+  for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(edits[0] ?? "", /AutoCraft is off for o+\/n+\./);
+  assert.equal((await loadRepoSwitches(db, [key])).get(key)?.switches.enabled.on, false);
+  assert.equal((await loadRepoSwitches(db, ["app"])).get("app")?.switches.enabled.on, true, "the other repo is left alone");
 });
 
 test("the panel is posted once and edited in place, and removed from a channel the flag left", async () => {

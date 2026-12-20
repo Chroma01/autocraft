@@ -1,7 +1,8 @@
 import type { Role, User } from "../types.ts";
 import { randomToken, sha256hex, type TokenBox } from "./crypto.ts";
 import { refreshShared, usableAccess } from "./token-refresh.ts";
-import { REPO_NAME, WRITE_PERMISSIONS, type Provider, type Tokens } from "./provider.ts";
+import { WRITE_PERMISSIONS, type Provider, type Tokens } from "./provider.ts";
+import { isRepoKey } from "../../owners.ts";
 import * as access from "../../data/access/index.ts";
 import { PERM_READ_TTL, PERM_WRITE_TTL, OPERATOR_SESSION_MAX, SESSION_MAX, SESSION_TTL, sessionEndsAt } from "../../data/access/index.ts";
 import type { Sealed } from "../../data/access/index.ts";
@@ -191,7 +192,7 @@ export function makeUser(db: Db, box: TokenBox, provider: Provider, s: Session, 
   };
   // The user's permission on the repo from GitHub (cached), or null when it can't be told (the reason goes in `failed`).
   const check = async (repo: string): Promise<string | null> => {
-    if (!REPO_NAME.test(repo)) return fail(repo, `${repo} is not a repo name`);
+    if (!isRepoKey(repo)) return fail(repo, `${repo} is not a repo name`);
     const maxAge = forWrite ? PERM_WRITE_TTL : PERM_READ_TTL;
     const known = (await permissions()).get(repo);
     if (known && Date.now() - Date.parse(known.checkedAt) < maxAge) return known.permission;

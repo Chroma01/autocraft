@@ -3,17 +3,18 @@
 import { execFile } from "node:child_process";
 import { readSecrets } from "./dash/server/config.ts";
 import { envVar } from "./env.ts";
-import { HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
+import { detachReloads, HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, shownRepo, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
 import { appCoverage, githubIdentity, setGithubIdentityChecked } from "./github/identity.ts";
 import { listRepoOwner, ownerAllowed } from "./github/allowed-owners.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { AppReadError, readEnv } from "./github/read.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
+import { outsideJob } from "./runner/job-scope.ts";
 import { addAudit, addTrackedRepo, deleteSetting, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, removeTrackedRepo, setRepoSwitch, setting, setTestRepo, writeSetting, type RepoSwitchRow } from "./data/control/index.ts";
 import { SWITCH_NAMES, type SwitchName } from "./core/scope.ts";
 import { loadFilingReposNamed } from "./data/discord/index.ts";
-import { countItemsByRepo, ensureRepo, loadRepos, purgeRepoMirror, resetRepoSync } from "./data/mirror/index.ts";
+import { countItemsByRepo, ensureRepo, keysOfRepos, loadRepos, purgeRepoMirror, resetRepoSync } from "./data/mirror/index.ts";
 export { SHADOWED_TABLES } from "./db/scoped.ts";
 
 export class RepoError extends Error {}
@@ -26,33 +27,44 @@ const knownRepo = async (db: Db, name: string) => (await loadRepos(db, { names: 
 
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** The owner and name `input` names: `owner/name`, or a bare name of a known repo or else of the home owner's. */
-async function ownerAndName(db: Db, input: string): Promise<{ owner: string; name: string; known: Awaited<ReturnType<typeof knownRepo>> }> {
-  const { owner: given, name } = splitSlug(input);
+/**
+ * The owner and name `input` names (`owner/name`, or a bare name of the home owner's) and the key of its `repos` row (keysOfRepos),
+ * null when no row is it.
+ */
+async function ownerAndName(db: Db, input: string): Promise<{ owner: string; name: string; key: string | null }> {
+  const { owner, name } = splitSlug(input);
   if (!NAME.test(name)) throw new RepoError("Not a repo name.");
-  const known = await knownRepo(db, name);
-  // A bare name means the repo as already known, whoever owns it.
-  const owner = input.includes("/") ? given : known?.owner ?? given;
   if (owner === null) throw new RepoError(new NoHomeOwnerError(`give ${name} as owner/name`).message);
   if (!OWNER.test(owner)) throw new RepoError("Not an owner name.");
-  return { owner, name, known };
+  const [key] = await keysOfRepos(db, [{ owner, name }]);
+  return { owner, name, key: key ?? null };
 }
 
-/** Tracks `name` (a known repo, or one of the home owner's) or `owner/name`. Repo names are unique across owners. */
+/**
+ * The key of the known repo `input` names: its row's, else the name of a tracked repo without a row. A name that is another
+ * owner's repo's key is refused, naming the owner/name to write.
+ */
+async function keyOfInput(db: Db, input: string): Promise<string> {
+  const { owner, name, key } = await ownerAndName(db, input);
+  if (key !== null) return key;
+  const other = await knownRepo(db, name);
+  if (other) throw new RepoError(input.includes("/") ? `${owner}/${name} is not a known repo.` : `${name} is not a repo of ${owner}; give it as ${other.owner}/${name}.`);
+  return name;
+}
+
+/** Tracks `owner/name`, or a bare name of the home owner's, under its row's key or a new one (ensureRepo). */
 export async function trackRepo(db: Db, by: string, input: string): Promise<boolean> {
-  const { owner, name, known } = await ownerAndName(db, input);
-  // A filing-only repo of the Discord bot holds its name (and owner) outside `repos`; tracking would give one name two owners.
-  const filing = (await loadFilingReposNamed(db, [name])).get(name.toLowerCase());
-  if (filing) throw new RepoError(`${filing.owner}/${filing.name} is a filing-only repo of the Discord bot; remove it there first (Discord page, or discord filing remove).`);
-  if (known && input.includes("/") && known.owner.toLowerCase() !== owner.toLowerCase()) {
-    throw new RepoError(`${name} is already known under ${known.owner}; repo names are unique across owners.`);
-  }
-  if (!known) await ensureRepo(db, { name, owner });
+  const { owner, name, key: known } = await ownerAndName(db, input);
+  // The Discord bot's select names tracked repos by key and filing-only repos by name: a filing-only repo of the key's name, or
+  // the repo itself as a filing-only one, must go first. A new key is never another owner's filing name (newKeys).
+  const filing = (await loadFilingReposNamed(db, [known ?? name])).get((known ?? name).toLowerCase());
+  if (filing && (known !== null || filing.owner.toLowerCase() === owner.toLowerCase())) throw new RepoError(`${filing.owner}/${filing.name} is a filing-only repo of the Discord bot; remove it there first (Discord page, or discord filing remove).`);
+  const key = known ?? await ensureRepo(db, { name, owner });
   await reloadRepoOwners(db);
   // Items updated while the repo was untracked were never read; the next sync reads the repo in full.
   const added = await db.write(async () => {
-    const r = await addTrackedRepo(db, { name, by });
-    if (r) await resetRepoSync(db, [name]);
+    const r = await addTrackedRepo(db, { name: key, by });
+    if (r) await resetRepoSync(db, [key]);
     return r;
   });
   if (added) await listRepoOwner(db, by, owner, "track");
@@ -82,19 +94,15 @@ function withinDeadline<T>(p: Promise<T>, until: number): Promise<T> {
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
 }
 
-/**
- * trackRepo for an operator's input: a repo of another owner than the home owner is tracked only when GitHub confirms it
- * and the home owner has no repo of that name (names are unique across owners).
- */
+/** trackRepo for an operator's input: a new repo of another owner than the home owner is tracked only when GitHub confirms it. */
 export async function trackRepoChecked(db: Db, by: string, input: string, exists: RepoExists = ghRepoExists, mint?: (owner: string, repo: string) => Promise<string>, githubDeadlineMs = GITHUB_CHECKS_DEADLINE_MS): Promise<boolean> {
-  const { owner: repoOwner, name, known } = await ownerAndName(db, input);
+  const { owner: repoOwner, name, key: known } = await ownerAndName(db, input);
   const home = homeOwner();
   // The GitHub calls before the write share one deadline, so the request answers before a proxy in front gives up.
   const until = Date.now() + githubDeadlineMs;
   const github = <T>(p: Promise<T>): Promise<T> => withinDeadline(p, until);
-  if (!known && repoOwner.toLowerCase() !== home?.toLowerCase()) {
-    if (home && await github(exists(home, name))) throw new RepoError(`${home}/${name} exists; repo names are unique across owners.`);
-    if (!(await github(exists(repoOwner, name)))) throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
+  if (known === null && repoOwner.toLowerCase() !== home?.toLowerCase() && !(await github(exists(repoOwner, name)))) {
+    throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
   }
   if (!await ownerAllowed(db, repoOwner)) throw new RepoError(`${repoOwner} is not an allowed owner of the GitHub App.`);
   // Under the GitHub App identity a repo the installation does not cover could not be written to.
@@ -107,15 +115,14 @@ export async function trackRepoChecked(db: Db, by: string, input: string, exists
 }
 
 export async function untrackRepo(db: Db, by: string, input: string): Promise<boolean> {
-  const { name } = splitSlug(input);
-  return await removeTrackedRepo(db, name, by);
+  return await removeTrackedRepo(db, await keyOfInput(db, input), by);
 }
 
 // Deletes the mirrored items and comments of one untracked repo.
 export async function purgeRepo(db: Db, input: string): Promise<{ items: number; comments: number }> {
-  const { name } = splitSlug(input);
-  if (await isTracked(db, name)) throw new RepoError(`${name} is tracked; untrack it first.`);
-  return await purgeRepoMirror(db, name);
+  const key = await keyOfInput(db, input);
+  if (await isTracked(db, key)) throw new RepoError(`${input} is tracked; untrack it first.`);
+  return await purgeRepoMirror(db, key);
 }
 
 export type RepoRow = {
@@ -149,7 +156,18 @@ async function list(): Promise<void> {
   const [rows, switches] = await Promise.all([listAll(db), loadRepoSwitches(db, "all")]);
   console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"switches on".padEnd(24)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
   for (const r of rows) {
-    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? onText(switches.get(r.name)) : "-").padEnd(24)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
+    console.log(`${shownRepo(r.name).padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? onText(switches.get(r.name)) : "-").padEnd(24)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
+  }
+}
+
+/** keyOfInput for a CLI argument: a RepoError ends the command with its message. */
+async function cliKey(db: Db, input: string): Promise<string> {
+  try {
+    return await keyOfInput(db, input);
+  } catch (e) {
+    if (!(e instanceof RepoError)) throw e;
+    console.error(e.message);
+    process.exit(1);
   }
 }
 
@@ -174,17 +192,19 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     });
   },
   untrack: async (a) => {
-    const name = need(a, "untrack <name>");
+    const name = need(a, "untrack <name | owner/name>");
     console.log(await untrackRepo(await openDb(), "cli", name) ? `untracked ${name}; its rows stay in the mirror (repos purge ${name} deletes them)` : `${name} was not tracked`);
   },
-  // The repo's switches (src/core/scope.ts SwitchName): Review, Fix and Merge gate automatic work, Fix red main (mainfix) is its own.
+  // The repo's switches (src/core/scope.ts SwitchName): AutoCraft Enabled and Merge train stop all work and all landing, Review, Fix and Merge gate automatic work, Fix red main (mainfix) is its own.
   switch: async (a) => {
-    const usage = "switch <name> [review|fix|merge|mainfix] [on|off]";
+    const usage = "switch <name | owner/name> [enabled|train|review|fix|merge|mainfix] [on|off]";
     const name = need(a, usage);
     const which = SWITCH_NAMES.includes(a[1] as SwitchName) ? a[1] as SwitchName : null;
     const state = which ? a[2] : a[1];
+    const db = await openDb();
+    const key = await cliKey(db, name);
     if (state === undefined && (which || a[1] === undefined)) {
-      const s = (await loadRepoSwitches(await openDb(), [name])).get(name);
+      const s = (await loadRepoSwitches(db, [key])).get(key);
       if (!s) { console.error(`${name} is not tracked`); process.exit(1); }
       for (const n of which ? [which] : SWITCH_NAMES) {
         const x = s.switches[n];
@@ -200,7 +220,7 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     }
     try {
       const n = which ?? "review";
-      console.log(await setRepoSwitch(await openDb(), name, n, state === "on", "cli") ? `${name} ${n}: ${state}` : `${name} ${n}: already ${state}`);
+      console.log(await setRepoSwitch(db, key, n, state === "on", "cli") ? `${name} ${n}: ${state}` : `${name} ${n}: already ${state}`);
     } catch (e) {
       if (!(e instanceof RepoSwitchError)) throw e;
       console.error(e.message);
@@ -208,11 +228,12 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     }
   },
   "test-repo": async (a) => {
-    const usage = "test-repo <name> on|off";
+    const usage = "test-repo <name | owner/name> on|off";
     const name = need(a, usage);
     if (a[1] !== "on" && a[1] !== "off") { need([], usage); return; }
     try {
-      await setTestRepo(await openDb(), name, a[1] === "on", "cli");
+      const db = await openDb();
+      await setTestRepo(db, await keyOfInput(db, name), a[1] === "on", "cli");
       console.log(`${name}: ${a[1] === "on" ? "a test repo" : "not a test repo"}`);
     } catch (e) {
       console.error((e as Error).message);
@@ -233,7 +254,7 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     }
   },
   purge: async (a) => {
-    const name = need(a, "purge <name>");
+    const name = need(a, "purge <name | owner/name>");
     try {
       const r = await purgeRepo(await openDb(), name);
       console.log(`deleted ${r.items} items and ${r.comments} comments of ${name}`);
@@ -267,7 +288,7 @@ export const commands = {
     },
   },
   repos: {
-    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [review|fix|merge|mainfix] [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>; as the shell user, with no per-user role check (box operators only)",
+    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [enabled|train|review|fix|merge|mainfix] [on|off] | test-repo <name> on|off | home-owner [<owner>|none] | purge <name>, each <name> as owner/name or a bare name of the home owner's; as the shell user, with no per-user role check (box operators only)",
     run: async (args: string[]) => {
       const f = args[0] ? sub[args[0]] : undefined;
       if (!f) {
@@ -281,7 +302,7 @@ export const commands = {
 
 const ownerRowsOf = (db: Db) => async (): Promise<OwnerTable> => {
   const [repos, home] = await db.together(() => Promise.all([loadRepos(db, { all: true }), setting(db, HOME_OWNER_KEY)]));
-  return { rows: [...repos.values()].map((r) => ({ name: r.name, owner: r.owner })), home: home ?? null };
+  return { rows: [...repos.values()].map((r) => ({ name: r.name, owner: r.owner, github_id: r.github_id, gh_name: r.gh_name })), home: home ?? null };
 };
 
 /** reloadOwners() from the `repos` table, after a write to it. */
@@ -291,6 +312,7 @@ export async function reloadRepoOwners(db: Db): Promise<void> {
 
 /** The process's owners from the `repos` table, read now and kept fresh (src/db/open.ts). */
 export async function watchRepoOwners(db: Db): Promise<void> {
+  detachReloads(outsideJob);
   await watchOwners(ownerRowsOf(db));
 }
 
