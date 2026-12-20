@@ -9,7 +9,7 @@
 // train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR a writer's changes-requested review holds, read live right before the
 // push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { keepMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
+import { keepMergeLane, landingTime, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
@@ -362,13 +362,15 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     const branch = await branchOf(ctx.db, repo);
-    // The merge commit: the default branch's head first, the tip second, dated by its parents so a retry builds the same commit.
+    // The merge commit: the default branch's head first, the tip second, dated when a landing of this (expected head, tip) pair was
+    // first built (landingTime), so a retry builds the same commit and a new head or tip gets a new time.
     let mergeSha: string | null = null;
     if (merge) {
       const who = await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
       const text = `Merge ${members.map((m) => `#${m.number}`).join(", ")} into ${branch}`;
       try {
-        mergeSha = await ctx.git.mergeCommit(merge.tree, [plan.expected, tip], text, who, await ctx.git.fixedDate([plan.expected, tip]));
+        const landedAt = await landingTime(ctx.db, repo, plan.expected, tip, ctx.now.toISOString());
+        mergeSha = await ctx.git.mergeCommit(merge.tree, [plan.expected, tip], text, who, `${Math.floor(Date.parse(landedAt) / 1000)} +0000`);
       } catch (e) {
         ctx.log(`  ${topCar.branch}: the merge commit could not be built: ${String((e as Error).message ?? e).slice(0, 160)}; waits`);
         if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);

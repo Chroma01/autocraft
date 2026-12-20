@@ -227,6 +227,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_repo_state", "train_marks", "TEXT"],
   // The train's recent rebuilds for outside pushes, for its rebuild cap (src/data/merge/train.ts OutsideState): JSON.
   ["merge_repo_state", "outside_state", "TEXT"],
+  // The landing whose merge commit was last built (src/merge/train/land.ts): JSON { expected, tip, at }, so a retry of the same
+  // pair is dated the same and builds the same commit.
+  ["merge_repo_state", "landing", "TEXT"],
   ["fixups", "source", "TEXT"],
   // A model patch waiting for its lint task: the patch, the task, the lint round and the lint state (pending, requeued).
   ["fixups", "patch", "TEXT"],

@@ -331,6 +331,29 @@ export async function saveOutsideState(db: Db, repo: string, state: OutsideState
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_state", "updated_at"])))), { locks: [mergeDomain(repo)] });
 }
 
+/** The landing whose merge commit was last built in a repo (src/merge/train/land.ts): its expected head, its tip, and its date. */
+type Landing = { expected: string; tip: string; at: string };
+
+/**
+ * The date of the merge commit that lands `tip` onto `expected`: the time stored when a landing of this same pair was first built,
+ * so a retry builds the same commit; else `now`, stored as the repo's landing. One pair per repo. 1 statement to read, 1 to write.
+ */
+export async function landingTime(db: Db, repo: string, expected: string, tip: string, now: string): Promise<string> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["landing"]).where("repo", "=", repo));
+  let stored: Partial<Landing> | null = null;
+  try {
+    stored = JSON.parse(r?.landing ?? "null") as Partial<Landing> | null;
+  } catch {
+    stored = null;
+  }
+  if (stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at))) return stored.at;
+  const value = JSON.stringify({ expected, tip, at: now } satisfies Landing);
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: now, landing: value })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["landing", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  return now;
+}
+
 /**
  * Records that the ended cars of `repo` with integration PR `pr` on branch `branch` of `fork` handed them to car `car`, which started
  * on that same PR: the sweep neither closes the PR nor deletes the branch for them. 1 statement.

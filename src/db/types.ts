@@ -2133,6 +2133,7 @@ export interface MergeRepoState {
   outside_history: string | null;
   train_marks: string | null;
   outside_state: string | null;
+  landing: string | null;
 }
 
 export interface MergeState {
@@ -4362,7 +4363,7 @@ export const COLUMNS = {
   merge_holds: ["repo", "number", "held_by", "held_at"],
   merge_lanes: ["repo", "due_at", "waited_from", "holder_job", "holder_epoch", "lease_until", "claimed_at", "passed_at", "pass_ms"],
   merge_odds: ["stage", "n", "merged", "computed_at"],
-  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note", "main_sha", "main_by", "main_at", "outside_sha", "outside_at", "outside_first", "outside_history", "train_marks", "outside_state"],
+  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note", "main_sha", "main_by", "main_at", "outside_sha", "outside_at", "outside_first", "outside_history", "train_marks", "outside_state", "landing"],
   merge_state: ["repo", "number", "head", "since", "reads", "rereads", "stuck"],
   merges: ["repo", "number", "head_oid", "run_id", "at", "path", "method", "outcome", "reason", "ci", "mergeable"],
   model_checks: ["id", "run_id", "step", "repo", "number", "head", "command", "crate", "test_name", "task_id", "outcome", "started_at", "ended_at"],
