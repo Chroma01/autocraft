@@ -7,7 +7,7 @@
 // well: green waits for it, and only its success passes. A workflow run is judged by its newest run per workflow and event, so a run that a newer one of the same workflow
 // replaced does not count. The repo's optional checks and AutoCraft's own merge check play no part. In a repo with no CI,
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
-import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS } from "../required-checks.ts";
+import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, type RequiredReading } from "../required-checks.ts";
 import { cancelTasks, ciRunKey, loadCiRunsAt, type CiConclusion, type CiRunRow } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
@@ -38,6 +38,8 @@ import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailu
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
+/** Repos whose classic protection could not be read, logged once per process (rulesOf). */
+const guessed = new Set<string>();
 /**
  * GitHub's refusal of a rerun that asking again does not change: the run is too old, or its workflow is gone or disabled. gh's own
  * "cannot be rerun" stands before any HTTP 403 of the rerun call, a rate limit's too, so it alone says nothing.
@@ -300,34 +302,54 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return JSON.parse(r.stdout) as T;
   };
 
-  /** Checks the default branch's rules and protection require, or null when neither could be read. */
-  async function requiredOf(repo: string): Promise<Set<string> | null> {
+  /**
+   * The default branch's required checks and whether they must run on a branch up to date with it (RequiredReading), read from its
+   * active rules (readable without admin) and its classic protection's required status checks (which need admin). Classic
+   * protection that cannot be read counts as not strict unless the branch shows no required checks under it; that guess is logged
+   * once per repo and process. A ruleset that requires AutoCraft's own merge check counts as strict: that check is the freshness gate.
+   */
+  async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
-    if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo.names;
+    if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo;
     const branch = await branchOf(db, repo);
     let names: Set<string> | null = null;
+    let strict = false;
     const r = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/rules/branches/${branch}`]);
     if (r.code === 0) {
       try {
-        type Rule = { type?: string; parameters?: { required_status_checks?: { context?: string }[] } };
+        type Rule = { type?: string; parameters?: { required_status_checks?: { context?: string }[]; strict_required_status_checks_policy?: boolean } };
         const list = JSON.parse(r.stdout) as Rule[];
         if (Array.isArray(list)) {
           names = new Set();
-          for (const x of list) if (x.type === "required_status_checks") for (const c of x.parameters?.required_status_checks ?? []) if (c.context) names.add(c.context);
+          for (const x of list) {
+            if (x.type !== "required_status_checks") continue;
+            if (x.parameters?.strict_required_status_checks_policy) strict = true;
+            for (const c of x.parameters?.required_status_checks ?? []) if (c.context) names.add(c.context);
+          }
         }
       } catch { /* not read */ }
     }
+    if (names?.has(MERGE_CHECK_NAME)) strict = true;
     const p = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}/protection/required_status_checks`]);
     if (p.code === 0) {
       try {
-        const v = JSON.parse(p.stdout) as { contexts?: string[]; checks?: { context?: string }[] };
+        const v = JSON.parse(p.stdout) as { strict?: boolean; contexts?: string[]; checks?: { context?: string }[] };
         names ??= new Set();
+        if (v.strict) strict = true;
         for (const c of v.contexts ?? []) names.add(c);
         for (const c of v.checks ?? []) if (c.context) names.add(c.context);
       } catch { /* not read */ }
+    } else if (!strict && !guessed.has(repo) && !/Branch not protected|Required status checks not enabled|Upgrade to GitHub Pro/i.test(`${p.stderr} ${p.stdout}`)) {
+      // GitHub names a branch with no classic required checks; any other refusal (no admin) hides them. The branch's summary shows
+      // whether classic protection requires any check, though not whether it is strict.
+      const b = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}`, "--jq", ".protection.required_status_checks.enforcement_level // \"off\""]);
+      if (b.code !== 0 || b.stdout.trim() !== "off") {
+        guessed.add(repo);
+        log(`merge ${repo}: the branch protection's required status checks could not be read; landing does not require an up-to-date branch unless a ruleset does`);
+      }
     }
-    rememberRequired(repo, now().getTime(), names);
-    return names;
+    rememberRequired(repo, now().getTime(), names, strict);
+    return recalledRequired(repo)!;
   }
 
   /** Everything GitHub reports on `sha`: its runs, check runs and statuses, and the jobs of the runs still going or not passed. */
@@ -355,7 +377,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
   async function judgeAt(repo: string, sha: string): Promise<{ facts: TipFacts; judged: TipJudgement; rules: TipRules }> {
     const facts = await factsAt(repo, sha);
-    const [optional, required, ours] = await Promise.all([optionalChecks(db, repo), requiredOf(repo), ciRepos(db)]);
+    const [optional, required, ours] = await Promise.all([optionalChecks(db, repo), rulesOf(repo).then((x) => x.names), ciRepos(db)]);
     const rules: TipRules = { optional: optionalMatcher(optional), required, expected: ours.has(repo) ? [CI_CHECK_NAME] : [] };
     return { facts, judged: judgeTip(facts, rules, at()), rules };
   }
@@ -692,6 +714,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         }
       }
       await cancel(car);
+    },
+
+    async upToDate(repo) {
+      return (await rulesOf(repo)).strict;
     },
 
     async tipGreen(repo, sha): Promise<TipGreen> {

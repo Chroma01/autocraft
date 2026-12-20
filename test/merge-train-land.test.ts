@@ -1508,3 +1508,54 @@ test("a merge pause started during a split keeps the new car's summary intact wh
   assert.deepEqual(events.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [1]);
   await w.db.close();
 });
+
+test("an outside push keeps the cars that still merge and lands them with a merge commit, unless the repo requires up-to-date branches", async () => {
+  for (const strict of [false, true]) {
+    const w = await world();
+    const { m0, c2, cars, waiting, heads } = await twoCars(w);
+    const outside = await w.commit("someone else's push", m0);
+    await w.pushMain(outside);
+    const merges: string[] = [];
+    // GitHub's merge of an integration PR at its head: a merge commit of the default branch's head and the head.
+    const exec: Exec = async (cmd, args, opts) => {
+      const at = args.findIndex((a) => /^repos\/storytold\/app\/pulls\/\d+\/merge$/.test(a));
+      if (cmd === "gh" && at >= 0) {
+        const sha = args.find((a) => a.startsWith("sha="))!.slice(4);
+        const m = await w.commit(`Merge pull request ${args[at]!.split("/")[4]}`, await w.remoteMain(), sha);
+        await w.pushMain(m);
+        merges.push(m);
+        return { code: 0, stdout: JSON.stringify({ sha: m, merged: true }), stderr: "" };
+      }
+      return w.exec(cmd, args, opts);
+    };
+    const { ci, calls } = fakeCi();
+    const old = new Set(cars.map((c) => c.id));
+    const green = { state: "green" as const, runs: [], first: null, at: T0, ended: true };
+    const build = async (_git: unknown, input: BuildInput) => {
+      const tip = await w.commit(`car on ${input.base.slice(0, 7)}`, input.base, ...input.prs.map((p) => p.head));
+      return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
+    };
+    const pass = (minutes: number) => trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { build: build as never, who: { name: "t", email: "t@example.com" } } } }, {
+      exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => new Date(Date.parse(T0) + minutes * 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain(),
+      ci: { ...ci, upToDate: async () => strict, read: async (car) => (old.has(car.id) ? green : { ...green, state: "pending" as const, ended: false }) },
+    });
+    const first = await pass(60);
+    if (!strict) {
+      assert.equal(merges.length, 1, "the green top car lands in the same pass, with no new run");
+      const parents = (await realExec("git", ["--git-dir", w.git.dir, "rev-list", "--parents", "-n", "1", merges[0]!])).stdout.trim().split(" ").slice(1);
+      assert.deepEqual(parents, [outside, c2], "a merge of the outside head and the car's tip");
+      assert.deepEqual(first.events.filter((e) => e.kind === "merged").map((e) => e.item.number).sort(), [1, 2]);
+      assert.ok(!calls.some((c) => c.op === "start"), "no car was rebuilt");
+      assert.deepEqual((await loadTrain(w.db, REPO)).main?.sha, merges[0]);
+    } else {
+      assert.equal(await w.remoteMain(), outside, "nothing lands on the old head");
+      assert.ok(!first.events.some((e) => e.kind === "merged"));
+      await pass(60 + OUTSIDE_SETTLE_MAX_MS / 60_000);
+      const rows = await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason", "base_sha"]).orderBy("id").execute();
+      assert.ok(rows.filter((r) => old.has(r.id)).every((r) => r.state === "superseded" && r.rebuild_reason === "outside"), "once settled, the cars are rebuilt");
+      assert.ok(rows.filter((r) => !old.has(r.id)).some((r) => r.base_sha === outside), "on the new head");
+      assert.deepEqual(merges, []);
+    }
+    await w.db.close();
+  }
+});

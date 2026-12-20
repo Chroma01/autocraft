@@ -1,12 +1,17 @@
-// Landing: the default branch moves only by fast-forward to a car tip whose own run is green (or has no new failures against its
-// base), with a compare-and-swap on the expected head; every car below lands with it, so none of them may have failed. A lone PR
-// whose green head already descends from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
-// before the push, does not land.
+// Landing: a car lands when its own run is green (or has no new failures against its base); every car below lands with it, so none
+// of them may have failed. In a repo whose rules require branches up to date with the default branch (outside.ts strictOf), the
+// default branch moves only by fast-forward to the tip of a car built on its head, with a compare-and-swap on the expected head.
+// Any other repo lands a car whose base the default branch has moved past without a new run: GitHub merges the car's integration
+// PR at its tip, so the merge commit's parents are the default branch's head and the car's tip, once the tip is checked to merge
+// cleanly onto that head (a car that does not is rebuilt on it) and the head is read again right before. A car still at the head
+// fast-forwards as above. A lone PR whose green head, with the train empty, descends from main's tip (or, in a repo of the second
+// kind, merges cleanly onto it) lands with no new run. A PR a writer's changes-requested review holds, read live right before the
+// push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { keepMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
-import { ghFastForward, type Writer } from "../../github/write.ts";
+import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
 import { ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
@@ -14,32 +19,35 @@ import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopen
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
 import { heldForTriage } from "./ci.ts";
-import { pausedMembers, rebuildUnder, stackOf, triageMoved } from "./outside.ts";
+import { pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
 const ACTOR = "merge";
 const short = (sha: string): string => sha.slice(0, 7);
+/** The integration PR GitHub merges to land car `c`, or null when it has none. */
+const topOf = (c: Car): number | null => c.pr?.number ?? null;
 
 /**
  * A refusal only a person can clear: a required human or code-owner review, a ruleset or branch rule, merges only through GitHub's own
- * merge queue, a required check that never reports, or a push the ruleset does not let the app or the pipeline account bypass. The
- * landing's PRs ask a person (`canClear: false`).
+ * merge queue, a required check that never reports, merge commits the repo does not allow, or a push the ruleset does not let the app
+ * or the pipeline account bypass. The landing's PRs ask a person (`canClear: false`).
  */
-export const PERSON_REFUSAL = /\breviews? (is |are )?required|approving reviews?|code ?owners?|review from|rule violations?|rulesets?\b|repository rules?|base branch policy|protected branch|must be made through|merge queue|required status checks? .*(is|are) expected|signed commits?|linear history|refusing to allow .* to (create or update|update) workflow/i;
+export const PERSON_REFUSAL = /\breviews? (is |are )?required|approving reviews?|code ?owners?|review from|rule violations?|rulesets?\b|repository rules?|base branch policy|protected branch|must be made through|merge queue|required status checks? .*(is|are) expected|signed commits?|linear history|merge commits are not allowed|refusing to allow .* to (create or update|update) workflow/i;
 
 /** The summary of a car of one: no integration branch, the PR's head lands as it is. */
 export const SINGLE_NOTE = "car of one: the PR's own CI is green on its head, which descends from the default branch";
 
 /**
- * The cars that can land, bottom first: the stack from the car built on `mainHead` upward, each built on the tip of the one before.
- * Stops at the first car that does not follow on.
+ * The cars that can land, bottom first: the stack from the car built on `mainHead` upward (with `strict` false, from its bottom
+ * car, built on any earlier head: land checks that it still merges), each built on the tip of the one before. Stops at the first
+ * car that does not follow on.
  */
-function landable(train: Train, mainHead: string): Car[] {
+function landable(train: Train, mainHead: string, strict: boolean): Car[] {
   const out: Car[] = [];
   for (const c of stackOf(train)) {
     const prev = out[out.length - 1];
     if (!ACTIVE_BATCH.includes(c.state)) break;
-    if (prev ? c.below !== prev.id || c.base !== prev.tip : c.base !== mainHead) break;
+    if (prev ? c.below !== prev.id || c.base !== prev.tip : strict && c.base !== mainHead) break;
     out.push(c);
   }
   return out;
@@ -49,7 +57,7 @@ function landable(train: Train, mainHead: string): Car[] {
  * The next landing: the highest car in `green` (ids whose run counts green) with no car in `failed` (ids whose own latest reading
  * failed and does not count green) below it and no car in `paused` (ids with a member held by a merge pause or unread pins) at or
  * below it, or none. A failed car is ejected or rebuilt, never carried in under a green car; a paused car stays in the train while
- * green cars below it still land. Pure.
+ * green cars below it still land. `strict`: the repo requires up-to-date branches (landable). Pure.
  */
 export function planLanding(
   train: Train,
@@ -57,8 +65,9 @@ export function planLanding(
   mainHead: string,
   failed: ReadonlySet<number> = new Set(),
   paused: ReadonlySet<number> = new Set(),
+  strict = true,
 ): LandPlan {
-  const stack = landable(train, mainHead);
+  const stack = landable(train, mainHead, strict);
   let top = -1;
   for (const [i, c] of stack.entries()) {
     if (paused.has(c.id)) break;
@@ -83,7 +92,7 @@ function lowerGreen(cars: readonly Car[], from: number, green: ReadonlySet<numbe
 
 /**
  * A car of one: the queue's first PR not in `gone` (`<n>@<head>`: ejected or landed in this pass), when the train is empty, its head
- * descends from `mainHead` and its CI there is green.
+ * descends from `mainHead` (in a repo that does not require up-to-date branches: merges cleanly onto it) and its CI there is green.
  */
 export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string, gone: ReadonlySet<string> = new Set()): Promise<LandPlan> {
   const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
@@ -96,22 +105,33 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
     return { kind: "none" };
   }
   if (head !== first.head) return { kind: "none" };
-  if ((await ctx.git.git(["merge-base", "--is-ancestor", mainHead, head])).code !== 0) return { kind: "none" };
+  if ((await ctx.git.git(["merge-base", "--is-ancestor", mainHead, head])).code !== 0) {
+    if (strictOf(ctx)) return { kind: "none" };
+    try {
+      if (!(await ctx.git.hasCommit(mainHead))) await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
+      if ((await ctx.git.mergeTree(mainHead, head)) === null) return { kind: "none" };
+    } catch (e) {
+      ctx.log(`  ${ctx.repo}#${first.item.number}: could not be checked against the default branch: ${String((e as Error).message ?? e).slice(0, 160)}`);
+      return { kind: "none" };
+    }
+  }
   if (!(await ctx.ci.tipGreen(ctx.repo, head)).green) return { kind: "none" };
   return { kind: "single", item: first.item, head, expected: mainHead };
 }
 
 /**
  * A landing whose push went through but whose records were not written (the pass stopped in between): `mainHead` is the tip of a car
- * of the stack. That car and every car below are recorded landed with no push. A car of one left from a landing that never pushed
- * is superseded, so its PR goes back to the queue. Then a merge check left as success on a commit that is not on the default branch,
- * of a PR that is not merged (a stop between the post and the push, or a reopen that failed), goes back in progress
+ * of the stack, or, after a merge in a repo that does not require up-to-date branches (the mark then is the merge's head accepted as
+ * an outside push), holds it. That car and every car below are recorded landed with no push. A car of one left from a landing that
+ * never pushed is superseded, so its PR goes back to the queue. Then a merge check left as success on a commit that is not on the
+ * default branch, of a PR that is not merged (a stop between the post and the push, or a reopen that failed), goes back in progress
  * (reopenUnlanded). Returns the train after.
  */
 export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string): Promise<Train> {
   if (ctx.dryRun) return train;
   const stack = stackOf(train);
-  const top = stack.findIndex((c) => c.tip === mainHead && c.tip !== c.base);
+  let top = stack.findIndex((c) => c.tip === mainHead && c.tip !== c.base);
+  if (top < 0 && !strictOf(ctx) && train.main?.by === "outside") top = await mergedInto(ctx, stack, mainHead);
   let after = train;
   if (top >= 0) {
     ctx.log(`merge ${ctx.repo}: ${stack[top]!.branch} is on the default branch; recorded as landed`);
@@ -132,6 +152,36 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
     ctx.log(`merge ${ctx.repo}: the "${MERGE_CHECK_NAME}" checks left as success were not all put back in progress: ${String((e as Error).message ?? e).slice(0, 160)}; tried again next pass`);
   }
   return after;
+}
+
+/** The highest car of `stack` whose tip `mainHead` holds, or -1 (also when git cannot tell). */
+async function mergedInto(ctx: PassCtx, stack: readonly Car[], mainHead: string): Promise<number> {
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const c = stack[i]!;
+    if (c.tip !== c.base && (await ctx.git.git(["merge-base", "--is-ancestor", c.tip, mainHead])).code === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * How `tip` lands on `expected` in a repo that does not require up-to-date branches: `ff` when it descends from it, `merge` when the
+ * landing's bottom base (`base`) is on the default branch and `tip` merges cleanly onto `expected`, `conflict` when not, `unknown`
+ * when git cannot tell (the default branch could not be fetched, a commit missing from the cache).
+ */
+async function landingKind(ctx: PassCtx, base: string, tip: string, expected: string): Promise<"ff" | "merge" | "conflict" | "unknown"> {
+  const anc = await ctx.git.git(["merge-base", "--is-ancestor", expected, tip]);
+  if (anc.code === 0) return "ff";
+  try {
+    if (!(await ctx.git.hasCommit(expected))) await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
+    if (base !== expected) {
+      const on = await ctx.git.git(["merge-base", "--is-ancestor", base, expected]);
+      if (on.code === 1) return "conflict";
+      if (on.code !== 0) return "unknown";
+    }
+    return (await ctx.git.mergeTree(expected, tip)) === null ? "conflict" : "merge";
+  } catch {
+    return "unknown";
+  }
 }
 
 /**
@@ -164,7 +214,10 @@ async function reopenUnlanded(ctx: PassCtx, mainHead: string, read?: MergeCheckR
   }
 }
 
-/** Carries out the plan: the fast-forward, the cars below cancelled and recorded merged, the member events. Returns the train after. */
+/**
+ * Carries out the plan: the fast-forward (or the merge, landingKind), the cars below cancelled and recorded merged, the member events.
+ * Returns the train after.
+ */
 export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: ReadonlySet<number>): Promise<Train> {
   if (plan.kind === "none") return train;
   const repo = ctx.repo;
@@ -186,7 +239,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     return true;
   };
   if (ctx.dryRun) {
-    for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch fast-forwards from ${short(plan.expected)} to ${short(tip)}` });
+    for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch moves from ${short(plan.expected)} to ${short(tip)}` });
     return train;
   }
 
@@ -228,12 +281,30 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     if (!(await holdMergeRoom(ctx.db, members.length, ctx.now))) { ctx.log(`  ${repo}: the daily merge limit has no room for ${members.length} PRs; waits`); return train; }
     leases.push(async () => freeMergeRoom(members.length));
     const at = ctx.now.toISOString();
+    if (plan.kind === "car" && !(await ctx.git.haveCar({ id: plan.car, commit_sha: tip, branch: cars[top]!.branch, fork: cars[top]!.fork }))) {
+      ctx.log(`  ${cars[top]!.branch}: its tip ${short(tip)} is not in the cache and could not be fetched; waits`);
+      return train;
+    }
+    // A repo that does not require up-to-date branches merges a tip the default branch has moved past (landingKind).
+    const kind = strictOf(ctx) ? "ff" : await landingKind(ctx, plan.kind === "car" ? cars[0]!.base : plan.expected, tip, plan.expected);
+    if (kind === "unknown") {
+      ctx.log(`  ${repo}: ${short(tip)} could not be checked against the default branch at ${short(plan.expected)}; waits`);
+      return train;
+    }
+    if (kind === "conflict") {
+      if (plan.kind === "single") { ctx.log(`  ${repo}#${plan.item.number}: no longer merges onto the default branch at ${short(plan.expected)}; not landed`); return train; }
+      const text = `${cars[top]!.branch} no longer merges onto the default branch at ${short(plan.expected)}; rebuilt on it`;
+      ctx.log(`  ${text}`);
+      return await rebuildUnder(ctx, train, 0, plan.expected, { text, cause: "outside" });
+    }
+    const via = kind === "merge" ? (plan.kind === "single" ? plan.item.number : topOf(cars[top]!)) : null;
+    if (kind === "merge" && via === null) {
+      ctx.log(`  ${cars[top]!.branch}: has no integration PR to merge; waits`);
+      return train;
+    }
     let landing = cars;
     if (plan.kind === "single") {
       landing = await openBurst(ctx.db, [{ repo, base: plan.expected, tip, below: null, root: plan.expected, members, state: "checking", summary: SINGLE_NOTE }], at, `train:${repo}:${at}`);
-    } else if (!(await ctx.git.haveCar({ id: plan.car, commit_sha: tip, branch: cars[top]!.branch, fork: cars[top]!.fork }))) {
-      ctx.log(`  ${cars[top]!.branch}: its tip ${short(tip)} is not in the cache and could not be fetched; waits`);
-      return train;
     }
     const topCar = landing[landing.length - 1]!;
     // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the landing for
@@ -281,14 +352,23 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         return train;
       }
     }
-    let r: Awaited<ReturnType<typeof ghFastForward>>;
+    let r: Awaited<ReturnType<typeof ghFastForward>> & { sha?: string | null };
     try {
       // The repo's lane is still this pass's job's, or another job's pass of the repo may run beside it: no push then.
       if (ctx.lane !== undefined && !(await keepMergeLane(ctx.db, repo, ctx.lane, new Date(ctx.deps.now().getTime() + MERGE_LANE_LEASE_MS).toISOString()))) {
         throw new MergeLaneLost(repo, ctx.lane, topCar.branch);
       }
-      for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
-      r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
+      const branch = await branchOf(ctx.db, repo);
+      const details = { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) };
+      // GitHub's merge takes no expected head: the head is read again right before it, and one that moved re-plans next pass.
+      const live = via !== null ? await ctx.deps.mainHead(repo, branch) : plan.expected;
+      if (live !== plan.expected) r = { code: 1, stdout: "", stderr: `the default branch moved to ${live ? short(live) : "an unread head"} since the plan`, sent: false };
+      else {
+        for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
+        r = via !== null
+          ? await ghMergeLanding(w, g, ctx.deps.exec, { repo, branch, number: via, tip, expected: plan.expected }, details)
+          : await ghFastForward(w, g, ctx.git, { repo, branch, expected: plan.expected, tip }, details);
+      }
     } catch (e) {
       await reopen();
       throw e;
@@ -305,8 +385,13 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: !person, main: plan.expected, batch: topCar.id });
       return train;
     }
-    ctx.log(`merge ${repo}: the default branch fast-forwarded to ${short(tip)} (${landing.map((c) => c.branch).join(", ")})`);
-    return await record(ctx, train, landing, tip, await movedOff(ctx, members));
+    // A merge whose commit GitHub's answer did not name is recorded at the tip: the next pass reads the merge's head as an outside
+    // push that holds the tip.
+    const sha = via !== null ? r.sha ?? tip : tip;
+    ctx.log(via !== null
+      ? `merge ${repo}: ${short(tip)} merged onto the default branch at ${short(plan.expected)} as ${short(sha)} (${landing.map((c) => c.branch).join(", ")})`
+      : `merge ${repo}: the default branch fast-forwarded to ${short(tip)} (${landing.map((c) => c.branch).join(", ")})`);
+    return await record(ctx, train, landing, sha, await movedOff(ctx, members));
   } finally {
     await release();
   }

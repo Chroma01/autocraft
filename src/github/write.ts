@@ -1686,6 +1686,30 @@ export async function ghFastForward(w: Writer, g: GuardedLand, git: Pick<Git, "g
     `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
 }
 
+/**
+ * Lands `tip` on the default branch `branch` of `repo` by merging pull request `number` (a car's integration PR, or a car of one's
+ * own PR) at that head with GitHub's merge, merge method `merge`, in a repo whose rules do not require up-to-date branches: the
+ * merge commit's parents are the branch's head and `tip`, so every PR whose head `tip` holds shows merged. GitHub refuses it when
+ * the PR is no longer at `tip`, or it does not merge cleanly; it merges onto the head GitHub has, which may be newer than
+ * `expected` (recorded with it). Only a land grant (guardLand) makes it, and the audit row names the PRs it lands. `sha`: the merge
+ * commit, when the merge went through.
+ */
+export async function ghMergeLanding(w: Writer, g: GuardedLand, exec: Exec, o: { repo: string; branch: string; number: number; tip: string; expected: string }, details: Details = {}): Promise<ExecResult & { sha: string | null }> {
+  covers(g, o.repo);
+  if (!("land" in g) || g.need !== "merge") throw new Error("a merge onto the default branch needs a land grant");
+  if (!SHA_TEXT.test(o.expected) || !SHA_TEXT.test(o.tip)) throw new Error("not a commit id");
+  if (!Number.isInteger(o.number) || o.number <= 0) throw new Error("not a pull request number");
+  exec = await laneExec(w, g, exec);
+  const shaOf = (r: ExecResult): string | null => {
+    try { const v = JSON.parse(r.stdout) as { sha?: unknown }; return typeof v.sha === "string" && SHA_TEXT.test(v.sha) ? v.sha : null; } catch { return null; }
+  };
+  const r = await recorded(w, idOf(w, g), "main-merge", `${o.repo}:${o.branch}`, { ...details, pr: o.number, commit: o.tip, expected: o.expected, prs: g.land.map((m) => m.number) },
+    () => exec("gh", ["api", "-X", "PUT", `repos/${slugOf(o.repo)}/pulls/${o.number}/merge`, "-f", "merge_method=merge", "-f", `sha=${o.tip}`]),
+    (r) => ({ sha: shaOf(r) }),
+    (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
+  return { ...r, sha: r.code === 0 ? shaOf(r) : null };
+}
+
 /** The HTTP status in gh's error text, or null. */
 export const httpStatus = (r: ExecResult): number | null => {
   const text = `${r.stderr} ${r.stdout}`;
