@@ -150,26 +150,36 @@ function compile(routes: Route[]): Compiled[] {
   return routes.map((r) => ({ ...r, parts: r.pattern.split("/").filter(Boolean) }));
 }
 
+/**
+ * A `:repo` parameter also takes a repo's `owner/name` as two segments: the web app sends it so, and a proxy that decodes an
+ * escaped slash (`owner%2Fname`) turns the one-segment form into it too. A route that matches the segments as they are wins.
+ */
 function match(routes: Compiled[], method: string, path: string): { route?: Compiled; params?: Record<string, string>; other: boolean } {
   const segs = path.split("/").filter(Boolean);
   let other = false;
-  for (const r of routes) {
-    if (r.parts.length !== segs.length) continue;
-    const params: Record<string, string> = {};
-    let ok = true;
-    for (let i = 0; i < segs.length && ok; i++) {
-      const p = r.parts[i]!;
-      if (p.startsWith(":")) {
-        try {
-          params[p.slice(1)] = decodeURIComponent(segs[i]!);
-        } catch {
-          ok = false;
-        }
-      } else ok = p === segs[i];
+  for (const joined of [false, true]) {
+    for (const r of routes) {
+      const at = joined ? r.parts.indexOf(":repo") : -1;
+      if (joined && at < 0) continue;
+      if (r.parts.length !== segs.length - (joined ? 1 : 0)) continue;
+      const own = joined ? [...segs.slice(0, at), `${segs[at]}/${segs[at + 1]}`, ...segs.slice(at + 2)] : segs;
+      const params: Record<string, string> = {};
+      let ok = true;
+      for (let i = 0; i < own.length && ok; i++) {
+        const p = r.parts[i]!;
+        if (p.startsWith(":")) {
+          try {
+            params[p.slice(1)] = i === at ? own[i]!.split("/").map(decodeURIComponent).join("/") : decodeURIComponent(own[i]!);
+          } catch {
+            ok = false;
+          }
+        } else ok = p === own[i];
+      }
+      if (!ok) continue;
+      if (r.method === method) return { route: r, params, other };
+      other = true;
     }
-    if (!ok) continue;
-    if (r.method === method) return { route: r, params, other };
-    other = true;
+    if (other) return { other };
   }
   return { other };
 }
