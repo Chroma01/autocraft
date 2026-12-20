@@ -857,6 +857,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "auto_review", "TEXT"],
   // When a sync last saw the PR marked ready for review (src/item/contract.ts ItemRow.readyAt).
   ["item_state", "ready_at", "TEXT"],
+  // The highest part number a fix-up gave one of the PR's outside findings (src/item/contract.ts ItemRow.outsideN).
+  ["item_state", "outside_n", "INTEGER"],
   // `github`: AutoCraft added the login as a maintainer because GitHub grants it write access to a tracked repo (src/dash/server/write-access.ts);
   // NULL: an operator set the row. `source_checked_at`: when GitHub last confirmed that write access for a `github` row.
   ["access", "source", "TEXT"],

@@ -385,7 +385,8 @@ export function nextPr(f: PrFacts): Next {
   // 10a. AutoCraft's own fix-up since the approval is checked before anything counts on it: a narrow review of its own diff and the
   // parts it targeted. Until it ends, an earlier review's cover does not reach past the fix-up (check 11, the pre-merge review). So is
   // a `do` that answered the review's recommendation, on goal review too, before check 10 asks: its check marks the parts it made
-  // fixed, so the question asks from their state instead of the review's words.
+  // fixed, so the question asks from their state instead of the review's words. So are the outside parts any fix-up did not change
+  // or made follow-ups, whatever the approval (src/item/facts.ts fixCheckOf).
   const fixCheck = goal === "merge" || goal === "review" ? f.review.fixCheck : undefined;
   if (fixCheck) {
     const { fixTask, parts, doHead } = fixCheck;

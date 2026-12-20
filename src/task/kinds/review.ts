@@ -599,7 +599,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
   const ofIssue = scope === "issue" || scope === "investigate";
-  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []), input?.diff);
+  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts, input.standing?.outsideN) : undefined, input?.context?.upstreams ?? []), input?.diff);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);

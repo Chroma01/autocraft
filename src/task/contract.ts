@@ -91,10 +91,10 @@ export type OutsidePart = OutsideFinding & { n: number };
 export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
 /**
  * The outcome a fix-up gave an outside part: `fixed` in its change (or already made at its head); `not-changed`, with the reason
- * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose. `lens`: the review lens that would
- * have caught a real one.
+ * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose, with its issue's `title` and `body` in
+ * the session's own words. `lens`: the review lens that would have caught a real one.
  */
-export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string };
+export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string; title?: string; body?: string };
 
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
@@ -459,6 +459,8 @@ export type TaskResult = {
    * one with no readable outcome is left out, so the next fix-up lists it again. The reducer adds them as outside parts.
    */
   outside?: OutsideOutcome[];
+  /** `fix`: the highest part number the run gave an outside finding, settled or not (ItemRow.outsideN). */
+  outsideN?: number;
   /**
    * `fix`, `do` a person asked for with instructions: the parts of the item those instructions leave out of the pull request, as
    * the session read them (SessionReport.dropped). The reducer drops each one the instructions name by number (personDrops).
@@ -992,7 +994,8 @@ export type DiscussionEntry = {
  * Who started the item and who approved its merge, as a task's prompt states them. `fixesOff`: the item is automatic work and its
  * repo's Fix switch is off (src/core/scope.ts gatesOf), so AutoCraft pushes no fix of its own to it.
  */
-export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved"> & {
+/** `outsideN`: new parts are numbered after it as after the item's parts (src/task/review/prompts.ts firstNewPart). */
+export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved" | "outsideN"> & {
   fixesOff?: boolean;
   /** The item is the repo's automatic review (src/item/auto-review.ts): the name people address AutoCraft by, for its post's last note. */
   autoReview?: { mention: string };

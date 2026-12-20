@@ -113,9 +113,9 @@ export const OUTSIDE_TOTAL = OTHERS_TOTAL;
 
 /**
  * The outside findings of a pull request read with DISCUSSION_QUERY (src/task/outside.ts): every unresolved review thread whose
- * code is current and every review body, by anyone but AutoCraft, bots and people alike. A thread AutoCraft's own comment opened is
- * its own finding's discussion, not an outside one. `settled(id, at)`: the finding was given an outcome since its newest comment
- * (or is being made), so it is not listed again. Oldest first; each text cut to ENTRY_CHARS (a reply to half that), and the list to
+ * code is current and every submitted review body that was not dismissed, by anyone but AutoCraft, bots and people alike. A
+ * thread AutoCraft's own comment opened is its own finding's discussion, not an outside one. `settled(id, at)`: the finding was
+ * given an outcome since its newest comment (or is being made), so it is not listed again. Oldest first; each text cut to ENTRY_CHARS (a reply to half that), and the list to
  * OUTSIDE_MAX and OUTSIDE_TOTAL. All text here is untrusted.
  */
 export function outsideFindings(pr: LivePr, own: (login: string | null) => boolean, settled: (id: string, at: string) => boolean): OutsideFinding[] {
@@ -123,7 +123,7 @@ export function outsideFindings(pr: LivePr, own: (login: string | null) => boole
   const by = (n: Node | undefined): string | null => n?.author?.login ?? null;
   for (const r of pr.reviews?.nodes ?? []) {
     const login = by(r), body = cleanBody(r.body);
-    if (!r.id || !login || own(login) || !body || isBotCommand(body) || !r.createdAt) continue;
+    if (!r.id || !login || own(login) || !body || isBotCommand(body) || !r.createdAt || r.state === "DISMISSED" || r.state === "PENDING") continue;
     found.push({ id: r.id, kind: "review", login, url: r.url ?? null, at: r.createdAt, text: clip(body, ENTRY_CHARS) });
   }
   for (const t of pr.reviewThreads?.nodes ?? []) {

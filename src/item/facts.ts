@@ -663,6 +663,8 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
  * the commits after the `do`, so it does not). `doHead` is its push.
  * A fix-up that pushed nothing but claimed parts a check had found not made (`claimed`) owes a check of those parts at the head, and
  * so does one that settled outside findings (src/item/reduce.ts outsideEnds); a fix-up's check also checks the outside parts it settled.
+ * Whatever the approval, a fix that settled outside parts as not changed or as follow-ups owes a check of those parts (`unfixed`), on
+ * goal review as on goal merge: a wrong reason would otherwise go unread. A part a person dropped since is final and not checked.
  */
 function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
   const checked = fixesChecked(tasks);
@@ -678,11 +680,18 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
     ? row.parts.filter((p) => p.state === "fixed" && p.fixedAt === t.headAtStart && (p.checkFailed ?? 0) > 0 && !!t.trigger.parts?.includes(p.n)).map((p) => p.n)
     : []);
   // The outside parts a fix settled (src/item/reduce.ts outsideEnds) are checked with its parts: one it fixed like a part, one it
-  // did not change or made a follow-up by its reason. One planned again since is no longer the fix's to answer for.
-  const outside = (t: Task): number[] => (t.kind === "fix" ? row.parts.filter((p) => p.outside !== undefined && p.taskId === t.id && p.state !== "planned").map((p) => p.n) : []);
-  const due = tasks.filter((t) => owesCheck(row, t) && !checked.has(t.id) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0 || (t.outcome === "nothing-to-do" && outside(t).length > 0)))
-    .sort((a, b) => a.id - b.id)[0];
+  // did not change or made a follow-up by its reason. One planned again since is no longer the fix's to answer for, and one a
+  // person dropped is final.
+  const outside = (t: Task): number[] => (t.kind === "fix"
+    ? row.parts.filter((p) => p.outside !== undefined && p.taskId === t.id && p.state !== "planned" && p.droppedBy === undefined).map((p) => p.n)
+    : []);
+  const unfixed = (t: Task): number[] => (t.kind === "fix" && (t.outcome === "pushed" || t.outcome === "nothing-to-do")
+    ? row.parts.filter((p) => p.outside !== undefined && p.taskId === t.id && (p.state === "listed" || (p.state === "dropped" && p.droppedBy === undefined))).map((p) => p.n)
+    : []);
+  const owed = (t: Task): boolean => owesCheck(row, t) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0 || (t.outcome === "nothing-to-do" && outside(t).length > 0));
+  const due = tasks.filter((t) => !checked.has(t.id) && (owed(t) || unfixed(t).length > 0)).sort((a, b) => a.id - b.id)[0];
   if (!due) return undefined;
+  if (!owed(due)) return { fixTask: due.id, parts: unfixed(due) };
   if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: [...claimed(due), ...outside(due)] };
   return { fixTask: due.id, parts: [...(due.trigger.parts ?? []), ...outside(due)], ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
 }

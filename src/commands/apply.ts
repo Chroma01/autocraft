@@ -118,10 +118,13 @@ export function recommendedImplement(rec: Recommendation | null | undefined): Ex
   return implement && !commands.some((c) => STOPS_IMPLEMENT.has(c.word)) ? implement : null;
 }
 
-/** The parts with instructions for the implementation added as a person's planned part, once. */
-export function withInstructions(parts: readonly Part[], instructions: string | undefined): Part[] {
+/**
+ * The parts with instructions for the implementation added as a person's planned part, once, numbered after the parts and `floor`
+ * (the item's highest outside finding number, ItemRow.outsideN).
+ */
+export function withInstructions(parts: readonly Part[], instructions: string | undefined, floor = 0): Part[] {
   if (!instructions || parts.some((p) => p.source === "person" && p.title === instructions)) return [...parts];
-  return [...parts, { n: Math.max(0, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
+  return [...parts, { n: Math.max(0, floor, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
 }
 
 /** The head the person saw (`head` of a request, a command or an answer event); null when the surface did not give one. */
@@ -543,7 +546,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         start(reviews ? "review" : "implement");
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
-        r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
         if (c.reviewFirst === true && !investigates) issueReviewAsked();
         if (investigates) {
           investigation();
@@ -590,7 +593,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           r.approved = c.thenMerge ? keepApproval() : null;
           r.fullReview = false;
           if (!ended || recommended) r.afterReview = "plan";
-          r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+          r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
           if (investigates) investigation();
           else issueReviewAsked();
           lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)

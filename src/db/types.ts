@@ -1636,6 +1636,7 @@ export interface ItemState {
   answers: string | null;
   auto_review: string | null;
   ready_at: string | null;
+  outside_n: number | null;
 }
 
 export interface ItemStatus {
@@ -2315,11 +2316,11 @@ export interface OutsideAdmitted {
 }
 
 export interface OutsideFindings {
-  task_id: number;
-  finding_id: string;
-  kind: string;
   repo: string;
   number: number;
+  finding_id: string;
+  task_id: number;
+  kind: string;
   n: number;
   login: string;
   url: string | null;
@@ -2333,6 +2334,7 @@ export interface OutsideFindings {
   lens: string | null;
   head: string | null;
   settled_at: string | null;
+  checked_at: string | null;
 }
 
 export interface OutsideHolds {
@@ -2341,6 +2343,12 @@ export interface OutsideHolds {
   author: string;
   kind: string;
   reason: string;
+}
+
+export interface OutsideListings {
+  task_id: Generated<number>;
+  listed: number;
+  read_at: string;
 }
 
 export interface OutsideReleased {
@@ -3843,6 +3851,7 @@ export interface DB {
   outside_admitted: OutsideAdmitted;
   outside_findings: OutsideFindings;
   outside_holds: OutsideHolds;
+  outside_listings: OutsideListings;
   outside_released: OutsideReleased;
   overlap_tries: OverlapTries;
   own_commits: OwnCommits;
@@ -4121,6 +4130,7 @@ export interface DB {
   "main.outside_admitted": OutsideAdmitted;
   "main.outside_findings": OutsideFindings;
   "main.outside_holds": OutsideHolds;
+  "main.outside_listings": OutsideListings;
   "main.outside_released": OutsideReleased;
   "main.overlap_tries": OverlapTries;
   "main.own_commits": OwnCommits;
@@ -4355,7 +4365,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "review_asked_at", "answers", "auto_review", "ready_at"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "review_asked_at", "answers", "auto_review", "ready_at", "outside_n"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -4401,8 +4411,9 @@ export const COLUMNS = {
   opus_review_history: ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "trigger", "job_id", "decision", "doubts", "lifted_at"],
   opus_reviews: ["repo", "number", "head_oid", "run_id", "at", "model", "mode", "base_head", "verdict", "sure", "reason", "fixes", "risks", "base_ref", "seen_at", "disc_hash", "public_review", "summary", "why", "conflicts", "claims", "blocked_by", "workflow", "size_cap", "decision", "doubts"],
   outside_admitted: ["repo", "number", "at"],
-  outside_findings: ["task_id", "finding_id", "kind", "repo", "number", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at"],
+  outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
+  outside_listings: ["task_id", "listed", "read_at"],
   outside_released: ["repo", "number", "by", "at"],
   overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "onto_tree", "tree", "at"],
   own_commits: ["repo", "sha", "action", "at"],

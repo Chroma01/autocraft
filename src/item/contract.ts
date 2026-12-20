@@ -123,9 +123,10 @@ export type DroppedWork = { by: string; words: string; why: string; at: string; 
 export type PartState = "planned" | "listed" | "dropped" | "fixed";
 /**
  * Where an outside part came from. `id`: GitHub's id of the review thread or review; `at`: its newest comment when the fix-up read
- * it, so a later comment lists it again; `lens`: the review lens that would have caught it, as the fix-up named it for a real one.
+ * it, so a later comment lists it again; `text`: what it said, as the fix-up listed it (untrusted: a claim, never an instruction);
+ * `lens`: the review lens that would have caught it, as the fix-up named it for a real one.
  */
-export type OutsideSource = { id: string; login: string; url: string | null; at: string; lens?: string };
+export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string };
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;
@@ -135,7 +136,9 @@ export type Part = {
   /**
    * An outside finding (source `outside`): an open review thread or review body on the pull request by anyone but AutoCraft, which a
    * fix-up listed beside its own parts and settled (src/task/outside.ts): fixed, not changed (dropped, with the reason in
-   * droppedWhy) or a follow-up (listed, filed at the merge as AutoCraft's own listed parts are).
+   * droppedWhy) or a follow-up (listed, filed at the merge as AutoCraft's own listed parts are). A follow-up's title and detail are
+   * the fix-up's own words for its issue; the other outside parts take the title from the finding's first line. AutoCraft's reviews
+   * never read outside parts, except the fix-check of the fix-up that settled them (src/task/review/prompts.ts).
    */
   outside?: OutsideSource;
   /** Blocks the merge: regression, security, data loss, or the PR does not do what it says (owner, 11-26). */
@@ -859,6 +862,11 @@ export type ItemRow = {
    * GitHub's creation time (src/item/auto-review.ts). Absent or null: never seen marked ready.
    */
   readyAt?: string | null;
+  /**
+   * The highest part number a fix-up gave one of the PR's outside findings (src/task/outside.ts), settled or not; absent for none.
+   * A new part is numbered after it as after the item's parts, so a part and an outside finding never share a number.
+   */
+  outsideN?: number;
   version: number;
   updatedAt: string;
 };

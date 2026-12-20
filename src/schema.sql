@@ -3936,18 +3936,21 @@ CREATE TABLE IF NOT EXISTS task_run_stages (
   PRIMARY KEY (run_id, stage)
 );
 
--- The outside findings a fix task listed beside its own parts (src/task/outside.ts): open review threads and review bodies on
--- the pull request by anyone but AutoCraft, read live when the task's first try starts. One row per finding the task listed, so
--- a later try lists the same ones under the same numbers. finding_id: GitHub's id of the thread or review; kind: thread |
--- review; n: the part number the task gave it; text: what it says, as the session got it; last_at: its newest comment when read. outcome (fixed | not-changed | follow-up), reason, lens and head
--- (the head the fix-up ended at) are written when the run that settled it ends; NULL while unsettled. A count of the real ones
--- (fixed, follow-up) per repo and lens measures what AutoCraft's own review misses.
+-- The outside findings fix tasks listed beside their own parts (src/task/outside.ts): open review threads and review bodies on the
+-- pull request by anyone but AutoCraft, read live when a task's first try starts. One row per finding of the item: task_id is the
+-- task that listed it last, so that task's later tries list the same ones under the same numbers. finding_id: GitHub's id of the
+-- thread or review; kind: thread | review; n: the part number that task gave it; text: what it says, as the session got it;
+-- last_at: its newest comment when read. outcome, reason, lens and head (the head the fix-up ended at) are written when the run
+-- that settled it ends: fixed | not-changed | follow-up; planned when the fix-up's check found that outcome did not hold and
+-- planned it again. checked_at: when that check read it (it confirmed the outcome, or planned it). The latest outcome stays until
+-- a later fix-up settles the finding again. A count of the real ones (fixed, follow-up, planned) per repo and lens measures what
+-- AutoCraft's own review misses.
 CREATE TABLE IF NOT EXISTS outside_findings (
-  task_id INTEGER NOT NULL,
-  finding_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('thread', 'review')),
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
+  finding_id TEXT NOT NULL,
+  task_id INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('thread', 'review')),
   n INTEGER NOT NULL,
   login TEXT NOT NULL,
   url TEXT,
@@ -3956,14 +3959,23 @@ CREATE TABLE IF NOT EXISTS outside_findings (
   text TEXT NOT NULL,
   last_at TEXT NOT NULL,
   read_at TEXT NOT NULL,
-  outcome TEXT CHECK (outcome IN ('fixed', 'not-changed', 'follow-up')),
+  outcome TEXT CHECK (outcome IN ('fixed', 'not-changed', 'follow-up', 'planned')),
   reason TEXT,
   lens TEXT,
   head TEXT,
   settled_at TEXT,
-  PRIMARY KEY (task_id, finding_id)
+  checked_at TEXT,
+  PRIMARY KEY (repo, number, finding_id)
 );
-CREATE INDEX IF NOT EXISTS outside_findings_item ON outside_findings(repo, number);
+CREATE INDEX IF NOT EXISTS outside_findings_task ON outside_findings(task_id);
+
+-- The fix tasks that listed their outside findings (src/task/outside.ts), with how many they listed (0 for none, or a read that
+-- failed): a task lists once, so a later try or a continuation of its session never adds a finding its session did not see.
+CREATE TABLE IF NOT EXISTS outside_listings (
+  task_id INTEGER PRIMARY KEY,
+  listed INTEGER NOT NULL,
+  read_at TEXT NOT NULL
+);
 
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.

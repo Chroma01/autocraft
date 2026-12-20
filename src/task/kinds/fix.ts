@@ -26,7 +26,7 @@ export const fixKind: KindModule = {
     const description = descriptionOf(report, parts);
     const listed = task.trigger.outside ?? [];
     const outside = outsideOutcomes(report, listed);
-    const also = { ...(description && { description }), ...(outside.length && { outside }) };
+    const also = { ...(description && { description }), ...(outside.length && { outside }), ...(listed.length && { outsideN: Math.max(...listed.map((p) => p.n)) }) };
     const lines = outsideSummary(listed, outside);
     const r = lines ? { ...report, summary: `${report.summary.trimEnd()}\n\n${lines}` } : report;
     return pushingEnd(r, task.item.repo, { fixedParts: parts, ...also }, report.outcome === "nothing-to-do" ? { fixedParts: parts, ...also } : {});

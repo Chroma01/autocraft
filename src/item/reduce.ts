@@ -913,7 +913,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
 function handedOver(applied: ReturnType<typeof applyCommands>, event: { commands: readonly unknown[]; handed?: string[] }, row: ItemRow): ReturnType<typeof applyCommands> {
   if (!event.handed?.length || row.kind !== "pr") return applied;
   const before = applied.row.parts;
-  const parts = event.handed.reduce<Part[]>((ps, title) => withInstructions(ps, title), [...before]);
+  const parts = event.handed.reduce<Part[]>((ps, title) => withInstructions(ps, title, applied.row.outsideN), [...before]);
   const added = parts.slice(before.length).map((p) => p.n);
   if (!added.length) return applied;
   const line = t("Plans part {parts}: instructions given on the issue that its implementation did not make.", { parts: added.join(", ") });
@@ -1645,30 +1645,37 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
 /** The characters of an outside finding's first line its part takes as its title. */
 const OUTSIDE_TITLE_CHARS = 120;
 
+/** The number a new part of `row` takes after the item's parts and its outside findings (ItemRow.outsideN), given `taken` numbers. */
+const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, row.outsideN ?? 0, ...taken) + 1;
+
 /**
  * The outside findings a fix settled (TaskResult.outside, src/task/outside.ts) become outside parts of the item, numbered as the run
  * listed them (or after the item's parts, when a part added since holds that number): one it fixed is fixed at the head the run
- * ended at (its push, or the head it found it made at); a follow-up is listed, filed at the merge as AutoCraft's own listed parts are;
- * one it did not change is dropped with its reason. Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the item
- * already has at the same newest comment is not added again. Pure.
+ * ended at (its push, or the head it found it made at); a follow-up is listed, under the title and body the session wrote for its
+ * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The part keeps
+ * the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
+ * item already has at the same newest comment is not added again. The highest number the run listed is kept (ItemRow.outsideN), so
+ * no later part takes the number of a finding the run left unsettled. Pure.
  */
 function outsideEnds(row: ItemRow, task: Task, result: TaskResult, head: string | null, at: string): void {
-  const given = task.kind === "fix" && !result.reportLost ? result.outside ?? [] : [];
+  if (task.kind !== "fix" || result.reportLost) return;
+  if (result.outsideN !== undefined) row.outsideN = Math.max(row.outsideN ?? 0, result.outsideN);
+  const given = result.outside ?? [];
   if (!given.length) return;
   const taken = new Set(row.parts.map((p) => p.n));
   const known = new Set(row.parts.flatMap((p) => (p.outside ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
   for (const o of given) {
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
-    const n = taken.has(o.n) ? Math.max(0, ...taken) + 1 : o.n;
+    const n = taken.has(o.n) ? nextFree(row, taken) : o.n;
     taken.add(n);
     const first = o.text.split("\n").find((l) => l.trim())?.trim() ?? o.login;
     const title = first.length > OUTSIDE_TITLE_CHARS ? `${first.slice(0, OUTSIDE_TITLE_CHARS - 1)}…` : first;
     const part: Part = {
-      n, title, detail: o.text, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
-      outside: { id: o.id, login: o.login, url: o.url, at: o.at, ...(o.lens && { lens: o.lens }) }, state: "listed",
+      n, title, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
+      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }) }, state: "listed",
     };
     row.parts.push(o.outcome === "fixed" ? { ...part, state: "fixed", ...(head && { fixedAt: head }) }
-      : o.outcome === "follow-up" ? { ...part, ...(o.severity && { severity: o.severity }) }
+      : o.outcome === "follow-up" ? { ...part, title: o.title ?? title, ...(o.body && { detail: o.body }), ...(o.severity && { severity: o.severity }) }
         : { ...part, state: "dropped", droppedAt: at, droppedWhy: o.reason ?? "" });
   }
 }
@@ -1703,7 +1710,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const promote = new Map<number, NonNullable<TaskResult["findings"]>[number]>();
   const verifying = task.trigger.verify ?? [];
   const taken = new Set(before);
-  const free = () => Math.max(0, ...taken) + 1;
+  const free = () => nextFree(row, taken);
   const added: Part[] = [];
   const addedKeys = new Set<string>();
   result.findings.forEach((f, i) => {
@@ -1718,7 +1725,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     if (addedKeys.has(k)) return;
     addedKeys.add(k);
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
-    const said = f.n ?? Math.max(0, ...before) + 1 + i;
+    const said = f.n ?? nextFree(row, before) + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
     // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
@@ -1801,7 +1808,7 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
  * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
  * (`notMade`) for the fix-up that makes it again. The targeted parts include the outside parts the fix-up settled (outsideEnds):
- * a finding that names one it did not change (dropped with its reason) or made a follow-up plans it the same way.
+ * a finding that names one it did not change (dropped with its reason) or made a follow-up plans it the same way; one a person dropped stays dropped.
  * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
  * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
  */
@@ -1810,7 +1817,8 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const targeted = new Set(task.trigger.parts ?? []);
   const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
-  // One that restates a part a person dropped names it too, and such a part is never planned again (below); an outside part the fix-up did not change is dropped with its reason, and a finding that names it plans it.
+  // One that restates a part a person dropped names it too, and such a part is never planned again (below); an outside part the
+  // fix-up did not change is dropped with its reason, and a finding that names it plans it, unless a person dropped it since.
   const restated = new Map(row.parts.filter((p) => targeted.has(p.n)).map((p) => [partKey(p), p.n] as const));
   const findings = (result.findings ?? []).map((f) => { const n = f.part === undefined ? restated.get(partKey(f)) : undefined; return n === undefined ? f : { ...f, part: n }; });
   const twice: number[] = [];
@@ -1829,7 +1837,12 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   }
   // What the check found missing is kept with the part, so the fix-up that makes it again reads it.
   const reasons = new Map<number, string>();
-  for (const f of findings) if (f.part !== undefined) reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
+  const titles = new Map<number, string>();
+  for (const f of findings) {
+    if (f.part === undefined) continue;
+    reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
+    if (!titles.has(f.part) && f.title.trim()) titles.set(f.part, f.title.trim());
+  }
   const doHead = task.trigger.doHead;
   if (doHead !== undefined) {
     // The check of a `do` that answered a recommendation: the parts it made are fixed at its push. One it did not make keeps its
@@ -1841,12 +1854,14 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     });
   } else {
     row.parts = row.parts.map((p) => {
-      // An outside part the fix-up did not change is dropped with its reason; a check that finds the reason wrong plans it.
-      if (!reasons.has(p.n) || (p.state === "dropped" && (p.outside === undefined || !targeted.has(p.n)))) return p;
+      // An outside part the fix-up did not change is dropped with its reason; a check that finds the reason wrong plans it. A part
+      // a person dropped stays dropped, an outside one too.
+      if (!reasons.has(p.n) || (p.state === "dropped" && (p.outside === undefined || !targeted.has(p.n) || p.droppedBy !== undefined))) return p;
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
-      const { droppedAt: _a, droppedWhy: _w, droppedBy: _b, ...rest } = p;
-      return { ...(p.outside ? rest : p), state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+      // An outside part planned again takes the check's title: the other reviewer's words stay only in its source, as a claim.
+      const { droppedAt: _a, droppedWhy: _w, ...rest } = p;
+      return { ...rest, ...(p.outside && { title: titles.get(p.n) ?? p.title }), state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
     });
   }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
@@ -1873,7 +1888,7 @@ function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean)
   if (then === "fix-up" || asks || row.goal !== "review") return;
   const implement = recommendedImplement(result.recommendation);
   if (!implement) return;
-  row.parts = withInstructions(row.parts, implement.instructions);
+  row.parts = withInstructions(row.parts, implement.instructions, row.outsideN);
   if (then === "plan") row.afterReview = "plan";
   else row.goal = "implement";
 }

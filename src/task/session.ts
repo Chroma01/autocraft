@@ -347,7 +347,7 @@ export const inputDeps: InputDeps = {
     if (!row) return null;
     const fixesOff = automatic(row) && !repoGates(tracked.get(item.repo)).fix;
     const mention = automatic(row) && row.goal === "review" ? shownMention(appSlug(), await mentionName(db)) : null;
-    return { goal: row.goal, started: row.started, approved: row.approved, ...(fixesOff && { fixesOff }), ...(mention && { autoReview: { mention } }) };
+    return { goal: row.goal, started: row.started, approved: row.approved, ...(row.outsideN !== undefined && { outsideN: row.outsideN }), ...(fixesOff && { fixesOff }), ...(mention && { autoReview: { mention } }) };
   },
   async repoDocs(db, repo, rows) {
     const kept = rows?.repo(repo);

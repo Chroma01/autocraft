@@ -74,7 +74,7 @@ export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "
  */
 export const partLine = (p: Pick<Part, "n" | "title" | "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "fixedAt" | "filedAs" | "filedIn">>, s: PartsShown): string => {
   const followUp = p.state === "listed" && !s.fix.includes(p.n) && !s.unfiled.includes(p.n) && (s.approved || s.merges);
-  if (p.outside) return `- **${p.n}** ${plain(p.title)} (${outsideTag(p, followUp)})`;
+  if (p.outside) return `- **${p.n}** ${outsideProse(p.title)} (${outsideTag(p, followUp)})`;
   return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
 };
 
@@ -90,8 +90,8 @@ function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "dro
   const from = o.url ? t("from [{login}]({url})", { login: o.login, url: o.url }) : t("from {login}", { login: o.login });
   if (p.state === "fixed") return p.fixedAt ? t("{from}; fixed in {sha}", { from, sha: p.fixedAt.slice(0, 7) }) : t("{from}; fixed", { from });
   if (p.state === "dropped") {
-    const why = plain((p.droppedWhy ?? "").replace(/\s+/g, " ").trim());
-    return t("{from}; not changed: {reason}", { from, reason: why.length > OUTSIDE_REASON_SHOWN ? `${why.slice(0, OUTSIDE_REASON_SHOWN - 1)}…` : why });
+    const why = (p.droppedWhy ?? "").replace(/\s+/g, " ").trim();
+    return t("{from}; not changed: {reason}", { from, reason: outsideProse(why.length > OUTSIDE_REASON_SHOWN ? `${why.slice(0, OUTSIDE_REASON_SHOWN - 1)}…` : why) });
   }
   if (p.state === "listed" && p.filedAs !== undefined) return t("{from}; follow-up {ref}", { from, ref: p.filedIn ? `${p.filedIn}#${p.filedAs}` : `#${p.filedAs}` });
   if (followUp) return t("{from}; follow-up", { from });
@@ -139,6 +139,13 @@ function verdictText(v: ViewInvestigation["investigation"]["verdict"]): string {
  */
 export const INVESTIGATION_PROSE_MAX = 1500;
 export const INVESTIGATION_PROSE_TOTAL = 10_000;
+
+/**
+ * Text that came from another reviewer, or a model's words about it, in the comment: prose, with no link either. Brackets are escaped,
+ * so no Markdown link forms, and an address is shown as code, so GitHub does not link it.
+ */
+const outsideProse = (s: string): string => prose(s)
+  .replace(/((?<![A-Za-z0-9])(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s`]*)|[[\]]/gi, (m: string, url: string | undefined) => (url ? `\`${url}\`` : `\\${m}`));
 
 /** Model prose in the comment: one line, no mentions or HTML, and no item reference (`#12`), which would link and notify that item. */
 const prose = (s: string): string => plain(s.replace(/\s+/g, " ").trim()).replace(/(?<![A-Za-z0-9&/])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
