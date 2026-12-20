@@ -2,7 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, ReassignReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
 import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport, TrustedUser } from "./types";
 import type {
   DownloadsReport,
@@ -113,6 +113,8 @@ export interface Api {
     notesRead(repo: RepoName, number: number): Promise<{ read: number }>;
     /** The sender, or an operator, withdraws a message (its entry's `key`) whose work waits for a Task Runner. */
     withdraw(repo: RepoName, number: number, key: string): Promise<WithdrawReply>;
+    /** Moves the open decision `question` (the id the page showed) to the login `to`; see ReassignShape for who may. */
+    reassign(repo: RepoName, number: number, body: { question: number; to: string }): Promise<ReassignReply>;
     /** The work of the last 7 days: the task half of the Stats page. */
     stats(): Promise<StatsResponse>;
     /** Merges per day and the period's reviews, implementations and backlog change, for the last 7 or 30 days. */
