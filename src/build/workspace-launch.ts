@@ -32,9 +32,10 @@
 // A lost node (src/build/lost-nodes.ts): a starting workspace whose pod or volume is there moves to a new volume, a seeding or
 // ready one parks, and a parked one's volume there is deleted (unless its last checkpoint failed); pods there are deleted with
 // no grace, and none of them holds the pool back.
-// An unreachable node (the API server cannot reach its kubelet, src/build/lost-nodes.ts): new pods on a fresh volume go to the
-// other nodes, and a seed on a fresh volume that fails for it starts again on a new pod and volume without using a try. Pods
-// there are left running.
+// An unreachable node (the API server cannot reach its kubelet, src/build/lost-nodes.ts): the pool counts no room there, new pods
+// on a fresh volume are kept off it, and a seed on a fresh volume that fails for it starts again on a new pod and volume without
+// using a try, up to KUBELET_MOVES times. Pods there are left running. A pod kept off a node that is no longer marked, and
+// unscheduled for AVOID_STALE_MS, is made again without that.
 // A review's own workspace ends once its job is gone and not resuming, or, made outside a job, once parked (reviewWorkspaceDone).
 // An item session's workspace ends once its session has ended (sessionRelease).
 // A workspace that leaves its slot (parked, ended, failed) sends the item core a capacity-freed re-check.
@@ -310,7 +311,7 @@ async function envPass(c: Ctx): Promise<void> {
   // The agent build share: slots whose build pod ended or never came go back.
   await syncAgentBuildSlots(c.d.db, c.env.id, pods, c.now()).catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: agent build slots: ${errText(e)}`));
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
-  ({ lost: c.lost, unreachable: c.unreachable } = await readNodeTrouble(c.d.capacity, c.now()));
+  ({ lost: c.lost, unreachable: c.unreachable } = await readNodeTrouble(c.d.capacity, c.d.db, c.now()));
   markFull(c, pods);
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
@@ -1034,6 +1035,16 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
         return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
       }
     }
+    // Kept off nodes of which one is reachable again, and placed nowhere else: made again without that, as a create would now.
+    const avoided = avoidedNodes(pod);
+    if (avoided.some((n) => !c.unreachable.has(n)) && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > AVOID_STALE_MS) {
+      const name = workspaceName(w.id, now.toString(36));
+      const at = new Date(now).toISOString();
+      if (!await patchIf(c, w, ["starting"], { pod: w.pod }, { pod: name, create_tries: 0, pod_created_at: null, updated_at: at })) return;
+      c.d.log(`workspace launcher: workspace ${w.id}: its pod kept off ${avoided.join(", ")} found no other node, and the API server reaches ${avoided.filter((n) => !c.unreachable.has(n)).join(", ")} again; making it again`);
+      await c.api.deletePod(c.s.namespace, w.pod!).catch(() => {});
+      return;
+    }
     // A resume onto a kept volume, which local-path pins to its node (`node`): a pod that cannot go there may mean the node is gone.
     if (w.volume_fresh === 0 && w.node !== null && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > RESUME_PENDING_MS) {
       const gone = await volumeNodeGone(c, w.node, sched.message ?? "", now);
@@ -1446,19 +1457,33 @@ async function seed(c: Ctx, id: number): Promise<void> {
   }
 }
 
+/** How long a pod kept off a node that is no longer unreachable may stay unscheduled before it is made again without that. */
+const AVOID_STALE_MS = 2 * 60_000;
+
+/** The nodes a workspace pod's spec keeps it off (pods.ts avoiding). */
+const avoidedNodes = (pod: KPod): string[] => {
+  const req = (pod.spec as { affinity?: { nodeAffinity?: { requiredDuringSchedulingIgnoredDuringExecution?: { nodeSelectorTerms?: { matchExpressions?: { key: string; operator: string; values?: string[] }[] }[] } } } } | undefined)
+    ?.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution;
+  return (req?.nodeSelectorTerms ?? []).flatMap((t) => (t.matchExpressions ?? []).filter((x) => x.key === "kubernetes.io/hostname" && x.operator === "NotIn").flatMap((x) => x.values ?? []));
+};
+
+/** Starts a workspace moves off unreachable nodes (unreachableReseat); a seed that fails so after them fails as any other. */
+const KUBELET_MOVES = 2;
+
 /**
  * A seed on a fresh volume that failed because the API server cannot reach its node's kubelet (kube-api.ts retried it already):
  * the node is marked unreachable and the workspace starts again on a new pod and volume, which the create keeps off that node,
- * without using a seed or create try. Not when every node reads as unreachable (readNodeTrouble): the seed fails as any other.
- * True when it moved.
+ * without using a seed or create try. Not when every node reads as unreachable (readNodeTrouble), nor after KUBELET_MOVES such
+ * moves: the seed then fails as any other. True when it moved.
  */
 async function unreachableReseat(c: Ctx, w: WorkspaceRow, e: unknown): Promise<boolean> {
-  if (!kubeletUnreachable(e) || w.volume_fresh !== 1 || !w.node) return false;
-  markKubeletUnreachable(w.node, c.now());
-  if (!(await readNodeTrouble(c.d.capacity, c.now())).unreachable.has(w.node)) return false;
+  if (!kubeletUnreachable(e) || w.volume_fresh !== 1 || !w.node || w.kubelet_moves >= KUBELET_MOVES) return false;
+  await markKubeletUnreachable(c.d.db, w.node, c.now()).catch(() => {});
+  if (!(await readNodeTrouble(c.d.capacity, c.d.db, c.now())).unreachable.has(w.node)) return false;
   const name = workspaceName(w.id, c.now().toString(36));
   const why = `the cluster's API server cannot reach node ${w.node} (${errText(e)})`;
-  if (!await moveWorkspace(c.d.db, w.id, ["seeding"], "starting", { pod: name, pvc: name, node: null, create_tries: 0, pod_created_at: null, ...lostWarm(w, why) }, c.now())) return false;
+  const set = { pod: name, pvc: name, node: null, create_tries: 0, pod_created_at: null, kubelet_moves: w.kubelet_moves + 1, ...lostWarm(w, why) };
+  if (!await moveWorkspace(c.d.db, w.id, ["seeding"], "starting", set, c.now())) return false;
   c.state.seedTries.delete(w.id);
   c.d.log(`workspace launcher: workspace ${w.id}: seeding failed: ${why}; starting again on another node`);
   // The kubelet is alive and takes the delete from the API server as usual.

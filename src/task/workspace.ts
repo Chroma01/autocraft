@@ -11,6 +11,7 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
+import { kubeletMarker } from "../build/lost-nodes.ts";
 import { latestSeedFetch, recordNoFetch, recordNoMirror, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_FALLBACK_MS, READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
@@ -80,7 +81,7 @@ const short = (s: string) => s.slice(0, 8);
 
 /** The cluster API, guarded by the database fence; a box that is not in the cluster has none (infra, layer cluster). */
 export function clusterApi(db: Db): KubeApi {
-  const api = inClusterApi();
+  const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   if (!api) throw new InfraError("cluster", "this process is not in the cluster, so it cannot reach a workspace");
   return guardedApi(api, () => assertFence(db));
 }

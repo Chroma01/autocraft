@@ -51,7 +51,7 @@ import { capRequest, computeCapacity, feedbackCapacity, heldByRuns, overQuota, p
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { volumeStall, volumeWaitText, waitsOnVolume, type VolumeStall } from "./volumes.ts";
-import { claimNode, hhmm, lostNodeOf, NO_LOST_NODES, nodeTroubleText, onLostNode, readNodeTrouble, type LostNodes, type UnreachableNodes } from "./lost-nodes.ts";
+import { claimNode, hhmm, kubeletMarker, lostNodeOf, lostNodes as nodesLost, NO_LOST_NODES, nodeTroubleText, onLostNode, readNodeTrouble, readUnreachable, type LostNodes, type UnreachableNodes } from "./lost-nodes.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
 import { decideCargoWarm, decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
@@ -451,7 +451,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     await offline(`The Kubernetes API did not answer: ${(e as Error).message}`);
     return null;
   }
-  ({ lost: ctx.lost, unreachable: ctx.unreachable } = await readNodeTrouble(d.capacity, now()));
+  ({ lost: ctx.lost, unreachable: ctx.unreachable } = await readNodeTrouble(d.capacity, db, now()));
   // A claim pinned to a lost node waits on the node, not on the provisioner: its run starts again elsewhere (advance).
   const stall = ctx.stall = volumeStall(ctx.pvcs.filter((v) => !ctx.lost.has(claimNode(v) ?? "")), now(), ns);
   // Claims need the capabilities, before any health is known.
@@ -957,7 +957,13 @@ async function firstWarmRead(state: LauncherState, signal: AbortSignal): Promise
 async function readView(c: CapCtx, reads: PassReads): Promise<CapView> {
   const api = c.d.capacity!, ns = c.s.namespace;
   try {
-    reads.nodes ??= api.listNodes().then((ns) => ns.map(toCapNode));
+    // A node whose kubelet the API server cannot reach (src/build/lost-nodes.ts) offers no room: pods placed there could not be
+    // reached.
+    reads.nodes ??= api.listNodes().then(async (ns) => {
+      const now = (c.d.now ?? Date.now)();
+      const cut = await readUnreachable(c.d.db, ns, nodesLost(ns, now), now);
+      return ns.map((n) => ({ ...toCapNode(n), ...(cut.has(n.metadata.name) && { unreachable: true }) }));
+    });
     let q = reads.quotas.get(ns);
     if (!q) {
       q = api.getQuota(ns);
@@ -1046,7 +1052,7 @@ async function readView(c: CapCtx, reads: PassReads): Promise<CapView> {
     // A run is capped to a node that can take pods now (Ready, uncordoned, no NoSchedule or NoExecute taint), when there is
     // one, so its reservation can be placed.
     const bounds: CapBounds = {
-      rooms: arch.map((n, i) => ({ node: n.name, room: room[i]!, usable: n.ready && !n.unschedulable && !n.tainted })), hard, at: (c.d.now ?? Date.now)(),
+      rooms: arch.map((n, i) => ({ node: n.name, room: room[i]!, usable: n.ready && !n.unschedulable && !n.tainted && !n.unreachable })), hard, at: (c.d.now ?? Date.now)(),
     };
     c.state.lastCap.set(viewKey(c.s), bounds);
     const tooLarge = (r: Res): { text: string; by: "nodes" | "quota" } | null => {
@@ -1129,8 +1135,7 @@ async function warmTargetOf(c: EnvCtx, t: TaskRow) {
 
 /**
  * Places a run under cluster capacity: picks its node in placeOrder (warm nodes first unless they hold more build runs than
- * the others, then fewer build runs, less CPU in use, more free room; never `avoid` or a node whose kubelet the API server cannot
- * reach) and
+ * the others, then fewer build runs, less CPU in use, more free room; with `avoid`, any other node that fits before it) and
  * records node and reservation; the task pod prefers that node, and the run moves to the node the scheduler picks (advance).
  * Without a view the node is left to the scheduler, whose choice the task pod's preference keeps away from heavy step pods
  * (pods.ts AWAY_FROM_HEAVY), and learnt from the pod. Books the room against the workspace pass's views (book) and returns the
@@ -1140,7 +1145,7 @@ async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoi
   const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
   let node: string | null = null;
   if (view && !("error" in view)) {
-    node = view.cap.take(res, placeOrder(view.cap.nodes, warmNodes(c, t), view.runs, view.cpuUse, new Set([...c.unreachable.keys(), ...(avoid ? [avoid] : [])])));
+    node = view.cap.take(res, placeOrder(view.cap.nodes, warmNodes(c, t), view.runs, view.cpuUse, avoid));
     if (node) view.runs.set(node, (view.runs.get(node) ?? 0) + 1);
   }
   const booking: Booking | null = node === null ? null : { ns: c.s.namespace, node, res };
@@ -1216,7 +1221,9 @@ async function createPod(c: EnvCtx, run: Run, t: TaskRow, stage: number, spec: (
   const now = c.now();
   const left = leftSec(c, run);
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
-  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), endsAt: Math.floor(now / 1000 + Math.max(60, Math.min(deadlineSec, left))), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(runCap ? { runCap } : {}), ...(lane ? { lane } : {}) };
+  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), endsAt: Math.floor(now / 1000 + Math.max(60, Math.min(deadlineSec, left))), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(runCap ? { runCap } : {}), ...(lane ? { lane } : {}),
+    // A later stage stays on its volume's node.
+    ...(stage === STAGE_TASK && c.unreachable.size ? { avoid: [...c.unreachable.keys()] } : {}) };
   const at = new Date(now).toISOString();
   await patchRun(c.d.db, run.task_id, { stage, pod: name, pod_created_at: at });
   Object.assign(run, { stage, pod: name, pod_created_at: at });
@@ -1989,7 +1996,7 @@ export function pendingPodAges(nowMs: number, freshMs = 60_000): number[] | null
 }
 
 export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string) => void, guard?: () => Promise<void>): void {
-  const api = inClusterApi();
+  const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   const placement = api && {
     getConfigMap: api.getConfigMap,
     patchConfigMap: async (ns: string, name: string, patch: object) => (await guard?.(), await api.patchConfigMap(ns, name, patch)),

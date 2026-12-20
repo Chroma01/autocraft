@@ -807,7 +807,20 @@ test("a seed the API server cannot pass to its node's kubelet starts again off t
     await pass();
     const terms = JSON.stringify(kube.pods.get(after.pod!)!.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution);
     assert.ok(terms.includes("NotIn") && terms.includes("node-a"), "the new pod keeps off the node");
+    assert.equal(after.kubelet_moves, 1);
+
+    // The node is reachable again while the pod kept off it finds no other node: it is made again without that, using no try.
+    await db.run(db.k.deleteFrom("kubelet_unreachable"));
+    kube.unschedulable(after.pod!, "0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 Insufficient cpu.");
+    clock += 3 * 60_000;
+    await pass();
+    await pass();
+    const again = (await getWorkspace(db, id))!;
+    assert.notEqual(again.pod, after.pod);
+    assert.equal(again.create_tries, 1, "only the new create counts");
+    assert.ok(!kube.pods.has(after.pod!) && !JSON.stringify(kube.pods.get(again.pod!)!.spec.affinity).includes("NotIn"), "the new pod may go anywhere");
   } finally {
+    await db.run(db.k.deleteFrom("kubelet_unreachable"));
     kube.nodes.delete("node-b");
     delete deps.capacity;
     await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "cut"));

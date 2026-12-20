@@ -29,6 +29,7 @@ import { patchProblem } from "../worker/patch.ts";
 import { workspaceDiff } from "../task/diff.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
+import { kubeletMarker } from "./lost-nodes.ts";
 import { forgetBuildPods } from "./workspace-build.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
 import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./workspace-relay.ts";
@@ -806,7 +807,7 @@ export class AgentWorkspaceServer {
 
 /** Serves agent workspace calls until `signal` aborts. Started by the runner next to the pod launcher; `guard` is the leader fence. */
 export function startAgentWorkspaces(db: Db, signal: AbortSignal, log: (line: string) => void, guard?: () => Promise<void>): void {
-  const cluster = inClusterApi();
+  const cluster = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   const api = cluster && guard ? guardedApi(cluster, guard) : cluster;
   const server = new AgentWorkspaceServer(db, api, log);
   let wake: (() => void) | null = null;

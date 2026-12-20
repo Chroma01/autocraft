@@ -2,7 +2,7 @@
 // Pod Security `restricted` with nothing added, no credentials and no network (craft.build/network=none). The source
 // arrives over exec stdin; the helper `ws` (deploy/container/ws) is copied from the AutoCraft image by an init container.
 // The labels are not the build tasks': the build launcher's orphan sweep deletes every autocraft-build pod it does not own.
-import { mirrorParts, POD_UID, preferWorkers, quantity, type KubeSettings } from "./pods.ts";
+import { avoiding, mirrorParts, POD_UID, preferWorkers, quantity, type KubeSettings } from "./pods.ts";
 import type { Res } from "./capacity.ts";
 import { toolchainIdParts, warmCopyParts, warmNodeVolume, warmVerifyVolume, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
@@ -193,15 +193,14 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
       securityContext: podSecurity,
       // A parked workspace's next pod lands on its volume's node by itself: local-path pins the volume there. A pod that
       // copies a warm version mounts that node's warm claim, which pins it to that node.
-      affinity: preferWorkers({
-        ...(c.avoid?.length ? { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "NotIn", values: [...c.avoid] }] }] } } } : {}),
+      affinity: preferWorkers(avoiding({
         podAntiAffinity: {
           preferredDuringSchedulingIgnoredDuringExecution: [{
             weight: 50,
             podAffinityTerm: { labelSelector: { matchLabels: { "app.kubernetes.io/name": WORKSPACE_APP } }, topologyKey: "kubernetes.io/hostname" },
           }],
         },
-      }),
+      }, c.avoid)),
       volumes: [
         { name: "work", persistentVolumeClaim: { claimName: c.pvc ?? workspaceName(c.id) } },
         { name: "ws-bin", emptyDir: { sizeLimit: "16Mi" } },

@@ -156,7 +156,8 @@ test("an input that fails on its own is no transport failure; any other input fa
 });
 
 test("an exec the API server cannot pass to the kubelet is tried again before it starts, and marks the node when it never does", async () => {
-  const quick = kubeApi({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, tls: false }, [10, 10, 10]);
+  const marked: string[] = [];
+  const quick = kubeApi({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, tls: false }, { retryMs: [10, 10, 10], onKubeletUnreachable: (a) => marked.push(a) });
   const r = await quick.exec("ns", "flaky", "work", ["exit", "3"], { stdin: Buffer.from("in"), maxOut: 100, timeoutMs: 3000 });
   assert.equal(r.exitCode, 3, "the third upgrade runs the command");
   assert.equal(upgrades.get("flaky"), 3);
@@ -168,7 +169,9 @@ test("an exec the API server cannot pass to the kubelet is tried again before it
 
   await assert.rejects(quick.exec("ns", "cut", "work", ["x"], { maxOut: 100, timeoutMs: 1000 }), (e: unknown) => e instanceof KubeError && kubeletUnreachable(e));
   assert.equal(upgrades.get("cut"), 4);
+  assert.deepEqual(marked, ["10.0.0.9"], "only the exec whose tries ran out marks its kubelet");
   const nodes = [{ metadata: { name: "node-x" }, status: { addresses: [{ type: "InternalIP", address: "10.0.0.9" }] } }, { metadata: { name: "node-y" } }];
-  assert.deepEqual([...unreachableNodes(nodes, NO_LOST_NODES, Date.now()).keys()], ["node-x"]);
-  assert.equal(unreachableNodes(nodes.slice(0, 1), NO_LOST_NODES, Date.now()).size, 0, "when every node reads as unreachable, none is");
+  const marks = new Map(marked.map((a) => [a, Date.now()]));
+  assert.deepEqual([...unreachableNodes(nodes, NO_LOST_NODES, marks).keys()], ["node-x"], "a mark by address names its node");
+  assert.equal(unreachableNodes(nodes.slice(0, 1), NO_LOST_NODES, marks).size, 0, "when every node reads as unreachable, none is");
 });

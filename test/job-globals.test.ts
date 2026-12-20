@@ -41,6 +41,7 @@ const ALLOWED: Record<string, string> = {
   "autoci/index.ts:failures": KEYED,
   "build/clone-repair.ts:running": PROCESS,
   "build/launcher.ts:pendingPods": KEYED,
+  "build/lost-nodes.ts:lastMark": PROCESS,
   "build/workspace-build.ts:helperBuilds": CACHE,
   "build/workspace-build.ts:lanes": KEYED,
   "build/workspace-build.ts:quotaHeld": KEYED,

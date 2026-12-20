@@ -6,7 +6,6 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { wsConnect, WsHandshakeError, type WsConn } from "./ws-client.ts";
 import { fakeKubeApi } from "./kube-fake.ts";
-import { markKubeletUnreachable } from "./lost-nodes.ts";
 
 export const SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
 
@@ -188,11 +187,17 @@ export const kubeletUnreachable = (e: unknown): boolean => /error dialing backen
 export const KUBELET_RETRY_MS: readonly number[] = [1000, 2000, 2000];
 
 /**
- * `call`, made again after each of `waits` while it fails with kubeletUnreachable: an API server whose tunnel to that kubelet
- * is gone answers so, and the next try may reach another one that has it. When the tries run out, the kubelet's address
- * is marked unreachable (src/build/lost-nodes.ts).
+ * How a client handles calls whose kubelet the API server cannot reach: `retryMs`, the waits between tries (default
+ * KUBELET_RETRY_MS); `onKubeletUnreachable`, told the kubelet's address once the tries run out (src/build/lost-nodes.ts kubeletMarker).
  */
-async function kubeletRetried<T>(call: () => Promise<T>, waits: readonly number[], signal?: AbortSignal): Promise<T> {
+export type KubeletRetry = { retryMs?: readonly number[]; onKubeletUnreachable?: (address: string) => void };
+
+/**
+ * `call`, made again after each of `waits` while it fails with kubeletUnreachable: an API server whose tunnel to that kubelet
+ * is gone answers so, and the next try may reach another one that has it. When the tries run out, `unreachable` is told the
+ * kubelet's address.
+ */
+async function kubeletRetried<T>(call: () => Promise<T>, waits: readonly number[], unreachable: ((address: string) => void) | undefined, signal?: AbortSignal): Promise<T> {
   for (let i = 0; ; i++) {
     try {
       return await call();
@@ -200,7 +205,7 @@ async function kubeletRetried<T>(call: () => Promise<T>, waits: readonly number[
       if (!(e instanceof KubeError) || !kubeletUnreachable(e)) throw e;
       if (i >= waits.length || signal?.aborted) {
         const host = /while dialing \[?([^\s\]]+?)\]?:10250\b/.exec(e.message)?.[1];
-        if (host) markKubeletUnreachable(host, Date.now());
+        if (host) unreachable?.(host);
         throw e;
       }
       await new Promise((r) => setTimeout(r, waits[i]));
@@ -217,7 +222,7 @@ const enc = encodeURIComponent;
  * The client for the cluster the runner runs in, or null outside a cluster (no KUBERNETES_SERVICE_HOST). With
  * AUTOCRAFT_KUBE_FAKE (the load test's cluster stand-in), the client of that fake.
  */
-export function inClusterApi(env: NodeJS.ProcessEnv = process.env, dir = SA_DIR): (KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi) | null {
+export function inClusterApi(retry: KubeletRetry = {}, env: NodeJS.ProcessEnv = process.env, dir = SA_DIR): (KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi) | null {
   if (env.AUTOCRAFT_KUBE_FAKE) return fakeKubeApi(env.AUTOCRAFT_KUBE_FAKE);
   const host = env.KUBERNETES_SERVICE_HOST;
   if (!host) return null;
@@ -228,7 +233,7 @@ export function inClusterApi(env: NodeJS.ProcessEnv = process.env, dir = SA_DIR)
     } catch (e) {
       throw new KubeError(0, `no service-account token in the container (${(e as NodeJS.ErrnoException).code ?? "error"})`);
     }
-  });
+  }, retry);
 }
 
 const clean = (s: string): string => s.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
@@ -243,8 +248,9 @@ function statusMessage(text: string): string {
 }
 
 /** The client for an explicit API server; `conn` is called at each request, so credentials may rotate. */
-export function kubeApi(conn: KubeConn | (() => KubeConn), retryMs: readonly number[] = KUBELET_RETRY_MS): KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi {
+export function kubeApi(conn: KubeConn | (() => KubeConn), retry: KubeletRetry = {}): KubeApi & ConfigMapApi & CapacityApi & EndpointSliceApi {
   const get = typeof conn === "function" ? conn : () => conn;
+  const retryMs = retry.retryMs ?? KUBELET_RETRY_MS;
 
   function call(method: string, path: string, body?: object, accept = "application/json", contentType = "application/json"): Promise<string> {
     let c: KubeConn;
@@ -293,7 +299,7 @@ export function kubeApi(conn: KubeConn | (() => KubeConn), retryMs: readonly num
     deletePod: (ns, name, opts) => call("DELETE", `${pods(ns)}/${enc(name)}?gracePeriodSeconds=${Math.max(0, Math.floor(opts?.graceSec ?? 5))}`).then(() => {}, gone),
     resizePodCpu: async (ns, name, container, cpu) => JSON.parse(await call("PATCH", `${pods(ns)}/${enc(name)}/resize`,
       { spec: { containers: [{ name: container, resources: { requests: { cpu } } }] } }, "application/json", "application/strategic-merge-patch+json")) as KPod,
-    podLog: (ns, name, container, limitBytes, opts) => kubeletRetried(() => call("GET", `${pods(ns)}/${enc(name)}/log?container=${enc(container)}&limitBytes=${Math.max(1, limitBytes)}${opts?.timestamps ? "&timestamps=true" : ""}${opts?.sinceTime ? `&sinceTime=${enc(opts.sinceTime)}` : ""}`, undefined, "*/*"), retryMs),
+    podLog: (ns, name, container, limitBytes, opts) => kubeletRetried(() => call("GET", `${pods(ns)}/${enc(name)}/log?container=${enc(container)}&limitBytes=${Math.max(1, limitBytes)}${opts?.timestamps ? "&timestamps=true" : ""}${opts?.sinceTime ? `&sinceTime=${enc(opts.sinceTime)}` : ""}`, undefined, "*/*"), retryMs, retry.onKubeletUnreachable),
     listPvcs: async (ns, selector) => (JSON.parse(await call("GET", `${pvcs(ns)}?labelSelector=${enc(selector)}`)) as { items: KPvc[] }).items,
     createPvc: async (ns, pvc) => void (await call("POST", pvcs(ns), pvc)),
     deletePvc: (ns, name) => call("DELETE", `${pvcs(ns)}/${enc(name)}`).then(() => {}, gone),
@@ -344,7 +350,7 @@ export function kubeApi(conn: KubeConn | (() => KubeConn), retryMs: readonly num
           const detail = e instanceof WsHandshakeError && e.body ? `${e.message} ${statusMessage(e.body)}` : (e as Error).message;
           throw new KubeError(status, `exec in ${pod}: ${clean(detail)}`);
         }
-      }, retryMs, opts.signal);
+      }, retryMs, retry.onKubeletUnreachable, opts.signal);
       return execStream(ws, opts);
     },
   };

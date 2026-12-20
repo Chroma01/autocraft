@@ -19,9 +19,10 @@ type QuotaKey = keyof Res;
 
 /**
  * A node as capacity sees it. `tainted`: it carries a NoSchedule or NoExecute taint, which our pods (no tolerations) do not
- * get past; such a node, like one not ready or cordoned, is not eligible for them.
+ * get past; such a node, like one not ready or cordoned, is not eligible for them. Nor is one `unreachable`: the API server cannot
+ * reach its kubelet (src/build/lost-nodes.ts).
  */
-export type CapNode = { name: string; ready: boolean; unschedulable: boolean; tainted?: boolean; arch: string | undefined; labels: Record<string, string>; allocatable: Res };
+export type CapNode = { name: string; ready: boolean; unschedulable: boolean; tainted?: boolean; unreachable?: boolean; arch: string | undefined; labels: Record<string, string>; allocatable: Res };
 export type CapPod = {
   name: string;
   /** null while the scheduler has not placed it. */
@@ -257,8 +258,8 @@ export function computeCapacity(input: CapacityInput): Capacity {
   for (const [node, r] of input.reservations) add(node, r);
 
   const nodes: NodeFree[] = input.nodes
-    // Only nodes that take our pods now: Ready, uncordoned and without a taint they do not tolerate.
-    .filter((n) => n.ready && !n.unschedulable && !n.tainted && n.arch === settings.archLabel)
+    // Only nodes that take our pods now: Ready, uncordoned, without a taint they do not tolerate, and reachable.
+    .filter((n) => n.ready && !n.unschedulable && !n.tainted && !n.unreachable && n.arch === settings.archLabel)
     .map((n) => {
       const u = used.get(n.name) ?? { cpu: 0, mem: 0 };
       return {
@@ -365,10 +366,10 @@ export const WARM_RUNS_SLACK = 1;
  * The order a new run's node is tried in (Capacity.take's `prefer`): the warm nodes first, unless one holds more than
  * WARM_RUNS_SLACK build runs above the least busy node, then the rest; within each, fewer build runs first (`runs`, every
  * environment's runs placed there), then less CPU in use where the metrics API reports it for both (`cpuUse`, millicores),
- * then the most free room. The nodes in `avoid` are left out.
+ * then the most free room. `avoid` is left out.
  */
-export function placeOrder(nodes: readonly NodeFree[], warm: readonly string[], runs: ReadonlyMap<string, number>, cpuUse: ReadonlyMap<string, number> | null, avoid: ReadonlySet<string> = new Set()): string[] {
-  const eligible = nodes.filter((n) => !avoid.has(n.name));
+export function placeOrder(nodes: readonly NodeFree[], warm: readonly string[], runs: ReadonlyMap<string, number>, cpuUse: ReadonlyMap<string, number> | null, avoid?: string | null): string[] {
+  const eligible = nodes.filter((n) => n.name !== avoid);
   const count = (n: string) => runs.get(n) ?? 0;
   const least = Math.min(...eligible.map((n) => count(n.name)));
   const order = (a: NodeFree, b: NodeFree): number => {

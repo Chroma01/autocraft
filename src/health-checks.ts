@@ -298,8 +298,8 @@ async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
 /**
  * `nodes`: warns while a kubernetes environment's fresh health (src/build/launcher.ts) names lost nodes: nodes not Ready for over
  * NODE_LOST_MS (src/build/lost-nodes.ts), whose build and workspace pods and volumes the launchers move to the other nodes; or
- * unreachable nodes: Ready nodes whose kubelet the API server cannot reach, which new pods avoid. `since` is when the first of
- * them stopped being Ready or became unreachable.
+ * unreachable nodes: Ready nodes whose kubelet the API server cannot reach, which new build tasks and workspace volumes avoid.
+ * `since` is when the first of them stopped being Ready or became unreachable.
  */
 async function nodesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const lost = new Map<string, string>(), unreachable = new Map<string, string>();
@@ -319,7 +319,7 @@ async function nodesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const down = named(lost), cut = named(unreachable);
   const text = [
     down.length ? `${down.length === 1 ? "Node" : "Nodes"} ${names(down)} ${down.length === 1 ? "is" : "are"} not ready; AutoCraft moved the build and workspace pods and volumes on ${down.length === 1 ? "it" : "them"} to the other nodes` : "",
-    cut.length ? `${cut.length === 1 ? "Node" : "Nodes"} ${names(cut)} ${cut.length === 1 ? "is" : "are"} unreachable from the cluster's API server, so commands and logs in pods there fail; AutoCraft starts new build and workspace pods on the other nodes` : "",
+    cut.length ? `${cut.length === 1 ? "Node" : "Nodes"} ${names(cut)} ${cut.length === 1 ? "is" : "are"} unreachable from the cluster's API server, so commands and logs in pods there fail; AutoCraft starts new build tasks and new workspace volumes on the other nodes` : "",
   ].filter(Boolean).join(". ");
   const brief = down.length ? (down.length === 1 ? "A cluster node is down" : "Cluster nodes are down") : cut.length === 1 ? "A cluster node is unreachable" : "Cluster nodes are unreachable";
   const since = [...down, ...cut].map((x) => x[1]).sort()[0]!;

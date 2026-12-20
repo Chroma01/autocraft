@@ -23,14 +23,14 @@ export class WorkspaceError extends Error {
 export const DEFAULT_WORKSPACE_DEADLINE_SEC = 4 * 3600;
 /** `workspaces.layout` of a repository that works at the CI paths, so its builds reuse the node's warm version; others use 1. */
 export const WORKSPACE_LAYOUT_CI = 2;
-const NUMERIC = ["create_tries", "next_call", "volume_fresh", "resume_tries", "layout", "remote_call_id"] as const;
+const NUMERIC = ["create_tries", "next_call", "volume_fresh", "resume_tries", "layout", "remote_call_id", "kubelet_moves"] as const;
 const SHA = /^[0-9a-f]{40}$/;
 
 /** Every column but the checkpoint, which only a resume and `workspace show` read. */
 const COLUMNS = [
   "id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits",
   "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id",
-  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "toolchain",
+  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "toolchain", "kubelet_moves",
 ] as const;
 
 /** Workspace rows by ids, environment and states, remote call ids or an id subquery; `checkpoint` adds the checkpoint blob (and reads `alone`). 1 statement. */

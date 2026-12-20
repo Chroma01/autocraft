@@ -4,6 +4,8 @@
 // its first stage on a new volume without using an attempt or a restart, and a workspace rebuilds on a new volume from its
 // base and checkpoint. A lost node's claims are no provisioner stall and its pods hold no pool back; the `nodes` health check
 // names the node instead (src/health-checks.ts).
+import type { Db } from "../db/index.ts";
+import { loadKubeletUnreachable, saveKubeletUnreachable } from "../data/build/index.ts";
 import type { KNode, KPod, KPvc } from "./kube-api.ts";
 
 /** A node not Ready for this long counts as lost, with the pods and volumes it holds. */
@@ -33,41 +35,54 @@ export function lostNodes(nodes: readonly KNode[], nowMs: number): LostNodes {
   return out.size === nodes.length ? NO_LOST_NODES : out;
 }
 
-// Kubelets the API server could not reach (src/build/kube-api.ts kubeletUnreachable), by node name or kubelet address: when the
-// current spell began and the last failure. Such a node reads Ready and its pods run, but exec and logs through it fail, so
-// new build and workspace pods go elsewhere and a seed that failed there starts again on another node; nothing on it is
-// deleted. In memory: the runner is the one process that places pods, and after a restart the next failure marks it again.
-const unreachableAt = new Map<string, { since: number; last: number }>();
+// Kubelets the API server could not reach (src/build/kube-api.ts kubeletUnreachable), by node name or kubelet address, in the
+// database (`kubelet_unreachable`): job workers' execs find them as well as the runner's, and the runner places pods. Such a node
+// reads Ready and its pods run, but exec and logs through it fail, so its room is left out of the capacity view, new build task
+// pods and workspace pods on a fresh volume are kept off it, and a seed that failed there starts again elsewhere; nothing on it is
+// deleted.
 
 /** A node counts as unreachable for this long after the API server last failed to reach its kubelet. */
 export const KUBELET_UNREACHABLE_MS = 10 * 60_000;
 
+/** A process writes the same mark at most this often: a burst of failing execs makes one write. */
+const MARK_EVERY_MS = 30_000;
+
+/** The last mark this process wrote, per database and key. */
+const lastMark = new WeakMap<Db, Map<string, number>>();
+
 /** Records that the API server could not reach the kubelet of node `nameOrAddress` (its name or its kubelet's address). */
-export function markKubeletUnreachable(nameOrAddress: string, nowMs: number): void {
-  for (const [k, m] of unreachableAt) if (nowMs - m.last > KUBELET_UNREACHABLE_MS) unreachableAt.delete(k);
-  const m = unreachableAt.get(nameOrAddress);
-  unreachableAt.set(nameOrAddress, { since: m?.since ?? nowMs, last: nowMs });
+export async function markKubeletUnreachable(db: Db, nameOrAddress: string, nowMs: number): Promise<void> {
+  let marks = lastMark.get(db);
+  if (!marks) lastMark.set(db, marks = new Map());
+  if (nowMs - (marks.get(nameOrAddress) ?? -Infinity) < MARK_EVERY_MS) return;
+  marks.set(nameOrAddress, nowMs);
+  await saveKubeletUnreachable(db, nameOrAddress, nowMs, KUBELET_UNREACHABLE_MS);
 }
+
+/** The kube client's hook for an exec or log read whose kubelet stayed unreachable (kube-api.ts kubeApi): marks it in `db`. */
+export const kubeletMarker = (db: Db) => (address: string): void => void markKubeletUnreachable(db, address, Date.now()).catch(() => {});
 
 /** Nodes whose kubelet the API server cannot reach, by name, with when the spell began (ISO). */
 export type UnreachableNodes = ReadonlyMap<string, string>;
 
 /**
- * The nodes among `nodes`, lost ones aside, marked unreachable within KUBELET_UNREACHABLE_MS. When every other node reads as
- * unreachable, none is, as for lostNodes.
+ * The nodes among `nodes`, lost ones aside, that `marks` (key: node name or address; value: when its spell began, epoch ms) names.
+ * When every other node reads as unreachable, none is, as for lostNodes.
  */
-export function unreachableNodes(nodes: readonly KNode[], lost: LostNodes, nowMs: number): UnreachableNodes {
+export function unreachableNodes(nodes: readonly KNode[], lost: LostNodes, marks: ReadonlyMap<string, number>): UnreachableNodes {
   const out = new Map<string, string>();
   const live = nodes.filter((n) => !lost.has(n.metadata.name));
   for (const n of live) {
-    let since = Infinity;
-    for (const k of [n.metadata.name, ...(n.status?.addresses ?? []).map((a) => a.address)]) {
-      const m = unreachableAt.get(k);
-      if (m && nowMs - m.last <= KUBELET_UNREACHABLE_MS) since = Math.min(since, m.since);
-    }
+    const since = Math.min(...[n.metadata.name, ...(n.status?.addresses ?? []).map((a) => a.address)].map((k) => marks.get(k) ?? Infinity));
     if (since !== Infinity) out.set(n.metadata.name, new Date(since).toISOString());
   }
   return out.size === live.length ? NO_LOST_NODES : out;
+}
+
+/** The unreachable nodes among `nodes`, read from `db`; none when it cannot be read. */
+export async function readUnreachable(db: Db, nodes: readonly KNode[], lost: LostNodes, nowMs: number): Promise<UnreachableNodes> {
+  const marks = await loadKubeletUnreachable(db, nowMs, KUBELET_UNREACHABLE_MS).catch(() => new Map<string, number>());
+  return unreachableNodes(nodes, lost, marks);
 }
 
 /** The lost and the unreachable nodes. */
@@ -76,12 +91,12 @@ export type NodeTrouble = { lost: LostNodes; unreachable: UnreachableNodes };
 const NO_NODE_TROUBLE: NodeTrouble = { lost: NO_LOST_NODES, unreachable: NO_LOST_NODES };
 
 /** The lost and unreachable nodes, or none when the nodes cannot be read (the launchers then wait as before). */
-export async function readNodeTrouble(api: { listNodes(): Promise<KNode[]> } | null | undefined, nowMs: number): Promise<NodeTrouble> {
+export async function readNodeTrouble(api: { listNodes(): Promise<KNode[]> } | null | undefined, db: Db, nowMs: number): Promise<NodeTrouble> {
   if (!api) return NO_NODE_TROUBLE;
   try {
     const nodes = await api.listNodes();
     const lost = lostNodes(nodes, nowMs);
-    return { lost, unreachable: unreachableNodes(nodes, lost, nowMs) };
+    return { lost, unreachable: await readUnreachable(db, nodes, lost, nowMs) };
   } catch {
     return NO_NODE_TROUBLE;
   }
@@ -106,7 +121,7 @@ export const lostNodesText = (nodes: readonly string[]): string =>
 
 /** The environment's health text while nodes are unreachable from the API server. */
 export const unreachableNodesText = (nodes: readonly string[]): string =>
-  `${nodes.length === 1 ? "Node" : "Nodes"} ${[...nodes].sort().join(", ")} ${nodes.length === 1 ? "is" : "are"} unreachable from the cluster's API server; new build and workspace pods go to the other nodes`;
+  `${nodes.length === 1 ? "Node" : "Nodes"} ${[...nodes].sort().join(", ")} ${nodes.length === 1 ? "is" : "are"} unreachable from the cluster's API server; new build tasks and new workspace volumes go to the other nodes`;
 
 /** The environment's health text for its lost and unreachable nodes alone. */
 export const nodeTroubleText = (lost: readonly string[], unreachable: readonly string[]): string =>
