@@ -508,7 +508,7 @@ export class AgentWorkspaceServer {
         continue;
       }
       if (r.tool === BUILD_TOOL || (r.n !== null && isToolName(r.tool))) this.#run(r, true);
-      else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
+      else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true }, r.tool === SETUP_TOOL ? parseArgs(r.args) : undefined)) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
     await Promise.all([...new Set((await loadAgentSlots(this.db)).map((r) => r.workspace_id))].map(async (id) => await this.sessionOf(id).resumeBuilds?.()
       .catch((e: unknown) => this.log(`agent workspaces: workspace ${id}: its waiting build commands were not resumed: ${(e as Error)?.message ?? e}`))));
@@ -562,15 +562,17 @@ export class AgentWorkspaceServer {
   #run(r: Row, resumed = false): void {
     this.#running.add(r.id);
     const args = parseArgs(r.args);
+    // A setup's claim left its args whole; they are cut in the write that settles it.
+    const cut = r.tool === SETUP_TOOL ? args ?? {} : undefined;
     void (async () => {
       try {
         if (r.tool === SETUP_TOOL) {
           const patch = (args as { patch?: unknown } | null)?.patch;
-          if (typeof patch !== "string") await this.#settle(r.id, "failed", refusal("the setup has no patch"));
+          if (typeof patch !== "string") await this.#settle(r.id, "failed", refusal("the setup has no patch"), cut);
           // The shell result says whether git applied it. A WorkspaceSession has settled the row already; the conditional settle keeps its result.
           // The setup waits for the workspace and the seed's fetch until their own limits, not the call wait limit, so the patch
           // goes onto the fetched base tree, and a fetch that fails or passes its deadline fails the setup.
-          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id, { ownLimits: true }));
+          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id, { ownLimits: true }), cut);
         } else if (r.tool === BUILD_TOOL) {
           let input: BuildInput | null = null;
           try { input = parseBuild((args ?? {}) as Record<string, unknown>); } catch (e) { await this.#settle(r.id, "failed", refusal((e as Error).message)); }
@@ -587,10 +589,10 @@ export class AgentWorkspaceServer {
           await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call(r.tool, args, r.id));
         }
       } catch (e) {
-        await this.#settle(r.id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true });
+        await this.#settle(r.id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true }, cut);
       }
-      // An ended setup keeps a cut copy of its args, as other rows do; its claim left them whole (serve).
-      if (r.tool === SETUP_TOOL) await markCalls(this.db, [{ id: r.id, set: { args: JSON.stringify(capJson(args ?? {})) } }]);
+      // A WorkspaceSession settles its own row without the cut: cut it now, and let a failed write not skip the notify.
+      if (r.tool === SETUP_TOOL) await markCalls(this.db, [{ id: r.id, set: { args: JSON.stringify(capJson(args ?? {})) } }]).catch(() => {});
       await this.db.notify(REPLY_CHANNEL, String(r.id));
     })().catch(() => { /* the database is closed: the process is ending */ }).finally(() => this.#running.delete(r.id));
   }
@@ -790,8 +792,10 @@ export class AgentWorkspaceServer {
     }
   }
 
-  async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult): Promise<boolean> {
-    return (await markCalls(this.db, [{ id, where: ["queued", "running"], set: { state, result: JSON.stringify(res), finished_at: iso() } }])).has(id);
+  /** `args`: a setup's arguments, cut in the same write that ends it (its claim left them whole). */
+  async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult, args?: unknown): Promise<boolean> {
+    const set = { state, result: JSON.stringify(res), finished_at: iso(), ...(args === undefined ? {} : { args: JSON.stringify(capJson(args ?? {})) }) };
+    return (await markCalls(this.db, [{ id, where: ["queued", "running"], set }])).has(id);
   }
 
   /** Calls running on the sessions now. */

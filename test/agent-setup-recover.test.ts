@@ -87,8 +87,10 @@ test("a long patch a restarted runner applies is the whole patch, and the ended 
 });
 
 test("a setup whose git apply had started is still failed after a restart, and nothing runs", async () => {
-  const { w, ws } = await opened("diff --git a/x b/x\n");
+  const patch = `diff --git a/x b/x\n${"+".padEnd(5000, "y")}\n`;
+  const { w, ws } = await opened(patch);
   await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "running", n: 1, started_at: new Date().toISOString() }).where("workspace_id", "=", ws).where("tool", "=", SETUP_TOOL));
+  assert.equal((JSON.parse((await setupRow(w, ws)).args).patch as string).length, patch.length, "the running row holds the whole patch");
   const ran: { command: string; stdin: string }[] = [];
   const s = server(w, ran);
   await s.recover();
@@ -97,6 +99,7 @@ test("a setup whose git apply had started is still failed after a restart, and n
   const row = await setupRow(w, ws);
   assert.equal(row.state, "failed");
   assert.match(row.result ?? "", /outcome is unknown/);
+  assert.ok((JSON.parse(row.args).patch as string).length < patch.length, "the failed row's stored patch is cut");
 });
 
 test("a waiting setup whose stored patch an older runner's claim cut short is failed after a restart, and nothing runs", async () => {
