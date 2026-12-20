@@ -778,8 +778,7 @@ export async function probeMcp(server, name, secret, timeoutMs = MCP_CHECK_MS, s
   } catch (e) {
     if (timeout.aborted) return { text: `no answer within ${Math.round(timeoutMs / 1000)} s`, status: null, gone: false, final: false, waitMs: null };
     if (stop?.aborted) return { text: "the check was stopped", status: null, gone: false, final: false, waitMs: null };
-    const cause = e instanceof Error && e.cause instanceof Error ? e.cause : e;
-    return { text: `network error: ${shown(msg(cause))}`, status: null, gone: false, final: false, waitMs: null };
+    return { text: `network error: ${shown(msg(e))}`, status: null, gone: false, final: false, waitMs: null };
   }
   const answered = Date.now() - started;
   // The status is known: a body that stalls or is cut off does not change what it says.
@@ -2201,6 +2200,8 @@ const msg = (e) => {
 const PROXY_VARS = { "http:": ["HTTP_PROXY", "http_proxy"], "https:": ["HTTPS_PROXY", "https_proxy"] };
 /** Set by useEnvProxy when a proxy variable is set but this Node cannot use it without NODE_USE_ENV_PROXY=1. */
 let proxyUnsupported = false;
+/** Set by useEnvProxy once it has installed the proxy of the environment. */
+let proxyInstalled = false;
 
 /**
  * Sends fetch and http.request through the proxy of HTTPS_PROXY/HTTP_PROXY (or the lower-case names), with NO_PROXY, as
@@ -2211,21 +2212,21 @@ export function useEnvProxy(env = process.env) {
   if (env.NODE_USE_ENV_PROXY !== undefined || !Object.values(PROXY_VARS).flat().some((k) => env[k])) return;
   // Not a named import: Node versions without it would refuse to load the file.
   const set = /** @type {{ setGlobalProxyFromEnv?: (env: NodeJS.ProcessEnv) => unknown }} */ (/** @type {unknown} */ (http)).setGlobalProxyFromEnv;
-  if (typeof set === "function") set(env);
-  else proxyUnsupported = true;
+  if (typeof set === "function") { set(env); proxyInstalled = true; } else proxyUnsupported = true;
 }
 
 /**
- * The origin (without user and password) of the proxy a request to `url` goes through by `env`, or null. Node's rules:
+ * The variable that sets the proxy a request to `url` goes through by `env`, and its value, or null. Node's rules:
  * NO_PROXY is a comma or space separated list of `*`, hosts and domain suffixes (a leading `.` or `*.` allowed), each with
- * an optional port. Used only to name the proxy in error text.
- * @param {string} url @param {NodeJS.ProcessEnv} [env] @returns {string | null}
+ * an optional port.
+ * @param {string} url @param {NodeJS.ProcessEnv} env @returns {{ name: string, value: string } | null}
  */
-export function proxyFor(url, env = process.env) {
+function proxyVarFor(url, env) {
   let u;
   try { u = new URL(url); } catch { return null; }
-  const proxy = (PROXY_VARS[u.protocol] ?? []).map((k) => env[k]).find(Boolean);
-  if (!proxy) return null;
+  const name = (PROXY_VARS[u.protocol] ?? []).find((k) => env[k]);
+  const proxy = name && env[name];
+  if (!name || !proxy) return null;
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const port = u.port || (u.protocol === "https:" ? "443" : "80");
   for (const raw of (env.NO_PROXY ?? env.no_proxy ?? "").split(/[\s,]+/)) {
@@ -2238,7 +2239,21 @@ export function proxyFor(url, env = process.env) {
     if (m[2] && m[2] !== port) continue;
     if (host === name || host.endsWith(`.${name}`)) return null;
   }
-  try { return new URL(proxy).origin; } catch { return "the proxy of the environment"; }
+  return { name, value: proxy };
+}
+
+/**
+ * Names the proxy a request to `url` goes through by `env`, or null: its origin (without user and password) as "the proxy
+ * <origin>", or "the proxy of <variable>" when the value is no URL with a scheme (no value is ever shown). Used only to name
+ * the proxy in error text.
+ * @param {string} url @param {NodeJS.ProcessEnv} [env] @returns {string | null}
+ */
+export function proxyFor(url, env = process.env) {
+  const p = proxyVarFor(url, env);
+  if (!p) return null;
+  let origin = "null";
+  try { origin = new URL(p.value).origin; } catch { /* named by its variable */ }
+  return origin === "null" ? `the proxy of ${p.name}` : `the proxy ${origin}`;
 }
 
 /**
@@ -2253,9 +2268,15 @@ export async function netFetch(url, init) {
     if (!(e instanceof TypeError)) throw e;
     let at = url;
     try { const u = new URL(url); at = `${u.origin}${u.pathname}`; } catch { /* as given */ }
-    const proxy = proxyFor(url);
-    const hint = proxy && proxyUnsupported ? " (this Node cannot use the proxy without NODE_USE_ENV_PROXY=1: update Node or set it)" : "";
-    throw new TypeError(`cannot reach ${at}${proxy ? ` through the proxy ${proxy}` : ""}${hint}: ${e.message}`, { cause: e.cause });
+    let via = "";
+    if (proxyUnsupported) {
+      const p = proxyVarFor(url, process.env);
+      if (p) via = ` (${p.name} is set but this Node does not use it without NODE_USE_ENV_PROXY=1: update Node or set it)`;
+    } else if (proxyInstalled || process.env.NODE_USE_ENV_PROXY === "1") {
+      const proxy = proxyFor(url);
+      if (proxy) via = ` through ${proxy}`;
+    }
+    throw new TypeError(`cannot reach ${at}${via}: ${e.message}`, { cause: e.cause });
   }
 }
 
