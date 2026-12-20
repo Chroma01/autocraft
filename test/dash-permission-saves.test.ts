@@ -62,7 +62,7 @@ test("a write GitHub just confirmed stays a write when saving it fails, and the 
   const { db, user } = await setup("perm-save-fails", { alpha: "write", bravo: "read" });
   // A trigger that refuses every save, in the dialect the suite runs on.
   await db.script(db.dialect === "postgres"
-    ? "CREATE FUNCTION main.no_perm_saves() RETURNS trigger LANGUAGE plpgsql AS $BEGIN RAISE EXCEPTION 'disk full'; END$; CREATE TRIGGER no_perm_saves BEFORE INSERT ON main.repo_permissions EXECUTE FUNCTION main.no_perm_saves()"
+    ? "CREATE FUNCTION no_perm_saves() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'disk full'; END$$; CREATE TRIGGER no_perm_saves BEFORE INSERT ON repo_permissions EXECUTE FUNCTION no_perm_saves()"
     : "CREATE TRIGGER no_perm_saves BEFORE INSERT ON repo_permissions BEGIN SELECT RAISE(ABORT, 'disk full'); END");
   const logged = mock.method(console, "error", () => {});
   try {
