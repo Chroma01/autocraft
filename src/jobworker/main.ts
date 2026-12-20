@@ -86,6 +86,8 @@ export type JobWorkerOptions = {
    * mode): the take-back of expired leases leaves them alone, and the worker does not claim them.
    */
   alsoMine?: (id: number) => boolean;
+  /** Called when it starts to stop, on SIGTERM or once stuck. */
+  onStop?: () => void;
   log?: (line: string) => void;
 };
 
@@ -100,6 +102,7 @@ export class JobWorker {
   stuck = false;
   private stuckAt = 0;
   private readonly stuckExitMs: number;
+  private readonly onStop: (() => void) | undefined;
   /** The setting job_host as its last pass read it. */
   jobHost: "runner" | "workers" = "runner";
   private readonly log: (line: string) => void;
@@ -128,6 +131,7 @@ export class JobWorker {
     this.room = o.room ?? jobWorkerRoom();
     this.pollMs = o.pollMs ?? POLL_MS;
     this.stuckExitMs = o.stuckExitMs ?? STUCK_EXIT_MS;
+    this.onStop = o.onStop;
     this.alsoMine = o.alsoMine ?? (() => false);
     mkdirSync(o.logs, { recursive: true });
     this.host = new JobHost({
@@ -304,6 +308,7 @@ export class JobWorker {
    */
   stop(): Promise<void> {
     this.stopped ??= (async () => {
+      this.onStop?.();
       this.draining = true;
       await this.beatLogged();
       this.hostStop.abort();
@@ -366,14 +371,18 @@ export async function jobWorkerMain(): Promise<number> {
   // Each in-process job's output goes to its own log.
   routeConsoleToJobs();
   const db = await openDb();
-  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), room, pollMs });
+  // Each job gets its kill time to stop; a stop that takes longer than the bound exits anyway, and the leases it held run out.
+  const stopMs = (Number(envVar("STOP_TIMEOUT")) || 25) * 1000;
+  let stopTimer: NodeJS.Timeout | undefined;
+  const boundStop = (): void => {
+    stopTimer ??= setTimeout(() => (console.error("jobworker: stop timed out; exiting"), process.kill(process.pid, "SIGKILL")), stopMs).unref();
+  };
+  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), room, pollMs, onStop: boundStop });
   const stopStalls = watchJobStalls(() => [...worker.host.running.keys()].map(String));
   const ac = new AbortController();
   process.once("SIGTERM", () => ac.abort());
   process.once("SIGINT", () => ac.abort());
-  // Each job gets its kill time to stop; a stop that takes longer than the bound exits anyway, and the leases it held run out.
-  const stopMs = (Number(envVar("STOP_TIMEOUT")) || 25) * 1000;
-  ac.signal.addEventListener("abort", () => void setTimeout(() => (console.error("jobworker: stop timed out; exiting"), process.kill(process.pid, "SIGKILL")), stopMs).unref(), { once: true });
+  ac.signal.addEventListener("abort", boundStop, { once: true });
   const listen = envVar("HEALTH_LISTEN");
   const health = listen
     ? await startHealthServer(listen, async () => !worker.draining && !worker.stuck && await dbReady(db), () => (worker.draining ? "draining" : `${worker.host.running.size} jobs`), (req, res) => worker.serveMetrics(req, res)).then(
