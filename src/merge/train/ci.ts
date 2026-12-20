@@ -304,8 +304,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
    * The default branch's required checks and whether they must run on a branch up to date with it (RequiredReading), read from its
    * active rules (readable without admin) and its classic protection. Classic protection's `strict` needs admin to read; without
    * it, the branch's summary tells whether classic protection requires any check: none counts as not strict, some as strict. A
-   * ruleset that requires AutoCraft's own merge check counts as strict: that check is the freshness gate. A reading that could not
-   * tell keeps the strictness read before (rememberRequired).
+   * ruleset that requires AutoCraft's own merge check counts as strict: that check is the freshness gate. So does a repo whose
+   * settings allow no merge commits. A reading that could not tell keeps the strictness read before (rememberRequired).
    */
   async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
@@ -348,7 +348,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       const b = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}`, "--jq", ".protection.required_status_checks.enforcement_level // \"off\""]);
       if (b.code === 0 && b.stdout.trim()) classicStrict = b.stdout.trim() !== "off";
     }
-    const strict = ruleStrict === true || classicStrict === true ? true : ruleStrict === false && classicStrict === false ? false : null;
+    // A repo whose settings allow no merge commits keeps a linear history: it lands by fast-forward only.
+    const m = await deps.exec("gh", ["api", `repos/${slugOf(repo)}`, "--jq", ".allow_merge_commit"]);
+    const linear = m.code === 0 && /^(true|false)$/.test(m.stdout.trim()) ? m.stdout.trim() === "false" : null;
+    const sides = [ruleStrict, classicStrict, linear];
+    const strict = sides.includes(true) ? true : sides.every((x) => x === false) ? false : null;
     rememberRequired(repo, now().getTime(), names, strict);
     return recalledRequired(repo)!;
   }

@@ -442,7 +442,7 @@ test("an integration PR's member line names who approved the PR for merge, how a
 
 test("a repo requires up-to-date branches by a strict ruleset or strict classic protection, and a failed read keeps the last answer", async () => {
   const db = await connectDb(join(tmpdir("train-ci-strict"), "t.db"));
-  for (const name of ["ruleset", "classic", "flaky", "unread"]) await putRepos(db, { name, visibility: "public", default_branch: "main" });
+  for (const name of ["ruleset", "classic", "flaky", "unread", "linear"]) await putRepos(db, { name, visibility: "public", default_branch: "main" });
   let t = Date.parse(NOW);
   let down = false;
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
@@ -452,6 +452,7 @@ test("a repo requires up-to-date branches by a strict ruleset or strict classic 
     if (path.includes("/rules/branches/")) {
       return ok(!path.includes("/ruleset/") ? [] : [{ type: "required_status_checks", parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: "test" }] } }]);
     }
+    if (/^repos\/[^/]+\/[^/]+$/.test(path)) return { code: 0, stdout: path.endsWith("/linear") ? "false" : "true", stderr: "" };
     if (path.includes("/protection/")) return path.includes("/classic/") ? ok({ strict: true, contexts: ["test"] }) : { code: 1, stdout: "", stderr: "Branch not protected (HTTP 404)" };
     return { code: 1, stdout: "", stderr: `unexpected gh ${args.join(" ")}` };
   };
@@ -459,6 +460,7 @@ test("a repo requires up-to-date branches by a strict ruleset or strict classic 
   assert.equal(await ci.upToDate!("ruleset"), true, "a ruleset's strict required-checks policy");
   assert.equal(await ci.upToDate!("classic"), true, "classic protection's strict status checks");
   assert.equal(await ci.upToDate!("flaky"), false, "no strict rule and no classic protection");
+  assert.equal(await ci.upToDate!("linear"), true, "a repo that allows no merge commits lands by fast-forward only");
   down = true;
   t += 60 * 60_000;
   assert.equal(await ci.upToDate!("flaky"), false, "a read that fails keeps the answer read before");
