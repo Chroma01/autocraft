@@ -99,7 +99,7 @@ test("a workspace's patch is applied once a seed fetch that outlasts the call wa
 });
 
 test("a workspace's setup fails without applying its patch when the seed fetch runs past its own deadline", { timeout: 60_000 }, async () => {
-  const { setup } = await workspaceWithSetup(1500, "late.txt");
+  const { setup } = await workspaceWithSetup(4000, "late.txt");
   const was = WAIT_LIMIT.ms;
   WAIT_LIMIT.ms = 500;
   try {
@@ -109,6 +109,10 @@ test("a workspace's setup fails without applying its patch when the seed fetch r
     const state = patchState(row);
     assert.ok(state.startsWith("failed"), state);
     assert.match(state, /did not finish within/);
+    // A setup cannot be called again: the status says to close the workspace, and has no second prefix.
+    assert.doesNotMatch(state, /call it again/);
+    assert.doesNotMatch(state, /^failed: (?:failed|not run):/);
+    assert.match(state, /close the workspace and open a new one/);
     assert.equal(existsSync(join(root, "src/late.txt")), false, "git apply did not race the fetch");
   } finally {
     WAIT_LIMIT.ms = was;

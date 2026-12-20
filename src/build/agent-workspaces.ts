@@ -224,7 +224,17 @@ export function patchState(setup: { state: string; result: string | null } | und
   if (setup.state === "queued" || setup.state === "running") return "queued";
   const r = setup.result ? parseResult(setup.result) : null;
   // The shell tool's first line is its status: `exited 0 after 0.2 s` when git applied the patch.
-  return r && !r.isError && r.text.startsWith("exited 0 ") ? "applied" : `failed: ${(r?.text ?? "no result").replace(/\s+/g, " ").slice(0, 300)}`;
+  if (r && !r.isError && r.text.startsWith("exited 0 ")) return "applied";
+  return `failed: ${r?.isError ? setupFailure(r.text) : (r?.text ?? "no result").replace(/\s+/g, " ").slice(0, 300)}`;
+}
+
+/**
+ * The text of a setup call that did not run git apply, as a model call's text says it: `failed: ` or `not run: ` first, and
+ * "call it again", which a setup cannot be. Without those, and with what to do instead.
+ */
+function setupFailure(text: string): string {
+  const reason = text.replace(/\s+/g, " ").replace(/^(?:(?:failed|not run): )+/, "").replace(/ \(it waited [^)]*\)/, "").replace(/[;,]? call it again[^.]*\.?/, "").trim().replace(/[.;,]$/, "");
+  return `${reason.slice(0, 250)}; the patch was not applied, so close the workspace and open a new one`;
 }
 
 export async function viewOf(db: Db, w: WorkspaceRow & { login: string }): Promise<WorkspaceView> {
