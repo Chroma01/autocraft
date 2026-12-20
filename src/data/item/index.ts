@@ -913,6 +913,16 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
     .where("id", "=", id).where("state", "=", "open"))).changes === 1);
 }
 
+/**
+ * Sets an open question's inbox (who it is shown to) when it is still open and its inbox is `from`, as stored: the compare keeps a
+ * reassignment that raced another from overwriting it. False when it did not move. Inside the caller's write (reassignDecision).
+ */
+export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[]): Promise<boolean> {
+  const q = queryDb(db);
+  return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox) })
+    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes === 1;
+}
+
 /** Open questions whose inbox names the login, oldest first. */
 export async function openQuestionsFor(db: Db, login: string): Promise<Question[]> {
   return (await openQuestionsForMany(db, [login])).get(login) ?? [];

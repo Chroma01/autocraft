@@ -12,8 +12,9 @@ import { needVisible } from "../visible.ts";
 import { repoKeyOf } from "../item-ref.ts";
 import type { Db } from "../../../db/index.ts";
 import { itemResponse } from "./item.ts";
-import type { RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
+import type { ReassignReply, RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
 import { withdraw as withdrawSaid } from "../../../commands/withdraw.ts";
+import { reassignDecision } from "../../../item/reassign.ts";
 
 /** Selected rows in one request. */
 export const ITEMS_MAX = 200;
@@ -91,3 +92,29 @@ export async function withdraw(db: Db, req: Req, via: Via = "dashboard"): Promis
   const view = await itemResponse(db, req, item).catch((e) => (e instanceof HttpError ? null : Promise.reject(e)));
   return { line: r.line, item: view };
 }
+
+/**
+ * POST /api/v2/items/:repo/:n/reassign `{ question, to }`: moves the open decision `question` of the item to `to` (src/item/reassign.ts:
+ * who may reassign, and to whom). The question id is the one the page showed, so a decision that moved on is refused.
+ */
+export async function reassign(db: Db, req: Req): Promise<ReassignReply> {
+  const number = Number(req.params.n);
+  if (!Number.isInteger(number) || number <= 0) throw new HttpError(400, "not an item number");
+  const item = { repo: req.params.repo!, number };
+  await needVisible(db, req, item.repo);
+  const body = obj(req.json);
+  if (!Number.isInteger(body.question)) throw new HttpError(400, "question is the open decision's id");
+  if (typeof body.to !== "string" || !body.to.trim() || body.to.length > 100) throw new HttpError(400, "to is the login the decision moves to");
+  const r = await reassignDecision(db, {
+    item, questionId: body.question as number, to: body.to.trim(), at: new Date().toISOString(),
+    by: { login: req.user.login, role: req.user.role, canWrite: (repo) => req.user.canWrite(repo) },
+  });
+  if (!r.ok) throw new HttpError(REASSIGN_STATUS[r.code], r.line);
+  const view = await itemResponse(db, req, item).catch((e) => (e instanceof HttpError ? null : Promise.reject(e)));
+  return { line: r.line, item: view };
+}
+
+/** The HTTP status of each refusal of reassign. */
+const REASSIGN_STATUS: Record<Extract<Awaited<ReturnType<typeof reassignDecision>>, { ok: false }>["code"], number> = {
+  "not-found": 404, "not-open": 409, "same": 409, "raced": 409, "no-write-access": 403, "not-yours": 403, "not-candidate": 400,
+};

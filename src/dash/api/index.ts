@@ -197,6 +197,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     // Each selected item counts against the login's command-item budget, shared with the MCP command tools.
     { ...post("/api/v2/request", v2Request.send), items: v2Request.itemCount },
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
+    post("/api/v2/items/:repo/:n/reassign", v2Request.reassign),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),

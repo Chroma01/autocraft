@@ -114,7 +114,7 @@ const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
-  breaks: r.kind === "pr" ? [{ consumer: "photocraft", uses: 12 }] : [],
+  breaks: r.kind === "pr" ? [{ consumer: "photocraft", uses: 12 }] : [], reassign: null,
   wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: mockRole() === "viewer" ? null : "Order: priority -5, waited 40 min." } : null,
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
@@ -202,6 +202,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       notesRead: () => wait({ read: 0 }),
+      reassign: (_repo, _number, body) => wait({ line: `${body.to} now has the decision.`, item: null }),
       withdraw: (_repo, _number, key) => {
         const i = LOG.findIndex((e) => e.kind === "said" && e.key === key);
         const e = LOG[i];
