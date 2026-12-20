@@ -130,6 +130,17 @@ for (const way of ["loaders", "one"] as const) test(`a reducer step that writes 
   assert.ok(stats.statements <= BUDGET[way].step, `reducer step (${way}): ${stats.statements} statements, budget ${BUDGET[way].step}`);
 });
 
+for (const way of ["loaders", "one"] as const) test(`a reducer step of an approved PR with no outside reading at its head sends the read within the step's budget (${way})`, async () => {
+  const w = await setup(3, way);
+  await w.db.prepare("DELETE FROM outside_reads WHERE repo = 'app' AND number = 1").run();
+  const event: ItemEvent = { item: { repo: "app", number: 1 }, at: T1, key: "checks:cost-1", kind: "checks-changed", head: "1".padEnd(40, "a") };
+  const { stats } = await w.db.meter(() => reduceItem(w.db, event, { emit: async () => {} }));
+  const sent = await w.db.prepare("SELECT count(*) AS n FROM effects WHERE repo = 'app' AND number = 1 AND kind = 'outside-read'").get();
+  assert.equal(Number(sent?.n), 1, "the step sent the read of the head");
+  console.log(`reducer step sending an outside read (${way}): ${shown(stats)}`);
+  assert.ok(stats.statements <= BUDGET[way].step, `reducer step sending an outside read (${way}): ${stats.statements} statements, budget ${BUDGET[way].step}`);
+});
+
 for (const way of ["loaders", "one"] as const) test(`a task job's first, unbound and resumed runs (${way}) stay within their statement budgets`, async () => {
   const w = await setup(3, way);
   // A Task Runner with room, the workspace environment and the core on: the job routes, claims, runs and ends PR 1's review.

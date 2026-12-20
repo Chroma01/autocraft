@@ -103,6 +103,7 @@ describe("next() on a pull request", () => {
     assert.equal(at({ read: false, fresh: [], capped: false }).type, "merge", "an unread head merges");
     assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false }))?.kind, "outside-read");
     assert.equal(outsideReadEffect(facts({ read: true, fresh: [], capped: false })), null, "one read per head");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false, updated: true })), null, "none at a head AutoCraft's own update pushed");
 
     // Sessions: fix-ups for outside findings alone since the approval, whatever their outcome. Rounds: finished fix-ups that listed
     // outside findings, at a head a fix-up of AutoCraft's pushed since the approval.
@@ -113,8 +114,19 @@ describe("next() on a pull request", () => {
       task("fix", { id: 3, createdAt: "2026-11-29T09:30:00.000Z", headAtStart: "ccc3333", pushedHead: "ddd4444", endedAt: "2026-11-29T09:40:00.000Z", outcome: "pushed", result: listed, trigger: { parts: [], outsideOnly: true } }),
       task("fix", { id: 4, createdAt: "2026-11-29T09:50:00.000Z", headAtStart: "ddd4444", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
       task("fix", { id: 5, createdAt: "2026-11-29T09:55:00.000Z", headAtStart: "ddd4444", outcome: "nothing-to-do", result: { summary: "" } }),
+      // Its listing's read kept failing and it ended before any session ran.
+      task("fix", { id: 6, createdAt: "2026-11-29T09:56:00.000Z", headAtStart: "ddd4444", state: "done", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
     ];
-    assert.deepEqual(outsideCounts(tasks, MIRA.at), { sessions: 2, rounds: 1 }, "a failed one counts as a session, not a round; neither one before the approval nor one that listed none is a round");
+    assert.deepEqual(outsideCounts(tasks, MIRA.at), { sessions: 2, rounds: 1 }, "a failed one counts as a session, not a round, unless it ran no session; neither one before the approval nor one that listed none is a round");
+  });
+
+  test("`drop n` on an outside part drops it at once in the person's name, with no fresh check first", () => {
+    const part = { n: 3, title: "finding by eve at src/a.rs:3", source: "outside" as const, blocking: true, class: "regression" as const, taskId: 40, state: "listed" as const, outside: { id: "T1", login: "eve", url: null, at: NOW, text: "This breaks decoding." } };
+    const r = applyCommands(approved({ parts: [part] }), [{ word: "drop", part: 3 }], MIRA, { question: null, head: "aaa1111", live: { pushing: null, readOnly: [] } });
+    const p = r.row.parts.find((x) => x.n === 3)!;
+    assert.equal(p.state, "dropped");
+    assert.equal(p.droppedBy, MIRA.login);
+    assert.equal(p.verify, undefined, "no fresh review is asked for another reviewer's finding");
   });
 
   test("walks an approved PR from the command to the merge", () => {

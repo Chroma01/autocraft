@@ -24,6 +24,7 @@ export const DISCUSSION_QUERY = `query($owner: String!, $name: String!, $number:
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       author { login }
+      headRefOid
       comments(last: 100) { nodes { author { login __typename } authorAssociation createdAt body } }
       reviews(last: 100) { nodes { id url author { login __typename } authorAssociation createdAt body state } }
       reviewThreads(last: 100) { nodes { id isResolved isOutdated path line originalLine

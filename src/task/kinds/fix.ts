@@ -14,9 +14,11 @@ export const fixKind: KindModule = {
   kind: "fix",
   seed: () => ({ at: "head", ref: null }),
   // A fix-up the planner started for outside findings alone (TaskTrigger.outsideOnly) that finds none to list has nothing to do:
-  // its listing and the reading it stored end what started it.
+  // its listing and the reading it stored end what started it. One whose listing failed ends as that infra failure, so the retry
+  // rule tries it again and lists then; it ran no session, so it counts as no outside fix-up (outsideCounts).
   beforeRun: async (db, task, inputs) => {
-    const outside = await listOutside(db, task, inputs, new Date().toISOString());
+    const { parts: outside, failed } = await listOutside(db, task, inputs, new Date().toISOString());
+    if (failed && task.trigger.outsideOnly) return { end: { end: "infra", ...failed } };
     if (!outside.length && task.trigger.outsideOnly) {
       return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No outside finding is left to check: each is settled or was listed by an earlier fix-up." } } };
     }

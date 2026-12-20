@@ -2013,12 +2013,6 @@ function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: stri
   return true;
 }
 
-/**
- * The row without the `after` items that have landed (a holding WaitLink in state `merged`, whatever its source: the facts keep
- * one link per item, so an item the text also names in a `Depends on` line has a `body` link, not an `after` one): nothing waits
- * for them any more, so the facts' `after` links (itemsAfter) stop reading them. An item closed without landing stays: it still
- * holds (holdsOf). The row itself when nothing landed.
- */
 /** The most open outside findings ItemRow.outsideLeft names. */
 const OUTSIDE_LEFT_MAX = 30;
 
@@ -2032,6 +2026,12 @@ function outsideLeftOf(row: ItemRow, f: Facts): Pick<ItemRow, "outsideLeft"> {
   return o?.left && o.fresh.length ? { outsideLeft: { why: o.left, head: f.github.head, findings: o.fresh.slice(0, OUTSIDE_LEFT_MAX) } } : {};
 }
 
+/**
+ * The row without the `after` items that have landed (a holding WaitLink in state `merged`, whatever its source: the facts keep
+ * one link per item, so an item the text also names in a `Depends on` line has a `body` link, not an `after` one): nothing waits
+ * for them any more, so the facts' `after` links (itemsAfter) stop reading them. An item closed without landing stays: it still
+ * holds (holdsOf). The row itself when nothing landed.
+ */
 function withoutLandedAfter(row: ItemRow, f: Facts): ItemRow {
   if (!row.after?.length) return row;
   const landed = new Set((f.links?.waitsOn ?? []).filter((l) => l.hold && l.state === "merged").map((l) => itemId(l.item)));

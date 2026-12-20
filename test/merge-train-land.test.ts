@@ -92,7 +92,7 @@ type LiveReview = { login: string; state: string; at: string; started?: string }
  * GitHub's live read of each PR: open at the head the test says (a function: the head at each read in turn), and the latest
  * formal review of each writer (none unless given).
  */
-const querier = (heads: Map<number, string | ((read: number) => string)>, reviews: Map<number, LiveReview[] | "fail"> = new Map(), limited = false) => {
+const querier = (heads: Map<number, string | ((read: number) => string)>, reviews: Map<number, LiveReview[] | "fail"> = new Map(), limited = false, outside: Map<number, unknown[] | "fail"> = new Map()) => {
   const reads = new Map<number, number>();
   return {
     query: async (q: string, vars?: { number?: number }) => {
@@ -104,8 +104,12 @@ const querier = (heads: Map<number, string | ((read: number) => string)>, review
         const nodes = given.map((r) => ({ id: `R-${r.login}`, author: { login: r.login }, authorAssociation: "MEMBER", createdAt: r.started ?? r.at, submittedAt: r.at, state: r.state }));
         return { repository: { pullRequest: { reviewDecision: "CHANGES_REQUESTED", latestOpinionatedReviews: { totalCount: nodes.length, nodes } } } };
       }
-      // Other reviewers' open findings, read beside the reviews: none.
-      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      // Other reviewers' open findings, read beside the reviews: the review threads the test gives (none unless given).
+      if (q.includes("reviewThreads")) {
+        const threads = outside.get(vars?.number ?? 0) ?? [];
+        if (threads === "fail") throw new Error("GitHub did not answer");
+        return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: threads } } } };
+      }
       const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)![1]);
       const n = (reads.get(number) ?? 0) + 1;
       reads.set(number, n);
@@ -151,12 +155,12 @@ async function twoCars(w: W) {
   return { m0, c1, c2, cars: [a!, b!], waiting, heads: new Map([[1, pr1], [2, pr2]]) };
 }
 
-function ctxOf(w: W, waiting: Waiting[], heads: Map<number, string | ((read: number) => string)>, ci: CarCi, events: MergeEvent[], git: PassCtx["git"] = w.git, reviews?: Map<number, LiveReview[] | "fail">): PassCtx {
+function ctxOf(w: W, waiting: Waiting[], heads: Map<number, string | ((read: number) => string)>, ci: CarCi, events: MergeEvent[], git: PassCtx["git"] = w.git, reviews?: Map<number, LiveReview[] | "fail">, outside?: Map<number, unknown[] | "fail">): PassCtx {
   const now = new Date(T0);
   return {
     db: w.db, repo: REPO, ci, git, params: {} as PassCtx["params"], queue: waiting, now, dryRun: false, log: () => {},
     emit: async (e) => { events.push(e); },
-    deps: { exec: w.exec, querier: querier(heads, reviews) as never, now: () => now, root: "", mainHead: async () => null },
+    deps: { exec: w.exec, querier: querier(heads, reviews, false, outside) as never, now: () => now, root: "", mainHead: async () => null },
   };
 }
 
@@ -444,6 +448,34 @@ test("a landing whose review read fails waits for the next pass, and after three
   assert.ok(left[0]!.kind === "left-car" && /could not be read/.test(left[0]!.reason));
   assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 2), "the PR behind it rides a rebuilt car");
   await w.db.close();
+});
+
+test("a fresh outside finding at the landing takes its PR out only while a fix-up would start for it, and a failed read takes nobody out", async () => {
+  const eve = { id: "T1", isResolved: false, isOutdated: false, path: "src/a.rs", line: 3, head: { nodes: [{ id: "C1", url: null, author: { login: "eve" }, createdAt: "2026-12-01T09:00:00.000Z", body: "The width overflows here." }] }, tail: { nodes: [] } };
+  const pass = async (before: (w: W) => Promise<void>, outside: Map<number, unknown[] | "fail">) => {
+    const w = await world();
+    const { m0, cars, waiting, heads } = await twoCars(w);
+    await before(w);
+    const events: MergeEvent[] = [];
+    const train = await loadTrain(w.db, REPO);
+    await land(ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, undefined, outside), train, planLanding(train, new Set([cars[1]!.id]), m0));
+    const out = { left: events.filter((e) => e.kind === "left-car").map((e) => e.item.number), moved: (await w.remoteMain()) !== m0 };
+    await w.db.close();
+    return out;
+  };
+  const found = new Map([[1, [eve]]]);
+  assert.deepEqual((await pass(async () => {}, found)).left, [1], "a fix-up would start: the PR leaves its car");
+  const paused = await pass(async (w) => { await w.db.prepare("UPDATE tracked_repos SET fix_on = 0 WHERE name = ?").run(REPO); }, found);
+  assert.deepEqual(paused, { left: [], moved: true }, "the repo's Fix switch is off: it lands with the finding");
+  const usedUp = await pass(async (w) => {
+    for (let i = 0; i < 2; i++) {
+      const task = await insertTask(w.db, { item: { repo: REPO, number: 1 }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [], outsideOnly: true }, requestedBy: null, headAtStart: "a".repeat(40) }, T0);
+      await moveTask(w.db, task.id, ["queued"], { state: "done", at: T0, outcome: "nothing-to-do" });
+    }
+  }, found);
+  assert.deepEqual(usedUp, { left: [], moved: true }, "the approval's outside fix-ups are used up: it lands with the finding");
+  const failed = await pass(async () => {}, new Map([[1, "fail"]]));
+  assert.deepEqual(failed, { left: [], moved: false }, "a failed read takes nobody out: the landing waits for the next pass");
 });
 
 test("a PR pushed to between the landing's guard and its fast-forward is not recorded merged", async () => {

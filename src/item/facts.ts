@@ -19,7 +19,7 @@ import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
-import { freshOutside, outsideCapped, outsideCounts, outsideLeft } from "../task/outside.ts";
+import { freshOutside, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -752,15 +752,17 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
 
 /**
  * ReviewFacts.outside at `head` for a PR approved for merge (`approved`): from its stored outside reading (`read`, any head), its
- * parts, tasks and effects (an outside-read sent at the head). `fixesOff`: automatic fixes are off for it (Pause `switch` on fix).
+ * parts, tasks (an update or conflict-merge task of AutoCraft's that pushed the head) and effects (an outside-read sent at the
+ * head). `fixesOff`: a switch pauses its outside fix-ups (outsideFixesPaused).
  */
 export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">, approved: Pick<By, "at">, head: string, tasks: readonly Task[], effects: readonly EffectRow[], fixesOff: boolean): NonNullable<ReviewFacts["outside"]> {
-  const r = read?.head === head ? read : null;
+  const r = read?.head === head && read.open ? read.open : null;
   const counts = outsideCounts(tasks, approved.at);
-  const fresh = r?.open ? freshOutside(r.open, row.parts) : [];
+  const fresh = r ? freshOutside(r, row.parts) : [];
   const left = fresh.length ? outsideLeft(counts, fixesOff) : undefined;
   const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head);
-  return { read: r !== null || sent, fresh, ...(left && { left }), capped: outsideCapped(counts) };
+  const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
+  return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }
 
 /** ReviewFacts.changeType from the reviews since the start (newest first) and those that cover the head. */
@@ -2679,7 +2681,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
-      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, paused.fix?.by === "switch") }) },
+      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix })) }) },
       merge,
     };
     return facts;

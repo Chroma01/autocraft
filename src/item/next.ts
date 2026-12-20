@@ -2192,11 +2192,12 @@ function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next
 /**
  * One read of an approved PR's open outside findings at each new head (src/task/outside.ts): the outside-read effect reads them live
  * and stores the reading, which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge.
- * Sent beside whatever next() decides; nothing waits on it. Null once a reading is stored at the head, a failed one too: the fix-up's
- * listing and the landing read again. Pure.
+ * Sent beside whatever next() decides; nothing waits on it. Null once a reading is stored at the head, a failed one too, and at a
+ * head AutoCraft's own update or conflict-merge task pushed (ReviewFacts.outside.updated): the fix-up's listing and the landing
+ * read again. Pure.
  */
 export function outsideReadEffect(f: Facts): Effect | null {
-  if (f.kind !== "pr" || !f.review?.outside || f.review.outside.read || f.row.state === "merged" || f.row.state === "closed") return null;
+  if (f.kind !== "pr" || !f.review?.outside || f.review.outside.read || f.review.outside.updated || f.row.state === "merged" || f.row.state === "closed") return null;
   const head = f.github.head;
   return { item: f.item, as: null, key: `outside-read:${itemId(f.item)}:${head}`, kind: "outside-read", head };
 }

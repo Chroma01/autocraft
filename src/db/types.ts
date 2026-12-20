@@ -2358,6 +2358,7 @@ export interface OutsideReads {
   head: string;
   read_at: string | null;
   open: string | null;
+  failed_head: string | null;
   failures: Generated<number>;
   failed_at: string | null;
 }
@@ -4427,7 +4428,7 @@ export const COLUMNS = {
   outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
   outside_listings: ["task_id", "listed", "read_at"],
-  outside_reads: ["repo", "number", "head", "read_at", "open", "failures", "failed_at"],
+  outside_reads: ["repo", "number", "head", "read_at", "open", "failed_head", "failures", "failed_at"],
   outside_released: ["repo", "number", "by", "at"],
   overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "onto_tree", "tree", "at"],
   own_commits: ["repo", "sha", "action", "at"],

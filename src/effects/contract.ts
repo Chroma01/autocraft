@@ -109,8 +109,8 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    */
   | { kind: "pr-description"; parts: number[]; title?: string; edits: DescriptionEdit[] }
   /**
-   * Reads the PR's open outside findings live and stores the reading at `head` (src/task/outside.ts readOutside); a read that failed,
-   * or that found another head, is stored as a failure at `head`. Then emits `outside-read`. Nothing waits on it; writes nothing to GitHub.
+   * Reads the PR's open outside findings live and stores the reading at `head` (src/task/outside.ts readOutside); a read that failed
+   * counts as a failure at `head`, and one that found another head stores nothing. Then emits `outside-read`. Nothing waits on it; writes nothing to GitHub.
    */
   | { kind: "outside-read"; head: string }
 );

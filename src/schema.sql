@@ -3977,16 +3977,18 @@ CREATE TABLE IF NOT EXISTS outside_listings (
   read_at TEXT NOT NULL
 );
 
--- The latest live reading of a pull request's open outside findings (src/task/outside.ts), which the merge of an approved pull
--- request waits for at its head: written by a fix task's listing, the planner's outside-read effect and the merge train's landing.
--- head: the head it was read at; open: JSON [{id, at}] of every open finding there, settled or not, NULL while the latest read
--- at head failed; failures: reads in a row that failed at head (0 after a success); failed_at: the last failed read.
+-- The latest live reading of a pull request's open outside findings (src/task/outside.ts) that worked, and the failed reads since:
+-- written by a fix task's listing, the planner's outside-read effect and the merge train's landing.
+-- head: the head it was read at (the head of the first failed read while none worked); open: JSON [{id, at, kind, login, url,
+-- file?, line?}] of every open finding there, settled or not, NULL while no read worked; failed_head: the head of the latest failed
+-- read since; failures: reads in a row that failed at failed_head (0 after a success); failed_at: the last failed read.
 CREATE TABLE IF NOT EXISTS outside_reads (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   head TEXT NOT NULL,
   read_at TEXT,
   open TEXT,
+  failed_head TEXT,
   failures INTEGER NOT NULL DEFAULT 0,
   failed_at TEXT,
   PRIMARY KEY (repo, number)

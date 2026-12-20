@@ -164,9 +164,9 @@ export type InputDeps = {
   /**
    * The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's
    * from the mirror. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
-   * and every open one with its newest comment (`open`, openFindings).
+   * every open one with its newest comment (`open`, openFindings), and the head GitHub gave (`head`).
    */
-  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[] }>;
+  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string }>;
   /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
@@ -342,7 +342,7 @@ export const inputDeps: InputDeps = {
         .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
     const outside = pr && o ? outsideFindings(pr, own, o.settled) : [];
     const open: OutsideRef[] | undefined = pr && o ? openFindings(pr, own) : undefined;
-    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }), ...(open && { open }) };
+    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
   },
   async standing(db, item) {
     const [row, tracked] = await Promise.all([loadItemRow(db, item), loadTrackedRepos(db, [item.repo])]);

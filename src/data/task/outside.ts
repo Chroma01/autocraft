@@ -69,10 +69,11 @@ export async function checkOutside(db: Db, item: ItemKey, checks: readonly { id:
 }
 
 /**
- * A pull request's latest outside reading (outside_reads) at `head`: `open` is every open outside finding there, without its
- * text, and null while the latest read at `head` failed (`failures` in a row).
+ * A pull request's latest outside reading (outside_reads) that worked: `open` is every open outside finding at `head`, without its
+ * text, and null while no read worked (`head` is then the first failed read's). `failures`: the reads in a row that failed since, at
+ * `failedHead`.
  */
-export type OutsideRead = { head: string; at: string | null; open: OutsideRef[] | null; failures: number };
+export type OutsideRead = { head: string; at: string | null; open: OutsideRef[] | null; failures: number; failedHead: string | null };
 
 const refOf = (x: Record<string, unknown>): OutsideRef[] => {
   if (typeof x.id !== "string" || typeof x.at !== "string" || typeof x.login !== "string") return [];
@@ -96,11 +97,11 @@ type Pairs = readonly (readonly [string, number])[];
 
 /** outsideReadsFrom's statement: the outside readings of the PRs `pairs` names. */
 export const outsideReadsQuery = (db: Db, pairs: Pairs) => queryDb(db).k.selectFrom("main.outside_reads as o")
-  .select(["o.repo", "o.number", "o.head", "o.read_at", "o.open", "o.failures"]).where(kx.refIn(db, "o", pairs));
+  .select(["o.repo", "o.number", "o.head", "o.read_at", "o.open", "o.failures", "o.failed_head"]).where(kx.refIn(db, "o", pairs));
 
 /** outsideReadsQuery's rows into `out`, by item id. */
 export function outsideReadsFrom(rows: readonly Record<string, any>[], out = new Map<string, OutsideRead>()): Map<string, OutsideRead> {
-  for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { head: r.head, at: r.read_at ?? null, open: openOf(r.open ?? null), failures: Number(r.failures) });
+  for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { head: r.head, at: r.read_at ?? null, open: openOf(r.open ?? null), failures: Number(r.failures), failedHead: r.failed_head ?? null });
   return out;
 }
 
@@ -113,18 +114,26 @@ export async function loadOutsideReads(db: Db, keys: readonly ItemKey[]): Promis
 }
 
 /**
- * Stores a live reading of `item`'s open outside findings at `head`: `open` from a read that worked (the failures end), or null
- * for one that failed, counted with the failures in a row at that head. Returns the failures in a row at `head` now. 2 statements.
+ * Stores a live reading of `item`'s open outside findings at `head`, which GitHub confirmed is the PR's head, or a failed read there.
+ * `open` from a read that worked replaces the reading, whatever head it was at, and ends the failures. A failed read (null) leaves
+ * the reading as it is, at any head, and counts the failures in a row at `head`. Returns the failures in a row at `head` now.
+ * 2 statements.
  */
 export async function saveOutsideRead(db: Db, item: ItemKey, head: string, open: readonly OutsideRef[] | null, at: string): Promise<number> {
   const q = queryDb(db);
+  const key = { repo: item.repo, number: item.number };
+  if (open) {
+    const kept = open.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, url: f.url, ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) }));
+    const row = { head, read_at: at, open: JSON.stringify(kept), failed_head: null, failures: 0, failed_at: null };
+    await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.insertInto("main.outside_reads").values({ ...key, ...row })
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failed_head", "failures", "failed_at"]))))));
+    return 0;
+  }
   return await retryRows(db, () => atomically(db, 2, async () => {
-    const was = await q.get(q.k.selectFrom("main.outside_reads").select(["head", "failures"]).where("repo", "=", item.repo).where("number", "=", item.number));
-    const failures = open ? 0 : (was?.head === head ? Number(was.failures) : 0) + 1;
-    const kept = open?.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, url: f.url, ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) }));
-    const row = kept ? { head, read_at: at, open: JSON.stringify(kept), failures, failed_at: null } : { head, read_at: null, open: null, failures, failed_at: at };
-    await q.run(q.k.insertInto("main.outside_reads").values({ repo: item.repo, number: item.number, ...row })
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failures", "failed_at"]))));
+    const was = await q.get(q.k.selectFrom("main.outside_reads").select(["failed_head", "failures"]).where("repo", "=", item.repo).where("number", "=", item.number));
+    const failures = (was?.failed_head === head ? Number(was.failures) : 0) + 1;
+    await q.run(q.k.insertInto("main.outside_reads").values({ ...key, head, read_at: null, open: null, failed_head: head, failures, failed_at: at })
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["failed_head", "failures", "failed_at"]))));
     return failures;
   }));
 }

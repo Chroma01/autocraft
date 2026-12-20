@@ -1240,11 +1240,14 @@ export type ReviewFacts = {
   personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
   /**
    * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: a reading is stored at the head (a
-   * failed read counts: nothing waits on it), or the read was sent there (src/item/next.ts outsideReadEffect). `fresh`: the findings of a reading there that worked that no outside part
-   * settles (freshOutside). `left`: why none of them starts a fix-up (Fix switch off, or the approval's outside fix-ups used up);
-   * absent when they do. `capped`: a fix-up changes no file for outside findings (TaskTrigger.outsideLast, outsideCapped).
+   * failed read counts: nothing waits on it), or the read was sent there (src/item/next.ts outsideReadEffect). `fresh`: the findings
+   * of a reading there that worked that no outside part settles (freshOutside). `left`: why none of them starts a fix-up (a switch
+   * pauses fix-ups, or the approval's outside fix-ups are used up); absent when they do. `capped`: a fix-up changes no file for
+   * outside findings (TaskTrigger.outsideLast, outsideCapped). `updated`: AutoCraft's own update or conflict-merge task pushed the
+   * head, so no read is sent there: such a merge rarely changes the findings, and a move of the default branch updates every queued
+   * PR at once. The fix-up's listing and the landing still read.
    */
-  outside?: { read: boolean; fresh: OutsideRef[]; left?: "fixes-off" | "used-up"; capped: boolean };
+  outside?: { read: boolean; fresh: OutsideRef[]; left?: "fixes-off" | "used-up"; capped: boolean; updated?: true };
 };
 
 /**
