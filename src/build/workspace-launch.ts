@@ -85,7 +85,7 @@ import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { launchOrder } from "./launch-order.ts";
 import { REPLY_CHANNEL } from "./workspace-relay.ts";
-import { CALL_GRACE_MS, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { CALL_GRACE_MS, capJson, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { infraOf } from "../github/push-error.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
@@ -220,7 +220,14 @@ export class WorkspaceState {
  * failed gets a REPLY_CHANNEL notice, so a waiter still listening reads it at once. Returns the ids failed.
  */
 export async function sweepStuckCalls(db: Db, now: number): Promise<number[]> {
-  const failed = await failStuckCalls(db, new Date(now).toISOString(), CALL_GRACE_MS);
+  // A patch setup (SETUP_TOOL, src/build/agent-workspaces.ts) keeps its patch whole while it runs: it is cut in the write that fails it.
+  const cutSetup = (tool: string, args: string): string | null => {
+    if (tool !== "agent-setup") return null;
+    let v: unknown = null;
+    try { v = JSON.parse(args); } catch { /* cut to an empty object */ }
+    return JSON.stringify(capJson(v ?? {}));
+  };
+  const failed = await failStuckCalls(db, new Date(now).toISOString(), CALL_GRACE_MS, cutSetup);
   for (const id of failed) await db.notify(REPLY_CHANNEL, String(id));
   return failed;
 }

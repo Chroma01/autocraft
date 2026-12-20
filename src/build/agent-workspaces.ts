@@ -572,7 +572,7 @@ export class AgentWorkspaceServer {
           // The shell result says whether git applied it. A WorkspaceSession has settled the row already; the conditional settle keeps its result.
           // The setup waits for the workspace and the seed's fetch until their own limits, not the call wait limit, so the patch
           // goes onto the fetched base tree, and a fetch that fails or passes its deadline fails the setup.
-          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id, { ownLimits: true }), cut);
+          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id, { ownLimits: true, rowArgs: JSON.stringify(capJson(cut)) }), cut);
         } else if (r.tool === BUILD_TOOL) {
           let input: BuildInput | null = null;
           try { input = parseBuild((args ?? {}) as Record<string, unknown>); } catch (e) { await this.#settle(r.id, "failed", refusal((e as Error).message)); }
@@ -591,7 +591,7 @@ export class AgentWorkspaceServer {
       } catch (e) {
         await this.#settle(r.id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true }, cut);
       }
-      // A WorkspaceSession settles its own row without the cut: cut it now, and let a failed write not skip the notify.
+      // A row the session found settled already (a job restarted after settling it) was not written with the cut: cut it now, and let a failed write not skip the notify.
       if (r.tool === SETUP_TOOL) await markCalls(this.db, [{ id: r.id, set: { args: JSON.stringify(capJson(args ?? {})) } }]).catch(() => {});
       await this.db.notify(REPLY_CHANNEL, String(r.id));
     })().catch(() => { /* the database is closed: the process is ending */ }).finally(() => this.#running.delete(r.id));

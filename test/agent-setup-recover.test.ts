@@ -34,14 +34,15 @@ async function opened(patch: string): Promise<{ w: World; maint: McpEnv; ws: num
 }
 
 /** A runner's server whose session records each command and its stdin and settles the row as applied. */
-function server(w: World, ran: { command: string; stdin: string }[]): AgentWorkspaceServer {
+function server(w: World, ran: { command: string; stdin: string; rowArgs?: string }[]): AgentWorkspaceServer {
   return new AgentWorkspaceServer(w.db, null, () => {}, () => ({
     whenReady: async () => {},
-    call: async (_tool: string, args: unknown, row: number) => {
+    call: async (_tool: string, args: unknown, row: number, o?: { rowArgs?: string }) => {
       const { command, stdin } = args as { command: string; stdin: string };
-      ran.push({ command, stdin });
+      ran.push({ command, stdin, ...(o?.rowArgs !== undefined && { rowArgs: o.rowArgs }) });
       const res = { text: "exited 0 after 0.1 s\nok" };
-      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString() }).where("id", "=", row));
+      // The real session writes the row's final state itself, with the args the runner gives it.
+      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString(), ...(o?.rowArgs !== undefined && { args: o.rowArgs }) }).where("id", "=", row));
       return res;
     },
   }));
@@ -75,7 +76,7 @@ test("a long patch a restarted runner applies is the whole patch, and the ended 
   const first = new AgentWorkspaceServer(w.db, null, () => {}, () => ({ whenReady: async () => {}, call: () => new Promise<never>(() => {}) }));
   assert.equal(await first.serve(), 1);
   assert.equal((await setupRow(w, ws)).state, "running");
-  const ran: { command: string; stdin: string }[] = [];
+  const ran: { command: string; stdin: string; rowArgs?: string }[] = [];
   const s = server(w, ran);
   await s.recover();
   await idle(s);
@@ -84,6 +85,7 @@ test("a long patch a restarted runner applies is the whole patch, and the ended 
   assert.equal((await status(maint, ws)).patch, "applied");
   const stored = JSON.parse((await setupRow(w, ws)).args).patch as string;
   assert.ok(stored.length < patch.length, "the ended setup keeps only a cut copy of its patch");
+  assert.ok(ran[0]!.rowArgs !== undefined && (JSON.parse(ran[0]!.rowArgs).patch as string).length < patch.length, "the session writes the cut args with its settle");
 });
 
 test("a setup whose git apply had started is still failed after a restart, and nothing runs", async () => {
