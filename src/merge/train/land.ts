@@ -363,14 +363,20 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     const branch = await branchOf(ctx.db, repo);
     // The merge commit: the default branch's head first, the tip second, dated when a landing of this (expected head, tip) pair was
-    // first built (landingTime), so a retry builds the same commit and a new head or tip gets a new time.
+    // first built (landingTime) or by its newest parent if that is later, so a retry builds the same commit and a new head or tip
+    // gets a new time.
     let mergeSha: string | null = null;
     if (merge) {
       const who = await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
       const text = `Merge ${members.map((m) => `#${m.number}`).join(", ")} into ${branch}`;
+      // Read before the try: a database error is not a failed build of the commit and propagates like any other on this path.
+      const landedAt = await landingTime(ctx.db, repo, plan.expected, tip, ctx.now.toISOString());
       try {
-        const landedAt = await landingTime(ctx.db, repo, plan.expected, tip, ctx.now.toISOString());
-        mergeSha = await ctx.git.mergeCommit(merge.tree, [plan.expected, tip], text, who, `${Math.floor(Date.parse(landedAt) / 1000)} +0000`);
+        // Never earlier than a parent: a parent's committer date may be ahead of this clock, and the default branch's status takes
+        // the commit with the latest committer date as its head. The same pair gives the same date, so a retry builds the same commit.
+        const newestParent = Number.parseInt((await ctx.git.fixedDate([plan.expected, tip])).split(" ")[0]!, 10);
+        const date = Math.max(Math.floor(Date.parse(landedAt) / 1000), Number.isFinite(newestParent) ? newestParent : 0);
+        mergeSha = await ctx.git.mergeCommit(merge.tree, [plan.expected, tip], text, who, `${date} +0000`);
       } catch (e) {
         ctx.log(`  ${topCar.branch}: the merge commit could not be built: ${String((e as Error).message ?? e).slice(0, 160)}; waits`);
         if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
