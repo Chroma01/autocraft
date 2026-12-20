@@ -15,6 +15,7 @@ import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind, TaskResult } from "../src/task/contract.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { outsideRounds } from "../src/task/outside.ts";
 import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -83,6 +84,38 @@ function decide(f: Facts): Next {
 const approved = (over: Partial<ItemRow> = {}) => row({ goal: "merge", approved: MIRA, started: MIRA, ...over });
 
 describe("next() on a pull request", () => {
+  test("an approved PR's open outside findings start a fix-up before the merge, and the merge waits for their reading", () => {
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
+    const read = { at: NOW, failures: 0 };
+    const at = (outside: PrFacts["review"]["outside"]) => decide(pr({ row: approved(), review: { ...covered, outside } }));
+    assert.equal(at({ read, fresh: 0, rounds: 0, capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
+
+    // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up with no parts, before any merge step.
+    const fix = at({ read, fresh: 10, rounds: 0, capped: false });
+    assert.ok(fix.type === "start-task" && fix.task.kind === "fix", JSON.stringify(fix));
+    assert.deepEqual(fix.task.trigger.parts, []);
+    assert.equal(fix.task.trigger.outsideLast, undefined);
+    const last = at({ read, fresh: 3, rounds: 2, capped: true });
+    assert.ok(last.type === "start-task" && last.task.kind === "fix" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
+
+    const unread = at({ read: null, fresh: 0, rounds: 0, capped: false });
+    assert.ok(unread.type === "wait" && unread.wait.kind === "github" && unread.wait.detail.what === "outside" && unread.effects.some((e) => e.kind === "outside-read"), JSON.stringify(unread));
+    const failedOnce = at({ read: { at: null, failures: 1 }, fresh: 0, rounds: 0, capped: false });
+    assert.ok(failedOnce.type === "wait" && failedOnce.effects[0]?.key !== (unread.type === "wait" && unread.effects[0]?.key), "a failed read asks again");
+    assert.equal(at({ read: { at: null, failures: 3 }, fresh: 0, rounds: 0, capped: false }).type, "merge", "after the failed reads the merge goes on without one");
+
+    // Rounds: fix-ups that listed outside findings after the approval, at a head an AutoCraft task pushed after it.
+    const approvedAt = MIRA.at;
+    const tasks = [
+      task("fix", { id: 1, createdAt: "2026-11-29T08:00:00.000Z", headAtStart: "aaa1111", pushedHead: "bbb2222", endedAt: "2026-11-29T08:30:00.000Z" }),
+      task("fix", { id: 2, createdAt: "2026-11-29T09:10:00.000Z", headAtStart: "aaa1111", pushedHead: "ccc3333", endedAt: "2026-11-29T09:20:00.000Z" }),
+      task("fix", { id: 3, createdAt: "2026-11-29T09:30:00.000Z", headAtStart: "ccc3333", pushedHead: "ddd4444", endedAt: "2026-11-29T09:40:00.000Z" }),
+      task("fix", { id: 4, createdAt: "2026-11-29T09:50:00.000Z", headAtStart: "ddd4444" }),
+      task("fix", { id: 5, createdAt: "2026-11-29T09:55:00.000Z", headAtStart: "ddd4444" }),
+    ];
+    assert.equal(outsideRounds(tasks, new Set([1, 2, 3, 4]), approvedAt), 2, "neither a fix-up before the approval nor one on the author's head counts, nor one that listed none");
+  });
+
   test("walks an approved PR from the command to the merge", () => {
     const idle = decide(pr());
     assert.ok(idle.type === "done" && idle.state === "idle");

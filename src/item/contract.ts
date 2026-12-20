@@ -319,8 +319,11 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * counted from the head being seen, or from the newest answer or command of a person on the item (the row's `triesSince`), ends; the time-due re-check (waitsDue) re-plans the item then, and past it next() asks
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
  * "ci-read" existed is read the same way.
+ * `what: "outside"`: the merge waits for a reading of the PR's open outside findings at `head` (src/task/outside.ts); the
+ * outside-read effect the wait sends reads them live and stores the reading, whose ItemEvent `outside-read` ends the wait. A failed
+ * read sends another, until REVIEW_READ_FAILURES failed at the head; then the merge goes on without a reading.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry" | "outside"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -386,7 +389,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
   ci: { waitsFor: "Checks at the head, a batch's CI, or the default branch's CI that fails the head's checks", endsOn: "Check results settle; the head changes; the default branch's head settles", recheck: "Checks webhook; mirror poll; the default branch's CI event", delayedAfter: "ci-median-x2" },
   runner: { waitsFor: "A Task Runner that may take the task", endsOn: "A runner claims it", recheck: "Runner heartbeat, a runner's status going stale, settings or opt-in change", delayedAfter: 30 * 60_000 },
   pod: { waitsFor: "A workspace or build pod", endsOn: "The pod is ready", recheck: "Pod events; capacity freed", delayedAfter: 30 * 60_000 },
-  github: { waitsFor: "Data or permission GitHub has not given", endsOn: "The data arrives; the rule clears", recheck: "Any mirror event on the item; the registered poll", delayedAfter: 30 * 60_000 },
+  github: { waitsFor: "Data or permission GitHub has not given", endsOn: "The data arrives; the rule clears", recheck: "Any mirror event on the item; the registered poll; the reading an outside-read effect stores", delayedAfter: 30 * 60_000 },
   author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
   item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
   access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
@@ -1232,6 +1235,14 @@ export type ReviewFacts = {
    * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
    */
   personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
+  /**
+   * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: the stored reading at the head
+   * (null: none there); `at` null while the latest read there failed, `failures` such reads in a row. `fresh`: the findings in a
+   * reading that worked that are neither settled nor listed by a fix task at their newest comment, which start a fix-up.
+   * `rounds`: the fix-ups for outside findings on code AutoCraft's own fix-ups wrote since the approval (outsideRounds); `capped`
+   * at OUTSIDE_ROUNDS_MAX, a fix-up changes no file for outside findings (TaskTrigger.outsideLast).
+   */
+  outside?: { read: { at: string | null; failures: number } | null; fresh: number; rounds: number; capped: boolean };
 };
 
 /**
@@ -1662,6 +1673,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "checks-changed"; head: string }
   /** The activity read stored the files of the PR's head (src/data/mirror/activity.ts): facts read from them are current. */
   | { kind: "files-read"; head: string }
+  /** A live read of the PR's open outside findings was stored at `head` (src/task/outside.ts readOutside), worked or failed. */
+  | { kind: "outside-read"; head: string; readAt: string }
   | { kind: "draft-changed"; draft: boolean }
   /** The PR's base branch changed on GitHub: next() re-reads the base, so a base question whose cause is gone is withdrawn. */
   | { kind: "base-changed"; base: string }

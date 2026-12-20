@@ -12,7 +12,9 @@ import { clearEffectError } from "../data/effects/index.ts";
 import { comparedDigest, comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
 import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
-import { rateLimited } from "../github/unsent.ts";
+import { isRateLimited, rateLimited } from "../github/unsent.ts";
+import { emit } from "../item/events.ts";
+import { readOutside } from "../task/outside.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
@@ -493,6 +495,17 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
 }
 
 /**
+ * Reads the PR's open outside findings live and stores the reading (readOutside), worked or failed, then tells the item, whose merge
+ * waits for it. A read GitHub's rate limit held back is thrown, so the outbox sends it again and no failure is counted.
+ */
+async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promise<unknown> {
+  const at = new Date().toISOString();
+  const r = await readOutside(db, d.querier(), e.item, e.head, at, isRateLimited);
+  await emit(db, { item: e.item, at, kind: "outside-read", head: r.ok ? r.head : e.head, readAt: at });
+  return r.ok ? { head: r.head, open: r.open.length } : { failures: r.failures, error: r.error };
+}
+
+/**
  * Dismisses a writer's changes-requested review a review takeover proved made (src/item/reduce.ts takeoverEnds). The reviews are read
  * live first (the reading is stored for the planner): a review that no longer requests changes, or a PR that moved off the proven
  * head or closed, is skipped, since the dismissal holds only for the code the proof read. Then under the core's grant at that head,
@@ -591,6 +604,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     assignment: (db, e, row, batch) => assignment(db, d, e, row, batch),
     "dismiss-review": (db, e, row, batch) => dismissReview(db, d, e, row, batch),
     "pr-description": (db, e, row, batch) => prDescription(db, d, e, row, batch),
+    "outside-read": (db, e) => outsideRead(db, d, e),
     ...redMainWriters(),
     ...carryWriters(),
   };

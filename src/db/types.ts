@@ -2351,6 +2351,16 @@ export interface OutsideListings {
   read_at: string;
 }
 
+export interface OutsideReads {
+  repo: string;
+  number: number;
+  head: string;
+  read_at: string | null;
+  open: string | null;
+  failures: Generated<number>;
+  failed_at: string | null;
+}
+
 export interface OutsideReleased {
   repo: string;
   number: number;
@@ -3852,6 +3862,7 @@ export interface DB {
   outside_findings: OutsideFindings;
   outside_holds: OutsideHolds;
   outside_listings: OutsideListings;
+  outside_reads: OutsideReads;
   outside_released: OutsideReleased;
   overlap_tries: OverlapTries;
   own_commits: OwnCommits;
@@ -4131,6 +4142,7 @@ export interface DB {
   "main.outside_findings": OutsideFindings;
   "main.outside_holds": OutsideHolds;
   "main.outside_listings": OutsideListings;
+  "main.outside_reads": OutsideReads;
   "main.outside_released": OutsideReleased;
   "main.overlap_tries": OverlapTries;
   "main.own_commits": OwnCommits;
@@ -4414,6 +4426,7 @@ export const COLUMNS = {
   outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
   outside_listings: ["task_id", "listed", "read_at"],
+  outside_reads: ["repo", "number", "head", "read_at", "open", "failures", "failed_at"],
   outside_released: ["repo", "number", "by", "at"],
   overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "onto_tree", "tree", "at"],
   own_commits: ["repo", "sha", "action", "at"],

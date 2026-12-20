@@ -3977,6 +3977,21 @@ CREATE TABLE IF NOT EXISTS outside_listings (
   read_at TEXT NOT NULL
 );
 
+-- The latest live reading of a pull request's open outside findings (src/task/outside.ts), which the merge of an approved pull
+-- request waits for at its head: written by a fix task's listing, the planner's outside-read effect and the merge train's landing.
+-- head: the head it was read at; open: JSON [{id, at}] of every open finding there, settled or not, NULL while the latest read
+-- at head failed; failures: reads in a row that failed at head (0 after a success); failed_at: the last failed read.
+CREATE TABLE IF NOT EXISTS outside_reads (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  read_at TEXT,
+  open TEXT,
+  failures INTEGER NOT NULL DEFAULT 0,
+  failed_at TEXT,
+  PRIMARY KEY (repo, number)
+);
+
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.
 CREATE TABLE IF NOT EXISTS item_sessions (

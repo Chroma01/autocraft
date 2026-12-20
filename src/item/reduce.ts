@@ -391,7 +391,7 @@ const LIVE: TaskState[] = ["queued", "running"];
  * Item events that most often change nothing (a reading of what next() read already, a comment from someone the item does
  * not wait on): like a re-check, their step runs first on a read snapshot and takes the write lock only when it writes.
  */
-const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed", "links-changed"];
+const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "outside-read", "review-submitted", "draft-changed", "base-changed", "links-changed"];
 
 type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
 
@@ -1061,7 +1061,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       if (head && row.kind === "pr" && task.kind !== "implement" && !task.trigger.carFix && startAccepted) row.acceptedHead = head;
       const fixed = fixedBy(task, result);
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
-      outsideEnds(row, task, result, head, at);
+      outsideEnds(it, task, result, head, at);
       if (result.openedPr !== undefined && row.kind === "issue") {
         row.prNumber = result.openedPr;
         // The person parts the run never saw went to its PR (handOver), which makes them before the merge.
@@ -1112,7 +1112,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // (src/item/facts.ts fixCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
-      outsideEnds(row, task, result, task.headAtStart, at);
+      outsideEnds(it, task, result, task.headAtStart, at);
       describeEnds(it, task, result, ownPr);
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
       // nobody: its dismissal or its question says what it found.
@@ -1655,15 +1655,19 @@ const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, 
  * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The part keeps
  * the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
  * item already has at the same newest comment is not added again. The highest number the run listed is kept (ItemRow.outsideN), so
- * no later part takes the number of a finding the run left unsettled. Pure.
+ * no later part takes the number of a finding the run left unsettled. A fix-up that changed no file for outside findings
+ * (TaskTrigger.outsideLast) plans a blocking follow-up instead: a blocking part with its class that counts as found not made twice,
+ * so its fix asks a person as checkStops asks, and the question holds while it stays planned (next.ts causeHolds). Pure.
  */
-function outsideEnds(row: ItemRow, task: Task, result: TaskResult, head: string | null, at: string): void {
+function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | null, at: string): void {
+  const row = it.row;
   if (task.kind !== "fix" || result.reportLost) return;
   if (result.outsideN !== undefined) row.outsideN = Math.max(row.outsideN ?? 0, result.outsideN);
   const given = result.outside ?? [];
   if (!given.length) return;
   const taken = new Set(row.parts.map((p) => p.n));
   const known = new Set(row.parts.flatMap((p) => (p.outside ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
+  const blocked: number[] = [];
   for (const o of given) {
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
     const n = taken.has(o.n) ? nextFree(row, taken) : o.n;
@@ -1674,10 +1678,14 @@ function outsideEnds(row: ItemRow, task: Task, result: TaskResult, head: string 
       n, title, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
       outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }) }, state: "listed",
     };
+    const followUp: Part = { ...part, title: o.title ?? title, ...(o.body && { detail: o.body }), ...(o.severity && { severity: o.severity }) };
+    if (o.outcome === "follow-up" && o.blocking && task.trigger.outsideLast) blocked.push(n);
     row.parts.push(o.outcome === "fixed" ? { ...part, state: "fixed", ...(head && { fixedAt: head }) }
-      : o.outcome === "follow-up" ? { ...part, title: o.title ?? title, ...(o.body && { detail: o.body }), ...(o.severity && { severity: o.severity }) }
-        : { ...part, state: "dropped", droppedAt: at, droppedWhy: o.reason ?? "" });
+      : o.outcome === "follow-up" && o.blocking && task.trigger.outsideLast ? { ...followUp, state: "planned", blocking: true, ...(o.class && { class: o.class }), checkFailed: 2 }
+        : o.outcome === "follow-up" ? followUp
+          : { ...part, state: "dropped", droppedAt: at, droppedWhy: o.reason ?? "" });
   }
+  checkStops(it, task, blocked, task.id, `its last fix-up for outside findings found part${blocked.length > 1 ? "s" : ""} ${blocked.join(", ")} blocking the merge`);
 }
 
 /**

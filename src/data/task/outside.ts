@@ -67,3 +67,52 @@ export async function checkOutside(db: Db, item: ItemKey, checks: readonly { id:
       .where("repo", "=", item.repo).where("number", "=", item.number).where("finding_id", "=", c.id))));
   }
 }
+
+/** A pull request's latest outside reading (outside_reads): `open` is null while the latest read at `head` failed. */
+export type OutsideRead = { head: string; at: string | null; open: { id: string; at: string }[] | null; failures: number };
+
+const openOf = (s: string | null): OutsideRead["open"] => {
+  if (s === null) return null;
+  try {
+    const v = JSON.parse(s) as unknown;
+    return Array.isArray(v) ? v.flatMap((x) => (x && typeof x.id === "string" && typeof x.at === "string" ? [{ id: x.id as string, at: x.at as string }] : [])) : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The latest outside reading of `item`; null when it was never read. 1 statement. */
+export async function loadOutsideRead(db: Db, item: ItemKey): Promise<OutsideRead | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.outside_reads").select(["head", "read_at", "open", "failures"]).where("repo", "=", item.repo).where("number", "=", item.number));
+  return r ? { head: r.head, at: r.read_at, open: openOf(r.open), failures: Number(r.failures) } : null;
+}
+
+/**
+ * Stores a live reading of `item`'s open outside findings at `head`: `open` from a read that worked (the failures end), or null
+ * for one that failed, counted with the failures in a row at that head. Returns the failures in a row at `head` now. 2 statements.
+ */
+export async function saveOutsideRead(db: Db, item: ItemKey, head: string, open: readonly { id: string; at: string }[] | null, at: string): Promise<number> {
+  const q = queryDb(db);
+  return await retryRows(db, () => atomically(db, 2, async () => {
+    const was = await q.get(q.k.selectFrom("main.outside_reads").select(["head", "failures"]).where("repo", "=", item.repo).where("number", "=", item.number));
+    const failures = open ? 0 : (was?.head === head ? Number(was.failures) : 0) + 1;
+    const row = open ? { head, read_at: at, open: JSON.stringify(open.map((f) => ({ id: f.id, at: f.at }))), failures, failed_at: null } : { head, read_at: null, open: null, failures, failed_at: at };
+    await q.run(q.k.insertInto("main.outside_reads").values({ repo: item.repo, number: item.number, ...row })
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failures", "failed_at"]))));
+    return failures;
+  }));
+}
+
+/**
+ * What the merge reads of `item`'s outside findings besides its reading: the newest comment each finding had when a fix task last
+ * listed it (outside_findings), and the fix tasks that listed any (outside_listings). 2 statements.
+ */
+export async function loadOutsideListed(db: Db, item: ItemKey, fixTasks: readonly number[]): Promise<{ listedAt: Map<string, string>; listing: Set<number> }> {
+  const q = queryDb(db);
+  const [rows, listings] = await Promise.all([
+    q.all(q.k.selectFrom("main.outside_findings").select(["finding_id", "last_at"]).where("repo", "=", item.repo).where("number", "=", item.number)),
+    fixTasks.length ? q.all(q.k.selectFrom("main.outside_listings").select("task_id").where(kx.inList(db, "task_id", fixTasks, "bigint")).where("listed", ">", 0)) : Promise.resolve([]),
+  ]);
+  return { listedAt: new Map(rows.map((r) => [r.finding_id, r.last_at])), listing: new Set(listings.map((r) => Number(r.task_id))) };
+}

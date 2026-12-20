@@ -2,6 +2,7 @@
 import type { ItemRow, Question, Wait } from "./contract.ts";
 import { CI_READ_PER_REPO, delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
+import { REVIEW_READ_FAILURES } from "../merge/writer-reviews.ts";
 import type { Command } from "../commands/contract.ts";
 import type { QueueWait } from "../merge/train/types.ts";
 import type { Task } from "../task/contract.ts";
@@ -383,6 +384,11 @@ function waitDraft(wait: Wait): Draft {
           return d.until
             ? said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo), or at {until} when a person is asked.", { head, n: CI_READ_PER_REPO, until: when(d.until) }), headline)
             : said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo).", { head, n: CI_READ_PER_REPO }), headline);
+        }
+        case "outside": {
+          const head = d.head ? short(d.head) : t("the head");
+          return said(t("Waiting for AutoCraft to read the open review findings of other reviewers at {head} from GitHub before the merge; ends when it has read them, or after {n} failed reads, when the merge goes on without them.", { head, n: REVIEW_READ_FAILURES }),
+            t("Waiting for AutoCraft to read other reviewers' open findings at {head}", { head }));
         }
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "dep-default": {

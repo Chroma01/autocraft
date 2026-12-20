@@ -14,7 +14,7 @@ import { appSlug, ownLoginTest } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
-import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
+import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
@@ -163,9 +163,10 @@ export type TurnReply = { callId: string; report: SessionReport | null; error?: 
 export type InputDeps = {
   /**
    * The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's
-   * from the mirror. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings).
+   * from the mirror. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
+   * and every open one with its newest comment (`open`, openFindings).
    */
-  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[] }>;
+  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: { id: string; at: string }[] }>;
   /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
@@ -340,7 +341,8 @@ export const inputDeps: InputDeps = {
       : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
         .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
     const outside = pr && o ? outsideFindings(pr, own, o.settled) : [];
-    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }) };
+    const open = pr && o ? openFindings(pr, own).map((f) => ({ id: f.id, at: f.at })) : undefined;
+    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }), ...(open && { open }) };
   },
   async standing(db, item) {
     const [row, tracked] = await Promise.all([loadItemRow(db, item), loadTrackedRepos(db, [item.repo])]);

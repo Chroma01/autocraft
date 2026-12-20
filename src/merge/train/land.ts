@@ -17,6 +17,10 @@ import { ghNameOf, ownerOf } from "../../owners.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
+import { isRateLimited } from "../../github/unsent.ts";
+import { loadItemRow } from "../../data/item/index.ts";
+import { loadOutsideListed } from "../../data/task/index.ts";
+import { freshOutside, readOutside } from "../../task/outside.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
@@ -338,13 +342,15 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     }
     const topCar = landing[landing.length - 1]!;
     // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the landing for
-    // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. A PR that leaves
-    // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends. Not under a car held for
-    // its triage (keptForTriage): the PR stays in its car and nothing lands until the triage ends.
+    // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. So do other
+    // reviewers' new open findings, read live beside it (src/task/outside.ts): the planner starts their fix-up. Their read failing
+    // REVIEW_READ_FAILURES times at the head lets the PR land without it. A PR that leaves does so as an ejected one does: the
+    // cars from its own are rebuilt without it, and a car of one ends. Not under a car held for its triage (keptForTriage): the PR
+    // stays in its car and nothing lands until the triage ends.
     const reviews = await reviewBlocks(ctx, members);
-    if (reviews.unread.length || reviews.out.size) {
+    if (reviews.unread.size || reviews.out.size) {
       const out = [...reviews.out];
-      ctx.log(`  ${repo}: not landed: ${[...out.map(([n, why]) => `#${n} ${why}`), ...reviews.unread.map((n) => `#${n} its reviews could not be read`)].join("; ")}`);
+      ctx.log(`  ${repo}: not landed: ${[...out.map(([n, why]) => `#${n} ${why}`), ...[...reviews.unread].map(([n, what]) => `#${n} its ${what} could not be read`)].join("; ")}`);
       if (plan.kind === "single") {
         // A read that failed fewer than REVIEW_READ_FAILURES times skips the pass and leaves the car as it is.
         if (!out.length) return train;
@@ -353,7 +359,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
         return train;
       }
-      if (reviews.unread.length) return train;
+      if (reviews.unread.size) return train;
       const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
       // above the landing that waits for its triage, the car is left as it is until the triage ends.
@@ -468,18 +474,33 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
 
 /**
  * Each member's live review read (src/merge/changes-requested.ts liveGateChecked), with the reviewer's own later instructions on
- * the item from the queue. `out`: the members that leave and why: a writer's review holds them, or their reads failed
- * REVIEW_READ_FAILURES times in a row. `unread`: members whose read failed fewer times; the landing waits for the next pass.
+ * the item from the queue, then its live read of other reviewers' open findings (src/task/outside.ts readOutside), stored as its
+ * outside reading. `out`: the members that leave and why: a writer's review holds them, their review reads failed
+ * REVIEW_READ_FAILURES times in a row, or a finding is fresh (freshOutside). `unread`: members whose read failed fewer times, and
+ * what was not read; the landing waits for the next pass. A member whose outside reads failed REVIEW_READ_FAILURES times at its
+ * head lands without them.
  */
-async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<{ out: Map<number, string>; unread: number[] }> {
+async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<{ out: Map<number, string>; unread: Map<number, string> }> {
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
-  const out = new Map<number, string>(), unread: number[] = [];
+  const out = new Map<number, string>(), unread = new Map<number, string>();
+  const at = ctx.now.toISOString();
   for (const m of members) {
-    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at: ctx.now.toISOString() });
+    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at });
     if ("failures" in r) {
       if (r.failures >= REVIEW_READ_FAILURES) out.set(m.number, `its reviews could not be read from GitHub ${r.failures} times in a row`);
-      else unread.push(m.number);
-    } else if (r.blocked) out.set(m.number, r.blocked);
+      else unread.set(m.number, "reviews");
+      continue;
+    }
+    if (r.blocked) { out.set(m.number, r.blocked); continue; }
+    const item = { repo: ctx.repo, number: m.number };
+    const o = await readOutside(ctx.db, ctx.deps.querier, item, m.head, at, isRateLimited);
+    if (!o.ok) {
+      if (o.failures < REVIEW_READ_FAILURES) unread.set(m.number, "outside review findings");
+      else ctx.log(`  ${ctx.repo}#${m.number}: its outside review findings could not be read ${o.failures} times in a row (${o.error}); it lands without them`);
+      continue;
+    }
+    const [row, listed] = await Promise.all([loadItemRow(ctx.db, item), loadOutsideListed(ctx.db, item, [])]);
+    if (freshOutside(o.open, row?.parts ?? [], listed.listedAt).length) out.set(m.number, "new outside review findings wait for a fix-up");
   }
   return { out, unread };
 }

@@ -104,6 +104,8 @@ const querier = (heads: Map<number, string | ((read: number) => string)>, review
         const nodes = given.map((r) => ({ id: `R-${r.login}`, author: { login: r.login }, authorAssociation: "MEMBER", createdAt: r.started ?? r.at, submittedAt: r.at, state: r.state }));
         return { repository: { pullRequest: { reviewDecision: "CHANGES_REQUESTED", latestOpinionatedReviews: { totalCount: nodes.length, nodes } } } };
       }
+      // Other reviewers' open findings, read beside the reviews: none.
+      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
       const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)![1]);
       const n = (reads.get(number) ?? 0) + 1;
       reads.set(number, n);
@@ -1389,9 +1391,10 @@ test("the reads after a landing's push do not use the pass's reserve, so a PR pu
   const ctx = ctxOf(w, waiting, live, fakeCi().ci, events);
   const open = querier(live) as { query: (q: string, v?: { number?: number }) => Promise<unknown> };
   let reads = 0;
-  // The pass's client is below its reserve once the landing's own reads (two guards, two review reads) are done.
+  // The pass's client is below its reserve once the landing's own reads (two guards, two review reads, two reads of outside
+  // findings) are done.
   ctx.deps.afterLanding = open as never;
-  ctx.deps.querier = { ...open, query: async (q: string, v?: { number?: number }) => { if (++reads > 4) throw new Transient("rate limit reserve: 10 points left, reserve 1000"); return await open.query(q, v); } } as never;
+  ctx.deps.querier = { ...open, query: async (q: string, v?: { number?: number }) => { if (++reads > 6) throw new Transient("rate limit reserve: 10 points left, reserve 1000"); return await open.query(q, v); } } as never;
   const train = await loadTrain(w.db, REPO);
   await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
   assert.equal(await w.remoteMain(), c2, "the car landed");

@@ -13,12 +13,17 @@ import { descriptionOf, pushingEnd } from "./report.ts";
 export const fixKind: KindModule = {
   kind: "fix",
   seed: () => ({ at: "head", ref: null }),
+  // A fix-up the planner started for outside findings alone (no parts) that finds none to list has nothing to do: its listing and
+  // the reading it stored end what started it.
   beforeRun: async (db, task, inputs) => {
     const outside = await listOutside(db, task, inputs, new Date().toISOString());
+    if (!outside.length && !task.trigger.parts?.length) {
+      return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No outside finding is left to check: each is settled or was listed by an earlier fix-up." } } };
+    }
     return { task: outside.length ? { ...task, trigger: { ...task.trigger, outside } } : task };
   },
   prompt: (input) => fixText(input),
-  scopeSentence: (task) => SCOPE_SENTENCES.fix!.replace("{parts}", listOf([...(task.trigger.parts ?? []), ...(task.trigger.outside ?? []).map((p) => p.n)])),
+  scopeSentence: (task) => scopeOf(task.trigger.parts ?? [], (task.trigger.outside ?? []).map((p) => p.n), task.trigger.outsideLast === true),
   // The parts the push fixed are the ones the task was given: the gate's push check held the change to them.
   // A reply in words did not do the work, so only a nothing-to-do marks the parts.
   end: (task, report) => {
@@ -32,3 +37,10 @@ export const fixKind: KindModule = {
     return pushingEnd(r, task.item.repo, { fixedParts: parts, ...also }, report.outcome === "nothing-to-do" ? { fixedParts: parts, ...also } : {});
   },
 };
+
+/** The push check's scope: the parts and the outside findings, or with `last` (TaskTrigger.outsideLast) the parts alone. */
+function scopeOf(parts: readonly number[], outside: readonly number[], last: boolean): string {
+  if (!last) return SCOPE_SENTENCES.fix!.replace("{parts}", listOf([...parts, ...outside]));
+  const none = outside.length ? ` It changes no file for outside findings ${listOf(outside)}.` : "";
+  return parts.length ? `${SCOPE_SENTENCES.fix!.replace("{parts}", listOf(parts))}${none}` : `Changes no file.${none}`;
+}

@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
+  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import { isSourceSizeRefusal } from "../build/source-limit.ts";
@@ -18,7 +18,8 @@ import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
-import { liveTasksMany, loadEnvsAndSlotUse, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type TriesRows } from "../data/task/index.ts";
+import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideListed, loadOutsideRead, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
+import { freshOutside, OUTSIDE_ROUNDS_MAX, outsideRounds } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -744,6 +745,17 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     ...(recommended && reviews[0]!.scope === "delta" && reviews[0]!.id > recommended.id && { pushedSince: true as const }),
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
     ...changeTypeOf(reviews, final),
+  };
+}
+
+/** ReviewFacts.outside from the PR's outside reading and listings, at `head`, for a PR approved for merge (`approved`). */
+export function outsideOf(v: NeedValue["outside"], row: Pick<ItemRow, "parts">, approved: Pick<By, "at">, head: string, tasks: readonly Task[]): NonNullable<ReviewFacts["outside"]> {
+  const r = v.read?.head === head ? v.read : null;
+  const rounds = outsideRounds(tasks, v.listing, approved.at);
+  return {
+    read: r ? { at: r.at, failures: r.failures } : null,
+    fresh: r?.open ? freshOutside(r.open, row.parts, v.listedAt).length : 0,
+    rounds, capped: rounds >= OUTSIDE_ROUNDS_MAX,
   };
 }
 
@@ -1809,7 +1821,8 @@ type Need =
   | { kind: "questions"; item: ItemKey }
   | { kind: "from-default"; item: ItemKey; head: string; failing: FailingTest[]; current: string }
   | { kind: "merge-call"; item: ItemKey; started: MergeStarted }
-  | { kind: "history"; item: ItemKey };
+  | { kind: "history"; item: ItemKey }
+  | { kind: "outside"; item: ItemKey; head: string };
 
 /** What each kind of need reads. */
 type NeedValue = {
@@ -1828,6 +1841,7 @@ type NeedValue = {
   "from-default": Pick<CiFacts, "fromDefault" | "onDefault">;
   "merge-call": boolean;
   history: Task[];
+  outside: { read: OutsideRead | null; listedAt: Map<string, string>; listing: Set<number> };
 };
 
 /** The assembly's view of the conditional reads: the value of a need. */
@@ -2276,6 +2290,11 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
         return await mergeCallLive(db, n.started);
       }
       case "history": return asked("history", keyOf(n.item)) ? g.round!.history.get(keyOf(n.item)) ?? [] : await tasksOf(db, n.item);
+      case "outside": {
+        const fixes = (g.ownTasks.get(keyOf(n.item)) ?? []).filter((t) => t.kind === "fix").map((t) => t.id);
+        const [read, listed] = await Promise.all([loadOutsideRead(db, n.item), loadOutsideListed(db, n.item, fixes)]);
+        return { read, ...listed };
+      }
       case "ci-run": case "task": return await ciNeed(db, n, (l) => deps.layerHealthy(l, db));
     }
   };
@@ -2660,7 +2679,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
-      review: reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)),
+      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(ask({ kind: "outside", item: k, head }), row, row.approved, head, tasks) }) },
       merge,
     };
     return facts;

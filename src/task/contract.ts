@@ -92,9 +92,10 @@ export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
 /**
  * The outcome a fix-up gave an outside part: `fixed` in its change (or already made at its head); `not-changed`, with the reason
  * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose, with its issue's `title` and `body` in
- * the session's own words. `lens`: the review lens that would have caught a real one.
+ * the session's own words. `lens`: the review lens that would have caught a real one. `blocking`, with its `class` when it names one:
+ * a follow-up of a fix-up that changes no file for outside findings (TaskTrigger.outsideLast) that blocks the merge.
  */
-export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string; title?: string; body?: string };
+export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string; title?: string; body?: string; blocking?: true; class?: FindingClass };
 
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
@@ -113,6 +114,12 @@ export type TaskTrigger = {
    * for the run by the fix kind's beforeRun from the rows it listed for the task (outside_findings); not stored with the task.
    */
   outside?: OutsidePart[];
+  /**
+   * `fix`: started after OUTSIDE_ROUNDS_MAX fix-ups for outside findings on code AutoCraft's own fix-ups wrote since the approval
+   * (src/task/outside.ts): it changes no file for outside findings, and gives each a reason or a follow-up, a blocking one with its
+   * class, which asks a person (src/item/reduce.ts outsideEnds).
+   */
+  outsideLast?: true;
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];

@@ -73,6 +73,7 @@ test("a landing's merge commit is dated when it lands, and a retry after a refus
     query: async (q: string) => {
       const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)?.[1] ?? 0);
       if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { totalCount: 0, nodes: [] } } } };
+      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
       return { repository: { [`pr${number}`]: { number, state: "OPEN", isDraft: false, headRefOid: pr1, mergeable: "MERGEABLE", maintainerCanModify: false } } };
     },
     spent: 0, remaining: 5000,
