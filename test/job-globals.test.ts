@@ -199,7 +199,6 @@ const ALLOWED: Record<string, string> = {
   "merge/day-limit.ts:held": PROCESS,
   "merge/day-limit.ts:turn": PROCESS,
   "merge/required-checks.ts:memo": CACHE,
-  "merge/train/ci.ts:guessed": PROCESS,
   "merge/train/pass.ts:placeTold": PROCESS,
   "merge/train/pass.ts:placeFrom": PROCESS,
   "merge/train/pass.ts:dryTold": PROCESS,

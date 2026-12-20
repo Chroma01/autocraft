@@ -1687,27 +1687,24 @@ export async function ghFastForward(w: Writer, g: GuardedLand, git: Pick<Git, "g
 }
 
 /**
- * Lands `tip` on the default branch `branch` of `repo` by merging pull request `number` (a car's integration PR, or a car of one's
- * own PR) at that head with GitHub's merge, merge method `merge`, in a repo whose rules do not require up-to-date branches: the
- * merge commit's parents are the branch's head and `tip`, so every PR whose head `tip` holds shows merged. GitHub refuses it when
- * the PR is no longer at `tip`, or it does not merge cleanly; it merges onto the head GitHub has, which may be newer than
- * `expected` (recorded with it). Only a land grant (guardLand) makes it, and the audit row names the PRs it lands. `sha`: the merge
- * commit, when the merge went through.
+ * Moves the default branch `branch` of `repo` from `expected` to `merge`, a merge commit of `expected` and `tip` built in the bare
+ * cache, in a repo whose rules do not require up-to-date branches: refused here unless `merge`'s parents are exactly `expected`
+ * then `tip`, and refused by GitHub (the lease) when the branch is no longer at `expected`, as the fast-forward is. The push carries
+ * the objects, so a tip that was pushed to a fork lands too, and every PR whose head `tip` holds shows merged. Only a land grant
+ * (guardLand) makes it, and the audit row names the PRs it lands.
  */
-export async function ghMergeLanding(w: Writer, g: GuardedLand, exec: Exec, o: { repo: string; branch: string; number: number; tip: string; expected: string }, details: Details = {}): Promise<ExecResult & { sha: string | null }> {
+export async function ghMergeLanding(w: Writer, g: GuardedLand, git: Pick<Git, "git">, o: { repo: string; branch: string; expected: string; tip: string; merge: string }, details: Details = {}): Promise<ExecResult> {
   covers(g, o.repo);
   if (!("land" in g) || g.need !== "merge") throw new Error("a merge onto the default branch needs a land grant");
-  if (!SHA_TEXT.test(o.expected) || !SHA_TEXT.test(o.tip)) throw new Error("not a commit id");
-  if (!Number.isInteger(o.number) || o.number <= 0) throw new Error("not a pull request number");
-  exec = await laneExec(w, g, exec);
-  const shaOf = (r: ExecResult): string | null => {
-    try { const v = JSON.parse(r.stdout) as { sha?: unknown }; return typeof v.sha === "string" && SHA_TEXT.test(v.sha) ? v.sha : null; } catch { return null; }
-  };
-  const r = await recorded(w, idOf(w, g), "main-merge", `${o.repo}:${o.branch}`, { ...details, pr: o.number, commit: o.tip, expected: o.expected, prs: g.land.map((m) => m.number) },
-    () => exec("gh", ["api", "-X", "PUT", `repos/${slugOf(o.repo)}/pulls/${o.number}/merge`, "-f", "merge_method=merge", "-f", `sha=${o.tip}`]),
-    (r) => ({ sha: shaOf(r) }),
-    (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
-  return { ...r, sha: r.code === 0 ? shaOf(r) : null };
+  if (![o.expected, o.tip, o.merge].every((x) => SHA_TEXT.test(x))) throw new Error("not a commit id");
+  if (!/^[A-Za-z0-9._/-]+$/.test(o.branch) || o.branch.startsWith("-") || o.branch.includes("..")) throw new Error("not a branch name");
+  const refused = (why: string): ExecResult => ({ code: 1, stdout: "", stderr: why, sent: false });
+  const read = await git.git(["rev-list", "--parents", "-n", "1", o.merge]);
+  if (read.code !== 0) return refused(`the parents of ${o.merge.slice(0, 8)} could not be read: ${oneLine(read.stderr) || `exit code ${read.code}`}`);
+  const parents = read.stdout.trim().split(/\s+/).slice(1);
+  if (parents.length !== 2 || parents[0] !== o.expected || parents[1] !== o.tip) return refused(`${o.merge.slice(0, 8)} is not a merge of ${o.expected.slice(0, 8)} and ${o.tip.slice(0, 8)}`);
+  return pushed(w, g, git, "main-merge", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.merge },
+    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, tip: o.tip, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
 }
 
 /** The HTTP status in gh's error text, or null. */

@@ -422,9 +422,9 @@ export type FailureVerdict =
 
 /**
  * What the next landing is. `car`: the default branch moves from `expected` to car `car`'s tip, by fast-forward when the tip descends
- * from `expected`, else (a repo that does not require up-to-date branches) by a merge of the car's integration PR; every car in
- * `carried` (those below it) lands with it. `single`: a car of one, the PR's own green head with the train empty, so main moves to
- * `head` with no new run: by fast-forward when the head descends from main's tip, else by a merge of the PR (same repos).
+ * from `expected`, else (a repo that does not require up-to-date branches) by a pushed merge commit of `expected` and the tip; every
+ * car in `carried` (those below it) lands with it. `single`: a car of one, the PR's own green head with the train empty, so main
+ * moves to `head` with no new run: by fast-forward when the head descends from main's tip, else by a merge commit (same repos).
  */
 export type LandPlan =
   | { kind: "none" }

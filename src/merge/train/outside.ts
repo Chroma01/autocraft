@@ -12,7 +12,7 @@
 // stored per repo (merge_repo_state.outside_state). A stranded train is rebuilt with no cap: that rebuild is a retry of one already
 // decided.
 //
-// Every other repo lands a green car on a moved default branch with a merge (land.ts), so an outside push costs no run:
+// Every other repo lands a green car on a moved default branch with a pushed merge commit (land.ts), so an outside push costs no run:
 // `acceptOutside` records the new head and leaves the cars as they are while every car still merges cleanly onto it
 // (`conflictFrom`). A train with a car that does not is rebuilt on the new head from its bottom car, with no settle and no cap: a
 // car's tip holds every car below it, so only a base that holds the new head can resolve it.
@@ -207,8 +207,9 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
 /**
  * An outside push in a repo that does not require up-to-date branches: the cars keep their runs while every car still merges onto
  * `mainHead` (conflictFrom); a train with a car that does not is rebuilt on it from the bottom car (rebuildUnder, cause `outside`),
- * with no settle and no cap. Then the head is recorded as accepted (by `outside`). A head that cannot be fetched or checked leaves
- * the old mark, so the next pass tries again; the landing checks its own merge meanwhile. Returns the train after.
+ * with no settle and no cap. Then the head is recorded as accepted (by `outside`). A head that cannot be fetched or checked, or a
+ * rebuild that did not replace the car, leaves the old mark, so the next pass checks again; the landing checks its own merge
+ * meanwhile. Returns the train after.
  */
 export async function acceptOutside(ctx: PassCtx, train: Train, mainHead: string, o: RebuildOptions = {}): Promise<Train> {
   if (ctx.dryRun) return train;
@@ -226,7 +227,10 @@ export async function acceptOutside(ctx: PassCtx, train: Train, mainHead: string
     if (from >= 0) {
       const reason = `the default branch moved to ${short(mainHead)} outside the merge queue and ${stack[from]!.branch} no longer merges onto it; rebuilt on it`;
       ctx.log(`merge ${ctx.repo}: ${reason}`);
+      const accepted = train.main;
       train = await rebuildUnder(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, o);
+      // A rebuild that did not replace the car (stopped or failed before its write) leaves the old mark: the next pass checks again.
+      if (stackOf(train).some((c) => c.id === stack[from]!.id)) return { ...train, main: accepted };
     } else {
       ctx.log(`merge ${ctx.repo}: the default branch moved to ${short(mainHead)} outside the merge queue; every car still merges onto it and keeps its CI`);
     }

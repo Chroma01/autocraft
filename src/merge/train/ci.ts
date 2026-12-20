@@ -38,8 +38,6 @@ import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailu
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
-/** Repos whose classic protection could not be read, logged once per process (rulesOf). */
-const guessed = new Set<string>();
 /**
  * GitHub's refusal of a rerun that asking again does not change: the run is too old, or its workflow is gone or disabled. gh's own
  * "cannot be rerun" stands before any HTTP 403 of the rerun call, a rate limit's too, so it alone says nothing.
@@ -304,16 +302,19 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
   /**
    * The default branch's required checks and whether they must run on a branch up to date with it (RequiredReading), read from its
-   * active rules (readable without admin) and its classic protection's required status checks (which need admin). Classic
-   * protection that cannot be read counts as not strict unless the branch shows no required checks under it; that guess is logged
-   * once per repo and process. A ruleset that requires AutoCraft's own merge check counts as strict: that check is the freshness gate.
+   * active rules (readable without admin) and its classic protection. Classic protection's `strict` needs admin to read; without
+   * it, the branch's summary tells whether classic protection requires any check: none counts as not strict, some as strict. A
+   * ruleset that requires AutoCraft's own merge check counts as strict: that check is the freshness gate. A reading that could not
+   * tell keeps the strictness read before (rememberRequired).
    */
   async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
     if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo;
     const branch = await branchOf(db, repo);
     let names: Set<string> | null = null;
-    let strict = false;
+    // Each side: true or false once read, null when it could not be read.
+    let ruleStrict: boolean | null = null;
+    let classicStrict: boolean | null = null;
     const r = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/rules/branches/${branch}`]);
     if (r.code === 0) {
       try {
@@ -321,33 +322,33 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         const list = JSON.parse(r.stdout) as Rule[];
         if (Array.isArray(list)) {
           names = new Set();
+          ruleStrict = false;
           for (const x of list) {
             if (x.type !== "required_status_checks") continue;
-            if (x.parameters?.strict_required_status_checks_policy) strict = true;
+            if (x.parameters?.strict_required_status_checks_policy) ruleStrict = true;
             for (const c of x.parameters?.required_status_checks ?? []) if (c.context) names.add(c.context);
           }
+          if (names.has(MERGE_CHECK_NAME)) ruleStrict = true;
         }
       } catch { /* not read */ }
     }
-    if (names?.has(MERGE_CHECK_NAME)) strict = true;
     const p = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}/protection/required_status_checks`]);
     if (p.code === 0) {
       try {
         const v = JSON.parse(p.stdout) as { strict?: boolean; contexts?: string[]; checks?: { context?: string }[] };
         names ??= new Set();
-        if (v.strict) strict = true;
+        classicStrict = !!v.strict;
         for (const c of v.contexts ?? []) names.add(c);
         for (const c of v.checks ?? []) if (c.context) names.add(c.context);
       } catch { /* not read */ }
-    } else if (!strict && !guessed.has(repo) && !/Branch not protected|Required status checks not enabled|Upgrade to GitHub Pro/i.test(`${p.stderr} ${p.stdout}`)) {
-      // GitHub names a branch with no classic required checks; any other refusal (no admin) hides them. The branch's summary shows
-      // whether classic protection requires any check, though not whether it is strict.
+    } else if (/Branch not protected|Required status checks not enabled|Upgrade to GitHub Pro/i.test(`${p.stderr} ${p.stdout}`)) {
+      classicStrict = false;
+    } else {
+      // No admin: the branch's summary shows whether classic protection requires any check, though not whether it is strict.
       const b = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}`, "--jq", ".protection.required_status_checks.enforcement_level // \"off\""]);
-      if (b.code !== 0 || b.stdout.trim() !== "off") {
-        guessed.add(repo);
-        log(`merge ${repo}: the branch protection's required status checks could not be read; landing does not require an up-to-date branch unless a ruleset does`);
-      }
+      if (b.code === 0 && b.stdout.trim()) classicStrict = b.stdout.trim() !== "off";
     }
+    const strict = ruleStrict === true || classicStrict === true ? true : ruleStrict === false && classicStrict === false ? false : null;
     rememberRequired(repo, now().getTime(), names, strict);
     return recalledRequired(repo)!;
   }
@@ -717,7 +718,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     },
 
     async upToDate(repo) {
-      return (await rulesOf(repo)).strict;
+      return (await rulesOf(repo)).strict ?? true;
     },
 
     async tipGreen(repo, sha): Promise<TipGreen> {
