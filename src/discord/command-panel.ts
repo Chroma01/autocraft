@@ -2,7 +2,9 @@
 // `set_discord_channel` or `autocraft-server discord command-channel on|off`), edited in place. It lists the repos that need
 // attention (the merge train off, AutoCraft or its reviews switched off, cars queued, open decisions) and the open decisions per
 // maintainer. A select picks an attention repo and a button finds any tracked repo by name; either opens an ephemeral control view
-// for that repo, with its switches: AutoCraft Enabled, Review, Fix, Merge and Merge train. The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
+// for that repo, with its switches: AutoCraft Enabled, Review, Fix, Merge and Merge train. A repo with open decisions has an Open decisions
+// button: its list, where a decision is picked and moved to a person through reassignDecision (src/item/reassign.ts), the dashboard's rule.
+// The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
 // never question text or item titles. It is kept current from the live topics that change with it (repos, steps, limits, queue),
 // and re-rendered in full every minute for what has no topic (open questions).
 import { loadRepoSwitches, loadTrackedRepos, mergeBreakerKey, loadTrips, pulledBy, setRepoSwitch, TRAIN_OFF_REASON } from "../data/control/index.ts";
@@ -11,14 +13,17 @@ import { TRAIN_NAME } from "../core/scope.ts";
 import { loadCommandPanels, setCommandMessage } from "../data/discord/index.ts";
 import type { TripRow } from "../data/control/types.ts";
 import { activeBatchCounts } from "../data/merge/index.ts";
-import { openDecisions, type DecisionLogin, type DecisionRepo } from "../data/item/index.ts";
+import { loadLiveAccess } from "../data/access/index.ts";
+import { loadQuestion, openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
+import { reassignCandidates, reassignDecision } from "../item/reassign.ts";
+import { t } from "../i18n/index.ts";
 import type { Interactions, Call } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { MessageBody } from "./rest.ts";
-import { commandAccess, type Access } from "./command-access.ts";
+import { commandAccess, NO_ROLE, type Access } from "./command-access.ts";
 import { fitText, repoId, repoOfId } from "./repo-ids.ts";
-import type { PermissionFn } from "../remote/permission.ts";
+import { writeAccess, type PermissionFn } from "../remote/permission.ts";
 import { exclusive } from "../async-seq.ts";
 
 /** What the panel does to Discord: the same calls as the issue panel, plus a delete for a channel the flag left. */
@@ -178,13 +183,70 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
   // The custom ids carry repoId, which fits Discord's 100 characters whatever the repo's name.
   const id = repoId(repo);
   const toggle = `cpanel:switch:${id}:${r.enabled ? "off" : "on"}`, refresh = `cpanel:view:${id}`;
-  const buttons = [button(r.enabled ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.enabled ? 4 : 3), button("Refresh", refresh, 2)];
+  // The decisions button only where the repo has one: its list, and reassigning a decision from it.
+  const decisions = r.decisions ? [button(t("Open decisions"), `cpanel:decisions:${id}`, 1)] : [];
+  const buttons = [button(r.enabled ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.enabled ? 4 : 3), ...decisions, button("Refresh", refresh, 2)];
   // The other switches on a row of their own, Fix and Merge while Review is on.
   const flip = (name: string, on: boolean) => `cpanel:switch:${id}:${name}:${on ? "off" : "on"}`;
   const turn = (label: string, name: string, on: boolean) => button(`Turn ${label} ${on ? "off" : "on"}`, flip(name, on), on ? 4 : 3);
   const train = !r.pulled;
   const gates = [turn("reviews", "review", r.on), ...(r.on ? [turn("fixes", "fix", r.fix), turn("merges", "merge", r.merge)] : []), turn(TRAIN_NAME.toLowerCase(), "train", train)];
   const rows = [buttons, gates].filter((b) => b.length).map((components) => ({ type: 1, components }));
+  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
+}
+
+/** A select holds 25 options, so a longer list of decisions or people is shown a page at a time. */
+const PAGE = SELECT_MAX;
+const pageCount = (n: number): number => Math.max(1, Math.ceil(n / PAGE));
+const pageOf = (page: number, n: number): number => Math.min(Math.max(0, Math.floor(page) || 0), pageCount(n) - 1);
+
+/** Previous and next buttons for a paged list (none on a single page); `to(p)` is the custom id that shows page p. */
+const pager = (page: number, pages: number, to: (p: number) => string): unknown[] => [
+  ...(page > 0 ? [button(t("Previous"), to(page - 1), 2)] : []),
+  ...(page < pages - 1 ? [button(t("Next"), to(page + 1), 2)] : []),
+];
+
+/** The open decisions of a repo, for the ephemeral decisions view: a select to pick one, paged. Only counts, times, numbers and logins. */
+export function renderDecisions(repo: string, list: OpenDecision[], page: number, notice?: string): MessageBody {
+  const id = repoId(repo);
+  const p = pageOf(page, list.length), pages = pageCount(list.length);
+  const lines = [`**\`${shownRepo(repo)}\`**`];
+  if (!list.length) lines.push(t("No open decisions."));
+  else {
+    lines.push(t("Open decisions: {count}, oldest {age}. Pick one to reassign it.", { count: list.length, age: ago(list[0]!.askedAt) }));
+    if (pages > 1) lines.push(t("Page {page} of {pages}.", { page: p + 1, pages }));
+  }
+  if (notice) lines.push("", notice);
+  const shown = list.slice(p * PAGE, p * PAGE + PAGE);
+  const rows: unknown[] = [];
+  if (shown.length) {
+    const options = shown.map((d) => ({
+      label: fitText(t("#{n} {kind}", { n: d.number, kind: d.kind }), LABEL_MAX),
+      value: String(d.id),
+      description: fitText(t("with {logins}, asked {date}", { logins: d.inbox.join(", ") || t("no one"), date: d.askedAt.slice(0, 10) }), LABEL_MAX),
+    }));
+    rows.push({ type: 1, components: [{ type: 3, custom_id: `cpanel:decide:${id}`, placeholder: t("Choose a decision"), min_values: 1, max_values: 1, options }] });
+  }
+  rows.push({ type: 1, components: [...pager(p, pages, (x) => `cpanel:decisions:${id}:${x}`), button(t("Back"), `cpanel:view:${id}`, 2)] });
+  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
+}
+
+/** The ephemeral reassign view of one open decision: the people it may move to, a page at a time, and a select to pick one. */
+export function renderReassign(repo: string, q: { id: number; item: { number: number }; kind: string; inbox: string[] }, candidates: string[], page: number, notice?: string): MessageBody {
+  const id = repoId(repo);
+  const p = pageOf(page, candidates.length), pages = pageCount(candidates.length);
+  const ref = `${shownRepo(repo)}#${q.item.number}`;
+  const lines = [t("Move the decision on {ref} ({kind}), now with {logins}, to:", { ref, kind: q.kind, logins: q.inbox.join(", ") || t("no one") })];
+  if (!candidates.length) lines.push(t("No one else may take it: a person needs write access to the repository and a role above viewer."));
+  else if (pages > 1) lines.push(t("Page {page} of {pages}.", { page: p + 1, pages }));
+  if (notice) lines.push("", notice);
+  const shown = candidates.slice(p * PAGE, p * PAGE + PAGE);
+  const rows: unknown[] = [];
+  if (shown.length) {
+    const options = shown.map((login) => ({ label: fitText(login, LABEL_MAX), value: login }));
+    rows.push({ type: 1, components: [{ type: 3, custom_id: `cpanel:move:${id}:${q.id}`, placeholder: t("Choose a person"), min_values: 1, max_values: 1, options }] });
+  }
+  rows.push({ type: 1, components: [...pager(p, pages, (x) => `cpanel:to:${id}:${q.id}:${x}`), button(t("Back"), `cpanel:decisions:${id}`, 2)] });
   return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
 }
 
@@ -311,6 +373,46 @@ async function acting(call: Call, d: PanelDeps, repo: string): Promise<Access> {
   return a;
 }
 
+/** The open decisions of a tracked repo, for the code-linked operator or maintainer who views the repo (the view's rule). */
+async function openDecisionsView(call: Call, d: PanelDeps, repo: string, page: number): Promise<void> {
+  const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
+  if (!who.ok) return void await call.edit({ content: who.why });
+  const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
+  if (!tracked) return void await call.edit({ content: GONE });
+  await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), page));
+}
+
+/** The people an open decision of `repo` may move to, and the view that picks one. A decision no longer open goes back to its list. */
+async function showReassign(call: Call, d: PanelDeps, repo: string, qid: number, page: number, notice?: string): Promise<void> {
+  const q = Number.isInteger(qid) ? await loadQuestion(d.db, qid) : null;
+  if (!q || q.item.repo !== repo || q.state !== "open") {
+    return void await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, t("That decision is no longer open.")));
+  }
+  // The one it is with already is not offered: a move to them alone is refused as the same.
+  const sole = q.inbox.length === 1 ? q.inbox[0]!.toLowerCase() : null;
+  const people = (await reassignCandidates(d.db, repo)).filter((l) => l.toLowerCase() !== sole);
+  await call.edit(renderReassign(repo, q, people, page, notice));
+}
+
+/**
+ * Moves an open decision of `repo` to `to`, for `login`, a code-linked operator or maintainer whose write access the caller checked.
+ * The same reassignDecision as the dashboard and the MCP tool: its rule, refusals and audit. The decisions view shows the outcome.
+ */
+async function moveDecision(call: Call, d: PanelDeps, repo: string, qid: number, login: string, to: string): Promise<void> {
+  const q = Number.isInteger(qid) ? await loadQuestion(d.db, qid) : null;
+  if (!q || q.item.repo !== repo) return void await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, t("That decision is no longer open.")));
+  if (!to.trim()) return void await showReassign(call, d, repo, q.id, 0, t("Choose a person to move it to."));
+  const role = (await loadLiveAccess(d.db, [login])).get(login.toLowerCase())?.role;
+  if (!role) return void await call.edit({ content: NO_ROLE });
+  const r = await reassignDecision(d.db, {
+    item: q.item, questionId: q.id, to: to.trim(), at: new Date().toISOString(),
+    by: { login, role, canWrite: writeAccess(d.db, login, d.permission).canWrite },
+  });
+  // The board counts take the move: the shared panel is refreshed, as after a switch.
+  if (r.ok) void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
+  await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, r.line));
+}
+
 /** The control panel's components: the pinned panel's select and find button, the view's buttons, and the modals. */
 export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
   ix.component("cpanel", async (call) => {
@@ -365,6 +467,38 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         await call.edit(renderRepoView(await loadBoard(d.db), repo, notice));
         void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
         return;
+      }
+      // Decisions: `<repo>[:<page>]` lists a repo's open decisions; `decide` picks one (its repo id in the custom id, its id as the value);
+      // `to` pages the people it may move to, `<repo>:<decision>:<page>`; `move` moves it to the person picked, `<repo>:<decision>`.
+      case "decisions": {
+        await call.ack();
+        const [id, page] = rest.split(":");
+        const repo = await repoOf(d, id ?? "");
+        return void await (repo ? openDecisionsView(call, d, repo, Number(page ?? 0)) : call.edit({ content: GONE }));
+      }
+      case "decide": {
+        await call.ack();
+        const repo = await repoOf(d, rest);
+        if (!repo) return void await call.edit({ content: GONE });
+        if (!(await acting(call, d, repo)).ok) return;
+        return void await showReassign(call, d, repo, Number(call.values()[0]), 0);
+      }
+      case "to": {
+        await call.ack();
+        const [id, qid, page] = rest.split(":");
+        const repo = await repoOf(d, id ?? "");
+        if (!repo) return void await call.edit({ content: GONE });
+        if (!(await acting(call, d, repo)).ok) return;
+        return void await showReassign(call, d, repo, Number(qid), Number(page ?? 0));
+      }
+      case "move": {
+        await call.ack();
+        const [id, qid] = rest.split(":");
+        const repo = await repoOf(d, id ?? "");
+        if (!repo) return void await call.edit({ content: GONE });
+        const a = await acting(call, d, repo);
+        if (!a.ok) return;
+        return void await moveDecision(call, d, repo, Number(qid), a.login, call.values()[0] ?? "");
       }
       default:
         return;
