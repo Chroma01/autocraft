@@ -2212,7 +2212,15 @@ export function useEnvProxy(env = process.env) {
   if (env.NODE_USE_ENV_PROXY !== undefined || !Object.values(PROXY_VARS).flat().some((k) => env[k])) return;
   // Not a named import: Node versions without it would refuse to load the file.
   const set = /** @type {{ setGlobalProxyFromEnv?: (env: NodeJS.ProcessEnv) => unknown }} */ (/** @type {unknown} */ (http)).setGlobalProxyFromEnv;
-  if (typeof set === "function") { set(env); proxyInstalled = true; } else proxyUnsupported = true;
+  if (typeof set !== "function") { proxyUnsupported = true; return; }
+  try {
+    set(env);
+    proxyInstalled = true;
+  } catch {
+    // Never print the error or the values: a proxy URL can hold a password and Node's message may repeat it.
+    const names = Object.values(PROXY_VARS).flat().filter((k) => env[k]).join(", ");
+    process.stderr.write(`autocraft: cannot use the proxy of ${names} (not a valid http: or https: URL); requests go direct\n`);
+  }
 }
 
 /**
