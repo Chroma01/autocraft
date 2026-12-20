@@ -1508,3 +1508,50 @@ test("a merge pause started during a split keeps the new car's summary intact wh
   assert.deepEqual(events.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [1]);
   await w.db.close();
 });
+
+test("an outside push keeps the cars that still merge and lands them with a merge commit, unless the repo requires up-to-date branches", async () => {
+  for (const strict of [false, true]) {
+    const w = await world();
+    const { m0, c2, cars, waiting, heads } = await twoCars(w);
+    const outside = await w.commit("someone else's push", m0);
+    await w.pushMain(outside);
+    // The pushes to the default branch, as git sends them.
+    const pushes: string[][] = [];
+    const exec: Exec = async (cmd, args, opts) => {
+      if (cmd === "git" && args.includes("push") && args.some((a) => a.endsWith(":refs/heads/main"))) pushes.push(args);
+      return w.exec(cmd, args, opts);
+    };
+    const { ci, calls } = fakeCi();
+    const old = new Set(cars.map((c) => c.id));
+    const green = { state: "green" as const, runs: [], first: null, at: T0, ended: true };
+    const build = async (_git: unknown, input: BuildInput) => {
+      const tip = await w.commit(`car on ${input.base.slice(0, 7)}`, input.base, ...input.prs.map((p) => p.head));
+      return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
+    };
+    const pass = (minutes: number) => trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { build: build as never, who: { name: "t", email: "t@example.com" } } } }, {
+      exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => new Date(Date.parse(T0) + minutes * 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain(),
+      ci: { ...ci, upToDate: async () => strict, read: async (car) => (old.has(car.id) ? green : { ...green, state: "pending" as const, ended: false }) },
+    });
+    const first = await pass(60);
+    if (!strict) {
+      const landed = await w.remoteMain();
+      assert.notEqual(landed, outside, "the green top car lands in the same pass, with no new run");
+      const parents = (await realExec("git", ["--git-dir", w.git.dir, "rev-list", "--parents", "-n", "1", landed])).stdout.trim().split(" ").slice(1);
+      assert.deepEqual(parents, [outside, c2], "a merge commit of the outside head and the car's tip");
+      assert.equal(pushes.length, 1);
+      assert.ok(pushes[0]!.includes(`--force-with-lease=refs/heads/main:${outside}`), "pushed with a lease on the head it merged onto");
+      assert.deepEqual(first.events.filter((e) => e.kind === "merged").map((e) => e.item.number).sort(), [1, 2]);
+      assert.ok(!calls.some((c) => c.op === "start"), "no car was rebuilt");
+      assert.deepEqual((await loadTrain(w.db, REPO)).main?.sha, landed);
+    } else {
+      assert.equal(await w.remoteMain(), outside, "nothing lands on the old head");
+      assert.ok(!first.events.some((e) => e.kind === "merged"));
+      await pass(60 + OUTSIDE_SETTLE_MAX_MS / 60_000);
+      const rows = await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason", "base_sha"]).orderBy("id").execute();
+      assert.ok(rows.filter((r) => old.has(r.id)).every((r) => r.state === "superseded" && r.rebuild_reason === "outside"), "once settled, the cars are rebuilt");
+      assert.ok(rows.filter((r) => !old.has(r.id)).some((r) => r.base_sha === outside), "on the new head");
+      assert.deepEqual(pushes, []);
+    }
+    await w.db.close();
+  }
+});

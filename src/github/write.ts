@@ -1732,6 +1732,27 @@ export async function ghFastForward(w: Writer, g: GuardedLand, git: Pick<Git, "g
     `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
 }
 
+/**
+ * Moves the default branch `branch` of `repo` from `expected` to `merge`, a merge commit of `expected` and `tip` built in the bare
+ * cache, in a repo whose rules do not require up-to-date branches: refused here unless `merge`'s parents are exactly `expected`
+ * then `tip`, and refused by GitHub (the lease) when the branch is no longer at `expected`, as the fast-forward is. The push carries
+ * the objects, so a tip that was pushed to a fork lands too, and every PR whose head `tip` holds shows merged. Only a land grant
+ * (guardLand) makes it, and the audit row names the PRs it lands.
+ */
+export async function ghMergeLanding(w: Writer, g: GuardedLand, git: Pick<Git, "git">, o: { repo: string; branch: string; expected: string; tip: string; merge: string }, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo);
+  if (!("land" in g) || g.need !== "merge") throw new Error("a merge onto the default branch needs a land grant");
+  if (![o.expected, o.tip, o.merge].every((x) => SHA_TEXT.test(x))) throw new Error("not a commit id");
+  if (!/^[A-Za-z0-9._/-]+$/.test(o.branch) || o.branch.startsWith("-") || o.branch.includes("..")) throw new Error("not a branch name");
+  const refused = (why: string): ExecResult => ({ code: 1, stdout: "", stderr: why, sent: false });
+  const read = await git.git(["rev-list", "--parents", "-n", "1", o.merge]);
+  if (read.code !== 0) return refused(`the parents of ${o.merge.slice(0, 8)} could not be read: ${oneLine(read.stderr) || `exit code ${read.code}`}`);
+  const parents = read.stdout.trim().split(/\s+/).slice(1);
+  if (parents.length !== 2 || parents[0] !== o.expected || parents[1] !== o.tip) return refused(`${o.merge.slice(0, 8)} is not a merge of ${o.expected.slice(0, 8)} and ${o.tip.slice(0, 8)}`);
+  return pushed(w, g, git, "main-merge", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.merge },
+    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, tip: o.tip, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
+}
+
 /** The HTTP status in gh's error text, or null. */
 export const httpStatus = (r: ExecResult): number | null => {
   const text = `${r.stderr} ${r.stdout}`;

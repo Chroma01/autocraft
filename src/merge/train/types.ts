@@ -362,6 +362,11 @@ export interface CarCi {
   close(car: Car, reason: string): Promise<void>;
   /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
   tipGreen(repo: string, sha: string): Promise<TipGreen>;
+  /**
+   * Whether the repo's rules require a branch up to date with the default branch before it merges (src/merge/required-checks.ts):
+   * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Absent: true.
+   */
+  upToDate?(repo: string): Promise<boolean>;
 }
 
 // ---- failures -------------------------------------------------------------------
@@ -416,9 +421,10 @@ export type FailureVerdict =
 // ---- landing --------------------------------------------------------------------
 
 /**
- * What the next landing is. `car`: fast-forward the default branch from `expected` to car `car`'s tip; every car in `carried`
- * (those below it) lands with it. `single`: a car of one, the PR's own green head descends from main's tip and the train is empty,
- * so main moves to `head` with no new run.
+ * What the next landing is. `car`: the default branch moves from `expected` to car `car`'s tip, by fast-forward when the tip descends
+ * from `expected`, else (a repo that does not require up-to-date branches) by a pushed merge commit of `expected` and the tip; every
+ * car in `carried` (those below it) lands with it. `single`: a car of one, the PR's own green head with the train empty, so main
+ * moves to `head` with no new run: by fast-forward when the head descends from main's tip, else by a merge commit (same repos).
  */
 export type LandPlan =
   | { kind: "none" }
@@ -471,6 +477,11 @@ export type PassCtx = {
   log: (line: string) => void;
   /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
   dryRun: boolean;
+  /**
+   * Whether the repo requires branches up to date with the default branch before they merge (CarCi.upToDate). False: a car lands
+   * on a moved default branch with a merge, an outside push rebuilds only a train that no longer merges onto it. Absent: true.
+   */
+  upToDate?: boolean;
   /** The merge job that holds the repo's merge lane (src/data/merge/lanes.ts): a landing checks it still does right before its push. */
   lane?: LaneHolder;
   /** The repo's train marks (src/data/merge/train.ts TrainMarks), changed and stored by the pass's steps. Absent: none are kept. */

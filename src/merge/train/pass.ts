@@ -18,6 +18,7 @@ import { ghNameOf, ownerOf } from "../../owners.ts";
 import { codeVersion, loadCoreHealth } from "../../runner/core-health.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
+import { mergeCheckOn } from "../check.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
 import { githubCarCi, heldForTriage, MEMBER_LEFT, NOT_GRANTED, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
@@ -26,7 +27,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { handleOutside, isOutsidePush, liveCars, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { acceptOutside, handleOutside, isOutsidePush, liveCars, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -113,7 +114,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const early = openChecks && ended ? { early: { openChecks, ended, cars: new Set(before.cars.map((c) => c.id)) } } : {};
   const mainHead = await d.mainHead(repo, branch);
   const queue = [...queued];
-  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), ...early, marks };
+  // Whether the repo's rules require up-to-date branches (outside.ts strictOf). AutoCraft's own merge check is the freshness gate
+  // wherever it is on, whatever the rules read showed; a read that throws keeps the stricter landing.
+  const upToDate = (await mergeCheckOn(db, repo)) || !ci.upToDate || await ci.upToDate(repo).catch(() => true);
+  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), ...early, marks };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);
@@ -121,11 +125,16 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     log(`merge ${repo}: the default branch head could not be read; the train waits for the next pass`);
     return { events, cars: [] };
   }
-  // 1. An outside push first: it records the head on first sight, and rebuilds the train on a head it did not put there once the
-  // default branch settled and the rebuild cap lets it (outside.ts outsideCap). While it waits nothing lands or starts: every car
-  // stands on the old head; their CI runs on.
+  // 1. An outside push first: it records the head on first sight. In a repo that requires up-to-date branches it rebuilds the
+  // train on a head it did not put there once the default branch settled and the rebuild cap lets it (outside.ts outsideCap); while
+  // it waits nothing lands or starts: every car stands on the old head; their CI runs on. Any other repo keeps the cars that still
+  // merge onto the new head (outside.ts acceptOutside).
   const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
-  if (await isOutsidePush(ctx, train, mainHead)) {
+  const outside = await isOutsidePush(ctx, train, mainHead);
+  if (outside && !upToDate) {
+    if (seen && !dryRun) await saveOutsideSeen(db, repo, null, now.toISOString());
+    train = await acceptOutside(ctx, train, mainHead, rebuild);
+  } else if (outside) {
     // The push is remembered on first sight, with or without cars: the gaps between pushes size the hold of a later series
     // (outside_history). Only a train with cars waits, and its series is stored; both are stored in one write.
     let outsideState: OutsideState | undefined;
@@ -156,13 +165,14 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     // The default branch is back at the head the train accepted (or at one of its own landings): the series waited on ends.
     if (seen) await saveOutsideSeen(db, repo, null, now.toISOString());
     if (!train.main) train = { ...train, main: { sha: mainHead, by: "outside", at: now.toISOString() } };
-    // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push.
-    if (stranded(train, mainHead)) {
+    // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push. Any other
+    // repo lands them with a merge, which checks that they still merge (land.ts).
+    if (upToDate && stranded(train, mainHead)) {
       log(`merge ${repo}: the train's bottom car is not built on the default branch head ${short(mainHead)}`);
       train = await handleOutside(ctx, train, mainHead, rebuild);
     }
   }
-  if (!dryRun && stranded(train, mainHead)) {
+  if (!dryRun && upToDate && stranded(train, mainHead)) {
     // The rebuild did not happen (the head could not be fetched): no car lands or stacks on the old head; the next pass tries again.
     log(`merge ${repo}: the train waits to be rebuilt on ${short(mainHead)}`);
     return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
@@ -188,7 +198,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     // A car whose own CI failed this pass is not carried under a green car above it, also when the failure step reran it.
     const failed = new Set([...read.readings].filter(([, r]) => r.state === "failed").map(([id]) => id));
     const paused = green.size ? await pausedCars(ctx, train) : new Set<number>();
-    let plan = planLanding(train, green, mainHead, failed, paused);
+    let plan = planLanding(train, green, mainHead, failed, paused, upToDate);
     if (plan.kind === "none" && !train.cars.length) {
       // PRs ejected or landed in this pass are still in the queue snapshot: none of them lands as a car of one.
       const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
