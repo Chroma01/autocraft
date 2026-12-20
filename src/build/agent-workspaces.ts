@@ -483,8 +483,11 @@ export class AgentWorkspaceServer {
   /**
    * At start: rows an earlier runner left running. A build carries on from its saved progress (#build): its lines' start rows
    * are left to it, and its other rows (a status wait, a kill, a log tail, the file list, a read) are failed, since the build
-   * makes them again. Any other shell command the session started is handed back to it (it re-attaches); any other row is failed,
-   * since its outcome is unknown. A command that waited for an agent build slot asks again, keeping its place (resumeBuilds).
+   * makes them again. Any other shell command the session started is handed back to it (it re-attaches). A patch setup whose
+   * git apply had not started (no call number: it still waited for the workspace or the seed's fetch) runs again with the whole
+   * patch its row keeps while it runs; one whose stored patch an older runner's claim cut short is failed without applying it.
+   * Any other row is failed, since its outcome is unknown. A command that waited for an agent build slot asks again, keeping
+   * its place (resumeBuilds).
    */
   async recover(): Promise<void> {
     const left = await loadRunningAgentCalls(this.db);
@@ -496,6 +499,14 @@ export class AgentWorkspaceServer {
     }
     for (const r of left) {
       if (r.parent_id !== null && builds.has(r.parent_id)) continue;
+      // The session writes a call number just before git apply's exec, so a setup without one never reached the pod.
+      if (r.tool === SETUP_TOOL && r.n === null) {
+        // workspace_open ends every patch with a newline; one without it was cut by a claim that capped the row's args.
+        const patch = (parseArgs(r.args) as { patch?: unknown } | null)?.patch;
+        if (typeof patch === "string" && patch.endsWith("\n")) this.#run(r, true);
+        else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted before the patch was applied, and the patch stored with the setup is cut short", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
+        continue;
+      }
       if (r.tool === BUILD_TOOL || (r.n !== null && isToolName(r.tool))) this.#run(r, true);
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
@@ -536,7 +547,10 @@ export class AgentWorkspaceServer {
         if (await this.#settle(r.id, "failed", refusal(`the workspace's patch did not apply (${patch.slice("failed: ".length, 200)}); close it and open a new one with a patch against its base`))) await db.notify(REPLY_CHANNEL, String(r.id));
         continue;
       }
-      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set: { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) } }]);
+      // A setup keeps its whole patch (at most 5 MiB, checked at workspace_open) while it runs, so a runner that restarts before
+      // git apply starts can apply it (recover); #run cuts it once the setup ends.
+      const set = r.tool === SETUP_TOOL ? { state: "running", started_at: iso() } : { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) };
+      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set }]);
       if (!claimed.has(r.id)) continue;
       this.#run(r);
       started++;
@@ -575,6 +589,8 @@ export class AgentWorkspaceServer {
       } catch (e) {
         await this.#settle(r.id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true });
       }
+      // An ended setup keeps a cut copy of its args, as other rows do; its claim left them whole (serve).
+      if (r.tool === SETUP_TOOL) await markCalls(this.db, [{ id: r.id, set: { args: JSON.stringify(capJson(args ?? {})) } }]);
       await this.db.notify(REPLY_CHANNEL, String(r.id));
     })().catch(() => { /* the database is closed: the process is ending */ }).finally(() => this.#running.delete(r.id));
   }
