@@ -1,8 +1,9 @@
 // The operators' control panel: one pinned bot message in each channel an operator flagged `command` (set with the Discord page,
 // `set_discord_channel` or `autocraft-server discord command-channel on|off`), edited in place. It lists the repos that need
-// attention (the merge train off, AutoCraft or its reviews switched off, cars queued, open decisions) and the open decisions per
-// maintainer. A select picks an attention repo and a button finds any tracked repo by name; either opens an ephemeral control view
-// for that repo, with its switches: AutoCraft Enabled, Review, Fix, Merge and Merge train. The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
+// attention (the merge train off, AutoCraft or its automatic reviews switched off, main branch red, cars in the merge queue, open
+// decisions), the 24 hour counts (merged PRs, cars in the merge queue, red main) and the open decisions per maintainer. A select picks
+// an attention repo and a button finds any tracked repo by name; either opens an ephemeral control view for that repo, with its
+// switches: AutoCraft Enabled, Automatic reviews, Automatic fixes, Automatic merges and Merge train. The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
 // never question text or item titles. It is kept current from the live topics that change with it (repos, steps, limits, queue),
 // and re-rendered in full every minute for what has no topic (open questions).
 import { loadRepoSwitches, loadTrackedRepos, mergeBreakerKey, loadTrips, pulledBy, setRepoSwitch, TRAIN_OFF_REASON } from "../data/control/index.ts";
@@ -10,7 +11,9 @@ import { isRepoKey, keyOfWritten, shownRepo } from "../owners.ts";
 import { TRAIN_NAME } from "../core/scope.ts";
 import { loadCommandPanels, setCommandMessage } from "../data/discord/index.ts";
 import type { TripRow } from "../data/control/types.ts";
-import { activeBatchCounts } from "../data/merge/index.ts";
+import { activeBatchCounts, countMergedSince } from "../data/merge/index.ts";
+import { loadMainCi } from "../data/mirror/index.ts";
+import { mainNowOf } from "../item/red-main.ts";
 import { openDecisions, type DecisionLogin, type DecisionRepo } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
 import type { Interactions, Call } from "./interactions.ts";
@@ -20,6 +23,7 @@ import { commandAccess, type Access } from "./command-access.ts";
 import { fitText, repoId, repoOfId } from "./repo-ids.ts";
 import type { PermissionFn } from "../remote/permission.ts";
 import { exclusive } from "../async-seq.ts";
+import { t } from "../i18n/index.ts";
 
 /** What the panel does to Discord: the same calls as the issue panel, plus a delete for a channel the flag left. */
 export type CommandRest = {
@@ -45,7 +49,12 @@ export type RepoBoard = {
   switchedAt: string | null;
   /** The Merge train while it is off (its merge break; an expired one is not: the trip reader leaves it out). `reason`: AutoCraft's own, or none for a flip of the switch. */
   pulled: { reason: string | null; by: string | null; at: string; until: string | null } | null;
+  /** The cars of the merge queue still being worked on (merge batches): the queue's depth. */
   queue: number;
+  /** The pull requests the mirror shows merged in the last 24 hours. */
+  merged: number;
+  /** The default branch's stored head is red now (src/item/red-main.ts mainNowOf). */
+  redMain: boolean;
   decisions: DecisionRepo | null;
 };
 
@@ -54,14 +63,17 @@ export type Board = { repos: RepoBoard[]; logins: DecisionLogin[]; decisionTotal
 /** Discord's limits: a select holds 25 options, an option's label 100 characters, a message 2000. */
 const SELECT_MAX = 25, LABEL_MAX = 100, LOGINS_MAX = 10, CONTENT_MAX = 2000, REASON_SHOWN = 80;
 
+const DAY_MS = 24 * 60 * 60 * 1000;
 const ms = (iso: string): number => Date.parse(iso);
 /** Discord's relative timestamp: "in 3 hours", "2 days ago". */
 const ago = (iso: string): string => `<t:${Math.floor(ms(iso) / 1000)}:R>`;
 
 /** The repos, their switches, merge breaks, queues and open decisions. 4 statements in one wave. */
-export async function loadBoard(db: Db): Promise<Board> {
-  const [tracked, switches, trips, queue, open] = await db.together(() => Promise.all([
+export async function loadBoard(db: Db, now = Date.now()): Promise<Board> {
+  const since = new Date(now - DAY_MS).toISOString();
+  const [tracked, switches, trips, queue, open, merged, heads] = await db.together(() => Promise.all([
     loadTrackedRepos(db), loadRepoSwitches(db, "all"), loadTrips(db, { active: true }), activeBatchCounts(db), openDecisions(db),
+    countMergedSince(db, since), loadMainCi(db),
   ]));
   const repos = [...tracked.keys()].sort().map((repo): RepoBoard => {
     const sw = switches.get(repo);
@@ -78,15 +90,22 @@ export async function loadBoard(db: Db): Promise<Board> {
       switchedAt: sw?.at ?? null,
       pulled: trip ? { reason: trip.reason === TRAIN_OFF_REASON ? null : trip.reason, by: pulledBy(trip), at: trip.trippedAt, until: trip.expiresAt } : null,
       queue: queue.get(repo) ?? 0,
+      merged: merged.get(repo) ?? 0,
+      redMain: mainNowOf(heads.get(repo) ?? [], now)?.red === true,
       decisions: open.repos.get(repo) ?? null,
     };
   });
   return { repos, logins: open.logins, decisionTotal: open.total };
 }
 
+/** The queue's depth in words: "1 car in merge queue", "3 cars in merge queue". */
+const queuedOf = (n: number): string => (n === 1 ? t("{n} car in merge queue", { n }) : t("{n} cars in merge queue", { n }));
+/** The count of repos whose main branch is red, in words. */
+const redOf = (n: number): string => (n === 1 ? t("main branch red in {n} repo", { n }) : t("main branch red in {n} repos", { n }));
+
 /** How urgent a repo is for the panel: AutoCraft off, then any other switch off that stops work, then open decisions, then queued cars. */
-const severity = (r: RepoBoard): number => (!r.enabled ? 0 : r.pulled || !r.on ? 1 : r.decisions ? 2 : 3);
-export const needsAttention = (r: RepoBoard): boolean => !!r.pulled || !r.enabled || !r.on || !!r.decisions || r.queue > 0;
+const severity = (r: RepoBoard): number => (!r.enabled ? 0 : r.pulled || !r.on ? 1 : r.redMain || r.decisions ? 2 : 3);
+export const needsAttention = (r: RepoBoard): boolean => !!r.pulled || !r.enabled || !r.on || r.redMain || !!r.decisions || r.queue > 0;
 
 /** The attention repos, most urgent first; within a severity, the oldest open decision first. */
 export function attentionOf(board: Board): RepoBoard[] {
@@ -108,15 +127,16 @@ function repoLine(r: RepoBoard): string {
   const parts: string[] = [];
   if (!r.enabled) parts.push(`AutoCraft off${r.enabledBy ? ` by ${r.enabledBy}` : ""}${r.enabledAt ? ` ${ago(r.enabledAt)}` : ""}`);
   if (r.pulled) parts.push(trainLine(r.pulled));
-  else if (!r.on) parts.push(`reviews off${r.switchedBy ? ` by ${r.switchedBy}` : ""}${r.switchedAt ? ` ${ago(r.switchedAt)}` : ""}`);
-  if (r.queue) parts.push(`${r.queue} queued`);
+  else if (!r.on) parts.push(`${t("automatic reviews off")}${r.switchedBy ? ` by ${r.switchedBy}` : ""}${r.switchedAt ? ` ${ago(r.switchedAt)}` : ""}`);
+  if (r.redMain) parts.push(t("main branch red"));
+  if (r.queue) parts.push(queuedOf(r.queue));
   if (r.decisions) parts.push(`${r.decisions.count} open decision${r.decisions.count === 1 ? "" : "s"}, oldest ${ago(r.decisions.oldestAt)}`);
   return `- \`${shownRepo(r.repo)}\`: ${parts.join(" · ")}`;
 }
 
 /** The select's description for a repo: a short summary Discord shows under its name (100 characters at most). */
 function summaryOf(r: RepoBoard): string {
-  const parts = [!r.enabled ? "AutoCraft off" : null, r.pulled ? `${TRAIN_NAME.toLowerCase()} off` : null, r.enabled && !r.on ? "reviews off" : null, r.queue ? `${r.queue} queued` : null, r.decisions ? `${r.decisions.count} decisions` : null];
+  const parts = [!r.enabled ? "AutoCraft off" : null, r.pulled ? `${TRAIN_NAME.toLowerCase()} off` : null, r.enabled && !r.on ? t("automatic reviews off") : null, r.redMain ? t("main branch red") : null, r.queue ? queuedOf(r.queue) : null, r.decisions ? `${r.decisions.count} decisions` : null];
   return parts.filter((p): p is string => p !== null).join(", ").slice(0, 100);
 }
 
@@ -125,6 +145,9 @@ export function renderPanel(board: Board): MessageBody {
   const attention = attentionOf(board);
   const quiet = board.repos.length - attention.length;
   const lines: string[] = ["**AutoCraft control panel**"];
+  // The totals over every tracked repo; each repo's own numbers are in its control view.
+  const merged = board.repos.reduce((n, r) => n + r.merged, 0), cars = board.repos.reduce((n, r) => n + r.queue, 0), red = board.repos.filter((r) => r.redMain).length;
+  lines.push(t("Last 24 hours: {merged} merged · {queued} · {red}", { merged, queued: queuedOf(cars), red: redOf(red) }));
   lines.push(attention.length
     ? `**${attention.length} repo${attention.length === 1 ? "" : "s"} need${attention.length === 1 ? "s" : ""} attention**${quiet ? `, ${quiet} other${quiet === 1 ? "" : "s"} have nothing to report` : ""}`
     : `Nothing needs attention: ${board.repos.length} tracked repo${board.repos.length === 1 ? "" : "s"} with nothing to report.`);
@@ -167,10 +190,18 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
   const lines = [`**\`${shownRepo(r.repo)}\`**`];
   const flipped = (on: boolean, by: string | null, at: string | null) => `${on ? "on" : "off"}${by ? `, switched ${on ? "on" : "off"} by ${by}` : ""}${at ? `, ${ago(at)}` : ""}`;
   lines.push(`AutoCraft: ${flipped(r.enabled, r.enabledBy, r.enabledAt)}`);
-  lines.push(`Reviews: ${flipped(r.on, r.switchedBy, r.switchedAt)}`);
-  if (r.on) lines.push(`Automatic fixes: ${r.fix ? "on" : "off"} · Automatic merges: ${r.merge ? "on" : "off"}`);
+  lines.push(t("*Off: AutoCraft starts and writes nothing in this repo, and requests from people do not run either.*"));
+  lines.push(`${t("Automatic reviews")}: ${flipped(r.on, r.switchedBy, r.switchedAt)}`);
+  lines.push(t("*AutoCraft chooses the items it reviews and triages new issues itself only while this is on. Reviews people ask for still run.*"));
+  if (r.on) {
+    lines.push(`${t("Automatic fixes")}: ${r.fix ? "on" : "off"} · ${t("Automatic merges")}: ${r.merge ? "on" : "off"}`);
+    lines.push(t("*Automatic fixes and merges are AutoCraft's own pushes and merges on the work it chooses itself. Ones people ask for still run.*"));
+  }
   lines.push(r.pulled ? trainLine(r.pulled) : `${TRAIN_NAME}: on`);
-  lines.push(`Queue: ${r.queue} car${r.queue === 1 ? "" : "s"} being worked on`);
+  lines.push(t("*{train} is the repo's whole merge queue. Off: no merge lands in this repo, whoever asks, app manager included.*", { train: TRAIN_NAME }));
+  lines.push(r.queue === 1 ? t("Merge queue: {n} car being worked on", { n: r.queue }) : t("Merge queue: {n} cars being worked on", { n: r.queue }));
+  lines.push(t("Merged in the last 24 hours: {n}", { n: r.merged }));
+  lines.push(r.redMain ? t("Main branch: red") : t("Main branch: not red"));
   lines.push(r.decisions
     ? `Open decisions: ${r.decisions.count}, oldest ${ago(r.decisions.oldestAt)}, ${r.decisions.kinds.join(", ")}`
     : "Open decisions: none");
@@ -181,9 +212,9 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
   const buttons = [button(r.enabled ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.enabled ? 4 : 3), button("Refresh", refresh, 2)];
   // The other switches on a row of their own, Fix and Merge while Review is on.
   const flip = (name: string, on: boolean) => `cpanel:switch:${id}:${name}:${on ? "off" : "on"}`;
-  const turn = (label: string, name: string, on: boolean) => button(`Turn ${label} ${on ? "off" : "on"}`, flip(name, on), on ? 4 : 3);
+  const turn = (label: string, name: string, on: boolean) => button(on ? t("Turn {what} off", { what: label }) : t("Turn {what} on", { what: label }), flip(name, on), on ? 4 : 3);
   const train = !r.pulled;
-  const gates = [turn("reviews", "review", r.on), ...(r.on ? [turn("fixes", "fix", r.fix), turn("merges", "merge", r.merge)] : []), turn(TRAIN_NAME.toLowerCase(), "train", train)];
+  const gates = [turn(t("automatic reviews"), "review", r.on), ...(r.on ? [turn(t("automatic fixes"), "fix", r.fix), turn(t("automatic merges"), "merge", r.merge)] : []), turn(t("merge train"), "train", train)];
   const rows = [buttons, gates].filter((b) => b.length).map((components) => ({ type: 1, components }));
   return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
 }
@@ -347,7 +378,7 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         const m = /^([^:]+)(?::(review|fix|merge|train))?:(on|off)$/.exec(rest);
         if (!m) return;
         const which = (m[2] ?? "enabled") as "enabled" | "review" | "fix" | "merge" | "train", on = m[3] === "on";
-        const what = which === "enabled" ? "AutoCraft" : which === "train" ? `The ${TRAIN_NAME.toLowerCase()}` : which === "review" ? "Reviews" : which === "fix" ? "Automatic fixes" : "Automatic merges";
+        const what = which === "enabled" ? "AutoCraft" : which === "train" ? t("The merge train") : which === "review" ? t("Automatic reviews") : which === "fix" ? t("Automatic fixes") : t("Automatic merges");
         const one = which === "enabled" || which === "train";
         const are = one ? "is" : "are", were = one ? "was" : "were";
         await call.ack();
