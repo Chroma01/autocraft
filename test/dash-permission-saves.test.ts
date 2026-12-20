@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { sha256hex, TokenBox } from "../src/dash/server/crypto.ts";
 import { FakeProvider, type Permission } from "../src/dash/server/provider.ts";
-import { createSession, makeUser, type Session } from "../src/dash/server/sessions.ts";
+import { type CachedPermissions, createSession, makeUser, type Session } from "../src/dash/server/sessions.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 
@@ -35,7 +35,7 @@ async function setup(name: string, answers: Record<string, Permission>) {
   const provider = new SlowProvider(answers);
   const id = await createSession(db, box, "example-user", { access: "tok", expiresAt: null, refresh: null, refreshExpiresAt: null }, undefined);
   const session: Session = { rowid: 0, idHash: sha256hex(id), login: "example-user", role: "maintainer", csrf: "", tokenEnc: null };
-  return { db, box, provider, session, user: () => makeUser(db, box, provider, session, true) };
+  return { db, box, provider, session, user: (cached?: CachedPermissions) => makeUser(db, box, provider, session, true, false, cached) };
 }
 
 const countInserts = (db: Db): { inserts: number; stop: () => void } => {
@@ -60,7 +60,10 @@ test("parallel checks of a request, and of a concurrent request of the same sess
 
 test("a write GitHub just confirmed stays a write when saving it fails, and the failed save is logged once", async () => {
   const { db, user } = await setup("perm-save-fails", { alpha: "write", bravo: "read" });
-  await db.script("CREATE TRIGGER no_perm_saves BEFORE INSERT ON repo_permissions BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  // A trigger that refuses every save, in the dialect the suite runs on.
+  await db.script(db.dialect === "postgres"
+    ? "CREATE FUNCTION main.no_perm_saves() RETURNS trigger LANGUAGE plpgsql AS $BEGIN RAISE EXCEPTION 'disk full'; END$; CREATE TRIGGER no_perm_saves BEFORE INSERT ON main.repo_permissions EXECUTE FUNCTION main.no_perm_saves()"
+    : "CREATE TRIGGER no_perm_saves BEFORE INSERT ON repo_permissions BEGIN SELECT RAISE(ABORT, 'disk full'); END");
   const logged = mock.method(console, "error", () => {});
   try {
     const u = user();
@@ -78,7 +81,9 @@ test("a check of an ended session fails with its reason, logged once across conc
   await db.run(db.k.deleteFrom("sessions").where("id_hash", "=", session.idHash));
   const logged = mock.method(console, "error", () => {});
   try {
-    const [a, b] = [user(), user()];
+    // Given no cached rows, both requests start their checks in the same turn, whatever the database's speed: the second then
+    // finds the first's read in flight, instead of starting its own after the first has already failed.
+    const [a, b] = [user(new Map()), user(new Map())];
     assert.deepEqual(await Promise.all([a.canRead("alpha"), b.canRead("alpha")]), [false, false]);
     for (const u of [a, b]) assert.match((await u.permissionError?.("alpha")) ?? "", /session has ended/);
     const lines = logged.mock.calls.map((call) => String(call.arguments[0]));
