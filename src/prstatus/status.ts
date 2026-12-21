@@ -209,7 +209,7 @@ export function breaksLine(breaks: NonNullable<View["breaks"]>): string {
 const SURFACE_NAME: Record<Surface, string> = { github: "GitHub", discord: "Discord", agent: "MCP", dashboard: "AutoCraft", cli: "CLI" };
 
 /**
- * Who approved the merge, at what time (UTC) and on which surface: "Approved for merge by @a at 10:34 UTC via Discord." Null when
+ * Who approved the merge, at what date and time (UTC) and on which surface: "Approved for merge by @a at 2026-12-21 10:34 UTC via Discord." Null when
  * no person approved it on a surface (the automatic rule, red main, the cut-over), which the people line names instead.
  */
 export function approvalLine(p: View["people"]): string | null {
@@ -218,7 +218,7 @@ export function approvalLine(p: View["people"]): string | null {
   const at = new Date(p.approval!.at);
   if (Number.isNaN(at.getTime())) return null;
   return t("Approved for merge by {login} at {time} UTC via {surface}.", {
-    login: `@${p.approvedBy.replace(/ \(trusted\)$/, "")}`, time: at.toISOString().slice(11, 16), surface: SURFACE_NAME[via as Surface],
+    login: `@${p.approvedBy.replace(/ \(trusted\)$/, "")}`, time: at.toISOString().slice(0, 16).replace("T", " "), surface: SURFACE_NAME[via as Surface],
   });
 }
 
