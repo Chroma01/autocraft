@@ -1797,7 +1797,8 @@ export type View = {
   weight: number;
   /** A pull request nobody started: a full review that read the code ended at its current head. */
   reviewed: boolean;
-  people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null };
+  /** `approval`: when and where the merge approval (`approvedBy`) was given; absent when nobody approved the item. */
+  people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null; approval?: { at: string; via: Via } };
   /**
    * `offGithub`: the router's proposal of a message sent on another surface, whose text quotes that message: it stays off the
    * public GitHub status comment. `carries`: a yes carries the PR (Cause `cannot` `carry`), so `yesRuns` is empty and `yesLine` says the carry.

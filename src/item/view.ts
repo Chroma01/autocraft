@@ -335,6 +335,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     people: {
       startedBy: row.started?.login ?? null,
       approvedBy: row.approved?.login ?? null,
+      ...(row.approved ? { approval: { at: row.approved.at, via: row.approved.via } } : {}),
       heldBy: row.parked?.kind === "hold" ? row.parked.by : null,
       answeredBy: answered?.actor ?? null,
     },
