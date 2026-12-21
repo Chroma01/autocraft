@@ -1708,8 +1708,8 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const recommends = (n: number) => fixes.includes(null) || named.has(n);
   const plan = (p: Part): Part => (fixUp ? { ...p, state: "planned" } : { ...p, state: "planned", ...(!p.blocking && { recommended: true as const }) });
   const before = new Set(row.parts.map((p) => p.n));
-  if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement ? plan(p) : p));
-  else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && recommends(p.n) && !held(p) ? plan(p) : p));
+  if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement && !p.outside ? plan(p) : p));
+  else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && !p.outside && recommends(p.n) && !held(p) ? plan(p) : p));
   if (!result.findings?.length) return;
   const keyOf = (x: { title: string; file?: string; line?: number }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding a part already has (the same title, file and line) is that part, not a new one; a blocking one promotes it (promoted).

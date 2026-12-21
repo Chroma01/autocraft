@@ -153,9 +153,19 @@ export function outsideFindings(pr: LivePr, own: (login: string | null) => boole
 export function openFindings(pr: LivePr, own: (login: string | null) => boolean): OutsideFinding[] {
   const found: OutsideFinding[] = [];
   const by = (n: Node | undefined): string | null => n?.author?.login ?? null;
+  // A reviewer's earlier review no longer stands once their latest one is an approval.
+  const latest = new Map<string, { at: string; state: string | undefined }>();
+  for (const r of pr.reviews?.nodes ?? []) {
+    const login = by(r);
+    if (!login || !r.createdAt || r.state === "PENDING") continue;
+    const seen = latest.get(login);
+    if (!seen || r.createdAt >= seen.at) latest.set(login, { at: r.createdAt, state: r.state });
+  }
   for (const r of pr.reviews?.nodes ?? []) {
     const login = by(r), body = cleanBody(r.body);
     if (!r.id || !login || own(login) || !body || isBotCommand(body) || !r.createdAt || r.state === "DISMISSED" || r.state === "PENDING" || r.state === "APPROVED") continue;
+    const last = latest.get(login);
+    if (last && last.state === "APPROVED" && last.at > r.createdAt) continue;
     found.push({ id: r.id, kind: "review", login, url: r.url ?? null, at: r.createdAt, text: clip(body, ENTRY_CHARS) });
   }
   for (const t of pr.reviewThreads?.nodes ?? []) {

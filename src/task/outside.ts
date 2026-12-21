@@ -44,8 +44,8 @@ export const freshOutside = <T extends Pick<OutsideRef, "id" | "at">>(open: read
 
 /**
  * The fix-ups for outside findings since the approval (`approvedAt`). `sessions`: fix tasks created since for outside findings alone
- * (TaskTrigger.outsideOnly), live or ended with any outcome, but not one that ended failed or cancelled before any session ran (its
- * listing's infra failures) (OUTSIDE_SESSIONS_MAX). `rounds`: fix tasks created since that listed outside findings
+ * (TaskTrigger.outsideOnly), live or ended with any outcome, but not one that ended without a session (its listing's infra failures,
+ * or a listing that found nothing to do) (OUTSIDE_SESSIONS_MAX). `rounds`: fix tasks created since that listed outside findings
  * (TaskResult.outsideN), ended pushed or with nothing to do, and started at a head a fix-up of AutoCraft's pushed since the approval
  * (OUTSIDE_ROUNDS_MAX).
  */
@@ -53,7 +53,7 @@ export function outsideCounts(tasks: readonly Pick<Task, "kind" | "trigger" | "r
   const since = tasks.filter((t) => t.kind === "fix" && t.createdAt >= approvedAt);
   const pushed = new Set(since.flatMap((t) => (t.pushedHead !== null ? [t.pushedHead] : [])));
   const rounds = since.filter((t) => t.result?.outsideN !== undefined && (t.outcome === "pushed" || t.outcome === "nothing-to-do") && t.headAtStart !== null && pushed.has(t.headAtStart)).length;
-  const sessionless = (t: (typeof since)[number]): boolean => (t.state === "done" || t.state === "cancelled") && t.sessionId === null && (t.outcome === null || t.outcome === "failed");
+  const sessionless = (t: (typeof since)[number]): boolean => (t.state === "done" || t.state === "cancelled") && t.sessionId === null;
   return { sessions: since.filter((t) => t.trigger.outsideOnly === true && !sessionless(t)).length, rounds };
 }
 
@@ -180,7 +180,8 @@ export function outsideOutcomes(r: SessionReport, listed: readonly OutsidePart[]
   }
   return listed.flatMap((p): OutsideOutcome[] => {
     const o = given.get(p.n);
-    const outcome = typeof o?.outcome === "string" ? OUTCOME_WORDS[o.outcome.trim().toLowerCase()] : undefined;
+    const word = typeof o?.outcome === "string" ? o.outcome.trim().toLowerCase() : "";
+    const outcome = Object.hasOwn(OUTCOME_WORDS, word) ? OUTCOME_WORDS[word] : undefined;
     if (!o || !outcome) return [];
     const reason = typeof o.reason === "string" ? o.reason.replace(/\s+/g, " ").trim().slice(0, OUTSIDE_REASON_CHARS) : "";
     if (outcome === "not-changed" && !reason) return [];
@@ -189,7 +190,7 @@ export function outsideOutcomes(r: SessionReport, listed: readonly OutsidePart[]
     const title = outcome === "follow-up" && typeof o.title === "string" ? cutText(o.title.replace(/\s+/g, " ").trim(), OUTSIDE_TITLE_CHARS) : "";
     if (outcome === "follow-up" && !title) return [];
     const body = outcome === "follow-up" ? cutText((typeof o.body === "string" ? o.body.trim() : "") || reason, OUTSIDE_BODY_CHARS) : "";
-    const cls = outcome === "follow-up" && typeof o.blocking === "string" && o.blocking.trim() ? findingClassOf(o.blocking) : null;
+    const cls = outcome !== "follow-up" ? null : o.blocking === true ? undefined : typeof o.blocking === "string" && o.blocking.trim() ? findingClassOf(o.blocking) : null;
     const blocking = cls === null ? {} : { blocking: true as const, ...(cls && { class: cls }) };
     return [{ ...p, outcome, ...(reason && { reason }), ...(severity && { severity }), ...(lens && outcome !== "not-changed" && { lens }), ...(title && { title }), ...(body && { body }), ...blocking }];
   });

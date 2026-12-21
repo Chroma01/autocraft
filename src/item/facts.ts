@@ -759,7 +759,9 @@ export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">,
   const r = read?.head === head && read.open ? read.open : null;
   const counts = outsideCounts(tasks, approved.at);
   const fresh = r ? freshOutside(r, row.parts) : [];
-  const left = fresh.length ? outsideLeft(counts, fixesOff) : undefined;
+  // The findings a live outside-only fix-up works on are fresh until its run ends: its slot is not yet used up.
+  const live = tasks.some((t) => t.kind === "fix" && t.trigger.outsideOnly === true && t.createdAt >= approved.at && (t.state === "queued" || t.state === "running"));
+  const left = fresh.length ? outsideLeft(live && !fixesOff ? { sessions: 0 } : counts, fixesOff) : undefined;
   const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head);
   const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
   return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
