@@ -327,15 +327,23 @@ export async function loadRunningCalls(db: Db, workspaceId: number, callId: numb
  * reach this sweep, which marks them `infra`. The rows of a running agent build (`agent-build`, src/build/agent-workspaces.ts) are
  * left: the runner that restarts decides each one (a line's start row may still run in the pod, and the resumed build hands it
  * back to the session). Returns the ids failed, in order. A row write: a compare-and-set on each call's running state, as a settle
- * of the call is (markCalls).
+ * of the call is (markCalls). `cutArgs`: for a row it fails, the arguments to store in its place (null: leave them), written in the
+ * same transaction, for a call whose claim left its arguments whole.
  */
-export async function failStuckCalls(db: Db, nowIso: string, marginMs: number): Promise<number[]> {
+export async function failStuckCalls(db: Db, nowIso: string, marginMs: number, cutArgs?: (tool: string, args: string) => string | null): Promise<number[]> {
   const q = queryDb(db);
   const before = new Date(Date.parse(nowIso) - marginMs).toISOString();
-  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
-    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", before)
-    .where((eb) => eb.or([eb("parent_id", "is", null), eb("parent_id", "not in", eb.selectFrom("main.workspace_calls as b").select("b.id").where("b.tool", "=", "agent-build").where("b.state", "=", "running"))]))
-    .returning("id"))));
+  const rows = await retryRows(db, () => atomically(db, cutArgs ? 2 : 1, async () => {
+    const failed = await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
+      .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", before)
+      .where((eb) => eb.or([eb("parent_id", "is", null), eb("parent_id", "not in", eb.selectFrom("main.workspace_calls as b").select("b.id").where("b.tool", "=", "agent-build").where("b.state", "=", "running"))]))
+      .returning(["id", "tool", "args"]));
+    if (cutArgs) {
+      const cuts = failed.flatMap((r) => { const args = cutArgs(r.tool, r.args); return args === null ? [] : [{ id: Number(r.id), set: { args } }]; });
+      if (cuts.length) await markCalls(db, cuts);
+    }
+    return failed;
+  }));
   return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
 }
 

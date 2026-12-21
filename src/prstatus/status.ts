@@ -4,7 +4,7 @@
 import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import type { ItemKey, Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
+import { AUTO_RULE, type ItemKey, type Part, type Surface, type View, type ViewInvestigation, type ViewPlan } from "../item/contract.ts";
 import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
 import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
@@ -254,10 +254,28 @@ export function breaksLine(breaks: NonNullable<View["breaks"]>): string {
   return t("Breaks: {list}.", { list });
 }
 
-function peopleLine(p: View["people"]): string | null {
-  // One clause per person, naming each role they hold in order: "Started and approved by a, held by b."
+/** The surfaces as the approval line names them. */
+const SURFACE_NAME: Record<Surface, string> = { github: "GitHub", discord: "Discord", agent: "MCP", dashboard: "AutoCraft", cli: "CLI" };
+
+/**
+ * Who approved the merge, at what date and time (UTC) and on which surface: "Approved for merge by @a at 2026-12-21 10:34 UTC via Discord." Null when
+ * no person approved it on a surface (the automatic rule, red main, the cut-over), which the people line names instead.
+ */
+export function approvalLine(p: View["people"]): string | null {
+  const via = p.approval?.via;
+  if (!p.approvedBy || p.approvedBy === AUTO_RULE || !via || !(via in SURFACE_NAME)) return null;
+  const at = new Date(p.approval!.at);
+  if (Number.isNaN(at.getTime())) return null;
+  return t("Approved for merge by {login} at {time} UTC via {surface}.", {
+    login: `@${p.approvedBy.replace(/ \(trusted\)$/, "")}`, time: at.toISOString().slice(0, 16).replace("T", " "), surface: SURFACE_NAME[via as Surface],
+  });
+}
+
+function peopleLine(p: View["people"], approvalShown: boolean): string | null {
+  // One clause per person, naming each role they hold in order: "Started and approved by a, held by b." The approval line, when
+  // shown, names the approver instead.
   const roles: [string, string | null | undefined][] = [
-    [t("started"), p.startedBy], [t("approved"), p.approvedBy], [t("held"), p.heldBy], [t("answered"), p.answeredBy],
+    [t("started"), p.startedBy], [t("approved"), approvalShown ? null : p.approvedBy], [t("held"), p.heldBy], [t("answered"), p.answeredBy],
   ];
   const byLogin = new Map<string, string[]>();
   for (const [role, login] of roles) if (login) byLogin.set(login, [...(byLogin.get(login) ?? []), role]);
@@ -269,7 +287,7 @@ function peopleLine(p: View["people"]): string | null {
 
 /**
  * The comment for a view. `slug`: the name the app is mentioned by (no `@`), null when unknown; `base`: the dashboard's
- * address. No logins are mentioned: an edit notifies nobody. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
+ * address. The only login mentioned is the merge approver's (approvalLine); GitHub sends no notification for a mention an edit adds. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
  * the commands line goes out with the next edit.
  */
 export function statusText(v: View, o: { slug: string | null; base: string | null; login?: string }): StatusText {
@@ -277,8 +295,10 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   // wait, which live on the item page, so the comment is not edited at every check that settles. A state whose public form is
   // only its label prints the label once.
   const out: string[] = [v.public === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.public}`];
-  const people = peopleLine(v.people);
+  const approval = approvalLine(v.people);
+  const people = peopleLine(v.people, approval !== null);
   if (people) out.push(people);
+  if (approval) out.push(approval);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) {
     const s = partsShown(v, { login: o.login });

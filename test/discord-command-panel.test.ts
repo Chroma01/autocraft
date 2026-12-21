@@ -9,12 +9,13 @@ import { addLogin } from "../src/data/access/roles.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { createLinkCode, redeemLinkCode } from "../src/discord/links.ts";
 import { NO_ROLE, NOT_LINKED, commandAccess } from "../src/discord/command-access.ts";
-import { attentionOf, ensureCommandPanels, installCommandPanel, loadBoard, renderPanel, renderRepoView, type Board, type CommandRest, type RepoBoard } from "../src/discord/command-panel.ts";
+import { attentionOf, ensureCommandPanels, installCommandPanel, loadBoard, renderDecisions, renderPanel, renderReassign, renderRepoView, type Board, type CommandRest, type RepoBoard } from "../src/discord/command-panel.ts";
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import type { MessageBody } from "../src/discord/rest.ts";
 import { listChannelBriefs, listChannelRows, loadCommandPanels, markCommand, saveChannels } from "../src/data/discord/index.ts";
-import { expireTrips, loadRepoSwitches, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
-import { openDecisions } from "../src/data/item/index.ts";
+import { expireTrips, listAudit, loadRepoSwitches, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
+import { loadQuestion, openDecisions, unreadNotes } from "../src/data/item/index.ts";
+import type { PermissionFn } from "../src/remote/permission.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { loadOwners } from "../src/owners.ts";
@@ -458,4 +459,143 @@ test("overlapping panel refreshes create once and retry failed pin and deletion 
   assert.equal((await loadCommandPanels(db)).find((c) => c.channelId === "ops-retry"), undefined);
   assert.deepEqual(calls.slice(-2), ["delete", "delete"]);
   assert.deepEqual(logs.map((l) => l.split(" failed: ")[1]), ["temporary pin failure", "temporary delete failure"]);
+});
+
+// Reassigning a decision from the control panel: the decisions list and the candidates, the same reassignDecision as the dashboard.
+
+/** A permission check whose write rows are old: the actor's write is then checked by `permission`, not read from the table. */
+const OLD = "2020-01-01T00:00:00.000Z";
+
+/** A panel whose write checks use `permission`, and a press: the interaction as `user` sends it, and the message it edits to. */
+async function panelWith(permission: PermissionFn) {
+  const edits: MessageBody[] = [];
+  const rest: CommandRest = { createMessage: async () => ({ id: "m1" }), editMessage: async () => {}, deleteMessage: async () => {}, pinMessage: async () => {} };
+  const fake = { ...rest, interactionCallback: async () => {}, editInteractionResponse: async (_a: string, _t: string, b: MessageBody) => { edits.push(b); } };
+  const ix = new Interactions(fake as never, (l) => assert.fail(l));
+  installCommandPanel(ix, { db, keys, rest, log: () => {}, permission });
+  return async (user: string, custom_id: string, values?: string[]): Promise<MessageBody> => {
+    const before = edits.length;
+    ix.dispatch("INTERACTION_CREATE", { id: `i-${before}-${custom_id}`, token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
+      member: { user: { id: user }, roles: [] }, data: { custom_id, values } as Interaction["data"] } satisfies Interaction);
+    for (let k = 0; k < 500 && edits.length === before; k++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(edits.length > before, `${custom_id} is answered`);
+    return edits[edits.length - 1]!;
+  };
+}
+
+type Part = { type: number; custom_id?: string; options?: { label: string; value: string; description?: string }[] };
+/** The buttons and selects of a message, in order. */
+const parts = (body: MessageBody): Part[] => (body.components as { components: Part[] }[]).flatMap((r) => r.components);
+/** The options of a message's select. */
+const optionsOf = (body: MessageBody): { label: string; value: string; description?: string }[] => parts(body).find((p) => p.type === 3)?.options ?? [];
+
+let rostered = false;
+/**
+ * The people of the decision tests: dina, an operator who acts from Discord; lucy, a maintainer with write access; milo, a maintainer
+ * with write access who is not linked; vivi, a viewer with write access; kaz, a maintainer without write access.
+ */
+async function roster(): Promise<void> {
+  if (rostered) return;
+  rostered = true;
+  await linked("dina-op", "dina", "operator");
+  await linked("lucy-ma", "lucy", "maintainer");
+  await addLogin(db, "root", { login: "milo", role: "maintainer", note: null });
+  await addLogin(db, "root", { login: "vivi", role: "viewer", note: null });
+  await addLogin(db, "root", { login: "kaz", role: "maintainer", note: null });
+  for (const [login, permission] of [["dina", "write"], ["lucy", "write"], ["milo", "write"], ["vivi", "write"], ["kaz", "read"]] as const) {
+    await db.run(db.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at: OLD })
+      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission, checked_at: OLD })));
+  }
+}
+
+/** Opens a decision on app#`n`, asked at `asked` and shown to `inbox`, with question text that must never reach the panel. Returns its id. */
+async function ask(n: number, asked: string, inbox: string[]): Promise<number> {
+  await db.run(db.k.insertInto("main.questions").values({
+    repo: "app", number: n, kind: "decision", text: "SECRET QUESTION TEXT", recommendation: "[]", options: "[]", cause: "{}", asked_at: asked, inbox: JSON.stringify(inbox), state: "open",
+  } as never));
+  const [row] = await db.all(db.k.selectFrom("main.questions").select(["id"]).where("repo", "=", "app").where("number", "=", n));
+  return row!.id;
+}
+
+test("a repo's open decisions are listed oldest first, and the people one may move to exclude the one it is with and anyone who may not answer", async () => {
+  await track("app");
+  await roster();
+  const first = await ask(7, "2026-01-01T00:00:00.000Z", ["lucy"]);
+  await ask(8, "2026-01-03T00:00:00.000Z", ["milo"]);
+  const press = await panelWith(WRITE);
+
+  const view = await press("dina-op", "cpanel:view:app");
+  assert.ok(parts(view).some((p) => p.custom_id === "cpanel:decisions:app"), "a repo with open decisions offers their list");
+
+  const list = await press("dina-op", "cpanel:decisions:app");
+  assert.match(list.content ?? "", /Open decisions: 2/);
+  assert.deepEqual(optionsOf(list).map((o) => o.label), ["#7 decision", "#8 decision"], "oldest first");
+  assert.equal(JSON.stringify(list).includes("SECRET QUESTION TEXT"), false, "no question text on the list");
+
+  const reassigning = await press("dina-op", "cpanel:decide:app", [String(first)]);
+  assert.match(reassigning.content ?? "", /app#7/);
+  assert.deepEqual(optionsOf(reassigning).map((o) => o.value).sort(), ["dina", "milo"], "lucy, the one it is with, a viewer and one without write access are not offered");
+});
+
+test("a person who may not write to the repository, or is not linked, cannot list or move a decision", async () => {
+  await track("app");
+  await roster();
+  const id = await ask(9, "2026-01-02T00:00:00.000Z", ["lucy"]);
+  const readOnly = await panelWith(READ_ONLY);
+  const refusedOpen = await readOnly("dina-op", "cpanel:decisions:app");
+  assert.match(refusedOpen.content ?? "", /no write access to app/, "opening the list needs write access");
+  assert.equal(JSON.stringify(refusedOpen).includes("#9"), false, "the refused list shows no decision");
+  const refusedPage = await readOnly("dina-op", "cpanel:decisions:app:1");
+  assert.match(refusedPage.content ?? "", /no write access to app/, "paging the list needs write access");
+  const refusedList = await readOnly("dina-op", "cpanel:decide:app", [String(id)]);
+  assert.match(refusedList.content ?? "", /no write access to app/, "choosing a decision needs write access");
+  const refusedMove = await readOnly("dina-op", `cpanel:move:app:${id}`, ["milo"]);
+  assert.match(refusedMove.content ?? "", /no write access to app/);
+  assert.deepEqual((await loadQuestion(db, id))?.inbox, ["lucy"], "a refused move changes nothing");
+
+  const press = await panelWith(WRITE);
+  const unlinked = await press("nobody-here", "cpanel:decisions:app");
+  assert.equal(unlinked.content, NOT_LINKED);
+  assert.deepEqual((await listAudit(db, { actions: ["decision-reassign"] })).length, 0, "nothing was audited");
+});
+
+test("a maintainer's reassignment from the control panel moves the decision as the dashboard does: audited, noted, counted, and refused for someone who may not answer", async () => {
+  await track("app");
+  await roster();
+  const id = await ask(11, "2026-01-05T00:00:00.000Z", ["lucy"]);
+  const press = await panelWith(WRITE);
+
+  const moved = await press("dina-op", `cpanel:move:app:${id}`, ["milo"]);
+  assert.match(moved.content ?? "", /app#11 is now with milo/);
+  assert.deepEqual((await loadQuestion(db, id))?.inbox, ["milo"]);
+
+  const audit = await listAudit(db, { actions: ["decision-reassign"] });
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0]?.login, "dina");
+  assert.deepEqual(audit[0]?.details, { item: "app#11", question: id, from: ["lucy"], to: "milo" });
+
+  assert.deepEqual((await unreadNotes(db, "milo")).map((n) => [n.from, n.item.number]), [["dina", 11]], "the new assignee gets a note");
+  const open = await openDecisions(db);
+  assert.equal(open.logins.find((l) => l.login === "lucy"), undefined, "the old assignee's count drops");
+  assert.equal(open.logins.find((l) => l.login === "milo")?.count, 1, "the new assignee's count takes it");
+
+  const refused = await press("dina-op", `cpanel:move:app:${id}`, ["kaz"]);
+  assert.match(refused.content ?? "", /kaz may not answer for app/, "a person without write access is refused");
+  assert.deepEqual((await loadQuestion(db, id))?.inbox, ["milo"], "the refused move changes nothing");
+});
+
+test("a list longer than a select's 25 options is paged: every candidate or decision is on exactly one page, with previous and next", () => {
+  const q = { id: 9, item: { number: 3 }, kind: "decision", inbox: ["someone"] };
+  const people = Array.from({ length: 30 }, (_, i) => `person-${String(i).padStart(2, "0")}`);
+  const first = renderReassign("app", q, people, 0), second = renderReassign("app", q, people, 1);
+  const shown = [...optionsOf(first), ...optionsOf(second)].map((o) => o.value);
+  assert.ok(optionsOf(first).length <= 25 && optionsOf(second).length <= 25, "a select holds at most 25 options");
+  assert.deepEqual(shown, people, "the pages together hold every person once, in order");
+  assert.ok(parts(first).some((p) => p.custom_id === "cpanel:to:app:9:1"), "the first page offers the next");
+  assert.ok(parts(second).some((p) => p.custom_id === "cpanel:to:app:9:0"), "the last page offers the previous");
+
+  const decided = Array.from({ length: 26 }, (_, i) => ({ id: 100 + i, number: i + 1, kind: "decision", askedAt: "2026-01-01T00:00:00.000Z", inbox: ["x"] }));
+  const listed = renderDecisions("app", decided, 0), rest = renderDecisions("app", decided, 1);
+  assert.equal(optionsOf(listed).length + optionsOf(rest).length, decided.length);
+  assert.ok(parts(listed).some((p) => p.custom_id === "cpanel:decisions:app:1"));
 });

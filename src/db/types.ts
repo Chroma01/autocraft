@@ -1842,6 +1842,12 @@ export interface Jobs {
   acted_before: number | null;
 }
 
+export interface KubeletUnreachable {
+  key: string;
+  since: string;
+  last_at: string;
+}
+
 export interface LandingRefusals {
   repo: string;
   number: number;
@@ -3671,6 +3677,7 @@ export interface Workspaces {
   fail_kind: string | null;
   toolchain: Generated<string>;
   sched_score: number | null;
+  kubelet_moves: Generated<number>;
   served_by: string | null;
   served_until: string | null;
 }
@@ -3825,6 +3832,7 @@ export interface DB {
   job_log_chunks: JobLogChunks;
   job_workers: JobWorkers;
   jobs: Jobs;
+  kubelet_unreachable: KubeletUnreachable;
   landing_refusals: LandingRefusals;
   lane_next: LaneNext;
   lane_state: LaneState;
@@ -4105,6 +4113,7 @@ export interface DB {
   "main.job_log_chunks": JobLogChunks;
   "main.job_workers": JobWorkers;
   "main.jobs": Jobs;
+  "main.kubelet_unreachable": KubeletUnreachable;
   "main.landing_refusals": LandingRefusals;
   "main.lane_next": LaneNext;
   "main.lane_state": LaneState;
@@ -4389,6 +4398,7 @@ export const COLUMNS = {
   job_log_chunks: ["job_id", "seq", "start", "next_start", "chunk", "at"],
   job_workers: ["id", "version", "saved_version", "started_at", "beat_at", "active", "room", "rss_mb", "lag_ms", "draining", "over_since", "reference_failing"],
   jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects", "db_sites", "wake_key", "wake_at", "waits", "held_by", "held_until", "hold_epoch", "saved_version", "dispatched_at", "dispatch_rank", "items_before", "acted_before"],
+  kubelet_unreachable: ["key", "since", "last_at"],
   landing_refusals: ["repo", "number", "head", "why", "detail", "task_id", "at"],
   lane_next: ["lane", "total", "items", "at"],
   lane_state: ["kind", "step", "repo", "value", "job_id", "at"],
@@ -4527,7 +4537,7 @@ export const COLUMNS = {
   workflow_events: ["id", "workflow_id", "repo", "number", "login", "via", "kind", "parsed", "line", "at", "seen_at"],
   workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id", "agent_login", "progress", "parent_id", "held_by"],
   workspace_sessions: ["id", "kind", "repo", "base_sha", "item", "prompt", "env_id", "keep", "deadline_sec", "state", "outcome", "workspace_id", "remote_call_id", "job_id", "requested_by", "for_login", "created_at", "updated_at", "ended_at"],
-  workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind", "toolchain", "sched_score", "served_by", "served_until"],
+  workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind", "toolchain", "sched_score", "kubelet_moves", "served_by", "served_until"],
   write_gate: ["id"],
   write_pace: ["at", "identity", "owner"],
 } as const;

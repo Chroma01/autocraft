@@ -287,6 +287,11 @@ export function closeWords(kind: CloseWaitKind): string {
   }
 }
 
+/** A head move AutoCraft did not make: it names a pusher only when a source recorded one. */
+export function headMoveWords(event: Extract<ItemEvent, { kind: "head-moved" }>): string {
+  return event.pusher ? `${event.pusher} pushed ${short(event.head)}` : `The branch moved to ${short(event.head)} (not pushed by AutoCraft)`;
+}
+
 const STATE_WORDS: Record<State, string> = {
   idle: "Not started", working: "Working", waiting: "Waiting", asking: "Needs answer", parked: "Parked", merged: "Merged", closed: "Closed",
 };
@@ -294,7 +299,7 @@ const STATE_WORDS: Record<State, string> = {
 function what(event: ItemEvent): string {
   switch (event.kind) {
     case "opened": return event.itemKind === "pr" ? "Pull request opened" : "Issue opened";
-    case "head-moved": return event.own ? `AutoCraft pushed ${short(event.head)}` : `${event.pusher ?? "Someone"} pushed ${short(event.head)}`;
+    case "head-moved": return event.own ? `AutoCraft pushed ${short(event.head)}` : headMoveWords(event);
     case "checks-changed": return `Checks changed at ${short(event.head)}`;
     case "files-read": return `Files read at ${short(event.head)}`;
     case "outside-read": return `Outside review findings read at ${short(event.head)}`;

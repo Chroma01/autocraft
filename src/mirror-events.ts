@@ -159,8 +159,8 @@ function changes(keys: ItemKey[], before: MirrorBefore, after: Seen, core: CoreV
     if (reopened) add({ item, at, key: `reopened:${now.updatedAt ?? at}`, kind: "reopened" });
     if (now.kind === "pr" && now.head && was?.head !== now.head && was) {
       const own = (core.pushes.get(id) ?? []).some((p) => p.to === now.head);
-      // The mirror does not say who pushed: someone other than AutoCraft is taken to be the author.
-      add({ item, at, kind: "head-moved", head: now.head, own, pusher: own ? null : now.author });
+      // The mirror does not record who pushed: a move AutoCraft did not make names no one, since the author need not have made it.
+      add({ item, at, kind: "head-moved", head: now.head, own, pusher: null });
     }
     if (was && now.kind === "pr" && now.head) {
       if (now.base && was.base !== now.base) add({ item, at, key: `base:${now.base}:${now.head}`, kind: "base-changed", base: now.base });
