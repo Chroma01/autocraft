@@ -480,6 +480,11 @@ test("a person who may not write to the repository, or is not linked, cannot lis
   await roster();
   const id = await ask(9, "2026-01-02T00:00:00.000Z", ["lucy"]);
   const readOnly = await panelWith(READ_ONLY);
+  const refusedOpen = await readOnly("dina-op", "cpanel:decisions:app");
+  assert.match(refusedOpen.content ?? "", /no write access to app/, "opening the list needs write access");
+  assert.equal(JSON.stringify(refusedOpen).includes("#9"), false, "the refused list shows no decision");
+  const refusedPage = await readOnly("dina-op", "cpanel:decisions:app:1");
+  assert.match(refusedPage.content ?? "", /no write access to app/, "paging the list needs write access");
   const refusedList = await readOnly("dina-op", "cpanel:decide:app", [String(id)]);
   assert.match(refusedList.content ?? "", /no write access to app/, "choosing a decision needs write access");
   const refusedMove = await readOnly("dina-op", `cpanel:move:app:${id}`, ["milo"]);

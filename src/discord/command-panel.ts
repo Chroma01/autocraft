@@ -373,12 +373,15 @@ async function acting(call: Call, d: PanelDeps, repo: string): Promise<Access> {
   return a;
 }
 
-/** The open decisions of a tracked repo, for the code-linked operator or maintainer who views the repo (the view's rule). */
+/** The open decisions of a tracked repo, for the code-linked operator or maintainer with live write access on it (the rule of every later step). */
 async function openDecisionsView(call: Call, d: PanelDeps, repo: string, page: number): Promise<void> {
-  const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
-  if (!who.ok) return void await call.edit({ content: who.why });
   const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
-  if (!tracked) return void await call.edit({ content: GONE });
+  if (!tracked) {
+    // Link and role first, so an unlinked or role-less sender gets that refusal rather than learning the repo's state.
+    const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
+    return void await call.edit({ content: who.ok ? GONE : who.why });
+  }
+  if (!(await acting(call, d, repo)).ok) return;
   await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), page));
 }
 
