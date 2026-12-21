@@ -15,7 +15,7 @@ import { after, test } from "node:test";
 import { computeCapacity, poolRoom, toCapNode, type CapNode } from "../src/build/capacity.ts";
 import { createEnv, envSettings, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
-import type { CapacityApi, ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
+import { KubeError, kubeletUnreachable, type CapacityApi, type ExecOptions, type ExecResult, type KNode, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { SELECTED_NODE } from "../src/build/lost-nodes.ts";
 import { launcherPass, LauncherState, type LauncherDeps } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
@@ -119,6 +119,8 @@ class FakeKube implements KubeApi {
   checkpointFails = false;
   /** Untars whose exec connection drops before the exit status. */
   untarDrops = 0;
+  /** Untars the API server cannot pass to the pod's kubelet. */
+  untarUnreachable = 0;
   /** Nodes by name; a missing one is gone. */
   nodes = new Map<string, KNode>([["node-a", { metadata: { name: "node-a" }, status: { conditions: [{ type: "Ready", status: "True" }] } }]]);
   async getNode(name: string) { return this.nodes.get(name) ?? null; }
@@ -138,6 +140,10 @@ class FakeKube implements KubeApi {
     this.execs.push(argv);
     this.execPods.push(pod);
     const ok = (stdout: Buffer | string): ExecResult => ({ exitCode: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0), truncated: false });
+    if (argv[0] === WS_POD_PATH && argv[1] === "untar" && this.untarUnreachable > 0) {
+      this.untarUnreachable--;
+      throw new KubeError(500, `exec in ${pod}: HTTP 500 error dialing backend: proxy error from 127.0.0.1:6443 while dialing 10.0.0.7:10250, code 502: 502 Bad Gateway`);
+    }
     if (argv[0] === WS_POD_PATH && argv[1] === "untar" && this.untarDrops > 0) {
       this.untarDrops--;
       return { exitCode: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false, error: "EOF", transport: true };
@@ -774,6 +780,50 @@ test("a lost node holds back no pool: a workspace whose volume it holds moves to
     state.capacity = null;
     await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
     await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "lossy"));
+  }
+});
+
+test("a seed the API server cannot pass to its node's kubelet starts again off that node without using a try", async () => {
+  assert.ok(!kubeletUnreachable(new KubeError(500, "exec in ws-1: HTTP 500 Internal Server Error")), "another API server failure is not the kubelet's");
+  await createEnv(db, { id: "cut", label: "Cut", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  deps.capacity = kube as unknown as CapacityApi;
+  kube.nodes.set("node-b", { metadata: { name: "node-b" }, status: { conditions: [{ type: "Ready", status: "True" }] } });
+  try {
+    const id = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "cut", owner: "cli" }, clock);
+    await pass();
+    const before = (await getWorkspace(db, id))!;
+    assert.equal(before.state, "starting");
+    assert.ok(!JSON.stringify(kube.pods.get(before.pod!)!.spec.affinity).includes("NotIn"), "no node is avoided before");
+    kube.untarUnreachable = 1;
+    kube.run(before.pod!);
+    await pass();
+    const after = (await getWorkspace(db, id))!;
+    assert.equal(after.state, "starting");
+    assert.notEqual(after.pod, before.pod);
+    assert.notEqual(after.pvc, before.pvc);
+    assert.equal(after.create_tries, 0, "no try used");
+    assert.ok(!kube.pods.has(before.pod!) && !kube.pvcs.has(before.pvc!), "the pod and volume on that node are deleted");
+    clock += 60_000;
+    await pass();
+    const terms = JSON.stringify(kube.pods.get(after.pod!)!.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution);
+    assert.ok(terms.includes("NotIn") && terms.includes("node-a"), "the new pod keeps off the node");
+    assert.equal(after.kubelet_moves, 1);
+
+    // The node is reachable again while the pod kept off it finds no other node: it is made again without that, using no try.
+    await db.run(db.k.deleteFrom("kubelet_unreachable"));
+    kube.unschedulable(after.pod!, "0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 Insufficient cpu.");
+    clock += 3 * 60_000;
+    await pass();
+    await pass();
+    const again = (await getWorkspace(db, id))!;
+    assert.notEqual(again.pod, after.pod);
+    assert.equal(again.create_tries, 1, "only the new create counts");
+    assert.ok(!kube.pods.has(after.pod!) && !JSON.stringify(kube.pods.get(again.pod!)!.spec.affinity).includes("NotIn"), "the new pod may go anywhere");
+  } finally {
+    await db.run(db.k.deleteFrom("kubelet_unreachable"));
+    kube.nodes.delete("node-b");
+    delete deps.capacity;
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "cut"));
   }
 });
 

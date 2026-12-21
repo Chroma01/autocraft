@@ -5,7 +5,8 @@
 // sandbox confined to the task directory, sends heartbeats and submits the reply. Planner, gates, GitHub writes and builds
 // stay on the server.
 //
-// One file, only `node:` imports, Node 22 or later. The dashboard serves it at /mcp/autocraft.mjs and /worker/autocraft.mjs.
+// One file, only `node:` imports, Node 22 or later. HTTPS_PROXY, HTTP_PROXY (or the lower-case names) and NO_PROXY apply to
+// every request without NODE_USE_ENV_PROXY where Node has http.setGlobalProxyFromEnv. The dashboard serves it at /mcp/autocraft.mjs and /worker/autocraft.mjs.
 // The harness runs inside bubblewrap on Linux and WSL, inside sandbox-exec on macOS.
 //
 //   autocraft login <server-url> [--label X] [--no-wait] [--answer] [--no-agent] [--runner]  makes a credential and has it approved on the dashboard
@@ -31,7 +32,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createServer } from "node:http";
+import http from "node:http";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync, closeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
@@ -773,12 +774,11 @@ export async function probeMcp(server, name, secret, timeoutMs = MCP_CHECK_MS, s
   /** @type {Response} */
   let res;
   try {
-    res = await fetch(`${server}${ROUTES.mcp}/${name}`, { method: "POST", body, signal, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" } });
+    res = await netFetch(`${server}${ROUTES.mcp}/${name}`, { method: "POST", body, signal, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" } });
   } catch (e) {
     if (timeout.aborted) return { text: `no answer within ${Math.round(timeoutMs / 1000)} s`, status: null, gone: false, final: false, waitMs: null };
     if (stop?.aborted) return { text: "the check was stopped", status: null, gone: false, final: false, waitMs: null };
-    const cause = e instanceof Error && e.cause instanceof Error ? e.cause : e;
-    return { text: `network error: ${shown(msg(cause))}`, status: null, gone: false, final: false, waitMs: null };
+    return { text: `network error: ${shown(msg(e))}`, status: null, gone: false, final: false, waitMs: null };
   }
   const answered = Date.now() - started;
   // The status is known: a body that stalls or is cut off does not change what it says.
@@ -1172,7 +1172,7 @@ export function fileToolsMessage(mounts, m) {
 function serveFileTools(mounts) {
   const token = randomBytes(24).toString("hex");
   const want = Buffer.from(`Bearer ${token}`);
-  const server = createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const auth = Buffer.from(req.headers.authorization ?? "");
     if (auth.length !== want.length || !timingSafeEqual(auth, want)) { res.writeHead(401).end(); return; }
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }).end(); return; }
@@ -2174,8 +2174,119 @@ function redact(s) {
 /** @type {Set<string>} */
 const secretsInUse = new Set();
 
-/** @param {unknown} e */
-const msg = (e) => redact(e instanceof Error ? e.message : String(e));
+/**
+ * What a network error's cause says: its message, its code when the message lacks it, an AggregateError's distinct messages
+ * (as for `localhost`, tried at each address, with an empty message of its own), and its own cause. Empty for a non-Error.
+ * @param {unknown} c @returns {string}
+ */
+function causeText(c, depth = 0) {
+  if (!(c instanceof Error) || depth > 3) return "";
+  const code = /** @type {{ code?: unknown }} */ (c).code;
+  const parts = c instanceof AggregateError && Array.isArray(c.errors) ? c.errors.map((x) => (x instanceof Error ? x.message : String(x))) : [];
+  let text = [...new Set([c.message, ...parts].filter(Boolean))].join("; ");
+  if (typeof code === "string" && code && !text.includes(code)) text = text ? `${text} (${code})` : code;
+  const inner = causeText(c.cause, depth + 1);
+  return inner && !text.includes(inner) ? (text ? `${text}: ${inner}` : inner) : text;
+}
+
+/** An error's message with its cause (`fetch failed` says nothing alone), secrets removed. @param {unknown} e */
+const msg = (e) => {
+  if (!(e instanceof Error)) return redact(String(e));
+  const c = causeText(e.cause);
+  return redact(c && !e.message.includes(c) ? `${e.message}: ${c}` : e.message);
+};
+
+/** The proxy variables Node reads, by URL scheme. @type {Record<string, string[]>} */
+const PROXY_VARS = { "http:": ["HTTP_PROXY", "http_proxy"], "https:": ["HTTPS_PROXY", "https_proxy"] };
+/** Set by useEnvProxy when a proxy variable is set but this Node cannot use it without NODE_USE_ENV_PROXY=1. */
+let proxyUnsupported = false;
+/** Set by useEnvProxy once it has installed the proxy of the environment. */
+let proxyInstalled = false;
+
+/**
+ * Sends fetch and http.request through the proxy of HTTPS_PROXY/HTTP_PROXY (or the lower-case names), with NO_PROXY, as
+ * NODE_USE_ENV_PROXY=1 would. Does nothing when no proxy variable is set or NODE_USE_ENV_PROXY is (Node then decides itself).
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function useEnvProxy(env = process.env) {
+  if (env.NODE_USE_ENV_PROXY !== undefined || !Object.values(PROXY_VARS).flat().some((k) => env[k])) return;
+  // Not a named import: Node versions without it would refuse to load the file.
+  const set = /** @type {{ setGlobalProxyFromEnv?: (env: NodeJS.ProcessEnv) => unknown }} */ (/** @type {unknown} */ (http)).setGlobalProxyFromEnv;
+  if (typeof set !== "function") { proxyUnsupported = true; return; }
+  try {
+    set(env);
+    proxyInstalled = true;
+  } catch {
+    // Never print the error or the values: a proxy URL can hold a password and Node's message may repeat it.
+    const names = Object.values(PROXY_VARS).flat().filter((k) => env[k]).join(", ");
+    process.stderr.write(`autocraft: cannot use the proxy of ${names} (not a valid http: or https: URL); requests go direct\n`);
+  }
+}
+
+/**
+ * The variable that sets the proxy a request to `url` goes through by `env`, and its value, or null. Node's rules:
+ * NO_PROXY is a comma or space separated list of `*`, hosts and domain suffixes (a leading `.` or `*.` allowed), each with
+ * an optional port.
+ * @param {string} url @param {NodeJS.ProcessEnv} env @returns {{ name: string, value: string } | null}
+ */
+function proxyVarFor(url, env) {
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  const name = (PROXY_VARS[u.protocol] ?? []).find((k) => env[k]);
+  const proxy = name && env[name];
+  if (!name || !proxy) return null;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  for (const raw of (env.NO_PROXY ?? env.no_proxy ?? "").split(/[\s,]+/)) {
+    const entry = raw.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return null;
+    const m = /^(?:\*?\.)?(\[[^\]]*\]|[^:]*)(?::(\d+))?$/.exec(entry);
+    if (!m) continue;
+    const name = m[1].replace(/^\[|\]$/g, "");
+    if (m[2] && m[2] !== port) continue;
+    if (host === name || host.endsWith(`.${name}`)) return null;
+  }
+  return { name, value: proxy };
+}
+
+/**
+ * Names the proxy a request to `url` goes through by `env`, or null: its origin (without user and password) as "the proxy
+ * <origin>", or "the proxy of <variable>" when the value is no URL with a scheme (no value is ever shown). Used only to name
+ * the proxy in error text.
+ * @param {string} url @param {NodeJS.ProcessEnv} [env] @returns {string | null}
+ */
+export function proxyFor(url, env = process.env) {
+  const p = proxyVarFor(url, env);
+  if (!p) return null;
+  let origin = "null";
+  try { origin = new URL(p.value).origin; } catch { /* named by its variable */ }
+  return origin === "null" ? `the proxy of ${p.name}` : `the proxy ${origin}`;
+}
+
+/**
+ * The global fetch, whose network error (a TypeError, "fetch failed") names the URL and the proxy it went through and keeps
+ * its cause, so `transient` and `notRun` read it as before. Timeouts and aborts are thrown unchanged.
+ * @param {string} url @param {RequestInit} [init] @returns {Promise<Response>}
+ */
+export async function netFetch(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    if (!(e instanceof TypeError)) throw e;
+    let at = url;
+    try { const u = new URL(url); at = `${u.origin}${u.pathname}`; } catch { /* as given */ }
+    let via = "";
+    if (proxyUnsupported) {
+      const p = proxyVarFor(url, process.env);
+      if (p) via = ` (${p.name} is set but this Node does not use it without NODE_USE_ENV_PROXY=1: update Node or set it)`;
+    } else if (proxyInstalled || process.env.NODE_USE_ENV_PROXY === "1") {
+      const proxy = proxyFor(url);
+      if (proxy) via = ` through ${proxy}`;
+    }
+    throw new TypeError(`cannot reach ${at}${via}: ${e.message}`, { cause: e.cause });
+  }
+}
 
 // Session stores: sessions/<callId>.json names the store directory, the harness session id and, on macOS, the slot whose
 // paths the session read; stores live in sessions/store-*.
@@ -2381,7 +2492,7 @@ export function envelope(body) {
  */
 export async function api(server, route, bearer, body, o = {}) {
   const timeout = AbortSignal.timeout(o.timeoutMs ?? 60_000);
-  const res = await fetch(`${server}${route}`, {
+  const res = await netFetch(`${server}${route}`, {
     method: body === undefined ? "GET" : "POST",
     headers: { ...(bearer !== null && { Authorization: `Bearer ${bearer}` }), ...(body !== undefined && { "Content-Type": "application/json" }) },
     ...(body !== undefined && { body: JSON.stringify(envelopeServers.has(server) ? envelope(body) : body) }),
@@ -2689,7 +2800,7 @@ async function claudeQuota(token, models) {
   const now = Date.now();
   let res;
   try {
-    res = await fetch("https://api.anthropic.com/api/oauth/usage", {
+    res = await netFetch("https://api.anthropic.com/api/oauth/usage", {
       headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json", "User-Agent": `autocraft/${HELPER_VERSION}` },
       signal: AbortSignal.timeout(15_000),
     });
@@ -3304,7 +3415,7 @@ async function tarballTree(server, secret, m, signal) {
   const route = `${ROUTES.tarball}?repo=${encodeURIComponent(m.repo)}&sha=${m.sha}`;
   return withRetry(() => cachedTree(tree, async (tmp) => {
     const timeout = AbortSignal.timeout(10 * 60_000);
-    const res = await fetch(`${server}${route}`, { headers: { Authorization: `Bearer ${secret}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    const res = await netFetch(`${server}${route}`, { headers: { Authorization: `Bearer ${secret}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (res.status === 410) throw new Gone("the lease is gone");
     if (!res.ok || !res.body) throw new HttpError(`tarball ${m.repo}`, res.status, res.ok ? "no body" : await res.text().catch(() => ""), retryAfterMs(res.headers.get("retry-after")));
     const body = /** @type {any} */ (res.body);
@@ -5036,12 +5147,12 @@ async function cmdDoctor() {
     /** @type {string | null} */
     let updated = null;
     try {
-      let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      let res = await netFetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
       let path = res.ok && !isHtml(res) ? ROUTES.helperMcp : undefined;
       // The paths downloadHelper tries, in its order.
       for (const p of [ROUTES.helper, ROUTES.legacyHelper]) {
         if (path) break;
-        res = await fetch(`${cfg.server}${p}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+        res = await netFetch(`${cfg.server}${p}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
         if (res.ok && !isHtml(res)) path = p;
       }
       check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
@@ -5362,7 +5473,7 @@ async function cmdMcp(argv) {
     try {
       // Retried until the server answers with a status that is not transient; a reply's body, once read, is not.
       const res = await withRetry(async () => {
-        const res = await fetch(url, { method: "POST", body: line, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(session && { "Mcp-Session-Id": session }), ...(version && { "MCP-Protocol-Version": version }) } });
+        const res = await netFetch(url, { method: "POST", body: line, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(session && { "Mcp-Session-Id": session }), ...(version && { "MCP-Protocol-Version": version }) } });
         if (res.status === 410) throw new Gone("the lease is gone");
         if (!res.ok && res.status !== 202) throw new HttpError(`${ROUTES.mcp}/${name}`, res.status, await res.text().catch(() => ""), retryAfterMs(res.headers.get("retry-after")));
         return res;
@@ -6032,7 +6143,7 @@ export function mcpClient(server, credential) {
   /** @param {string} method @param {unknown} [params] @param {boolean} [notify] @returns {Promise<any>} */
   async function send(method, params, notify = false) {
     const id = notify ? undefined : nextId++;
-    const res = await fetch(`${server}/mcp`, {
+    const res = await netFetch(`${server}/mcp`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${credential}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json",
@@ -6763,7 +6874,7 @@ async function downloadHelper(server) {
   let from = "";
   for (const path of [ROUTES.helperMcp, ROUTES.helper, ROUTES.legacyHelper]) {
     let r;
-    try { r = await fetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
+    try { r = await netFetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
     if (r.ok && isHtml(r)) { html = true; continue; }
     if (r.ok) { res = r; from = path; break; }
     res ??= r;
@@ -6926,4 +7037,7 @@ export async function main(argv) {
 const self = fileURLToPath(import.meta.url);
 let direct = false;
 try { direct = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(self); } catch { /* imported */ }
-if (direct) void main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+if (direct) {
+  useEnvProxy();
+  void main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+}

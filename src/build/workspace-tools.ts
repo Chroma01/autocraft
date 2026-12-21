@@ -271,8 +271,9 @@ export class WorkspaceSession {
    * `ownLimits`: the waits for the workspace to be ready and for the seed's fetch end at their own limits (READY_LIMIT_MS, the
    * fetch's deadline), not at the call's; the call's wait limit (WAIT_LIMIT, `waitUntil` unused) starts after them, for the waits
    * that are left. For a call no model waits on, such as an agent workspace's patch setup.
+   * `rowArgs`: the arguments stored on the row (JSON text) in the write that settles it, in place of what the claim left.
    */
-  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean; claimed?: ClaimedRow; wake?: string; ownLimits?: boolean } = {}): Promise<WorkspaceToolResult> {
+  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean; claimed?: ClaimedRow; wake?: string; ownLimits?: boolean; rowArgs?: string } = {}): Promise<WorkspaceToolResult> {
     await (this.loaded ??= this.load().catch((e: unknown) => {
       this.loaded = null;
       throw e;
@@ -339,7 +340,7 @@ export class WorkspaceSession {
     // Only a row still open: one the relay already answered (its deadline passed) keeps what the session was told.
     this.claimed.delete(row);
     await writeToolCall(this.db, this.workspaceId, row, ["queued", "running"],
-      { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at },
+      { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at, ...(o.rowArgs !== undefined && { args: o.rowArgs }) },
       { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }) });
     this.startedAt.delete(row);
     return result;

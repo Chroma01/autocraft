@@ -16,6 +16,7 @@ import type { Params, StepContext } from "../runner/steps.ts";
 import { BuildError } from "./envs.ts";
 import { assertFence } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
+import { kubeletMarker } from "./lost-nodes.ts";
 import { queueWorkspaceCall } from "./workspace-call.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS } from "./workspace-launch.ts";
 import { availableToolchains, repoToolchain } from "./toolchain-choice.ts";
@@ -259,7 +260,7 @@ const DIFF_SCRIPT = `git -C /work/src diff --stat "$1" && git -C /work/src ls-fi
 
 /** Logs the session's change against the base commit (tracked and new files) and returns the stat's last line, or null. */
 async function logDiffStat(ctx: StepContext, wsId: number): Promise<string | null> {
-  const cluster = inClusterApi();
+  const cluster = inClusterApi({ onKubeletUnreachable: kubeletMarker(ctx.db) });
   if (!cluster) {
     ctx.log("diff stat: this runner is not in the cluster, so it cannot reach the workspace");
     return null;

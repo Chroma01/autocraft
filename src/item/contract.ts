@@ -777,7 +777,7 @@ export type ItemRow = {
    */
   weightGiven?: boolean;
   parts: Part[];
-  /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
+  /** Set by an `ask author`; cleared by the reducer when a head move AutoCraft did not make, or the author's comment, follows it. */
   authorAsk: AuthorAsk | null;
   /** A person's pushing tasks waiting behind the live pushing task (I10), oldest first; next() check 5 starts the first. */
   requests: TaskSpec[];
@@ -1639,6 +1639,7 @@ export type WithdrawEvent = { kind: "withdraw"; by: By; said: string; from: stri
  */
 export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "opened"; itemKind: ItemKind }
+  /** `pusher` is set only when a source records who pushed; it is null for AutoCraft's own pushes and for moves the mirror saw. */
   | { kind: "head-moved"; head: string; own: boolean; pusher: string | null }
   | { kind: "checks-changed"; head: string }
   /** The activity read stored the files of the PR's head (src/data/mirror/activity.ts): facts read from them are current. */
