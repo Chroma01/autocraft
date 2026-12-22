@@ -1591,11 +1591,14 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     outsideBlockers(it, task, end.result, at);
     return;
   }
+  // What such a fix-up's report said, when the gate could not run on its change.
+  const reported = "outside" in end ? { summary: end.error, outside: end.outside } : undefined;
   // A fix-up for outside findings alone waits for no layer, deploy, image or limit, which would hold the merge: it ends, its findings
-  // are left, and no other starts at a head where this one is stuck.
+  // are left but for a blocker it confirmed, and no other starts at a head where this one is stuck.
   if (task.trigger.outsideOnly && (d.type === "infra" || d.type === "fault" || d.type === "hold")) {
     const patch = failedTry();
     it.moves.push({ id: task.id, from: LIVE, patch: { ...patch, result: { ...patch.result, stuck: true } } });
+    outsideBlockers(it, task, reported, at);
     return;
   }
   switch (d.type) {
@@ -1619,6 +1622,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "cannot":
       // Neither a work try nor an infra failure: the task ends and a person is asked.
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
+      if (task.trigger.outsideOnly) outsideBlockers(it, task, reported, at);
       // A car's CI fix asks nobody, and neither does a fix-up for outside findings alone, or a task the PR's head has moved past at the
       // infra bound: its question would end at once.
       if (task.trigger.carFix || task.trigger.outsideOnly || (d.block.rule === "infra-repeats" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) break;
@@ -1725,7 +1729,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
 }
 
 /**
- * A fix-up for outside findings alone that ended failed or with a question (`result`): each finding it confirmed as blocking the merge,
+ * A fix-up for outside findings alone that ended failed, with a question or at a gate that could not run (`result`): each finding it confirmed as blocking the merge,
  * one it fixed in the change that was not pushed too, becomes a planned blocking part that asks a person, as outsideEnds plans one. What
  * it said of the others settles nothing. Pure.
  */

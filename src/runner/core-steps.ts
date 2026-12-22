@@ -801,11 +801,12 @@ async function noteOutside(db: Db, task: Task, end: RunEnd, at: string): Promise
     }).catch(failed);
     return;
   }
-  if (task.kind !== "fix" || end.end !== "outcome" || !end.result?.outside?.length) return;
-  const head = end.outcome === "pushed" ? end.pushedHead ?? null : task.headAtStart;
-  let outcomes = end.result.outside;
-  if (end.outcome !== "pushed" && end.outcome !== "nothing-to-do") {
-    // A failed end or a question settles only the blockers the reduce planned (outsideBlockers).
+  let outcomes = end.end === "outcome" ? end.result?.outside : "outside" in end ? end.outside : undefined;
+  if (task.kind !== "fix" || !outcomes?.length) return;
+  const outcome = end.end === "outcome" ? end.outcome : null;
+  const head = end.end === "outcome" && end.outcome === "pushed" ? end.pushedHead ?? null : task.headAtStart;
+  if (outcome !== "pushed" && outcome !== "nothing-to-do") {
+    // A failed end, a question or a gate that could not run settles only the blockers the reduce planned (outsideBlockers).
     const row = await loadItemRow(db, task.item).catch((e: unknown) => { failed(e); return null; });
     outcomes = unpushedBlockers(outcomes).filter((o) => row?.parts.some((p) => p.taskId === task.id && p.outside?.id === o.id));
   }

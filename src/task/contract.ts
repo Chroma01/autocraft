@@ -697,8 +697,10 @@ export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer
  * `movedTo`: on the github end of a run whose diff read found the PR's live head moved from the task's start head
  * (HeadMovedError, headMovedEnd), that live head. The reducer cancels the task on such an end instead of retrying it at the
  * stale head, and it counts toward no infra bound (triesAt).
+ * `outside`, here and on SourceSizeEnd and PackagesMissingEnd: what the session's pushed report said of the outside findings, when
+ * the gate could not run on its change (src/item/reduce.ts outsideBlockers).
  */
-export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string; movedTo?: string };
+export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string; movedTo?: string; outside?: OutsideOutcome[] };
 /** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
 export const GIVEN_BACK = "call given back:";
 /**
@@ -759,7 +761,7 @@ export type UnreadEnd = { end: "unread"; head: string; error: string };
  * `source-size:<repo>` while that head stands and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting
  * re-checks it. `error` says all of it.
  */
-export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string; atLeast?: true; seen?: string };
+export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string; atLeast?: true; seen?: string; outside?: OutsideOutcome[] };
 /**
  * AutoCraft's clone of the repo lacks objects of the commit the run was to be seeded with (`missing`), and a repair of the clone
  * (src/build/clone-repair.ts, a fresh fetch of the commit) did not bring them (CloneIncompleteError). `head` and `on` as for
@@ -776,7 +778,7 @@ export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "p
  * reference is still `image` (src/item/next.ts queuedHold); a change of it (`envs set --toolchain-image`, event
  * `toolchain-image-changed`) ends the wait and the task runs once more. `error` says all of it.
  */
-export type PackagesMissingEnd = { end: "packages-missing"; toolchain: string; image: string; packages: string[]; more?: number; error: string };
+export type PackagesMissingEnd = { end: "packages-missing"; toolchain: string; image: string; packages: string[]; more?: number; error: string; outside?: OutsideOutcome[] };
 /**
  * The task stopped being `running` while its try ran (src/task/session.ts TaskStoppedError: most often cancelled), or the job that
  * ran a cancelled task's run is gone: no try, no layer's failure and no retry. The task is no longer live, so the reducer ignores

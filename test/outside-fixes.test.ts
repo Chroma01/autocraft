@@ -12,6 +12,7 @@ import { ask } from "../src/item/questions.ts";
 import { effectsOf, loadItemRow, openQuestion } from "../src/data/item/index.ts";
 import { bindTaskSession, endRun, insertRun, insertSession, insertTask, loadOutsideReads, moveTask, saveOutsideRead, tasksOf } from "../src/data/task/index.ts";
 import { coreWriters } from "../src/effects/writers.ts";
+import { PackagesMissingError } from "../src/task/build-check.ts";
 import { gate, type GateDeps } from "../src/task/gate.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { runTask } from "../src/task/session.ts";
@@ -121,15 +122,16 @@ test("a queued fix-up for outside findings alone is cancelled when automatic fix
 test("a blocker a fix-up for outside findings confirmed asks a person when it ends without a push; its other findings are left", async () => {
   const said = (id: string, n: number, blocking: boolean) => ({ ...finding(id, -10), text: "The save drops a page.", n, outcome: "follow-up" as const, title: `Defect ${id}`, body: "In our words.", ...(blocking && { blocking: true as const, class: "data-loss" as const }) });
   const result = { summary: "Could not make it", outside: [said("T1", 1, true), said("T2", 2, false)], outsideN: 2 };
-  const ends: [string, RunEnd][] = [
+  const ends: [string, RunEnd, number?][] = [
     ["a first failed try", { end: "outcome", outcome: "failed", why: "could not make it", result }],
     ["cannot", { end: "outcome", outcome: "failed", why: "a protected file", cannot: { rule: "protected-file", detail: "README.md is protected" }, result }],
     ["needs a decision", { end: "outcome", outcome: "needs-decision", result: { ...result, question: { text: "Which one?", kind: "decision", recommendation: [], options: [] } } } as unknown as RunEnd],
+    ["a gate that could not run, past the backoffs", { end: "infra", layer: "lint", error: "the build queue did not answer", outside: result.outside }, 4],
   ];
-  for (const [what, end] of ends) {
+  for (const [what, end, runs] of ends) {
     const w = await setup();
     await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), finding("T2", -10)], at(2));
-    await fixEnds(w, OUTSIDE, end, 5);
+    await fixEnds(w, OUTSIDE, end, 5, runs);
     await recheck(w, 20);
     assert.deepEqual((await fixes(w)).map((t) => t.state), ["done"], `${what}: no other try, which could miss the blocker`);
     const row = await loadItemRow(w.db, item);
@@ -159,14 +161,14 @@ test("a blocker a fix-up for outside findings made a follow-up asks a person aft
 });
 
 type PushAnswer = Awaited<ReturnType<GateDeps["push"]>>;
-/** A fix-up for eve's finding run whole: its session reports it fixed in `path`, a blocker, and the real gate judges the change; `push` is GitHub's answer. */
-async function fixRuns(w: World, path: string, push: PushAnswer): Promise<RunEnd> {
+/** A fix-up for eve's finding run whole: its session reports it fixed in `path`, a blocker, and the real gate judges the change; `push` is GitHub's answer, `lint` the lint build. */
+async function fixRuns(w: World, path: string, push: PushAnswer, lint: GateDeps["lint"] = async () => []): Promise<RunEnd> {
   const queued = await insertTask(w.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: OUTSIDE, requestedBy: null, headAtStart: HEAD }, at(2));
   await moveTask(w.db, queued.id, ["queued"], { state: "running", at: at(3) });
   const run = await insertRun(w.db, { taskId: queued.id, try: 1, runner: { login: OPERATOR, helper: null }, callId: null, workspaceId: null, claimedAt: at(3) });
   const seams: GateDeps = {
     tree: async () => ({ git: async () => ({ code: 0, stdout: path }), file: async () => ({ ok: true, content: "" }) }),
-    lint: async () => [], pushCheck: async () => [], push: async () => push, licences: async () => new Map(), npmLicences: async () => new Map(),
+    lint, pushCheck: async () => [], push: async () => push, licences: async () => new Map(), npmLicences: async () => new Map(),
   };
   let call = 0;
   const end = await runTask(w.db, { ...queued, state: "running" }, run, fixKind, {
@@ -191,16 +193,18 @@ async function fixRuns(w: World, path: string, push: PushAnswer): Promise<RunEnd
   return end;
 }
 
-test("a blocker a fix-up for outside findings fixed in a change the gate refused asks a person; one its push fixed asks nobody", async () => {
+test("a blocker a fix-up for outside findings fixed in a change the gate refused or could not check asks a person; one its push fixed asks nobody", async () => {
   const landed: PushAnswer = { ok: true, head: PUSHED };
-  const refused: [string, string, PushAnswer, string][] = [
+  const lacking: GateDeps["lint"] = async () => { throw new PackagesMissingError("lint", "the image lacks ffmpeg", { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] }); };
+  const refused: [string, string, PushAnswer, string, GateDeps["lint"]?][] = [
     ["a protected file, past the refusal limit", "LICENSE", landed, "protected-file"],
     ["a push GitHub denies", "src/a.rs", { ok: false, detail: "no permission", denied: true }, "cannot-push"],
+    ["a toolchain image that lacks packages", "src/a.rs", landed, "packages-missing", lacking],
   ];
-  for (const [what, path, push, rule] of refused) {
+  for (const [what, path, push, why, lint] of refused) {
     const w = await setup();
-    const end = await fixRuns(w, path, push);
-    assert.equal(end.end === "outcome" && end.outcome === "failed" && end.cannot?.rule, rule, what);
+    const end = await fixRuns(w, path, push, lint);
+    assert.equal(end.end === "outcome" ? end.outcome === "failed" && end.cannot?.rule : end.end, why, what);
     const row = await loadItemRow(w.db, item);
     assert.deepEqual(row?.parts.map((p) => [p.outside?.id, p.state, p.blocking, p.class, p.title]), [["T1", "planned", true, "data-loss", "finding by eve at src/a.rs:3"]], what);
     assert.match((await openQuestion(w.db, item))?.text ?? "", /blocking the merge/, what);
