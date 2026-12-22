@@ -278,6 +278,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     blocks,
     sessions: sessions.map((s, i) => ({ ...s, current: s.login === me.login && i === sessions.findIndex((x) => x.login === me.login) })),
     tokens: structuredClone(agentTokens),
+    bearerStillUsed: agentTokens.filter((t) => t.bearer).length,
     agentDefaults: { ...AGENT_DEFAULTS },
   });
   const entry = (login: string) => {

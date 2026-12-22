@@ -8,6 +8,7 @@ import { AUTO_RULE, type ItemKey, type Part, type Surface, type View, type ViewI
 import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
 import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
+import { outsideTitle } from "../task/contract.ts";
 import { fenceFor } from "../task/investigate.ts";
 
 export const MARKER = "<!-- autocraft:pr-status -->";
@@ -72,10 +73,49 @@ export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "
  * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where the filing files
  * it: on an item approved for merge, which files it at the merge, or when a yes merges without it, and not one it does not file (PartsShown.unfiled).
  */
-export const partLine = (p: Pick<Part, "n" | "title" | "state">, s: PartsShown): string => {
+export const partLine = (p: Pick<Part, "n" | "title" | "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, s: PartsShown): string => {
   const followUp = p.state === "listed" && !s.fix.includes(p.n) && !s.unfiled.includes(p.n) && (s.approved || s.merges);
+  if (p.outside) return `- **${p.n}** ${outsideProse(p.title)} (${outsideTag(p, followUp)})`;
   return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
 };
+
+/** The characters of a not-changed reason the status comment shows; the item page shows it whole. */
+const OUTSIDE_REASON_SHOWN = 300;
+
+/**
+ * An outside part's tag: who raised it, linked to the thread or review, and the outcome the fix-up gave it (fixed in its push, not
+ * changed with the reason, a follow-up with its issue once filed). AutoCraft answers outside findings here, never in their threads.
+ */
+function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, followUp: boolean): string {
+  const o = p.outside!;
+  const login = outsideProse(o.login);
+  const from = o.url && SAFE_URL.test(o.url) ? t("from [{login}]({url})", { login, url: o.url }) : t("from {login}", { login });
+  if (p.state === "fixed") return p.fixedAt ? t("{from}; fixed in {sha}", { from, sha: p.fixedAt.slice(0, 7) }) : t("{from}; fixed", { from });
+  if (p.state === "dropped") {
+    if (p.droppedBy) return t("{from}; dropped by {login}", { from, login: outsideProse(p.droppedBy) });
+    const why = (p.droppedWhy ?? "").replace(/\s+/g, " ").trim();
+    return t("{from}; not changed: {reason}", { from, reason: outsideProse(why.length > OUTSIDE_REASON_SHOWN ? `${why.slice(0, OUTSIDE_REASON_SHOWN - 1)}…` : why) });
+  }
+  if (p.state === "listed" && p.filedAs !== undefined) return t("{from}; follow-up {ref}", { from, ref: p.filedIn ? `${p.filedIn}#${p.filedAs}` : `#${p.filedAs}` });
+  if (followUp) return t("{from}; follow-up", { from });
+  return from;
+}
+
+/**
+ * The open outside findings no fix-up worked through before the merge (View.outsideLeft): why, then each one by who raised it and
+ * where, linked to its thread or review. None of the finding's own text is shown.
+ */
+export function outsideLeftLines(l: NonNullable<View["outsideLeft"]>): string {
+  const head = l.why === "fixes-off" ? t("Open findings of other reviewers that no fix-up worked through (automatic fixes are off for this repository):")
+    : t("Open findings of other reviewers that no fix-up worked through (their fix-ups for this approval are used up):");
+  return [head, ...l.findings.map((f) => {
+    const where = outsideProse(outsideTitle(f));
+    return `- ${f.url && SAFE_URL.test(f.url) ? `[${where}](${f.url})` : where}`;
+  })].join("\n");
+}
+
+/** A link an outside finding's own address may take in the comment: a plain https address. */
+const SAFE_URL = /^https:\/\/[^\s<>()[\]`]+$/;
 
 /** A plan of more lines than this is folded under its heading. */
 export const PLAN_OPEN_LINES = 8;
@@ -118,6 +158,15 @@ function verdictText(v: ViewInvestigation["investigation"]["verdict"]): string {
  */
 export const INVESTIGATION_PROSE_MAX = 1500;
 export const INVESTIGATION_PROSE_TOTAL = 10_000;
+
+/**
+ * Text that came from another reviewer, or a model's words about it, in the comment: prose, with no link either. Brackets and
+ * backticks are escaped, so no Markdown link or code span forms, and a web or email address is shown as code (a backtick in a web
+ * address as %60, which names the same address), so GitHub does not link it.
+ */
+const outsideProse = (s: string): string => prose(s)
+  .replace(/((?<![A-Za-z0-9])(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S*)|([\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)|[[\]`]/gi,
+    (m: string, url: string | undefined, mail: string | undefined) => (url ? `\`${url.replace(/`/g, "%60")}\`` : mail ? `\`${mail}\`` : `\\${m}`));
 
 /** Model prose in the comment: one line, no mentions or HTML, and no item reference (`#12`), which would link and notify that item. */
 const prose = (s: string): string => plain(s.replace(/\s+/g, " ").trim()).replace(/(?<![A-Za-z0-9&/])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
@@ -255,6 +304,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
     const s = partsShown(v, { login: o.login });
     out.push([t("Parts:"), ...v.parts.map((p) => partLine(p, s))].join("\n"));
   }
+  if (v.outsideLeft) out.push(outsideLeftLines(v.outsideLeft));
   if (v.breaks?.length) out.push(breaksLine(v.breaks));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {

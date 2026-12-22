@@ -4,7 +4,8 @@
 // noisy bot nor a long thread can push out a maintainer's instruction. All text here is written by others and is untrusted.
 import { isBotCommand, isBotLogin } from "../../github/bots.ts";
 import { cleanBody } from "../../github/counted.ts";
-import type { DiscussionEntry } from "../contract.ts";
+import type { DiscussionEntry, OutsideFinding } from "../contract.ts";
+import type { OutsideAccess } from "./outside-access.ts";
 
 /** Characters kept of an entry by anyone but a maintainer, and of a thread's reply. */
 export const ENTRY_CHARS = 2000;
@@ -24,20 +25,37 @@ export const DISCUSSION_QUERY = `query($owner: String!, $name: String!, $number:
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       author { login }
+      headRefOid
       comments(last: 100) { nodes { author { login __typename } authorAssociation createdAt body } }
-      reviews(last: 100) { nodes { author { login __typename } authorAssociation createdAt body state } }
-      reviewThreads(last: 100) { nodes { isResolved isOutdated path line originalLine
-        head: comments(first: 1) { nodes { id author { login __typename } authorAssociation createdAt body } }
+      reviews(last: 100) { nodes { id url author { login __typename } authorAssociation createdAt body state } }
+      reviewThreads(last: 100) { nodes { id isResolved isOutdated path line originalLine
+        head: comments(first: 1) { nodes { id url author { login __typename } authorAssociation createdAt body } }
         tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation createdAt body } } } }
     }
   }
 }`;
 
-type Author = { login?: string; __typename?: string } | null;
-type Node = { id?: string; author?: Author; authorAssociation?: string; createdAt?: string; body?: string; state?: string };
-type ThreadNode = { isResolved?: boolean; isOutdated?: boolean; path?: string; line?: number | null; originalLine?: number | null; head?: { nodes?: Node[] }; tail?: { nodes?: Node[] } };
+/**
+ * The part of DISCUSSION_QUERY outside findings come from (outsideFindings), with the PR's head: the merge's live read of them
+ * (src/task/outside.ts readOutside).
+ */
+export const OUTSIDE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      reviews(last: 100) { nodes { id url author { login __typename } authorAssociation createdAt body state } }
+      reviewThreads(last: 100) { nodes { id isResolved isOutdated path line originalLine
+        head: comments(first: 1) { nodes { id url author { login __typename } authorAssociation createdAt body } }
+        tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation createdAt body } } } }
+    }
+  }
+}`;
+
+export type Author = { login?: string; __typename?: string } | null;
+type Node = { id?: string; url?: string; author?: Author; authorAssociation?: string; createdAt?: string; body?: string; state?: string };
+type ThreadNode = { id?: string; isResolved?: boolean; isOutdated?: boolean; path?: string; line?: number | null; originalLine?: number | null; head?: { nodes?: Node[] }; tail?: { nodes?: Node[] } };
 /** The pull request as DISCUSSION_QUERY returns it. */
-export type LivePr = { author?: Author; comments?: { nodes?: Node[] }; reviews?: { nodes?: Node[] }; reviewThreads?: { nodes?: ThreadNode[] } };
+export type LivePr = { author?: Author; headRefOid?: string; comments?: { nodes?: Node[] }; reviews?: { nodes?: Node[] }; reviewThreads?: { nodes?: ThreadNode[] } };
 
 /** A comment or review as the mirror holds it. */
 export type MirrorComment = { author: string | null; association: string | null; at: string | null; body: string | null; kind: string | null; state: string | null };
@@ -103,6 +121,91 @@ export function liveEntries(pr: LivePr, w: Writers): DiscussionEntry[] {
       ...head, kind: "thread", path: t.path ?? "", line: t.line ?? t.originalLine ?? null, ...(t.isOutdated && { outdated: true }),
       ...(tail.length && { replies: tail.map(({ author, body }) => ({ author, body })) }), ...(maintainer && { maintainer }),
     });
+  }
+  return out;
+}
+
+/** The most outside findings a fix-up lists at once, and the characters of all their texts; the rest wait for the next fix-up. */
+export const OUTSIDE_MAX = 30;
+export const OUTSIDE_TOTAL = OTHERS_TOTAL;
+
+/**
+ * The outside findings of a pull request read with DISCUSSION_QUERY or OUTSIDE_QUERY (src/task/outside.ts) that are not settled,
+ * oldest first, cut to OUTSIDE_MAX and OUTSIDE_TOTAL. `settled(id, at)`: the finding was given an outcome since its newest comment
+ * (or is being made), so it is not listed again.
+ */
+export function outsideFindings(pr: LivePr, own: (login: string | null) => boolean, access: OutsideAccess, settled: (id: string, at: string) => boolean): OutsideFinding[] {
+  const out: OutsideFinding[] = [];
+  let used = 0;
+  for (const f of openFindings(pr, own, access).filter((x) => !settled(x.id, x.at)).sort((a, b) => a.at.localeCompare(b.at))) {
+    if (out.length >= OUTSIDE_MAX || used + f.text.length > OUTSIDE_TOTAL) break;
+    used += f.text.length;
+    out.push(f);
+  }
+  return out;
+}
+
+/**
+ * Every open outside finding of a pull request: every unresolved review thread whose code is current and every submitted review
+ * body with text that was neither dismissed nor an approval, by an author who may raise one (`access`, src/task/review/outside-access.ts).
+ * A thread AutoCraft's own comment opened is its own finding's discussion, not an outside one. `at`: its newest comment that counts;
+ * a reply by anyone else is left out of the text and moves nothing. Each text cut to ENTRY_CHARS (a reply to half that). All text
+ * here is untrusted.
+ */
+export function openFindings(pr: LivePr, own: (login: string | null) => boolean, access: OutsideAccess): OutsideFinding[] {
+  const found: OutsideFinding[] = [];
+  for (const { node: r, text } of openReviews(pr, own)) {
+    const by = access(r.author);
+    if (by) found.push({ id: r.id!, kind: "review", ...by, url: r.url ?? null, at: r.createdAt!, text: clip(text, ENTRY_CHARS) });
+  }
+  for (const { node: t, first, text: said, replies: all } of openThreads(pr, own)) {
+    const by = access(first.author);
+    if (!by) continue;
+    const replies = all.flatMap((r) => { const from = access(r.author); return from ? [{ ...r, from: from.login }] : []; });
+    const at = [first.createdAt!, ...replies.map((r) => r.createdAt ?? "")].sort().at(-1)!;
+    const text = [clip(said, ENTRY_CHARS), ...replies.map((r) => `reply by ${r.from}: ${clip(cleanBody(r.body), ENTRY_CHARS / 2)}`)].join("\n");
+    const line = t.line ?? t.originalLine ?? null;
+    found.push({ id: t.id!, kind: "thread", ...by, url: first.url ?? null, at, ...(t.path && { file: t.path }), ...(t.path && line && { line }), text });
+  }
+  return found;
+}
+
+/** The authors whose access openFindings asks for: of every open review and thread, and of the threads' replies. */
+export const outsideAuthors = (pr: LivePr, own: (login: string | null) => boolean): Author[] => [
+  ...openReviews(pr, own).map((r) => r.node.author ?? null),
+  ...openThreads(pr, own).flatMap((t) => [t.first.author ?? null, ...t.replies.map((r) => r.author ?? null)]),
+];
+
+/** The submitted reviews with text that still stand, by anyone but AutoCraft. */
+function openReviews(pr: LivePr, own: (login: string | null) => boolean): { node: Node; text: string }[] {
+  const out: { node: Node; text: string }[] = [];
+  const by = (n: Node): string | null => n.author?.login ?? null;
+  // A reviewer's earlier review no longer stands once their latest one is an approval.
+  const latest = new Map<string, { at: string; state: string | undefined }>();
+  for (const r of pr.reviews?.nodes ?? []) {
+    const login = by(r);
+    if (!login || !r.createdAt || r.state === "PENDING") continue;
+    const seen = latest.get(login);
+    if (!seen || r.createdAt >= seen.at) latest.set(login, { at: r.createdAt, state: r.state });
+  }
+  for (const r of pr.reviews?.nodes ?? []) {
+    const login = by(r), body = cleanBody(r.body);
+    if (!r.id || !login || own(login) || !body || isBotCommand(body) || !r.createdAt || r.state === "DISMISSED" || r.state === "PENDING" || r.state === "APPROVED") continue;
+    const last = latest.get(login);
+    if (last && last.state === "APPROVED" && last.at > r.createdAt) continue;
+    out.push({ node: r, text: body });
+  }
+  return out;
+}
+
+/** The unresolved review threads on current code that someone but AutoCraft opened, with the replies by anyone but AutoCraft. */
+function openThreads(pr: LivePr, own: (login: string | null) => boolean): { node: ThreadNode; first: Node; text: string; replies: Node[] }[] {
+  const out: { node: ThreadNode; first: Node; text: string; replies: Node[] }[] = [];
+  for (const t of pr.reviewThreads?.nodes ?? []) {
+    const first = t.head?.nodes?.[0];
+    const login = first?.author?.login, body = cleanBody(first?.body);
+    if (!t.id || t.isResolved || t.isOutdated || !first || !login || own(login) || !body || !first.createdAt) continue;
+    out.push({ node: t, first, text: body, replies: (t.tail?.nodes ?? []).filter((r) => r.id !== first.id && !own(r.author?.login ?? null) && cleanBody(r.body)) });
   }
   return out;
 }

@@ -27,7 +27,7 @@ import { pathsIn, PROOF_DIFF_CAP, PROOF_FILES_MAX, takeoverProofValue, takeoverR
 import { exec, Git, type Exec } from "../src/github/git.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { CancelledError, StoppedError } from "../src/agents/call.ts";
-import { bindTaskSession, insertSession, insertTask, moveTask } from "../src/data/task/index.ts";
+import { bindTaskSession, insertSession, insertTask, moveTask, sessionsOf } from "../src/data/task/index.ts";
 import { readReviewTexts, type ReviewText } from "../src/merge/changes-requested.ts";
 import type { WriteCheck } from "../src/remote/permission.ts";
 import { testDatabase } from "./test-db.ts";
@@ -627,5 +627,19 @@ test("a takeover starts its own session instead of going on in the item's earlie
   await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
   assert.deepEqual(resumed, [null]);
   assert.ok(!/licence|oscar/.test(w.turns.join("\n")), w.turns[0]);
+  await db.close();
+});
+
+test("a takeover whose call is from before prompts were gated starts over, and the session it starts then is gated", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const db = await (await testDatabase()).open({ app: true });
+  await ensureItemRow(db, item, "pr", AT);
+  const old = await insertSession(db, { item, form: "push", workspaceId: "w-old", head: HEAD, lastCallId: "77", startedAt: new Date().toISOString() });
+  await db.prepare("UPDATE item_sessions SET gated_call_id = NULL").run();
+  const w = world();
+  const end = await takeoverRun(db, task({ sessionId: old.id }), { ...run, callId: "77", workspaceId: "w-old" }, doKind, { session: w.session, gate: gateDeps }, w.d);
+  assert.deepEqual([end.end, w.turns.length], ["infra", 0]);
+  assert.equal((await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d)).end, "outcome");
+  assert.deepEqual((await sessionsOf(db, item)).filter((s) => s.state === "live").map((s) => [s.id !== old.id, s.gated]), [[true, true]]);
   await db.close();
 });

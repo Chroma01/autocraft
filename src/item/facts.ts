@@ -8,9 +8,9 @@ import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
+  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
-import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import { isSourceSizeRefusal } from "../build/source-limit.ts";
 import { parsePackagesMissing } from "../build/pods.ts";
 import { APPROVER_READ_WINDOW_MS, REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
@@ -18,7 +18,8 @@ import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
-import { liveTasksMany, loadEnvsAndSlotUse, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type TriesRows } from "../data/task/index.ts";
+import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
+import { freshOutside, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -615,13 +616,13 @@ function pusherOf(tasks: readonly Task[], e: OwnEdge): Task | undefined {
 }
 
 /**
- * AutoCraft's own fix-up that a fix-check reads before the merge (the issue's change to the 11-26 rule): a fix of parts started
- * after the item's approval. Its push keeps an earlier review's cover only once a fix-check of it ended with a reading.
+ * AutoCraft's own fix-up that a fix-check reads before the merge (the issue's change to the 11-26 rule): a fix of parts, or of
+ * outside findings alone (TaskTrigger.outsideOnly), started after the item's approval. Its push keeps an earlier review's cover only once a fix-check of it ended with a reading.
  * So does a push `do` that answered a review's recommendation in its place (answerDo), on goal review as on goal merge: its check
  * marks the parts it made fixed, so the next question asks from them instead of the review's words.
  */
 const owesCheck = (row: ItemRow, t: Task): boolean =>
-  (t.kind === "fix" && !!t.trigger.parts?.length && row.approved !== null && Date.parse(t.createdAt) >= Date.parse(row.approved.at)) || answerDo(row, t);
+  (t.kind === "fix" && (!!t.trigger.parts?.length || t.trigger.outsideOnly === true) && row.approved !== null && Date.parse(t.createdAt) >= Date.parse(row.approved.at)) || answerDo(row, t);
 
 /** A push `do` that answered a recommendation of a review since the goal started (TaskTrigger.questionId and its parts). */
 const answerDo = (row: ItemRow, t: Task): boolean =>
@@ -666,7 +667,10 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
  * it, which only a branch gone back leaves behind once the accepted head has moved on from there), and no full or final review that read code
  * was created after it (such a review judged the whole head since, so the `do`'s parts are judged there; a delta review reads only
  * the commits after the `do`, so it does not). `doHead` is its push.
- * A fix-up that pushed nothing but claimed parts a check had found not made (`claimed`) owes a check of those parts at the head.
+ * A fix-up that pushed nothing but claimed parts a check had found not made (`claimed`) owes a check of those parts at the head, and
+ * so does one that settled outside findings (src/item/reduce.ts outsideEnds); a fix-up's check also checks the outside parts it settled.
+ * Whatever the approval, a fix that settled outside parts as not changed or as follow-ups owes a check of those parts (`unfixed`), on
+ * goal review as on goal merge: a wrong reason would otherwise go unread. A part a person dropped since is final and not checked.
  */
 function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
   const checked = fixesChecked(tasks);
@@ -675,17 +679,29 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
     ? !(row.acceptedHead !== null && row.acceptedHead !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, row.acceptedHead, t.pushedHead))
       && !tasks.some((r) => r.id > t.id && r.scope === "delta" && readCode(r) && !!r.trigger.from && r.trigger.from !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, r.trigger.from, t.pushedHead))
       && !tasks.some((r) => r.id > t.id && readCode(r) && (r.scope === "full" || r.scope === "final"))
-    : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
+    : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && (!!t.trigger.parts?.includes(p.n) || (p.outside !== undefined && p.taskId === t.id)));
   // A fix that found made at its head, with no push, parts an earlier check had found not made: those parts are fixed at that head
   // on its claim (src/item/reduce.ts), and the claim is checked like a push.
   const claimed = (t: Task): number[] => (t.kind === "fix" && t.outcome === "nothing-to-do" && t.headAtStart !== null
     ? row.parts.filter((p) => p.state === "fixed" && p.fixedAt === t.headAtStart && (p.checkFailed ?? 0) > 0 && !!t.trigger.parts?.includes(p.n)).map((p) => p.n)
     : []);
-  const due = tasks.filter((t) => owesCheck(row, t) && !checked.has(t.id) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0))
-    .sort((a, b) => a.id - b.id)[0];
+  // The outside parts a fix settled (src/item/reduce.ts outsideEnds) are checked with its parts: one it fixed like a part, one it
+  // did not change or made a follow-up by its reason. One planned again since is no longer the fix's to answer for, and one a
+  // person dropped is final.
+  const outside = (t: Task): number[] => (t.kind === "fix"
+    ? row.parts.filter((p) => p.outside !== undefined && p.taskId === t.id && p.state !== "planned" && p.droppedBy === undefined).map((p) => p.n)
+    : []);
+  const unfixed = (t: Task): number[] => (t.kind === "fix" && (t.outcome === "pushed" || t.outcome === "nothing-to-do")
+    ? row.parts.filter((p) => p.outside !== undefined && p.taskId === t.id && (p.state === "listed" || (p.state === "dropped" && p.droppedBy === undefined))).map((p) => p.n)
+    : []);
+  const owed = (t: Task): boolean => owesCheck(row, t) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0 || (t.outcome === "nothing-to-do" && outside(t).length > 0));
+  const due = tasks.filter((t) => !checked.has(t.id) && (owed(t) || unfixed(t).length > 0)).sort((a, b) => a.id - b.id)[0];
   if (!due) return undefined;
-  if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: claimed(due) };
-  return { fixTask: due.id, parts: [...(due.trigger.parts ?? [])], ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
+  // The check of a fix-up that changed no file for outside findings plans none of them again (src/item/reduce.ts fixCheckEnds).
+  const last = due.kind === "fix" && due.trigger.outsideLast ? { outsideLast: true as const } : {};
+  if (!owed(due)) return { fixTask: due.id, parts: unfixed(due), ...last };
+  if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: [...claimed(due), ...outside(due)], ...last };
+  return { fixTask: due.id, parts: [...(due.trigger.parts ?? []), ...outside(due)], ...last, ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
 }
 
 /**
@@ -737,6 +753,23 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
     ...changeTypeOf(reviews, final),
   };
+}
+
+/**
+ * ReviewFacts.outside at `head` for a PR approved for merge (`approved`): from its stored outside reading (`read`, any head), its
+ * parts, tasks (an update or conflict-merge task of AutoCraft's that pushed the head) and effects (an outside-read sent at the
+ * head). `fixesOff`: a switch pauses its outside fix-ups (outsideFixesPaused).
+ */
+export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">, approved: Pick<By, "at">, head: string, tasks: readonly Task[], effects: readonly EffectRow[], fixesOff: boolean): NonNullable<ReviewFacts["outside"]> {
+  const r = read?.head === head && read.open ? read.open : null;
+  const counts = outsideCounts(tasks, approved.at);
+  const fresh = r ? freshOutside(r, row.parts) : [];
+  // The findings a live outside-only fix-up works on are fresh until its run ends: its slot is not yet used up.
+  const live = tasks.some((t) => t.kind === "fix" && t.trigger.outsideOnly === true && t.createdAt >= approved.at && (t.state === "queued" || t.state === "running"));
+  const left = fresh.length ? outsideLeft(live && !fixesOff ? { sessions: 0 } : counts, fixesOff) : undefined;
+  const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head && e.effect.key?.startsWith(OUTSIDE_READ_PREFIX) === true);
+  const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
+  return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }
 
 /** ReviewFacts.changeType from the reviews since the start (newest first) and those that cover the head. */
@@ -2066,7 +2099,9 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, round] = await db.together(() => Promise.all([
+  // The outside readings of the PRs approved for merge (ReviewFacts.outside).
+  const outsideKeys = prKeys.filter((k) => rowOf(k).goal === "merge" && rowOf(k).approved !== null);
+  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, outsideReads, round] = await db.together(() => Promise.all([
     one ? pick(one.prs, prKeys) : loadPrMirror(db, prKeys), one ? pick(one.cards, issueKeys) : loadItems(db, issueKeys, "card"), one ? pick(one.impls, implKeys) : loadItems(db, implKeys, "ref"),
     asks ? Promise.resolve(null) : loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
     one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
@@ -2086,6 +2121,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     one ? pick(one.gates, prKeys) : loadGates(db, prKeys),
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     !issueKeys.length ? Promise.resolve(new Map<string, Settled>()) : one ? pick(one.settled, issueKeys) : classifyRun(db).then((run) => loadSettled(db, issueKeys, run)),
+    one ? pick(one.outsideReads, outsideKeys) : outsideKeys.length ? loadOutsideReads(db, outsideKeys) : Promise.resolve(new Map<string, OutsideRead>()),
     asks && roundAsks(asks) ? loadFactsRound(db, asks) : Promise.resolve(null),
   ]));
   const upstreams = upstreams0 ?? pick(round?.cards ?? new Map(), upKeys);
@@ -2172,7 +2208,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   return {
     now, nowMs, present, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf,
     prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects,
-    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled,
+    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads,
     redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, triesRows, pool, landings, identity, selfLogins,
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
     /** With `oneQuery`: the rows the rounds read, which answer the conditional reads (not compared by the shadow check). */
@@ -2365,7 +2401,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   const {
     now, nowMs, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf, prs, issues, impls, upstreams,
     checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles,
-    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
+    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
     landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, batchChecks,
   } = g;
   const out = new Map<string, Facts>();
@@ -2671,7 +2707,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
-      review: reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)),
+      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix })) }) },
       merge,
     };
     return facts;

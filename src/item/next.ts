@@ -6,7 +6,7 @@ import {
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, OUTSIDE_READ_PREFIX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import { unreadText } from "../task/retry.ts";
@@ -385,12 +385,13 @@ export function nextPr(f: PrFacts): Next {
   // 10a. AutoCraft's own fix-up since the approval is checked before anything counts on it: a narrow review of its own diff and the
   // parts it targeted. Until it ends, an earlier review's cover does not reach past the fix-up (check 11, the pre-merge review). So is
   // a `do` that answered the review's recommendation, on goal review too, before check 10 asks: its check marks the parts it made
-  // fixed, so the question asks from their state instead of the review's words.
+  // fixed, so the question asks from their state instead of the review's words. So are the outside parts any fix-up did not change
+  // or made follow-ups, whatever the approval (src/item/facts.ts fixCheckOf).
   const fixCheck = goal === "merge" || goal === "review" ? f.review.fixCheck : undefined;
   if (fixCheck) {
-    const { fixTask, parts, doHead } = fixCheck;
+    const { fixTask, parts, doHead, outsideLast } = fixCheck;
     const what = doHead ? `AutoCraft's change for the answer to the review (task ${fixTask})` : `AutoCraft's fix-up (task ${fixTask})`;
-    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
+    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }), ...(outsideLast && { outsideLast }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
   }
   // A classed blocker a person asked to merge as is or to drop is checked afresh at the head before anything else is decided about it
   // (Part.verify): a final review that names it (TaskTrigger.verify) confirms it or drops it (src/item/reduce.ts verifyEnds).
@@ -413,7 +414,9 @@ export function nextPr(f: PrFacts): Next {
   // 12. The automatic rule's PR in a repo whose Fix switch is off gets no fix of AutoCraft's own: its findings stay suggestions, and
   // the maintainers decide (fixesOffAsk) instead of the fix waiting on the switch.
   if (planned.length && ruleFixesOff(f)) return { type: "ask", ask: fixesOffAsk(f, planned), why: `Automatic fixes are off for ${f.item.repo}: parts ${planned.join(", ")} are not fixed by AutoCraft on its own` };
-  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
+  // A fix-up after OUTSIDE_ROUNDS_MAX rounds for outside findings since the approval changes no file for them (ReviewFacts.outside).
+  const outsideLast = goal === "merge" && f.review.outside?.capped ? { outsideLast: true as const } : {};
+  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned, ...outsideLast }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // A person's approval merges no known regression a person has not answered (Part.stop, Part.accepted): the planned fixes above
   // go first, and the merge waits for the answer.
   const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts) : [];
@@ -424,6 +427,11 @@ export function nextPr(f: PrFacts): Next {
   if (confirmed.length) return { type: "ask", ask: verifyAsk(f, confirmed), why: `A fresh check confirmed ${blockerList(confirmed)}; the merge waits for a person's written reason` };
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
+  // Other reviewers' open findings at the head (src/task/outside.ts) start a fix-up before the merge, even when AutoCraft's own
+  // review planned nothing. Nothing waits for them to be read (outsideReadEffect). While automatic fixes are off for the repo, or
+  // once the approval's fix-ups for them are used up (`left`), the merge goes on and the status comment names them.
+  const fresh = f.review.outside && !f.review.outside.left ? f.review.outside.fresh.length : 0;
+  if (fresh) return reviewHold(f) ?? start(f, "fix", null, { parts: [], outsideOnly: true, ...outsideLast }, `${fresh} open outside review finding${fresh > 1 ? "s" : ""} at the head wait${fresh > 1 ? "" : "s"} for a fix-up`);
   // The automatic rule merges only a change its review read in full; a person's approval merges whatever the review left
   // unread, which is filed as a follow-up. A later review that reads every file ends it.
   const uncovered = f.row.approved?.login === AUTO_RULE ? f.review.uncovered : undefined;
@@ -2188,6 +2196,19 @@ function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next
     ? `CI never started at ${at}: ${reason}. Start it on GitHub (enable or fix the workflow, or push a commit its filters run on), then reply yes to restart its workflow runs once more; a check that reports or a new head ends this.`
     : `CI never started at ${at}: ${reason}. AutoCraft has no run left to restart there. A check from a run started on GitHub (${noRun ? "" : "rerun it, or "}enable or fix the workflow) or a new head (push a commit its filters run on) ends this.`;
   return { type: "ask", ask: cannotAsk(f, "ci-silent", text, [], reason), why: `CI never started at ${at}: ${reason}` };
+}
+
+/**
+ * One read of an approved PR's open outside findings at each new head (src/task/outside.ts): the outside-read effect reads them live
+ * and stores the reading, which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge.
+ * Sent beside whatever next() decides; nothing waits on it. Null once a reading is stored at the head, a failed one too, and at a
+ * head AutoCraft's own update or conflict-merge task pushed (ReviewFacts.outside.updated): the fix-up's listing and the landing
+ * read again. Pure.
+ */
+export function outsideReadEffect(f: Facts): Effect | null {
+  if (f.kind !== "pr" || !f.review?.outside || f.review.outside.read || f.review.outside.updated || f.row.state === "merged" || f.row.state === "closed") return null;
+  const head = f.github.head;
+  return { item: f.item, as: null, key: `${OUTSIDE_READ_PREFIX}${itemId(f.item)}:${head}`, kind: "outside-read", head };
 }
 
 /**

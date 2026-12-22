@@ -16,14 +16,19 @@ import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
 import { loadPermissions, permKey } from "../../data/access/index.ts";
-import { loadItemRows } from "../../data/item/index.ts";
+import { loadItemRow, loadItemRows } from "../../data/item/index.ts";
 import { clearApproverFailures, markApproverFailure } from "../../data/mirror/index.ts";
-import { runsAs } from "../../item/contract.ts";
+import { automatic, runsAs, type ItemRow } from "../../item/contract.ts";
 import { freshWrite } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
 import { APPROVER_READ_FAILURES, liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
+import { isRateLimited } from "../../github/unsent.ts";
+import { tasksOf } from "../../data/task/index.ts";
+import { loadTrackedRepos, readConfig, repoGates, SETTINGS } from "../../data/control/index.ts";
+import { emit } from "../../item/events.ts";
+import { freshOutside, outsideCounts, outsideFixesPaused, outsideLeft, readOutside } from "../../task/outside.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
@@ -346,10 +351,12 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     const topCar = landing[landing.length - 1]!;
     // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the PR's car for
     // the next pass and lands the highest green car below it (when `green` is given), until it failed REVIEW_READ_FAILURES times in a
-    // row; then that PR leaves, so the rest lands. A PR that leaves
-    // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends. Not under a car held for
-    // its triage (keptForTriage): the PR stays in its car and nothing lands until the triage ends.
-    // The approver's write access is read here too, by the same rule: the landing is pushed as the app, so GitHub checks nobody's.
+    // row; then that PR leaves, so the rest lands. So do other reviewers' new open findings that would start a fix-up, read live
+    // beside it (src/task/outside.ts): the planner starts it. A failed read of them leaves the car the same way, and after
+    // REVIEW_READ_FAILURES failed at the head the PR lands without them; it never leaves for them. The approver's write access is read
+    // last, since the landing is pushed as the app and GitHub checks nobody's. A PR that leaves does so as an ejected one does: the
+    // cars from its own are rebuilt without it, and a car of one ends. Not under a car held for its triage (keptForTriage): the PR
+    // stays in its car and nothing lands until the triage ends.
     const blocks = await landBlocks(ctx, members);
     if (blocks.unread.size || blocks.out.size) {
       const out = [...blocks.out];
@@ -495,16 +502,37 @@ async function landBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<
 
 /**
  * Each member's live review read (src/merge/changes-requested.ts liveGateChecked), with the reviewer's own later instructions on
- * the item from the queue. A member leaves when a writer's review holds it, or its reads failed REVIEW_READ_FAILURES times in a row.
+ * the item from the queue, then its live read of other reviewers' open findings (src/task/outside.ts readOutside), stored as its
+ * outside reading and told to the item (ItemEvent `outside-read`), so the findings it lands with are named. `b.out`: the members that
+ * leave and why: a writer's review holds them, their review reads failed REVIEW_READ_FAILURES times in a row, or a finding is fresh
+ * (freshOutside) and would start a fix-up (outsideLeft: no switch pauses its fix-ups, outsideFixesPaused, and the approval's outside
+ * fix-ups are not used up). `b.unread`: members whose read failed fewer times, or found the PR at another head, and what was not read;
+ * their cars wait for the next pass. A member whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them.
  */
 async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[], b: LandBlocks): Promise<void> {
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
+  const at = ctx.now.toISOString();
+  let paused: ((row: ItemRow) => Promise<boolean>) | undefined;
   for (const m of members) {
-    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at: ctx.now.toISOString() });
+    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at });
     if ("failures" in r) {
       if (r.failures >= REVIEW_READ_FAILURES) b.out.set(m.number, `its reviews could not be read from GitHub ${r.failures} times in a row`);
       else b.unread.set(m.number, "its reviews could not be read");
-    } else if (r.blocked) b.out.set(m.number, r.blocked);
+      continue;
+    }
+    if (r.blocked) { b.out.set(m.number, r.blocked); continue; }
+    const item = { repo: ctx.repo, number: m.number };
+    const o = await readOutside(ctx.db, ctx.deps.querier, item, m.head, at, isRateLimited);
+    if (!o.ok) {
+      if (o.moved || o.failures < REVIEW_READ_FAILURES) b.unread.set(m.number, "its outside review findings could not be read");
+      else ctx.log(`  ${ctx.repo}#${m.number}: its outside review findings could not be read ${o.failures} times in a row (${o.error}); it lands without them`);
+      continue;
+    }
+    await emit(ctx.db, { item, at, kind: "outside-read", head: m.head, readAt: at }).catch((e: unknown) => ctx.log(`  ${ctx.repo}#${m.number}: its outside reading was not told to the item: ${e instanceof Error ? e.message : String(e)}`));
+    const row = await loadItemRow(ctx.db, item);
+    if (!row?.approved || !freshOutside(o.open, row.parts).length) continue;
+    paused ??= await switchesOf(ctx);
+    if (!outsideLeft(outsideCounts(await tasksOf(ctx.db, item), row.approved.at), await paused(row))) b.out.set(m.number, "new outside review findings wait for a fix-up");
   }
 }
 
@@ -540,6 +568,14 @@ async function approverBlocks(ctx: PassCtx, members: readonly CarMember[], b: La
     if (failures >= APPROVER_READ_FAILURES) b.out.set(m.number, `the write access of its approver ${login} could not be read ${failures} times in a row`);
     else b.unread.set(m.number, `the write access of its approver ${login} could not be read`);
   }
+}
+
+/** Whether a switch pauses the outside fix-ups of an item of the pass's repo (outsideFixesPaused), from the switches read once. */
+async function switchesOf(ctx: PassCtx): Promise<(row: ItemRow) => Promise<boolean>> {
+  const [tracked, cfg] = await Promise.all([loadTrackedRepos(ctx.db, [ctx.repo]), readConfig(ctx.db, [SETTINGS.pipelineEnabled.name])]);
+  const repo = tracked.get(ctx.repo);
+  const o = { enabled: repo?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(repo).fix };
+  return async (row) => outsideFixesPaused({ ...o, automatic: automatic(row) });
 }
 
 /**

@@ -34,7 +34,7 @@ export function AccessView({ user }: ViewProps) {
           {data.blocks.length > 0 && <Blocked blocks={data.blocks} />}
           <AgentLimits entries={data.entries} defaults={data.agentDefaults} me={user.login} />
           <Sessions sessions={data.sessions} />
-          <AgentTokens tokens={data.tokens} />
+          <AgentTokens tokens={data.tokens} bearerStillUsed={data.bearerStillUsed} serviceTokens={!!data.serviceTokens} />
         </>
       )}
     </Page>
@@ -408,7 +408,7 @@ function Sessions({ sessions }: { sessions: SessionInfo[] }) {
 }
 
 
-function AgentTokens({ tokens }: { tokens: AccessToken[] }) {
+function AgentTokens({ tokens, bearerStillUsed, serviceTokens }: { tokens: AccessToken[]; bearerStillUsed?: number; serviceTokens: boolean }) {
   useNow();
   const api = useApi();
   const write = useWrite();
@@ -418,6 +418,11 @@ function AgentTokens({ tokens }: { tokens: AccessToken[] }) {
   return (
     <Block className="mt-4" flush title={<span className="flex items-center gap-2">Agent tokens <Count n={tokens.length} /></span>} aside="Revoking a session also revokes that login's tokens">
       <ErrorLine error={write.error} className="px-4 pt-3" />
+      {serviceTokens && !!bearerStillUsed && (
+        <p className="border-b border-line px-3 py-2 text-sm text-ink/75">
+          {bearerStillUsed === 1 ? "1 old bearer token was" : `${bearerStillUsed} old bearer tokens were`} used in the last 7 days. Task Runners move to service tokens by themselves; people replace their agent tokens on the Connect page.
+        </p>
+      )}
       {tokens.length === 0 && <EmptyState>No agent tokens.</EmptyState>}
       {tokens.length > 0 && (
         <div className="overflow-x-auto">
@@ -445,6 +450,7 @@ function AgentTokens({ tokens }: { tokens: AccessToken[] }) {
                     {t.label ?? ""}
                     <Badge className={t.label ? "ml-2" : undefined}>{t.kind === "runner" ? "Task Runner" : "MCP Connector"}</Badge>
                     {t.restricted && <Badge className="ml-2">Restricted</Badge>}
+                    {serviceTokens && t.bearer && <Badge tone="warn" className="ml-2">old token</Badge>}
                     {t.canAnswer && <Badge className="ml-2">sends commands</Badge>}
                   </td>
                   <td className="num whitespace-nowrap px-3 text-ink/65">{day(t.createdAt)}</td>

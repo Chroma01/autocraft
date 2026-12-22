@@ -120,10 +120,13 @@ export function recommendedImplement(rec: Recommendation | null | undefined): Ex
   return implement && !commands.some((c) => STOPS_IMPLEMENT.has(c.word)) ? implement : null;
 }
 
-/** The parts with instructions for the implementation added as a person's planned part, once. */
-export function withInstructions(parts: readonly Part[], instructions: string | undefined): Part[] {
+/**
+ * The parts with instructions for the implementation added as a person's planned part, once, numbered after the parts and `floor`
+ * (the item's highest outside finding number, ItemRow.outsideN).
+ */
+export function withInstructions(parts: readonly Part[], instructions: string | undefined, floor = 0): Part[] {
   if (!instructions || parts.some((p) => p.source === "person" && p.title === instructions)) return [...parts];
-  return [...parts, { n: Math.max(0, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
+  return [...parts, { n: Math.max(0, floor, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
 }
 
 /** The head the person saw (`head` of a request, a command or an answer event); null when the surface did not give one. */
@@ -326,7 +329,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         if (!found.length) return no(typeof c.part === "number" ? t("{ref} has no part {n}.", { ref, n: c.part }) : t("No open part of {ref} matches “{words}”.", { ref, words: c.part }));
         if (found.length > 1) return no(t("“{words}” names parts {parts} of {ref}: drop them by number.", { ref, words: String(c.part), parts: listOf(found.map((p) => p.n)) }));
         if (found[0]!.state === "fixed") return no(t("Part {n} of {ref} is fixed already.", { ref, n: found[0]!.n }));
-        if (found[0]!.verify?.verdict === "confirmed") return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
+        if (found[0]!.verify?.verdict === "confirmed" && !found[0]!.outside) return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
         break;
       }
       case "resume":
@@ -550,7 +553,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         start(reviews ? "review" : "implement");
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
-        r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
         if (c.reviewFirst === true && !investigates) issueReviewAsked();
         if (investigates) {
           investigation();
@@ -597,7 +600,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           r.approved = c.thenMerge ? keepApproval() : null;
           r.fullReview = false;
           if (!ended || recommended) r.afterReview = "plan";
-          r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+          r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
           if (investigates) investigation();
           else issueReviewAsked();
           lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
@@ -653,6 +656,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!named.includes(p.n)) continue;
           if (p.state === "fixed") { done.push(p.n); continue; }
           p.state = "planned";
+          // A person who names an outside part takes it in, whoever raised it.
+          if (p.outside && c.parts && !p.outside.access) {
+            const { unconfirmed: _u, ...from } = p.outside;
+            p.outside = { ...from, access: "asked" };
+          }
           // A person's fix is theirs: its failure asks them, even for a part the review's recommendation planned.
           delete p.recommended;
           delete p.droppedBy;
@@ -683,6 +691,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "drop": {
         const [p] = partNamed(r, c.part);
         if (!p || p.state === "fixed") break;
+        // An outside part is dropped at once in the person's name: it came from another reviewer, so no fresh review is asked first.
+        if (p.outside) {
+          p.state = "dropped";
+          p.droppedBy = by.login;
+          p.droppedAt = by.at;
+          delete p.verify;
+          lines.push(t("Dropped: part {n}.", { n: p.n }));
+          break;
+        }
         // A classed blocker is dropped only once a fresh review of the head has read it (Part.verify): that review drops it, or confirms it.
         if (verifiedClass(p) && p.verify === undefined) {
           p.verify = { want: "drop", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };

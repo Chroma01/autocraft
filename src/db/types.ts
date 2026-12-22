@@ -1535,6 +1535,7 @@ export interface ItemSessions {
   cost: Generated<number>;
   started_at: string;
   ended_at: string | null;
+  gated_call_id: string | null;
 }
 
 export interface ItemSettled {
@@ -1636,6 +1637,8 @@ export interface ItemState {
   answers: string | null;
   auto_review: string | null;
   ready_at: string | null;
+  outside_n: number | null;
+  outside_left: string | null;
 }
 
 export interface ItemStatus {
@@ -1982,6 +1985,9 @@ export interface McpTokens {
   discord_roles: string | null;
   discord_user_sealed: string | null;
   task_runner: Generated<number>;
+  cf_token_id: string | null;
+  cf_client_hash: string | null;
+  cf_offered_at: number | null;
 }
 
 export interface MergeBatchPrs {
@@ -2320,12 +2326,52 @@ export interface OutsideAdmitted {
   at: string;
 }
 
+export interface OutsideFindings {
+  repo: string;
+  number: number;
+  finding_id: string;
+  task_id: number;
+  kind: string;
+  n: number;
+  login: string;
+  url: string | null;
+  path: string | null;
+  line: number | null;
+  text: string;
+  last_at: string;
+  read_at: string;
+  outcome: string | null;
+  reason: string | null;
+  lens: string | null;
+  head: string | null;
+  settled_at: string | null;
+  checked_at: string | null;
+  access: string | null;
+}
+
 export interface OutsideHolds {
   repo: string;
   number: number;
   author: string;
   kind: string;
   reason: string;
+}
+
+export interface OutsideListings {
+  task_id: Generated<number>;
+  listed: number;
+  read_at: string;
+}
+
+export interface OutsideReads {
+  repo: string;
+  number: number;
+  head: string;
+  read_at: string | null;
+  open: string | null;
+  failed_head: string | null;
+  failures: Generated<number>;
+  failed_at: string | null;
 }
 
 export interface OutsideReleased {
@@ -3830,7 +3876,10 @@ export interface DB {
   opus_review_history: OpusReviewHistory;
   opus_reviews: OpusReviews;
   outside_admitted: OutsideAdmitted;
+  outside_findings: OutsideFindings;
   outside_holds: OutsideHolds;
+  outside_listings: OutsideListings;
+  outside_reads: OutsideReads;
   outside_released: OutsideReleased;
   overlap_tries: OverlapTries;
   own_commits: OwnCommits;
@@ -4108,7 +4157,10 @@ export interface DB {
   "main.opus_review_history": OpusReviewHistory;
   "main.opus_reviews": OpusReviews;
   "main.outside_admitted": OutsideAdmitted;
+  "main.outside_findings": OutsideFindings;
   "main.outside_holds": OutsideHolds;
+  "main.outside_listings": OutsideListings;
+  "main.outside_reads": OutsideReads;
   "main.outside_released": OutsideReleased;
   "main.overlap_tries": OverlapTries;
   "main.own_commits": OwnCommits;
@@ -4338,12 +4390,12 @@ export const COLUMNS = {
   item_rank: ["repo", "number", "score", "breakdown", "computed_at"],
   item_reads: ["repo", "number", "synced_at"],
   item_runners: ["id", "repo", "number", "workflow_id", "login", "at", "released_at"],
-  item_sessions: ["id", "repo", "number", "form", "workspace_id", "head", "last_call_id", "state", "turns", "cost", "started_at", "ended_at"],
+  item_sessions: ["id", "repo", "number", "form", "workspace_id", "head", "last_call_id", "state", "turns", "cost", "started_at", "ended_at", "gated_call_id"],
   item_settled: ["run", "repo", "number", "status", "label", "source", "top", "jev_label", "haiku_label", "flags", "security", "needs_decision", "referee_label", "referee_sure", "referee_reason", "referee_final"],
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "review_asked_at", "answers", "auto_review", "ready_at"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "review_asked_at", "answers", "auto_review", "ready_at", "outside_n", "outside_left"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -4364,7 +4416,7 @@ export const COLUMNS = {
   main_ci: ["repo", "head_sha", "branch", "state", "failing", "checks", "committed_at", "headline", "first_seen_at", "state_changed_at", "updated_at", "settled_state"],
   main_ci_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   main_fixes: ["repo", "head_sha", "check", "verdict", "state", "reason", "run_id", "run_url", "excerpt", "decision_id", "issue_number", "pr_number", "pr_url", "created_at", "updated_at", "session", "patch", "files", "lint_task", "lint_round", "lint_state", "tries", "session_turn"],
-  mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id", "restricted", "discord_user", "discord_guild", "discord_roles", "discord_user_sealed", "task_runner"],
+  mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id", "restricted", "discord_user", "discord_guild", "discord_roles", "discord_user_sealed", "task_runner", "cf_token_id", "cf_client_hash", "cf_offered_at"],
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo", "resolved"],
   merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of", "rebuild_reason", "fix_at", "fix_task", "car_fixes", "moved", "alone", "rerun_refused_at", "pr_retired"],
   merge_car_checks: ["repo", "batch_id", "name", "role", "status", "conclusion", "started_at", "completed_at", "url"],
@@ -4390,7 +4442,10 @@ export const COLUMNS = {
   opus_review_history: ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "trigger", "job_id", "decision", "doubts", "lifted_at"],
   opus_reviews: ["repo", "number", "head_oid", "run_id", "at", "model", "mode", "base_head", "verdict", "sure", "reason", "fixes", "risks", "base_ref", "seen_at", "disc_hash", "public_review", "summary", "why", "conflicts", "claims", "blocked_by", "workflow", "size_cap", "decision", "doubts"],
   outside_admitted: ["repo", "number", "at"],
+  outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at", "access"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
+  outside_listings: ["task_id", "listed", "read_at"],
+  outside_reads: ["repo", "number", "head", "read_at", "open", "failed_head", "failures", "failed_at"],
   outside_released: ["repo", "number", "by", "at"],
   overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "onto_tree", "tree", "at"],
   own_commits: ["repo", "sha", "action", "at"],

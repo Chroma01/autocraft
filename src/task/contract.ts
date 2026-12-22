@@ -80,6 +80,39 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
   implement: "Implements the issue as planned.",
 };
 
+/**
+ * An outside finding as a fix-up reads it live (src/task/outside.ts): an open review thread or a review body on the pull request by
+ * an author who may raise one (src/task/review/outside-access.ts). `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
+ * latest replies, cut to its budget (untrusted).
+ */
+export type OutsideFinding = OutsideRef & { text: string };
+/**
+ * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
+ * (outside_reads) and what the status comment names for one no fix-up worked through. `access`: why its author counts: confirmed
+ * write access to the repository, or an app on the operator's list.
+ */
+export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; access: "write" | "app"; url: string | null; at: string; file?: string; line?: number };
+/**
+ * An outside part's title: who raised it and where, never what it says ("finding by <login> at <file>:<line>", "review by
+ * <login>"). Its text stays in OutsideSource.text.
+ */
+export const outsideTitle = (p: Pick<OutsideRef, "kind" | "login" | "file" | "line">): string =>
+  (p.kind === "review" ? `review by ${p.login}` : `finding by ${p.login}${p.file ? ` at ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`);
+
+/** The start of an outside-read effect's key, before its item and head: a read that keeps why each finding counts (OutsideRef.access). */
+export const OUTSIDE_READ_PREFIX = "outside-read:counted:";
+
+/** An outside finding a fix task lists as its part `n`. */
+export type OutsidePart = OutsideFinding & { n: number };
+export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
+/**
+ * The outcome a fix-up gave an outside part: `fixed` in its change (or already made at its head); `not-changed`, with the reason
+ * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose, with its issue's `title` and `body` in
+ * the session's own words. `lens`: the review lens that would have caught a real one. `blocking`, with its `class` when it names one:
+ * a follow-up of a fix-up that changes no file for outside findings (TaskTrigger.outsideLast) that blocks the merge.
+ */
+export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string; title?: string; body?: string; blocking?: true; class?: FindingClass };
+
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
   /**
@@ -92,6 +125,20 @@ export type TaskTrigger = {
    * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
    */
   parts?: number[];
+  /**
+   * `fix`: the outside findings the run lists beside its parts (src/task/outside.ts), each under the part number it gives it. Set
+   * for the run by the fix kind's beforeRun from the rows it listed for the task (outside_findings); not stored with the task.
+   */
+  outside?: OutsidePart[];
+  /** `fix`: started for open outside findings alone, with no part of the item to make (src/item/next.ts). */
+  outsideOnly?: true;
+  /**
+   * `fix`: started once outside findings had their fix-ups since the approval (src/task/outside.ts outsideCapped): it changes no
+   * file for outside findings, and gives each a reason or a follow-up, a blocking one with its class, which asks a person
+   * (src/item/reduce.ts outsideEnds). Its fix-check carries it too: a reason the check rejects becomes a follow-up, not a part to
+   * make (fixCheckEnds).
+   */
+  outsideLast?: true;
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];
@@ -433,6 +480,13 @@ export type TaskResult = {
   accepted?: boolean;
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
+  /**
+   * `fix` (pushed, nothing-to-do): the outside findings the run listed and the outcome the session gave each (src/task/outside.ts);
+   * one with no readable outcome is left out, so the next fix-up lists it again. The reducer adds them as outside parts.
+   */
+  outside?: OutsideOutcome[];
+  /** `fix`: the highest part number the run gave an outside finding, settled or not (ItemRow.outsideN). */
+  outsideN?: number;
   /**
    * `fix`, `do` a person asked for with instructions: the parts of the item those instructions leave out of the pull request, as
    * the session read them (SessionReport.dropped). The reducer drops each one the instructions name by number (personDrops).
@@ -783,7 +837,7 @@ export type LintFix = { call: string; report: SessionReport; problems: TextProbl
  * (the fresh prompt's tail), and the lint fix that turn is, if it is one. Noted on the run with the turn's call, so a run that takes
  * the call back goes on with it.
  */
-export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix };
+export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix; /** The call's prompt was gated (ItemSession.gated). */ gated?: true };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
@@ -939,6 +993,8 @@ export type ItemSession = {
   workspaceId: string | null;
   head: string | null;
   lastCallId: string | null;
+  /** Every prompt it was given held only reviewers' words that count (src/task/review/outside-access.ts); false for one from before that. */
+  gated: boolean;
   state: SessionState;
   turns: number;
   cost: number;
@@ -970,7 +1026,8 @@ export type DiscussionEntry = {
  * Who started the item and who approved its merge, as a task's prompt states them. `fixesOff`: the item is automatic work and its
  * repo's Fix switch is off (src/core/scope.ts gatesOf), so AutoCraft pushes no fix of its own to it.
  */
-export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved"> & {
+/** `outsideN`: new parts are numbered after it as after the item's parts (src/task/review/prompts.ts firstNewPart). */
+export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved" | "outsideN"> & {
   fixesOff?: boolean;
   /** The item is the repo's automatic review (src/item/auto-review.ts): the name people address AutoCraft by, for its post's last note. */
   autoReview?: { mention: string };
@@ -1052,7 +1109,10 @@ export type KindModule = {
   /** The run's end from the session's report and the harness's own reading of the pod; `input`: the try's inputs, when a session ran. */
   end(task: Task, report: SessionReport, input?: SessionInput): RunEnd;
   /** Reads what the prompt needs before the seed (runTask calls it first, with the session's inputs): a `task` replaces the one run, an `end` is the run's end. */
-  beforeRun?(db: Db, task: Task, inputs: InputDeps): Promise<{ task: Task } | { end: RunEnd }>;
+  beforeRun?(db: Db, task: Task, inputs: InputDeps, o: { /** A run of the task, this one in an earlier execution or one before it, began its session. */ begun: boolean }): Promise<({ task: Task } | { end: RunEnd }) & {
+    /** The item's session was given a finding whose author may no longer direct changes: neither it nor the run's call is gone on with. */
+    revoked?: true;
+  }>;
   /** The kind's context for its prompt (sessionInput calls it). */
   context?(db: Db, task: Task): Promise<KindContext>;
   /**
@@ -1136,4 +1196,4 @@ export type ReviewSteer = { from: string; to: string; at: number; calls: { id: n
 /** A car triage session's verdict (TaskResult.carTriage). */
 export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
 
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown; outside?: unknown };

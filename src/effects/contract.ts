@@ -8,7 +8,7 @@ import { INFRA_BACKOFF_MS, type DescriptionEdit, type FindingClass, type PrRevie
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
-  "dismiss-review", "pr-description", "leave-merge",
+  "dismiss-review", "pr-description", "leave-merge", "outside-read",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -109,6 +109,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * author is AutoCraft's; an edit already made counts as made (src/github/write.ts ghEditOwnPr).
    */
   | { kind: "pr-description"; parts: number[]; title?: string; edits: DescriptionEdit[] }
+  /**
+   * Reads the PR's open outside findings live and stores the reading at `head` (src/task/outside.ts readOutside); a read that failed
+   * counts as a failure at `head`, and one that found another head stores nothing. Then emits `outside-read`. Nothing waits on it; writes nothing to GitHub.
+   */
+  | { kind: "outside-read"; head: string }
 );
 
 export type EffectState = "pending" | "done" | "failed";
