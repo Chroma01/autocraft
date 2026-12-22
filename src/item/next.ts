@@ -1195,7 +1195,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock") && f.github.defaultHead === c.head)
         || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
         || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f))
-        || (c.rule === "build-scope" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt));
+        || (c.rule === "build-scope" && !f.repoOn && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt));
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
@@ -1235,8 +1235,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
         // Until the head moves (the check above), or a yes or new code after it was asked tries the lint again (lintTimeoutCleared).
         case "lint-timeout": return f.github.head === c.head && !lintTimeoutCleared(question.askedAt, f);
-        // Until the head moves, or the tries were reset after it was asked.
-        case "build-scope": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until the repo's automatic work is on, the head moves, or the tries were reset after it was asked.
+        case "build-scope": return !f.repoOn && f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
         case "too-large": return false;
       }

@@ -2438,7 +2438,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       for (const login of [r.started?.login, r.approved?.login]) if (login && login !== AUTO_RULE) people.set(login.toLowerCase(), login);
     }
     // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has. One
-    // whose build no environment might take (build-scope) did not run: its question holds the item until a person's yes or a new head.
+    // whose build no environment might take (build-scope) did not run: its question holds the item (next.ts causeHolds).
     const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done" && x.result?.cannot?.rule !== "build-scope");
     // A head whose whole file list touches no manifest only inherits its pins from its base: the base update brings the default
     // branch's pins, so none of them is the PR's to repin (pinsInherited). Its manifest links wait on nothing and start no repin.
@@ -2503,7 +2503,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const ownSourceMax = cfg.repo(k.repo).sourceMaxMib;
     const sourceMaxBytes = (ownSourceMax ?? cfg.sourceMaxMib) * 1024 ** 2;
     const sourceSetting = ownSourceMax !== null ? settingKey(REPO_SETTINGS.sourceMaxMib.name, k.repo) : SETTINGS.sourceMaxMib.name;
-    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, sourceMaxBytes, sourceSetting, toolchainImages, infra, ...(releasedAt !== null && { released: releasedAt }), layerChecks, repins, links: linkFacts, paced: pacedOf(effects) };
+    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, ...(tracked.get(k.repo)?.on && { repoOn: true as const }), paused, sourceMaxBytes, sourceSetting, toolchainImages, infra, ...(releasedAt !== null && { released: releasedAt }), layerChecks, repins, links: linkFacts, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);

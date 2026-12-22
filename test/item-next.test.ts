@@ -350,6 +350,15 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, at("m1", "f".repeat(40))), false, "a new head ends it");
   });
 
+  test("a build-scope question ends when the repository's automatic work is back on", () => {
+    const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
+    const cannot = { rule: "build-scope" as const, detail: "no build environment may take build task 5" };
+    const it = applyIntent(approved(), ended, { facts: pr({ row: approved() }), task: task("ci-fix", { state: "running", headAtStart: pr().github.head }), end: { end: "outcome", outcome: "failed", why: cannot.detail, cannot }, startAccepted: true });
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...it.asks[0] } as unknown as Question;
+    assert.equal(causeHolds(q, pr({ row: approved() })), true, "it holds while automatic work is off");
+    assert.equal(causeHolds(q, pr({ row: approved(), repoOn: true })), false);
+  });
+
   test("a stale-lock question records the default head its lint ran on, not the one at the run's end", () => {
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
     const cannot = { rule: "stale-lock" as const, detail: "Cargo.lock at aaaaaaaa is missing or does not match its manifests under --locked", defaultHead: "m0" };
