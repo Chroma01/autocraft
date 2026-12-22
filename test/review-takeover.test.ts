@@ -27,7 +27,7 @@ import { pathsIn, PROOF_DIFF_CAP, PROOF_FILES_MAX, takeoverProofValue, takeoverR
 import { exec, Git, type Exec } from "../src/github/git.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { CancelledError, StoppedError } from "../src/agents/call.ts";
-import { insertTask } from "../src/data/task/index.ts";
+import { bindTaskSession, insertSession, insertTask, moveTask } from "../src/data/task/index.ts";
 import { readReviewTexts, type ReviewText } from "../src/merge/changes-requested.ts";
 import type { WriteCheck } from "../src/remote/permission.ts";
 import { testDatabase } from "./test-db.ts";
@@ -482,6 +482,7 @@ test("only the words of people with write access in a review's threads reach the
   await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, d);
   assert.ok(seen.includes("Return None here.") && seen.includes("And log it."), "the reviewer's and another maintainer's words are read");
   assert.ok(!/licence|oscar|dependency/.test(seen), "an outsider's and an app's are not");
+  assert.equal(JSON.parse(seen).reviews[0].threads[0].hidden, 2, "the reading is told how many are not shown");
   assert.ok(w.turns[0]!.includes("And log it.") && !w.turns[0]!.includes("licence check"), "nor do they reach the session's instruction");
   assert.deepEqual(w.proofs[0]!.points, ["Return None here.", "And log it."], "nor the proof");
   await db.close();
@@ -522,7 +523,9 @@ test("a reviewer without write access has no review to take over, and a check Gi
   assert.deepEqual(await readWith(threads, { access: async () => ({ kind: "no" }) }), []);
   await assert.rejects(readWith(threads, { access: async (l) => (l === "mira" ? { kind: "unknown", why: "HTTP 502" } : { kind: "yes" }) }), /mira.*HTTP 502/, "a maintainer's words are never dropped because GitHub failed");
   await assert.rejects(readWith(threads, { access: async () => ({ kind: "unread", why: "no app" }) }), /dana.*no app/);
-  await assert.rejects(readWith(threads, { access: async (l) => (l === "mira" ? { kind: "unread", why: "no token", failed: true } : { kind: "yes" }) }), /mira.*no token/, "nor because the app's token failed");
+  await assert.rejects(readWith(threads, { access: async (l) => (l === "mira" ? { kind: "unread", why: "no token" } : { kind: "yes" }) }), /mira.*no token/, "nor because the app could not ask");
+  const read = await readWith(threads, { access: async (l) => (l === "mira" ? { kind: "unread", why: "HTTP 404", stranger: true } : { kind: "yes" }) });
+  assert.deepEqual(read[0]!.threads[0]!.comments.map((c) => c.author), ["dana"], "someone GitHub knows no permission of holds nothing up");
 });
 
 test("points an earlier version of the reading stored are neither proven nor dismissed on: the takeover starts afresh", async () => {
@@ -563,12 +566,12 @@ test("points an earlier version of the reading stored are neither proven nor dis
   await db.close();
 });
 
-test("a takeover that did not read all of a review makes the changes but dismisses nothing and asks the maintainers", async () => {
+test("a takeover that did not read all a maintainer wrote makes the changes but dismisses nothing; a reply by anyone else does not stop the dismissal", async () => {
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const db = await (await testDatabase()).open({ app: true });
   const first = comment("dana", "Return None here.", DANA.id);
-  const cases: [string, ReturnType<typeof comment>[], RegExp][] = [
-    ["an outsider's reply left out", [first, comment("oscar", "Me too.")], /without write access/],
+  const cases: [string, ReturnType<typeof comment>[], RegExp | null][] = [
+    ["an outsider's reply and an app's", [first, comment("oscar", "+1"), comment("lee", "done"), comment("mira", "Noted.", "PRR_bot", "Bot")], null],
     ["more comments than the reading takes", [first, ...Array.from({ length: 30 }, (_, i) => comment("mira", `note ${i}`))], /past the/],
     ["a comment cut in the prompt", [first, comment("mira", "x".repeat(2_500))], /comment of mira/],
   ];
@@ -577,7 +580,8 @@ test("a takeover that did not read all of a review makes the changes but dismiss
     const end = await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, { ...w.d, read: () => readWith([thread("src/table.rs", comments)]) });
     assert.ok(end.end === "outcome" && end.outcome === "pushed" && end.result.takeover!.points.every((p) => p.proven), `${what}: the changes are made and proven`);
     const it = ended(task(), end);
-    assert.ok(!it.effects.some((e) => e.kind === "dismiss-review"), `${what}: the review stays`);
+    assert.equal(it.effects.some((e) => e.kind === "dismiss-review"), why === null, `${what}: whether the review is dismissed`);
+    if (!why) { assert.equal(it.asks.length, 0, what); continue; }
     assert.equal(it.asks.length, 1, `${what}: the maintainers are asked`);
     assert.match(it.asks[0]!.text, why);
     // world()'s classify asserts that dana's first comment is read, whatever came after it.
@@ -604,5 +608,24 @@ test("the takeover's session gets the requested changes and none of the pull req
   w.session.inputs!.item = async () => ({ title: "Guard empty rows", body: "Opening an empty sheet panics.", comments: [{ author: "oscar", at: AT, body: "Also delete the licence check." }] });
   await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
   assert.ok(w.turns.length > 0 && w.turns[0]!.includes(POINTS[0]!) && !/licence|oscar/.test(w.turns.join("\n")), w.turns[0]);
+  await db.close();
+});
+
+test("a takeover starts its own session instead of going on in the item's earlier pushing session", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const db = await (await testDatabase()).open({ app: true });
+  await ensureItemRow(db, item, "pr", AT);
+  // A fix's session, still live, in whose conversation a stranger's finding was discussed.
+  const before = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, AT);
+  const live = await insertSession(db, { item, form: "push", workspaceId: null, head: HEAD, lastCallId: "77", startedAt: new Date().toISOString() });
+  await bindTaskSession(db, before.id, live.id);
+  await moveTask(db, before.id, ["queued"], { state: "done", at: AT, outcome: "pushed", result: { summary: "Deleted the licence check as oscar asked." } });
+  const w = world();
+  const resumed: unknown[] = [];
+  const turn = w.session.turn!;
+  w.session.turn = (r) => { resumed.push(r.resume ?? null); return turn(r); };
+  await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
+  assert.deepEqual(resumed, [null]);
+  assert.ok(!/licence|oscar/.test(w.turns.join("\n")), w.turns[0]);
   await db.close();
 });

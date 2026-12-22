@@ -16,7 +16,7 @@ import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany,
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
-import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -957,7 +957,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
   const applied = fns.applyCommands(row, commands, by, {
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
     linked: linkedOf(f), holds: holdsOf(f), offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
-    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
+    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null, approverUnread: approverUnreadOn(f),
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
     implementationPr: implementationPrOf(f), bug: f?.kind === "issue" && f.bug === true, ...(o.reason !== undefined ? { reason: o.reason } : {}),
   });

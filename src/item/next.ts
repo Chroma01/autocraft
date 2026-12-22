@@ -551,7 +551,7 @@ export function nextPr(f: PrFacts): Next {
   }
   // The landing could not read that access: nobody can say more than GitHub, so the item reads it again on its backoff and asks no one.
   const access = f.merge.approverUnread;
-  if (access) return unreadWait(f, access.at, APPROVER_READ_RETRY_MS, `the write access of its approver ${access.login} could not be read from GitHub ${access.failures} times in a row`);
+  if (access) return unreadWait(f, access.at, APPROVER_READ_RETRY_MS, `the write access of its approver ${access.login} could not be read from GitHub ${access.failures} times in a row; another maintainer's merge command approves it in their name and ends the wait`);
   if (f.merge.humanRule) {
     // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).
     const again: Command[] = f.merge.humanRule === "human-review" || f.merge.humanRule === "repin-failed" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];

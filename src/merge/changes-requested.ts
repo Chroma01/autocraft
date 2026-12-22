@@ -155,8 +155,11 @@ export async function liveGateChecked(db: Db, q: Querier, repo: string, number: 
  */
 export type ReviewText = {
   id: string; login: string; state: string; body: string; commit: string | null; at: string | null;
-  /** `leftOut`: what of the thread the reading does not show, in words. */
-  threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[] }[];
+  /**
+   * `leftOut`: what by people with write access the reading does not show of the thread, in words. `hidden`: how many of its comments
+   * are by apps or by people without that access, whose words are never shown.
+   */
+  threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[]; hidden?: number }[];
 };
 
 /** Who counts in a reading of the reviews: a login's checked write access to the repo (src/remote/permission.ts freshWrite), and AutoCraft's own logins. */
@@ -202,10 +205,11 @@ async function allNodes<T>(first: Page<T> | undefined, next: (after: string) => 
  * Reads the reviews `ids` of a PR live, with the reviewer's review threads that still stand: those the reviewer wrote in, in this
  * review or another. Only people with write access to the repo have a say in it (`who.access`):
  * - A thread is resolved only when one of them, or AutoCraft, resolved it: GitHub lets a PR's author resolve threads too.
- * - Every other comment of a thread is left out, an app's included, and the thread says so (`leftOut`).
+ * - Every other comment of a thread is left out, an app's included, and counted (`hidden`).
  * - A review whose reviewer has no write access is left out, as one GitHub no longer returns is.
- * A commenter or resolver whose permission nothing could read counts as having no access. Throws when a check failed (GitHub or the app's
- * token), when the reviewer's own could not be read (the review may still stand), and what the querier throws.
+ * A commenter or resolver GitHub knows no permission of, with no earlier check that found write access, counts as having no access.
+ * Throws when any other check gave no answer, since it could hide a maintainer's words, when the reviewer's own could not be read (the
+ * review may still stand), and what the querier throws.
  */
 export async function readReviewTexts(q: Querier, repo: string, number: number, ids: readonly string[], who: ReviewAccess): Promise<ReviewText[]> {
   if (!ids.length) return [];
@@ -220,7 +224,7 @@ export async function readReviewTexts(q: Querier, repo: string, number: number, 
   const canWrite = async (login: string, reviewer = false): Promise<boolean> => {
     const key = lower(login);
     const w = await (checks.get(key) ?? checks.set(key, who.access(login)).get(key)!);
-    if (w.kind === "unknown" || (w.kind === "unread" && (reviewer || w.failed))) throw new Error(`the write access of ${login} could not be checked: ${w.why}`);
+    if (w.kind === "unknown" || (w.kind === "unread" && (reviewer || !w.stranger))) throw new Error(`the write access of ${login} could not be checked: ${w.why}`);
     return w.kind === "yes";
   };
   const resolved = async (t: ThreadJson): Promise<boolean> => {
@@ -243,12 +247,9 @@ export async function readReviewTexts(q: Querier, repo: string, number: number, 
       const first = said.findIndex((c) => lower(c.author) === login);
       const from = said.length - (THREAD_COMMENTS_KEPT - 1);
       const kept = said.length <= THREAD_COMMENTS_KEPT ? said : first < from ? [said[first]!, ...said.slice(from)] : said.slice(-THREAD_COMMENTS_KEPT);
-      const others = comments.length - said.length, more = said.length - kept.length;
-      const leftOut = [
-        ...(others ? [t("{n} comments by apps or by people without write access", { n: String(others) })] : []),
-        ...(more ? [t("{n} comments past the {max} read", { n: String(more), max: String(THREAD_COMMENTS_KEPT) })] : []),
-      ];
-      standing.push({ path: th.path ?? "", line: th.line ?? null, outdated: th.isOutdated === true, comments: kept, ...(leftOut.length && { leftOut }) });
+      const hidden = comments.length - said.length, more = said.length - kept.length;
+      const leftOut = more ? [t("{n} comments past the {max} read", { n: String(more), max: String(THREAD_COMMENTS_KEPT) })] : [];
+      standing.push({ path: th.path ?? "", line: th.line ?? null, outdated: th.isOutdated === true, comments: kept, ...(leftOut.length && { leftOut }), ...(hidden && { hidden }) });
     }
     out.push({ id: n.id, login: n.author.login, state: n.state, body: n.body ?? "", commit: n.commit?.oid ?? null, at: n.submittedAt ?? null, threads: standing });
   }

@@ -17,9 +17,9 @@ export type AppPermission =
   | { kind: "ok"; permission: string }
   /**
    * No app token for the repo's owner (app not registered or installed, repo unknown), or GitHub answered 404: the caller uses another
-   * source. `failed`: the token could not be made just now, and why, so a later try may read it.
+   * source. `failed`: the token could not be made just now, and why, so a later try may read it. `notFound`: GitHub answered 404.
    */
-  | { kind: "unavailable"; failed?: string; limited?: true }
+  | { kind: "unavailable"; failed?: string; notFound?: true; limited?: true }
   /** GitHub could not be asked (error, rate limit). `limited`: GitHub's rate limit refused the read. */
   | { kind: "error"; why: string; limited?: true };
 
@@ -71,17 +71,17 @@ async function lookup(db: Db, login: string, repo: string, deps: PermissionDeps)
   } catch (e) {
     // A 404 does not prove the user lacks access: the installation may not see the repo, or the login may have been renamed.
     // A collaborator without access is answered 200 with permission "none". The session decides instead.
-    if (e instanceof AppError && e.status === 404) return { kind: "unavailable" };
+    if (e instanceof AppError && e.status === 404) return { kind: "unavailable", notFound: true };
     return { kind: "error", why: `GitHub permission check failed: ${(e as Error).message}`, ...limited(e) };
   }
 }
 
 /**
  * A login's write access to a repo: decided, unknown because GitHub failed, or unread because nothing could read it (the app cannot
- * ask for the repo and no check is recent enough). Unknown and unread carry the reason. `failed`: the app could not ask just now, so a
- * later check may read it; `limited`: GitHub's rate limit held the read back.
+ * ask for the repo and no check is recent enough). Unknown and unread carry the reason. `stranger`: GitHub answered that it
+ * knows no permission of the login, and no earlier check, however old, found write access; `limited`: GitHub's rate limit held the read back.
  */
-export type WriteCheck = { kind: "yes" } | { kind: "no" } | { kind: "unknown"; why: string; limited?: true } | { kind: "unread"; why: string; failed?: true; limited?: true };
+export type WriteCheck = { kind: "yes" } | { kind: "no" } | { kind: "unknown"; why: string; limited?: true } | { kind: "unread"; why: string; stranger?: true; limited?: true };
 export type PermissionFn = (db: Db, login: string, repo: string) => Promise<AppPermission>;
 
 /** The reason of an unread write check: the GitHub App cannot read the permission and no cached check is young enough. */
@@ -105,8 +105,11 @@ export async function freshWrite(db: Db, login: string, repo: string, permission
   const app = await permission(db, login, repo).catch((e: Error): AppPermission => ({ kind: "error", why: e.message }));
   if (app.kind === "ok") return { kind: WRITE_PERMISSIONS.has(app.permission) ? "yes" : "no" };
   if (app.kind === "error") return { kind: "unknown", why: app.why, ...(app.limited && { limited: true as const }) };
+  const read = await cached(PERM_READ_TTL);
+  if (read) return read;
   // Nothing can tell: a dashboard sign-in reads it again.
-  return await cached(PERM_READ_TTL) ?? { kind: "unread", why: `${unreadWhy(login, repo)}${app.failed ? ` (${app.failed})` : ""}`, ...(app.failed && { failed: true as const }), ...(app.limited && { limited: true as const }) };
+  const stranger = app.notFound === true && (await cached(Infinity))?.kind !== "yes";
+  return { kind: "unread", why: `${unreadWhy(login, repo)}${app.failed ? ` (${app.failed})` : ""}`, ...(stranger && { stranger: true as const }), ...(app.limited && { limited: true as const }) };
 }
 
 /** `canWrite` and `writeError` of a command actor from `freshWrite`, one check per repo. */

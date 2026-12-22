@@ -28,6 +28,7 @@ import { mergePausedRows } from "../src/data/item/index.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import { type AppPermission, type PermissionFn } from "../src/remote/permission.ts";
 import { loadFacts } from "../src/item/facts.ts";
+import { request } from "../src/commands/request.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -459,10 +460,10 @@ async function approvedCars(answer: (login: string) => AppPermission) {
     return a;
   };
   /** A pass `minutes` after the approvals. */
-  const pass = async (minutes = 0) => {
+  const pass = async (minutes = 0, green?: ReadonlySet<number>) => {
     const ctx = ctxOf(w, two.waiting, two.heads, fakeCi().ci, events);
     const train = await loadTrain(w.db, REPO);
-    await land({ ...ctx, now: new Date(Date.parse(T0) + minutes * 60_000), deps: { ...ctx.deps, permission } }, train, planLanding(train, new Set([two.cars[1]!.id]), two.m0));
+    await land({ ...ctx, now: new Date(Date.parse(T0) + minutes * 60_000), deps: { ...ctx.deps, permission } }, train, planLanding(train, new Set([two.cars[1]!.id]), two.m0), green);
   };
   const left = () => events.flatMap((e) => (e.kind === "left-car" ? [{ number: e.item.number, reason: e.reason }] : []));
   return { w, ...two, events, pass, left };
@@ -515,6 +516,35 @@ test("an outage that hides several approvers' access merges nothing and asks nob
     }
     await c.w.db.close();
   }
+});
+
+test("a maintainer's merge command ends the wait for an approver whose access can never be read, and approves in their own name", async () => {
+  // mira's account was renamed: GitHub answers 404 for good.
+  const c = await approvedCars((login) => (login === "mira" ? { kind: "unavailable", notFound: true } : { kind: "ok", permission: "write" }));
+  const item = { repo: REPO, number: 1 };
+  for (const minute of [0, 6, 12]) await c.pass(minute);
+  // Stored after the passes: without CI results, an earlier step of the item would take it out of the merge queue.
+  await c.w.db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, base_ref, author, title) VALUES ('app', 1, 'pr', 'OPEN', ?, 'main', 'lee', 'One')").run(c.heads.get(1)!);
+  const merge = async (at: string) => { const f = await loadFacts(c.w.db, item, at, { readLater: () => {} }); assert.ok(f?.kind === "pr"); return { by: f.row.approved?.login, unread: f.merge.approverUnread }; };
+  const at = new Date(Date.parse(T0) + 15 * 60_000).toISOString();
+  assert.equal((await merge(at)).unread?.login, "mira");
+  const r = await request(c.w.db, { actor: { login: "dana", githubId: 2 }, on: item, items: [], text: "merge", via: "github" }, {
+    store: { tracked: async () => new Set([REPO]), disabled: async () => new Set(), refusal: async () => null, trainOff: async () => null }, readers: false, now: () => at,
+  });
+  assert.equal(r.kind, "applied", JSON.stringify(r));
+  assert.deepEqual(await merge(at), { by: "dana", unread: null });
+  await c.w.db.settled();
+  await c.w.db.close();
+});
+
+test("an approver whose access cannot be read holds back only their car: the green car below it lands", async () => {
+  const c = await approvedCars((login) => (login === "dana" ? FAILED : { kind: "ok", permission: "write" }));
+  await c.pass(0, new Set(c.cars.map((x) => x.id)));
+  assert.equal(await c.w.remoteMain(), c.c1);
+  assert.deepEqual(await merged(c.w.db), [1]);
+  assert.deepEqual(c.left(), [], "the car above waits for the next read");
+  assert.deepEqual((await loadTrain(c.w.db, REPO)).cars.map((x) => x.id), [c.cars[1]!.id]);
+  await c.w.db.close();
 });
 
 test("a read GitHub's rate limit holds back counts no failure, and a check that worked since the last failure starts the count afresh", async () => {

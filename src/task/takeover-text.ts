@@ -83,7 +83,7 @@ export function takeoverInstruction(reviews: readonly Pick<StandingReview, "logi
 // ---- the classification (takeover.classify) ----------------------------------------------------------------------------------
 
 /** One review as the classification reads it: its body and the reviewer's standing threads, in the words of people with write access. */
-export type TakeoverReviewInput = { reviewer: string; body: string; threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[] }[] };
+export type TakeoverReviewInput = { reviewer: string; body: string; threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[]; hidden?: number }[] };
 /** The classification's input: the pull request's reference (its title is its author's words), and the standing reviews. */
 export type TakeoverClassifyInput = { ref: string; reviews: TakeoverReviewInput[] };
 /** How the classification read the reviews: concrete changes, numbered (`cut`: one was cut at POINT_MAX), or an objection to the scope or design. */
@@ -103,7 +103,10 @@ export const takeoverClassifyValue = (c: TakeoverClassifyInput): string =>
     reviews: c.reviews.map((r) => ({ ...r, body: cut(r.body), threads: r.threads.map((t) => ({ ...t, comments: t.comments.map((x) => ({ ...x, body: cut(x.body, COMMENT_MAX) })) })) })),
   }, null, 1).replace(/</g, "\\u003c");
 
-/** What the classification does not see of the reviews, in words: comments the reading left out, and texts the prompt cuts. */
+/**
+ * What the classification does not see of the maintainers' words, in words: comments the reading left out, and texts the prompt cuts.
+ * Comments by apps and by people without write access (`hidden`) have no say, so they are none of it.
+ */
 export function leftOutOf(reviews: readonly TakeoverReviewInput[]): string[] {
   return reviews.flatMap((r) => [
     ...(r.body.length > BODY_MAX ? [t("the review of {login} past {max} characters", { login: r.reviewer, max: String(BODY_MAX) })] : []),

@@ -344,8 +344,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       return train;
     }
     const topCar = landing[landing.length - 1]!;
-    // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the landing for
-    // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. A PR that leaves
+    // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the PR's car for
+    // the next pass and lands the highest green car below it (when `green` is given), until it failed REVIEW_READ_FAILURES times in a
+    // row; then that PR leaves, so the rest lands. A PR that leaves
     // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends. Not under a car held for
     // its triage (keptForTriage): the PR stays in its car and nothing lands until the triage ends.
     // The approver's write access is read here too, by the same rule: the landing is pushed as the app, so GitHub checks nobody's.
@@ -361,8 +362,15 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
         return train;
       }
-      if (blocks.unread.size) return train;
-      const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
+      const from = Math.min(...[...blocks.unread.keys(), ...blocks.out.keys()].map((n) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
+      if (blocks.unread.size) {
+        const lower = green ? lowerGreen(cars, from, green) : -1;
+        if (lower < 0) return train;
+        const c = cars[lower]!;
+        ctx.log(`  landing ${c.branch} below ${cars[from]!.branch} while it waits`);
+        await release();
+        return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
+      }
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
       // above the landing that waits for its triage, the car is left as it is until the triage ends.
       if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) return train;
@@ -474,7 +482,7 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
   return await rebuildUnder(ctx, train, 0, expected, { text: `${why}; rebuilt on it`, cause: "outside" });
 }
 
-/** The members that leave the train and why (`out`), and those one of whose reads failed, so the landing waits for the next pass (`unread`). */
+/** The members that leave the train and why (`out`), and those one of whose reads failed, so their cars wait for the next pass (`unread`). */
 type LandBlocks = { out: Map<number, string>; unread: Map<number, string> };
 
 /** What the live reads right before the push say against landing `members`: their reviews (reviewBlocks), then their approvers (approverBlocks). */
@@ -503,7 +511,7 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[], b: Land
 /**
  * Whether each member's approver, as the item has them now, still has write access to the repo (src/remote/permission.ts
  * freshWrite). A member leaves when GitHub answered that they do not (the item asks for a new approval, MergeFacts.approverCanWrite)
- * or when its approval is gone. One whose approver's access could not be read holds the landing, and leaves once
+ * or when its approval is gone. One whose approver's access could not be read holds its car, and leaves once
  * APPROVER_READ_FAILURES reads in a row failed, counted once per APPROVER_READ_WINDOW_MS: its item then reads it again on a backoff
  * (MergeFacts.approverUnread) and asks nobody. A read GitHub's rate limit held back counts no failure. The automatic merge rule's
  * approval has no approver.
