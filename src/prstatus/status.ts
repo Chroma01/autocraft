@@ -107,6 +107,8 @@ function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "dro
  */
 export function outsideLeftLines(l: NonNullable<View["outsideLeft"]>): string {
   const head = l.why === "fixes-off" ? t("Open findings of other reviewers that no fix-up worked through (automatic fixes are off for this repository):")
+    : l.why === "cannot-push" ? t("Open findings of other reviewers that no fix-up worked through (AutoCraft cannot push to this branch: the author's fork does not allow edits by maintainers):")
+    : l.why === "failed" ? t("Open findings of other reviewers that no fix-up worked through (the fix-up for them did not finish):")
     : t("Open findings of other reviewers that no fix-up worked through (their fix-ups for this approval are used up):");
   return [head, ...l.findings.map((f) => {
     const where = outsideProse(outsideTitle(f));

@@ -1,0 +1,201 @@
+// Other reviewers' open findings on a PR approved for merge (src/task/outside.ts), through the real reducer, facts and database: a
+// fix-up for them alone never holds the merge, however it ends, and review activity newer than the stored reading is read once.
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
+import type { RunEnd, TaskTrigger } from "../src/task/contract.ts";
+import { installFactsDeps } from "../src/item/facts.ts";
+import { recheckItem, reduceItem } from "../src/item/reduce.ts";
+import { ask } from "../src/item/questions.ts";
+import { effectsOf, loadItemRow, openQuestion } from "../src/data/item/index.ts";
+import { bindTaskSession, endRun, insertRun, insertSession, insertTask, loadOutsideReads, moveTask, saveOutsideRead, tasksOf } from "../src/data/task/index.ts";
+import { coreWriters } from "../src/effects/writers.ts";
+import { outsideLeftLines } from "../src/prstatus/status.ts";
+import { OPERATOR, T1, world, type World } from "./world-db.ts";
+
+const item: ItemKey = { repo: "app", number: 1 };
+const HEAD = "1".padEnd(40, "a");
+const at = (min: number): string => new Date(Date.parse(T1) + min * 60_000).toISOString();
+const finding = (id: string, min: number) => ({ id, kind: "thread" as const, login: "eve", url: null, at: at(min), file: "src/a.rs", line: 3 });
+const deps = { emit: async () => {} };
+
+let current: World[] = [];
+afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
+
+/** PR 1, reviewed in full and approved by a person at its head with green CI, with one open finding of eve's read there. */
+async function setup(o: { canModify?: boolean; parts?: object[] } = {}): Promise<World> {
+  const w = await (await world()).repo();
+  current.push(w);
+  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  await w.pr(1, { head: HEAD, author: "lee", canModify: o.canModify ?? true });
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("UPDATE items SET base_ref = 'main', head_repo = 'lee/app', maintainer_can_modify = ? WHERE repo = 'app' AND number = 1", o.canModify === false ? 0 : 1);
+  await run("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'autocraft-box')");
+  await run(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, parts, updated_at)
+    VALUES ('app', 1, 'pr', 'working', 'merge', ?, ?, 'github', ?, ?, ?)`, OPERATOR, at(0), HEAD, JSON.stringify(o.parts ?? []), at(0));
+  await run(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+    VALUES ('app', 1, 'review', 'full', 0, '{}', ?, 'done', 'replied', ?, ?)`, HEAD, at(0), at(0));
+  await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10)], at(1));
+  return w;
+}
+
+const recheck = (w: World, min: number) => recheckItem(w.db, item, at(min), "sweep");
+const fixes = async (w: World) => (await tasksOf(w.db, item)).filter((t) => t.kind === "fix");
+const reads = async (w: World) => (await effectsOf(w.db, item)).filter((e) => e.effect.kind === "outside-read");
+
+/** A fix-up of the PR whose session ended with `end`, applied by the reducer; `last`: its earlier try failed too. */
+async function fixEnds(w: World, trigger: TaskTrigger, end: RunEnd, min: number, last = false): Promise<void> {
+  const live = (await fixes(w)).find((t) => t.state === "queued");
+  const task = live ?? await insertTask(w.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: HEAD }, at(min));
+  await w.db.prepare("UPDATE item_sessions SET state = 'ended', ended_at = ? WHERE state = 'live'").run(at(min));
+  const session = await insertSession(w.db, { item, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: at(min) });
+  await bindTaskSession(w.db, task.id, session.id);
+  for (const n of last ? [1, 2] : [1]) {
+    await moveTask(w.db, task.id, ["queued"], { state: "running", at: at(min) });
+    const run = await insertRun(w.db, { taskId: task.id, try: n, runner: { login: OPERATOR, helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+    await endRun(w.db, run.id, end, { at: at(min + n) });
+    const event: ItemEvent = { item, at: at(min + n), kind: "run-ended", taskId: task.id, runId: run.id };
+    await reduceItem(w.db, event, deps);
+  }
+}
+
+const OUTSIDE: TaskTrigger = { parts: [], outsideOnly: true };
+const FAILED: RunEnd = { end: "outcome", outcome: "failed", why: "the push check refused the change" };
+
+/** The merge goes on: queued at the head, nobody asked, nothing carried, and eve's finding named as left. */
+async function mergesWithout(w: World, why: string, what: string): Promise<void> {
+  const row = await loadItemRow(w.db, item);
+  assert.equal(await openQuestion(w.db, item), null, `${what}: nobody is asked`);
+  assert.equal(row?.carry, null, `${what}: no carry`);
+  assert.equal(row?.mergeQueued?.head, HEAD, `${what}: the merge goes on (${row?.state} ${JSON.stringify(row?.wait)})`);
+  assert.deepEqual([row?.outsideLeft?.why, row?.outsideLeft?.findings.map((f) => f.id)], [why, ["T1"]], `${what}: the finding counts as left`);
+}
+
+test("a fix-up for outside findings alone asks nobody however it ends: its findings are left and the merge goes on", async () => {
+  const ends: [string, RunEnd, boolean][] = [
+    ["failed twice", FAILED, true],
+    ["cannot", { end: "outcome", outcome: "failed", why: "a protected file", cannot: { rule: "protected-file", detail: "README.md is protected" } }, false],
+    ["cannot push", { end: "outcome", outcome: "failed", why: "the push was refused", cannot: { rule: "cannot-push", detail: "the fork does not allow edits by maintainers" } }, false],
+    ["needs a decision", { end: "outcome", outcome: "needs-decision", result: { summary: "Which one?", question: { text: "Which one?", kind: "decision", recommendation: [], options: [] } } } as unknown as RunEnd, false],
+  ];
+  for (const [what, end, last] of ends) {
+    const w = await setup();
+    await fixEnds(w, OUTSIDE, end, 5, last);
+    await mergesWithout(w, "failed", what);
+    assert.equal((await fixes(w)).length, 1, `${what}: no other fix-up starts for the same finding`);
+  }
+});
+
+test("a finding newer than a failed fix-up for outside findings starts another, and asks nobody about the failed tries at the head", async () => {
+  const w = await setup();
+  await fixEnds(w, OUTSIDE, FAILED, 5, true);
+  await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), finding("T2", 20)], at(21));
+  await recheck(w, 22);
+  assert.equal(await openQuestion(w.db, item), null);
+  assert.equal((await fixes(w)).filter((t) => t.state === "queued" && t.trigger.outsideOnly).length, 1);
+});
+
+test("a part's fix-up still asks after two failed tries, and its tries and those for outside findings do not count for each other", async () => {
+  const part = { n: 1, title: "Check the width", source: "review", blocking: true, state: "planned", taskId: 1 };
+  const w = await setup({ parts: [part] });
+  await fixEnds(w, OUTSIDE, FAILED, 5, true);
+  assert.equal(await openQuestion(w.db, item), null);
+  assert.ok((await fixes(w)).some((t) => t.state === "queued" && t.trigger.parts?.includes(1)), "the outside tries do not stop the part's fix-up");
+  await fixEnds(w, { parts: [1] }, FAILED, 10, true);
+  assert.equal((await openQuestion(w.db, item))?.kind, "failed-twice", "the part's fix-up asks");
+
+  // The other way: a dropped part's two failed tries at the head do not stop the first fix-up for outside findings.
+  const v = await setup({ parts: [{ ...part, state: "dropped" }] });
+  const failed = await insertTask(v.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, at(2));
+  await moveTask(v.db, failed.id, ["queued"], { state: "done", at: at(3), outcome: "failed", result: { summary: "failed" }, tries: 2 });
+  await recheck(v, 4);
+  assert.equal(await openQuestion(v.db, item), null);
+  assert.ok((await fixes(v)).some((t) => t.state === "queued" && t.trigger.outsideOnly));
+});
+
+test("no fix-up starts for outside findings on a branch AutoCraft cannot push to: they are left at once, and the status comment says why", async () => {
+  const w = await setup({ canModify: false });
+  await recheck(w, 2);
+  assert.deepEqual(await fixes(w), []);
+  await mergesWithout(w, "cannot-push", "a fork that allows no edits");
+  assert.match(outsideLeftLines((await loadItemRow(w.db, item))!.outsideLeft!), /cannot push/);
+});
+
+test("a question an earlier fix-up for outside findings left open ends at the item's next step; one about a planned part stays", async () => {
+  for (const canModify of [false, true]) for (const kind of ["cannot", "failed-twice", "decision"] as const) {
+    const w = await setup({ canModify });
+    const task = await insertTask(w.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: OUTSIDE, requestedBy: null, headAtStart: HEAD }, at(2));
+    await moveTask(w.db, task.id, ["queued"], { state: "done", at: at(3), outcome: "failed", result: { summary: "failed" }, tries: 2 });
+    const cause = kind === "cannot" ? { kind, head: HEAD, rule: "protected-file" as const, taskId: task.id }
+      : kind === "failed-twice" ? { kind, head: HEAD, task: "fix" as const, taskId: task.id } : { kind, head: HEAD, taskId: task.id };
+    await ask(w.db, item, { kind, text: "?", recommendation: [], cause }, at(3));
+    await w.db.prepare("UPDATE item_state SET state = 'asking' WHERE repo = 'app' AND number = 1").run();
+    await recheck(w, 4);
+    await mergesWithout(w, canModify ? "failed" : "cannot-push", `an open ${kind} question`);
+  }
+  // A blocking finding the last fix-up for outside findings confirmed is a planned part: its question stays (Cause `checked`).
+  const w = await setup({ parts: [{ n: 2, title: "Data loss", source: "outside", blocking: true, state: "planned", checkFailed: 2, taskId: 1, outside: { id: "T1", login: "eve", url: null, at: at(-10), text: "" } }] });
+  const task = await insertTask(w.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: OUTSIDE, requestedBy: null, headAtStart: HEAD }, at(2));
+  await moveTask(w.db, task.id, ["queued"], { state: "done", at: at(3), outcome: "nothing-to-do" });
+  await ask(w.db, item, { kind: "failed-twice", text: "?", recommendation: [], cause: { kind: "failed-twice", head: HEAD, task: "fix", taskId: task.id, checked: true } }, at(3));
+  await w.db.prepare("UPDATE item_state SET state = 'asking' WHERE repo = 'app' AND number = 1").run();
+  await recheck(w, 4);
+  assert.equal((await openQuestion(w.db, item))?.kind, "failed-twice");
+});
+
+/** A review row of the mirror, as a sync write stores it, and the step it wakes. */
+async function reviewed(w: World, id: string, author: string, min: number, step = min): Promise<void> {
+  await w.db.prepare("INSERT INTO comments (repo, number, id, kind, author, created_at, body, review_state) VALUES ('app', 1, ?, 'review', ?, ?, '', 'COMMENTED')").run(id, author, at(min).replace(/\.\d+Z$/, "Z"));
+  await reduceItem(w.db, { item, at: at(step), kind: "comment", author, commentId: id }, deps);
+}
+
+test("review activity newer than the stored reading is read again at the same head, once for several events, and AutoCraft's own is not", async () => {
+  const w = await setup();
+  await saveOutsideRead(w.db, item, HEAD, [], at(1));
+  await recheck(w, 2);
+  assert.equal((await reads(w)).length, 0, "the reading at the head stands");
+  await reviewed(w, "R0", "autocraft-box", 3);
+  assert.equal((await reads(w)).length, 0, "AutoCraft's own review is no new activity");
+  await reviewed(w, "R1", "eve", 4);
+  await reviewed(w, "R2", "eve", 5);
+  assert.equal((await reads(w)).length, 1, "one read, still to be sent, covers both");
+
+  // The read finds eve's new thread: a fix-up starts, and the PR leaves the merge queue.
+  assert.equal((await loadItemRow(w.db, item))?.mergeQueued?.head, HEAD, "nothing waited for the read");
+  await saveOutsideRead(w.db, item, HEAD, [finding("T2", 5)], at(6));
+  await w.db.prepare("UPDATE effects SET state = 'done', done_at = ? WHERE kind = 'outside-read'").run(at(6));
+  await reduceItem(w.db, { item, at: at(6), kind: "outside-read", head: HEAD, readAt: at(6) }, deps);
+  assert.ok((await fixes(w)).some((t) => t.state === "queued" && t.trigger.outsideOnly));
+  assert.ok((await effectsOf(w.db, item)).some((e) => e.effect.kind === "leave-merge"), "its car lets it go at once");
+  assert.equal((await reads(w)).length, 1, "the reading covers the activity");
+});
+
+test("activity while a read is being sent gets a read of its own, which asks GitHub nothing once a later reading covers it; a failed one is not repeated", async () => {
+  const w = await setup();
+  await saveOutsideRead(w.db, item, HEAD, [], at(1));
+  await reviewed(w, "R1", "eve", 4);
+  // Claimed: the outbox moved its due time to the end of its lease.
+  await w.db.prepare("UPDATE effects SET next_at = ? WHERE kind = 'outside-read'").run(at(600));
+  await reviewed(w, "R2", "eve", 5);
+  const [, second] = await reads(w);
+  assert.ok(second, "a read already on its way may have missed it");
+
+  let asked = 0;
+  const query = async () => { asked++; throw new Error("GitHub did not answer"); };
+  const send = coreWriters({ querier: () => ({ query, spent: 0, remaining: 5000 }) as never })["outside-read"]!;
+  await saveOutsideRead(w.db, item, HEAD, [], at(6));
+  await send(w.db, second.effect as never, second);
+  assert.equal(asked, 0, "the reading taken since covers it");
+
+  // The next activity's read fails: it holds nothing and is not sent again for the same activity.
+  await w.db.prepare("UPDATE effects SET state = 'done', done_at = ? WHERE kind = 'outside-read'").run(at(6));
+  await reviewed(w, "R3", "eve", 8);
+  const third = (await reads(w)).at(-1)!;
+  await send(w.db, third.effect as never, third);
+  assert.equal(asked, 1);
+  assert.equal((await loadOutsideReads(w.db, [item])).get("app#1")?.failures, 1);
+  await w.db.prepare("UPDATE effects SET state = 'done', done_at = ? WHERE kind = 'outside-read'").run(at(9));
+  await recheck(w, 10);
+  assert.equal((await reads(w)).length, 3);
+  assert.equal((await loadItemRow(w.db, item))?.mergeQueued?.head, HEAD, "the merge goes on");
+});

@@ -14,7 +14,8 @@ import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
 import { isRateLimited, rateLimited } from "../github/unsent.ts";
 import { emit } from "../item/events.ts";
-import { readOutside } from "../task/outside.ts";
+import { readCovers, readOutside } from "../task/outside.ts";
+import { loadOutsideReads } from "../data/task/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
@@ -498,9 +499,13 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
  * Reads the PR's open outside findings live and stores the reading under the head the effect was sent for (readOutside), worked or
  * failed; when GitHub gives another head it stores nothing (that head has its own effect). Then it tells the item: fresh findings
  * start a fix-up. Nothing waits on it. A read GitHub's rate limit held back is thrown, so the outbox sends it again and no failure
- * is counted.
+ * is counted. One sent for review activity (`after`) that a reading taken since holds reads nothing.
  */
 async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promise<unknown> {
+  if (e.after !== undefined) {
+    const read = (await loadOutsideReads(db, [e.item])).get(itemId(e.item));
+    if (read?.head === e.head && readCovers(read.at, e.after)) return { head: e.head, covered: read.at };
+  }
   const at = new Date().toISOString();
   const r = await readOutside(db, d.querier(), e.item, e.head, at, isRateLimited);
   await emit(db, { item: e.item, at, kind: "outside-read", head: e.head, readAt: at });

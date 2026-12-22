@@ -21,9 +21,11 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { loadItemRow } from "../../data/item/index.ts";
 import { tasksOf } from "../../data/task/index.ts";
 import { loadTrackedRepos, readConfig, repoGates, SETTINGS } from "../../data/control/index.ts";
-import { automatic, type ItemRow } from "../../item/contract.ts";
+import { automatic, itemId, type ItemRow } from "../../item/contract.ts";
+import { loadPrMirror } from "../../data/mirror/index.ts";
+import { isFork, ownHeadRepo } from "../../github/pushable.ts";
 import { emit } from "../../item/events.ts";
-import { freshOutside, outsideCounts, outsideFixesPaused, outsideLeft, readOutside } from "../../task/outside.ts";
+import { freshOutside, outsideFixesPaused, outsideLeft, pushDenied, readOutside } from "../../task/outside.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
@@ -481,15 +483,14 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
  * the item from the queue, then its live read of other reviewers' open findings (src/task/outside.ts readOutside), stored as its
  * outside reading and told to the item (ItemEvent `outside-read`), so the findings it lands with are named. `out`: the members that
  * leave and why: a writer's review holds them, their review reads failed REVIEW_READ_FAILURES times in a row, or a finding is fresh
- * (freshOutside) and would start a fix-up (outsideLeft: no switch pauses its fix-ups, outsideFixesPaused, and the approval's outside
- * fix-ups are not used up). `unread`: members whose read failed fewer times, or found the PR at another head, and what was not read;
- * the landing waits for the next pass. A member whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them.
+ * (freshOutside) and would start a fix-up, by the planner's own rule (outsideLeft). `unread`: members whose read failed fewer times,
+ * or found the PR at another head, and what was not read; the landing waits for the next pass. A member whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them.
  */
 async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<{ out: Map<number, string>; unread: Map<number, string> }> {
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
   const out = new Map<number, string>(), unread = new Map<number, string>();
   const at = ctx.now.toISOString();
-  let paused: ((row: ItemRow) => Promise<boolean>) | undefined;
+  let holds: ((row: ItemRow) => Promise<{ fixesOff: boolean; pushDenied: boolean }>) | undefined;
   for (const m of members) {
     const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at });
     if ("failures" in r) {
@@ -507,19 +508,32 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promis
     }
     await emit(ctx.db, { item, at, kind: "outside-read", head: m.head, readAt: at }).catch((e: unknown) => ctx.log(`  ${ctx.repo}#${m.number}: its outside reading was not told to the item: ${e instanceof Error ? e.message : String(e)}`));
     const row = await loadItemRow(ctx.db, item);
-    if (!row?.approved || !freshOutside(o.open, row.parts).length) continue;
-    paused ??= await switchesOf(ctx);
-    if (!outsideLeft(outsideCounts(await tasksOf(ctx.db, item), row.approved.at), await paused(row))) out.set(m.number, "new outside review findings wait for a fix-up");
+    const fresh = row?.approved ? freshOutside(o.open, row.parts) : [];
+    if (!row?.approved || !fresh.length) continue;
+    holds ??= await fixHoldsOf(ctx);
+    if (!outsideLeft({ fresh, tasks: await tasksOf(ctx.db, item), approvedAt: row.approved.at, head: m.head, ...(await holds(row)) })) out.set(m.number, "new outside review findings wait for a fix-up");
   }
   return { out, unread };
 }
 
-/** Whether a switch pauses the outside fix-ups of an item of the pass's repo (outsideFixesPaused), from the switches read once. */
-async function switchesOf(ctx: PassCtx): Promise<(row: ItemRow) => Promise<boolean>> {
-  const [tracked, cfg] = await Promise.all([loadTrackedRepos(ctx.db, [ctx.repo]), readConfig(ctx.db, [SETTINGS.pipelineEnabled.name])]);
+/**
+ * Whether a switch pauses the outside fix-ups of an item of the pass's repo (outsideFixesPaused), from the switches read once, and
+ * whether AutoCraft cannot push to its branch (pushDenied), from the mirror as the item's facts read it.
+ */
+async function fixHoldsOf(ctx: PassCtx): Promise<(row: ItemRow) => Promise<{ fixesOff: boolean; pushDenied: boolean }>> {
+  const [tracked, cfg] = await Promise.all([loadTrackedRepos(ctx.db, [ctx.repo]), readConfig(ctx.db, [SETTINGS.pipelineEnabled.name, SETTINGS.pipelineLogin.name])]);
   const repo = tracked.get(ctx.repo);
   const o = { enabled: repo?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(repo).fix };
-  return async (row) => outsideFixesPaused({ ...o, automatic: automatic(row) });
+  return async (row) => {
+    const pr = (await loadPrMirror(ctx.db, [row.item])).get(itemId(row.item));
+    const atHead = pr?.checks?.head_oid === pr?.item.head_oid ? pr?.checks : undefined;
+    return {
+      fixesOff: outsideFixesPaused({ ...o, automatic: automatic(row) }),
+      pushDenied: !!pr && pushDenied({
+        fork: isFork({ repo: ctx.repo, head_repo: pr.item.head_repo }), maintainerCanModify: !!(atHead ?? pr.item).maintainer_can_modify, ownHead: ownHeadRepo(ctx.repo, pr.item.head_repo, cfg.pipelineLogin),
+      }),
+    };
+  };
 }
 
 /**

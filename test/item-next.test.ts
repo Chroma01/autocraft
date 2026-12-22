@@ -97,7 +97,7 @@ describe("next() on a pull request", () => {
     assert.equal(fix.task.trigger.outsideLast, undefined);
     const last = at({ read: true, fresh: ten, capped: true });
     assert.ok(last.type === "start-task" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
-    for (const left of ["fixes-off", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
+    for (const left of ["fixes-off", "cannot-push", "failed", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
 
     // No reading at the head holds nothing: the read is sent beside the merge, once per head.
     assert.equal(at({ read: false, fresh: [], capped: false }).type, "merge", "an unread head merges");

@@ -475,6 +475,15 @@ test("a fresh outside finding at the landing takes its PR out only while a fix-u
     }
   }, found);
   assert.deepEqual(usedUp, { left: [], moved: true }, "the approval's outside fix-ups are used up: it lands with the finding");
+  const once = await pass(async (w) => {
+    const task = await insertTask(w.db, { item: { repo: REPO, number: 1 }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [], outsideOnly: true }, requestedBy: null, headAtStart: "a".repeat(40) }, T0);
+    await moveTask(w.db, task.id, ["queued"], { state: "done", at: T0, outcome: "failed" });
+  }, found);
+  assert.deepEqual(once, { left: [], moved: true }, "a fix-up for the finding failed: it lands with it");
+  const denied = await pass(async (w) => {
+    await w.db.prepare("INSERT INTO items (repo, number, kind, state, title, author, head_oid, head_repo, maintainer_can_modify, created_at, updated_at) VALUES ('app', 1, 'pr', 'OPEN', 'PR 1', 'lee', 'h1', 'lee/app', 0, ?, ?)").run(T0, T0);
+  }, found);
+  assert.deepEqual(denied, { left: [], moved: true }, "the author's fork takes no push from AutoCraft: it lands with the finding");
   const failed = await pass(async () => {}, new Map([[1, "fail"]]));
   assert.deepEqual(failed, { left: [], moved: false }, "a failed read takes nobody out: the landing waits for the next pass");
 });

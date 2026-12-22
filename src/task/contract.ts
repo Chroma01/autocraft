@@ -126,7 +126,10 @@ export type TaskTrigger = {
    * for the run by the fix kind's beforeRun from the rows it listed for the task (outside_findings); not stored with the task.
    */
   outside?: OutsidePart[];
-  /** `fix`: started for open outside findings alone, with no part of the item to make (src/item/next.ts). */
+  /**
+   * `fix`: started for open outside findings alone, with no part of the item to make (src/item/next.ts). However it ends it asks
+   * nobody and carries nothing: its findings are left and the merge goes on (src/task/outside.ts outsideLeft).
+   */
   outsideOnly?: true;
   /**
    * `fix`: started once outside findings had their fix-ups since the approval (src/task/outside.ts outsideCapped): it changes no

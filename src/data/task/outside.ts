@@ -70,10 +70,10 @@ export async function checkOutside(db: Db, item: ItemKey, checks: readonly { id:
 
 /**
  * A pull request's latest outside reading (outside_reads) that worked: `open` is every open outside finding at `head`, without its
- * text, and null while no read worked (`head` is then the first failed read's). `failures`: the reads in a row that failed since, at
- * `failedHead`.
+ * text, and null while no read worked (`head` is then the first failed read's, and null when none was made). `failures`: the reads in
+ * a row that failed since, at `failedHead`. `reviews`: when each login's newest review was made, as the mirror holds them.
  */
-export type OutsideRead = { head: string; at: string | null; open: OutsideRef[] | null; failures: number; failedHead: string | null };
+export type OutsideRead = { head: string | null; at: string | null; open: OutsideRef[] | null; failures: number; failedHead: string | null; reviews: { author: string; at: string }[] };
 
 const refOf = (x: Record<string, unknown>): OutsideRef[] => {
   if (typeof x.id !== "string" || typeof x.at !== "string" || typeof x.login !== "string") return [];
@@ -95,17 +95,23 @@ const openOf = (s: string | null): OutsideRead["open"] => {
 
 type Pairs = readonly (readonly [string, number])[];
 
-/** outsideReadsFrom's statement: the outside readings of the PRs `pairs` names. */
-export const outsideReadsQuery = (db: Db, pairs: Pairs) => queryDb(db).k.selectFrom("main.outside_reads as o")
-  .select(["o.repo", "o.number", "o.head", "o.read_at", "o.open", "o.failures", "o.failed_head"]).where(kx.refIn(db, "o", pairs));
+/** outsideReadsFrom's statement: the outside readings and review times of those of the PRs `pairs` names that are approved for merge. */
+export const outsideReadsQuery = (db: Db, pairs: Pairs) => queryDb(db).k.selectFrom("main.item_state as s")
+  .leftJoin("main.outside_reads as o", (j) => j.onRef("o.repo", "=", "s.repo").onRef("o.number", "=", "s.number"))
+  .select((eb) => ["s.repo", "s.number", "o.head", "o.read_at", "o.open", "o.failures", "o.failed_head",
+    kx.jsonRows(db, eb.selectFrom("main.comments as c").select((e) => ["c.author", e.fn.max("c.created_at").as("at")]).whereRef("c.repo", "=", "s.repo").whereRef("c.number", "=", "s.number")
+      .where("c.kind", "=", "review").where("c.author", "is not", null).where("c.created_at", "is not", null).groupBy("c.author")).as("reviews")])
+  .where("s.goal", "=", "merge").where("s.approved_by", "is not", null).where(kx.refIn(db, "s", pairs));
 
 /** outsideReadsQuery's rows into `out`, by item id. */
 export function outsideReadsFrom(rows: readonly Record<string, any>[], out = new Map<string, OutsideRead>()): Map<string, OutsideRead> {
-  for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { head: r.head, at: r.read_at ?? null, open: openOf(r.open ?? null), failures: Number(r.failures), failedHead: r.failed_head ?? null });
+  for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, {
+    head: r.head ?? null, at: r.read_at ?? null, open: openOf(r.open ?? null), failures: Number(r.failures ?? 0), failedHead: r.failed_head ?? null, reviews: kx.parseJsonRows<{ author: string; at: string }>(r.reviews ?? null),
+  });
   return out;
 }
 
-/** The latest outside reading of each of `keys` that has one, by item id. 1 statement per chunk. */
+/** The latest outside reading and review times of each of `keys` approved for merge, by item id. 1 statement per chunk. */
 export async function loadOutsideReads(db: Db, keys: readonly ItemKey[]): Promise<Map<string, OutsideRead>> {
   const out = new Map<string, OutsideRead>();
   const q = queryDb(db);
