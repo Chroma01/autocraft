@@ -16,6 +16,7 @@ import { isRateLimited, rateLimited } from "../github/unsent.ts";
 import { emit } from "../item/events.ts";
 import { readCovers, readOutside } from "../task/outside.ts";
 import { loadOutsideReads } from "../data/task/index.ts";
+import { uncounted } from "../task/review/outside-access.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
@@ -374,7 +375,7 @@ export type FiledFollowUp = { number: number; url: string; repo: string; comment
  * issue gets the follow-up label, made once per repo and job; when the label cannot be made the repo's issues of the job are
  * filed without it.
  */
-async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp> {
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp | { skipped: string }> {
   const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
@@ -392,6 +393,9 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
       if (said && on) return { number: Number(on), url: said, repo: r, commented: true };
     }
   }
+  // A part whose author does not count (src/task/review/outside-access.ts) files nothing, also when its filing was queued already.
+  const part = e.part === undefined ? undefined : (await loadItemRow(db, e.item))?.parts.find((p) => p.n === e.part);
+  if (part && (uncounted(part) || part.outside?.unconfirmed)) return { skipped: `part ${part.n} is a finding by ${part.outside!.login}, whose write access is not confirmed` };
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
   const compared = comparedIssuesOf(row.result);

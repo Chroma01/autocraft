@@ -73,7 +73,7 @@ const outsidePartJson = (p: Part, o: NonNullable<Part["outside"]>) => {
   const task = p.notMade?.trim() || "Check the claim below in the code; fix its defect at every instance within the pull request's purpose if the code has it.";
   return {
     n: p.n, title: task.split("\n")[0]!, ...(task.includes("\n") && { detail: task }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state,
-    outsideClaim: { from: `review by ${o.login}`, text: o.text },
+    ...(o.access && { outsideClaim: { from: `review by ${o.login}`, text: o.text } }),
   };
 };
 

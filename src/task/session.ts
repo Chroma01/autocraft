@@ -14,6 +14,7 @@ import { appSlug, ownLoginTest } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
+import { outsideAccess, writersDiscussion } from "./review/outside-access.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
@@ -340,8 +341,9 @@ export const inputDeps: InputDeps = {
     const entries = pr ? liveEntries(pr, w)
       : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
         .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
-    const outside = pr && o ? outsideFindings(pr, own, o.settled) : [];
-    const open: OutsideRef[] | undefined = pr && o ? openFindings(pr, own) : undefined;
+    const access = pr && o ? await outsideAccess(db, item.repo, pr, own) : null;
+    const outside = pr && o && access ? outsideFindings(pr, own, access, o.settled) : [];
+    const open: OutsideRef[] | undefined = pr && access ? openFindings(pr, own, access) : undefined;
     return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
   },
   async standing(db, item) {
@@ -541,7 +543,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const ownDiff = context !== null && context.diff !== undefined;
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item, o.rows);
   // The inputs' reads go out together: each level of their awaits is one round trip, not one per read.
-  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await db.together(() => Promise.all([
+  const [read, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await db.together(() => Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), task.restricted ? Promise.resolve([]) : d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run, o.rows), d.standing(db, task.item),
@@ -552,6 +554,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     // A restricted review gets no private reference documentation either: its author controls the machine that holds the lease.
     task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]));
+  // A fix-up and its check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
+  const item = task.kind === "fix" || task.scope === "fix-check" ? { ...read, comments: await writersDiscussion(db, task.item.repo, read.comments) } : read;
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);

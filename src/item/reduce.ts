@@ -29,6 +29,7 @@ import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { queueSteers } from "../task/review/steer.ts";
+import { countedParts } from "../task/review/outside-access.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, headMoveWords, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { JobEndedError } from "../runner/job-scope.ts";
@@ -1671,7 +1672,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
   const given = result.outside ?? [];
   if (!given.length) return;
   const taken = new Set(row.parts.map((p) => p.n));
-  const known = new Set(row.parts.flatMap((p) => (p.outside ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
+  const known = new Set(row.parts.flatMap((p) => (p.outside && !p.outside.unconfirmed ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
   const blocked: number[] = [];
   for (const o of given) {
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
@@ -1680,7 +1681,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
     const title = outsideTitle(o);
     const part: Part = {
       n, title, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
-      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }) }, state: "listed",
+      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }), ...(o.access && { access: o.access }) }, state: "listed",
     };
     const followUp: Part = { ...part, title: o.title ?? title, ...(o.body && { detail: o.body }), ...(o.severity && { severity: o.severity }) };
     if (o.outcome === "follow-up" && o.blocking && task.trigger.outsideLast) blocked.push(n);
@@ -2428,7 +2429,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       : (event?.kind === "answer" && q0?.id === event.questionId) || event?.kind === "command" ? (refusedTask !== null ? await d.loadTask(db, refusedTask) : null) : null;
     const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
     // Each event's intent on the row the one before it left, all on the facts before the step; the lines of all but the last.
-    let it = blank(original);
+    // An outside part whose author is not confirmed counts for no event, nor once one lists it (below).
+    let it = blank({ ...original, parts: countedParts(original.parts, at) });
     const earlier: { event: ItemEvent; line: string | null; refused: string | null }[] = [];
     // Each push of a fold sees the live tasks as the facts hold them, so a review goes on only if every push of the fold keeps it:
     // one that a later push does not hold is cancelled, and an earlier push's line must not say it goes on (one by one, the push
@@ -2463,7 +2465,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const samePlaces: string[] = [];
     // Listed parts and follow-ups the merge did not file (refused, or an open issue has the title): noted too, so none drops silently.
     const unfiled: string[] = [];
-    let row1 = it.row;
+    const counted = countedParts(it.row.parts, at);
+    let row1 = counted === it.row.parts ? it.row : { ...it.row, parts: counted };
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
       row1 = { ...row1, mergeStarted: null };

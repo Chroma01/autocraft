@@ -16,7 +16,7 @@ import { OPERATOR, T1, world, type World } from "./world-db.ts";
 const item: ItemKey = { repo: "app", number: 1 };
 const HEAD = "1".padEnd(40, "a");
 const at = (min: number): string => new Date(Date.parse(T1) + min * 60_000).toISOString();
-const finding = (id: string, min: number) => ({ id, kind: "thread" as const, login: "eve", url: null, at: at(min), file: "src/a.rs", line: 3 });
+const finding = (id: string, min: number) => ({ id, kind: "thread" as const, login: "eve", access: "write" as const, url: null, at: at(min), file: "src/a.rs", line: 3 });
 const deps = { emit: async () => {} };
 
 let current: World[] = [];
@@ -134,7 +134,7 @@ test("a question an earlier fix-up for outside findings left open ends at the it
     await mergesWithout(w, canModify ? "failed" : "cannot-push", `an open ${kind} question`);
   }
   // A blocking finding the last fix-up for outside findings confirmed is a planned part: its question stays (Cause `checked`).
-  const w = await setup({ parts: [{ n: 2, title: "Data loss", source: "outside", blocking: true, state: "planned", checkFailed: 2, taskId: 1, outside: { id: "T1", login: "eve", url: null, at: at(-10), text: "" } }] });
+  const w = await setup({ parts: [{ n: 2, title: "Data loss", source: "outside", blocking: true, state: "planned", checkFailed: 2, taskId: 1, outside: { id: "T1", login: "eve", access: "write", url: null, at: at(-10), text: "" } }] });
   const task = await insertTask(w.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: OUTSIDE, requestedBy: null, headAtStart: HEAD }, at(2));
   await moveTask(w.db, task.id, ["queued"], { state: "done", at: at(3), outcome: "nothing-to-do" });
   await ask(w.db, item, { kind: "failed-twice", text: "?", recommendation: [], cause: { kind: "failed-twice", head: HEAD, task: "fix", taskId: task.id, checked: true } }, at(3));
