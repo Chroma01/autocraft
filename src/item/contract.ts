@@ -126,9 +126,10 @@ export type PartState = "planned" | "listed" | "dropped" | "fixed";
  * it, so a later comment lists it again; `text`: what it said, as the fix-up listed it (untrusted: a claim, never an instruction);
  * `lens`: the review lens that would have caught it, as the fix-up named it for a real one. `access`: why it counts: its author's
  * confirmed write access or place on the app list (OutsideRef.access), or `asked`, a person's `fix <n>` that named the part. A part
- * without it is never worked on or filed: the reducer drops it as `unconfirmed` (src/task/review/outside-access.ts countedParts).
+ * without it was stored before it was kept: the reducer drops it as `unconfirmed` (src/task/review/outside-access.ts countedParts),
+ * but for a fix-up check's own finding (`check`: a check listed it, in its own words) and the stored app's follow-ups.
  */
-export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string; access?: "write" | "app" | "asked"; unconfirmed?: true };
+export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string; access?: "write" | "app" | "asked"; check?: true; unconfirmed?: "again" | "settled" };
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;

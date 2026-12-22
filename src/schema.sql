@@ -3946,9 +3946,10 @@ CREATE TABLE IF NOT EXISTS task_run_stages (
 );
 
 -- The outside findings fix tasks listed beside their own parts (src/task/outside.ts): open review threads and review bodies on the
--- pull request by anyone but AutoCraft, read live when a task's first try starts. One row per finding of the item: task_id is the
+-- pull request by a person with write access or a listed app, read live when a task's first try starts. One row per finding of the item: task_id is the
 -- task that listed it last, so that task's later tries list the same ones under the same numbers. finding_id: GitHub's id of the
 -- thread or review; kind: thread | review; n: the part number that task gave it; text: what it says, as the session got it;
+-- access: why its author counted (write: confirmed write access; app: a listed app), null in a row from before it was kept.
 -- last_at: its newest comment when read. outcome, reason, lens and head (the head the fix-up ended at) are written when the run
 -- that settled it ends: fixed | not-changed | follow-up; planned when the fix-up's check found that outcome did not hold and
 -- planned it again. checked_at: when that check read it (it confirmed the outcome, or planned it). The latest outcome stays until

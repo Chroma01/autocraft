@@ -9,18 +9,22 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { OutsideOutcome, OutsidePart, OutsideRef } from "../../task/contract.ts";
 
+/** An outside finding as a task's listing keeps it. */
+export type ListedOutside = Omit<OutsidePart, "access"> & { access: OutsidePart["access"] | null };
+
 /**
- * The outside findings task `taskId` listed, by part number ([] when it listed none); null when it has not listed yet. The rows do
- * not say why each author counted: a run checks that again (src/task/review/outside-access.ts stillCounted). 2 statements.
+ * The outside findings task `taskId` listed, by part number ([] when it listed none); null when it has not listed yet.  Each says
+ * why its author counted when it was listed (`access`, null in a row from before that was kept); a run checks it again
+ * (src/task/review/outside-access.ts stillCounted). 2 statements.
  */
-export async function loadListedOutside(db: Db, taskId: number): Promise<Omit<OutsidePart, "access">[] | null> {
+export async function loadListedOutside(db: Db, taskId: number): Promise<ListedOutside[] | null> {
   const q = queryDb(db);
   const listing = await q.get(q.k.selectFrom("main.outside_listings").select("listed").where("task_id", "=", taskId));
   if (!listing) return null;
   if (!Number(listing.listed)) return [];
-  const rows = await q.all(q.k.selectFrom("main.outside_findings").select(["finding_id", "kind", "n", "login", "url", "path", "line", "text", "last_at"]).where("task_id", "=", taskId).orderBy("n"));
+  const rows = await q.all(q.k.selectFrom("main.outside_findings").select(["finding_id", "kind", "n", "login", "access", "url", "path", "line", "text", "last_at"]).where("task_id", "=", taskId).orderBy("n"));
   return rows.map((r) => ({
-    id: r.finding_id, kind: r.kind === "review" ? "review" : "thread", n: Number(r.n), login: r.login, url: r.url, at: r.last_at, text: r.text,
+    id: r.finding_id, kind: r.kind === "review" ? "review" : "thread", n: Number(r.n), login: r.login, access: r.access === "write" || r.access === "app" ? r.access : null, url: r.url, at: r.last_at, text: r.text,
     ...(r.path !== null && { file: r.path }), ...(r.path !== null && r.line !== null && { line: Number(r.line) }),
   }));
 }
@@ -42,9 +46,9 @@ export async function insertListedOutside(db: Db, taskId: number, item: ItemKey,
     await q.run(q.k.insertInto("main.outside_listings").values({ task_id: taskId, listed: parts.length, read_at: at }).onConflict((oc) => oc.column("task_id").doNothing()));
     if (!parts.length) return;
     await q.run(q.k.insertInto("main.outside_findings").values(parts.map((p) => ({
-      repo: item.repo, number: item.number, finding_id: p.id, task_id: taskId, kind: p.kind, n: p.n, login: p.login, url: p.url,
+      repo: item.repo, number: item.number, finding_id: p.id, task_id: taskId, kind: p.kind, n: p.n, login: p.login, access: p.access, url: p.url,
       path: p.file ?? null, line: p.line ?? null, text: p.text, last_at: p.at, read_at: at,
-    }))).onConflict((oc) => oc.columns(["repo", "number", "finding_id"]).doUpdateSet(kx.excluded(["task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at"]))));
+    }))).onConflict((oc) => oc.columns(["repo", "number", "finding_id"]).doUpdateSet(kx.excluded(["task_id", "kind", "n", "login", "access", "url", "path", "line", "text", "last_at", "read_at"]))));
   }));
 }
 
@@ -73,8 +77,8 @@ export async function checkOutside(db: Db, item: ItemKey, checks: readonly { id:
 
 /**
  * A pull request's latest outside reading (outside_reads) that worked: `open` is every open outside finding at `head`, without its
- * text, and null while no read worked (`head` is then the first failed read's). A stored finding that does not say why its author
- * counts (OutsideRef.access) is left out. `failures`: the reads in a row that failed since, at
+ * text, and null while no read worked (`head` is then the first failed read's). A stored reading with a finding that does not say why its
+ * author counts (OutsideRef.access) is no reading (`open` null): the pull request is read again. `failures`: the reads in a row that failed since, at
  * `failedHead`.
  */
 export type OutsideRead = { head: string; at: string | null; open: OutsideRef[] | null; failures: number; failedHead: string | null };
@@ -91,7 +95,9 @@ const openOf = (s: string | null): OutsideRead["open"] => {
   if (s === null) return null;
   try {
     const v = JSON.parse(s) as unknown;
-    return Array.isArray(v) ? v.flatMap((x) => (x && typeof x === "object" ? refOf(x as Record<string, unknown>) : [])) : null;
+    if (!Array.isArray(v)) return null;
+    const refs = v.flatMap((x) => (x && typeof x === "object" ? refOf(x as Record<string, unknown>) : []));
+    return refs.length === v.length ? refs : null;
   } catch {
     return null;
   }

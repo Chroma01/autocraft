@@ -1667,7 +1667,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
   const given = result.outside ?? [];
   if (!given.length) return;
   const taken = new Set(row.parts.map((p) => p.n));
-  const known = new Set(row.parts.flatMap((p) => (p.outside && !p.outside.unconfirmed ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
+  const known = new Set(row.parts.flatMap((p) => (p.outside && p.outside.unconfirmed !== "again" ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
   const blocked: number[] = [];
   for (const o of given) {
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
@@ -1872,7 +1872,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
       if (p.outside && task.trigger.outsideLast) {
         if (p.state !== "dropped" && p.state !== "fixed") return p;
-        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed" };
+        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed", outside: { ...p.outside, check: true } };
       }
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);

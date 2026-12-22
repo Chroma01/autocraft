@@ -2345,6 +2345,7 @@ export interface OutsideFindings {
   head: string | null;
   settled_at: string | null;
   checked_at: string | null;
+  access: string | null;
 }
 
 export interface OutsideHolds {
@@ -4438,7 +4439,7 @@ export const COLUMNS = {
   opus_review_history: ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "trigger", "job_id", "decision", "doubts", "lifted_at"],
   opus_reviews: ["repo", "number", "head_oid", "run_id", "at", "model", "mode", "base_head", "verdict", "sure", "reason", "fixes", "risks", "base_ref", "seen_at", "disc_hash", "public_review", "summary", "why", "conflicts", "claims", "blocked_by", "workflow", "size_cap", "decision", "doubts"],
   outside_admitted: ["repo", "number", "at"],
-  outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at"],
+  outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at", "access"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
   outside_listings: ["task_id", "listed", "read_at"],
   outside_reads: ["repo", "number", "head", "read_at", "open", "failed_head", "failures", "failed_at"],

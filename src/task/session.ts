@@ -1032,7 +1032,17 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   try {
     if (kind.beforeRun) {
       const p = await kind.beforeRun(db, task, d);
-      if ("end" in p) return p.end;
+      const dropped = p.left?.length && !(await leftBefore(db, run.id, p.left));
+      const begun = dropped ? await dropWork(db, task, run, now(), w) : false;
+      if ("end" in p) {
+        // A run that ends here goes on with nothing: a call an earlier execution left open is taken back.
+        if (!dropped && run.callId !== null && task.kind === "fix") await withdrawRunCalls(db, run.callId, null, "its run ended before a session went on with it");
+        return p.end;
+      }
+      if (dropped) {
+        if (begun) return { end: "infra", layer: "call", error: `the session was given findings that do not count (${p.left!.length}); the task starts again without them` };
+        await beginStage(db, run.id, LEFT_STAGE, { left: p.left }, now());
+      }
       task = p.task;
     }
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
@@ -1281,6 +1291,29 @@ export async function withdrawRunCalls(db: Db, callId: string | null, record: Pa
 export function runCallIds(callId: string | null, record: PassRecord | null): number[] {
   return [...new Set([...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c?.call)]
     .filter((c): c is string => typeof c === "string").map(Number).filter((id) => Number.isSafeInteger(id)))];
+}
+
+/** The journal stage that names what a run's session was never given (KindModule.beforeRun `left`), written once nothing older can be gone on with. */
+const LEFT_STAGE = "left-out";
+
+/** Whether run `runId` began its session without everything in `left`. */
+async function leftBefore(db: Db, runId: number, left: readonly string[]): Promise<boolean> {
+  const known = (await loadStage<{ left?: unknown }, unknown>(db, runId, LEFT_STAGE))?.data.left;
+  return Array.isArray(known) && left.every((x) => known.includes(x));
+}
+
+/**
+ * Drops the work of a task whose session may have been given what no longer counts: the run's calls are withdrawn, the item's
+ * pushing session ends with its workspace (so neither its tree nor its harness session is gone on with), and a progress stop is no
+ * longer gone on from. True when this run had begun: its call, tree and gate stage are on its row, so the caller ends it.
+ */
+async function dropWork(db: Db, task: Task, run: TaskRun, at: string, w: WorkspaceDeps): Promise<boolean> {
+  await withdrawRunCalls(db, run.callId, null, "its session was given findings that do not count");
+  const session = await liveSession(db, task.item, "push");
+  if (session) await endSession(db, session, at, w);
+  const stop = (await taskStops(db, task.id, run.id)).pending;
+  if (stop) await markStop(db, stop.id, false);
+  return run.callId !== null || run.workspaceId !== null || run.requestedWorkspaceId != null;
 }
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */

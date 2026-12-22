@@ -722,8 +722,8 @@ test("a listed finding whose author's write access is not confirmed is filed as 
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
   await addTrackedRepo(db, { name: ITEM.repo, by: "op" });
-  const part = (access?: "write"): ItemRow["parts"][number] => ({
-    n: 1, title: "Guard the width", source: "outside", blocking: false, severity: "medium", state: "listed", outside: { id: "T1", login: "eve", url: null, at: AT, text: "Claim", ...(access && { access }) },
+  const part = (access?: "write", login = "eve"): ItemRow["parts"][number] => ({
+    n: 1, title: "Guard the width", source: "outside", blocking: false, severity: "medium", state: "listed", outside: { id: "T1", login, url: null, at: AT, text: "Claim", ...(access && { access }) },
   });
   await mergedWith(db, [part("write")]);
   const [queued] = await followUpEffects(db, ITEM, AT);
@@ -731,6 +731,11 @@ test("a listed finding whose author's write access is not confirmed is filed as 
   const row = (await loadItemRow(db, ITEM))!;
   assert.ok(await writeItemRow(db, { ...row, parts: [part()] }, row.version));
   assert.deepEqual(await followUpEffects(db, ITEM, AT), []);
+  const again = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...again, parts: [part(undefined, "coderabbitai")] }, again.version));
+  assert.equal((await followUpEffects(db, ITEM, AT)).length, 1, "the stored app's follow-up, in the fix-up's words, is still filed");
+  const last = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...last, parts: [part()] }, last.version));
   await enqueue(db, [queued!], AT);
   const sent: string[][] = [];
   installEffectWriters(coreWriters({ exec: async (_cmd, args) => { sent.push(args); return { code: 1, stdout: "", stderr: "nothing may be sent" }; } }));

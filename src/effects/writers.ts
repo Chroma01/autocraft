@@ -15,7 +15,7 @@ import { InfraError } from "./infra.ts";
 import { isRateLimited, rateLimited } from "../github/unsent.ts";
 import { emit } from "../item/events.ts";
 import { readOutside } from "../task/outside.ts";
-import { uncounted } from "../task/review/outside-access.ts";
+import { leftOut, uncounted } from "../task/review/outside-access.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
@@ -394,7 +394,7 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
   }
   // A part whose author does not count (src/task/review/outside-access.ts) files nothing, also when its filing was queued already.
   const part = e.part === undefined ? undefined : (await loadItemRow(db, e.item))?.parts.find((p) => p.n === e.part);
-  if (part && (uncounted(part) || part.outside?.unconfirmed)) return { skipped: `part ${part.n} is a finding by ${part.outside!.login}, whose write access is not confirmed` };
+  if (part && (uncounted(part) || leftOut(part))) return { skipped: `part ${part.n} is a finding by ${part.outside!.login}, whose write access is not confirmed` };
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
   const compared = comparedIssuesOf(row.result);

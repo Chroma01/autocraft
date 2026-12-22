@@ -10,7 +10,7 @@ import {
   AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
-import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_KEY, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import { isSourceSizeRefusal } from "../build/source-limit.ts";
 import { parsePackagesMissing } from "../build/pods.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
@@ -762,7 +762,7 @@ export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">,
   // The findings a live outside-only fix-up works on are fresh until its run ends: its slot is not yet used up.
   const live = tasks.some((t) => t.kind === "fix" && t.trigger.outsideOnly === true && t.createdAt >= approved.at && (t.state === "queued" || t.state === "running"));
   const left = fresh.length ? outsideLeft(live && !fixesOff ? { sessions: 0 } : counts, fixesOff) : undefined;
-  const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head);
+  const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head && e.effect.key?.startsWith(OUTSIDE_READ_KEY) === true);
   const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
   return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }

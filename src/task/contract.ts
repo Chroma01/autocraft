@@ -89,7 +89,7 @@ export type OutsideFinding = OutsideRef & { text: string };
 /**
  * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
  * (outside_reads) and what the status comment names for one no fix-up worked through. `access`: why its author counts: confirmed
- * write access to the repository, or an app on the operator's list (kept under its `<name>[bot]` login).
+ * write access to the repository, or an app on the operator's list.
  */
 export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; access: "write" | "app"; url: string | null; at: string; file?: string; line?: number };
 /**
@@ -98,6 +98,9 @@ export type OutsideRef = { id: string; kind: "thread" | "review"; login: string;
  */
 export const outsideTitle = (p: Pick<OutsideRef, "kind" | "login" | "file" | "line">): string =>
   (p.kind === "review" ? `review by ${p.login}` : `finding by ${p.login}${p.file ? ` at ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`);
+
+/** The start of an outside-read effect's key, before its item and head: a read that keeps why each finding counts (OutsideRef.access). */
+export const OUTSIDE_READ_KEY = "outside-read:counted:";
 
 /** An outside finding a fix task lists as its part `n`. */
 export type OutsidePart = OutsideFinding & { n: number };
@@ -1100,7 +1103,10 @@ export type KindModule = {
   /** The run's end from the session's report and the harness's own reading of the pod; `input`: the try's inputs, when a session ran. */
   end(task: Task, report: SessionReport, input?: SessionInput): RunEnd;
   /** Reads what the prompt needs before the seed (runTask calls it first, with the session's inputs): a `task` replaces the one run, an `end` is the run's end. */
-  beforeRun?(db: Db, task: Task, inputs: InputDeps): Promise<{ task: Task } | { end: RunEnd }>;
+  beforeRun?(db: Db, task: Task, inputs: InputDeps): Promise<({ task: Task } | { end: RunEnd }) & {
+    /** What it took out of the work an earlier execution may have given its session: none of that execution's calls, session or tree is gone on with. */
+    left?: string[];
+  }>;
   /** The kind's context for its prompt (sessionInput calls it). */
   context?(db: Db, task: Task): Promise<KindContext>;
   /**
