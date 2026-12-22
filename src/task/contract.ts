@@ -110,8 +110,8 @@ export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
  * The outcome a fix-up gave an outside part: `fixed` in its change (or already made at its head); `not-changed`, with the reason
  * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose, with its issue's `title` and `body` in
  * the session's own words. `lens`: the review lens that would have caught a real one. `blocking`, with its `class` when it names one:
- * a follow-up that blocks the merge, of a fix-up that changes no file for outside findings (TaskTrigger.outsideLast) or that ended
- * failed or with a question.
+ * a real one that blocks the merge while it is not fixed; one the session fixed carries it too, with a `title` and `body`, for an end
+ * whose change is not pushed (src/task/outside.ts unpushedBlockers).
  */
 export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string; title?: string; body?: string; blocking?: true; class?: FindingClass };
 

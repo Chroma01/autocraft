@@ -15,6 +15,7 @@ import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { handLate } from "../task/kinds/implement.ts";
 import { GIVEN_BACK, harnessTask, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
+import { unpushedBlockers } from "../task/outside.ts";
 import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
@@ -806,7 +807,7 @@ async function noteOutside(db: Db, task: Task, end: RunEnd, at: string): Promise
   if (end.outcome !== "pushed" && end.outcome !== "nothing-to-do") {
     // A failed end or a question settles only the blockers the reduce planned (outsideBlockers).
     const row = await loadItemRow(db, task.item).catch((e: unknown) => { failed(e); return null; });
-    outcomes = outcomes.filter((o) => row?.parts.some((p) => p.taskId === task.id && p.outside?.id === o.id));
+    outcomes = unpushedBlockers(outcomes).filter((o) => row?.parts.some((p) => p.taskId === task.id && p.outside?.id === o.id));
   }
   await settleOutside(db, task.id, task.item, outcomes, head, at).catch(failed);
 }

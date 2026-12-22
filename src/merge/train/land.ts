@@ -500,13 +500,15 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promis
     }
     if (r.blocked) { out.set(m.number, r.blocked); continue; }
     const item = { repo: ctx.repo, number: m.number };
-    const o = await readOutside(ctx.db, ctx.deps.querier, item, m.head, at, isRateLimited);
+    // Each reading's own time: a reading taken since the pass started would replace one stamped with the pass's (saveOutsideRead).
+    const readAt = ctx.deps.now().toISOString();
+    const o = await readOutside(ctx.db, ctx.deps.querier, item, m.head, readAt, isRateLimited);
     if (!o.ok) {
       if (o.moved || o.failures < REVIEW_READ_FAILURES) unread.set(m.number, "outside review findings");
       else ctx.log(`  ${ctx.repo}#${m.number}: its outside review findings could not be read ${o.failures} times in a row (${o.error}); it lands without them`);
       continue;
     }
-    await emit(ctx.db, { item, at, kind: "outside-read", head: m.head, readAt: at }).catch((e: unknown) => ctx.log(`  ${ctx.repo}#${m.number}: its outside reading was not told to the item: ${e instanceof Error ? e.message : String(e)}`));
+    await emit(ctx.db, { item, at: readAt, kind: "outside-read", head: m.head, readAt }).catch((e: unknown) => ctx.log(`  ${ctx.repo}#${m.number}: its outside reading was not told to the item: ${e instanceof Error ? e.message : String(e)}`));
     const row = await loadItemRow(ctx.db, item);
     const fresh = row?.approved ? freshOutside(o.open, row.parts) : [];
     if (!row?.approved || !fresh.length) continue;

@@ -220,9 +220,10 @@ const OUTCOME_WORDS: Record<string, OutsideOutcome["outcome"]> = { fixed: "fixed
  * The outcome the report gives each listed outside part ("outside": [{"n", "outcome", "reason", "severity", "lens", "title",
  * "body", "blocking"}]): fixed, not-changed (only with a reason, cut to OUTSIDE_REASON_CHARS) or follow-up (only with a title, its
  * issue's title in the session's words, and its body, or the reason when it gives none; the finding's own text is never filed); a
- * lens only when it is one of the review's lenses. A follow-up's "blocking" names its blocking class (findingClassOf); a word that
- * names none keeps it blocking with no class, and none or null makes it not blocking. A part with no readable outcome is left out: it stays unsettled, and the next fix-up lists
- * it again.
+ * lens only when it is one of the review's lenses. "blocking" of a fixed one or a follow-up names its blocking class
+ * (findingClassOf); a word that names none keeps it blocking with no class, and none or null makes it not blocking. A blocking one
+ * has a title and body whatever its outcome: without a title of its own it takes outsideTitle's. A part with no readable outcome is
+ * left out: it stays unsettled, and the next fix-up lists it again.
  */
 export function outsideOutcomes(r: SessionReport, listed: readonly OutsidePart[]): OutsideOutcome[] {
   if (!listed.length || !Array.isArray(r.outside)) return [];
@@ -240,14 +241,22 @@ export function outsideOutcomes(r: SessionReport, listed: readonly OutsidePart[]
     if (outcome === "not-changed" && !reason) return [];
     const lens = typeof o.lens === "string" && (REVIEW_LENSES as readonly string[]).includes(o.lens.trim().toLowerCase()) ? o.lens.trim().toLowerCase() : undefined;
     const severity = outcome === "follow-up" ? severityOf(o.severity) : undefined;
-    const title = outcome === "follow-up" && typeof o.title === "string" ? cutText(o.title.replace(/\s+/g, " ").trim(), OUTSIDE_TITLE_CHARS) : "";
-    if (outcome === "follow-up" && !title) return [];
-    const body = outcome === "follow-up" ? cutText((typeof o.body === "string" ? o.body.trim() : "") || reason, OUTSIDE_BODY_CHARS) : "";
-    const cls = outcome !== "follow-up" ? null : o.blocking === true ? undefined : typeof o.blocking === "string" && o.blocking.trim() ? findingClassOf(o.blocking) : null;
+    const cls = outcome === "not-changed" ? null : o.blocking === true ? undefined : typeof o.blocking === "string" && o.blocking.trim() ? findingClassOf(o.blocking) : null;
     const blocking = cls === null ? {} : { blocking: true as const, ...(cls && { class: cls }) };
+    const described = outcome === "follow-up" || cls !== null;
+    const title = !described ? "" : (typeof o.title === "string" ? cutText(o.title.replace(/\s+/g, " ").trim(), OUTSIDE_TITLE_CHARS) : "") || (cls !== null ? outsideTitle(p) : "");
+    if (described && !title) return [];
+    const body = described ? cutText((typeof o.body === "string" ? o.body.trim() : "") || reason, OUTSIDE_BODY_CHARS) : "";
     return [{ ...p, outcome, ...(reason && { reason }), ...(severity && { severity }), ...(lens && outcome !== "not-changed" && { lens }), ...(title && { title }), ...(body && { body }), ...blocking }];
   });
 }
+
+/**
+ * The findings a fix-up that pushed nothing confirmed as blocking the merge (TaskResult.outside), each as the follow-up it still is:
+ * one the session fixed was fixed only in the change that was not pushed.
+ */
+export const unpushedBlockers = (outside: readonly OutsideOutcome[] | undefined): OutsideOutcome[] =>
+  (outside ?? []).flatMap((o) => (o.blocking && o.outcome !== "not-changed" ? [{ ...o, outcome: "follow-up" as const }] : []));
 
 const cutText = (s: string, max: number): string => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
 

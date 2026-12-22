@@ -8,6 +8,7 @@ import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, out
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
+import { unpushedBlockers } from "../task/outside.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
@@ -1575,6 +1576,13 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
   const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing") && stops.pending !== null;
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, ...(!keepSession && { sessionId: null }), ...patch } });
   const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
+  // A fix-up for outside findings alone that confirmed a blocker is not tried again: a second try starts a fresh session, which may
+  // miss it. A person is asked about it.
+  if (task.trigger.outsideOnly && end.end === "outcome" && unpushedBlockers(end.result?.outside).length) {
+    it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
+    outsideBlockers(it, task, end.result, at);
+    return;
+  }
   // A fix-up for outside findings alone waits for no layer, deploy, image or limit, which would hold the merge: it ends, its findings
   // are left, and no other starts at a head where this one is stuck.
   if (task.trigger.outsideOnly && (d.type === "infra" || d.type === "fault" || d.type === "hold")) {
@@ -1624,8 +1632,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
       // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix. Nor does a fix-up for outside findings
-      // alone, but for a blocker it confirmed: the others are left, and the merge goes on.
-      if (task.trigger.outsideOnly) outsideBlockers(it, task, end.end === "outcome" ? end.result : undefined, at);
+      // alone: they are left, and the merge goes on.
       if (task.trigger.carFix || task.trigger.outsideOnly) break;
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
@@ -1675,12 +1682,12 @@ const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, 
  * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The other
  * parts' titles name who raised the finding and where (outsideTitle); the part keeps the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
  * item already has at the same newest comment is not added again. The highest number the run listed is kept (ItemRow.outsideN), so
- * no later part takes the number of a finding the run left unsettled. A fix-up that changed no file for outside findings
- * (TaskTrigger.outsideLast) plans a blocking follow-up instead: a blocking part with its class that counts as found not made twice,
- * so its fix asks a person as checkStops asks, and the question holds while it stays planned (next.ts causeHolds); so does the caller
- * with `plans` (outsideBlockers). Pure.
+ * no later part takes the number of a finding the run left unsettled. A fix-up for outside findings alone, or one that changed no file
+ * for them (TaskTrigger.outsideOnly, outsideLast), plans a blocking follow-up instead: a blocking part with its class that counts as
+ * found not made twice, so its fix asks a person as checkStops asks, and the question holds while it stays planned (next.ts
+ * causeHolds). Pure.
  */
-function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | null, at: string, plans = task.trigger.outsideLast === true): void {
+function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | null, at: string): void {
   const row = it.row;
   if (task.kind !== "fix" || result.reportLost) return;
   if (result.outsideN !== undefined) row.outsideN = Math.max(row.outsideN ?? 0, result.outsideN);
@@ -1689,6 +1696,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
   const taken = new Set(row.parts.map((p) => p.n));
   const known = new Set(row.parts.flatMap((p) => (p.outside && p.outside.unconfirmed !== "again" ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
   const blocked: number[] = [];
+  const plans = task.trigger.outsideOnly === true || task.trigger.outsideLast === true;
   for (const o of given) {
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
     const n = taken.has(o.n) ? nextFree(row, taken) : o.n;
@@ -1709,12 +1717,13 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
 }
 
 /**
- * A fix-up for outside findings alone that ended failed or with a question (`result`): each finding it confirmed as blocking the merge
- * becomes a planned blocking part that asks a person, as outsideEnds plans one. What it said of the others settles nothing. Pure.
+ * A fix-up for outside findings alone that ended failed or with a question (`result`): each finding it confirmed as blocking the merge,
+ * one it fixed in the change that was not pushed too, becomes a planned blocking part that asks a person, as outsideEnds plans one. What
+ * it said of the others settles nothing. Pure.
  */
 function outsideBlockers(it: Intent, task: Task, result: TaskResult | undefined, at: string): void {
-  const blocking = (result?.outside ?? []).filter((o) => o.outcome === "follow-up" && o.blocking);
-  if (result && blocking.length) outsideEnds(it, task, { ...result, outside: blocking }, null, at, true);
+  const blocking = unpushedBlockers(result?.outside);
+  if (result && blocking.length) outsideEnds(it, task, { ...result, outside: blocking }, null, at);
 }
 
 /**
