@@ -89,9 +89,10 @@ export type OutsideFinding = OutsideRef & { text: string };
 /**
  * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
  * (outside_reads) and what the status comment names for one no fix-up worked through. `access`: why its author counts: confirmed
- * write access to the repository, or an app on the operator's list.
+ * write access to the repository, or an app on the operator's list. `posted`: when that newest comment became visible, later than `at` for
+ * one written in a draft review; absent on a reading stored without it, where `at` stands in.
  */
-export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; access: "write" | "app"; url: string | null; at: string; file?: string; line?: number };
+export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; access: "write" | "app"; url: string | null; at: string; posted?: string; file?: string; line?: number };
 /**
  * An outside part's title: who raised it and where, never what it says ("finding by <login> at <file>:<line>", "review by
  * <login>"). Its text stays in OutsideSource.text.
@@ -109,7 +110,8 @@ export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
  * The outcome a fix-up gave an outside part: `fixed` in its change (or already made at its head); `not-changed`, with the reason
  * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose, with its issue's `title` and `body` in
  * the session's own words. `lens`: the review lens that would have caught a real one. `blocking`, with its `class` when it names one:
- * a follow-up of a fix-up that changes no file for outside findings (TaskTrigger.outsideLast) that blocks the merge.
+ * a follow-up that blocks the merge, of a fix-up that changes no file for outside findings (TaskTrigger.outsideLast) or that ended
+ * failed or with a question.
  */
 export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string; title?: string; body?: string; blocking?: true; class?: FindingClass };
 
@@ -131,8 +133,9 @@ export type TaskTrigger = {
    */
   outside?: OutsidePart[];
   /**
-   * `fix`: started for open outside findings alone, with no part of the item to make (src/item/next.ts). However it ends it asks
-   * nobody and carries nothing: its findings are left and the merge goes on (src/task/outside.ts outsideLeft).
+   * `fix`: started for open outside findings alone, with no part of the item to make (src/item/next.ts). However it ends it
+   * carries nothing, its findings are left and the merge goes on (src/task/outside.ts outsideLeft); only one it confirmed as blocking
+   * the merge asks a person (src/item/reduce.ts outsideBlockers).
    */
   outsideOnly?: true;
   /**
@@ -484,12 +487,18 @@ export type TaskResult = {
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
   /**
-   * `fix` (pushed, nothing-to-do): the outside findings the run listed and the outcome the session gave each (src/task/outside.ts);
-   * one with no readable outcome is left out, so the next fix-up lists it again. The reducer adds them as outside parts.
+   * `fix`: the outside findings the run listed and the outcome the session gave each (src/task/outside.ts); one with no readable
+   * outcome is left out, so the next fix-up lists it again. The reducer adds those of a push or a nothing-to-do as outside parts, and
+   * of a fix-up for outside findings alone that ended otherwise only the blocking ones.
    */
   outside?: OutsideOutcome[];
   /** `fix`: the highest part number the run gave an outside finding, settled or not (ItemRow.outsideN). */
   outsideN?: number;
+  /**
+   * `fix` for outside findings alone (failed): what ended it (repeated infrastructure failures, AutoCraft's own fault, a source,
+   * clone or image that cannot run it) stands at its head, so no other starts there.
+   */
+  stuck?: true;
   /**
    * `fix`, `do` a person asked for with instructions: the parts of the item those instructions leave out of the pull request, as
    * the session read them (SessionReport.dropped). The reducer drops each one the instructions name by number (personDrops).

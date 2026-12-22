@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
 import type { RunEnd, TaskTrigger } from "../src/task/contract.ts";
+import { AUTO_RULE } from "../src/item/contract.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
 import { ask } from "../src/item/questions.ts";
@@ -43,14 +45,14 @@ const recheck = (w: World, min: number) => recheckItem(w.db, item, at(min), "swe
 const fixes = async (w: World) => (await tasksOf(w.db, item)).filter((t) => t.kind === "fix");
 const reads = async (w: World) => (await effectsOf(w.db, item)).filter((e) => e.effect.kind === "outside-read");
 
-/** A fix-up of the PR whose session ended with `end`, applied by the reducer; `last`: its earlier try failed too. */
-async function fixEnds(w: World, trigger: TaskTrigger, end: RunEnd, min: number, last = false): Promise<void> {
+/** A fix-up of the PR whose session ended with `end`, applied by the reducer; `last`: its earlier try ended so too, or that many runs in all. */
+async function fixEnds(w: World, trigger: TaskTrigger, end: RunEnd, min: number, last: boolean | number = false): Promise<void> {
   const live = (await fixes(w)).find((t) => t.state === "queued");
   const task = live ?? await insertTask(w.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: HEAD }, at(min));
   await w.db.prepare("UPDATE item_sessions SET state = 'ended', ended_at = ? WHERE state = 'live'").run(at(min));
   const session = await insertSession(w.db, { item, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: at(min) });
   await bindTaskSession(w.db, task.id, session.id);
-  for (const n of last ? [1, 2] : [1]) {
+  for (let n = 1; n <= (last === true ? 2 : last || 1); n++) {
     await moveTask(w.db, task.id, ["queued"], { state: "running", at: at(min) });
     const run = await insertRun(w.db, { taskId: task.id, try: n, runner: { login: OPERATOR, helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
     await endRun(w.db, run.id, end, { at: at(min + n) });
@@ -72,11 +74,14 @@ async function mergesWithout(w: World, why: string, what: string): Promise<void>
 }
 
 test("a fix-up for outside findings alone asks nobody however it ends: its findings are left and the merge goes on", async () => {
-  const ends: [string, RunEnd, boolean][] = [
+  const ends: [string, RunEnd, boolean | number][] = [
     ["failed twice", FAILED, true],
     ["cannot", { end: "outcome", outcome: "failed", why: "a protected file", cannot: { rule: "protected-file", detail: "README.md is protected" } }, false],
     ["cannot push", { end: "outcome", outcome: "failed", why: "the push was refused", cannot: { rule: "cannot-push", detail: "the fork does not allow edits by maintainers" } }, false],
     ["needs a decision", { end: "outcome", outcome: "needs-decision", result: { summary: "Which one?", question: { text: "Which one?", kind: "decision", recommendation: [], options: [] } } } as unknown as RunEnd, false],
+    ["infrastructure failures past the backoffs", { end: "infra", layer: "github", error: "GitHub did not answer" }, 4],
+    ["AutoCraft's own fault", { end: "fault", error: "x is not a function" }, false],
+    ["a source over its limit", { end: "source-size", head: HEAD, on: "pr", bytes: 9, limitBytes: 1, setting: "source_max_mib", error: "the source is too large" }, false],
   ];
   for (const [what, end, last] of ends) {
     const w = await setup();
@@ -84,6 +89,67 @@ test("a fix-up for outside findings alone asks nobody however it ends: its findi
     await mergesWithout(w, "failed", what);
     assert.equal((await fixes(w)).length, 1, `${what}: no other fix-up starts for the same finding`);
   }
+});
+
+test("a fix-up for outside findings alone retries an infrastructure failure, and starts no second one at a head where it was stuck", async () => {
+  const w = await setup();
+  await fixEnds(w, OUTSIDE, { end: "infra", layer: "github", error: "GitHub did not answer" }, 5, 3);
+  assert.deepEqual((await fixes(w)).map((t) => t.state), ["queued"], "the third failure still backs off");
+  const v = await setup();
+  await fixEnds(v, OUTSIDE, { end: "fault", error: "x is not a function" }, 5);
+  await saveOutsideRead(v.db, item, HEAD, [finding("T1", -10), finding("T2", 20)], at(21));
+  await recheck(v, 22);
+  assert.equal((await fixes(v)).length, 1);
+  assert.equal((await loadItemRow(v.db, item))?.mergeQueued?.head, HEAD);
+});
+
+test("a queued fix-up for outside findings alone is cancelled when automatic fixes are switched off, and its findings are left", async () => {
+  const w = await setup();
+  await w.db.prepare("UPDATE item_state SET approved_by = ? WHERE repo = 'app' AND number = 1").run(AUTO_RULE);
+  await insertTask(w.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: OUTSIDE, requestedBy: null, headAtStart: HEAD }, at(2));
+  await setRepoSwitches(w.db, [{ repo: "app", on: false, switch: "fix" }], OPERATOR);
+  await recheck(w, 3);
+  assert.deepEqual((await fixes(w)).map((t) => t.state), ["cancelled"]);
+  const row = await loadItemRow(w.db, item);
+  assert.notEqual(row?.wait?.kind, "paused");
+  assert.equal(row?.outsideLeft?.why, "fixes-off");
+});
+
+test("a blocker a fix-up for outside findings confirmed asks a person when it ends without a push; its other findings are left", async () => {
+  const said = (id: string, n: number, blocking: boolean) => ({ ...finding(id, -10), text: "The save drops a page.", n, outcome: "follow-up" as const, title: `Defect ${id}`, body: "In our words.", ...(blocking && { blocking: true as const, class: "data-loss" as const }) });
+  const result = { summary: "Could not make it", outside: [said("T1", 1, true), said("T2", 2, false)], outsideN: 2 };
+  const ends: [string, RunEnd, boolean][] = [
+    ["failed twice", { end: "outcome", outcome: "failed", why: "could not make it", result }, true],
+    ["cannot", { end: "outcome", outcome: "failed", why: "a protected file", cannot: { rule: "protected-file", detail: "README.md is protected" }, result }, false],
+    ["needs a decision", { end: "outcome", outcome: "needs-decision", result: { ...result, question: { text: "Which one?", kind: "decision", recommendation: [], options: [] } } } as unknown as RunEnd, false],
+  ];
+  for (const [what, end, last] of ends) {
+    const w = await setup();
+    await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), finding("T2", -10)], at(2));
+    await fixEnds(w, OUTSIDE, end, 5, last);
+    await recheck(w, 20);
+    const row = await loadItemRow(w.db, item);
+    assert.deepEqual(row?.parts.map((p) => [p.outside?.id, p.state, p.blocking, p.class]), [["T1", "planned", true, "data-loss"]], `${what}: only the blocker is a part`);
+    assert.match((await openQuestion(w.db, item))?.text ?? "", /blocking the merge/, `${what}: it asks, and the question stays`);
+    assert.equal(row?.mergeQueued, null, `${what}: the merge waits`);
+    assert.deepEqual(row?.outsideLeft?.findings.map((f) => f.id), ["T2"], what);
+  }
+});
+
+test("a finding of a draft review submitted after a fix-up was queued is newer than it, whenever the draft was started", async () => {
+  const w = await setup();
+  await fixEnds(w, OUTSIDE, FAILED, 5, true);
+  await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), { ...finding("T2", -5), posted: at(20) }], at(21));
+  await recheck(w, 22);
+  assert.equal((await fixes(w)).filter((t) => t.state === "queued" && t.trigger.outsideOnly).length, 1);
+});
+
+test("an older reading that ends later does not replace a newer one", async () => {
+  const w = await setup();
+  await saveOutsideRead(w.db, item, HEAD, [finding("T2", 5)], at(6));
+  await saveOutsideRead(w.db, item, HEAD, [], at(4));
+  const read = (await loadOutsideReads(w.db, [item])).get("app#1");
+  assert.deepEqual([read?.at, read?.open?.map((f) => f.id)], [at(6), ["T2"]]);
 });
 
 test("a finding newer than a failed fix-up for outside findings starts another, and asks nobody about the failed tries at the head", async () => {

@@ -93,7 +93,7 @@ export async function checkOutside(db: Db, item: ItemKey, checks: readonly { id:
  * A pull request's latest outside reading (outside_reads) that worked: `open` is every open outside finding at `head`, without its
  * text, and null while no read worked (`head` is then the first failed read's, and null when none was made). A stored reading with a finding
  * that does not say why its author counts (OutsideRef.access) is no reading (`open` null): the pull request is read again. `failures`:
- * the reads in a row that failed since, at `failedHead`. `reviews`: when each login's newest review was made, as the mirror holds them.
+ * the reads in a row that failed since, at `failedHead`. `reviews`: when each login's newest review was submitted, as the mirror holds them.
  */
 export type OutsideRead = { head: string | null; at: string | null; open: OutsideRef[] | null; failures: number; failedHead: string | null; reviews: { author: string; at: string }[] };
 
@@ -101,7 +101,7 @@ const refOf = (x: Record<string, unknown>): OutsideRef[] => {
   if (typeof x.id !== "string" || typeof x.at !== "string" || typeof x.login !== "string" || (x.access !== "write" && x.access !== "app")) return [];
   return [{
     id: x.id, at: x.at, login: x.login, access: x.access, kind: x.kind === "review" ? "review" : "thread", url: typeof x.url === "string" ? x.url : null,
-    ...(typeof x.file === "string" && { file: x.file }), ...(typeof x.file === "string" && typeof x.line === "number" && { line: x.line }),
+    ...(typeof x.posted === "string" && { posted: x.posted }), ...(typeof x.file === "string" && { file: x.file }), ...(typeof x.file === "string" && typeof x.line === "number" && { line: x.line }),
   }];
 };
 
@@ -146,7 +146,8 @@ export async function loadOutsideReads(db: Db, keys: readonly ItemKey[]): Promis
 
 /**
  * Stores a live reading of `item`'s open outside findings at `head`, which GitHub confirmed is the PR's head, or a failed read there.
- * `open` from a read that worked replaces the reading, whatever head it was at, and ends the failures. A failed read (null) leaves
+ * `open` from a read that worked replaces the reading, whatever head it was at, and ends the failures, unless the stored reading was
+ * taken later (`at`): two reads can end in the other order than they were taken. A failed read (null) leaves
  * the reading as it is, at any head, and counts the failures in a row at `head`. Returns the failures in a row at `head` now.
  * 2 statements.
  */
@@ -154,10 +155,11 @@ export async function saveOutsideRead(db: Db, item: ItemKey, head: string, open:
   const q = queryDb(db);
   const key = { repo: item.repo, number: item.number };
   if (open) {
-    const kept = open.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, access: f.access, url: f.url, ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) }));
+    const kept = open.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, access: f.access, url: f.url, ...(f.posted && { posted: f.posted }), ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) }));
     const row = { head, read_at: at, open: JSON.stringify(kept), failed_head: null, failures: 0, failed_at: null };
     await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.insertInto("main.outside_reads").values({ ...key, ...row })
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failed_head", "failures", "failed_at"]))))));
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failed_head", "failures", "failed_at"]))
+        .where((eb) => { const was = eb.ref("outside_reads.read_at" as never); return eb.or([eb(was, "is", null as never), eb(was, "<=", at as never)]); })))));
     return 0;
   }
   return await retryRows(db, () => atomically(db, 2, async () => {

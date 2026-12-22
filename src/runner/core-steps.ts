@@ -800,9 +800,15 @@ async function noteOutside(db: Db, task: Task, end: RunEnd, at: string): Promise
     }).catch(failed);
     return;
   }
-  if (task.kind !== "fix" || end.end !== "outcome" || (end.outcome !== "pushed" && end.outcome !== "nothing-to-do") || !end.result.outside?.length) return;
+  if (task.kind !== "fix" || end.end !== "outcome" || !end.result?.outside?.length) return;
   const head = end.outcome === "pushed" ? end.pushedHead ?? null : task.headAtStart;
-  await settleOutside(db, task.id, task.item, end.result.outside, head, at).catch(failed);
+  let outcomes = end.result.outside;
+  if (end.outcome !== "pushed" && end.outcome !== "nothing-to-do") {
+    // A failed end or a question settles only the blockers the reduce planned (outsideBlockers).
+    const row = await loadItemRow(db, task.item).catch((e: unknown) => { failed(e); return null; });
+    outcomes = outcomes.filter((o) => row?.parts.some((p) => p.taskId === task.id && p.outside?.id === o.id));
+  }
+  await settleOutside(db, task.id, task.item, outcomes, head, at).catch(failed);
 }
 
 /**

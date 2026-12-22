@@ -27,10 +27,10 @@ export const DISCUSSION_QUERY = `query($owner: String!, $name: String!, $number:
       author { login }
       headRefOid
       comments(last: 100) { nodes { author { login __typename } authorAssociation createdAt body } }
-      reviews(last: 100) { nodes { id url author { login __typename } authorAssociation createdAt body state } }
+      reviews(last: 100) { nodes { id url author { login __typename } authorAssociation createdAt submittedAt body state } }
       reviewThreads(last: 100) { nodes { id isResolved isOutdated path line originalLine
-        head: comments(first: 1) { nodes { id url author { login __typename } authorAssociation createdAt body } }
-        tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation createdAt body } } } }
+        head: comments(first: 1) { nodes { id url author { login __typename } authorAssociation createdAt publishedAt body } }
+        tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation createdAt publishedAt body } } } }
     }
   }
 }`;
@@ -43,16 +43,16 @@ export const OUTSIDE_QUERY = `query($owner: String!, $name: String!, $number: In
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       headRefOid
-      reviews(last: 100) { nodes { id url author { login __typename } authorAssociation createdAt body state } }
+      reviews(last: 100) { nodes { id url author { login __typename } authorAssociation createdAt submittedAt body state } }
       reviewThreads(last: 100) { nodes { id isResolved isOutdated path line originalLine
-        head: comments(first: 1) { nodes { id url author { login __typename } authorAssociation createdAt body } }
-        tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation createdAt body } } } }
+        head: comments(first: 1) { nodes { id url author { login __typename } authorAssociation createdAt publishedAt body } }
+        tail: comments(last: 3) { nodes { id author { login __typename } authorAssociation createdAt publishedAt body } } } }
     }
   }
 }`;
 
 export type Author = { login?: string; __typename?: string } | null;
-type Node = { id?: string; url?: string; author?: Author; authorAssociation?: string; createdAt?: string; body?: string; state?: string };
+type Node = { id?: string; url?: string; author?: Author; authorAssociation?: string; createdAt?: string; submittedAt?: string | null; publishedAt?: string | null; body?: string; state?: string };
 type ThreadNode = { id?: string; isResolved?: boolean; isOutdated?: boolean; path?: string; line?: number | null; originalLine?: number | null; head?: { nodes?: Node[] }; tail?: { nodes?: Node[] } };
 /** The pull request as DISCUSSION_QUERY returns it. */
 export type LivePr = { author?: Author; headRefOid?: string; comments?: { nodes?: Node[] }; reviews?: { nodes?: Node[] }; reviewThreads?: { nodes?: ThreadNode[] } };
@@ -149,6 +149,7 @@ export function outsideFindings(pr: LivePr, own: (login: string | null) => boole
  * Every open outside finding of a pull request: every unresolved review thread whose code is current and every submitted review
  * body with text that was neither dismissed nor an approval, by an author who may raise one (`access`, src/task/review/outside-access.ts).
  * A thread AutoCraft's own comment opened is its own finding's discussion, not an outside one. `at`: its newest comment that counts;
+ * `posted`: when that comment became visible, which for one written in a draft review is the review's submission, after `at`;
  * a reply by anyone else is left out of the text and moves nothing. Each text cut to ENTRY_CHARS (a reply to half that). All text
  * here is untrusted.
  */
@@ -156,16 +157,17 @@ export function openFindings(pr: LivePr, own: (login: string | null) => boolean,
   const found: OutsideFinding[] = [];
   for (const { node: r, text } of openReviews(pr, own)) {
     const by = access(r.author);
-    if (by) found.push({ id: r.id!, kind: "review", ...by, url: r.url ?? null, at: r.createdAt!, text: clip(text, ENTRY_CHARS) });
+    if (by) found.push({ id: r.id!, kind: "review", ...by, url: r.url ?? null, at: r.createdAt!, posted: r.submittedAt ?? r.createdAt!, text: clip(text, ENTRY_CHARS) });
   }
   for (const { node: t, first, text: said, replies: all } of openThreads(pr, own)) {
     const by = access(first.author);
     if (!by) continue;
     const replies = all.flatMap((r) => { const from = access(r.author); return from ? [{ ...r, from: from.login }] : []; });
     const at = [first.createdAt!, ...replies.map((r) => r.createdAt ?? "")].sort().at(-1)!;
+    const posted = [first, ...replies].map((r) => r.publishedAt ?? r.createdAt ?? "").sort().at(-1)!;
     const text = [clip(said, ENTRY_CHARS), ...replies.map((r) => `reply by ${r.from}: ${clip(cleanBody(r.body), ENTRY_CHARS / 2)}`)].join("\n");
     const line = t.line ?? t.originalLine ?? null;
-    found.push({ id: t.id!, kind: "thread", ...by, url: first.url ?? null, at, ...(t.path && { file: t.path }), ...(t.path && line && { line }), text });
+    found.push({ id: t.id!, kind: "thread", ...by, url: first.url ?? null, at, posted, ...(t.path && { file: t.path }), ...(t.path && line && { line }), text });
   }
   return found;
 }

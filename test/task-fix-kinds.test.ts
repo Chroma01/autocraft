@@ -250,6 +250,16 @@ test("fix: open outside findings become outside parts with their outcomes, and o
   }
 });
 
+test("fix: a failed end and a question keep what the session found of the outside findings", () => {
+  const task = { id: 1, item, kind: "fix", trigger: { parts: [], outsideOnly: true, outside: [{ id: "T1", kind: "thread", n: 3, login: "dana", access: "write", url: null, at: T0, text: "Drops a page." }] } } as unknown as Task;
+  const outside = [{ n: 3, outcome: "follow-up", title: "The save drops a page", body: "In our words.", blocking: "data-loss" }];
+  for (const report of [{ outcome: "failed", summary: "no", outside }, { outcome: "needs-decision", summary: "Which?", question: { kind: "decision", text: "Which?" }, outside }] as unknown as SessionReport[]) {
+    const end = fixKind.end(task, report, {} as never) as { outcome: string; result?: { outside?: { id: string; class?: string }[] } };
+    assert.equal(end.outcome, report.outcome);
+    assert.deepEqual(end.result?.outside?.map((o) => [o.id, o.class]), [["T1", "data-loss"]], report.outcome);
+  }
+});
+
 /** An outside part a fix-up settled as not changed: another reviewer's words in its source. */
 const outsidePart = (n: number, o: Partial<Part> = {}): Part => ({
   n, title: `finding by reviewbot at src/png.rs:${n}`, source: "outside", blocking: false, state: "dropped", droppedAt: T0, droppedWhy: "src/png.rs:3 already checks the width", taskId: 1,

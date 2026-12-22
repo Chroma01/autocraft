@@ -15,8 +15,8 @@
 // out of its car. Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
 // cannot push to, once a fix-up for outside findings alone failed on them, or once OUTSIDE_SESSIONS_MAX such fix-ups ran since the
 // approval. The merge goes on and the status comment names the findings no fix-up worked through. A fix-up for outside findings
-// alone never asks a person and never carries the PR, however it ends (src/item/reduce.ts), and its tries count apart from those of
-// the parts' fix-ups (triesKey). Review activity newer than the reading (newerActivity) is read again at the same head.
+// alone never holds the merge and never carries the PR, however it ends (src/item/reduce.ts), but for a finding it confirmed as blocking
+// the merge, which asks a person. Its tries count apart from those of the parts' fix-ups (triesKey). Review activity newer than the reading (newerActivity) is read again at the same head.
 // After OUTSIDE_ROUNDS_MAX finished fix-ups that listed outside findings on code AutoCraft's own fix-ups wrote, the next fix-up
 // changes no file for outside findings (TaskTrigger.outsideLast): each becomes a reason or a follow-up, and a blocking one asks a
 // person.
@@ -78,11 +78,12 @@ type OutsideTask = Parameters<typeof outsideCounts>[0][number];
  * Why the fresh outside findings at `head` start no fix-up (OutsideWhy); undefined when one starts for them, or there are none. The
  * planner (src/item/facts.ts outsideOf) and the landing (src/merge/train/land.ts reviewBlocks) both go by it. `fixes-off`: a switch
  * pauses fix-ups (outsideFixesPaused). `cannot-push`: pushDenied. `failed`: a fix-up for outside findings alone, queued since each
- * one's newest comment, ended failed or with a question; a newer finding or comment starts another. `used-up`: OUTSIDE_SESSIONS_MAX
+ * one's newest comment was posted, ended failed or with a question; a newer finding or comment starts another, unless one is stuck at
+ * this head (TaskResult.stuck). `used-up`: OUTSIDE_SESSIONS_MAX
  * such fix-ups ran since the approval, or as many ended at this head without a push, sessions or not. While such a fix-up is live
  * its findings are not left for want of fix-ups.
  */
-export function outsideLeft(o: { fresh: readonly Pick<OutsideRef, "at">[]; tasks: readonly OutsideTask[]; approvedAt: string; head: string; fixesOff: boolean; pushDenied: boolean }): OutsideWhy | undefined {
+export function outsideLeft(o: { fresh: readonly Pick<OutsideRef, "at" | "posted">[]; tasks: readonly OutsideTask[]; approvedAt: string; head: string; fixesOff: boolean; pushDenied: boolean }): OutsideWhy | undefined {
   if (!o.fresh.length) return undefined;
   if (o.fixesOff) return "fixes-off";
   if (o.pushDenied) return "cannot-push";
@@ -90,12 +91,12 @@ export function outsideLeft(o: { fresh: readonly Pick<OutsideRef, "at">[]; tasks
   if (alone.some((t) => t.state === "queued" || t.state === "running")) return undefined;
   const done = alone.filter((t) => t.state === "done");
   const failed = Math.max(...done.filter((t) => t.outcome === "failed" || t.outcome === "needs-decision").map((t) => Date.parse(t.createdAt)));
-  if (o.fresh.every((f) => Date.parse(f.at) <= failed)) return "failed";
+  if (done.some((t) => t.headAtStart === o.head && t.result?.stuck) || o.fresh.every((f) => Date.parse(f.posted ?? f.at) <= failed)) return "failed";
   const atHead = done.filter((t) => t.headAtStart === o.head && t.outcome !== "pushed").length;
   return outsideCounts(o.tasks, o.approvedAt).sessions >= OUTSIDE_SESSIONS_MAX || atHead >= OUTSIDE_SESSIONS_MAX ? "used-up" : undefined;
 }
 
-/** GitHub gives times in whole seconds, and a review's creation up to a second before its submission: a read this soon after it may have missed it. */
+/** GitHub gives a review's submission in whole seconds: a read this soon after that time may have been made before it. */
 const ACTIVITY_SKEW_MS = 2000;
 /** Whether what was read (or queued to be read) at `at` holds the review activity of `activity`. */
 export const readCovers = (at: string | null, activity: string): boolean => at !== null && Date.parse(at) >= Date.parse(activity) + ACTIVITY_SKEW_MS;
