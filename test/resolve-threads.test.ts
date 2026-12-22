@@ -83,10 +83,11 @@ function github() {
 
 /** An item whose review posted a comment per part, with the parts fixed at FIXED. */
 async function world(parts: number[]) {
-  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const t = await testDatabase();
   const db = await t.open({ app: true });
   await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('demo', 'acme', 'main')").run();
+  // After the row: opening a Postgres database reads the owners from its table.
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(AT);
   await writeSetting(db, "core_v2", "1");
   await writeSetting(db, "app_slugs", JSON.stringify(["autocraft-app"]));
