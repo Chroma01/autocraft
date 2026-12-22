@@ -99,13 +99,14 @@ const openOf = (s: string | null): OutsideRead["open"] => {
 
 type Pairs = readonly (readonly [string, number])[];
 
-/** outsideReadsFrom's statement: the outside readings and review times of those of the PRs `pairs` names that are approved for merge. */
-export const outsideReadsQuery = (db: Db, pairs: Pairs) => queryDb(db).k.selectFrom("main.item_state as s")
-  .leftJoin("main.outside_reads as o", (j) => j.onRef("o.repo", "=", "s.repo").onRef("o.number", "=", "s.number"))
-  .select((eb) => ["s.repo", "s.number", "o.head", "o.read_at", "o.open", "o.failures", "o.failed_head",
-    kx.jsonRows(db, eb.selectFrom("main.comments as c").select((e) => ["c.author", e.fn.max("c.created_at").as("at")]).whereRef("c.repo", "=", "s.repo").whereRef("c.number", "=", "s.number")
+/** outsideReadsFrom's statement: the outside reading and review times of each of the PRs `pairs` names that has a reading or is approved for merge. */
+export const outsideReadsQuery = (db: Db, pairs: Pairs) => queryDb(db).k.selectFrom(kx.refPairs(db, pairs, "k"))
+  .leftJoin("main.outside_reads as o", (j) => j.onRef("o.repo", "=", "k.repo").onRef("o.number", "=", "k.number"))
+  .leftJoin("main.item_state as s", (j) => j.onRef("s.repo", "=", "k.repo").onRef("s.number", "=", "k.number"))
+  .select((eb) => ["k.repo", "k.number", "o.head", "o.read_at", "o.open", "o.failures", "o.failed_head",
+    kx.jsonRows(db, eb.selectFrom("main.comments as c").select((e) => ["c.author", e.fn.max("c.created_at").as("at")]).whereRef("c.repo", "=", "k.repo").whereRef("c.number", "=", "k.number")
       .where("c.kind", "=", "review").where("c.author", "is not", null).where("c.created_at", "is not", null).groupBy("c.author")).as("reviews")])
-  .where("s.goal", "=", "merge").where("s.approved_by", "is not", null).where(kx.refIn(db, "s", pairs));
+  .where((eb) => eb.or([eb("o.repo", "is not", null), eb.and([eb("s.goal", "=", "merge"), eb("s.approved_by", "is not", null)])]));
 
 /** outsideReadsQuery's rows into `out`, by item id. */
 export function outsideReadsFrom(rows: readonly Record<string, any>[], out = new Map<string, OutsideRead>()): Map<string, OutsideRead> {
@@ -115,7 +116,7 @@ export function outsideReadsFrom(rows: readonly Record<string, any>[], out = new
   return out;
 }
 
-/** The latest outside reading and review times of each of `keys` approved for merge, by item id. 1 statement per chunk. */
+/** The latest outside reading and review times of each of `keys` that has a reading or is approved for merge, by item id. 1 statement per chunk. */
 export async function loadOutsideReads(db: Db, keys: readonly ItemKey[]): Promise<Map<string, OutsideRead>> {
   const out = new Map<string, OutsideRead>();
   const q = queryDb(db);
