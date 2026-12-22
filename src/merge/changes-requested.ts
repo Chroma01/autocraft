@@ -165,16 +165,17 @@ export type ReviewText = {
 /** Who counts in a reading of the reviews: a login's checked write access to the repo (src/remote/permission.ts freshWrite), and AutoCraft's own logins. */
 export type ReviewAccess = { access: (login: string) => Promise<WriteCheck>; own: (login: string) => boolean };
 
-const THREAD_COMMENTS = "comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { author { login __typename } body pullRequestReview { id } } }";
+/** The fields of a page of a thread's comments. */
+export const THREAD_COMMENTS = "pageInfo { hasNextPage endCursor } nodes { author { login __typename } body pullRequestReview { id } }";
 /** The reviews by node id, and a page of the PR's review threads (a comment's review tells whose thread it is). */
 export const REVIEW_TEXTS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $ids: [ID!]!, $after: String) {
   nodes(ids: $ids) { ... on PullRequestReview { id state body submittedAt author { login } commit { oid } } }
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    reviewThreads(first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved resolvedBy { login } isOutdated path line ${THREAD_COMMENTS.replace(", after: $after", "")} } }
+    reviewThreads(first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved resolvedBy { login } isOutdated path line comments(first: 100) { ${THREAD_COMMENTS} } } }
   } }
 }`;
 /** The next page of one thread's comments. */
-const THREAD_COMMENTS_QUERY = `query($id: ID!, $after: String) { node(id: $id) { ... on PullRequestReviewThread { ${THREAD_COMMENTS} } } }`;
+const THREAD_COMMENTS_QUERY = `query($id: ID!, $after: String) { node(id: $id) { ... on PullRequestReviewThread { comments(first: 100, after: $after) { ${THREAD_COMMENTS} } } } }`;
 /** The most pages of threads, and of one thread's comments, a reading takes: past it the reading fails, since what it left out could be a requested change. */
 const REVIEW_PAGES_MAX = 20;
 /** The comments of a thread the reading keeps: the reviewer's first, then the latest. */
