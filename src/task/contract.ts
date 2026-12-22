@@ -981,7 +981,7 @@ export type GateInput = {
    * parts not among them are handed to the PR it opens (handOver). Absent: not known (a run begun before they were recorded).
    */
   given?: number[];
-  /** `implement`: the issue's title as the session was given it (src/task/pinned-issue.ts), never the one it has now. */
+  /** `implement`: the issue's title as the session was given it (src/task/pinned-issue.ts). Absent on a gate record without one: the title it has now stands in. */
   issueTitle?: string;
 };
 

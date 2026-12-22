@@ -97,7 +97,7 @@ export const titleLine = (text: string): string => text.replace(LINE_BREAK, " ")
 export const indented = (text: string): string => text.replace(LINE_BREAK, "\n").replace(/^/gm, "    ");
 
 /** What the result of a plan or an implementation says when the issue's title or body changed since the text it worked from. */
-export const ISSUE_CHANGED = "The issue's text changed after the command that asked for this; the work follows the text at the command. Send `implement` again to use the current text.";
+export const ISSUE_CHANGED = "The issue's text changed after the command that asked for this; the work follows the text at the command. Send `plan` again to use the current text.";
 
 /** The note on the repository's downstream consumers and the consumer_uses tool (SessionInput.consumers); empty when it has none. */
 /**

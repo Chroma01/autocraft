@@ -19,7 +19,7 @@ import { freshWrite } from "../remote/permission.ts";
 export const ISSUE_HISTORY_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String, $first: Boolean!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
-      title body lastEditedAt author { login }
+      title body lastEditedAt
       userContentEdits(first: 100) @include(if: $first) { totalCount nodes { editedAt deletedAt diff } }
       timelineItems(first: 100, itemTypes: [RENAMED_TITLE_EVENT]) @include(if: $first) { filteredCount nodes { ... on RenamedTitleEvent { createdAt previousTitle } } }
       comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { author { login __typename } createdAt lastEditedAt body } }
@@ -30,7 +30,7 @@ export const ISSUE_HISTORY_QUERY = `query($owner: String!, $name: String!, $numb
 type LiveComment = { author: Author; createdAt: string; lastEditedAt: string | null; body: string };
 /** An issue as ISSUE_HISTORY_QUERY returns it, its history from the first page and the comments of every page. An edit's `diff` is the whole body at that revision, null also for an empty one. */
 export type LiveIssue = {
-  title: string; body: string; lastEditedAt: string | null; author: Author;
+  title: string; body: string; lastEditedAt: string | null;
   userContentEdits: { totalCount: number; nodes: { editedAt: string; deletedAt: string | null; diff: string | null }[] };
   timelineItems: { filteredCount: number; nodes: { createdAt: string; previousTitle: string }[] };
   comments: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: LiveComment[] };
@@ -106,18 +106,19 @@ async function liveIssue(item: ItemKey): Promise<LiveIssue> {
 }
 
 /**
- * The issue as it was when a person last asked for its work (lastWorkCommandAt); as filed when nobody did (an automatic start). A comment by someone without confirmed write access is given only when it was written and last
- * edited before then, and only the comments of people with that access other than the issue's author are marked as a maintainer's.
- * They are given whole: sessionInput fits them to its budget.
+ * The issue as it was when a person last asked for its work (lastWorkCommandAt); as filed when AutoCraft started it
+ * itself. A comment by someone without confirmed write access is given only when it was written and last edited before then, and
+ * only the comments of people with that access, the issue's author among them, are marked as a maintainer's. They are given whole:
+ * sessionInput fits them to its budget.
  */
 export async function pinnedIssue(db: Db, item: ItemKey, row: Pick<ItemRow, "approved"> | null, then: GoesOn["then"], instruction: string | null): Promise<SessionInput["item"] & { pinned: true }> {
-  const [live, at, own] = await Promise.all([liveIssue(item), lastWorkCommandAt(db, item, async (login) => (await freshWrite(db, login, item.repo)).kind === "yes"), ownLoginTest(db, item.repo)]);
+  const [live, at, own] = await Promise.all([liveIssue(item), lastWorkCommandAt(db, item), ownLoginTest(db, item.repo)]);
   const text = issueTextAt(live, at);
   if (!text) throw new IssueTextUnreadError({ then, thenMerge: !!row?.approved, instruction });
   const people = live.comments.nodes.filter((c) => c.author?.login && c.author.__typename !== "Bot");
   const staff = await writersOf(db, item.repo, people.map((c) => c.author!.login!), freshWrite);
   const stood = people.filter((c) => staff.has(c.author!.login!.toLowerCase()) || (at !== null && second(c.lastEditedAt ?? c.createdAt) < second(at)));
-  const entries = mirrorEntries(stood.map((c) => ({ author: c.author!.login!, association: null, at: c.createdAt, body: c.body, kind: "comment", state: null })), { own, itemAuthor: live.author?.login ?? null, staff });
+  const entries = mirrorEntries(stood.map((c) => ({ author: c.author!.login!, association: null, at: c.createdAt, body: c.body, kind: "comment", state: null })), { own, itemAuthor: null, staff });
   return { title: text.title, body: text.body, comments: entries, pinned: true, ...(text.changed && { changed: true as const }) };
 }
 

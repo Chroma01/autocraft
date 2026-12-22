@@ -30,7 +30,7 @@ const comment = (login: string, min: number, body: string, edited: number | null
   ({ author: { login, __typename: "User" }, createdAt: at(min), lastEditedAt: edited === null ? null : at(edited), body });
 /** Filed at 0, edited at 5, and its body and title edited at 20. */
 const issue = (): LiveIssue => ({
-  title: "Late title", body: "Late text", lastEditedAt: at(20), author: { login: "sam" },
+  title: "Late title", body: "Late text", lastEditedAt: at(20),
   userContentEdits: { totalCount: 3, nodes: [[20, "Late text"], [5, "Text at the command"], [0, "Filed text"]].map(([m, diff]) => ({ editedAt: at(m as number), deletedAt: null, diff: diff as string })) },
   timelineItems: { filteredCount: 1, nodes: [{ createdAt: at(20), previousTitle: "Filed title" }] },
   comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [
@@ -38,13 +38,14 @@ const issue = (): LiveIssue => ({
   ] },
 });
 
-/** The session's item with `live` on GitHub, after what `asked` recorded; `mira` can write, `sam` can only read. */
+/** The session's item, an issue `mira` filed, with `live` on GitHub, after what `asked` recorded; `mira` can write, `sam` can only read. */
 async function read(asked: (db: Db) => Promise<unknown>, live: LiveIssue) {
   const w = await world();
   const path = process.env.PATH;
   try {
     await w.repo();
     await w.issue(item.number);
+    await w.db.prepare("UPDATE items SET author = 'mira'").run();
     await coreOn(w.db);
     await coreRows(w.db);
     await w.acting("mira");
@@ -73,6 +74,11 @@ const store: Partial<RequestStore> = { refusal: async () => null };
 /** `text` sent by mira on the issue, as a GitHub comment. */
 async function say(db: Db, text: string, min: number): Promise<void> {
   const r = await request(db, { actor: { login: "mira", githubId: null }, on: item, items: [item], text, via: "github" }, { readers: false, store, now: () => at(min) });
+  assert.ok(r.kind === "applied" && r.items[0]?.ok, JSON.stringify(r));
+}
+/** A `review` sent by a route that does not check its sender's write access. */
+async function reviewBy(db: Db, login: string, route: { reviewOnly: true } | { trusted: true }, min: number): Promise<void> {
+  const r = await request(db, { actor: { login, githubId: null }, on: item, items: [item], text: "review", commands: [{ word: "review" }], via: "discord" }, { ...route, readers: false, store, now: () => at(min) });
   assert.ok(r.kind === "applied" && r.items[0]?.ok, JSON.stringify(r));
 }
 /** The question AutoCraft asks on the issue at `min`. */
@@ -110,10 +116,12 @@ test("an issue whose text at the command was deleted from its history goes back 
   });
 });
 
-test("a yes to the plan and Try again keep the text of the command that asked for the work", async () => {
+test("a yes to the plan, its Implement and Try again keep the text of the command that asked for the work", async () => {
   const plan: Ask = { kind: "recommendation", text: "Implement this plan?", recommendation: [{ word: "implement", thenMerge: false }], cause: { kind: "recommendation", head: null, taskId: null, plan: 1 } };
-  const yes = await read(async (db) => { await say(db, "review and plan", 10); await ask(db, plan, 25); await say(db, "yes", 30); }, issue());
-  assert.deepEqual([yes.title, yes.body, yes.changed], ["Filed title", "Text at the command", true]);
+  for (const answer of ["yes", "Implement"]) {
+    const got = await read(async (db) => { await say(db, "review and plan", 10); await ask(db, plan, 25); await say(db, answer, 30); }, issue());
+    assert.deepEqual([got.title, got.body, got.changed], ["Filed title", "Text at the command", true], answer);
+  }
   // A plan with instructions, whose retry option holds the plan command itself.
   const failed = failedTwiceAsk({ kind: "plan", scope: null, instruction: "Keep it small", trigger: {}, headAtStart: null }, 1);
   const again = await read(async (db) => { await say(db, "review and plan", 10); await ask(db, failed, 25); await say(db, "Try again", 30); }, issue());
@@ -133,12 +141,21 @@ test("a command a model reads later counts at the time its message was written",
   assert.deepEqual([got.title, got.body], ["Filed title", "Text at the command"]);
 });
 
-test("a review by someone who cannot write keeps the issue's text; the answer that takes it as it is now moves it", async () => {
-  const review = async (db: Db) => {
-    const q = queryDb(db), by: By = { login: "sam", at: at(30), via: "discord" };
-    await q.run(q.k.insertInto("main.item_events").values({ ...item, event_key: "c2", kind: "command", actor: "sam", at: at(30), state_after: "working", line: "", data: JSON.stringify({ by, commands: [{ word: "review" }] }) }));
-  };
-  const kept = await read(async (db) => { await say(db, "review and plan", 10); await review(db); }, issue());
+test("work that follows a trusted user's review reads the issue at the maintainer's first yes", async () => {
+  const review: Ask = { kind: "recommendation", text: "Implement it?", recommendation: [{ word: "implement", thenMerge: false }], cause: { kind: "recommendation", head: null, taskId: null } };
+  const later: Ask = { kind: "decision", text: "Which way?", recommendation: [{ word: "implement", thenMerge: false, instructions: "The short way" }], cause: { kind: "decision", head: null, taskId: 1 } };
+  const got = await read(async (db) => {
+    await reviewBy(db, "sam (trusted)", { trusted: true }, 8);
+    await ask(db, review, 9);
+    await say(db, "yes", 10);
+    await ask(db, later, 25);
+    await say(db, "yes", 30);
+  }, issue());
+  assert.deepEqual([got.title, got.body, got.changed], ["Filed title", "Text at the command", true]);
+});
+
+test("a review from a review channel keeps the issue's text; the answer that takes it as it is now moves it", async () => {
+  const kept = await read(async (db) => { await say(db, "review and plan", 10); await reviewBy(db, "sam", { reviewOnly: true }, 30); }, issue());
   assert.equal(kept.body, "Text at the command");
   const unread = issueTextUnreadEnd(new IssueTextUnreadError({ then: "implement", thenMerge: false, instruction: null }));
   assert.ok(unread.end === "outcome" && unread.result?.question);

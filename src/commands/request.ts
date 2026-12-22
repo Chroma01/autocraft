@@ -445,7 +445,7 @@ export function planAsked(f: Facts): boolean {
 
 export { planChange };
 
-/** The commands of an answer nobody typed as such: they go on from the issue's text the work had (Command `issueText`). */
+/** The commands of an answer nobody typed as such, or of a sender whose write access was not checked: the issue's work keeps the text it had (Command `issueText`). */
 const keepingText = (commands: readonly Command[]): Command[] =>
   commands.map((c) => ((c.word === "review" || c.word === "implement" || c.word === "plan") && !c.issueText ? { ...c, issueText: "kept" } : { ...c }));
 
@@ -589,7 +589,8 @@ export async function readText(db: Db, req: Request, o: RequestOptions = {}): Pr
 }
 
 async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
-  if (req.commands) return { kind: "commands", commands: req.commands, items: [], reader: "skill" };
+  // Only these two routes skip the write check (gather), so what they send never decides which text of an issue is worked from.
+  if (req.commands) return { kind: "commands", commands: o.reviewOnly || o.trusted ? keepingText(req.commands) : req.commands, items: [], reader: "skill" };
   const repo = targets[0]?.key.repo ?? req.on?.repo;
   const plain = classifyOf(req.text, { ...o, notes: false }, repo);
   if (plain.kind === "do") return { kind: "commands", commands: [{ word: "do", instructions: plain.instructions, form: plain.form }], items: [], reader: "parser" };

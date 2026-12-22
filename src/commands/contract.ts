@@ -11,9 +11,9 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
  * gate and the push check read as the person's (TaskTrigger.chose). A person's own command never carries it.
  */
 /**
- * Which text of an issue the work reads, on a command nobody typed (src/task/pinned-issue.ts): `kept`, the one it had, for a chosen
- * option and a change to a plan; `now`, the one at this answer, for the option that takes the issue as it is now. Absent: typed, so
- * the text at the command.
+ * Which text of an issue the work reads, on a command nobody with write access typed (src/task/pinned-issue.ts): `kept`, the one it
+ * had, for a chosen option, a change to a plan, and a review-only or trusted user's command; `now`, the one at this answer, for the
+ * option that takes the issue as it is now. Absent: typed, so the text at the command.
  */
 type IssueText = { issueText?: "kept" | "now" };
 

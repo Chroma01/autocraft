@@ -75,7 +75,7 @@ test("trusted users run only a bare review, investigate or fix-up, as their own 
   assert.equal(fix?.data.by.githubId, FRIEND.id, "carrying the GitHub id it was matched by");
   const tasks = await db.all(db.k.selectFrom("tasks").select("instruction").where("repo", "=", "a").where("number", "=", 3));
   assert.ok(tasks.length > 0 && tasks.every((x) => x.instruction === null), "its task carries no instructions");
-  assert.deepEqual((await eventsOf(9))[0]?.data.commands, [{ word: "review", investigate: true }], "investigate runs as the investigation");
+  assert.deepEqual((await eventsOf(9))[0]?.data.commands, [{ word: "review", investigate: true, issueText: "kept" }], "investigate runs as the investigation, and does not decide which text of the issue is worked from");
 
   // Refused: everything else, with nothing run; only the first refusal of the hour is answered.
   const refused = [4, 5, 6, 10, 11, 12];

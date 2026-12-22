@@ -223,7 +223,7 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
   }
   if (!who.bot) await setPipelineLogin(db, who.login);
   const base = await branchOf(db, repo);
-  const title = input.issueTitle ?? "";
+  const title = input.issueTitle ?? row.title ?? "";
   const branch = implementBranch(number, title, who.login);
   const git = new Git(d.exec, d.root, repo);
   await git.init();
