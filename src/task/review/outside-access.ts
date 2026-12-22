@@ -38,7 +38,8 @@ async function checksOf(db: Db, repo: string, logins: Iterable<string>, check: C
   return out;
 }
 
-const writersOf = async (db: Db, repo: string, logins: Iterable<string>, check: CheckWrite): Promise<Set<string>> =>
+/** Those of `logins`, lower-cased, whose write access to `repo` is confirmed. */
+export const writersOf = async (db: Db, repo: string, logins: Iterable<string>, check: CheckWrite): Promise<Set<string>> =>
   new Set([...await checksOf(db, repo, logins, check)].flatMap(([login, w]) => (w.kind === "yes" ? [login] : [])));
 
 /** The access of the authors of `pr`'s open reviews and threads (OutsideAccess), from one check per login. */

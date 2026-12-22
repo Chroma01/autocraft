@@ -221,7 +221,7 @@ test("fix: open outside findings become outside parts with their outcomes, and o
     const deps = (replies: SessionReport[]): SessionDeps => {
       const d = sessionDeps(replies, prompts, gates);
       return { ...d, inputs: { ...d.inputs, parts: async () => structuredClone(w.s.row.parts),
-        item: async (_db, _item, o) => ({ title: "Decode 16-bit PNGs", body: "", comments: [], ...(o && { outside: outsideFindings(pr, own, access, o.settled) }) }) } };
+        item: async (_db, _item, o) => ({ title: "Decode 16-bit PNGs", body: "", comments: [], ...(o?.settled && { outside: outsideFindings(pr, own, access, o.settled) }) }) } };
     };
     await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, deps([{
       outcome: "pushed", summary: "Checked empty rows and widened the row width",

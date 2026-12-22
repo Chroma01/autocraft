@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  AUTO_RULE, INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -1118,6 +1118,22 @@ export function instructionsFrom(rows: readonly unknown[], counts: (kind: string
     if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
   }
   return out;
+}
+
+/** The commands by which a person has an issue planned or implemented, or goes on with that work. A bare `review` starts neither. */
+const WORK_COMMANDS: ReadonlySet<string> = new Set(["yes", "implement", "plan", "merge", "answer", "resume"]);
+
+/**
+ * When a person last sent a command or answer that has the issue planned or implemented (WORK_COMMANDS); null when nobody did,
+ * also when AutoCraft started the work in a person's name (By.via `auto` or `red-main`).
+ */
+export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<string | null> {
+  const sent = await latestInstructions(db, [issue], (_kind, data) => {
+    const by = data?.by as Partial<By> | undefined;
+    const commands = Array.isArray(data?.commands) ? data.commands as { word?: string }[] : [];
+    return by?.login !== AUTO_RULE && by?.via !== "auto" && by?.via !== "red-main" && commands.some((c) => WORK_COMMANDS.has(c?.word ?? ""));
+  });
+  return [...sent.get(keyOf(issue))?.values() ?? []].reduce<string | null>((a, b) => (a === null || Date.parse(b) > Date.parse(a) ? b : a), null);
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

@@ -1035,8 +1035,11 @@ export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved" | "outs
 
 export type SessionInput = {
   task: Task;
-  /** Title, body and the discussion of the item. */
-  item: { title: string; body: string; comments: DiscussionEntry[] };
+  /**
+   * Title, body and the discussion of the item. A plan's and an implementation's are the issue's at the maintainer's command
+   * (src/task/pinned-issue.ts); `changed`: its title or body reads otherwise now.
+   */
+  item: { title: string; body: string; comments: DiscussionEntry[]; changed?: true };
   /** The item's start and merge approval; absent when the item has no row. */
   standing?: ItemStanding | null;
   diff: string | null;
