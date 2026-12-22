@@ -90,6 +90,12 @@ export const ISSUE_COMMENTS_TITLE = "Comments, oldest first. Those marked (maint
 export const issueComments = (comments: readonly DiscussionEntry[]): string[] =>
   comments.map((c) => `- ${c.author || "someone"}${c.maintainer ? " (maintainer)" : ""} (${c.at.slice(0, 10)}): ${c.body.trim().replace(/\n/g, "\n  ")}`);
 
+const LINE_BREAK = /\r\n|[\r\n\u2028\u2029]/g;
+/** A title as a prompt prints it: on one line. */
+export const titleLine = (text: string): string => text.replace(LINE_BREAK, " ");
+/** An outsider's text as a prompt prints it: every line indented, so none of them reads as one of the prompt's own headings. */
+export const indented = (text: string): string => text.replace(LINE_BREAK, "\n").replace(/^/gm, "    ");
+
 /** What the result of a plan or an implementation says when the issue's title or body changed since the text it worked from. */
 export const ISSUE_CHANGED = "The issue's text changed after the command that asked for this; the work follows the text at the command. Send `implement` again to use the current text.";
 

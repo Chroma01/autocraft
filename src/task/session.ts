@@ -166,10 +166,10 @@ export type InputDeps = {
   /**
    * The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's
    * from the mirror, or for a `task` that plans or implements it, as it was at the maintainer's command (src/task/pinned-issue.ts).
-   * With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
+   * That one is `pinned`, with its comments whole: sessionInput fits them. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
    * every open one with its newest comment (`open`, openFindings), and the head GitHub gave (`head`).
    */
-  item(db: Db, item: ItemKey, o?: { settled?: (id: string, at: string) => boolean; task?: Task }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string }>;
+  item(db: Db, item: ItemKey, o?: { settled?: (id: string, at: string) => boolean; task?: Task }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string; pinned?: true }>;
   /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
@@ -565,7 +565,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]));
   // A session that changes code and a fix-up's check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
-  const item = gatedTask(task) ? { ...read, comments: await writersDiscussion(db, task.item.repo, read.comments) } : read;
+  const heard = gatedTask(task) ? await writersDiscussion(db, task.item.repo, read.comments) : read.comments;
+  const item = { ...read, comments: read.pinned ? fitDiscussion(heard, { pinned: true }) : heard };
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
