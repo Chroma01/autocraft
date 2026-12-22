@@ -15,6 +15,7 @@ import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
@@ -26,6 +27,7 @@ test("a refused call is retried once on another Task Runner, then fails the step
   const callers: Record<string, Caller> = {};
   for (const login of ["bob", "carol"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await grantWrite(db, login);
     await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: T0 }));
     const tokenId = (await createToken(db, login, "helper", { kind: "runner" })).row.id;
     await storeStatus(db, tokenId, login, parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus", mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), Date.now());
@@ -66,6 +68,7 @@ test("a judging call refused with no other Task Runner fails as refused instead 
   const T0 = new Date().toISOString();
   await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 1287, kind: "pr", state: "OPEN", title: "t", author: "alice", created_at: T0, updated_at: T0 }));
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  await grantWrite(db, "bob");
   await db.run(db.k.insertInto("repo_permissions").values({ login: "bob", repo: "photocraft", permission: "write", checked_at: T0 }));
   const tokenId = (await createToken(db, "bob", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, tokenId, "bob", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus", mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), Date.now());
@@ -88,6 +91,7 @@ test("the Refused filter lists each refused run with what its retry came to, and
   const callers: Record<string, Caller> = {};
   for (const login of ["bob", "carol"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await grantWrite(db, login);
     await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: T0 }));
     const tokenId = (await createToken(db, login, "helper", { kind: "runner" })).row.id;
     await storeStatus(db, tokenId, login, parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus", mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), Date.now());

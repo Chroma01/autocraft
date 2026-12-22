@@ -22,6 +22,7 @@ import { PROTOCOL_VERSION, ROUTES, type LoginStartReply, type PendingRunnerLogin
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "runner-credentials-"));
@@ -75,6 +76,7 @@ describe("over HTTP", async () => {
   let close: () => Promise<void>;
   before(async () => {
     await addLogin(db, "cli", "maint", "maintainer", null);
+    await grantWrite(db, "maint");
     await addLogin(db, "cli", "watcher", "viewer", null);
     await addLogin(db, "cli", "boss", "operator", null);
     const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: file, AUTOCRAFT_DEV_PERMS: perms });

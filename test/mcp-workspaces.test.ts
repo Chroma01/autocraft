@@ -18,6 +18,7 @@ import { connect } from "../src/db.ts";
 import { WORKSPACES_OFF_DONE, workspacesOffSqlite } from "../src/db/workspaces-off.ts";
 import type { Role } from "../src/dash/types.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 const MAIN = "a".repeat(40);
 let current: World | null = null;
@@ -141,7 +142,9 @@ test("an operator's limit for one login caps that login's live workspaces and na
   const w = await fresh(false);
   await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 40 } }, OPERATOR);
   await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
+  await grantWrite(w.db, "maint");
   await addLogin(w.db, OPERATOR, "other", "maintainer", null);
+  await grantWrite(w.db, "other");
   const maint = envOf(w, "maintainer"), other = envOf(w, "maintainer", "other"), op = envOf(w, "operator");
   const stored = async () => (await w.db.get(w.db.k.selectFrom("access").select(["agent_workspaces_max", "agent_build_slots_max"]).where("login", "=", "maint")))!;
   const audits = async () => (await w.db.all(w.db.k.selectFrom("audit").select("login").where("action", "=", "access-agent-limits"))).length;
@@ -632,6 +635,7 @@ test("workspace_queue shows each user's workspaces and builds, the slots and the
 test("maintainers have the workspaces permission by default; turning it off closes the login's workspaces and refuses their queued calls, and on gives it back", async () => {
   const w = await fresh();
   await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
+  await grantWrite(w.db, "maint");
   await addLogin(w.db, OPERATOR, "viewer1", "viewer", null);
   const may = async (login: string) => {
     const caller = await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token);

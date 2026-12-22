@@ -15,6 +15,7 @@ import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 const NOTE = "OVERRIDE-NOTE-m4x";
 mkdirSync(SCRATCH, { recursive: true });
@@ -46,6 +47,7 @@ before(async () => {
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
+  await grantWrite(db, "maint");
   await scopeToTracked(db);
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });
   const provider = new FakeProvider(permsFile);
@@ -139,6 +141,7 @@ describe("admin api", () => {
 
   test("a maintainer with write access switches that repo on and off; one without, and a viewer, cannot; the global switch stays with operators", async () => {
     await addLogin(db, "cli", "maint-w", "maintainer", null);
+    await grantWrite(db, "maint-w");
     writeFileSync(permsFile, JSON.stringify({ "maint-w": { photocraft: "write" }, maint: { photocraft: "read" } }));
     const writer = await signedIn("maint-w");
     const listed = await writer.get<TrackedRepo[]>("/api/repos/all");

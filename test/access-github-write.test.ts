@@ -24,7 +24,7 @@ const perms = (p: Record<string, Record<string, string>>) => writeFileSync(perms
 const PERMS: Record<string, Record<string, string>> = {
   writer: { app: "write" }, reader: { app: "read" }, leaver: { app: "maintain" }, scoped: { app: "write", lib: "read" },
   renamer: { app: "write" }, "renamer-2": { app: "write" }, vw: { app: "write" }, "vw-2": { app: "write" }, mover: { app: "write" }, "mover-2": { app: "write" },
-  flaky: { app: "write" }, idle: { app: "write" }, keeper: { app: "write" },
+  flaky: { app: "write" }, idle: { app: "write" }, keeper: { app: "write" }, maint: { app: "write", lib: "write" },
 };
 perms(PERMS);
 const provider = new FakeProvider(permsFile);
@@ -69,9 +69,9 @@ async function signIn(login: string): Promise<string | null> {
 test("a writer on a tracked repo signs in as a maintainer; a reader does not", async () => {
   const cookie = await signIn("writer");
   assert.ok(cookie);
-  const me = await (await fetch(new URL("/api/me", base), { headers: { cookie } })).json() as { role: string; auto?: boolean };
+  const me = await (await fetch(new URL("/api/me", base), { headers: { cookie } })).json() as { role: string; levels: Record<string, string>; credentials: { held: boolean } };
   assert.equal(me.role, "maintainer");
-  assert.equal(me.auto, true);
+  assert.deepEqual([me.levels, me.credentials.held], [{ app: "write", lib: "read" }, true]);
   assert.equal((await getAccess(db, "writer"))?.source, "github");
   assert.equal(await signIn("reader"), null);
   assert.equal(await getAccess(db, "reader"), undefined);
@@ -104,7 +104,7 @@ test("a maintainer by write access sees quiet pull requests and security audit r
   const job = await get(cookie, "/api/pipeline/jobs/1") as { items: { number: number; outcome: string | null }[]; log: string | null };
   assert.equal(job.items[0]!.outcome, null);
   assert.equal(job.log, null);
-  // A job tied to no repo keeps its log from it; a maintainer an operator added reads it.
+  // A job tied to no repo keeps its log from it; one who writes every tracked repo reads it.
   assert.equal((await get(cookie, "/api/pipeline/jobs/2") as { log: string | null }).log, null);
   await addLogin(db, "boss", "maint", "maintainer", null);
   assert.notEqual((await get((await signIn("maint"))!, "/api/pipeline/jobs/2") as { log: string | null }).log, null);

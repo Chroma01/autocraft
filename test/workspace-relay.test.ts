@@ -28,6 +28,7 @@ import { turnTools } from "../src/task/session.ts";
 import { bundleOf } from "../src/remote/calls.ts";
 import { callTaskTool, taskLease } from "../src/remote/tools.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-relay-"));
@@ -41,6 +42,7 @@ describe("workspace relay", async () => {
   before(async () => {
     allocation.pollMs = 10;
     await addLogin(db, "cli", "bob", "maintainer", null);
+    await grantWrite(db, "bob");
     const now = new Date().toISOString();
     await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));

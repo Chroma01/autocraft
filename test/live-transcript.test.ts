@@ -20,6 +20,7 @@ import type { RunTranscriptView } from "../web/src/api/types.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "live-transcript-"));
@@ -41,6 +42,7 @@ test("live events under a live lease are read as the run's transcript until the 
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }));
   await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "Export loses quality", body: "b", author: "alice", created_at: now, updated_at: now }));
   await addLogin(db, "cli", "bob", "maintainer", null);
+  await grantWrite(db, "bob");
   await addLogin(db, "cli", "carol", "viewer", null);
   const caller: Caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
   const bundle: Omit<TaskBundle, "callId"> = { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 600, maxTurns: 10, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };

@@ -328,7 +328,7 @@ export interface Api {
   };
   /** Every registered model prompt, with the server's commit. */
   prompts(): Promise<PromptsReport>;
-  /** One base prompt's revisions. Reading is for everyone; writes are for operators and maintainers who write a tracked repo. A save on a revision other than `baseRev`'s fails with status 409; a refused text replies ok false with its problems and stores nothing. */
+  /** One base prompt's revisions. Reading is for everyone; writes are for operators. A save on a revision other than `baseRev`'s fails with status 409; a refused text replies ok false with its problems and stores nothing. */
   prompt: {
     get(id: string): Promise<PromptInfo>;
     /** Newest first. */

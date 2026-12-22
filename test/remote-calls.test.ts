@@ -36,6 +36,7 @@ import { markHelperIdle } from "../src/data/runners/index.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { withLocalNotify } from "./helpers/local-notify.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-calls-"));
@@ -49,6 +50,7 @@ describe("user-local remote calls", async () => {
   const callers: Record<string, Caller> = {};
   for (const login of ["alice", "bob", "carol", "dave"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await grantWrite(db, login);
     callers[login] = { tokenId: (await createToken(db, login, "helper", { kind: "runner" })).row.id, login, role: "maintainer" };
   }
   let claims = 0;
@@ -253,6 +255,7 @@ describe("user-local remote calls", async () => {
 
   test("three lost leases of distinct calls of one Task Runner within two hours cool it off for a short while; its next claim says why and until when; the user's other runner keeps claiming; an operator clears it", async () => {
     await db.run(db.k.insertInto("access").values({ login: "erin", role: "maintainer" }));
+    await grantWrite(db, "erin");
     const tokens = await mapSeq([1, 2], async () => (await createToken(db, "erin", "helper", { kind: "runner" })).row.id);
     const erin: Caller = { tokenId: tokens[0]!, login: "erin", role: "maintainer" };
     const other: Caller = { ...erin, tokenId: tokens[1]! };
@@ -821,6 +824,7 @@ describe("user-local remote calls", async () => {
   test("each Task Runner of one user has room and leases up to its own Max calls at once", async () => {
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
     await db.run(db.k.insertInto("access").values({ login: "gwen", role: "maintainer" }));
+    await grantWrite(db, "gwen");
     const [two, five] = await mapSeq([2, 5], async (max) => {
       const c: Caller = { tokenId: (await createToken(db, "gwen", `runner-${max}`, { kind: "runner" })).row.id, login: "gwen", role: "maintainer" };
       await runnersApi.settings(db, req("gwen", "maintainer", { id: c.tokenId, maxCalls: max }));
@@ -888,6 +892,7 @@ describe("user-local remote calls", async () => {
     const noWrite = async () => false;
     const runner = async (login: string): Promise<Caller> => {
       await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+      await grantWrite(db, login);
       return { tokenId: (await createToken(db, login, "helper", { kind: "runner" })).row.id, login, role: "maintainer" };
     };
     const mira = await runner("mira");

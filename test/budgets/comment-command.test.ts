@@ -14,6 +14,7 @@ import { connectDb } from "../helpers/raw-db.ts";
 import { putRepos, TEST_OWNER } from "../helpers/repos.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget } from "./budget.ts";
+import { grantWrite } from "../helpers/writers.ts";
 
 const SLUG = "autocraft-bot";
 /**
@@ -40,6 +41,7 @@ test("the commands in comments cost a fixed amount per command", async () => {
     await putRepos(db, REPOS);
     await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
     await db.run(db.k.insertInto("access").values({ login: "maint", role: "maintainer", github_id: 5 }));
+    await grantWrite(db, "maint");
     for (const r of REPOS) await acting(db, ["maint"], r.name);
     const t0 = Date.now();
     for (let n = 1; n <= k; n++) {

@@ -9,6 +9,7 @@ import { computeHolds, countHolds, holdAuthors, holdWait, isOutsideAuthor, loadH
 import { loadCandidates } from "../../src/data/intake/candidates.ts";
 import { ensureItemRow, writeItemRow } from "../../src/data/item/index.ts";
 import type { Candidate, HoldInput, OutsideLimits } from "../../src/data/intake/types.ts";
+import { grantWrite } from "../helpers/writers.ts";
 
 const NOW = Date.parse("2026-03-10T12:00:00.000Z");
 const iso = (hoursAgo: number) => new Date(NOW - hoursAgo * 3_600_000).toISOString();
@@ -83,6 +84,7 @@ both("candidates are in-scope items of outside authors with their admission and 
     { number: 9, author: "eve", at: iso(28.5) }, { number: 13, author: "eve", at: iso(30) }, { number: 10, author: "eve", repo: "off" }, { number: 11, author: "busy" }, { number: 12, author: "eve", kind: "issue" },
   ]);
   await q.run(q.k.insertInto("main.access").values({ login: "maint", role: "maintainer" }));
+  await grantWrite(db, "maint", ["app"]);
   const row = await ensureItemRow(db, { repo: "app", number: 11 }, "pr", iso(2));
   assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: { login: "x", at: iso(2), via: "github" } }, row.version));
   await q.run(q.k.insertInto("main.outside_released").values({ repo: "app", number: 1, by: "op", at: iso(1) }));
