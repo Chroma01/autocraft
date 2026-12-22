@@ -1105,7 +1105,7 @@ export type KindModule = {
   /** The run's end from the session's report and the harness's own reading of the pod; `input`: the try's inputs, when a session ran. */
   end(task: Task, report: SessionReport, input?: SessionInput): RunEnd;
   /** Reads what the prompt needs before the seed (runTask calls it first, with the session's inputs): a `task` replaces the one run, an `end` is the run's end. */
-  beforeRun?(db: Db, task: Task, inputs: InputDeps, o: { /** An earlier execution of the run began its session. */ begun: boolean }): Promise<({ task: Task } | { end: RunEnd }) & {
+  beforeRun?(db: Db, task: Task, inputs: InputDeps, o: { /** A run of the task, this one in an earlier execution or one before it, began its session. */ begun: boolean }): Promise<({ task: Task } | { end: RunEnd }) & {
     /** The item's session was given a finding whose author may no longer direct changes: neither it nor the run's call is gone on with. */
     revoked?: true;
   }>;

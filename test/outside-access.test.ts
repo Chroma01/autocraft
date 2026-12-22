@@ -9,6 +9,7 @@ import { insertListedOutside, insertRun, insertSession, insertTask, loadOutsideR
 import type { Db } from "./helpers/raw-db.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
+import { InfraError } from "../src/effects/infra.ts";
 import { outsideOf } from "../src/item/facts.ts";
 import type { Part } from "../src/item/contract.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -201,6 +202,34 @@ test("a run under way from before the gate starts over; one the gate began keeps
   await savePermissions(db, [{ login: "mira", repo: item.repo, permission: "read", checkedAt: new Date().toISOString() }]);
   assert.equal((await runTask(db, await running(db, task), (await loadRun(db, next.id))!, fixKind, deps)).end, "infra");
   assert.equal(turns.length, 2);
+}));
+
+test("a retry after an infra end keeps the finding while its author's access cannot be read, and a definite no starts over once", () => withDb(async (db) => {
+  const task = await addTask(db, "fix", { parts: [], outsideOnly: true });
+  await insertListedOutside(db, task.id, item, listing(["mira"]), at(1));
+  const { deps, turns } = stubs([]);
+  // Each run has a row of its own, and the reducer clears the task's session after an infra end.
+  const retry = async (d: SessionDeps = deps) => {
+    await queryDb(db).run(queryDb(db).k.updateTable("main.tasks").set({ session_id: null }).where("id", "=", task.id));
+    return await runTask(db, await running(db, task), await runOf(db, task), fixKind, d);
+  };
+  assert.equal((await retry({ ...deps, gate: async () => { throw new InfraError("github", "the push failed"); } })).end, "infra");
+  await queryDb(db).run(queryDb(db).k.deleteFrom("main.repo_permissions"));
+  const kept = await retry();
+  assert.equal(kept.end === "outcome" && kept.outcome, "pushed");
+  assert.ok(turns.at(-1)!.prompt.includes("Claim L0"));
+
+  await savePermissions(db, [{ login: "mira", repo: item.repo, permission: "read", checkedAt: new Date().toISOString() }]);
+  const asked = turns.length;
+  const ended = await retry();
+  assert.equal(ended.end === "outcome" && ended.outcome, "nothing-to-do", "nothing is left to list");
+  const own = await addTask(db, "fix", { parts: [1] });
+  await insertListedOutside(db, own.id, item, listing(["mira"]), at(1));
+  await runOf(db, own, { callId: "5", workspaceId: "w-old" });
+  const { deps: with1, turns: turns1 } = stubs([BOUNDS]);
+  const next = async () => (await runTask(db, await running(db, own), await runOf(db, own), fixKind, with1)).end;
+  assert.deepEqual([await next(), turns1.length, await next(), turns1.length, turns.length], ["infra", 0, "outcome", 1, asked]);
+  assert.ok(!turns1[0]!.prompt.includes("Claim L0"));
 }));
 
 test("an author whose access stays unreadable neither fails the task nor holds the merge", () => withDb(async (db) => {

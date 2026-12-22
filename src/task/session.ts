@@ -1031,7 +1031,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   try {
     if (kind.beforeRun) {
-      const begun = run.callId !== null || run.workspaceId !== null || run.requestedWorkspaceId != null;
+      const began = (r: TaskRun): boolean => r.callId !== null || r.workspaceId !== null || r.requestedWorkspaceId != null;
+      const begun = began(run) || (await runsOf(db, task.id)).some(began);
       const p = await kind.beforeRun(db, task, d, { begun });
       if (p.revoked) {
         const live = await liveSession(db, task.item, "push");

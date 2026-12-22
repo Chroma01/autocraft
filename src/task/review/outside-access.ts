@@ -57,7 +57,7 @@ export async function outsideAccess(db: Db, repo: string, pr: LivePr, own: (logi
 /**
  * A task's stored listing, checked again when a later run reads it: `parts`, the findings whose author still counts; `left`, the ids of
  * those now left out; `revoked`: one of them because its author may no longer direct changes. Each was confirmed when it was listed,
- * so once the run `begun` its session only that takes one out: an access that cannot be read keeps it. Before that, such a finding is
+ * so once a run of the task has `begun` its session only that takes one out: an access that cannot be read keeps it. Before that, such a finding is
  * left out and the task goes on without it. One stored with no `access` for its listing is never listed, whoever raised it: its text
  * may hold anyone's replies.
  */
