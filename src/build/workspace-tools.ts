@@ -341,7 +341,8 @@ export class WorkspaceSession {
     this.claimed.delete(row);
     await writeToolCall(this.db, this.workspaceId, row, ["queued", "running"],
       { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at, ...(o.rowArgs !== undefined && { args: o.rowArgs }) },
-      { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }) });
+      // A result with a Later keeps its command as sent (exact): a restart makes the build pod of that command again.
+      { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }), ...(later && { exact: ["result"] as const }) });
     this.startedAt.delete(row);
     return result;
   }
@@ -945,7 +946,7 @@ export class WorkspaceSession {
       // The row keeps the reason, so an unmarked call (a failed exec) still reads as not run, here and after a restart.
       await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
       if (row) {
-        await markCalls(this.db, [{ id, set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
+        await markCalls(this.db, [{ id, exact: ["result"], set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
           .catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the not-run reason was not stored: ${(e as Error)?.message ?? e}`));
       }
       this.notRun(id, n, c, changed);
