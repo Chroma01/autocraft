@@ -1,8 +1,8 @@
 // Dashboard access by GitHub write access: a login that is not on the access list and that GitHub grants write, maintain or
 // admin on a tracked repo signs in as a maintainer (access.source `github`). The grant lapses once GitHub grants write on no
 // tracked repo: read again at each sign-in and, while a session is used, once its last confirmation is PERM_READ_TTL old. A grant
-// GitHub has not confirmed for HOLD_MAX ends its sessions (here, or by the periodic sweep, src/access.ts sweepUnconfirmed) and its
-// role counts for nothing (access.loadLiveAccess); the row stays until GitHub answers that it grants no write.
+// GitHub has not confirmed for HOLD_MAX ends its sessions (here, or by the periodic sweep, src/access.ts sweepUnconfirmed); the row
+// stays until GitHub answers that it grants no write. What a person may do follows their level on each repo, not the row.
 // Rows an operator set always win: a role change makes the row theirs, and a login or GitHub account an operator removed is blocked.
 import type { Db } from "../../db/index.ts";
 import * as access from "../../data/access/index.ts";
@@ -106,8 +106,9 @@ const failedAt = new Map<string, number>();
  * `mirror` (whether sessions hold GitHub App tokens) is read only for a re-check.
  */
 export async function grantHolds(db: Db, box: TokenBox, provider: Provider, s: Session, mirror: () => Promise<boolean>, nowMs: number = Date.now()): Promise<boolean> {
-  if (!s.auto) return true;
-  if (s.checkedAt && nowMs - Date.parse(s.checkedAt) < PERM_READ_TTL) return true;
+  if (!s.added) return true;
+  const checkedAt = s.added.checkedAt;
+  if (checkedAt && nowMs - Date.parse(checkedAt) < PERM_READ_TTL) return true;
   const key = s.login.toLowerCase();
   const failed = failedAt.get(key);
   let outcome: Recheck = "unknown";
@@ -122,7 +123,7 @@ export async function grantHolds(db: Db, box: TokenBox, provider: Provider, s: S
     else failedAt.delete(key);
   }
   if (outcome !== "unknown") return outcome === "holds";
-  if (confirmedWithin(s.checkedAt, nowMs)) return true;
+  if (confirmedWithin(checkedAt, nowMs)) return true;
   await access.endUnconfirmedSessions(db, s.login);
   return false;
 }

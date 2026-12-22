@@ -3,7 +3,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
-import { roleLive } from "./permissions.ts";
+import { holdsCredentialsExpr } from "./fragments.ts";
+import { REFRESH_AFTER } from "./permissions.ts";
 import type { Login, LoginState, McpCaller, McpTokenRow, NewRunnerLogin, NewToken, Role, RunnerLoginRow, RunnerTokenRow, TokenScopes } from "./types.ts";
 
 const DAY = 86_400_000;
@@ -142,17 +143,28 @@ export async function endAnswerTokens(db: Db, login: Login): Promise<number> {
 }
 
 /**
- * Joins `access` for the role, its source and the workspaces permission (granted, or turned off); never a restricted runner's
- * credential (loadRestrictedCaller). Null also while the role does not count (roleLive: a `github` row GitHub has not confirmed
- * within HOLD_MAX), and then nothing moves. Otherwise moves `last_used_at`, and a runner's expiry, forward at most once a minute.
+ * Joins `access` for the role and the workspaces permission (granted, or turned off); never a restricted runner's credential
+ * (loadRestrictedCaller). Null while the login does not hold `credentials` (holdsCredentialsExpr), and then nothing moves. `refresh`
+ * reads the login's levels again: awaited when nothing else would let the credential through, else started once the confirmation is
+ * REFRESH_AFTER old. Otherwise moves `last_used_at`, and a runner's expiry, forward at most once a minute.
  */
-export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null> {
+export async function loadCaller(db: Db, hash: string, refresh?: (login: string) => Promise<void>): Promise<McpCaller | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   // The status row's report time (runners.remote_helpers) tells a Task Runner from a CLI login (taskRunnerOf).
-  const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "h.reported_at", "a.role", "a.source", "a.source_checked_at", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
-  if (!row || !roleLive(row, nowMs)) return null;
+  const read = () => q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"])
+    .select((eb) => [
+      eb.case().when(holdsCredentialsExpr(db, eb, "a.login", nowMs)).then(1).else(0).end().as("holds"),
+      eb.case().when(holdsCredentialsExpr(db, eb, "a.login", nowMs, nowMs - REFRESH_AFTER)).then(1).else(0).end().as("recent"),
+    ]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
+  let row = await read();
+  if (!row || row.role === "viewer") return null;
+  if (refresh && Number(row.holds) !== 1) {
+    await refresh(row.login);
+    row = await read();
+  } else if (refresh && Number(row.recent) !== 1) void refresh(row.login).catch((e: unknown) => console.error(`levels of ${row!.login}: ${(e as Error).message}`));
+  if (!row || Number(row.holds) !== 1) return null;
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")
       .set(row.kind === "runner" ? { last_used_at: iso(nowMs), expires_at: iso(nowMs + RUNNER_TOKEN_TTL) } : { last_used_at: iso(nowMs) })

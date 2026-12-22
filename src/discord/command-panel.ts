@@ -16,7 +16,7 @@ import type { TripRow } from "../data/control/types.ts";
 import { activeBatchCounts, countMergedSince } from "../data/merge/index.ts";
 import { loadMainCi } from "../data/mirror/index.ts";
 import { mainNowOf } from "../item/red-main.ts";
-import { loadLiveAccess } from "../data/access/index.ts";
+import { loadAccess } from "../data/access/index.ts";
 import { loadQuestion, openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
 import { reassignCandidates, reassignDecision } from "../item/reassign.ts";
@@ -435,7 +435,7 @@ async function moveDecision(call: Call, d: PanelDeps, repo: string, qid: number,
   const q = Number.isInteger(qid) ? await loadQuestion(d.db, qid) : null;
   if (!q || q.item.repo !== repo) return void await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, t("That decision is no longer open.")));
   if (!to.trim()) return void await showReassign(call, d, repo, q.id, 0, t("Choose a person to move it to."));
-  const role = (await loadLiveAccess(d.db, [login])).get(login.toLowerCase())?.role;
+  const role = (await loadAccess(d.db, [login])).get(login.toLowerCase())?.role;
   if (!role) return void await call.edit({ content: NO_ROLE });
   const r = await reassignDecision(d.db, {
     item: q.item, questionId: q.id, to: to.trim(), at: new Date().toISOString(),

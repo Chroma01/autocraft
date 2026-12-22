@@ -68,7 +68,7 @@ async function scopeOf(db: Db, req: Req): Promise<{ id: string; scope: string }>
 }
 
 async function needBaseEditor(db: Db, req: Req): Promise<void> {
-  if (!(await mayEditBasePrompts(db, req.user))) throw new HttpError(403, BASE_EDITORS);
+  if (!(await mayEditBasePrompts(req.user))) throw new HttpError(403, BASE_EDITORS);
 }
 
 /** The repo of a guidance route, visible to the caller; with `write`, one they may run (an operator, or a maintainer with write). */
@@ -109,13 +109,13 @@ function replyOf(r: SaveResult): PromptSaveReply {
 /** GET /api/prompts: every prompt with its edit state for the caller. */
 export async function prompts(db: Db, req: Req): Promise<PromptsReport> {
   await ensurePrompts(db);
-  return promptsReport(COMMIT, await editStates(db, await mayEditBasePrompts(db, req.user)));
+  return promptsReport(COMMIT, await editStates(db, await mayEditBasePrompts(req.user)));
 }
 
 /** GET /api/prompts/:id */
 export async function prompt(db: Db, req: Req): Promise<PromptInfo> {
   await ensurePrompts(db);
-  const p = promptInfo(req.params.id!, await editStates(db, await mayEditBasePrompts(db, req.user)));
+  const p = promptInfo(req.params.id!, await editStates(db, await mayEditBasePrompts(req.user)));
   if (!p) throw new HttpError(404, `${req.params.id} is not a prompt of the Prompts page`);
   return p;
 }

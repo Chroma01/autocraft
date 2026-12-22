@@ -6,8 +6,10 @@ import { AccessRefused } from "./data/access/index.ts";
 import type { AccessRow } from "./data/access/index.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
-import { closeLoginWorkspaces, OWNER_PREFIX, ownerOf } from "./build/agent-workspaces.ts";
-import { loadLiveOwners } from "./data/build/index.ts";
+import { closeLoginWorkspaces, OWNER_PREFIX } from "./build/agent-workspaces.ts";
+import { loadLiveOwnerRepos } from "./data/build/index.ts";
+import { answerOf } from "./permissions/model.ts";
+import { refreshLevels, type PermissionFn } from "./remote/permission.ts";
 import { loadTrackedRepos } from "./data/control/index.ts";
 import { dropSnapshotCache, returnLeasesOn } from "./data/runners/index.ts";
 import { audit } from "./dash/audit.ts";
@@ -72,30 +74,41 @@ export async function removeLapsed(db: Db, login: string): Promise<boolean> {
 }
 
 /**
- * The periodic sweep: ends the sessions and closes the agent workspaces (audited) of every `github` row GitHub has not confirmed for
- * HOLD_MAX. The row stays, with its tokens and links, and neither its role nor its tokens count meanwhile (access.roleLive); a sign-in
- * that GitHub confirms goes on with it, and one that GitHub answers with no write on any tracked repo removes it
- * (src/dash/server/write-access.ts). The number of logins it ended something of.
+ * The periodic sweep. Ends the sessions (audited) of every `github` row GitHub has not confirmed for HOLD_MAX; the row stays, and a
+ * sign-in that GitHub confirms goes on with it, one that GitHub answers with no write on any tracked repo removes it
+ * (src/dash/server/write-access.ts). Closes each person's agent workspaces on the repos where they no longer hold `workspace`: their
+ * levels are read again first, and one GitHub has not confirmed for HOLD_MAX counts for nothing. The number of logins it ended
+ * something of.
  */
-export async function sweepUnconfirmed(db: Db, nowMs: number = Date.now()): Promise<number> {
+export async function sweepUnconfirmed(db: Db, nowMs: number = Date.now(), permission?: PermissionFn): Promise<number> {
   const before = new Date(nowMs - access.HOLD_MAX).toISOString();
-  const rows = await access.unconfirmedLogins(db, before);
-  if (!rows.length) return 0;
-  const owners = await loadLiveOwners(db, OWNER_PREFIX);
-  let n = 0;
-  for (const r of rows) {
-    const workspaces = owners.has(ownerOf(r.login));
-    if (!r.sessions && !workspaces) continue;
-    // One login's failure leaves the others to this pass; it is tried again on the next.
+  const ended = new Set<string>();
+  // One login's failure leaves the others to this pass; it is tried again on the next.
+  const each = async (login: string, f: () => Promise<boolean>): Promise<void> => {
     try {
-      const ended = r.sessions ? await access.endUnconfirmedSessions(db, r.login, before) : 0;
-      if (workspaces) await closeWorkspaces(db, access.GITHUB_WRITE, r.login);
-      if (ended || workspaces) n++;
+      if (await f()) ended.add(login.toLowerCase());
     } catch (e) {
-      console.error(`access sweep: ${r.login}: ${(e as Error).message}`);
+      console.error(`access sweep: ${login}: ${(e as Error).message}`);
     }
+  };
+  for (const r of await access.unconfirmedLogins(db, before)) {
+    if (r.sessions) await each(r.login, async () => await access.endUnconfirmedSessions(db, r.login, before) > 0);
   }
-  return n;
+  const owned = await loadLiveOwnerRepos(db, OWNER_PREFIX);
+  const rows = await access.loadAccess(db, [...owned.keys()].map((o) => o.slice(OWNER_PREFIX.length)));
+  for (const [owner, repos] of owned) {
+    const login = owner.slice(OWNER_PREFIX.length);
+    const role = rows.get(login.toLowerCase())?.role;
+    if (role === "operator") continue;
+    await each(login, async () => {
+      if (role === "maintainer") await refreshLevels(db, login, permission);
+      const levels = await access.loadPermissionsForRepos(db, login, repos);
+      const lost = repos.filter((repo) => role !== "maintainer" || answerOf(levels.get(repo), "workspace", { yesMs: access.HOLD_MAX, noMs: access.HOLD_MAX, now: nowMs }) !== "yes");
+      for (const repo of lost) await closeWorkspaces(db, access.GITHUB_WRITE, login, repo);
+      return lost.length > 0;
+    });
+  }
+  return ended.size;
 }
 
 /** Adds a login by GitHub write access (access.addLoginByWrite) and closes the workspaces of the account's earlier logins it removed. */
@@ -196,7 +209,7 @@ async function run(args: string[]): Promise<void> {
         if (!rows.length) console.log("access list is empty");
         for (const r of rows) {
           const via = r.source === "github" ? "  via GitHub write" : "";
-          const ws = workspacesPermission({ role: r.role as Role, source: r.source, workspaces: r.workspaces, workspaces_off: r.workspaces_off });
+          const ws = workspacesPermission({ role: r.role as Role, workspaces: r.workspaces, workspaces_off: r.workspaces_off });
           const wsText = ws === "granted" ? "  workspaces" : ws === "default" ? "  workspaces by default" : ws === "off" ? "  workspaces off" : "";
           const limits = `${r.agent_workspaces_max !== null ? `  workspaces max ${Number(r.agent_workspaces_max)}` : ""}${r.agent_build_slots_max !== null ? `  builds max ${Number(r.agent_build_slots_max)}` : ""}`;
           console.log(`${r.login.padEnd(40)} ${r.role.padEnd(10)} added ${r.added_at?.slice(0, 10) ?? "-"} by ${r.added_by ?? "-"}${via}${wsText}${limits}${r.note ? `  ${r.note}` : ""}`);

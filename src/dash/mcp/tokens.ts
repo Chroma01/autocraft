@@ -9,6 +9,7 @@ import { HttpError } from "../server/util.ts";
 import type { Db } from "../../db/index.ts";
 import * as access from "../../data/access/index.ts";
 import * as runners from "../../data/runners/index.ts";
+import { refreshLevels } from "../../remote/permission.ts";
 
 const DAY = 86_400_000;
 export const MCP_TOKEN_TTL = 90 * DAY;
@@ -28,20 +29,20 @@ export type TokenKind = "connector" | "runner";
 export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; /** A restricted Task Runner (src/remote/restricted.ts): connected from Discord, with no scope. */ restricted: boolean; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
 /**
  * The login's workspaces permission (the MCP Connector's workspace tools): `granted` by an operator, `default` for operators and
- * maintainers an operator added whose permission no operator turned off, `off` when one did, null for a viewer or a maintainer
- * added by GitHub write access (`source` github) without a grant.
+ * maintainers whose permission no operator turned off, `off` when one did, null for a viewer without a grant. A workspace also needs
+ * `workspace` on its repo.
  */
-export function workspacesPermission(r: { role: Role | null; source?: string | null; workspaces: number | null; workspaces_off: number | null }): "granted" | "default" | "off" | null {
+export function workspacesPermission(r: { role: Role | null; workspaces: number | null; workspaces_off: number | null }): "granted" | "default" | "off" | null {
   if (Number(r.workspaces) === 1) return "granted";
   if (Number(r.workspaces_off) === 1) return "off";
-  return r.role === "operator" || (r.role === "maintainer" && !r.source) ? "default" : null;
+  return r.role === "operator" || r.role === "maintainer" ? "default" : null;
 }
 
 /**
  * `canAnswer`: the credential may send commands, while `role` may act at the time of the call. `canAgent`: the credential may use /mcp (always for a connector).
  */
 /** `taskRunner`: a runner credential that is a Task Runner (taskRunnerOf), not a CLI login; false for a connector. */
-export type McpCaller = { tokenId: number; login: string; role: Role; /** A maintainer by GitHub write access (access.source `github`). */ auto: boolean; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; taskRunner: boolean; expiresAt: string };
+export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; taskRunner: boolean; expiresAt: string };
 
 /**
  * A restricted Task Runner's credential (src/remote/restricted.ts): its own caller type, with no role and no scope. Only the Task
@@ -144,7 +145,7 @@ export async function revokeAnyToken(db: Db, id: number): Promise<{ login: strin
 
 /**
  * The caller a bearer credential stands for, or null when it is unknown, expired, its prefix does not fit its kind, or its
- * login is off the access list or its role does not count now (access.roleLive). A runner credential's expiry moves on with each use. A restricted Task Runner's credential is a
+ * login is off the access list or does not hold `credentials` (src/permissions/model.ts). A runner credential's expiry moves on with each use. A restricted Task Runner's credential is a
  * RestrictedCaller (with no role, whatever the access list says of its login) while the Discord account that connected it stays
  * linked; every route but the Task Runner's claim and status refuses it.
  */
@@ -157,11 +158,11 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
     const restricted = await access.loadRestrictedCaller(db, hash);
     if (restricted) return { kind: "restricted", tokenId: restricted.id, login: restricted.login, discordUser: restricted.discordUser, expiresAt: restricted.expiresAt };
   }
-  const row = await access.loadCaller(db, hash);
+  const row = await access.loadCaller(db, hash, (login) => refreshLevels(db, login));
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
-  return { tokenId: Number(row.id), login: row.login, role: row.role, auto: row.source === "github", canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, taskRunner: row.kind === "runner" && runners.taskRunnerOf(row), expiresAt: row.expires_at };
+  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, taskRunner: row.kind === "runner" && runners.taskRunnerOf(row), expiresAt: row.expires_at };
 }
 
 /**

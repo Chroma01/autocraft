@@ -3,8 +3,9 @@
 import { AppError, call, GITHUB_API } from "../github/app.ts";
 import { installationToken } from "../github/install-token.ts";
 import type { Db } from "../db/index.ts";
-import { loadLowered, loadPermissions, permKey, PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../data/access/index.ts";
+import { HOLD_MAX, loadLowered, loadPermissions, loadPermissionsForRepos, permKey, REFRESH_AFTER, PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../data/access/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
 import { GITHUB_WRITE_WORDS, levelOfGithub } from "../permissions/github-words.ts";
 import { answerOf, atLeast, loweredBelow, REPO_PERMISSIONS, type RepoPermission } from "../permissions/model.ts";
 import type { LevelSource } from "../permissions/source.ts";
@@ -138,4 +139,19 @@ export function writeAccess(db: Db, login: string, permission?: PermissionFn): {
     canWrite: async (repo) => (await check(repo)).kind === "yes",
     writeError: async (repo) => { const w = await check(repo); return w.kind === "unknown" || w.kind === "unread" ? w.why : null; },
   };
+}
+
+/**
+ * Reads again, through the GitHub App, a login's levels on the tracked repos that are due: a write older than REFRESH_AFTER, anything
+ * else older than half of HOLD_MAX, or never read. It keeps the rights of someone with a credential and no dashboard session.
+ */
+export async function refreshLevels(db: Db, login: string, permission: PermissionFn = (d, l, r) => appPermission(d, l, r)): Promise<void> {
+  const repos = [...(await loadTrackedRepos(db)).keys()];
+  const known = await loadPermissionsForRepos(db, login, repos);
+  const now = Date.now();
+  const due = repos.filter((repo) => {
+    const s = known.get(repo)?.source;
+    return !s || now - Date.parse(s.checkedAt) >= (s.level === "write" ? REFRESH_AFTER : HOLD_MAX / 2);
+  });
+  await Promise.all(due.map((repo) => permission(db, login, repo)));
 }

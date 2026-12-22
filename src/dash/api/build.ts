@@ -21,10 +21,10 @@ import { cacheReport } from "../../build/caches.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
 import { hiddenRepos, visibleRepos } from "./visible.ts";
-import { canSeeInternals } from "./staff.ts";
 import { isHiddenRepo, loadTrackedRepos } from "../../data/control/index.ts";
 import { loadArtifactFiles } from "../../data/build/index.ts";
 import type { Db } from "../../db/index.ts";
+import { internalRepos, isWriter, seesInternals } from "./visible.ts";
 
 const wrap = async <T>(f: () => Promise<T | Promise<T>>): Promise<T> => {
   try {
@@ -38,8 +38,11 @@ const wrap = async <T>(f: () => Promise<T | Promise<T>>): Promise<T> => {
 /** The warm caches; keys of repositories the reader cannot see are left out. */
 export const caches = async (db: Db, req: Req): Promise<CacheReport> => await cacheReport(db, await hiddenRepos(db, req));
 
-/** Operators see every environment; others only the enabled ones. */
-export const envs = async (db: Db, req: Req): Promise<BuildEnv[]> => (await listEnvs(db)).filter((e) => e.enabled || canSeeInternals(req));
+/** Writers see every environment; others only the enabled ones. */
+export const envs = async (db: Db, req: Req): Promise<BuildEnv[]> => {
+  const writer = await isWriter(db, req);
+  return (await listEnvs(db)).filter((e) => e.enabled || writer);
+};
 
 export const postEnv = async (db: Db, req: Req) => wrap(async () => await createEnv(db, req.json, req.user.login));
 export const putEnv = async (db: Db, req: Req) => wrap(async () => await updateEnv(db, req.params.id, req.json, req.user.login));
@@ -58,14 +61,14 @@ export const tasks = async (db: Db, req: Req): Promise<TaskPage> => wrap(async (
   const hidden = await hiddenRepos(db, req);
   if (repo && isHiddenRepo(hidden, repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repo`);
   const f: TaskFilter = { state: q("state") as TaskState | "active" | undefined, env: q("env"), repo, cursor: q("cursor"), limit: intParam(req, "limit") };
-  return await listTasks(db, f, hidden, canSeeInternals(req));
+  return await listTasks(db, f, hidden, req.user.role === "operator", req.user.role === "operator" ? [] : [...await internalRepos(db, req)]);
 });
 
 async function visibleTask(db: Db, req: Req): Promise<BuildTaskDetail> {
   if (!/^\d{1,15}$/.test(req.params.id ?? "")) throw new HttpError(400, "not a task id");
   const t = await getTaskDetail(db, Number(req.params.id));
   // The same answer for a task that does not exist and one of a repo the viewer cannot see.
-  if (!t || isHiddenRepo(await hiddenRepos(db, req), t.repo) || (PRIVATE_STEPS.includes(t.step) && !canSeeInternals(req))) throw new HttpError(404, "no such task");
+  if (!t || isHiddenRepo(await hiddenRepos(db, req), t.repo) || (PRIVATE_STEPS.includes(t.step) && !await seesInternals(db, req, t.repo))) throw new HttpError(404, "no such task");
   return t;
 }
 
@@ -73,7 +76,7 @@ async function visibleTask(db: Db, req: Req): Promise<BuildTaskDetail> {
 export const task = async (db: Db, req: Req) => wrap(async (): Promise<BuildTaskDetail> => {
   const t = await visibleTask(db, req);
   const canCancel = await mayRunRepo(req.user, t.repo);
-  return canSeeInternals(req) ? { ...t, canCancel } : { ...t, canCancel, logTail: null, logBytes: 0, logTruncated: false, patch: null };
+  return await seesInternals(db, req, t.repo) ? { ...t, canCancel } : { ...t, canCancel, logTail: null, logBytes: 0, logTruncated: false, patch: null };
 });
 
 export const cancel = async (db: Db, req: Req): Promise<BuildTask> => wrap(async () => {
@@ -84,7 +87,8 @@ export const cancel = async (db: Db, req: Req): Promise<BuildTask> => wrap(async
 
 async function featuresOf(db: Db, req: Req): Promise<BuildFeatures> {
   const tracked = await loadTrackedRepos(db);
-  const repos = (await visibleRepos(db, req)).filter((r) => tracked.has(r)).sort();
+  const inside = await internalRepos(db, req);
+  const repos = (await visibleRepos(db, req)).filter((r) => tracked.has(r) && (req.user.role === "operator" || inside.has(r))).sort();
   const shown = new Set(repos);
   const visible = await shownFeatures(db);
   const features: BuildFeatureState[] = (await featureStates(db)).map((s) => ({ ...s, repoScoped: REPO_SCOPED[s.feature], shown: visible.includes(s.feature), repos: s.repos.filter((r) => shown.has(r)) }));
@@ -95,7 +99,7 @@ async function featuresOf(db: Db, req: Req): Promise<BuildFeatures> {
 }
 
 export const features = async (db: Db, req: Req): Promise<BuildFeatures> => {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the build features");
+  if (!await isWriter(db, req)) throw new HttpError(403, "the build features need write access to a tracked repo");
   return featuresOf(db, req);
 };
 
@@ -172,8 +176,8 @@ async function artifactBytes(db: Db, taskId: number, name: string, login: string
 
 export async function artifact(db: Db, req: Req): Promise<Res> {
   try {
-    if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers download artifacts");
     const t = await visibleTask(db, req);
+    if (!await seesInternals(db, req, t.repo)) throw new HttpError(403, "artifacts need write access to the repo");
     const a = t.artifacts.find((x) => x.name === req.params.name);
     if (!a) throw new HttpError(404, "no such artifact");
     const data = await artifactBytes(db, t.id, a.name, req.user.login);

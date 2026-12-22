@@ -16,10 +16,10 @@ import { CORE_LIMITS, DEFAULT_PER_DAY, LIMIT_STEPS } from "../../runner/autopilo
 import { loadSteps } from "../../runner/steps.ts";
 import type { Req } from "../types.ts";
 import { pipelineSwitch, type PipelineSwitch } from "./limits.ts";
-import { canSeeInternals } from "./staff.ts";
 import { stepTitle } from "./step-title.ts";
 import { hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
+import { hiddenInternals, isWriter } from "./visible.ts";
 
 /**
  * Where a tripped breaker's row goes for staff: the items its evidence names (`photocraft#12`, `photocraft#12@1a2b3c4d`,
@@ -81,8 +81,9 @@ export async function healthProblems(db: Db, o: ProblemFacts): Promise<{ state: 
 }
 
 export async function health(db: Db, req: Req): Promise<Health> {
-  const hidden = await hiddenRepos(db, req);
-  const staff = canSeeInternals(req);
+  // A writer reads the problems of the repos whose internals they see; anyone else the plain ones of the repos they see.
+  const staff = await isWriter(db, req);
+  const hidden = staff ? await hiddenInternals(db, req) : await hiddenRepos(db, req);
   const nowMs = Date.now();
   const [facts, ci, steps] = await Promise.all([
     loadAttention(db, { hidden }, { nowMs, health: healthOptions(), limits: { steps: LIMIT_STEPS, defaults: DEFAULT_PER_DAY } }),

@@ -7,7 +7,7 @@ import type { Config } from "../control/types.ts";
 import { addAudit } from "../control/audit.ts";
 import type { AccessRow, Login, RemovedSummary, Role } from "./types.ts";
 import { copyRepoLimits } from "./limits.ts";
-import { roleLive } from "./permissions.ts";
+import { holdsCredentialsExpr } from "./fragments.ts";
 
 /** Why a change to the access list was refused; `message` is the text the dashboard and the CLI show. */
 export class AccessRefused extends Error {
@@ -45,6 +45,12 @@ export async function loginsWithRole(db: Db, roles: readonly Role[]): Promise<Lo
   if (!roles.length) return [];
   const q = queryDb(db);
   return (await q.all(q.k.selectFrom("main.access").select("login").where("role", "in", [...roles]).where("source", "is", null))).map((r) => r.login);
+}
+
+/** Whether the login holds `credentials` as last confirmed (holdsCredentialsExpr). */
+export async function writesSomewhere(db: Db, login: Login, nowMs: number = Date.now()): Promise<boolean> {
+  const q = queryDb(db);
+  return !!await q.get(q.k.selectFrom("main.access as a").select("a.login").where((eb) => kx.ciEq(db, "a.login", eb.val(login))).where((eb) => holdsCredentialsExpr(db, eb, "a.login", nowMs)));
 }
 
 /** Number of operators. */
@@ -113,15 +119,6 @@ export async function confirmLoginByWrite(db: Db, login: Login): Promise<void> {
 export async function listAccessBlocks(db: Db): Promise<{ login: string; by: string; at: string }[]> {
   const q = queryDb(db);
   return await q.all(q.k.selectFrom("main.access_blocks").select(["login", "by", "at"]).orderBy(kx.nocase(db, "login")));
-}
-
-/**
- * Access rows by lower-cased login, for the checks that read the role alone (Discord, alerts, notes): a `github` row GitHub has not
- * confirmed within HOLD_MAX is left out, as if the login were not on the list, until a confirmed sign-in.
- */
-export async function loadLiveAccess(db: Db, logins: readonly Login[]): Promise<Map<string, AccessRow>> {
-  const now = Date.now();
-  return new Map([...(await loadAccess(db, logins))].filter(([, r]) => roleLive(r, now)));
 }
 
 /** `github` rows GitHub last confirmed before `beforeIso` (or never), each with whether it still has a session. */

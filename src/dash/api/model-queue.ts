@@ -11,11 +11,11 @@ import { runnerLabelFor } from "../../remote/runner-label.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { shownMap, withShown } from "./shown.ts";
-import { canSeeInternals } from "./staff.ts";
 import { stepTitle } from "./step-title.ts";
 import { hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 import { loadCostSamples } from "../../data/inference/index.ts";
+import { hiddenInternals, isWriter } from "./visible.ts";
 
 const ESTIMATE_RUNS = 60;
 const ESTIMATE_TTL_MS = 5 * 60_000;
@@ -63,9 +63,9 @@ async function filterOf(db: Db, req: Req, staff: boolean): Promise<((c: QueuedCa
 
 export async function get(db: Db, req: Req): Promise<ModelQueue> {
   const nowMs = Date.now();
-  const staff = canSeeInternals(req);
+  const staff = await isWriter(db, req);
   const only = await filterOf(db, req, staff);
-  const hidden = await hiddenRepos(db, req);
+  const hidden = staff ? await hiddenInternals(db, req) : await hiddenRepos(db, req);
   // Operators see every repo; others only repos on their allow-list.
   const visible = req.user.role === "operator" ? null : new Set(hidden.visible ?? []);
   const [{ calls, runners }, state, fresh, onlyPicked] = await Promise.all([queueView(db, nowMs, staff), pickerState(db, req.user, nowMs), pickerLogins(db, nowMs), manualOnly(db, req.user.login)]);

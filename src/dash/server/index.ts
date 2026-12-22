@@ -39,8 +39,8 @@ import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
+import { writesSomewhere } from "../../data/access/index.ts";
 import { grantHolds, signInAccess } from "./write-access.ts";
-import { isAddedStaff } from "../api/staff.ts";
 import { FakeProvider, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission, unreadWhy } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
@@ -732,10 +732,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return { r: errorPage(nonce, 404, "Not found", "No such page.") };
   }
 
-  /** A request with the session of an operator or of a maintainer an operator added: /healthz/checks gives them its times and counts. */
+  /** A request with the session of a writer: /healthz/checks gives them its times and counts. */
   const staffCaller = async (req: IncomingMessage): Promise<boolean> => {
     const s = await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE));
-    return !!s && isAddedStaff(s);
+    return !!s && (s.role === "operator" || (s.role === "maintainer" && await writesSomewhere(db, s.login)));
   };
 
   /**
@@ -957,7 +957,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       ...(opts.vectors && { vectors: opts.vectors }),
-      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite, { auto: caller.auto }),
+      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
       ...(waiting && { wait: waiting.opts }),
@@ -966,7 +966,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // reads as one, and a read ahead that failed is left to the code that needs it.
     const out = mcpWrites(m) || mcpExternal(m) ? await answer(await hasFreshRunner(db, caller.login)) : await db.shareReads(() => db.together(async () => {
       const [settings, reader, fresh] = await Promise.allSettled([
-        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false, { auto: caller.auto }), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
+        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
       ]);
       const runs = settled(fresh) ?? await hasFreshRunner(db, caller.login), snapshot = settled(settings);
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));

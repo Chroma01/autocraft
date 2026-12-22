@@ -27,7 +27,7 @@ import { dropPostingAuthorization } from "../../remote/restricted.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { allVisibleRepos, hiddenRepos, scanRepos, visibleRepos } from "./visible.ts";
-import { canSeeInternals } from "./staff.ts";
+import { may, reposWith } from "../repo-access.ts";
 import type { Db } from "../../db/index.ts";
 import { readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type MergeSettingsPatch } from "../../merge/settings.ts";
@@ -35,6 +35,7 @@ import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
 import { repoKeyOf } from "./item-ref.ts";
+import { hiddenInternals, internalRepos, isWriter, seesInternals } from "./visible.ts";
 
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
@@ -194,7 +195,7 @@ export async function listContributors(db: Db, req: Req): Promise<ContributorLis
   for (const c of rows) byTier[TIER[c.tier]]++;
   if (tier) rows = rows.filter((c) => TIER[c.tier] === tier);
   rows.sort((a, b) => (desc ? -sort(a, b) : sort(a, b)) || a.login.localeCompare(b.login));
-  const operator = canSeeInternals(req);
+  const operator = await isWriter(db, req);
   return { rule, total: rows.length, byTier, contributors: rows.slice(offset, offset + limit).map((c) => toContributor(c, rule, operator)) };
 }
 
@@ -274,20 +275,22 @@ export async function override(db: Db, req: Req, lookup: GithubUserLookup): Prom
 
 // ---- tracked repos ---------------------------------------------------------
 
-/** Every known repo's settings; a maintainer by GitHub write access reads only those of the repos it sees. */
+/** The settings of every repo the requester holds `settings` on; an operator's are every known repo's. */
 export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
+  const held = req.user.role === "operator" ? null : await reposWith(db, req.user, "settings", await allVisibleRepos(db, req));
+  if (held && !held.size) throw new HttpError(403, "the repo settings need write access to the repo");
   const rows = await repoRows(db, req);
-  if (!req.user.auto) return rows;
-  const visible = new Set(await allVisibleRepos(db, req));
-  return rows.filter((r) => visible.has(r.name));
+  return held ? rows.filter((r) => held.has(r.name)) : rows;
 }
 
-/** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who read every repo's (allRepos). */
+/** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who hold `settings` on it. */
 export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
+  if (req.user.role === "viewer") throw new HttpError(403, "the repo settings need write access to the repo");
   const name = await repoNamed(req.query.get("name"));
-  if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
+  if (req.user.role !== "operator") {
+    if (!(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
+    if (!await may(req.user, "settings", name)) throw new HttpError(403, "the repo settings need write access to the repo");
+  }
   return await oneRepo(db, req, name);
 }
 
@@ -514,20 +517,20 @@ export async function revokeAgentToken(db: Db, req: Req): Promise<AccessOverview
 }
 
 export async function auditLog(db: Db, req: Req): Promise<AuditPage> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the audit log");
+  if (!await isWriter(db, req)) throw new HttpError(403, "the audit log needs write access to a tracked repo");
   const q = req.query;
   const login = (q.get("login") ?? "").trim().slice(0, 100);
   const action = q.get("action") ?? "";
   const operator = isOperator(req);
-  // Maintainers see only listed actions that are not operator-only; an action nobody listed stays hidden.
+  // Anyone below operator sees only listed actions that are not operator-only; an action nobody listed stays hidden.
   const actions = operator ? AUDIT_ACTIONS : AUDIT_ACTIONS.filter((a) => !operatorOnly(a));
   if (action && !actions.includes(action)) throw new HttpError(400, "unknown action");
   const limit = int(q.get("limit"), AUDIT_PAGE, 1, 500, "limit");
   const offset = int(q.get("offset"), 0, 0, 1e9, "offset");
-  // Security rows name their repo first in the target (`<repo>:scan:<id>`, `<repo>:finding:<n>`); a maintainer sees those of repos whose
-  // scans it sees (scanRepos). Every other row that names a repo in its target is left out for a maintainer who cannot see the repo.
-  const [visible, hidden] = operator ? [[], []] : await Promise.all([visibleRepos(db, req).then((v) => scanRepos(db, req, v)), hiddenRepos(db, req)]);
-  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible, hidden: [...hidden], actions }) });
+  // Below operator, a row is read only when its target names a repo whose internals the reader sees; security rows name it first
+  // (`<repo>:scan:<id>`, `<repo>:finding:<n>`). Rows that name no repo are the instance's, for operators.
+  const [inside, hidden] = operator ? [new Set<string>(), []] : await Promise.all([internalRepos(db, req), hiddenInternals(db, req)]);
+  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible: [...inside], repos: [...inside], hidden: [...hidden], actions }) });
   const entries: AuditEntry[] = rows.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: r.details }));
   return { entries, total, actions };
 }
@@ -595,10 +598,11 @@ export async function setMergeCheckRoute(db: Db, req: Req): Promise<{ repo: stri
   return { repo: name, on, changed };
 }
 
-/** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report; operators and maintainers who see the repo. */
+/** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report, for those who see its internals. */
 export async function mergeReportRoute(db: Db, req: Req, repo: string): Promise<MergeReport> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the merge report");
+  if (req.user.role === "viewer") throw new HttpError(403, "the merge report needs write access to the repo");
   if (!(await visibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repository you can see`);
+  if (!await seesInternals(db, req, repo)) throw new HttpError(403, "the merge report needs write access to the repo");
   const raw = req.query.get("days");
   const days = raw === null ? 14 : Number(raw);
   if (!Number.isInteger(days) || days < 1 || days > 90) throw new HttpError(400, "days must be a whole number from 1 to 90");

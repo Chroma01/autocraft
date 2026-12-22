@@ -8,7 +8,6 @@ import { HttpError } from "../../server/util.ts";
 import { allVisibleRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
-import { isAddedStaff } from "../staff.ts";
 import { capacity, service } from "./overview.ts";
 import type { MonitorCapacity, MonitorCommands, MonitorPath, MonitorProcess, MonitorResponse, MonitorUnread, MonitorWork, MonitorYou } from "./shapes.ts";
 import { loadPathStats } from "../../../data/jobs/index.ts";
@@ -44,9 +43,8 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const repo = req.query.get("repo") || null;
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
-  // Records tied to no repo (health, rate drops, Task Runner waits, the capacity line, the command latency) are for operators and the
-  // maintainers they added, not for a maintainer by GitHub write access.
-  const added = isAddedStaff(req.user);
+  // Records tied to no repo (health, rate drops, Task Runner waits, the capacity line, the command latency) are for writers.
+  const added = r.staff;
   const [found, capacity, commands, work, paths] = await Promise.all([
     findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: added, quiet: r.quiet }, console.log),
     added ? capacityLine(db, repos, nowMs) : Promise.resolve(null),

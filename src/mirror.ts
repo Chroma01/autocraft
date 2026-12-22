@@ -1849,10 +1849,10 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
     { name: "main-ci", run: () => mainCi.run(), skipped: () => mainCi.idle() },
     // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
     chore("releases", async () => Number(await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)))),
-    // Maintainers by GitHub write access that GitHub has not confirmed for an hour (src/access.ts sweepUnconfirmed).
+    // Sessions and agent workspaces GitHub's answers no longer back (src/access.ts sweepUnconfirmed).
     chore("access: unconfirmed", async () => {
       const n = await (await import("./access.ts")).sweepUnconfirmed(db);
-      if (n) console.log(`access: ${n} maintainer${n === 1 ? "" : "s"} by GitHub write access removed, unconfirmed for an hour`);
+      if (n) console.log(`access: ended sessions or workspaces of ${n} login${n === 1 ? "" : "s"} GitHub no longer backs`);
       return n;
     }),
     // GitHub App installations on accounts that are not allowed owners.

@@ -61,7 +61,7 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
         ...(quiet
           ? { approver: null, weight: WEIGHT_DEFAULT, head: "", batch: null, redMain: false, alone: [] }
           : { approver: e.approver, weight: e.rank.weight, head: e.head, batch: v.queue?.batch ?? null, redMain: e.rank.redMain, alone: (e.alone ?? []).map((a) => a.text) }),
-        refused: r.staff && !quiet ? row?.mergeRefused?.reason ?? null : null,
+        refused: r.inside(repo) && !quiet ? row?.mergeRefused?.reason ?? null : null,
       });
     });
     // As in its entry, a veiled PR's car is not shown: it is left out of the cars' members, and out of the ejected and landed lists.

@@ -26,7 +26,7 @@ const NO_ITEM: ItemShown = { kind: null, state: null, title: null };
 
 /** What the viewer may see: no private steps unless staff, no hidden repos. */
 function visible(db: Db, eb: kx.Eb, scope: ViewScope, repo: string, step: string): Expression<SqlBool>[] {
-  return [...(scope.staff ? [] : [eb.not(privateStepExpr(eb, step))]), ...(filtered(scope.hiddenRepos) ? [hiddenRepos(db, repo, scope.hiddenRepos)] : [])];
+  return [...(scope.staff ? [] : [scope.privateIn?.length ? eb.or([eb.not(privateStepExpr(eb, step)), kx.inList(db, repo, scope.privateIn)]) : eb.not(privateStepExpr(eb, step))]), ...(filtered(scope.hiddenRepos) ? [hiddenRepos(db, repo, scope.hiddenRepos)] : [])];
 }
 
 type PageRow = TaskDbRow & { env_label: string | null; env_kind: string | null; patch_bytes: number | null };

@@ -7,7 +7,7 @@ import * as access from "../../data/access/index.ts";
 import { PERM_READ_TTL, PERM_WRITE_TTL, OPERATOR_SESSION_MAX, SESSION_MAX, SESSION_TTL, sessionEndsAt } from "../../data/access/index.ts";
 import type { Sealed } from "../../data/access/index.ts";
 import type { Db } from "../../db/index.ts";
-import { writeAccess } from "../../remote/permission.ts";
+import { githubLevels, writeAccess } from "../../remote/permission.ts";
 import { levelOfGithub } from "../../permissions/github-words.ts";
 import { answerOf, atLeast, loweredBelow, REPO_PERMISSIONS, type Answer, type Level, type RepoLevel, type RepoPermission } from "../../permissions/model.ts";
 
@@ -21,10 +21,8 @@ export type Session = {
   role: Role;
   csrf: string;
   tokenEnc: string | null;
-  /** The login is a maintainer because GitHub grants it write access to a tracked repo (access.source `github`), not by an operator. */
-  auto?: boolean;
-  /** When GitHub last confirmed that write access (auto only). */
-  checkedAt?: string | null;
+  /** GitHub write access added the row (access.source `github`): when GitHub last confirmed that write access. Decides no right. */
+  added?: { checkedAt: string | null };
 };
 
 // sessions.token_enc holds the sealed JSON of the whole Tokens set, so the
@@ -61,7 +59,7 @@ export async function loadSession(db: Db, id: string | undefined): Promise<Sessi
   if (!row?.role) return null;
   return {
     rowid: row.rowid, idHash, login: row.login, role: row.role, csrf: row.csrf, tokenEnc: row.token_enc,
-    ...(row.source === "github" ? { auto: true, checkedAt: row.source_checked_at } : {}),
+    ...(row.source === "github" ? { added: { checkedAt: row.source_checked_at } } : {}),
   };
 }
 
@@ -132,28 +130,35 @@ export async function accessToken(db: Db, box: TokenBox, provider: Provider, idH
  * The User an agent token stands for (src/dash/mcp/). A token carries no GitHub token of its own, so permission checks
  * use the login's newest live dashboard session, as that session's own requests would. Without one, only a cached
  * permission young enough for the request counts, and anything else reads as no permission: the repo is hidden
- * unless public, and a pick is shown as `none`. `auto`: the login is a maintainer by GitHub write access (User.auto).
+ * unless public, and a pick is shown as `none`. A read without a session reads a level older than PERM_READ_TTL again through the
+ * GitHub App, so a person with only a credential keeps what GitHub grants them.
  */
-export async function userForLogin(db: Db, box: TokenBox, provider: Provider, login: string, role: Role, forWrite: boolean, o: { auto?: boolean } = {}): Promise<User> {
-  const auto = o.auto ? { auto: true } : {};
+export async function userForLogin(db: Db, box: TokenBox, provider: Provider, login: string, role: Role, forWrite: boolean): Promise<User> {
   // A read's checks take every cached permission; a write's are few and read when they come.
   const [live, cachedAll] = await Promise.all([access.loadLiveSessionsOf(db, login), forWrite ? undefined : access.loadPermissionsOf(db, login)]);
   const s = live.find((x) => Date.now() < sessionEndsAt(x.created_at, role));
-  if (s) return makeUser(db, box, provider, { rowid: s.rowid, idHash: s.id_hash, login: s.login, role, csrf: s.csrf, tokenEnc: s.token_enc, ...auto }, forWrite, false, cachedAll);
+  if (s) return makeUser(db, box, provider, { rowid: s.rowid, idHash: s.id_hash, login: s.login, role, csrf: s.csrf, tokenEnc: s.token_enc }, forWrite, false, cachedAll);
   const permissions = permissionsOnce(db, login, cachedAll);
-  const cached = async (repo: string, p: RepoPermission): Promise<Answer> => answerOf((await permissions()).get(repo), p, { yesMs: PERM_READ_TTL, noMs: PERM_READ_TTL, now: Date.now() });
+  const within = (l: RepoLevel | undefined, p: RepoPermission): Answer => answerOf(l, p, { yesMs: PERM_READ_TTL, noMs: PERM_READ_TTL, now: Date.now() });
+  const cached = async (repo: string, p: RepoPermission): Promise<Answer> => {
+    const known = (await permissions()).get(repo);
+    const had = within(known, p);
+    if (had !== "unknown" || role === "viewer") return had;
+    const live = await githubLevels().live(db, login, repo);
+    return live.kind === "level" ? within({ source: { level: live.level, checkedAt: new Date().toISOString() }, lowered: known?.lowered ?? null }, p) : had;
+  };
   // With no session, a write's permission comes from the GitHub App when the cached one is over a minute old.
   if (forWrite) {
     const write = writeAccess(db, login);
     return {
-      login, role, ...auto,
+      login, role,
       canWrite: write.canWrite,
       canRead: async (repo) => await cached(repo, "see") === "yes",
       permissionError: write.writeError,
     };
   }
   return {
-    login, role, ...auto,
+    login, role,
     canWrite: async (repo) => await cached(repo, "act") === "yes",
     canRead: async (repo) => await cached(repo, "see") === "yes",
     permissionError: async (repo) => await cached(repo, "act") === "unknown" ? `${login} has no live dashboard session to read the permission on ${repo} from GitHub` : null,
@@ -289,7 +294,6 @@ export function makeUser(db: Db, box: TokenBox, provider: Provider, s: Session, 
   return {
     login: s.login,
     role: s.role,
-    ...(s.auto ? { auto: true } : {}),
     canWrite: (repo) => holds(repo, "act"),
     canRead: (repo) => holds(repo, "see"),
     permissionError: async (repo) => failed.get(repo) ?? null,

@@ -111,7 +111,7 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
   const log = await loadItemLog(db, item, { atMost: o.before?.at ?? null, limit: o.limit + 1 });
   const [own, row] = await Promise.all([ownLoginTest(db, item.repo), loadItemRow(db, item)]);
   const withdrawer = { login: req.user.login, operator: req.user.role === "operator", waiting: new Set((row?.requests ?? []).flatMap((x) => (x.trigger.said ? [x.trigger.said] : []))) };
-  const all = entriesOf(log, r.staff, own, withdrawer).filter((e) => !o.before || earlier(e, o.before));
+  const all = entriesOf(log, r.inside(item.repo), own, withdrawer).filter((e) => !o.before || earlier(e, o.before));
   const shown = all.filter((e) => r.sees(e.line) && (e.kind !== "said" || r.sees(e.text)));
   shown.sort((a, b) => (earlier(a, b) ? 1 : earlier(b, a) ? -1 : 0));
   const page = shown.slice(0, o.limit);
