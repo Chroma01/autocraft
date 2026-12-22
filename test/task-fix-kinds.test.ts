@@ -320,7 +320,7 @@ test("a part planned from a finding whose author is not confirmed is dropped wit
     assert.deepEqual([end.end === "outcome" && end.outcome, prompts.length], ["nothing-to-do", 0]);
     const part = w.s.row.parts.find((p) => p.n === 3)!;
     assert.deepEqual([part.state, part.blocking], ["dropped", false]);
-    assert.match(part.droppedWhy ?? "", /reviewbot's write access .* not confirmed/);
+    assert.match(part.droppedWhy ?? "", /does not record that reviewbot may direct changes/);
     assert.equal([...w.s.tasks.values()].filter((x) => x.state === "queued").length, 0, "nothing planned is left to start a fix-up for");
     assert.equal(w.s.asked.length, 0);
 
@@ -645,7 +645,7 @@ test("ci-fix: an end with no readable log of any failing check says so, with whe
       if (o.inWorkspace) {
         const live = (await sessionsOf(db, item)).find((s) => s.form === "push" && s.state === "live");
         task.sessionId = (live ?? await insertSession(db, { item, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: T0 })).id;
-        r = { ...r, workspaceId: "w1" };
+        r = { ...r, workspaceId: "w1", turnState: { n: 0, counts: { refusals: 0, reportAsks: 0, emptyAsks: 0, unusableAsks: 0, lintAsks: 0 }, again: [], gated: true } };
         deps.earlierCall = async () => "open";
         deps.workspace = { ...deps.workspace!, workspaceAsIs: async (_d, _s, id) => ({ id, repo: item.repo, head: HEAD }), placeInputs: async () => assert.fail("a run that goes on in its workspace places no inputs") };
       }

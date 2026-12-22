@@ -721,6 +721,7 @@ test("a comment GitHub's limit holds back keeps the issues a capped follow-up al
 test("a listed finding whose author's write access is not confirmed is filed as no issue, also when its filing was queued already", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
   await addTrackedRepo(db, { name: ITEM.repo, by: "op" });
   const part = (access?: "write", login = "eve"): ItemRow["parts"][number] => ({
     n: 1, title: "Guard the width", source: "outside", blocking: false, severity: "medium", state: "listed", outside: { id: "T1", login, url: null, at: AT, text: "Claim", ...(access && { access }) },
