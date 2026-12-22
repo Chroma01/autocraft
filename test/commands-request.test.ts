@@ -38,7 +38,7 @@ function recommendation(): Question {
 }
 
 const factsOf = (row: ItemRow, question: Question | null, asker: Task | null = null): Facts =>
-  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
+  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null }, merge: {} }) as unknown as Facts;
 
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
 function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task; disabled?: boolean; trainOff?: string } = {}) {

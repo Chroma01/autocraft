@@ -52,7 +52,8 @@ function prompt(input: SessionInput): string {
     cut(item.body, BODY_MAX),
     "</body>",
   ];
-  const comments = item.comments.slice(-COMMENTS_MAX);
+  // A takeover works from the requested changes alone, which only people with write access have a say in.
+  const comments = reviewers ? [] : item.comments.slice(-COMMENTS_MAX);
   if (comments.length) {
     out.push("", `Comments${item.comments.length > comments.length ? ` (the last ${comments.length} of ${item.comments.length})` : ""}:`);
     for (const c of comments) out.push(`<comment author="${c.author}" at="${c.at}">`, cut(c.body, COMMENT_MAX), "</comment>");

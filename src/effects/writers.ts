@@ -25,6 +25,7 @@ import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guar
 import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghPrReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
+import { TAKEOVER_READING } from "../task/takeover-text.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
@@ -524,6 +525,7 @@ async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promis
  */
 async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const { repo, number } = e.item;
+  if (e.reading !== TAKEOVER_READING) return { skipped: "the requested changes were read by an earlier version: the takeover starts again" };
   const q = d.querier();
   const read = await readGate(db, q, repo, number, (line) => console.log(line), new Date().toISOString());
   if ("failures" in read) throw new InfraError("github", `${itemId(e.item)}: its reviews could not be read before the dismissal`);

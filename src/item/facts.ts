@@ -13,14 +13,14 @@ import {
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import { isSourceSizeRefusal } from "../build/source-limit.ts";
 import { parsePackagesMissing } from "../build/pods.ts";
-import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
+import { APPROVER_READ_WINDOW_MS, REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
 import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
-import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
@@ -55,7 +55,7 @@ import { sharedName } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
-import { heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
+import { APPROVER_READ_FAILURES, heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, MainView, noNewFailures, readHead, type HeadRead, type StoredReads } from "../mainci/no-new.ts";
@@ -111,6 +111,8 @@ export type FactsDeps = {
   knownBuild: KnownBuildRead;
   /** A live read of a PR's writer reviews, stored for the planner (src/merge/changes-requested.ts readReviewIds); handed to `readLater`. */
   reviewIds: (db: Db, repo: string, number: number) => Promise<void>;
+  /** A live read of a login's write access to a repo, stored for the planner (src/remote/permission.ts freshWrite); handed to `readLater`. */
+  approverAccess: (db: Db, login: string, repo: string) => Promise<unknown>;
   /** The PR head logs the reducer read before this step's transaction (`prefetchReads`), by `headReadKey`. */
   headRead?: ReadonlyMap<string, Reading>;
   /**
@@ -148,7 +150,7 @@ let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, oneQuery: process.env.AUTOCRAFT_FACTS_ONE_QUERY === "1", ...installed });
+const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, approverAccess: async (db, login, repo) => (await import("../remote/permission.ts")).freshWrite(db, login, repo), oneQuery: process.env.AUTOCRAFT_FACTS_ONE_QUERY === "1", ...installed });
 
 /** Whether a layer's health check passes now, as the facts read it (FactsDeps.layerHealthy): the wait check reads it too. */
 export const layerHealthyNow = (layer: HealthLayer, db: Db): Promise<boolean> => (installed.layerHealthy ?? realLayerHealthy)(layer, db);
@@ -202,11 +204,14 @@ const reviewIdsDue = (key: string): boolean => {
   const last = reviewIdReads.get(key);
   return last === undefined || Date.now() - last >= REVIEW_READ_RETRY_MS;
 };
-function reviewIdsRead(key: string): void {
-  if (reviewIdReads.size >= CACHE_MAX) { const oldest = reviewIdReads.keys().next().value; if (oldest !== undefined) reviewIdReads.delete(oldest); }
-  reviewIdReads.delete(key);
-  reviewIdReads.set(key, Date.now());
+function keepRead(reads: Map<string, number>, key: string): void {
+  if (reads.size >= CACHE_MAX) { const oldest = reads.keys().next().value; if (oldest !== undefined) reads.delete(oldest); }
+  reads.delete(key);
+  reads.set(key, Date.now());
 }
+const reviewIdsRead = (key: string): void => keepRead(reviewIdReads, key);
+/** When each PR's approver last had their unread write access read again, as reviewIdReads: at most once per PR every APPROVER_READ_WINDOW_MS. */
+const approverReads = new Map<string, number>();
 const KNOWN_BUILD_CACHE_MAX = 5_000;
 
 async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string, manifest: string): Promise<boolean | null> {
@@ -1892,9 +1897,18 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
   if (deps.readLater) {
     for (const k of g.present) {
       const row = g.rows.get(keyOf(k))!;
-      const c = row.kind === "pr" && g.prs.get(keyOf(k))?.item.head_oid ? takeoverBase(g, k, row) : null;
-      if (c?.inWorkflow && c.hours > 0 && c.reviews.length < c.by.length && reviewIdsDue(keyOf(k))) {
-        deps.readLater(`review-ids:${keyOf(k)}`, () => { reviewIdsRead(keyOf(k)); return deps.reviewIds(db, k.repo, k.number); });
+      const pr = row.kind === "pr" && !!g.prs.get(keyOf(k))?.item.head_oid;
+      const c = pr ? takeoverBase(g, k, row) : null;
+      const ids = !!c?.inWorkflow && c.hours > 0 && c.reviews.length < c.by.length && reviewIdsDue(keyOf(k));
+      // An approver whose write access the landing could not read: nothing else reads it for a PR out of its car.
+      const as = pr ? runsAs(row) : null;
+      const unread = as === null ? null : approverUnreadOf(g.gates.get(keyOf(k)), row, g.perms.get(permKey(as, k.repo)));
+      const access = unread && Date.now() - (approverReads.get(keyOf(k)) ?? -Infinity) >= APPROVER_READ_WINDOW_MS ? unread.login : null;
+      if (ids || access !== null) {
+        deps.readLater(`review-ids:${keyOf(k)}`, async () => {
+          if (ids) { reviewIdsRead(keyOf(k)); await deps.reviewIds(db, k.repo, k.number); }
+          if (access !== null) { keepRead(approverReads, keyOf(k)); await deps.approverAccess(db, access, k.repo); }
+        });
       }
     }
   }
@@ -2370,6 +2384,15 @@ function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<t
   return { by, reviews: standingReviews(all, instructed), inWorkflow: startedByPerson(row) || (automatic(row) && repoGates(g.tracked.get(k.repo)).fix), hours: g.cfg.repo(k.repo).reviewTakeoverHours };
 }
 
+/** MergeFacts.approverUnread from the PR's gate row and the approver's newest stored check. */
+function approverUnreadOf(gate: Gate | undefined, row: ItemRow, perm: { checkedAt: string } | undefined): MergeFacts["approverUnread"] {
+  const login = runsAs(row);
+  if (login === null || !row.approved || !gate?.approver_failed_at || Number(gate.approver_failures) < APPROVER_READ_FAILURES) return null;
+  const at = Date.parse(gate.approver_failed_at);
+  if (at < Date.parse(row.approved.at) || (perm && Date.parse(perm.checkedAt) > at)) return null;
+  return { login, failures: Number(gate.approver_failures), at: gate.approver_failed_at };
+}
+
 /**
  * The facts of `keys` (present items of `g`), with the conditional reads from `ask`. With `missed`, an item whose assembly
  * stops at a need not read yet (MISSING) is left out and handed to it.
@@ -2647,8 +2670,9 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
-      // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
+      // A permission not yet read counts as kept: the landing reads it live before its push (src/merge/train/land.ts approverBlocks).
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
+      approverUnread: approverUnreadOf(gates.get(key), row, perm),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,
       carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
