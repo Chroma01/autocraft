@@ -282,6 +282,14 @@ On a pull request the text is one GitHub pull request review (event `COMMENT`) a
 
 A replacement the cleaning would change (a mention or a NUL in its code) is left out, as the applied change would differ; its finding is then anchored on its own line. An empty replacement deletes the lines. Replies to AutoCraft's inline comments reach the next review as discussion threads. Issue reviews and investigations are always one comment, and post-merge reviews and fix checks post nothing on the item.
 
+**Resolved threads.** Once a fix-check finds a finding made, AutoCraft marks the review thread of that finding's inline comment resolved (effect `resolve-threads`), so the open threads on the PR show what is left. The fix-up's push alone resolves nothing, and neither does another review: reviews are told not to report a part the item already lists, so their silence says nothing about it. A fix-up that gets no fix-check (one made before the merge approval) leaves its threads open.
+
+- The thread is found by the stored id of the review AutoCraft posted, the line the comment was posted on and, for two comments on one line, their order; never by text. Its first comment must be by one of AutoCraft's own logins, so other reviewers' threads are never touched.
+- A thread stays open while its part is not fixed, is only listed as a follow-up or was dropped, when the check did not read its file, and when a person replied in it. A bot's reply does not count.
+- The write reads the thread and the PR live first. A thread already resolved or deleted, and a PR that was closed unmerged or is at another head than the check read, are no failures and are not tried again. An outdated thread is resolved like any other.
+- A thread a person reopened is not resolved again for the same fix.
+- A write GitHub refuses is retried and then listed like any other effect; no review, fix-up or merge waits for it. The GitHub App needs write access to Contents beside Pull requests for it, which its manifest asks for.
+
 #### Review instructions
 
 Each repository may have review instructions (prompt id `repo.review`): Markdown, at most 4,000 characters, stored as revisions like its guidance and edited on its repo page by operators and by maintainers with write access on the repo. Only the review prompts receive them (every `task.review.*` and `task.investigate`), in a `<review_instructions>` block after the repo's guidance. They steer what a review looks at, what it leaves out and how it writes its findings. They pass the checks of guidance text (no placeholders, lock brackets, control characters or credentials), and a tag that would close their block is escaped.

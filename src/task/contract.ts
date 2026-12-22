@@ -332,7 +332,7 @@ export type Suggestion = { start: number; end: number; code: string };
  * line of the PR's diff (`line`, or the range `startLine` to `line`). Its effect's comment body is the same review as one comment,
  * which is posted instead when GitHub refuses the anchors or the head moved.
  */
-export type PrReview = { head: string; body: string; comments: { path: string; line: number; startLine?: number; body: string }[] };
+export type PrReview = { head: string; body: string; comments: { path: string; line: number; startLine?: number; body: string; /** Its finding's place in TaskResult.findings. */ finding?: number; /** The item's part of that finding, set when the reducer queues the post. */ part?: number }[] };
 /**
  * Work a task found beside its own, filed as a follow-up issue after the merge: `file` and `line` say where (the issue's
  * Location), `severity` how much it matters (a low one is noted on the item, not filed).

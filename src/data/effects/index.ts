@@ -239,6 +239,14 @@ export async function clearEffectError(db: Db, id: number): Promise<void> {
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.effects").set({ error: null }).where("id", "=", id).where("state", "=", "pending"))));
 }
 
+/** The item's effects of `kinds` that were sent, oldest first, with their results. */
+export async function sentEffects(db: Db, item: ItemKey, kinds: readonly Effect["kind"][]): Promise<EffectRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
+    .where("repo", "=", item.repo).where("number", "=", item.number).where("state", "=", "done").where((eb) => kx.inList(db, eb.ref("kind"), [...kinds], "text")).orderBy("id"));
+  return rows.map(rowOf);
+}
+
 /** Effects that ended failed, newest first (the health list). */
 export async function failedEffects(db: Db, limit: number): Promise<EffectRow[]> {
   const q = queryDb(db);
