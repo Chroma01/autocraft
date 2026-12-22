@@ -13,6 +13,7 @@ import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads, saveMainFailures } from "../../src/data/merge/index.ts";
+import { saveOutsideRead } from "../../src/data/task/index.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { FakeGithub } from "./contract.ts";
 import { atSimTime } from "./clock.ts";
@@ -527,6 +528,13 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       case "build-check":
         record({ item: e.item, kind: e.kind, as, head: e.head });
         return { ok: true, result: { task: null } };
+      // The simulated world has no other reviewers: the reading finds no open outside finding.
+      case "outside-read": {
+        const at = new Date(clock.ms()).toISOString();
+        await saveOutsideRead(state.db, e.item, e.head, [], at);
+        await send(state, { item: e.item, at, kind: "outside-read", head: e.head, readAt: at });
+        return { ok: true, result: null };
+      }
     }
   };
 

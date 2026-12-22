@@ -24,6 +24,7 @@ import type {
   MaintainRepo,
   AccessOverview, PersonLevels,
   McpTokenCreated,
+  RunnerAdded,
   McpTokens,
   GithubAppStatus,
   GithubSetupLink,
@@ -176,12 +177,16 @@ export interface Api {
     /** `answer`: the token's agent may also send commands, and it lasts 7 days. */
     create(label: string, answer?: boolean): Promise<McpTokenCreated>;
     revoke(id: number): Promise<McpTokens>;
+    /** Replaces a bearer token with a Cloudflare Access service token on the same credential; the old value stops working. */
+    replace(id: number): Promise<McpTokenCreated>;
   };
   /** The signed-in user's Task Runners in the user-local inference mode, and the device logins they approve. */
   runners: {
     list(): Promise<RunnersReply>;
     /** A login waiting for approval under this user code, or null when none is (404). */
     pending(code: string): Promise<PendingRunnerLogin | null>;
+    /** Adds a Task Runner (maintainers and operators); its credential is in the reply only. */
+    add(label: string, scopes: LoginScopes): Promise<RunnerAdded>;
     /**
      * `label`: the name the runner is listed under, when the user changed it; `scopes`: the ticks the user approved.
      * `otherMachine`: the user says they started the login on another machine; required when it came from another address

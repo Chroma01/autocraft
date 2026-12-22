@@ -734,6 +734,8 @@ CREATE TABLE IF NOT EXISTS review_gates (
   failures INTEGER NOT NULL DEFAULT 0, -- live reads that failed since the last success
   reviews TEXT,                       -- JSON: each writer's latest APPROVED or CHANGES_REQUESTED review ({login, state, at})
   failed_at TEXT,                     -- ISO time of the last failed live read
+  approver_failures INTEGER NOT NULL DEFAULT 0, -- failed reads in a row of the approver's write access at a landing, one per outage window
+  approver_failed_at TEXT,            -- ISO time of the last of them
   PRIMARY KEY (repo, number)
 );
 
@@ -3953,6 +3955,66 @@ CREATE TABLE IF NOT EXISTS task_run_stages (
   started_at TEXT NOT NULL,
   ended_at TEXT,
   PRIMARY KEY (run_id, stage)
+);
+
+-- The outside findings fix tasks listed beside their own parts (src/task/outside.ts): open review threads and review bodies on the
+-- pull request by a person with write access or a listed app, read live when a task's first try starts. One row per finding of the item: task_id is the
+-- task that listed it last, so that task's later tries list the same ones under the same numbers. finding_id: GitHub's id of the
+-- thread or review; kind: thread | review; n: the part number that task gave it; text: what it says, as the session got it;
+-- access: why its author counted (write: confirmed write access; app: a listed app) and the read_at it was confirmed at
+-- (`write@<read_at>`); null, or another read_at, when this listing did not keep it.
+-- last_at: its newest comment when read. outcome, reason, lens and head (the head the fix-up ended at) are written when the run
+-- that settled it ends: fixed | not-changed | follow-up; planned when the fix-up's check found that outcome did not hold and
+-- planned it again. checked_at: when that check read it (it confirmed the outcome, or planned it). The latest outcome stays until
+-- a later fix-up settles the finding again. A count of the real ones (fixed, follow-up, planned) per repo and lens measures what
+-- AutoCraft's own review misses.
+CREATE TABLE IF NOT EXISTS outside_findings (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  finding_id TEXT NOT NULL,
+  task_id INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('thread', 'review')),
+  n INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  url TEXT,
+  path TEXT,
+  line INTEGER,
+  text TEXT NOT NULL,
+  last_at TEXT NOT NULL,
+  read_at TEXT NOT NULL,
+  outcome TEXT CHECK (outcome IN ('fixed', 'not-changed', 'follow-up', 'planned')),
+  reason TEXT,
+  lens TEXT,
+  head TEXT,
+  settled_at TEXT,
+  checked_at TEXT,
+  PRIMARY KEY (repo, number, finding_id)
+);
+CREATE INDEX IF NOT EXISTS outside_findings_task ON outside_findings(task_id);
+
+-- The fix tasks that listed their outside findings (src/task/outside.ts), with how many they listed (0 for none, or a read that
+-- failed): a task lists once, so a later try or a continuation of its session never adds a finding its session did not see.
+CREATE TABLE IF NOT EXISTS outside_listings (
+  task_id INTEGER PRIMARY KEY,
+  listed INTEGER NOT NULL,
+  read_at TEXT NOT NULL
+);
+
+-- The latest live reading of a pull request's open outside findings (src/task/outside.ts) that worked, and the failed reads since:
+-- written by a fix task's listing, the planner's outside-read effect and the merge train's landing.
+-- head: the head it was read at (the head of the first failed read while none worked); open: JSON [{id, at, kind, login, url,
+-- file?, line?}] of every open finding there, settled or not, NULL while no read worked; failed_head: the head of the latest failed
+-- read since; failures: reads in a row that failed at failed_head (0 after a success); failed_at: the last failed read.
+CREATE TABLE IF NOT EXISTS outside_reads (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  read_at TEXT,
+  open TEXT,
+  failed_head TEXT,
+  failures INTEGER NOT NULL DEFAULT 0,
+  failed_at TEXT,
+  PRIMARY KEY (repo, number)
 );
 
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |

@@ -3,8 +3,11 @@
 import type { Db } from "../db/index.ts";
 import type { Level, RepoLevel } from "./model.ts";
 
-/** A live answer: the level, unknown because the source failed, or unread because nothing could ask it. Neither of the last two is a no. */
-export type LevelAnswer = { kind: "level"; level: Level } | { kind: "unknown"; why: string } | { kind: "unread"; why: string };
+/**
+ * A live answer: the level, unknown because the source failed, or unread because nothing could ask it. Neither of the last two is a no.
+ * `limited`: the source's rate limit held the read back; `notFound`: the source knows no permission of the login.
+ */
+export type LevelAnswer = { kind: "level"; level: Level } | { kind: "unknown"; why: string; limited?: true } | { kind: "unread"; why: string; limited?: true; notFound?: true };
 
 export interface LevelSource {
   /** What is known of many pairs, by `permKey` (src/data/access), in one read that never asks the backend; with what an operator lowered. */

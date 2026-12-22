@@ -419,6 +419,10 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
   ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
+  // Why the author of an outside finding counted when a fix task listed it (src/task/review/outside-access.ts).
+  ["outside_findings", "access", "TEXT"],
+  // The last call of a session whose every prompt was gated ('' for none yet); another value than last_call_id, or none, is a session some prompt of which was not.
+  ["item_sessions", "gated_call_id", "TEXT"],
   // The run's first model call (task_runs.call_id holds its latest), for the self-evaluation's start-gap detector.
   ["task_runs", "first_call_id", "TEXT"],
   // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
@@ -720,6 +724,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],
+  // The failed reads in a row of the write access of the PR's approver at its landing, and the last one counted (src/merge/train/land.ts).
+  ["review_gates", "approver_failures", "INTEGER NOT NULL DEFAULT 0"],
+  ["review_gates", "approver_failed_at", "TEXT"],
   // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.
   ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
   // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
@@ -855,10 +862,23 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
   // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
   ["item_state", "answers", "TEXT"],
+  // The Cloudflare Access service token of an agent credential (src/dash/server/cf-access.ts); token_hash is then sha256 of its
+  // client id. NULL: an older acmcp_/acrun_ bearer token.
+  ["mcp_tokens", "cf_token_id", "TEXT"],
+  // sha256 of that service token's client id, which the Access JWT names. Equal to token_hash once the credential takes only the
+  // service token; a Task Runner moving over from a bearer token keeps its bearer hash in token_hash until its first call with the
+  // service token (src/dash/mcp/tokens.ts upgradeRunner).
+  ["mcp_tokens", "cf_client_hash", "TEXT"],
+  // ms since epoch: when a Task Runner was last given a service token to move to; another is given only UPGRADE_RETRY_MS later.
+  ["mcp_tokens", "cf_offered_at", "INTEGER"],
   // JSON AutoReviewMark: the repo's automatic review of the PR was decided, once (src/item/contract.ts ItemRow.autoReview).
   ["item_state", "auto_review", "TEXT"],
   // When a sync last saw the PR marked ready for review (src/item/contract.ts ItemRow.readyAt).
   ["item_state", "ready_at", "TEXT"],
+  // The highest part number a fix-up gave one of the PR's outside findings (src/item/contract.ts ItemRow.outsideN).
+  ["item_state", "outside_n", "INTEGER"],
+  // The open outside findings no fix-up works through before the merge, JSON (src/item/contract.ts ItemRow.outsideLeft).
+  ["item_state", "outside_left", "TEXT"],
   // `github`: AutoCraft added the login as a maintainer because GitHub grants it write access to a tracked repo (src/dash/server/write-access.ts);
   // NULL: an operator set the row. `source_checked_at`: when GitHub last confirmed that write access for a `github` row.
   ["access", "source", "TEXT"],
@@ -911,6 +931,8 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
   // One restricted Task Runner per login (src/data/access/tokens.ts approveRunnerLoginRestricted inserts on conflict do nothing).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
+  // A credential found by its service token's client id (src/data/access/tokens.ts loadCaller).
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_cf_client ON mcp_tokens(cf_client_hash) WHERE cf_client_hash IS NOT NULL",
   // The issue in work whose PR an item is (src/data/control/started.ts startedExpr): without it Postgres may scan the repo's
   // item_state rows once per row it scopes, which took the label plan past the statement timeout.
   "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",

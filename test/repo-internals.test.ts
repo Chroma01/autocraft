@@ -121,7 +121,7 @@ test("a writer of one repo adds a Task Runner that takes that repo's calls only,
     const old = new Date(Date.now() - 3 * 3_600_000).toISOString();
     await db.run(db.k.updateTable("access").set({ source: "github", source_checked_at: old }).where("login", "=", "mia"));
     await db.run(db.k.updateTable("repo_permissions").set({ checked_at: old }));
-    return await loadCaller(db, sha256hex(token), (login) => refreshLevels(db, login, github));
+    return await loadCaller(db, sha256hex(token), "token_hash", (login) => refreshLevels(db, login, github));
   };
   assert.equal((await later())?.login, "mia");
   answer = "read";

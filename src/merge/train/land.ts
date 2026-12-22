@@ -6,17 +6,29 @@
 // compare-and-swap. A car that does not merge cleanly lets the highest green car below it that does land first, then the cars left
 // are rebuilt on the new head; a car whose base the default branch no longer holds (a rewind) is rebuilt on it, and a tip the
 // branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
-// train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR a writer's changes-requested review holds, read live right before the
-// push, does not land.
+// train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR does
+// not land when a writer's changes-requested review holds it or its approver has no write access to the repo, both read live right
+// before the push.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { keepMergeLane, landingTime, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
+import { loadPermissions, permKey } from "../../data/access/index.ts";
+import { loadItemRow, loadItemRows } from "../../data/item/index.ts";
+import { clearApproverFailures, markApproverFailure } from "../../data/mirror/index.ts";
+import { automatic, runsAs, type ItemRow } from "../../item/contract.ts";
+import { freshWrite } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leaseItem } from "../../runner/leases.ts";
-import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
+import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
+import { APPROVER_READ_FAILURES, liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
+import { isRateLimited } from "../../github/unsent.ts";
+import { tasksOf } from "../../data/task/index.ts";
+import { loadTrackedRepos, readConfig, repoGates, SETTINGS } from "../../data/control/index.ts";
+import { emit } from "../../item/events.ts";
+import { freshOutside, outsideCounts, outsideFixesPaused, outsideLeft, readOutside } from "../../task/outside.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
@@ -337,14 +349,18 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       return train;
     }
     const topCar = landing[landing.length - 1]!;
-    // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the landing for
-    // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. A PR that leaves
-    // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends. Not under a car held for
-    // its triage (keptForTriage): the PR stays in its car and nothing lands until the triage ends.
-    const reviews = await reviewBlocks(ctx, members);
-    if (reviews.unread.length || reviews.out.size) {
-      const out = [...reviews.out];
-      ctx.log(`  ${repo}: not landed: ${[...out.map(([n, why]) => `#${n} ${why}`), ...reviews.unread.map((n) => `#${n} its reviews could not be read`)].join("; ")}`);
+    // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the PR's car for
+    // the next pass and lands the highest green car below it (when `green` is given), until it failed REVIEW_READ_FAILURES times in a
+    // row; then that PR leaves, so the rest lands. So do other reviewers' new open findings that would start a fix-up, read live
+    // beside it (src/task/outside.ts): the planner starts it. A failed read of them leaves the car the same way, and after
+    // REVIEW_READ_FAILURES failed at the head the PR lands without them; it never leaves for them. The approver's write access is read
+    // last, since the landing is pushed as the app and GitHub checks nobody's. A PR that leaves does so as an ejected one does: the
+    // cars from its own are rebuilt without it, and a car of one ends. Not under a car held for its triage (keptForTriage): the PR
+    // stays in its car and nothing lands until the triage ends.
+    const blocks = await landBlocks(ctx, members);
+    if (blocks.unread.size || blocks.out.size) {
+      const out = [...blocks.out];
+      ctx.log(`  ${repo}: not landed: ${[...out, ...blocks.unread].map(([n, why]) => `#${n} ${why}`).join("; ")}`);
       if (plan.kind === "single") {
         // A read that failed fewer than REVIEW_READ_FAILURES times skips the pass and leaves the car as it is.
         if (!out.length) return train;
@@ -353,12 +369,19 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
         return train;
       }
-      if (reviews.unread.length) return train;
-      const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
+      const from = Math.min(...[...blocks.unread.keys(), ...blocks.out.keys()].map((n) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
+      if (blocks.unread.size) {
+        const lower = green ? lowerGreen(cars, from, green) : -1;
+        if (lower < 0) return train;
+        const c = cars[lower]!;
+        ctx.log(`  landing ${c.branch} below ${cars[from]!.branch} while it waits`);
+        await release();
+        return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
+      }
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
       // above the landing that waits for its triage, the car is left as it is until the triage ends.
       if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) return train;
-      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the merge train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
+      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the merge train: ${why}`).join("; "), cause: "left" }, { drop: new Set(blocks.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     const branch = await branchOf(ctx.db, repo);
@@ -466,22 +489,93 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
   return await rebuildUnder(ctx, train, 0, expected, { text: `${why}; rebuilt on it`, cause: "outside" });
 }
 
+/** The members that leave the train and why (`out`), and those one of whose reads failed, so their cars wait for the next pass (`unread`). */
+type LandBlocks = { out: Map<number, string>; unread: Map<number, string> };
+
+/** What the live reads right before the push say against landing `members`: their reviews (reviewBlocks), then their approvers (approverBlocks). */
+async function landBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<LandBlocks> {
+  const b: LandBlocks = { out: new Map(), unread: new Map() };
+  await reviewBlocks(ctx, members, b);
+  await approverBlocks(ctx, members.filter((m) => !b.out.has(m.number) && !b.unread.has(m.number)), b);
+  return b;
+}
+
 /**
  * Each member's live review read (src/merge/changes-requested.ts liveGateChecked), with the reviewer's own later instructions on
- * the item from the queue. `out`: the members that leave and why: a writer's review holds them, or their reads failed
- * REVIEW_READ_FAILURES times in a row. `unread`: members whose read failed fewer times; the landing waits for the next pass.
+ * the item from the queue, then its live read of other reviewers' open findings (src/task/outside.ts readOutside), stored as its
+ * outside reading and told to the item (ItemEvent `outside-read`), so the findings it lands with are named. `b.out`: the members that
+ * leave and why: a writer's review holds them, their review reads failed REVIEW_READ_FAILURES times in a row, or a finding is fresh
+ * (freshOutside) and would start a fix-up (outsideLeft: no switch pauses its fix-ups, outsideFixesPaused, and the approval's outside
+ * fix-ups are not used up). `b.unread`: members whose read failed fewer times, or found the PR at another head, and what was not read;
+ * their cars wait for the next pass. A member whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them.
  */
-async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<{ out: Map<number, string>; unread: number[] }> {
+async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[], b: LandBlocks): Promise<void> {
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
-  const out = new Map<number, string>(), unread: number[] = [];
+  const at = ctx.now.toISOString();
+  let paused: ((row: ItemRow) => Promise<boolean>) | undefined;
   for (const m of members) {
-    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at: ctx.now.toISOString() });
+    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at });
     if ("failures" in r) {
-      if (r.failures >= REVIEW_READ_FAILURES) out.set(m.number, `its reviews could not be read from GitHub ${r.failures} times in a row`);
-      else unread.push(m.number);
-    } else if (r.blocked) out.set(m.number, r.blocked);
+      if (r.failures >= REVIEW_READ_FAILURES) b.out.set(m.number, `its reviews could not be read from GitHub ${r.failures} times in a row`);
+      else b.unread.set(m.number, "its reviews could not be read");
+      continue;
+    }
+    if (r.blocked) { b.out.set(m.number, r.blocked); continue; }
+    const item = { repo: ctx.repo, number: m.number };
+    const o = await readOutside(ctx.db, ctx.deps.querier, item, m.head, at, isRateLimited);
+    if (!o.ok) {
+      if (o.moved || o.failures < REVIEW_READ_FAILURES) b.unread.set(m.number, "its outside review findings could not be read");
+      else ctx.log(`  ${ctx.repo}#${m.number}: its outside review findings could not be read ${o.failures} times in a row (${o.error}); it lands without them`);
+      continue;
+    }
+    await emit(ctx.db, { item, at, kind: "outside-read", head: m.head, readAt: at }).catch((e: unknown) => ctx.log(`  ${ctx.repo}#${m.number}: its outside reading was not told to the item: ${e instanceof Error ? e.message : String(e)}`));
+    const row = await loadItemRow(ctx.db, item);
+    if (!row?.approved || !freshOutside(o.open, row.parts).length) continue;
+    paused ??= await switchesOf(ctx);
+    if (!outsideLeft(outsideCounts(await tasksOf(ctx.db, item), row.approved.at), await paused(row))) b.out.set(m.number, "new outside review findings wait for a fix-up");
   }
-  return { out, unread };
+}
+
+/**
+ * Whether each member's approver, as the item has them now, still has write access to the repo (src/remote/permission.ts
+ * freshWrite). A member leaves when GitHub answered that they do not (the item asks for a new approval, MergeFacts.approverCanWrite)
+ * or when its approval is gone. One whose approver's access could not be read holds its car, and leaves once
+ * APPROVER_READ_FAILURES reads in a row failed, counted once per APPROVER_READ_WINDOW_MS: its item then reads it again on a backoff
+ * (MergeFacts.approverUnread) and asks nobody. A read GitHub's rate limit held back counts no failure. The automatic merge rule's
+ * approval has no approver.
+ */
+async function approverBlocks(ctx: PassCtx, members: readonly CarMember[], b: LandBlocks): Promise<void> {
+  const { db, repo } = ctx;
+  const rows = await loadItemRows(db, members.map((m) => ({ repo, number: m.number })));
+  for (const m of members) {
+    const row = rows.get(`${repo}#${m.number}`);
+    if (!row?.approved) { b.out.set(m.number, "it is no longer approved for merge"); continue; }
+    const login = runsAs(row);
+    if (login === null) continue;
+    const w = await freshWrite(db, login, repo, ctx.deps.permission);
+    if (w.kind === "yes" || w.kind === "no") {
+      await clearApproverFailures(db, repo, m.number);
+      if (w.kind === "no") b.out.set(m.number, `its approver ${login} has no write access to the repo any more`);
+      continue;
+    }
+    ctx.log(`  ${repo}#${m.number}: the write access of its approver ${login} could not be read (${w.why.replace(/\s+/g, " ").slice(0, 200)})`);
+    let failures = 0;
+    if (!w.limited) {
+      const checkedAt = (await loadPermissions(db, [{ login, repo }])).get(permKey(login, repo))?.source?.checkedAt;
+      const since = checkedAt && Date.parse(checkedAt) > Date.parse(row.approved.at) ? checkedAt : row.approved.at;
+      failures = await markApproverFailure(db, repo, m.number, ctx.now.toISOString(), since, APPROVER_READ_WINDOW_MS);
+    }
+    if (failures >= APPROVER_READ_FAILURES) b.out.set(m.number, `the write access of its approver ${login} could not be read ${failures} times in a row`);
+    else b.unread.set(m.number, `the write access of its approver ${login} could not be read`);
+  }
+}
+
+/** Whether a switch pauses the outside fix-ups of an item of the pass's repo (outsideFixesPaused), from the switches read once. */
+async function switchesOf(ctx: PassCtx): Promise<(row: ItemRow) => Promise<boolean>> {
+  const [tracked, cfg] = await Promise.all([loadTrackedRepos(ctx.db, [ctx.repo]), readConfig(ctx.db, [SETTINGS.pipelineEnabled.name])]);
+  const repo = tracked.get(ctx.repo);
+  const o = { enabled: repo?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(repo).fix };
+  return async (row) => outsideFixesPaused({ ...o, automatic: automatic(row) });
 }
 
 /**
