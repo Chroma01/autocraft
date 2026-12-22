@@ -31,8 +31,10 @@ both("bindGithubId binds once and then compares, whatever the letter case of the
   assert.equal(await access.bindGithubId(db, "ALICE", 7), "ok");
   assert.equal(await access.bindGithubId(db, "Alice", 8), "mismatch");
   assert.equal(await access.bindGithubId(db, "nobody", 7), "mismatch");
-  assert.equal((await access.actorOf(db, "alice", 7))?.login, "Alice");
-  assert.equal(await access.actorOf(db, "alice", 8), null);
+  assert.equal((await access.actorOf(db, "alice", 7, "app"))?.login, "Alice");
+  assert.equal(await access.actorOf(db, "alice", 8, "app"), null);
+  await access.setRepoLimit(db, "boss", { login: "ALICE", repo: "app", level: "read" });
+  assert.deepEqual([(await access.actorOf(db, "alice", 7, "app"))?.lowered, (await access.actorOf(db, "alice", 7, "lib"))?.lowered], ["read", null]);
 });
 
 both("loadAccess and loginsWithRole answer for logins in any letter case", async ({ db }) => {

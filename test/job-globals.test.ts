@@ -64,6 +64,7 @@ const ALLOWED: Record<string, string> = {
   "core/sensitive-read.ts:known": CACHE,
   "dash/api/visible.ts:memo": KEYED,
   "dash/api/visible.ts:inputsMemo": KEYED,
+  "dash/api/visible.ts:insideMemo": KEYED,
   "dash/api/visible.ts:namePatterns": CACHE,
   "dash/server/config.ts:devSessionKey": SETUP,
   "dash/server/images.ts:currentIndex": SETUP,

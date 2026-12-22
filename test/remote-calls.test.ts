@@ -836,7 +836,6 @@ describe("user-local remote calls", async () => {
       await storeStatus(db, c.tokenId, "gwen", parseStatus(status));
       await markHelperIdle(db, c, { now: Date.now(), tiers: ["top"] });
     }
-    await db.run(db.k.insertInto("repo_permissions").values({ login: "gwen", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
     assert.equal(await remoteRoom(db, 0) - before, 7, "2 and 5, not one limit for the user");
     for (let i = 0; i < 9; i++) {
       await enqueueCall(db, { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1,

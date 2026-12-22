@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
+import { grantWrite } from "../helpers/writers.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { TEST_PG_URL, testDatabase, type TestDatabase } from "../test-db.ts";
 import { enqueueCalls, setCallLevels, withdrawCalls, withdrawGoneCalls, withdrawItemCalls } from "../../src/data/runners/calls-queue.ts";
@@ -37,10 +38,12 @@ async function fresh(dialect: Dialect): Promise<{ t: TestDatabase; db: Db }> {
 async function runners(db: Db, n: number): Promise<{ tokenId: number; login: string }[]> {
   const q = queryDb(db);
   const out: { tokenId: number; login: string }[] = [];
+  await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "app" }, { name: "lib" }]).onConflict((oc) => oc.doNothing()));
   for (let i = 1; i <= n; i++) {
     const login = `user${i}`;
     await q.run(q.k.insertInto("main.access").values({ login, role: "maintainer" }).onConflict((oc) => oc.doNothing()));
     const r = await q.get(q.k.insertInto("main.mcp_tokens").values({ login, token_hash: `h${i}`, created_at: "2026-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z", kind: "runner", can_agent: 1 }).returning("id"));
+    await grantWrite(db, login, ["app", "lib"]);
     out.push({ tokenId: Number(r!.id), login });
   }
   return out;

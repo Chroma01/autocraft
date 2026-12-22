@@ -7,7 +7,7 @@ import { HOLD_MAX, loadLowered, loadPermissions, loadPermissionsForRepos, permKe
 import { loadRepos } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { GITHUB_WRITE_WORDS, levelOfGithub } from "../permissions/github-words.ts";
-import { answerOf, atLeast, loweredBelow, REPO_PERMISSIONS, type RepoPermission } from "../permissions/model.ts";
+import { answerOf, atLeast, loweredBelow, REPO_PERMISSIONS, type LoweredLevel, type RepoPermission } from "../permissions/model.ts";
 import type { LevelSource } from "../permissions/source.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 import { t } from "../i18n/index.ts";
@@ -119,11 +119,12 @@ export const freshWrite = (db: Db, login: string, repo: string, permission?: Per
 
 /**
  * Whether GitHub grants write on the repo now, through the GitHub App, and no operator lowered the login there: for a check that
- * takes no cached yes. The lowering is read beside GitHub's answer.
+ * takes no cached yes. The lowering is read beside GitHub's answer, unless the caller read it just before (`lowered`).
  */
-export async function appWrite(db: Db, login: string, repo: string, permission: PermissionFn = (d, l, r) => appPermission(d, l, r)): Promise<{ kind: "yes" | "no" | "unavailable" } | { kind: "error"; why: string }> {
-  const [app, lowered] = await Promise.all([permission(db, login, repo).catch((e: Error): AppPermission => ({ kind: "error", why: e.message })), loadLowered(db, [{ login, repo }])]);
-  if (loweredBelow(lowered.get(permKey(login, repo)), "act")) return { kind: "no" };
+export async function appWrite(db: Db, login: string, repo: string, permission: PermissionFn = (d, l, r) => appPermission(d, l, r), lowered?: LoweredLevel | null): Promise<{ kind: "yes" | "no" | "unavailable" } | { kind: "error"; why: string }> {
+  const [app, limit] = await Promise.all([permission(db, login, repo).catch((e: Error): AppPermission => ({ kind: "error", why: e.message })),
+    lowered !== undefined ? lowered : loadLowered(db, [{ login, repo }]).then((m) => m.get(permKey(login, repo)) ?? null)]);
+  if (loweredBelow(limit, "act")) return { kind: "no" };
   return app.kind === "ok" ? { kind: levelOfGithub(app.permission) === "write" ? "yes" : "no" } : app;
 }
 

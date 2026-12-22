@@ -6,7 +6,8 @@ import { freshConfig } from "../control/settings.ts";
 import type { Config } from "../control/types.ts";
 import { addAudit } from "../control/audit.ts";
 import type { AccessRow, Login, RemovedSummary, Role } from "./types.ts";
-import { copyRepoLimits } from "./limits.ts";
+import { copyRepoLimits, limitCounts } from "./limits.ts";
+import type { LoweredLevel } from "../../permissions/model.ts";
 import { holdsCredentialsExpr } from "./fragments.ts";
 
 /** Why a change to the access list was refused; `message` is the text the dashboard and the CLI show. */
@@ -311,11 +312,14 @@ export async function bindGithubId(db: Db, login: Login, id: number): Promise<"o
   return row && row.github_id !== null && Number(row.github_id) === id ? "ok" : "mismatch";
 }
 
-/** The access row, only while it is bound to that GitHub id. */
-export async function actorOf(db: Db, login: Login, githubId: number): Promise<AccessRow | null> {
+/** The access row, only while it is bound to that GitHub id, with what an operator lowered the login to on `repo`, in one read. */
+export async function actorOf(db: Db, login: Login, githubId: number, repo: string): Promise<(AccessRow & { lowered: LoweredLevel | null }) | null> {
   const q = queryDb(db);
-  const row = await q.get(q.k.selectFrom("main.access").select(kx.cols("access")).$narrowType<{ role: Role }>().where((eb) => kx.ciEq(db, "login", eb.val(login))));
-  return row && row.github_id !== null && Number(row.github_id) === githubId ? row : null;
+  const row = await q.get(q.k.selectFrom("main.access").select(kx.cols("access")).$narrowType<{ role: Role }>()
+    .select((eb) => eb.selectFrom("main.repo_level_limits as l").select("l.level").where(kx.ciEq(db, "l.login", "main.access.login")).where("l.repo", "=", repo)
+      .where((inner) => limitCounts(db, inner, "l.login")).as("lowered"))
+    .where((eb) => kx.ciEq(db, "login", eb.val(login))));
+  return row && row.github_id !== null && Number(row.github_id) === githubId ? { ...row, lowered: row.lowered as LoweredLevel | null } : null;
 }
 
 /** The app bot logins (bare slug and `<slug>[bot]` of the registered app and every slug seen) plus the box login, lower case. */

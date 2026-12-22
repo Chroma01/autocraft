@@ -148,14 +148,18 @@ describe("admin api", () => {
     assert.equal(listed.find((r) => r.name === "photocraft")?.canSwitch, true);
     const on = await writer.post<RepoSwitch>("/api/repos/photocraft/switch", { on: true });
     assert.deepEqual([on.on, on.by, on.mayFlip], [true, "maint-w", true]);
+    // Drops the recorded write access from before(), so GitHub's read above counts for maint.
+    await db.run(db.k.deleteFrom("repo_permissions").where("login", "=", "maint"));
     for (const login of ["maint", "viewer1"]) {
       const c = await signedIn(login);
       await c.post("/api/repos/photocraft/switch", { on: false }, 403);
     }
-    assert.equal((await (await signedIn("maint")).get<TrackedRepo[]>("/api/repos/all")).find((r) => r.name === "photocraft")?.canSwitch, false);
+    // With write on no tracked repo, maint does not read the repo settings either.
+    await (await signedIn("maint")).get("/api/repos/all", 403);
     await writer.json("PUT", "/api/pipeline/state", { enabled: true }, 403);
     assert.equal((await writer.post<RepoSwitch>("/api/repos/photocraft/switch", { on: false })).on, false);
     assert.equal((await writer.get<TrackedRepo[]>("/api/repos/all")).find((r) => r.name === "photocraft")?.on, false);
+    await grantWrite(db, "maint");
   });
 
   test("an override changes the effective status and is audited without its note", async () => {

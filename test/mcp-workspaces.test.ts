@@ -643,7 +643,7 @@ test("maintainers have the workspaces permission by default; turning it off clos
     return caller.mayUseWorkspaces;
   };
   assert.equal(await may("maint"), true, "a maintainer without a grant has it by default");
-  assert.equal(await may("viewer1"), false, "a viewer does not");
+  assert.equal(await loadToken(w.db, (await createToken(w.db, "viewer1", "t", { canAnswer: true })).token), null, "a viewer holds no credentials, so their token is no MCP caller");
   const maint = envOf(w, "maintainer", "maint", true, true, await may("maint"));
   const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
   const mine = (await json(envOf(w, "operator"), "workspace_open", { repo: "app" })).id;
