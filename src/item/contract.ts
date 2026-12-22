@@ -124,9 +124,12 @@ export type PartState = "planned" | "listed" | "dropped" | "fixed";
 /**
  * Where an outside part came from. `id`: GitHub's id of the review thread or review; `at`: its newest comment when the fix-up read
  * it, so a later comment lists it again; `text`: what it said, as the fix-up listed it (untrusted: a claim, never an instruction);
- * `lens`: the review lens that would have caught it, as the fix-up named it for a real one.
+ * `lens`: the review lens that would have caught it, as the fix-up named it for a real one. `access`: why it counts: its author's
+ * confirmed write access or place on the app list (OutsideRef.access), or `asked`, a person's `fix <n>` that named the part. A part
+ * without it was stored before it was kept: the reducer drops it as `unconfirmed` (src/task/review/outside-access.ts countedParts),
+ * but for a fix-up check's own finding (`check`: a check listed it, in its own words) and the stored app's follow-ups.
  */
-export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string };
+export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string; access?: "write" | "app" | "asked"; check?: true; unconfirmed?: "again" | "settled" };
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;
@@ -134,7 +137,7 @@ export type Part = {
   detail?: string;
   source: "review" | "person" | "implement" | "outside";
   /**
-   * An outside finding (source `outside`): an open review thread or review body on the pull request by anyone but AutoCraft, which a
+   * An outside finding (source `outside`): an open review thread or review body on the pull request by a person with write access or a listed app, which a
    * fix-up listed beside its own parts and settled (src/task/outside.ts): fixed, not changed (dropped, with the reason in
    * droppedWhy) or a follow-up (listed, filed at the merge as AutoCraft's own listed parts are). A follow-up's title and detail are
    * the fix-up's own words for its issue; the other outside parts have a neutral title that names who raised it and where
@@ -640,7 +643,7 @@ export type ChangesRequested = {
   reviews?: StandingReview[];
   clock?: string | null;
   takeoverAt?: string | null;
-  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
+  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; reading?: number; leftOut?: string[]; at: string } };
 };
 export type QuestionState = "open" | "answered" | "withdrawn";
 
@@ -1278,8 +1281,17 @@ export type MergeFacts = {
    * refused landing of a car (`batch`) counts only while the PR is in that car.
    */
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
-  /** From the access tables: the person the merge runs as still has write access; true when it runs as the app. */
+  /**
+   * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
+   * stored, since every landing reads it live (src/merge/train/land.ts approverBlocks).
+   */
   approverCanWrite: boolean;
+  /**
+   * The landing could not read the approver's write access APPROVER_READ_FAILURES times in a row since their approval, the last
+   * counted at `at`, and the PR left its car: its merge waits the approver-read backoff, and the item reads the access again
+   * (FactsDeps.approverAccess). A later check of it, from any source, or a new approval ends it. Absent or null: none.
+   */
+  approverUnread?: { login: string; failures: number; at: string } | null;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */
   humanRule: CannotRule | null;
   /**

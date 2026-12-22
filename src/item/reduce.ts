@@ -16,7 +16,7 @@ import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany,
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
-import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -24,11 +24,12 @@ import { commentPieces } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
-import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
+import { dismissMessage, reviewersOf, TAKEOVER_READING } from "../task/takeover-text.ts";
 import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { queueSteers } from "../task/review/steer.ts";
+import { countedParts } from "../task/review/outside-access.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, headMoveWords, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { JobEndedError } from "../runner/job-scope.ts";
@@ -377,7 +378,7 @@ export async function sweepDry(db: Db, item: ItemKey, at: string, loaded: { row:
   return await step(db, item, at, [], "sweep", depsOf(deps), { given: loaded.pre, loaded: { row: loaded.row, facts: loaded.facts } }).catch(() => null);
 }
 
-/** The key of the read a facts load leaves for a stored review without its id (FactsDeps.readLater), then the item's id. */
+/** The key of the reads a facts load leaves for after the step (a stored review without its id, an approver's unread access: FactsDeps.readLater), then the item's id. */
 export const REVIEW_IDS = "review-ids:";
 
 export { FOLDS, reduceBatch, reduceRound } from "./batch.ts";
@@ -960,7 +961,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
   const applied = fns.applyCommands(row, commands, by, {
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
     linked: linkedOf(f), holds: holdsOf(f), offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
-    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
+    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null, approverUnread: approverUnreadOn(f),
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
     implementationPr: implementationPrOf(f), bug: f?.kind === "issue" && f.bug === true, ...(o.reason !== undefined ? { reason: o.reason } : {}),
   });
@@ -1195,22 +1196,30 @@ function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean
  * with every point proven at `commit`, each review it took over is dismissed with a message that names the points, where they
  * were made and the commit, and mentions the reviewer; the merge approval stays, and the hold ends once GitHub no longer lists the
  * review. Any point unproven dismisses nothing and asks the maintainers (rule `takeover-unproven`), until the reviews no longer hold.
- * A proof a layer's failure stopped (TakeoverResult.infra) dismisses nothing and asks nothing: next() runs the proof again.
+ * So does a takeover whose points were made without a part of the reviews (TakeoverResult.leftOut), proven or not.
+ * A proof a layer's failure stopped (TakeoverResult.infra) dismisses nothing and asks nothing: next() runs the proof again. Neither
+ * do proven points of another version of the reading: the takeover starts afresh (takeoverRan).
  */
 function takeoverEnds(it: Intent, task: Task, result: TaskResult, head: string | null): void {
   const tk = result.takeover;
   if (task.trigger.preset !== "takeover" || !tk || tk.classification !== "changes" || tk.infra) return;
   const item = it.row.item;
   const commit = tk.commit ?? head;
-  if (commit && tk.points.length && tk.points.every((p) => p.proven)) {
+  const leftOut = tk.leftOut ?? [];
+  const proven = commit !== null && tk.points.length > 0 && tk.points.every((p) => p.proven);
+  if (proven && tk.reading !== TAKEOVER_READING) return;
+  if (proven && !leftOut.length) {
     for (const r of tk.reviews) {
-      it.effects.push({ item, as: null, key: `dismiss-review:${itemId(item)}:${r.id}:${commit}`, kind: "dismiss-review", reviewId: r.id, reviewer: r.login, head: commit, body: dismissMessage(r.login, tk.points, commit) });
+      it.effects.push({ item, as: null, key: `dismiss-review:${itemId(item)}:${r.id}:${commit}:${TAKEOVER_READING}`, kind: "dismiss-review", reviewId: r.id, reviewer: r.login, head: commit, body: dismissMessage(r.login, tk.points, commit), reading: TAKEOVER_READING });
     }
     return;
   }
   const unproven = tk.points.map((p, i) => ({ p, n: i + 1 })).filter(({ p }) => !p.proven);
   const list = unproven.map(({ p, n }) => `${n}. ${p.text}${p.why ? ` (${p.why})` : ""}`).join(" ");
-  const why = tk.error ? t("the proof could not run: {error}", { error: tk.error }) : t("these points are not proven: {list}", { list });
+  const why = [
+    ...(tk.error ? [t("the proof could not run: {error}", { error: tk.error })] : unproven.length ? [t("these points are not proven: {list}", { list })] : []),
+    ...(leftOut.length ? [t("it did not read all of the review: {list}", { list: leftOut.join("; ") })] : []),
+  ].join("; ");
   it.asks.push({
     kind: "decision",
     text: t("AutoCraft worked on the changes {reviewers} requested{at}, but {why}. The review was not dismissed: check the changes and dismiss it on GitHub, ask the author, or answer with instructions.", {
@@ -1671,7 +1680,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
   const given = result.outside ?? [];
   if (!given.length) return;
   const taken = new Set(row.parts.map((p) => p.n));
-  const known = new Set(row.parts.flatMap((p) => (p.outside ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
+  const known = new Set(row.parts.flatMap((p) => (p.outside && p.outside.unconfirmed !== "again" ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
   const blocked: number[] = [];
   for (const o of given) {
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
@@ -1680,7 +1689,7 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
     const title = outsideTitle(o);
     const part: Part = {
       n, title, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
-      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }) }, state: "listed",
+      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }), ...(o.access && { access: o.access }) }, state: "listed",
     };
     const followUp: Part = { ...part, title: o.title ?? title, ...(o.body && { detail: o.body }), ...(o.severity && { severity: o.severity }) };
     if (o.outcome === "follow-up" && o.blocking && task.trigger.outsideLast) blocked.push(n);
@@ -1883,7 +1892,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
       if (p.outside && task.trigger.outsideLast) {
         if (p.state !== "dropped" && p.state !== "fixed") return p;
-        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed" };
+        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed", outside: { ...p.outside, check: true } };
       }
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
@@ -2449,7 +2458,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       : (event?.kind === "answer" && q0?.id === event.questionId) || event?.kind === "command" ? (refusedTask !== null ? await d.loadTask(db, refusedTask) : null) : null;
     const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
     // Each event's intent on the row the one before it left, all on the facts before the step; the lines of all but the last.
-    let it = blank(original);
+    // An outside part whose author is not confirmed counts for no event, nor once one lists it (below).
+    let it = blank({ ...original, parts: countedParts(original.parts, at) });
     const earlier: { event: ItemEvent; line: string | null; refused: string | null }[] = [];
     // Each push of a fold sees the live tasks as the facts hold them, so a review goes on only if every push of the fold keeps it:
     // one that a later push does not hold is cancelled, and an earlier push's line must not say it goes on (one by one, the push
@@ -2484,7 +2494,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const samePlaces: string[] = [];
     // Listed parts and follow-ups the merge did not file (refused, or an open issue has the title): noted too, so none drops silently.
     const unfiled: string[] = [];
-    let row1 = it.row;
+    const counted = countedParts(it.row.parts, at);
+    let row1 = counted === it.row.parts ? it.row : { ...it.row, parts: counted };
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
       row1 = { ...row1, mergeStarted: null };

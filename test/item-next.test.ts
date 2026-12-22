@@ -1,5 +1,6 @@
 // next(): the PR path and the issue path of design 2.7 and 2.8, the red-main PR rules of 4.4, and totality (I6): every
 // result is one of the five variants, and a wait always names its kind, ref and start.
+import { TAKEOVER_READING } from "../src/task/takeover-text.ts";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
@@ -88,7 +89,7 @@ describe("next() on a pull request", () => {
     const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
     const facts = (outside: PrFacts["review"]["outside"]) => pr({ row: approved(), review: { ...covered, outside } });
     const at = (outside: PrFacts["review"]["outside"]) => decide(facts(outside));
-    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", url: null, at: NOW }));
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", access: "app" as const, url: null, at: NOW }));
     assert.equal(at({ read: true, fresh: [], capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
 
     // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up for them alone, before any merge step.
@@ -1610,13 +1611,13 @@ describe("next() on a pull request", () => {
     // A takeover whose proof a busy runner stopped after its push has not run: the proof alone runs again at that commit after
     // the infra backoff, with no new reading or session.
     const stopped = await insertTask(db, { ...take.task, headAtStart: HEAD }, AFTER);
-    const infraResult = { summary: "pushed", takeover: { reviews: [{ id: "PRR_5", login: "dana", at: REVIEWED }], classification: "changes" as const, points: [{ text: "Guard the row.", proven: false, evidence: [] }], commit: HEAD, infra: { layer: "runner" as const, error: "no room: busy" } } };
+    const infraResult = { summary: "pushed", takeover: { reviews: [{ id: "PRR_5", login: "dana", at: REVIEWED }], classification: "changes" as const, points: [{ text: "Guard the row.", proven: false, evidence: [] }], commit: HEAD, reading: TAKEOVER_READING, infra: { layer: "runner" as const, error: "no room: busy" } } };
     await moveTask(db, stopped.id, ["queued"], { state: "done", at: AFTER, outcome: "pushed", result: infraResult });
     const waiting = held((await decideAt(app5, AFTER)).n);
     assert.ok(waiting?.proof && waiting.takeoverAt && waiting.takeoverAt > AFTER, JSON.stringify(waiting));
     const reprove = (await decideAt(app5, waiting.takeoverAt)).n;
     assert.ok(reprove.type === "start-task" && reprove.task.kind === "do" && reprove.task.trigger.preset === "takeover" && reprove.task.headAtStart === HEAD, JSON.stringify(reprove));
-    assert.deepEqual(reprove.task.trigger.takeover?.proof, { taskId: stopped.id, commit: HEAD, points: ["Guard the row."] });
+    assert.deepEqual(reprove.task.trigger.takeover?.proof, { taskId: stopped.id, commit: HEAD, points: ["Guard the row."], reading: TAKEOVER_READING });
     // AutoCraft's merge or another's push may move the head first, and the repo's hours may be 0 by then: the proof still runs,
     // at the live head.
     const MOVED = "b".repeat(40);
@@ -1711,6 +1712,15 @@ describe("next() on a pull request", () => {
       assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now, `held at ${now}: ${JSON.stringify(held)}`);
     }
     assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge", "a successful read resets the failures and the PR goes on");
+  });
+
+  test("a PR whose approver's write access the landing could not read waits on the backoff and asks nobody, until a read succeeds", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const at = "2026-11-29T09:00:00.000Z";
+    for (const now of ["2026-11-29T09:05:00.000Z", "2026-11-29T09:15:00.000Z", "2026-11-29T11:00:00.000Z"]) {
+      const held = decide(pr({ now, row: approved(), review: covered, merge: { ...pr().merge, approverUnread: { login: "mira", failures: 3, at } } }));
+      assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now && "merge" in held.wait.detail && /mira/.test(held.wait.detail.merge), `held at ${now}: ${JSON.stringify(held)}`);
+    }
   });
 
   test("a dependency in the text counts only right after its words, outside comments, code and quotes", async () => {

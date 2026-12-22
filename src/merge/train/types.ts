@@ -33,6 +33,7 @@ import type { Writer } from "../../github/write.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
+import type { PermissionFn } from "../../remote/permission.ts";
 import type { Instructions } from "../changes-requested.ts";
 import type { QueueRank } from "../rank.ts";
 import type { MergeEvent } from "./events.ts";
@@ -447,6 +448,8 @@ export type TrainDeps = {
   writer?: Pick<Writer, "mint" | "appClient">;
   /** The head commit of the repo's default branch, or null. */
   mainHead: (repo: string, branch: string) => Promise<string | null>;
+  /** Replaces how the landing reads an approver's permission on the repo (tests); default: the GitHub App (src/remote/permission.ts). */
+  permission?: PermissionFn;
   /** Replaces how the app's bot is read (tests). */
   bot?: BotDeps;
   /** Replaces the GitHub CI side (the simulator). */

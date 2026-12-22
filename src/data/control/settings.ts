@@ -260,6 +260,11 @@ export const SETTINGS = {
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),
   /** The most calls one restricted Task Runner (src/remote/restricted.ts) holds at once, whatever Max calls at once it reports. */
   restrictedRunnerMaxCalls: reg("restricted_runner_max_calls", "int", 4, { owner: "runners" }, (r) => intIn(r, 1, 20, 4)),
+  /**
+   * The apps whose reviews and review threads count as outside findings, which a fix-up works through (src/task/review/outside-access.ts),
+   * by account name; an empty list: no app's do. A value that is not a list counts none.
+   */
+  outsideReviewApps: reg<string[]>("outside_review_apps", "json", ["coderabbitai"], { owner: "review" }, (r) => (r === undefined ? ["coderabbitai"] : strings(jsonOf(r)).map((x) => x.trim()).filter(Boolean))),
   /** An item session's turn is stopped after this long without progress (src/task/contract.ts SESSION_LIMIT_DEFAULTS). */
   sessionIdleMinutes: reg("session_idle_minutes", "int", SESSION_LIMIT_DEFAULTS.idleMinutes, { owner: "core" }, (r) => intIn(r, 1, 24 * 60, SESSION_LIMIT_DEFAULTS.idleMinutes)),
   /** The hard cap of an item session's turn, however it progresses. */

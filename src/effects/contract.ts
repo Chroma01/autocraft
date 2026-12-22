@@ -100,8 +100,9 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * Dismisses a writer's changes-requested review after a review takeover proved every change it asked for (src/task/takeover.ts):
    * `reviewId` is its node id, `head` the head the proof read, `body` the dismissal message. The writer reads the reviews live first
    * and skips a review that no longer requests changes; the write refuses at any other head (src/github/write.ts ghDismissReview).
+   * `reading`: the version the proven points were read by (TakeoverResult.reading); one of another version is skipped.
    */
-  | { kind: "dismiss-review"; reviewId: string; reviewer: string; head: string; body: string }
+  | { kind: "dismiss-review"; reviewId: string; reviewer: string; head: string; body: string; reading?: number }
   /**
    * Resolves the review threads AutoCraft posted for `parts`, whose fix a fix-check of `head` confirmed; `fixedAt` tells one fix of a
    * part from a later one. The writer finds the threads by the ids of the reviews it posted, and leaves one a person replied in.

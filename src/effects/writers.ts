@@ -16,6 +16,7 @@ import { InfraError } from "./infra.ts";
 import { isRateLimited, rateLimited } from "../github/unsent.ts";
 import { emit } from "../item/events.ts";
 import { readOutside } from "../task/outside.ts";
+import { leftOut, uncounted } from "../task/review/outside-access.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
@@ -24,6 +25,7 @@ import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreResolve, g
 import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghPrReview, ghRerunFailed, ghResolveThread, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
+import { TAKEOVER_READING } from "../task/takeover-text.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
@@ -374,7 +376,7 @@ export type FiledFollowUp = { number: number; url: string; repo: string; comment
  * issue gets the follow-up label, made once per repo and job; when the label cannot be made the repo's issues of the job are
  * filed without it.
  */
-async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp> {
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp | { skipped: string }> {
   const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
@@ -392,6 +394,9 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
       if (said && on) return { number: Number(on), url: said, repo: r, commented: true };
     }
   }
+  // A part whose author does not count (src/task/review/outside-access.ts) files nothing, also when its filing was queued already.
+  const part = e.part === undefined ? undefined : (await loadItemRow(db, e.item))?.parts.find((p) => p.n === e.part);
+  if (part && (uncounted(part) || leftOut(part))) return { skipped: `part ${part.n} is a finding by ${part.outside!.login}, whose write access is not confirmed` };
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
   const compared = comparedIssuesOf(row.result);
@@ -516,6 +521,7 @@ async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promis
  */
 async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const { repo, number } = e.item;
+  if (e.reading !== TAKEOVER_READING) return { skipped: "the requested changes were read by an earlier version: the takeover starts again" };
   const q = d.querier();
   const read = await readGate(db, q, repo, number, (line) => console.log(line), new Date().toISOString());
   if ("failures" in read) throw new InfraError("github", `${itemId(e.item)}: its reviews could not be read before the dismissal`);

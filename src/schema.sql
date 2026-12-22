@@ -734,6 +734,8 @@ CREATE TABLE IF NOT EXISTS review_gates (
   failures INTEGER NOT NULL DEFAULT 0, -- live reads that failed since the last success
   reviews TEXT,                       -- JSON: each writer's latest APPROVED or CHANGES_REQUESTED review ({login, state, at})
   failed_at TEXT,                     -- ISO time of the last failed live read
+  approver_failures INTEGER NOT NULL DEFAULT 0, -- failed reads in a row of the approver's write access at a landing, one per outage window
+  approver_failed_at TEXT,            -- ISO time of the last of them
   PRIMARY KEY (repo, number)
 );
 
@@ -3946,9 +3948,11 @@ CREATE TABLE IF NOT EXISTS task_run_stages (
 );
 
 -- The outside findings fix tasks listed beside their own parts (src/task/outside.ts): open review threads and review bodies on the
--- pull request by anyone but AutoCraft, read live when a task's first try starts. One row per finding of the item: task_id is the
+-- pull request by a person with write access or a listed app, read live when a task's first try starts. One row per finding of the item: task_id is the
 -- task that listed it last, so that task's later tries list the same ones under the same numbers. finding_id: GitHub's id of the
 -- thread or review; kind: thread | review; n: the part number that task gave it; text: what it says, as the session got it;
+-- access: why its author counted (write: confirmed write access; app: a listed app) and the read_at it was confirmed at
+-- (`write@<read_at>`); null, or another read_at, when this listing did not keep it.
 -- last_at: its newest comment when read. outcome, reason, lens and head (the head the fix-up ended at) are written when the run
 -- that settled it ends: fixed | not-changed | follow-up; planned when the fix-up's check found that outcome did not hold and
 -- planned it again. checked_at: when that check read it (it confirmed the outcome, or planned it). The latest outcome stays until

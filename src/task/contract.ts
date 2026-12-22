@@ -82,21 +82,25 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 
 /**
  * An outside finding as a fix-up reads it live (src/task/outside.ts): an open review thread or a review body on the pull request by
- * anyone but AutoCraft. `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
+ * an author who may raise one (src/task/review/outside-access.ts). `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
  * latest replies, cut to its budget (untrusted).
  */
 export type OutsideFinding = OutsideRef & { text: string };
 /**
  * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
- * (outside_reads) and what the status comment names for one no fix-up worked through.
+ * (outside_reads) and what the status comment names for one no fix-up worked through. `access`: why its author counts: confirmed
+ * write access to the repository, or an app on the operator's list.
  */
-export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; url: string | null; at: string; file?: string; line?: number };
+export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; access: "write" | "app"; url: string | null; at: string; file?: string; line?: number };
 /**
  * An outside part's title: who raised it and where, never what it says ("finding by <login> at <file>:<line>", "review by
  * <login>"). Its text stays in OutsideSource.text.
  */
 export const outsideTitle = (p: Pick<OutsideRef, "kind" | "login" | "file" | "line">): string =>
   (p.kind === "review" ? `review by ${p.login}` : `finding by ${p.login}${p.file ? ` at ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`);
+
+/** The start of an outside-read effect's key, before its item and head: a read that keeps why each finding counts (OutsideRef.access). */
+export const OUTSIDE_READ_PREFIX = "outside-read:counted:";
 
 /** An outside finding a fix task lists as its part `n`. */
 export type OutsidePart = OutsideFinding & { n: number };
@@ -245,9 +249,9 @@ export type TaskTrigger = {
    * A review takeover (src/task/takeover.ts): the standing changes-requested reviews it takes over and the clock they were due by
    * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it. `proof`:
    * a proof-only retry of task `taskId`'s proof, which a layer's failure stopped (TakeoverResult.infra): the run reads the reviews
-   * live and proves `points` at `commit`, with no reading of the reviews and no session.
+   * live and proves `points` at `commit`, with no reading of the reviews and no session. `reading`, `leftOut`: as TakeoverResult has them.
    */
-  takeover?: { reviews: StandingReview[]; clock: string; proof?: { taskId: number; commit: string; points: string[] } };
+  takeover?: { reviews: StandingReview[]; clock: string; proof?: { taskId: number; commit: string; points: string[]; reading?: number; leftOut?: string[] } };
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -591,6 +595,8 @@ export type TaskResult = {
  * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
  * `infra`: the proof was stopped by a layer's failure (a Task Runner with no room, a failed call, a commit GitHub did not give):
  * the reducer asks nothing about it, and next() runs the proof again at the PR's head after the infra backoff (TaskTrigger.takeover.proof).
+ * `reading`: the version of the rules the points were read by (src/task/takeover-text.ts TAKEOVER_READING): points of any other are
+ * neither proven nor dismissed on. `leftOut`: what of the reviews the points were made without, in words: such a takeover dismisses nothing.
  */
 export type TakeoverResult = {
   reviews: StandingReview[];
@@ -600,6 +606,8 @@ export type TakeoverResult = {
   commit: string | null;
   error?: string;
   infra?: { layer: InfraLayer; error: string };
+  reading?: number;
+  leftOut?: string[];
 };
 /** One requested change and its proof: `evidence` are the places at the head that show it made, each checked to exist there. */
 export type TakeoverPoint = { text: string; proven: boolean; evidence: { path: string; line: number }[]; why?: string };
@@ -829,7 +837,7 @@ export type LintFix = { call: string; report: SessionReport; problems: TextProbl
  * (the fresh prompt's tail), and the lint fix that turn is, if it is one. Noted on the run with the turn's call, so a run that takes
  * the call back goes on with it.
  */
-export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix };
+export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix; /** The call's prompt was gated (ItemSession.gated). */ gated?: true };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
@@ -985,6 +993,8 @@ export type ItemSession = {
   workspaceId: string | null;
   head: string | null;
   lastCallId: string | null;
+  /** Every prompt it was given held only reviewers' words that count (src/task/review/outside-access.ts); false for one from before that. */
+  gated: boolean;
   state: SessionState;
   turns: number;
   cost: number;
@@ -1099,7 +1109,10 @@ export type KindModule = {
   /** The run's end from the session's report and the harness's own reading of the pod; `input`: the try's inputs, when a session ran. */
   end(task: Task, report: SessionReport, input?: SessionInput): RunEnd;
   /** Reads what the prompt needs before the seed (runTask calls it first, with the session's inputs): a `task` replaces the one run, an `end` is the run's end. */
-  beforeRun?(db: Db, task: Task, inputs: InputDeps): Promise<{ task: Task } | { end: RunEnd }>;
+  beforeRun?(db: Db, task: Task, inputs: InputDeps, o: { /** A run of the task, this one in an earlier execution or one before it, began its session. */ begun: boolean }): Promise<({ task: Task } | { end: RunEnd }) & {
+    /** The item's session was given a finding whose author may no longer direct changes: neither it nor the run's call is gone on with. */
+    revoked?: true;
+  }>;
   /** The kind's context for its prompt (sessionInput calls it). */
   context?(db: Db, task: Task): Promise<KindContext>;
   /**
