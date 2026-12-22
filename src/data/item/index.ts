@@ -1133,9 +1133,10 @@ const offersKept = (q: Question): boolean =>
  * ...`). Every other command and answer goes on with the work, so it keeps the time; so does an `implement` that takes up a
  * question's offer (offersKept) and a command marked `kept`, but not the option that takes the issue's text as it is now (Command
  * `issueText`). A yes to a proposal counts at the message the proposal read. With no such command, the first go-ahead a person gave
- * for the work, or null, the text as filed, when AutoCraft started the work itself (By.via `auto`) or nobody did. 2 statements.
+ * for the work, or null, the text as filed, when AutoCraft started the work itself (By.via `auto`) or nobody did.
+ * `answered`: the task whose question that first go-ahead answered. 2 statements.
  */
-export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<string | null> {
+export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<{ at: string | null; answered: number | null }> {
   const q = queryDb(db);
   const [rows, questions] = await Promise.all([
     q.all(q.k.selectFrom("item_events").select(["event_key", "kind", "data"]).where("repo", "=", issue.repo).where("number", "=", issue.number)
@@ -1143,7 +1144,7 @@ export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<string 
     questionsOf(db, issue),
   ]);
   const wrote = new Map<string, string>();
-  let last: string | null = null, first: string | null = null, automatic = false;
+  let last: string | null = null, first: { at: string; answered: number | null } | null = null, automatic = false;
   let proposal: { at: string; commands: Command[] } | null = null;
   for (const r of rows) {
     const e = parse<{ by?: By; commands?: Command[] | null; recommendation?: Command[]; questionId?: number } | null>(r.data, null);
@@ -1173,9 +1174,9 @@ export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<string 
       }
     }
     if (takes && (last === null || Date.parse(at) > Date.parse(last))) last = at;
-    if (starts && (first === null || Date.parse(at) < Date.parse(first))) first = at;
+    if (starts && (first === null || Date.parse(at) < Date.parse(first.at))) first = { at, answered: question && "taskId" in question.cause ? question.cause.taskId ?? null : null };
   }
-  return last ?? (automatic ? null : first);
+  return last === null && !automatic && first ? first : { at: last, answered: null };
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

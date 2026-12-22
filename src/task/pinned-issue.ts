@@ -6,11 +6,12 @@ import type { Db } from "../db/index.ts";
 import type { ItemKey, ItemRow } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { issueOfPr, lastWorkCommandAt, loadItemRow } from "../data/item/index.ts";
+import { loadTask } from "../data/task/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { ownLoginTest } from "../github/identity.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 import { ghNameOf, ownerOf } from "../owners.ts";
-import type { RunEnd, SessionInput } from "./contract.ts";
+import { isIssueReview, type RunEnd, type SessionInput } from "./contract.ts";
 import { discussionPeople, liveEntries, type Author } from "./review/discussion.ts";
 import { gh } from "./review/diff.ts";
 import { writersOf } from "./review/outside-access.ts";
@@ -38,11 +39,14 @@ export type LiveIssue = {
 /** What goes on with the issue once a maintainer says its text of now is the one to work from. */
 type GoesOn = { then: "implement" | "plan"; thenMerge: boolean; instruction: string | null };
 
-/** GitHub no longer gives the issue's text at the command: a revision was deleted, or lies past the ones it lists. */
+/**
+ * No text of the issue is known to be the one a maintainer asked for: GitHub no longer gives it as it was at the command (a revision
+ * was deleted, or lies past the ones it lists), or it was edited between a review and the answer to it that started the work.
+ */
 export class IssueTextUnreadError extends Error {
   readonly goesOn: GoesOn;
-  constructor(goesOn: GoesOn) {
-    super("The issue was edited after the command, and GitHub no longer gives its text at the command, so nothing was started.");
+  constructor(goesOn: GoesOn, why = "The issue was edited after the command, and GitHub no longer gives its text at the command") {
+    super(`${why}, so nothing was started.`);
     this.goesOn = goesOn;
   }
 }
@@ -88,6 +92,16 @@ export function issueTextAt(live: Omit<LiveIssue, "comments">, at: string | null
   return { title, body, changed: title !== live.title || body !== withoutBotBlocks(live.body) };
 }
 
+/**
+ * Whether the title or body was edited from `from` until `at`, or may have been: the revisions of the body GitHub lists, the newest,
+ * may not reach back to `from`. The renames before `at` are all listed once issueTextAt gave the title at `at`. Pure.
+ */
+function editedBetween(live: LiveIssue, from: string, at: string): boolean {
+  const { nodes, totalCount } = live.userContentEdits;
+  return [...nodes.map((e) => e.editedAt), ...live.timelineItems.nodes.map((r) => r.createdAt)].some((t) => second(t) >= second(from) && second(t) < second(at))
+    || (nodes.length < totalCount && nodes.every((e) => second(e.editedAt) >= second(from)));
+}
+
 /** The issue with its history and every comment, read live; a failed read is infra (layer github). */
 async function liveIssue(item: ItemKey): Promise<LiveIssue> {
   const { repo, number } = item;
@@ -106,14 +120,20 @@ async function liveIssue(item: ItemKey): Promise<LiveIssue> {
 
 /**
  * The issue as it was when a person last asked for its work (lastWorkCommandAt); as filed when AutoCraft started it
- * itself. A comment by someone without confirmed write access is given only when it was written and last edited before then, and
+ * itself. When that was an answer to a review's question and the issue was edited since the review was asked for, the review may have
+ * read another text than the answer takes, so a maintainer is asked (IssueTextUnreadError). A comment by someone without confirmed write access is given only when it was written and last edited before then, and
  * only the comments of people with that access, the issue's author among them, are marked as a maintainer's. They are given whole:
  * sessionInput fits them to its budget.
  */
 export async function pinnedIssue(db: Db, item: ItemKey, row: Pick<ItemRow, "approved"> | null, then: GoesOn["then"], instruction: string | null): Promise<SessionInput["item"] & { pinned: true }> {
-  const [live, at, own] = await Promise.all([liveIssue(item), lastWorkCommandAt(db, item), ownLoginTest(db, item.repo)]);
+  const [live, { at, answered }, own] = await Promise.all([liveIssue(item), lastWorkCommandAt(db, item), ownLoginTest(db, item.repo)]);
   const text = issueTextAt(live, at);
-  if (!text) throw new IssueTextUnreadError({ then, thenMerge: !!row?.approved, instruction });
+  const goesOn: GoesOn = { then, thenMerge: !!row?.approved, instruction };
+  if (!text) throw new IssueTextUnreadError(goesOn);
+  const review = answered === null ? null : await loadTask(db, answered);
+  if (at !== null && review && isIssueReview(review) && editedBetween(live, review.createdAt, at)) {
+    throw new IssueTextUnreadError(goesOn, "The issue was edited after the review that was answered had been asked for");
+  }
   const writers = await writersOf(db, item.repo, discussionPeople({ comments: live.comments }, own));
   const stood = live.comments.nodes.filter((c) => writers.has(c.author?.login?.toLowerCase() ?? "") || (at !== null && second(c.lastEditedAt ?? c.createdAt) < second(at)));
   const entries = liveEntries({ comments: { nodes: stood } }, { own, itemAuthor: null, writers });
