@@ -148,9 +148,16 @@ export type MonitorOptions = {
    * the raw error text of evidence (its `detail`), joined to its note.
    */
   staff: boolean;
-  /** Quiet pull requests as `repo#number`, whose records a reader without internals does not get; ignored for staff (empty for them). */
+  /** Narrows the raw error text to the evidence of repos whose internals the reader sees; without it `staff` reads all. */
+  inside?: (repo: string) => boolean;
+  /** Quiet pull requests as `repo#number`, whose records the reader does not get. */
   quiet?: ReadonlySet<string>;
   sources?: MonitorSources;
+};
+
+const inside = (o: MonitorOptions, e: EvalEvidence): boolean => {
+  const repo = e.ref?.repo ?? e.repo;
+  return !repo || (o.inside?.(repo) ?? true);
 };
 
 /**
@@ -159,7 +166,7 @@ export type MonitorOptions = {
  * car), or, with no named cause, every item it blocks is among the items a higher-ranked one blocks. With each repo's train line.
  */
 export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) => void = () => {}): Promise<{ findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }> {
-  const quiet: ReadonlySet<string> = o.staff ? new Set() : o.quiet ?? new Set();
+  const quiet: ReadonlySet<string> = o.quiet ?? new Set();
   const { groups, monitor, unread } = await detectNow(db, o.sources ?? await defaultSources(), o.nowMs, log, { repos: new Set(o.readable ?? o.repos), staff: o.staff, quiet });
   const visible = new Set(o.repo ? o.repos.filter((r) => r === o.repo) : o.repos);
   const repoless = o.staff && !o.repo;
@@ -181,7 +188,7 @@ export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) =
       key: g.key, detector: g.detector, rule, summary: `${evidence.length} piece${evidence.length === 1 ? "" : "s"} of evidence: ${rule}`,
       impact: Math.round(Math.max(1, blocked.size) * (ageMs / HOUR) * 10) / 10, blocked: [...blocked.values()].slice(0, BLOCKED_SHOWN), blockedCount: blocked.size, ageMs,
       firstSeen: oldest, lastSeen, count: evidence.length,
-      evidence: evidence.slice(0, EVIDENCE_SHOWN).map((e): MonitorEvidence => ({ id: e.id, at: e.at, note: o.staff ? withDetail(e).note : e.note, ref: e.ref ?? null, link: linkOf(e) })),
+      evidence: evidence.slice(0, EVIDENCE_SHOWN).map((e): MonitorEvidence => ({ id: e.id, at: e.at, note: o.staff && inside(o, e) ? withDetail(e).note : e.note, ref: e.ref ?? null, link: linkOf(e) })),
       link: linkOf(evidence[0]!), folded: [],
       all: blocked, marks: new Set([g.key, ...(g.marks ?? [])]), causes: g.causes ?? [],
     });

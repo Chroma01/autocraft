@@ -20,8 +20,8 @@ import * as discordApi from "../api/discord.ts";
 import { AccessError, AGENT_LIMIT, listAccess, setAgentLimits } from "../../access.ts";
 import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { itemId, MERGE_CHECK_NAME } from "../../item/contract.ts";
-import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
-import { mayRunRepo } from "../repo-access.ts";
+import { allVisibleRepos, isWriter, needVisible, visibleTo } from "../api/visible.ts";
+import { may, mayRunRepo } from "../repo-access.ts";
 import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, STEPS, tokens, withTerm, type StepValue } from "../../core/item-query.ts";
 import * as v2Items from "../api/v2/items.ts";
 import { EXPORT_PAGE, exportPage } from "../api/v2/export.ts";
@@ -76,7 +76,6 @@ import * as tokenApi from "../api/mcp.ts";
 import * as pipelineApi from "../api/pipeline.ts";
 import * as buildApi from "../api/build.ts";
 import * as runnersApi from "../api/runners.ts";
-import { canSeeInternals } from "../api/staff.ts";
 import { semanticSearch, SEMANTIC_QUERY_MAX } from "../api/similar.ts";
 import type { VectorIndex } from "../../embed/vectors.ts";
 import { BUILD_FEATURES } from "../../build/features.ts";
@@ -1019,18 +1018,19 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   const sw = await loadRepoSwitches(env.db, repos);
   const on = (repo: string): boolean => sw.get(repo)?.on ?? false;
   const req = reqOf(user);
-  if (!canSeeInternals(req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
-  // Staff read the Repositories page's settings too, with who switched each repo's merge train off.
+  if (!await isWriter(env.db, req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
+  // A writer reads the Repositories page's settings of the repos it holds them on, with who switched each one's merge train off.
   const [settings, trips, merge] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos)]);
   const byName = new Map(settings.map((r) => [r.name, r]));
   const rows = repos.map((repo) => {
     const r = byName.get(repo);
+    if (!r) return { repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) };
     const trip = trips.get(`merge:${repo}`);
     return {
-      repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r?.canManage ?? false,
-      fixRedMain: r?.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
-      optionalChecks: r?.optionalChecks ?? [], seenChecks: r?.seenChecks ?? [],
-      buildFeatures: (r?.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
+      repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r.canManage,
+      fixRedMain: r.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
+      optionalChecks: r.optionalChecks ?? [], seenChecks: r.seenChecks ?? [],
+      buildFeatures: (r.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
       merge: merge.get(repo) ?? null,
       ...(trip && { mergeTrainOff: { by: pulledBy(trip) ?? "AutoCraft", reason: trip.reason, since: trip.trippedAt, until: trip.expiresAt } }),
     };
@@ -1069,10 +1069,10 @@ function requireBuilderRole(user: User): void {
   if (user.role !== "operator" && user.role !== "maintainer") throw NOT_BUILDER(user);
 }
 
-/** The workspace tools act on a repo as the token's user: an operator, or a maintainer with live write access to it (src/dash/repo-access.ts). */
+/** The workspace tools act on a repo as the token's user: an operator, or a person who holds `workspace` on it (src/dash/repo-access.ts). */
 async function requireBuilder(user: User, repo: string): Promise<void> {
   requireBuilderRole(user);
-  if (!(await mayRunRepo(user, repo))) throw NOT_BUILDER(user);
+  if (!(await may(user, "workspace", repo))) throw NOT_BUILDER(user);
 }
 
 const spend = (env: McpEnv): void => {
@@ -1207,8 +1207,8 @@ async function listWorkspacesTool(env: McpEnv, raw: unknown): Promise<ToolResult
   requireBuilderRole(user);
   if (only) await needVisible(env.db, reqOf(user), only);
   const candidates = only ? [only] : await allVisibleRepos(env.db, reqOf(user));
-  const may = await Promise.all(candidates.map((r) => mayRunRepo(user, r)));
-  const repos = candidates.filter((_, i) => may[i]);
+  const held = await Promise.all(candidates.map((r) => may(user, "workspace", r)));
+  const repos = candidates.filter((_, i) => held[i]);
   if (only && !repos.length) throw NOT_BUILDER(user);
   // Each user sees their own workspaces; an operator may ask for everyone's, which is an override and audited.
   if (o.all_users === true && user.role !== "operator") throw new HttpError(403, `only operators see other users' workspaces; ${user.login} is a ${user.role}`);

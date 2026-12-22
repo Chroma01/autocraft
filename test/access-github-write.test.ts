@@ -6,7 +6,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { addLogin, getAccess, removeLogin, setWorkspaces, sweepUnconfirmed } from "../src/access.ts";
-import { loadLiveAccess } from "../src/data/access/index.ts";
 import { createToken, loadToken } from "../src/dash/mcp/tokens.ts";
 import { ownerOf } from "../src/build/agent-workspaces.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
@@ -165,13 +164,11 @@ test("the sweep ends an unconfirmed grant's sessions, role, tokens and workspace
   await setWorkspaces(db, "boss", "keeper", true);
   assert.equal((await getAccess(db, "keeper"))?.source, null);
   await age("idle", 2 * 3_600_000);
-  assert.equal((await loadLiveAccess(db, ["idle"])).size, 0);
   assert.ok(await sweepUnconfirmed(db) >= 1);
   assert.equal((await fetch(new URL("/api/me", base), { headers: { cookie } })).status, 401);
   assert.equal((await getAccess(db, "idle"))?.source, "github");
   assert.equal(await loadToken(db, token), null);
   assert.notEqual((await db.prepare("SELECT state FROM workspaces WHERE id = ?").get(ws))!.state, "ready");
-  // A sign-in GitHub confirms goes on with the same row, whose role counts again.
+  // A sign-in GitHub confirms goes on with the same row.
   assert.ok(await signIn("idle"));
-  assert.equal((await loadLiveAccess(db, ["idle"])).size, 1);
 });

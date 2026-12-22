@@ -8,8 +8,8 @@ export function can(user: User, p: Permission): boolean {
   return user.writeRepos.includes(p.slice("write:".length));
 }
 
-/** Operators, and maintainers an operator added (server: isAddedStaff): agent tokens, Task Runners and the agent build share. */
-export const addedStaff = (user: User): boolean => user.role === "operator" || (user.role === "maintainer" && !user.auto);
+/** Agent tokens, Task Runners and the agent build share (server: holdsCredentials). */
+export const holdsCredentials = (user: User): boolean => user.credentials.held;
 
 /** Whether the user runs the repo (server rule: operator, or maintainer with write). */
 export const canRun = (user: User, repo: string): boolean => user.runRepos.includes(repo);

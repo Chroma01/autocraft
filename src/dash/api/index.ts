@@ -3,7 +3,7 @@
 // header and the per-session limits; these handlers check roles and GitHub
 // permissions themselves. Item and comment text is returned as data only.
 import * as items from "./items.ts";
-import { mayRunRepo } from "../repo-access.ts";
+import { holdsCredentials, mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
 import { loadRepos, loadSyncState } from "../../data/mirror/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
@@ -84,12 +84,14 @@ async function runRepos(db: Db, req: Req): Promise<string[]> {
 }
 
 async function me(db: Db, req: Req): Promise<User> {
+  const [runs, held] = [await runRepos(db, req), await holdsCredentials(db, req.user)];
   return {
     login: req.user.login,
     role: req.user.role,
     writeRepos: await writeRepos(db, req),
-    runRepos: await runRepos(db, req),
-    ...(req.user.auto ? { auto: true } : {}),
+    runRepos: runs,
+    levels: Object.fromEntries((await allVisibleRepos(db, req)).map((r) => [r, runs.includes(r) ? "write" as const : "read" as const])),
+    credentials: { held, reason: held ? null : req.user.role === "viewer" ? "viewers have no agent tokens or Task Runners" : "needs write access to a tracked repo" },
   };
 }
 

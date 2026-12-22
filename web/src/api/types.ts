@@ -139,8 +139,10 @@ export interface User {
   writeRepos: RepoName[];
   /** repos the user runs: an operator on every repo, a maintainer where GitHub grants write; per-repo and per-item actions (commands, hold, releases, areas) show for these */
   runRepos: RepoName[];
-  /** a maintainer because GitHub grants write on a tracked repo, not added by an operator: no agent tokens, Task Runners or agent build share */
-  auto?: boolean;
+  /** the user's level on each repo it sees */
+  levels: Record<RepoName, "read" | "write">;
+  /** agent tokens, CLI logins and Task Runners; `reason` says why they are not held */
+  credentials: { held: boolean; reason: string | null };
 }
 export type InferenceTier = "top" | "mid" | "small";
 export type InferenceEffort = "low" | "medium" | "high" | "xhigh" | "max";

@@ -67,15 +67,18 @@ export const MOCK_USERS: Record<"operator" | "maintainer" | "viewer", User> = {
     role: "operator",
     writeRepos: ["photocraft", "filmcraft", "designcraft", "pdfcraft", "wordcraft", "gridcraft", "vectorcraft", "deckcraft", "craft-libs", "effectcraft"],
     runRepos: ["photocraft", "filmcraft", "designcraft", "pdfcraft", "wordcraft", "gridcraft", "vectorcraft", "deckcraft", "craft-libs", "effectcraft"],
+    levels: Object.fromEntries(["photocraft", "filmcraft", "designcraft", "pdfcraft", "wordcraft", "gridcraft", "vectorcraft", "deckcraft", "craft-libs", "effectcraft"].map((r) => [r, "write" as const])),
+    credentials: { held: true, reason: null },
   },
   maintainer: {
     login: "kiri-n",
     role: "maintainer",
     writeRepos: ["photocraft", "designcraft", "vectorcraft", "deckcraft", "pdfcraft", "filmcraft"],
     runRepos: ["photocraft", "designcraft", "vectorcraft", "deckcraft", "pdfcraft", "filmcraft"],
+    levels: Object.fromEntries(["photocraft", "designcraft", "vectorcraft", "deckcraft", "pdfcraft", "filmcraft"].map((r) => [r, "write" as const])),
+    credentials: { held: true, reason: null },
   },
-  // A maintainer: runs the repos they have write access to.
-  viewer: { login: "glasswing", role: "viewer", writeRepos: [], runRepos: [] },
+  viewer: { login: "glasswing", role: "viewer", writeRepos: [], runRepos: [], levels: {}, credentials: { held: false, reason: "viewers have no agent tokens or Task Runners" } },
 };
 export type MockRole = keyof typeof MOCK_USERS;
 

@@ -8,7 +8,7 @@ import { Discord } from "./Discord";
 import { MySettings } from "./MySettings";
 import { PendingLogin, TaskRunners } from "./Runners";
 import { RunnerGuide } from "./Setup";
-import { addedStaff } from "../../registry/permissions";
+import { holdsCredentials } from "../../registry/permissions";
 
 /** The Connect page's views, switched with chips as on the merge queue; the setup guide is a view of its own. */
 const TABS = [
@@ -23,7 +23,7 @@ const TABS = [
 export function ConnectView({ user }: ViewProps) {
   const { tab = "" } = useParams();
   const [sp] = useSearchParams();
-  const staff = addedStaff(user);
+  const staff = holdsCredentials(user);
   const runners = useQuery("runners", (a) => a.runners.list(), { enabled: staff });
   if (!TABS.some(([x]) => x === tab) || (tab && !staff)) return <Navigate to="/connect" replace />;
   const any = !!runners.data?.runners.some((r) => r.taskRunner);
