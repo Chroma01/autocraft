@@ -177,10 +177,12 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   // `cls`: a listed part's class, which its issue names as a post-merge finding's is (a security or data-loss one in its title and its
   // first line). A regression part's issue is `regression` as a post-merge one is: its automatic fix starts and the daily cap does not
   // hold it back (only one filed in the item's own repo: the fix targets that repo's issue number). Other classes are not, so no automatic fix starts for them.
-  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string, cls?: FindingClass): void => {
+  // `source`: the address of the outside review thread or review a follow-up came from, linked after the cleaned text (which keeps no
+  // address of its own).
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string, cls?: FindingClass, source?: string): void => {
     const from = repo ? upstreamSource(item.repo, item.number, knownSlug(item.repo)) : undefined;
     const f = followUpOf({ number: item.number, title, text: bodyText, file, line, login, ...(from && { from }), ...(cls && { cls }) });
-    const t = f.title, body = f.body;
+    const t = f.title, body = source ? `${f.body.trimEnd()}\n\nRaised in a review of the pull request: ${source}\n` : f.body;
     if (f.refused) {
       // A listed part that is not filed is said, not dropped silently: the item's history line notes it (as the post-merge path logs).
       if (part !== undefined) {
@@ -207,7 +209,9 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
       const up = p.placement?.upstream;
       const body = listedPartText(p.detail || p.title, { ...(up && { upstream: up }), named: !!up && named.has(up), repo: item.repo });
       // A blocking part left listed (a merge a person made without its fix) is filed whatever its severity.
-      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.blocking ? "high" : p.severity, p.n, filed.get(p.n), p.class);
+      // An outside part's title and detail are the fix-up's own words; the other reviewer's text is never filed, only linked.
+      const source = p.outside?.url && /^https:\/\/[^\s<>()[\]]+$/.test(p.outside.url) ? p.outside.url : undefined;
+      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.blocking ? "high" : p.severity, p.n, filed.get(p.n), p.class, source);
     }
   }
   const tasks = await tasksOf(db, item);

@@ -406,8 +406,8 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
   return true;
 }
 
-/** Kinds that write nothing to GitHub: AutoCraft's own build, a Discord notice, the merge pass's wakes. A reply writes to GitHub only `via` it. */
-const NOT_GITHUB: readonly EffectKind[] = ["build-check", "notify", "request-merge", "leave-merge"];
+/** Kinds that write nothing to GitHub: AutoCraft's own build, a Discord notice, the merge pass's wakes, a read. A reply writes to GitHub only `via` it. */
+const NOT_GITHUB: readonly EffectKind[] = ["build-check", "notify", "request-merge", "leave-merge", "outside-read"];
 
 /** Whether the effect's writer writes to GitHub, which the read-only mode refuses. */
 const writesGithub = (e: Effect): boolean => !NOT_GITHUB.includes(e.kind) && (e.kind !== "reply" || e.via === "github");

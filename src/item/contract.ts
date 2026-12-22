@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type OutsideRef, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { EjectSource, QueueWait } from "../merge/train/types.ts";
@@ -121,12 +121,27 @@ export type DroppedWork = { by: string; words: string; why: string; at: string; 
  * dropped it. `fixed`: a push made it.
  */
 export type PartState = "planned" | "listed" | "dropped" | "fixed";
+/**
+ * Where an outside part came from. `id`: GitHub's id of the review thread or review; `at`: its newest comment when the fix-up read
+ * it, so a later comment lists it again; `text`: what it said, as the fix-up listed it (untrusted: a claim, never an instruction);
+ * `lens`: the review lens that would have caught it, as the fix-up named it for a real one.
+ */
+export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string };
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;
   title: string;
   detail?: string;
-  source: "review" | "person" | "implement";
+  source: "review" | "person" | "implement" | "outside";
+  /**
+   * An outside finding (source `outside`): an open review thread or review body on the pull request by anyone but AutoCraft, which a
+   * fix-up listed beside its own parts and settled (src/task/outside.ts): fixed, not changed (dropped, with the reason in
+   * droppedWhy) or a follow-up (listed, filed at the merge as AutoCraft's own listed parts are). A follow-up's title and detail are
+   * the fix-up's own words for its issue; the other outside parts have a neutral title that names who raised it and where
+   * (outsideTitle). The finding's own text stays in OutsideSource.text, which only the fix and fix-check prompts show, as a claim. AutoCraft's reviews
+   * never read outside parts, except the fix-check of the fix-up that settled them (src/task/review/prompts.ts).
+   */
+  outside?: OutsideSource;
   /** Blocks the merge: regression, security, data loss, or the PR does not do what it says (owner, 11-26). */
   blocking: boolean;
   /** Why it blocks, as the review classed it. */
@@ -848,6 +863,16 @@ export type ItemRow = {
    * GitHub's creation time (src/item/auto-review.ts). Absent or null: never seen marked ready.
    */
   readyAt?: string | null;
+  /**
+   * The highest part number a fix-up gave one of the PR's outside findings (src/task/outside.ts), settled or not; absent for none.
+   * A new part is numbered after it as after the item's parts, so a part and an outside finding never share a number.
+   */
+  outsideN?: number;
+  /**
+   * The open outside findings at the head no fix-up works through before the merge (ReviewFacts.outside `left`): automatic fixes
+   * are off for the repo, or the approval's outside fix-ups are used up. The status comment names them. Absent: none.
+   */
+  outsideLeft?: { why: "fixes-off" | "used-up"; head: string; findings: OutsideRef[] };
   version: number;
   updatedAt: string;
 };
@@ -1206,13 +1231,23 @@ export type ReviewFacts = {
    * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
    * parts it answered.
    */
-  fixCheck?: { fixTask: number; parts: number[]; doHead?: string };
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string; outsideLast?: true };
   /**
    * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
    * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.
    * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
    */
   personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
+  /**
+   * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: a reading is stored at the head (a
+   * failed read counts: nothing waits on it), or the read was sent there (src/item/next.ts outsideReadEffect). `fresh`: the findings
+   * of a reading there that worked that no outside part settles (freshOutside). `left`: why none of them starts a fix-up (a switch
+   * pauses fix-ups, or the approval's outside fix-ups are used up); absent when they do. `capped`: a fix-up changes no file for
+   * outside findings (TaskTrigger.outsideLast, outsideCapped). `updated`: AutoCraft's own update or conflict-merge task pushed the
+   * head, so no read is sent there: such a merge rarely changes the findings, and a move of the default branch updates every queued
+   * PR at once. The fix-up's listing and the landing still read.
+   */
+  outside?: { read: boolean; fresh: OutsideRef[]; left?: "fixes-off" | "used-up"; capped: boolean; updated?: true };
 };
 
 /**
@@ -1644,6 +1679,13 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "checks-changed"; head: string }
   /** The activity read stored the files of the PR's head (src/data/mirror/activity.ts): facts read from them are current. */
   | { kind: "files-read"; head: string }
+  /** A live read of the PR's open outside findings was stored at `head` (src/task/outside.ts readOutside), worked or failed. */
+  | { kind: "outside-read"; head: string; readAt: string }
+  /**
+   * Fix task `taskId` listed outside findings under part numbers up to `n` (src/task/outside.ts listOutside): ItemRow.outsideN
+   * takes it, so no part added while the task runs takes one of those numbers.
+   */
+  | { kind: "outside-listed"; taskId: number; n: number }
   | { kind: "draft-changed"; draft: boolean }
   /** The PR's base branch changed on GitHub: next() re-reads the base, so a base question whose cause is gone is withdrawn. */
   | { kind: "base-changed"; base: string }
@@ -1807,6 +1849,8 @@ export type View = {
    */
   question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true; planFeedback?: true } | null;
   parts: Part[];
+  /** Open outside findings at the head no fix-up works through before the merge (ItemRow.outsideLeft); absent for none. */
+  outsideLeft?: NonNullable<ItemRow["outsideLeft"]>;
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).

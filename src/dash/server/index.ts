@@ -51,7 +51,8 @@ import * as sessions from "../../data/access/index.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { cfAccessConfig } from "./cf-access.ts";
+import { callerOfRequest, isRestricted, pruneTokens, runServiceTokenSweep, upgradeRunner, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
@@ -397,6 +398,17 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return req.socket.remoteAddress ?? "?";
   }
 
+  // Expired sessions and tokens, the Cloudflare service-token sweep and the vault's revocations, at most once an hour. A request
+  // runs it, and so does the maintenance pass below, so a server that only answers health probes still sweeps every hour.
+  async function hourly(): Promise<void> {
+    if (Date.now() - lastPrune <= 3_600_000) return;
+    lastPrune = Date.now();
+    await pruneExpired(db);
+    for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
+    apart(() => void runServiceTokenSweep(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
+    apart(() => void vault.sweepRevocations().catch(() => {}));
+  }
+
   // Ended remote calls, finished check relays and the status of deleted tokens, once a minute; a busy database skips a round.
   // The same pass withdraws queued calls no Task Runner has been able to take for a while and marks repos without one (takers.ts).
   // A task no runner takes is a runner wait, shown in the item's state line (src/item/view.ts); a runner whose status goes
@@ -413,6 +425,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     } catch (e) {
       if (!isBusy(e)) console.log(`remote maintenance failed: ${(e as Error).message}`);
     }
+    await hourly().catch((e: unknown) => { if (!isBusy(e)) console.log(`hourly pruning failed: ${(e as Error).message}`); });
   });
   const maintenance = setInterval(() => void maintain.skip(), scaled(60_000));
   maintenance.unref();
@@ -789,12 +802,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (await serveHealth(req, res, async () => await dbReady(db)) || await serveChecks(req, res, db, Date.now(), 5_000, staffCaller)) return;
     const nonce = randomToken(16);
     try {
-      if (Date.now() - lastPrune > 3_600_000) {
-        lastPrune = Date.now();
-        await pruneExpired(db);
-        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
-        apart(() => void vault.sweepRevocations().catch(() => {}));
-      }
+      await hourly();
       // Dev auth lets anyone who reaches the port sign in as any login, so
       // a request that came through a proxy or under a public name is refused.
       if (config.devAuth && (req.headers["x-forwarded-for"] !== undefined || !isLoopbackHost(req.headers.host))) {
@@ -928,11 +936,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const rpcError = (code: number, message: string) => ({ jsonrpc: "2.0", id: null, error: { code, message } });
     if (req.method !== "POST") return reply(405, rpcError(-32000, "POST one JSON-RPC message; this server has no event stream"), { allow: "POST" });
     if (!sameOrigin(req)) return reply(403, rpcError(-32000, "cross-origin request refused"));
-    const auth = String(req.headers.authorization ?? "");
-    const caller = await loadToken(db, /^Bearer\s+(\S+)$/i.exec(auth)?.[1]);
+    const caller = await callerOfRequest(db, req.headers);
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
-    if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    if (!caller) return reply(401, rpcError(-32001, `a valid AutoCraft agent token is required (${cfAccessConfig() ? "the CF-Access-Client-Id and CF-Access-Client-Secret headers" : "Authorization: Bearer <token>"}); make one on the dashboard's Connect page`), { "www-authenticate": 'Bearer realm="autocraft"' });
     // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
     if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, caller.taskRunner
@@ -1022,10 +1029,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const db = rdb;
     /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
     const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
-      const caller = await loadToken(db, bearer);
+      const caller = await callerOfRequest(db, req.headers);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
-        else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
+        else reply(401, { error: "a valid Task Runner credential is required; add a Task Runner on the dashboard's Connect page and log in with autocraft login --stdin" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
       if (caller.kind === "runner" || isRestricted(caller)) return caller;
@@ -1077,8 +1084,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const caller = await runner();
         if (!caller) return;
         if (!remoteStatusLimit.allow(String(caller.tokenId))) return tooMany();
-        await storeStatus(db, caller.tokenId, caller.login, parseStatus(await readRemoteJson(req)));
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies StatusReply);
+        const raw = await readRemoteJson(req);
+        await storeStatus(db, caller.tokenId, caller.login, parseStatus(raw));
+        // A runner still on a bearer credential that asks is moved onto a service token of the same credential.
+        const credential = (raw as { credentialUpgrade?: unknown } | null)?.credentialUpgrade === true && !req.headers["cf-access-jwt-assertion"]
+          ? await upgradeRunner(db, caller).catch((e: unknown) => { console.error(`runner credential upgrade: ${(e as Error).message}`); return null; }) : null;
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), ...(credential && { credential }) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {

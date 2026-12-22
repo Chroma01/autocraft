@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, keptBeside, next, queuedHold } from "../src/item/next.ts";
+import { causeHolds, keptBeside, next, outsideReadEffect, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
 import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
@@ -15,6 +15,7 @@ import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind, TaskResult } from "../src/task/contract.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { outsideCounts } from "../src/task/outside.ts";
 import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -83,6 +84,51 @@ function decide(f: Facts): Next {
 const approved = (over: Partial<ItemRow> = {}) => row({ goal: "merge", approved: MIRA, started: MIRA, ...over });
 
 describe("next() on a pull request", () => {
+  test("an approved PR's open outside findings start a fix-up before the merge; nothing waits on their reading", () => {
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
+    const facts = (outside: PrFacts["review"]["outside"]) => pr({ row: approved(), review: { ...covered, outside } });
+    const at = (outside: PrFacts["review"]["outside"]) => decide(facts(outside));
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", url: null, at: NOW }));
+    assert.equal(at({ read: true, fresh: [], capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
+
+    // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up for them alone, before any merge step.
+    const fix = at({ read: true, fresh: ten, capped: false });
+    assert.ok(fix.type === "start-task" && fix.task.kind === "fix" && fix.task.trigger.outsideOnly === true, JSON.stringify(fix));
+    assert.equal(fix.task.trigger.outsideLast, undefined);
+    const last = at({ read: true, fresh: ten, capped: true });
+    assert.ok(last.type === "start-task" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
+    for (const left of ["fixes-off", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
+
+    // No reading at the head holds nothing: the read is sent beside the merge, once per head.
+    assert.equal(at({ read: false, fresh: [], capped: false }).type, "merge", "an unread head merges");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false }))?.kind, "outside-read");
+    assert.equal(outsideReadEffect(facts({ read: true, fresh: [], capped: false })), null, "one read per head");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false, updated: true })), null, "none at a head AutoCraft's own update pushed");
+
+    // Sessions: fix-ups for outside findings alone since the approval, whatever their outcome. Rounds: finished fix-ups that listed
+    // outside findings, at a head a fix-up of AutoCraft's pushed since the approval.
+    const listed = { summary: "", outsideN: 9 };
+    const tasks = [
+      task("fix", { id: 1, createdAt: "2026-11-29T08:00:00.000Z", headAtStart: "aaa1111", pushedHead: "bbb2222", endedAt: "2026-11-29T08:30:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 2, createdAt: "2026-11-29T09:10:00.000Z", headAtStart: "aaa1111", pushedHead: "ccc3333", endedAt: "2026-11-29T09:20:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 3, createdAt: "2026-11-29T09:30:00.000Z", headAtStart: "ccc3333", pushedHead: "ddd4444", endedAt: "2026-11-29T09:40:00.000Z", outcome: "pushed", result: listed, trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 4, createdAt: "2026-11-29T09:50:00.000Z", headAtStart: "ddd4444", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 5, createdAt: "2026-11-29T09:55:00.000Z", headAtStart: "ddd4444", outcome: "nothing-to-do", result: { summary: "" } }),
+      // Its listing's read kept failing and it ended before any session ran.
+      task("fix", { id: 6, createdAt: "2026-11-29T09:56:00.000Z", headAtStart: "ddd4444", state: "done", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
+    ];
+    assert.deepEqual(outsideCounts(tasks, MIRA.at), { sessions: 2, rounds: 1 }, "a failed one counts as a session, not a round, unless it ran no session; neither one before the approval nor one that listed none is a round");
+  });
+
+  test("`drop n` on an outside part drops it at once in the person's name, with no fresh check first", () => {
+    const part = { n: 3, title: "finding by eve at src/a.rs:3", source: "outside" as const, blocking: true, class: "regression" as const, taskId: 40, state: "listed" as const, outside: { id: "T1", login: "eve", url: null, at: NOW, text: "This breaks decoding." } };
+    const r = applyCommands(approved({ parts: [part] }), [{ word: "drop", part: 3 }], MIRA, { question: null, head: "aaa1111", live: { pushing: null, readOnly: [] } });
+    const p = r.row.parts.find((x) => x.n === 3)!;
+    assert.equal(p.state, "dropped");
+    assert.equal(p.droppedBy, MIRA.login);
+    assert.equal(p.verify, undefined, "no fresh review is asked for another reviewer's finding");
+  });
+
   test("walks an approved PR from the command to the merge", () => {
     const idle = decide(pr());
     assert.ok(idle.type === "done" && idle.state === "idle");
