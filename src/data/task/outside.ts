@@ -9,8 +9,11 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { OutsideOutcome, OutsidePart, OutsideRef } from "../../task/contract.ts";
 
-/** The outside findings task `taskId` listed, by part number ([] when it listed none); null when it has not listed yet. 2 statements. */
-export async function loadListedOutside(db: Db, taskId: number): Promise<OutsidePart[] | null> {
+/**
+ * The outside findings task `taskId` listed, by part number ([] when it listed none); null when it has not listed yet. The rows do
+ * not say why each author counted: a run checks that again (src/task/review/outside-access.ts stillCounted). 2 statements.
+ */
+export async function loadListedOutside(db: Db, taskId: number): Promise<Omit<OutsidePart, "access">[] | null> {
   const q = queryDb(db);
   const listing = await q.get(q.k.selectFrom("main.outside_listings").select("listed").where("task_id", "=", taskId));
   if (!listing) return null;
@@ -70,15 +73,16 @@ export async function checkOutside(db: Db, item: ItemKey, checks: readonly { id:
 
 /**
  * A pull request's latest outside reading (outside_reads) that worked: `open` is every open outside finding at `head`, without its
- * text, and null while no read worked (`head` is then the first failed read's). `failures`: the reads in a row that failed since, at
+ * text, and null while no read worked (`head` is then the first failed read's). A stored finding that does not say why its author
+ * counts (OutsideRef.access) is left out. `failures`: the reads in a row that failed since, at
  * `failedHead`.
  */
 export type OutsideRead = { head: string; at: string | null; open: OutsideRef[] | null; failures: number; failedHead: string | null };
 
 const refOf = (x: Record<string, unknown>): OutsideRef[] => {
-  if (typeof x.id !== "string" || typeof x.at !== "string" || typeof x.login !== "string") return [];
+  if (typeof x.id !== "string" || typeof x.at !== "string" || typeof x.login !== "string" || (x.access !== "write" && x.access !== "app")) return [];
   return [{
-    id: x.id, at: x.at, login: x.login, kind: x.kind === "review" ? "review" : "thread", url: typeof x.url === "string" ? x.url : null,
+    id: x.id, at: x.at, login: x.login, access: x.access, kind: x.kind === "review" ? "review" : "thread", url: typeof x.url === "string" ? x.url : null,
     ...(typeof x.file === "string" && { file: x.file }), ...(typeof x.file === "string" && typeof x.line === "number" && { line: x.line }),
   }];
 };
@@ -123,7 +127,7 @@ export async function saveOutsideRead(db: Db, item: ItemKey, head: string, open:
   const q = queryDb(db);
   const key = { repo: item.repo, number: item.number };
   if (open) {
-    const kept = open.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, url: f.url, ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) }));
+    const kept = open.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, access: f.access, url: f.url, ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) }));
     const row = { head, read_at: at, open: JSON.stringify(kept), failed_head: null, failures: 0, failed_at: null };
     await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.insertInto("main.outside_reads").values({ ...key, ...row })
       .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failed_head", "failures", "failed_at"]))))));

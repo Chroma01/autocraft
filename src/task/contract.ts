@@ -82,15 +82,16 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 
 /**
  * An outside finding as a fix-up reads it live (src/task/outside.ts): an open review thread or a review body on the pull request by
- * anyone but AutoCraft. `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
+ * an author who may raise one (src/task/review/outside-access.ts). `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
  * latest replies, cut to its budget (untrusted).
  */
 export type OutsideFinding = OutsideRef & { text: string };
 /**
  * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
- * (outside_reads) and what the status comment names for one no fix-up worked through.
+ * (outside_reads) and what the status comment names for one no fix-up worked through. `access`: why its author counts: confirmed
+ * write access to the repository, or an app on the operator's list (kept under its `<name>[bot]` login).
  */
-export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; url: string | null; at: string; file?: string; line?: number };
+export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; access: "write" | "app"; url: string | null; at: string; file?: string; line?: number };
 /**
  * An outside part's title: who raised it and where, never what it says ("finding by <login> at <file>:<line>", "review by
  * <login>"). Its text stays in OutsideSource.text.

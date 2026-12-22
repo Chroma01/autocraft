@@ -649,6 +649,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!named.includes(p.n)) continue;
           if (p.state === "fixed") { done.push(p.n); continue; }
           p.state = "planned";
+          // A person who names an outside part takes it in, whoever raised it.
+          if (p.outside && c.parts && !p.outside.access) {
+            const { unconfirmed: _u, ...from } = p.outside;
+            p.outside = { ...from, access: "asked" };
+          }
           // A person's fix is theirs: its failure asks them, even for a part the review's recommendation planned.
           delete p.recommended;
           delete p.droppedBy;

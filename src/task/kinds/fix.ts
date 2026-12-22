@@ -7,6 +7,7 @@
 // them among the parts, and the report's outcome for each becomes an outside part when the run ends.
 import { SCOPE_SENTENCES, type KindModule } from "../contract.ts";
 import { listOutside, outsideOutcomes, outsideSummary } from "../outside.ts";
+import { countedParts } from "../review/outside-access.ts";
 import { fixText, listOf } from "./prompt-text.ts";
 import { descriptionOf, pushingEnd } from "./report.ts";
 
@@ -17,10 +18,17 @@ export const fixKind: KindModule = {
   // its listing and the reading it stored end what started it. One whose listing failed ends as that infra failure, so the retry
   // rule tries it again and lists then; it ran no session, so it counts as no outside fix-up (outsideCounts).
   beforeRun: async (db, task, inputs) => {
-    const { parts: outside, failed } = await listOutside(db, task, inputs, new Date().toISOString());
+    const at = new Date().toISOString();
+    // A part planned from a finding whose author does not count is not made, by a task queued with it either (countedParts).
+    if (task.trigger.parts?.length) {
+      const left = new Set(countedParts(await inputs.parts(db, task.item), at).flatMap((p) => (p.outside?.unconfirmed ? [p.n] : [])));
+      const parts = task.trigger.parts.filter((n) => !left.has(n));
+      if (parts.length < task.trigger.parts.length) task = { ...task, trigger: { ...task.trigger, parts, ...(!parts.length && { outsideOnly: true as const }) } };
+    }
+    const { parts: outside, failed } = await listOutside(db, task, inputs, at);
     if (failed && task.trigger.outsideOnly) return { end: { end: "infra", ...failed } };
     if (!outside.length && task.trigger.outsideOnly) {
-      return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No outside finding is left to check: each is settled or was listed by an earlier fix-up." } } };
+      return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No finding is left to work on: each is settled, was listed by an earlier fix-up, or is by someone whose write access is not confirmed." } } };
     }
     return { task: outside.length ? { ...task, trigger: { ...task.trigger, outside } } : task };
   },

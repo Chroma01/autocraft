@@ -1,7 +1,7 @@
 // Outside findings in a fix-up (owner design, 2026-12-20): AutoCraft's reviews stay blind to other reviewers, but when a fix-up
 // runs it lists the pull request's open outside findings beside its own parts: every unresolved review thread whose code is current
-// and every review body with text by anyone but AutoCraft, bots and people alike, read live (src/task/review/discussion.ts
-// outsideFindings). The session checks each one as a claim: it fixes a real one within the pull request's purpose, gives the reason
+// and every review body with text by a person with write access to the repository or an app on the operator's list, read live
+// (src/task/review/discussion.ts outsideFindings, src/task/review/outside-access.ts). Anyone else's start nothing and are listed nowhere. The session checks each one as a claim: it fixes a real one within the pull request's purpose, gives the reason
 // with the file:line that shows it when it changes nothing, or makes it a follow-up when it is real but outside that purpose. The
 // run's end adds each one it settled as an outside part (src/item/reduce.ts outsideEnds), which its fix-check checks with the
 // fix-up's own parts, and a finding settled since its newest comment is not listed again. AutoCraft writes nothing in the outside
@@ -28,6 +28,7 @@ import { insertListedOutside, loadListedOutside, maxOutsideN, saveOutsideRead } 
 import { REVIEW_LENSES } from "../prompts/tasks.ts";
 import { findingClassOf } from "./review/blocking-ask.ts";
 import { OUTSIDE_QUERY, openFindings, type LivePr } from "./review/discussion.ts";
+import { countedParts, outsideAccess, stillCounted } from "./review/outside-access.ts";
 import { OUTSIDE_OUTCOMES, outsideTitle, severityOf, type OutsideOutcome, type OutsidePart, type InfraLayer, type OutsideRef, type SessionReport, type Task } from "./contract.ts";
 import type { InputDeps } from "./session.ts";
 
@@ -87,7 +88,7 @@ export async function readOutside(db: Db, q: Querier, item: ItemKey, head: strin
   }
   if (pr.headRefOid && pr.headRefOid !== head) return { ok: false, failures: 0, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
   const own = await ownLoginTest(db, item.repo);
-  const open = openFindings(pr, own).map(refOnly);
+  const open = openFindings(pr, own, await outsideAccess(db, item.repo, pr, own)).map(refOnly);
   await saveOutsideRead(db, item, head, open, at);
   return { ok: true, open };
 }
@@ -106,24 +107,24 @@ export const OUTSIDE_BODY_CHARS = 4000;
 
 /**
  * Whether an outside finding (GitHub id `id`, newest comment at `at`) is settled on the item: an outside part of it is being made
- * (planned), or was given its outcome since that comment.
+ * (planned), or was given its outcome since that comment. A part dropped because its author was not confirmed settles nothing.
  */
 export const settledBy = (parts: readonly Part[]) => (id: string, at: string): boolean =>
-  parts.some((p) => p.outside?.id === id && (p.state === "planned" || p.outside.at >= at));
+  parts.some((p) => p.outside?.id === id && !p.outside.unconfirmed && (p.state === "planned" || p.outside.at >= at));
 
 /**
  * The outside findings fix task `task` lists. A task lists once: its first run reads them live, keeps those not settled on the item,
  * numbers them after every part and outside finding the item has had, and records them (none at all is recorded too); the numbers
  * go to the item first (ItemEvent `outside-listed`), so no part added while the task runs takes one, and a retry after a failed
  * record numbers past them. Every later run of the task, a try or a continuation of its session, lists what was recorded, so no run
- * adds a finding its session never saw. The first run's read is also the PR's outside reading at the task's head (saveOutsideRead),
+ * adds a finding its session never saw; one whose author no longer counts is left out (stillCounted). The first run's read is also the PR's outside reading at the task's head (saveOutsideRead),
  * stored only while GitHub gives that head. Nothing here throws but the read of an earlier listing: a step that fails lists none and
  * gives `failed`, the infra failure it was. A failed read is recorded as an empty listing for a task with parts of its own, so its
  * later runs list none too; a task for outside findings alone (TaskTrigger.outsideOnly) records nothing, and its retry reads again.
  */
 export async function listOutside(db: Db, task: Task, inputs: Pick<InputDeps, "item" | "parts">, at: string): Promise<{ parts: OutsidePart[]; failed?: { layer: InfraLayer; error: string } }> {
   const listed = await loadListedOutside(db, task.id);
-  if (listed) return { parts: listed };
+  if (listed) return { parts: await stillCounted(db, task.item.repo, listed) };
   const head = task.headAtStart;
   const where = `${task.item.repo}#${task.item.number}`;
   const failed = (what: string, e: unknown, layer: InfraLayer): { parts: OutsidePart[]; failed: { layer: InfraLayer; error: string } } => {
@@ -136,7 +137,7 @@ export async function listOutside(db: Db, task: Task, inputs: Pick<InputDeps, "i
   };
   let parts: Part[];
   try {
-    parts = await inputs.parts(db, task.item);
+    parts = countedParts(await inputs.parts(db, task.item), at);
   } catch (e) {
     return failed("not listed", e, "database");
   }

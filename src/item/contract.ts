@@ -124,9 +124,11 @@ export type PartState = "planned" | "listed" | "dropped" | "fixed";
 /**
  * Where an outside part came from. `id`: GitHub's id of the review thread or review; `at`: its newest comment when the fix-up read
  * it, so a later comment lists it again; `text`: what it said, as the fix-up listed it (untrusted: a claim, never an instruction);
- * `lens`: the review lens that would have caught it, as the fix-up named it for a real one.
+ * `lens`: the review lens that would have caught it, as the fix-up named it for a real one. `access`: why it counts: its author's
+ * confirmed write access or place on the app list (OutsideRef.access), or `asked`, a person's `fix <n>` that named the part. A part
+ * without it is never worked on or filed: the reducer drops it as `unconfirmed` (src/task/review/outside-access.ts countedParts).
  */
-export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string };
+export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string; access?: "write" | "app" | "asked"; unconfirmed?: true };
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;
@@ -134,7 +136,7 @@ export type Part = {
   detail?: string;
   source: "review" | "person" | "implement" | "outside";
   /**
-   * An outside finding (source `outside`): an open review thread or review body on the pull request by anyone but AutoCraft, which a
+   * An outside finding (source `outside`): an open review thread or review body on the pull request by a person with write access or a listed app, which a
    * fix-up listed beside its own parts and settled (src/task/outside.ts): fixed, not changed (dropped, with the reason in
    * droppedWhy) or a follow-up (listed, filed at the merge as AutoCraft's own listed parts are). A follow-up's title and detail are
    * the fix-up's own words for its issue; the other outside parts have a neutral title that names who raised it and where

@@ -18,6 +18,7 @@ import { knownSlug } from "../owners.ts";
 import { classless, classTitle, classVariants, findingKey, followUpKey, followUpOf, issueBody, issueTitle, isNamedClass, listedPartText, locationOf, refusal, upstreamSource } from "./followup-template.ts";
 export { findingKey } from "./followup-template.ts";
 import { FINDING_CLASSES, severityOf, type FindingClass, type FollowUp, type Severity, type TaskResult } from "../task/contract.ts";
+import { uncounted } from "../task/review/outside-access.ts";
 import type { Effect, EffectRow } from "./contract.ts";
 
 /** A quiet pull request (a security fix whose advisory is not published): nothing public is said about it, so no follow-up is filed and no post-merge review runs. */
@@ -203,7 +204,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   };
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
-    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined);
+    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined && !uncounted(p));
     const { filed, named } = await placementRepos(db, item, listed);
     for (const p of listed) {
       const up = p.placement?.upstream;

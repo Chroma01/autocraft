@@ -11,6 +11,7 @@ import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { loadOutsideHistory, loadOutsideSeen, loadTrain, openBurst, recordEjections, saveMainMark, saveOutsideSeen, updateCars, type OutsidePush } from "../src/data/merge/train.ts";
+import { savePermissions } from "../src/data/access/index.ts";
 import { insertSession, insertTask, moveTask } from "../src/data/task/index.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
@@ -455,6 +456,7 @@ test("a fresh outside finding at the landing takes its PR out only while a fix-u
   const pass = async (before: (w: W) => Promise<void>, outside: Map<number, unknown[] | "fail">) => {
     const w = await world();
     const { m0, cars, waiting, heads } = await twoCars(w);
+    await savePermissions(w.db, [{ login: "eve", repo: REPO, permission: "write", checkedAt: new Date().toISOString() }, { login: "sam", repo: REPO, permission: "read", checkedAt: new Date().toISOString() }]);
     await before(w);
     const events: MergeEvent[] = [];
     const train = await loadTrain(w.db, REPO);
@@ -465,6 +467,11 @@ test("a fresh outside finding at the landing takes its PR out only while a fix-u
   };
   const found = new Map([[1, [eve]]]);
   assert.deepEqual((await pass(async () => {}, found)).left, [1], "a fix-up would start: the PR leaves its car");
+  // Someone GitHub calls a member but who cannot write to the repo, and someone whose permission nothing can read.
+  for (const login of ["sam", "stranger"]) {
+    const by = { ...eve, head: { nodes: [{ ...eve.head.nodes[0], author: { login }, authorAssociation: "MEMBER" }] } };
+    assert.deepEqual(await pass(async () => {}, new Map([[1, [by]]])), { left: [], moved: true }, `${login} has no confirmed write access: the PR lands`);
+  }
   const paused = await pass(async (w) => { await w.db.prepare("UPDATE tracked_repos SET fix_on = 0 WHERE name = ?").run(REPO); }, found);
   assert.deepEqual(paused, { left: [], moved: true }, "the repo's Fix switch is off: it lands with the finding");
   const usedUp = await pass(async (w) => {
