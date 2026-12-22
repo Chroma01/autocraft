@@ -41,6 +41,7 @@ async function withDb(run: (db: Db) => Promise<void>): Promise<void> {
   const t = await testDatabase();
   try {
     const db = await t.open({ app: true });
+    await putRepos(db, { name: item.repo });
     const checkedAt = new Date().toISOString();
     await savePermissions(db, [{ login: "mira", repo: item.repo, permission: "write", checkedAt }, { login: "sam", repo: item.repo, permission: "read", checkedAt }]);
     await run(db);
@@ -104,7 +105,8 @@ test("a reading stored before it kept why findings count is read once more at it
   const before = effect(`outside-read:app#7:${HEAD}`);
   assert.deepEqual([(await facts([before])).read, (await facts([before])).fresh], [false, []], "unread, whatever read was sent before");
   assert.equal((await facts([before, effect(`${OUTSIDE_READ_KEY}app#7:${HEAD}`)])).read, true, "and sent once");
-  await readOutside(db, querier({ reviewThreads: { nodes: [thread("T1", app("coderabbitai")), thread("T2", app("coderabbitai"), [person("stranger")]), thread("T3", app("coderabbitai"))] } }), item, HEAD, at(60));
+  const read = await readOutside(db, querier({ reviewThreads: { nodes: [thread("T1", app("coderabbitai")), thread("T2", app("coderabbitai"), [person("stranger")]), thread("T3", app("coderabbitai"))] } }), item, HEAD, at(60));
+  assert.ok(read.ok);
   assert.deepEqual((await facts([before])).fresh.map((f) => f.id), ["T3"]);
 }));
 
@@ -213,7 +215,6 @@ test("an author whose access stays unreadable neither fails the task nor holds t
 }));
 
 test("a fix-up's own live read of the pull request is gated", () => withDb(async (db) => {
-  await putRepos(db, { name: item.repo });
   await queryDb(db).run(queryDb(db).k.insertInto("main.items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", author: "lee", title: "t", body: "" }));
   const dir = mkdtempSync(join(SCRATCH, "gh-"));
   const pr = { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: [thread("sam", person("sam")), thread("mira", person("mira"), [person("sam")])] } };
