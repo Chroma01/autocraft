@@ -9,7 +9,7 @@ import { allocation } from "../agents/call.ts";
 import type { Db, Subscription } from "../db/index.ts";
 import {
   addWorkspaceCalls, claimToolCalls, countKeptImages, loadBoundWorkspace, loadCallPoll, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaceCallSince, markCalls, pruneWorkspaceImageBatch, queueToolCall,
-  refuseQueuedCalls, settleToolCall, stubbedImages, stubImages as stubRows,
+  refuseQueuedCalls, settleToolCall, storedCallText, stubbedImages, stubImages as stubRows,
 } from "../data/build/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { assertFence, isFenced } from "../db/fence.ts";
@@ -393,8 +393,8 @@ export class WorkspaceRows {
     // Pipelined, the claim goes out with the transaction's BEGIN.
     const parsed = await retryRows(db, () => db.write(async () => {
       const rows = (await claim(deadlineAt)).filter((r) => !this.#running.has(r.id));
-      // The session gets the whole arguments; the row keeps them cut to its record size.
-      const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args), stored: JSON.stringify(capJson(parseArgs(r.args) ?? {})) }));
+      // The session gets the arguments whole and as sent; the row keeps them cut to its record size, as storedCallText stores them.
+      const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args), stored: storedCallText(JSON.stringify(capJson(parseArgs(r.args) ?? {}))) }));
       const cut = parsed.filter((r) => r.stored !== r.args);
       if (cut.length) await markCalls(db, cut.map((r) => ({ id: r.id, set: { args: r.stored } })));
       return parsed;

@@ -13,11 +13,13 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEnv } from "../src/build/envs.ts";
+import { WorkspaceRows } from "../src/build/workspace-relay.ts";
 import { kubeApi, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { SESSION_LIMITS, WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { createWorkspace, EXEC_START, moveWorkspace, takeCallNumber } from "../src/build/workspaces.ts";
+import { addWorkspaceCalls } from "../src/data/build/index.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -218,6 +220,24 @@ test("a command killed because its run ended is charged up to the kill in a sess
   assert.ok(!r.isError, r.text);
   const { acct } = JSON.parse((await db.get(db.k.selectFrom("workspace_calls").select("result").where("id", "=", bg)))!.result!) as { acct: { limit: number } };
   assert.ok(acct.limit > SESSION_LIMITS.shellMs / 1000 - 60, `${acct.limit} s left`);
+});
+
+test("a NUL or lone surrogate in a call's input or output fails neither that call nor those of a session rebuilt after it", async () => {
+  const argsOf = async (id: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "args", "result"]).where("id", "=", id)))!;
+  // Served as the relay serves a queued call: the command gets the bytes as sent, the row keeps a visible stand-in.
+  const args = { command: "cat > src/nul.bin; od -An -tx1 src/nul.bin; cat src/nul.bin", stdin: "a\0b" };
+  const [id] = await addWorkspaceCalls(db, [{ workspace_id: ws, n: null, run_id: null, tool: "shell", args: JSON.stringify(args), state: "queued", result: null, created_at: new Date().toISOString(), started_at: null, deadline_at: null, finished_at: null }]);
+  const rows = new WorkspaceRows(db, ws, new WorkspaceSession(db, api, ws), "test:1");
+  await rows.serve(async () => [{ id: id!, tool: "shell", args: (await argsOf(id!)).args, runId: null }], () => undefined);
+  while (rows.running) await new Promise((r) => setTimeout(r, 10));
+  const row = await argsOf(id!);
+  assert.equal(row.state, "done", row.result!);
+  assert.match((JSON.parse(row.result!) as { text: string }).text, /61 00 62/);
+  assert.equal((JSON.parse(row.args) as { stdin: string }).stdin, "a\ufffdb");
+  // Rows that hold the characters themselves, as a call does until it is claimed.
+  for (const stdin of ["a\0b", "a\ud83d"]) await queue("shell", { command: "true", stdin }, "done");
+  const next = await new WorkspaceSession(db, api, ws).call("shell", { command: "echo hi" }, await queue("shell", { command: "echo hi" }));
+  assert.ok(!next.isError && next.text.includes("hi"), next.text);
 });
 
 test("a session rebuilt after a restart still counts its run's calls, and a run that goes on in the workspace has its own", async () => {
