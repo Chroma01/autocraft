@@ -24,8 +24,10 @@ const STUCK = { text: "failed: the process running this call ended before it fin
 /**
  * Call text (JSON from JSON.stringify, or a plain line) as `workspace_calls` stores it: U+FFFD for each NUL and lone surrogate,
  * escaped or not, which Postgres cannot read out of a JSON document. The writers below apply it to all they store, except the
- * arguments of a queued call and the claim's copy of them (markCalls `exactArgs`): a call that a restart takes over and finds
- * not started in the pod runs from the row's arguments, so those keep the characters as they were sent (kx.jsonReadable reads them).
+ * texts a restart runs a command from, which keep the characters as they were sent (kx.jsonReadable reads them; markCalls and
+ * writeToolCall `exact`): the arguments of a queued call and the claim's copy of them (a call a restart takes over and finds not
+ * started in the pod runs from the row's arguments), a build's progress (its resume runs the command lines it holds) and a result
+ * that holds a command waiting for its build pod (`later`, which a restart makes the pod of again).
  */
 export function storedCallText(s: string): string {
   const json = /\\u(?:0000|d[89a-f])/.test(s) ? s.replace(/\\(?:u(?:0000|d[89a-f][0-9a-f]{2})|[^])/g, (m) => (m.length > 2 ? "\\ufffd" : m)) : s;
@@ -33,11 +35,13 @@ export function storedCallText(s: string): string {
 }
 
 const TEXTS = ["args", "result", "progress"] as const;
+/** The texts of a row that a writer may keep as given (`exact`). */
+export type CallText = (typeof TEXTS)[number];
 
-/** `set` with its texts as storedCallText stores them. */
-function stored<T extends { args?: string; result?: string | null; progress?: string | null }>(set: T): T {
+/** `set` with its texts as storedCallText stores them; those named in `exact` as given. */
+function stored<T extends { args?: string; result?: string | null; progress?: string | null }>(set: T, exact: readonly CallText[] = []): T {
   const out = { ...set };
-  for (const c of TEXTS) if (typeof out[c] === "string") out[c] = storedCallText(out[c]);
+  for (const c of TEXTS) if (typeof out[c] === "string" && !exact.includes(c)) out[c] = storedCallText(out[c]);
   return out;
 }
 
@@ -225,12 +229,12 @@ export async function settleToolCall(db: Db, id: number, where: string[], set: P
 
 /**
  * Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in) and on `heldBy` (the
- * holder the row must still name); returns the ids changed. Texts are set as storedCallText stores them; with `exactArgs`, the
- * `args` of that row are set as given (a claim's copy of the arguments the call may be run from again).
+ * holder the row must still name); returns the ids changed. Texts are set as storedCallText stores them; with `exact`, those
+ * texts of that row are set as given (the arguments, progress or result that a restart may run a command from again).
  */
-export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; exactArgs?: boolean; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
+export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; exact?: readonly CallText[]; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
   return await patchRows(db, "workspace_calls", rows.map((r) => ({
-    id: r.id, from: r.where, set: r.exactArgs && r.set.args !== undefined ? { ...stored(r.set), args: r.set.args } : stored(r.set),
+    id: r.id, from: r.where, set: stored(r.set, r.exact),
     ...(r.heldBy !== undefined && { where: { held_by: r.heldBy } }),
   })), NUMERIC);
 }
@@ -276,12 +280,12 @@ export async function claimToolCalls(db: Db, workspaceId: number, callId: number
  * or only when the row moved) and, with `wake`, wakes the dashboard's wait on the row with that channel (payload: the id) whether or
  * not it moved. On Postgres one statement. Returns whether the row moved.
  */
-export async function writeToolCall(db: Db, workspaceId: number, id: number, where: string[], set: Partial<Omit<WorkspaceCallRow, "id">>, o: { touch: string; touchWhen: "always" | "moved"; wake?: string }): Promise<boolean> {
+export async function writeToolCall(db: Db, workspaceId: number, id: number, where: string[], set: Partial<Omit<WorkspaceCallRow, "id">>, o: { touch: string; touchWhen: "always" | "moved"; wake?: string; exact?: readonly CallText[] }): Promise<boolean> {
   const q = queryDb(db);
   const touch = { last_call_at: o.touch, updated_at: o.touch };
   if (db.dialect === "postgres" && !db.inTransaction()) {
     const k = q.k as any;
-    const stmt = k.with("c", (c: any) => c.updateTable("main.workspace_calls").set(stored(set)).where("id", "=", id).where("state", "in", where).returning("id"))
+    const stmt = k.with("c", (c: any) => c.updateTable("main.workspace_calls").set(stored(set, o.exact)).where("id", "=", id).where("state", "in", where).returning("id"))
       .with("t", (c: any) => c.updateTable("main.workspaces").set(touch).where("id", "=", workspaceId)
         .$if(o.touchWhen === "moved", (b: any) => b.where((eb: any) => eb.exists(eb.selectFrom("c").select("c.id")))).returning("id"))
       .selectNoFrom((eb: any) => [eb.selectFrom("c").select("c.id").as("id"), ...(o.wake ? kx.pgNotifies(o.wake, [String(id)]) : [])]);
@@ -289,7 +293,7 @@ export async function writeToolCall(db: Db, workspaceId: number, id: number, whe
     return (out!.rows[0] as { id?: unknown } | undefined)?.id != null;
   }
   const moved = await retryRows(db, () => atomically(db, 2, async () => {
-    const m = (await markCalls(db, [{ id, where, set }])).has(id);
+    const m = (await markCalls(db, [{ id, where, set, ...(o.exact && { exact: o.exact }) }])).has(id);
     if (m || o.touchWhen === "always") await patchRows(db, "workspaces", [{ id: workspaceId, set: touch }], []);
     return m;
   }));

@@ -19,7 +19,7 @@ import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { SESSION_LIMITS, WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { createWorkspace, EXEC_START, moveWorkspace, takeCallNumber } from "../src/build/workspaces.ts";
-import { addWorkspaceCalls } from "../src/data/build/index.ts";
+import { addWorkspaceCalls, markCalls } from "../src/data/build/index.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -244,6 +244,15 @@ test("a NUL or lone surrogate in a call's input or output fails neither that cal
   for (const stdin of ["a\0b", "a\ud83d"]) await queue("shell", { command: "true", stdin }, "done");
   const next = await new WorkspaceSession(db, api, ws).call("shell", { command: "echo hi" }, await queue("shell", { command: "echo hi" }));
   assert.ok(!next.isError && next.text.includes("hi"), next.text);
+});
+
+test("a text a restart runs a command from (a build's progress, a result's later) is stored as sent, the other texts of a row with a NUL or lone surrogate replaced", async () => {
+  const id = await queue("workspace_build", {}, "running");
+  const text = JSON.stringify({ lines: [{ command: "echo \ud83d\u0000" }] });
+  await markCalls(db, [{ id, exact: ["progress"], set: { progress: text, result: text } }]);
+  const row = (await db.get(db.k.selectFrom("workspace_calls").select(["progress", "result"]).where("id", "=", id)))!;
+  assert.equal(row.progress, text);
+  assert.equal(row.result, text.replace("\\ud83d\\u0000", "\\ufffd\\ufffd"));
 });
 
 test("a session rebuilt after a restart still counts its run's calls, and a run that goes on in the workspace has its own", async () => {

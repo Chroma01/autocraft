@@ -551,8 +551,8 @@ export class AgentWorkspaceServer {
       // A setup keeps its whole patch (at most 5 MiB, checked at workspace_open) while it runs, so a runner that restarts before
       // git apply starts can apply it (recover); #run cuts it once the setup ends.
       const set = r.tool === SETUP_TOOL ? { state: "running", started_at: iso() } : { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) };
-      // The claim's copy of the arguments is stored as sent (exactArgs): recover runs the call from it again.
-      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], exactArgs: true, set }]);
+      // The claim's copy of the arguments is stored as sent (exact): recover runs the call from it again.
+      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], exact: ["args"], set }]);
       if (!claimed.has(r.id)) continue;
       this.#run(r);
       started++;
@@ -626,7 +626,8 @@ export class AgentWorkspaceServer {
       startedAt: iso(), phase: "lines",
       lines: input.steps.map((command, i) => ({ line: i + 1, command, state: "waiting", exitCode: null, seconds: null, call: null, log: `${BUILD_LOG_DIR}/${r.id}/line-${i + 1}.log` })),
     };
-    const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, set: { progress: JSON.stringify(p) } }]); };
+    // The progress keeps the command lines as sent (exact): a resume runs them, and a lone surrogate in one must be refused as it is for a build that runs through.
+    const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, exact: ["progress"], set: { progress: JSON.stringify(p) } }]); };
     await save();
     const tails = new Map<number, string>();
     const readTail = async (l: BuildLine): Promise<void> => {
