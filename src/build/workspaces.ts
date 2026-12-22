@@ -40,7 +40,7 @@ export const getWorkspace = async (db: Db, id: number): Promise<WorkspaceRow | u
 /** The largest diff a checkpoint holds, uncompressed. */
 export const MAX_CHECKPOINT_BYTES = 32 * 1024 ** 2;
 const gunzipAsync = promisify(gunzip);
-/** The diff in a stored checkpoint: gzipped, or plain as older rows hold it (a diff never starts with gzip's magic bytes). Throws when it is damaged or over MAX_CHECKPOINT_BYTES. */
+/** The diff in a stored checkpoint: gzipped, or plain (a diff never starts with gzip's magic bytes). Throws when it is damaged or over MAX_CHECKPOINT_BYTES. */
 export const unpackCheckpoint = async (stored: Uint8Array): Promise<Uint8Array> =>
   stored[0] === 0x1f && stored[1] === 0x8b ? await gunzipAsync(stored, { maxOutputLength: MAX_CHECKPOINT_BYTES }) : stored;
 /** The workspace's checkpoint as a plain diff, or null when it has none. */
@@ -445,6 +445,10 @@ export async function execWs(db: Db, api: KubeApi, id: number, argv: string[], o
 
 // ---- diff stat ------------------------------------------------------------------
 
+const PLUS = 0x2b, MINUS = 0x2d;
+/** First bytes of the lines diffStat reads: `diff --git`, `@@`, `GIT binary patch`, `Binary files`. */
+const HEADER_STARTS = new Set(Buffer.from("d@GB"));
+
 /**
  * A `git diff --stat`-like summary of a `git diff --binary` (a checkpoint), read from its headers and hunks: one line per
  * file (at most `maxFiles`) and a total. The diff is the session's own data; names are cleaned of control characters.
@@ -453,7 +457,19 @@ export function diffStat(diff: Uint8Array, maxFiles = 40): string {
   const files: { name: string; add: number; del: number; binary: boolean }[] = [];
   let cur: (typeof files)[number] | null = null;
   let inHunk = false;
-  for (const line of cleanOutput(diff).split("\n")) {
+  const bytes = Buffer.from(diff.buffer, diff.byteOffset, diff.length);
+  // A diff may be MAX_CHECKPOINT_BYTES long, so changed lines are counted by their first byte and only possible headers are decoded.
+  for (let at = 0, end: number; at < bytes.length; at = end + 1) {
+    end = at;
+    while (end < bytes.length && bytes[end] !== 0x0a) end++;
+    const first = bytes[at]!;
+    if (inHunk && cur && (first === PLUS || first === MINUS)) {
+      if (first === PLUS) cur.add++;
+      else cur.del++;
+      continue;
+    }
+    if (!HEADER_STARTS.has(first)) continue;
+    const line = cleanOutput(bytes.subarray(at, end));
     const head = /^diff --git a\/(.*) b\/(.*)$/.exec(line);
     if (head) {
       cur = { name: head[2]!, add: 0, del: 0, binary: false };
@@ -462,8 +478,6 @@ export function diffStat(diff: Uint8Array, maxFiles = 40): string {
     } else if (!cur) continue;
     else if (line.startsWith("@@")) inHunk = true;
     else if (!inHunk && (line.startsWith("GIT binary patch") || line.startsWith("Binary files "))) cur.binary = true;
-    else if (inHunk && line.startsWith("+")) cur.add++;
-    else if (inHunk && line.startsWith("-")) cur.del++;
   }
   if (!files.length) return "no changes";
   const shown = files.slice(0, maxFiles).map((f) => ` ${f.name} | ${f.binary ? "binary" : `+${f.add} -${f.del}`}`);

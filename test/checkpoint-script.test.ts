@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { CHECKPOINT_SH, diffScript, MAX_DIFF_BYTES } from "../src/build/workspace-launch.ts";
-import { unpackCheckpoint } from "../src/build/workspaces.ts";
+import { diffStat, unpackCheckpoint } from "../src/build/workspaces.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "checkpoint-script-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -30,12 +30,22 @@ test("a diff well over the cap is written one byte past it, and a failing git is
   assert.notEqual(run(diffScript("bad", MAX_DIFF_BYTES), "no-such-commit").status, 0);
 });
 
-test("a checkpoint of a diff over the tools' cap holds the whole diff", async () => {
+test("a checkpoint holds the whole diff, plain up to the tools' cap and compressed above it", async () => {
+  const stored = () => readFileSync(join(ws, "checkpoint.stored"));
+  writeFileSync(join(src, "big.txt"), "small\n");
+  assert.equal(run(CHECKPOINT_SH).status, 0);
+  assert.match(stored().toString("utf8"), /^diff --git /);
+
   writeFileSync(join(src, "big.txt"), "a line of source text\n".repeat(600_000));
   const r = run(CHECKPOINT_SH);
   assert.equal(r.status, 0, r.stderr);
-  const diff = Buffer.from(await unpackCheckpoint(readFileSync(join(ws, "checkpoint.diff.gz"))));
+  const diff = Buffer.from(await unpackCheckpoint(stored()));
   git("add", "-A");
-  assert.ok(diff.length > MAX_DIFF_BYTES);
+  assert.ok(diff.length > MAX_DIFF_BYTES && stored().length < diff.length);
   assert.ok(diff.equals(Buffer.from(git("diff", "--cached", "--binary", base))));
+});
+
+test("the diff summary counts changed lines that look like file headers", () => {
+  const diff = "diff --git a/a.sql b/a.sql\n--- a/a.sql\n+++ b/a.sql\n@@ -1,2 +1,2 @@\n--- old note\n+++ new\n+\n same\ndiff --git a/i.png b/i.png\nGIT binary patch\nliteral 3\n";
+  assert.equal(diffStat(Buffer.from(diff)), " a.sql | +2 -1\n i.png | binary\n 2 files changed, 2 insertions(+), 1 deletions(-)");
 });

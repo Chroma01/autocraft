@@ -41,7 +41,7 @@
 // A workspace that leaves its slot (parked, ended, failed) sends the item core a capacity-freed re-check.
 //   any live   → failed    the pod could not start or seed, or passed its time limit; pod and volume deleted
 //   ended                  set by whoever is done with it; the pass deletes pod and volume
-// While ready, a checkpoint (`git diff --binary` against the base commit, gzipped) is stored every CHECKPOINT_EVERY_MS. Seeding,
+// While ready, a checkpoint (`git diff --binary` against the base commit, gzipped when over MAX_DIFF_BYTES) is stored every CHECKPOINT_EVERY_MS. Seeding,
 // checkpoints and parking run in the background, at most one per workspace, so a slow exec never holds up the pass.
 // Stateless between passes apart from what is in flight: after a restart a `seeding` row seeds again (from an empty tree).
 // A ready workspace's seed fetch a launcher that restarted left running is fetched again on its row (adoptLauncherFetches).
@@ -129,10 +129,10 @@ const LEASE_TOUCH_MS = 60_000;
 const REQUEUE_CHECKPOINT_MS = 60_000;
 /** The largest diff a session's change or an agent's workspace_diff returns. */
 export const MAX_DIFF_BYTES = 5 * 1024 ** 2;
-/** The largest gzipped checkpoint stored: one statement writes it. MAX_CHECKPOINT_BYTES caps the diff itself (src/build/workspaces.ts). */
+/** The largest checkpoint stored, after gzip: one statement writes it. MAX_CHECKPOINT_BYTES caps the diff itself (src/build/workspaces.ts). */
 export const MAX_CHECKPOINT_STORED_BYTES = 8 * 1024 ** 2;
 const CREATE_BACKOFF_MS = 60_000;
-const CHECKPOINT_FILE = "/work/.ws/checkpoint.diff.gz";
+const CHECKPOINT_FILE = "/work/.ws/checkpoint.stored";
 const RESUME_FILE = "/work/.ws/resume.diff";
 /** Reads of a layout-2 workspace's CI gate before it fails, and the wait between them. */
 export const PREPARE_TRIES = 3;
@@ -165,9 +165,13 @@ git add -A -N
 rc=$(cat /work/.ws/${name}.rc)
 [ "$rc" = 0 ] || [ "$(wc -c </work/.ws/${name}.tmp)" -gt ${max} ] || exit "$rc"
 mv /work/.ws/${name}.tmp /work/.ws/${name}.diff`;
-/** The diff, gzipped to CHECKPOINT_FILE; the last line is `<diff bytes> <gzipped bytes> <sha256 of the gzipped>` (CHECKPOINT_LINE). */
+/**
+ * Writes the checkpoint to store to CHECKPOINT_FILE: the diff, gzipped when it is over MAX_DIFF_BYTES. A smaller one stays plain, so a
+ * version that reads only plain checkpoints can restore it after a rollback. The last line is `<diff bytes> <stored bytes> <sha256 of
+ * the stored bytes>` (CHECKPOINT_LINE).
+ */
 export const CHECKPOINT_SH = `${diffScript("checkpoint", MAX_CHECKPOINT_BYTES)}
-gzip -1 -n -c /work/.ws/checkpoint.diff >${CHECKPOINT_FILE}
+if [ "$(wc -c </work/.ws/checkpoint.diff)" -gt ${MAX_DIFF_BYTES} ]; then gzip -1 -n -c /work/.ws/checkpoint.diff; else cat /work/.ws/checkpoint.diff; fi >${CHECKPOINT_FILE}
 echo "$(wc -c </work/.ws/checkpoint.diff) $(wc -c <${CHECKPOINT_FILE}) $(sha256sum <${CHECKPOINT_FILE} | cut -d' ' -f1)"`;
 const CHECKPOINT_LINE = /^(\d+) (\d+) ([0-9a-f]{64})$/;
 

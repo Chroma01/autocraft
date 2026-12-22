@@ -1273,7 +1273,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   pvc TEXT,                           -- null once deleted (a parked volume past its keep time)
   node TEXT,                          -- where the volume lives (local-path pins it)
   limits TEXT NOT NULL DEFAULT '{}',  -- JSON WorkspaceLimits
-  checkpoint BLOB,                    -- `git diff --binary` against base_commit, gzipped (older rows: plain); at most 32 MiB, 8 MiB gzipped
+  checkpoint BLOB,                    -- `git diff --binary` against base_commit, at most 32 MiB; gzipped when over 5 MiB, then at most 8 MiB
   checkpoint_at TEXT,
   last_call_at TEXT,
   next_call INTEGER NOT NULL DEFAULT 1, -- the next `ws run` call number
