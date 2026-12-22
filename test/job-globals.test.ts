@@ -243,6 +243,7 @@ const ALLOWED: Record<string, string> = {
   "remote/mode.ts:familyPatterns": CACHE,
   "remote/permission.ts:cache": CACHE,
   "remote/permission.ts:inflight": CACHE,
+  "remote/permission.ts:leaseReads": CACHE,
   "remote/started.ts:startedCache": CACHE,
   "remote/view.ts:takerCache": CACHE,
   "sched/score-read.ts:envUnits": CACHE,

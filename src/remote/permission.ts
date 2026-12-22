@@ -185,7 +185,7 @@ export function refreshLeaseLevels(db: Db, login: string): Promise<void> {
   const key = login.toLowerCase();
   const last = leaseReads.get(key);
   if (last && Date.now() - last.at < APP_PERMISSION_TTL) return last.read;
-  const read = refreshLevels(db, login).catch((e: unknown) => console.error(`levels of ${login}: ${(e as Error).message}`));
+  const read = outsideJob(() => refreshLevels(db, login)).catch((e: unknown) => console.error(`levels of ${login}: ${(e as Error).message}`));
   leaseReads.set(key, { at: Date.now(), read });
   return read;
 }
