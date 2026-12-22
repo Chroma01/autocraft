@@ -236,7 +236,23 @@ test("warm store: two publishers of the same blob both succeed through the serve
   });
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const src = makeTree(join(tmp, "src"));
-  const store = () => new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } });
+  // The first request of each of the two publishers waits for the other's, so they reach the server together: they walk
+  // their trees one after the other, and a start apart longer than a lock is held never meets one.
+  let arrived = 0;
+  let together!: () => void;
+  const both = new Promise<void>((r) => (together = r));
+  const store = () => {
+    let first = true;
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      if (first) {
+        first = false;
+        if (++arrived === 2) together();
+        await both;
+      }
+      return fetch(url, init);
+    }) as typeof fetch;
+    return new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" }, fetchImpl });
+  };
   const pub = (key: string) => store().publish({ key, repo: "home-org/deckcraft", commit: "a".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
   const [a, b] = await Promise.all([pub("one"), pub("two")]);
   assert.ok(a.uploaded > 0 && b.uploaded > 0, "both found the blobs missing");
