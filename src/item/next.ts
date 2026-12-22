@@ -6,7 +6,7 @@ import {
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, OUTSIDE_READ_KEY, WORK_TRIES_MAX, pushesOf,
+  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, OUTSIDE_READ_PREFIX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import { unreadText } from "../task/retry.ts";
@@ -2204,7 +2204,7 @@ function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next
 export function outsideReadEffect(f: Facts): Effect | null {
   if (f.kind !== "pr" || !f.review?.outside || f.row.state === "merged" || f.row.state === "closed") return null;
   const { read, updated, newer } = f.review.outside;
-  const head = f.github.head, key = `${OUTSIDE_READ_KEY}${itemId(f.item)}:${head}`;
+  const head = f.github.head, key = `${OUTSIDE_READ_PREFIX}${itemId(f.item)}:${head}`;
   if (!read && !updated) return { item: f.item, as: null, key, kind: "outside-read", head };
   return newer === undefined ? null : { item: f.item, as: null, key: `${key}:${newer}`, kind: "outside-read", head, after: newer };
 }

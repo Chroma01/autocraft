@@ -100,7 +100,7 @@ export const outsideTitle = (p: Pick<OutsideRef, "kind" | "login" | "file" | "li
   (p.kind === "review" ? `review by ${p.login}` : `finding by ${p.login}${p.file ? ` at ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`);
 
 /** The start of an outside-read effect's key, before its item and head: a read that keeps why each finding counts (OutsideRef.access). */
-export const OUTSIDE_READ_KEY = "outside-read:counted:";
+export const OUTSIDE_READ_PREFIX = "outside-read:counted:";
 
 /** An outside finding a fix task lists as its part `n`. */
 export type OutsidePart = OutsideFinding & { n: number };
