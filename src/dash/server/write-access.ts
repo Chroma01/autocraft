@@ -12,7 +12,8 @@ import { loadRepos } from "../../data/mirror/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { addLoginByWrite, getAccess, removeLapsed } from "../../access.ts";
 import type { TokenBox } from "./crypto.ts";
-import { WRITE_PERMISSIONS, type GithubUser, type Permission, type Provider } from "./provider.ts";
+import { levelOfGithub } from "../../permissions/github-words.ts";
+import type { GithubUser, Permission, Provider } from "./provider.ts";
 import { accessToken, PERM_READ_TTL, type Session } from "./sessions.ts";
 
 /**
@@ -38,7 +39,7 @@ async function readGrant(db: Db, provider: Provider, token: string, who: string,
     return { kind: "failed" };
   }
   if (perms === "unauthorized") return { kind: "unauthorized" };
-  if ([...perms.values()].some((p) => WRITE_PERMISSIONS.has(p))) return { kind: "write", perms };
+  if ([...perms.values()].some((p) => levelOfGithub(p) === "write")) return { kind: "write", perms };
   return { kind: tracked.some((r) => knownOwner(r) && !perms.has(r)) ? "unknown" : "none", perms };
 }
 
@@ -46,7 +47,7 @@ async function readGrant(db: Db, provider: Provider, token: string, who: string,
 async function saveWrites(db: Db, login: string, perms: Map<string, Permission>): Promise<string[]> {
   const checkedAt = new Date().toISOString();
   await access.savePermissions(db, [...perms].map(([repo, permission]) => ({ login, repo, permission, checkedAt })));
-  return [...perms].filter(([, p]) => WRITE_PERMISSIONS.has(p)).map(([r]) => r).sort();
+  return [...perms].filter(([, p]) => levelOfGithub(p) === "write").map(([r]) => r).sort();
 }
 
 /** Whether GitHub confirmed the grant within HOLD_MAX of `nowMs`. */
@@ -79,7 +80,7 @@ export async function signInAccess(db: Db, provider: Provider, token: string, wh
     return confirmedWithin(row.source_checked_at, Date.now()) ? { ok: true, row } : { ok: false, why: "github" };
   }
   if (grant.kind !== "write") return { ok: false, why: grant.kind === "failed" || grant.kind === "unauthorized" ? "github" : "not-listed" };
-  const repos = [...grant.perms].filter(([, p]) => WRITE_PERMISSIONS.has(p)).map(([r]) => r).sort();
+  const repos = [...grant.perms].filter(([, p]) => levelOfGithub(p) === "write").map(([r]) => r).sort();
   const added = await addLoginByWrite(db, { login: who.login, githubId: who.id, repos });
   if (added === "blocked" || added === "renamed") return { ok: false, why: added };
   const now = await getAccess(db, who.login);

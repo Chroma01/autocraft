@@ -4,7 +4,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemEvent, ItemKey } from "../../item/contract.ts";
-import { isWrite, loadPermissions, permKey } from "../access/permissions.ts";
+import { lastAnswer } from "../../permissions/model.ts";
+import { loadPermissions, permKey } from "../access/permissions.ts";
 import { loadLiveAccess } from "../access/roles.ts";
 import { loadVisibilityInputs } from "../views/visibility.ts";
 
@@ -53,9 +54,9 @@ export async function noteAudience(db: Db, repo: string, logins: readonly string
   const refused: string[] = [];
   for (const login of logins) {
     const user = users.get(login.toLowerCase());
-    const perm = perms.get(permKey(login, repo))?.permission;
-    const sees = !!user && (user.role === "operator" || isPublic || (!!perm && perm !== "none"));
-    if (sees && (!quiet || (user.role !== "viewer" && (user.source !== "github" || isWrite(perm))))) to.push(user.login);
+    const level = perms.get(permKey(login, repo));
+    const sees = !!user && (user.role === "operator" || isPublic || lastAnswer(level, "see") === "yes");
+    if (sees && (!quiet || (user.role !== "viewer" && (user.source !== "github" || lastAnswer(level, "internals") === "yes")))) to.push(user.login);
     else refused.push(login);
   }
   return { to, refused };
@@ -75,7 +76,7 @@ export async function withWriteAccess(db: Db, repo: string, logins: readonly str
   const [users, perms] = await Promise.all([loadLiveAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
   return lower.flatMap((l) => {
     const user = users.get(l);
-    return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, repo))?.permission) ? [user.login] : [];
+    return user && user.role !== "viewer" && lastAnswer(perms.get(permKey(l, repo)), "act") === "yes" ? [user.login] : [];
   });
 }
 

@@ -8,6 +8,8 @@ import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
 import { closeLoginWorkspaces, OWNER_PREFIX, ownerOf } from "./build/agent-workspaces.ts";
 import { loadLiveOwners } from "./data/build/index.ts";
+import { loadTrackedRepos } from "./data/control/index.ts";
+import { dropSnapshotCache, returnLeasesOn } from "./data/runners/index.ts";
 import { audit } from "./dash/audit.ts";
 import { workspacesPermission } from "./dash/mcp/tokens.ts";
 
@@ -50,10 +52,10 @@ export async function addLogin(db: Db, by: string, login: string, role: Role, no
 
 export type AccessWriteOptions = { keepOperator?: boolean };
 
-/** Ends the login's workspaces once it may no longer use them, so nothing it started keeps running; audited when there were any. */
-async function closeWorkspaces(db: Db, by: string, login: string): Promise<void> {
-  const closed = await closeLoginWorkspaces(db, login);
-  if (closed.length) await audit(db, by, "access-workspaces-closed", login, { workspaces: closed });
+/** Ends the login's workspaces (on `repo`, when given) once it may no longer use them, so nothing it started keeps running; audited when there were any. */
+async function closeWorkspaces(db: Db, by: string, login: string, repo?: string): Promise<void> {
+  const closed = await closeLoginWorkspaces(db, login, repo);
+  if (closed.length) await audit(db, by, "access-workspaces-closed", login, { workspaces: closed, ...(repo !== undefined && { repo }) });
 }
 
 /** An operator's removal: it also blocks the login, so GitHub write access does not add it again until an operator adds it. */
@@ -119,6 +121,31 @@ export async function setWorkspaces(db: Db, by: string, login: string, on: boole
   const r = await refusing(() => access.setWorkspaces(db, by, login, on));
   if (!on) await closeWorkspaces(db, by, r.login);
   return r.changed;
+}
+
+/**
+ * Lowers a person on one tracked repo to `read` or `none`, whatever GitHub grants them: from then on every check of their level there
+ * answers the lower of the two (src/permissions/model.ts), approvals they gave stop counting, their agent workspaces on the repo close
+ * and the calls their Task Runners hold for it go back to the queue. False when they were lowered so already. An operator cannot be
+ * lowered. Only operators call this and restoreLevel: the dashboard route, the MCP tools and the CLI check the role.
+ */
+export async function lowerLevel(db: Db, by: string, login: string, repo: string, level: unknown): Promise<boolean> {
+  if (!LOGIN.test(login)) throw new AccessError(`not a GitHub login: ${JSON.stringify(login)}`);
+  if (level !== "read" && level !== "none") throw new AccessError("a person can be lowered to read or none");
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new AccessError(`${repo} is not a tracked repo`);
+  const r = await access.setRepoLimit(db, by, { login, repo, level });
+  if (r === "operator") throw new AccessError(`${login} is an operator, who cannot be lowered on a repo`);
+  dropSnapshotCache(db);
+  await closeWorkspaces(db, by, login, repo);
+  await returnLeasesOn(db, login, repo, `returned to the queue: an operator lowered ${login} on ${repo}`);
+  return r === "set";
+}
+
+/** Lifts what lowerLevel set, so the person's level on the repo is GitHub's again; false when they were not lowered there. */
+export async function restoreLevel(db: Db, by: string, login: string, repo: string): Promise<boolean> {
+  const lifted = await access.clearRepoLimit(db, by, login, repo);
+  if (lifted) dropSnapshotCache(db);
+  return lifted;
 }
 
 export type AgentLimits = access.AgentLimits;

@@ -16,6 +16,7 @@ registerTriggerSource("access",
   { table: "access" },
   { table: "sessions", ops: ["INSERT","DELETE"] },
   { table: "repo_trusted_users" },
+  { table: "repo_level_limits" },
 );
 
 // Who is an operator decides whose words become owner statements (src/data/memory/statements.ts).
@@ -31,6 +32,7 @@ registerTriggerSource("plan-inputs",
   { table: "access", ops: ["UPDATE"], when: "old.login IS NOT new.login OR old.role IS NOT new.role OR old.github_id IS NOT new.github_id OR old.source IS NOT new.source" },
   { table: "repo_permissions", ops: ["INSERT", "DELETE"] },
   { table: "repo_permissions", ops: ["UPDATE"], when: permission.sqlite, pg: permission.pg },
+  { table: "repo_level_limits" },
   { table: "github_app", ops: ["INSERT", "DELETE"] },
   { table: "github_app", ops: ["UPDATE"], when: "old.slug IS NOT new.slug" },
 );
@@ -44,4 +46,5 @@ registerTriggerSource("remote-room",
   { table: "access", ops: ["UPDATE"], when: "old.login IS NOT new.login OR old.role IS NOT new.role" },
   { table: "repo_permissions", ops: ["INSERT", "DELETE"] },
   { table: "repo_permissions", ops: ["UPDATE"], when: permission.sqlite, pg: permission.pg },
+  { table: "repo_level_limits" },
 );

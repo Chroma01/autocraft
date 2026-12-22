@@ -4,7 +4,6 @@ import type { Config } from "./config.ts";
 import { pkceChallenge, randomToken, safeEqual } from "./crypto.ts";
 import { knownOwner, knownSlug, slugOf } from "../../owners.ts";
 export type Permission = "admin" | "maintain" | "write" | "triage" | "read" | "none";
-export const WRITE_PERMISSIONS: ReadonlySet<string> = new Set(["admin", "maintain", "write"]);
 
 export const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 

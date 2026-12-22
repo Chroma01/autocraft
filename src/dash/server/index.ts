@@ -41,13 +41,15 @@ import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { grantHolds, signInAccess } from "./write-access.ts";
 import { isAddedStaff } from "../api/staff.ts";
-import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
+import { FakeProvider, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission, unreadWhy } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
+import { levelOfGithub } from "../../permissions/github-words.ts";
+import { loweredBelow } from "../../permissions/model.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
@@ -982,13 +984,17 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // past that the call is passed over and `errors` says why.
   // Claims are helper routes: the permission reads and writes use their short busy timeout (rdb).
   async function claimPermission(login: string, role: Role): Promise<{ canWrite: (repo: string) => Promise<boolean>; errors: Map<string, string> }> {
-    const user = await userForLogin(rdb, box, provider, login, role, true);
+    // A held claim outlives this read, so each later try reads what an operator lowered again.
+    let lowered = { at: Date.now(), of: sessions.loadLoweredOf(rdb, login) };
+    const [user] = await Promise.all([userForLogin(rdb, box, provider, login, role, true), lowered.of]);
     const errors = new Map<string, string>();
     return {
       errors,
       canWrite: async (repo) => {
+        if (Date.now() - lowered.at >= 1000) lowered = { at: Date.now(), of: sessions.loadLoweredOf(rdb, login) };
+        if (loweredBelow((await lowered.of).get(repo), "takeCalls")) return false;
         const app = await appPermission(rdb, login, repo);
-        if (app.kind === "ok") return WRITE_PERMISSIONS.has(app.permission);
+        if (app.kind === "ok") return levelOfGithub(app.permission) === "write";
         if (app.kind === "error") {
           if (await cachedWrite(rdb, login, repo, PERM_READ_TTL)) return true;
           errors.set(repo, app.why);

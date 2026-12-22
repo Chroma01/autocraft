@@ -6,6 +6,7 @@ import { freshConfig } from "../control/settings.ts";
 import type { Config } from "../control/types.ts";
 import { addAudit } from "../control/audit.ts";
 import type { AccessRow, Login, RemovedSummary, Role } from "./types.ts";
+import { copyRepoLimits } from "./limits.ts";
 import { roleLive } from "./permissions.ts";
 
 /** Why a change to the access list was refused; `message` is the text the dashboard and the CLI show. */
@@ -76,7 +77,7 @@ export type LapseReason = "no-write" | "renamed";
  * granted it; one `db.write`. "blocked" when an operator removed the login or the GitHub account under any login; "exists" when
  * the login is on the list already; "renamed" when an operator's row is bound to the same GitHub account under another login, so a
  * renamed account does not get past what an operator set for it. Every `github` row of the account under an earlier login is removed
- * in the same transaction (`moved`, whose workspaces the caller closes), also when the insert then finds the login added meanwhile.
+ * in the same transaction, its repo limits copied to the new one (`moved`, whose workspaces the caller closes), also when the insert then finds the login added meanwhile.
  */
 export async function addLoginByWrite(db: Db, row: { login: Login; githubId: number; repos: readonly string[] }): Promise<{ result: "added" | "blocked" | "exists" | "renamed"; moved: Login[] }> {
   const q = queryDb(db);
@@ -88,7 +89,10 @@ export async function addLoginByWrite(db: Db, row: { login: Login; githubId: num
       .where((eb) => eb.not(kx.ciEq(db, "login", eb.val(row.login)))));
     if (others.some((o) => o.source !== "github")) return refused("renamed");
     const moved: Login[] = [];
-    for (const o of others) if (await removeLogin(db, GITHUB_WRITE, o.login, { lapsed: "renamed" })) moved.push(o.login);
+    for (const o of others) {
+      await copyRepoLimits(db, o.login, row.login);
+      if (await removeLogin(db, GITHUB_WRITE, o.login, { lapsed: "renamed" })) moved.push(o.login);
+    }
     const at = new Date().toISOString();
     const r = await q.run(q.k.insertInto("main.access").values({
       login: row.login, role: "maintainer", added_by: GITHUB_WRITE, added_at: at, note: null, github_id: row.githubId, source: "github", source_checked_at: at,

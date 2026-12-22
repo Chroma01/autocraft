@@ -30,6 +30,7 @@ import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEje
 import type { CarPlace } from "../merge/train/events.ts";
 import type { EjectSource } from "../merge/train/types.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
+import { lastAnswer } from "../permissions/model.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -1344,7 +1345,6 @@ export function liveOf(tasks: readonly Task[]): LiveTasks {
 // ---- resources: pauses, pods -----------------------------------------------------------------------------------------------
 
 const MODEL_KINDS = TASK_KINDS.filter((k) => !HARNESS_KINDS.includes(k));
-const WRITE = new Set(["write", "maintain", "admin"]);
 
 export { automatic };
 
@@ -2612,7 +2612,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       inFlight,
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
-      approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
+      approverCanWrite: as === null || lastAnswer(perm, "act") !== "no",
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,
       carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,

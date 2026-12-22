@@ -52,8 +52,8 @@ both("savePermissions upserts in one batch and keeps the last of a repeated pair
   ]);
   await access.savePermissions(db, [{ login: "bob", repo: "app", permission: "none", checkedAt: "2026-02-01T00:00:00.000Z" }]);
   const m = await access.loadPermissions(db, [{ login: "ALICE", repo: "app" }, { login: "Bob", repo: "app" }, { login: "bob", repo: "lib" }]);
-  assert.equal(m.get(access.permKey("alice", "app"))?.permission, "write");
-  assert.equal(m.get(access.permKey("bob", "app"))?.permission, "none");
+  assert.equal(m.get(access.permKey("alice", "app"))?.source?.level, "write");
+  assert.equal(m.get(access.permKey("bob", "app"))?.source?.level, "none");
   assert.equal(m.size, 2);
   assert.equal(await access.endPermissions(db, ["ALICE"]), 1);
 });

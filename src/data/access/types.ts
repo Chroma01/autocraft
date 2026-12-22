@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
+import type { RepoLevel } from "../../permissions/model.ts";
 
 export type Role = "operator" | "maintainer" | "viewer";
 /** Compared without letter case; keyed maps use the lower-cased login. */
@@ -11,11 +12,9 @@ export type PermKey = string;
 export type Sealed = string & { readonly __sealed: true };
 
 export type AccessRow = Omit<Selectable<DB["access"]>, "role"> & { role: Role };
-export type PermRow = Selectable<DB["repo_permissions"]>;
-export type PermEntry = { permission: string; checkedAt: string };
 export type RemovedSummary = { login: string; role: string | null; sessions: number; tokens: number; userTokens: number; links: number };
 
-export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: PermEntry | null };
+export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: RepoLevel | null };
 export type ActRefusal = "no-login" | "no-role" | "no-write" | "box-identity";
 export type ActVerdict =
   | { ok: true; role: "operator" | "maintainer"; basis: "live" | "cached" }

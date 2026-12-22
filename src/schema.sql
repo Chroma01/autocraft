@@ -2891,6 +2891,16 @@ CREATE TABLE IF NOT EXISTS repo_trusted_users (
   added_at TEXT NOT NULL,
   PRIMARY KEY (repo, github_id)
 ) WITHOUT ROWID;
+-- The level an operator lowered a person to on a repo (src/data/access/limits.ts): it caps what the person's GitHub permission gives
+-- them in AutoCraft, and counts for no operator. Kept when the login leaves the access list.
+CREATE TABLE IF NOT EXISTS repo_level_limits (
+  login TEXT NOT NULL COLLATE NOCASE,
+  repo TEXT NOT NULL,
+  level TEXT NOT NULL CHECK (level IN ('none', 'read')),
+  set_by TEXT NOT NULL,
+  set_at TEXT NOT NULL,
+  PRIMARY KEY (login, repo)
+) WITHOUT ROWID;
 
 -- Security deep scan (src/security). Private to operators and maintainers; never an input of the planner.
 -- security_scans.state: modeling | scanning | verifying | done | stopped | capped | failed (modeling includes waiting in the job queue).

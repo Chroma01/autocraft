@@ -1,0 +1,14 @@
+// Where levels come from. The model (model.ts) and its callers know only this interface; GitHub's implementation is
+// src/remote/permission.ts githubLevels.
+import type { Db } from "../db/index.ts";
+import type { Level, RepoLevel } from "./model.ts";
+
+/** A live answer: the level, unknown because the source failed, or unread because nothing could ask it. Neither of the last two is a no. */
+export type LevelAnswer = { kind: "level"; level: Level } | { kind: "unknown"; why: string } | { kind: "unread"; why: string };
+
+export interface LevelSource {
+  /** What is known of many pairs, by `permKey` (src/data/access), in one read that never asks the backend; with what an operator lowered. */
+  cached(db: Db, pairs: readonly { login: string; repo: string }[]): Promise<Map<string, RepoLevel>>;
+  /** One pair's level as the backend has it now, without what an operator lowered; the answer refreshes the cache. */
+  live(db: Db, login: string, repo: string): Promise<LevelAnswer>;
+}

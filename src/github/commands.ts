@@ -21,13 +21,12 @@ import { addAudit, repoDisabled, setting, SETTINGS, withSettingsSnapshot } from 
 import { sendRequest } from "./commands-request.ts";
 import { loadCommandWork, loadNudges, oldestQueuedCommandAt, pruneCommands as pruneCommandRows, queueCommands, recordNudges, refusalAnsweredSince, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
-import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "./git.ts";
 import { SYNC_RESERVE, backgroundWritesApplied, type Querier } from "../mirror.ts";
 import { readItemNow, type ItemReadNow } from "./item-read.ts";
 import { LOGIN } from "../access.ts";
 import { ghRepo, ownerOf, slugOf, writtenRepo } from "../owners.ts";
-import { appPermission, type AppPermission } from "../remote/permission.ts";
+import { appWrite, type AppPermission } from "../remote/permission.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { actRefusal, appSlug, githubIdentity, isOwnLogin, ownLogins } from "./identity.ts";
 import { pipelineLogin } from "./pipeline-account.ts";
@@ -133,10 +132,10 @@ type OpenPrsClosing = (db: Db, repo: string, issue: number) => Promise<number[]>
 /** One drain: where each settled row went (its state, result and whether an answer is to post), and the closing-PR reader. */
 type Drain = { settled: Map<number, Row>; closing: OpenPrsClosing };
 
-/** Write access from the app's answer; "transient" when GitHub could not answer or the app cannot ask (the command is tried again until it expires). */
+/** Write access from the app's answer and what an operator lowered; "transient" when GitHub could not answer or the app cannot ask (the command is tried again until it expires). */
 async function liveWrite(db: Db, r: Row, deps: CommandDeps): Promise<"ok" | "no" | "transient"> {
-  const p = await (deps.permission ?? ((d, login, repo) => appPermission(d, login, repo)))(db, r.login, r.repo).catch(() => ({ kind: "error" as const }));
-  return p.kind === "ok" ? (WRITE_PERMISSIONS.has(p.permission) ? "ok" : "no") : "transient";
+  const w = await appWrite(db, r.login, r.repo, deps.permission);
+  return w.kind === "yes" ? "ok" : w.kind === "no" ? "no" : "transient";
 }
 
 async function restComment(repo: string, id: number): Promise<CommentNow> {

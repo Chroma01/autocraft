@@ -2912,6 +2912,14 @@ export interface RepoDeps {
   read_at: string;
 }
 
+export interface RepoLevelLimits {
+  login: string;
+  repo: string;
+  level: string;
+  set_by: string;
+  set_at: string;
+}
+
 export interface RepoPermissions {
   login: string;
   repo: string;
@@ -3874,6 +3882,7 @@ export interface DB {
   remote_runner_cooloffs: RemoteRunnerCooloffs;
   remote_steers: RemoteSteers;
   repo_deps: RepoDeps;
+  repo_level_limits: RepoLevelLimits;
   repo_permissions: RepoPermissions;
   repo_step_approvals: RepoStepApprovals;
   repo_trusted_users: RepoTrustedUsers;
@@ -4152,6 +4161,7 @@ export interface DB {
   "main.remote_runner_cooloffs": RemoteRunnerCooloffs;
   "main.remote_steers": RemoteSteers;
   "main.repo_deps": RepoDeps;
+  "main.repo_level_limits": RepoLevelLimits;
   "main.repo_permissions": RepoPermissions;
   "main.repo_step_approvals": RepoStepApprovals;
   "main.repo_trusted_users": RepoTrustedUsers;
@@ -4434,6 +4444,7 @@ export const COLUMNS = {
   remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"],
   remote_steers: ["call_id", "seq", "lease_secret_hash", "text", "sent_by", "created_at", "delivered_at"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
+  repo_level_limits: ["login", "repo", "level", "set_by", "set_at"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],
   repo_trusted_users: ["repo", "github_id", "login", "added_by", "added_at"],

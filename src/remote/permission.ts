@@ -2,10 +2,12 @@
 // working after the user's dashboard session has ended. One cache per login and repo is shared by all slots and helpers.
 import { AppError, call, GITHUB_API } from "../github/app.ts";
 import { installationToken } from "../github/install-token.ts";
-import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import type { Db } from "../db/index.ts";
-import { loadPermissions, permKey, PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../data/access/index.ts";
+import { loadLowered, loadPermissions, permKey, PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../data/access/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
+import { GITHUB_WRITE_WORDS, levelOfGithub } from "../permissions/github-words.ts";
+import { answerOf, atLeast, loweredBelow, REPO_PERMISSIONS, type RepoPermission } from "../permissions/model.ts";
+import type { LevelSource } from "../permissions/source.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 import { t } from "../i18n/index.ts";
 import { ghNameOf } from "../owners.ts";
@@ -57,7 +59,7 @@ async function lookup(db: Db, login: string, repo: string, deps: PermissionDeps)
   try {
     const r = await call(deps.apiBase ?? GITHUB_API, `/repos/${encodeURIComponent(row.owner)}/${encodeURIComponent(ghNameOf(repo))}/collaborators/${encodeURIComponent(login)}/permission`, token) as { permission?: unknown; role_name?: unknown };
     const role = typeof r.role_name === "string" ? r.role_name : "";
-    const permission = WRITE_PERMISSIONS.has(role) ? role : typeof r.permission === "string" ? r.permission : "none";
+    const permission = (GITHUB_WRITE_WORDS as readonly string[]).includes(role) ? role : typeof r.permission === "string" ? r.permission : "none";
     await savePermissions(db, [{ login, repo, permission, checkedAt: new Date().toISOString() }]);
     return { kind: "ok", permission };
   } catch (e) {
@@ -80,24 +82,48 @@ export function unreadWhy(login: string, repo: string): string {
   return t("the GitHub App cannot read {login}'s permission on {repo} and no check of it is under {minutes} minutes old; sign in to the dashboard to read it", { login, repo, minutes: PERM_READ_TTL / 60_000 });
 }
 
+/** GitHub as the source of levels: the cached rows of repo_permissions, and a live read through the GitHub App. */
+export const githubLevels = (permission: PermissionFn = (d, l, r) => appPermission(d, l, r)): LevelSource => ({
+  cached: loadPermissions,
+  live: async (db, login, repo) => {
+    const app = await permission(db, login, repo).catch((e: Error): AppPermission => ({ kind: "error", why: e.message }));
+    return app.kind === "ok" ? { kind: "level", level: levelOfGithub(app.permission) } : app.kind === "error" ? { kind: "unknown", why: app.why } : { kind: "unread", why: unreadWhy(login, repo) };
+  },
+});
+
 /**
- * Write access for a command from a surface with no dashboard session to read it with (Discord, an agent): a cached check younger than
- * PERM_WRITE_TTL decides; else the GitHub App is asked, which refreshes the cached row. When the app cannot ask for the repo, a cached
- * check within PERM_READ_TTL decides, and with none it is unread, not a no. When GitHub fails, the answer is unknown, never a no.
+ * Whether a login holds a repo permission now, for a surface with no dashboard session to read its level with: an operator's lowering
+ * decides first, then a cached level younger than PERM_WRITE_TTL, else the source is asked, which refreshes the cache. When nothing
+ * can ask it, a cached level within PERM_READ_TTL decides, and with none it is unread, not a no. When it fails, the answer is
+ * unknown, never a no.
  */
-export async function freshWrite(db: Db, login: string, repo: string, permission: PermissionFn = (d, l, r) => appPermission(d, l, r)): Promise<WriteCheck> {
-  const cached = async (maxAgeMs: number): Promise<WriteCheck | null> => {
-    const row = (await loadPermissions(db, [{ login, repo }])).get(permKey(login, repo));
-    if (!row || Date.now() - Date.parse(row.checkedAt) >= maxAgeMs) return null;
-    return { kind: WRITE_PERMISSIONS.has(row.permission) ? "yes" : "no" };
+export async function freshPermission(source: LevelSource, db: Db, login: string, repo: string, p: RepoPermission): Promise<WriteCheck> {
+  const known = async () => (await source.cached(db, [{ login, repo }])).get(permKey(login, repo));
+  const within = (l: Awaited<ReturnType<typeof known>>, ms: number): WriteCheck | null => {
+    const a = answerOf(l, p, { yesMs: ms, noMs: ms, now: Date.now() });
+    return a === "unknown" ? null : { kind: a };
   };
-  const recent = await cached(PERM_WRITE_TTL);
+  const had = await known();
+  const recent = within(had, PERM_WRITE_TTL);
   if (recent) return recent;
-  const app = await permission(db, login, repo).catch((e: Error): AppPermission => ({ kind: "error", why: e.message }));
-  if (app.kind === "ok") return { kind: WRITE_PERMISSIONS.has(app.permission) ? "yes" : "no" };
-  if (app.kind === "error") return { kind: "unknown", why: app.why };
+  const now = await source.live(db, login, repo);
+  if (now.kind === "level") return { kind: atLeast(now.level, REPO_PERMISSIONS[p]) ? "yes" : "no" };
+  if (now.kind === "unknown") return now;
   // Nothing can tell: a dashboard sign-in reads it again.
-  return await cached(PERM_READ_TTL) ?? { kind: "unread", why: unreadWhy(login, repo) };
+  return within(await known(), PERM_READ_TTL) ?? now;
+}
+
+/** Write access for a command (Discord, an agent) from GitHub: `act` on the repo, as freshPermission answers it. */
+export const freshWrite = (db: Db, login: string, repo: string, permission?: PermissionFn): Promise<WriteCheck> => freshPermission(githubLevels(permission), db, login, repo, "act");
+
+/**
+ * Whether GitHub grants write on the repo now, through the GitHub App, and no operator lowered the login there: for a check that
+ * takes no cached yes. The lowering is read beside GitHub's answer.
+ */
+export async function appWrite(db: Db, login: string, repo: string, permission: PermissionFn = (d, l, r) => appPermission(d, l, r)): Promise<{ kind: "yes" | "no" | "unavailable" } | { kind: "error"; why: string }> {
+  const [app, lowered] = await Promise.all([permission(db, login, repo).catch((e: Error): AppPermission => ({ kind: "error", why: e.message })), loadLowered(db, [{ login, repo }])]);
+  if (loweredBelow(lowered.get(permKey(login, repo)), "act")) return { kind: "no" };
+  return app.kind === "ok" ? { kind: levelOfGithub(app.permission) === "write" ? "yes" : "no" } : app;
 }
 
 /** `canWrite` and `writeError` of a command actor from `freshWrite`, one check per repo. */

@@ -9,7 +9,8 @@ import { listQuietPrs, loadQuiet } from "../../data/security/index.ts";
 import type { Db } from "../../db/index.ts";
 import { knownNames, loadVisibilityInputs } from "../../data/views/visibility.ts";
 import type { VisibilityInputs } from "../../data/views/types.ts";
-import { HOLD_MAX, isWrite, loadPermissionsForRepos } from "../../data/access/index.ts";
+import { HOLD_MAX, loadPermissionsForRepos } from "../../data/access/index.ts";
+import { answerOf } from "../../permissions/model.ts";
 
 export { excludeHiddenExpr } from "../../data/views/visibility.ts";
 
@@ -112,7 +113,7 @@ export async function scanRepos(db: Db, req: Pick<Req, "user">, visible: readonl
   if (!req.user.auto) return [...visible];
   const perms = await loadPermissionsForRepos(db, req.user.login, [...visible]);
   const now = Date.now();
-  return visible.filter((r) => { const p = perms.get(r); return !!p && isWrite(p.permission) && now - Date.parse(p.checkedAt) < HOLD_MAX; });
+  return visible.filter((r) => answerOf(perms.get(r), "internals", { yesMs: HOLD_MAX, noMs: HOLD_MAX, now }) === "yes");
 }
 
 /**
