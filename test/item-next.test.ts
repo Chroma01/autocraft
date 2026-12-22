@@ -88,7 +88,7 @@ describe("next() on a pull request", () => {
     const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
     const facts = (outside: PrFacts["review"]["outside"]) => pr({ row: approved(), review: { ...covered, outside } });
     const at = (outside: PrFacts["review"]["outside"]) => decide(facts(outside));
-    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot[bot]", access: "app" as const, url: null, at: NOW }));
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", access: "app" as const, url: null, at: NOW }));
     assert.equal(at({ read: true, fresh: [], capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
 
     // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up for them alone, before any merge step.

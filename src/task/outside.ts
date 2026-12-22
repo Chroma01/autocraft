@@ -28,11 +28,11 @@ import { ghRepo } from "../owners.ts";
 import { ownLoginTest } from "../github/identity.ts";
 import { emit } from "../item/events.ts";
 import { infraLayerOf } from "../effects/infra.ts";
-import { insertListedOutside, loadListedOutside, maxOutsideN, saveOutsideRead, type OutsideRead } from "../data/task/index.ts";
+import { insertListedOutside, loadListedOutside, maxOutsideN, saveOutsideRead, unlistOutside, type OutsideRead } from "../data/task/index.ts";
 import { REVIEW_LENSES } from "../prompts/tasks.ts";
 import { findingClassOf } from "./review/blocking-ask.ts";
 import { OUTSIDE_QUERY, openFindings, type LivePr } from "./review/discussion.ts";
-import { countedParts, outsideAccess, stillCounted } from "./review/outside-access.ts";
+import { countedParts, leftOut, outsideAccess, stillCounted } from "./review/outside-access.ts";
 import { OUTSIDE_OUTCOMES, outsideTitle, severityOf, type OutsideOutcome, type OutsidePart, type InfraLayer, type OutsideRef, type SessionReport, type Task } from "./contract.ts";
 import type { InputDeps } from "./session.ts";
 
@@ -154,26 +154,30 @@ export const OUTSIDE_BODY_CHARS = 4000;
 
 /**
  * Whether an outside finding (GitHub id `id`, newest comment at `at`) is settled on the item: an outside part of it is being made
- * (planned), or was given its outcome since that comment. A part dropped because its author was not confirmed settles nothing.
+ * (planned), or was given its outcome since that comment. A planned part dropped as unconfirmed settles nothing.
  */
 export const settledBy = (parts: readonly Part[]) => (id: string, at: string): boolean =>
-  parts.some((p) => p.outside?.id === id && !p.outside.unconfirmed && (p.state === "planned" || p.outside.at >= at));
+  parts.some((p) => p.outside?.id === id && !(leftOut(p) && p.outside.unconfirmed === "again") && (p.state === "planned" || p.outside.at >= at));
 
 /**
  * The outside findings fix task `task` lists. A task lists once: its first run reads them live, keeps those not settled on the item,
  * numbers them after every part and outside finding the item has had, and records them (none at all is recorded too); the numbers
  * go to the item first (ItemEvent `outside-listed`), so no part added while the task runs takes one, and a retry after a failed
  * record numbers past them. Every later run of the task, a try or a continuation of its session, lists what was recorded, so no run
- * adds a finding its session never saw; one whose author no longer counts is left out (stillCounted). The first run's read is also the PR's outside reading at the task's head (saveOutsideRead),
+ * adds a finding its session never saw; one whose author no longer counts is left out for good (stillCounted), and `revoked` says that the task's session may have been given it. The first run's read is also the PR's outside reading at the task's head (saveOutsideRead),
  * stored only while GitHub gives that head. Nothing here throws but the read of an earlier listing: a step that fails lists none and
  * gives `failed`, the infra failure it was. A failed read is recorded as an empty listing for a task with parts of its own, so its
  * later runs list none too; a task for outside findings alone (TaskTrigger.outsideOnly) records nothing, and its retry reads again.
  */
-export async function listOutside(db: Db, task: Task, inputs: Pick<InputDeps, "item" | "parts">, at: string): Promise<{ parts: OutsidePart[]; failed?: { layer: InfraLayer; error: string } }> {
+export async function listOutside(db: Db, task: Task, inputs: Pick<InputDeps, "item" | "parts">, at: string, begun = false): Promise<{ parts: OutsidePart[]; revoked?: true; failed?: { layer: InfraLayer; error: string } }> {
   const listed = await loadListedOutside(db, task.id);
-  if (listed) return { parts: await stillCounted(db, task.item.repo, listed) };
   const head = task.headAtStart;
   const where = `${task.item.repo}#${task.item.number}`;
+  if (listed) {
+    const { parts, left, revoked } = await stillCounted(db, task.item.repo, listed, begun);
+    if (left.length) await unlistOutside(db, task.id, task.item, left);
+    return { parts, ...(revoked && { revoked: true as const }) };
+  }
   const failed = (what: string, e: unknown, layer: InfraLayer): { parts: OutsidePart[]; failed: { layer: InfraLayer; error: string } } => {
     const error = `outside findings of ${where} ${what}: ${e instanceof Error ? e.message : String(e)}`;
     console.error(`core: ${error} (task ${task.id}; it lists none)`);

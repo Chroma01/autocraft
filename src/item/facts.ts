@@ -10,7 +10,7 @@ import {
   AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
-import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_KEY, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import { isSourceSizeRefusal } from "../build/source-limit.ts";
 import { parsePackagesMissing } from "../build/pods.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
@@ -762,7 +762,7 @@ export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">,
   const fresh = r ? freshOutside(r, row.parts) : [];
   const left = outsideLeft({ fresh, tasks, approvedAt: approved.at, head, fixesOff: o.fixesOff, pushDenied: o.pushDenied });
   const newer = newerActivity(read, o.own, head, effects, o.now);
-  const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head);
+  const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head && e.effect.key?.startsWith(OUTSIDE_READ_KEY) === true);
   const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
   return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), ...(newer !== undefined && { newer }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }

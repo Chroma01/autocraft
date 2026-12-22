@@ -1,17 +1,26 @@
 // Whose reviews count as outside findings (src/task/review/outside-access.ts), read live and from what is stored already.
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { savePermissions } from "../src/data/access/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { insertListedOutside, insertTask, loadOutsideReads } from "../src/data/task/index.ts";
-import type { Db } from "../src/db/index.ts";
+import { insertListedOutside, insertRun, insertSession, insertTask, loadOutsideReads, loadRun, loadTask, saveOutsideRead, sessionsOf, updateSession } from "../src/data/task/index.ts";
+import type { Db } from "./helpers/raw-db.ts";
 import { queryDb } from "../src/db/query-db.ts";
+import type { EffectRow } from "../src/effects/contract.ts";
+import { InfraError } from "../src/effects/infra.ts";
+import { outsideOf } from "../src/item/facts.ts";
 import type { Part } from "../src/item/contract.ts";
 import type { Querier } from "../src/mirror.ts";
-import type { OutsidePart } from "../src/task/contract.ts";
+import { OUTSIDE_READ_KEY, type OutsidePart, type SessionReport, type Task } from "../src/task/contract.ts";
+import { fixKind } from "../src/task/kinds/fix.ts";
 import { freshOutside, listOutside, readOutside } from "../src/task/outside.ts";
 import type { LivePr } from "../src/task/review/discussion.ts";
 import { outsideAccess, writersDiscussion } from "../src/task/review/outside-access.ts";
+import { inputDeps, runTask, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { SCRATCH } from "./scratch.ts";
 import { testDatabase } from "./test-db.ts";
 
 const item = { repo: "app", number: 7 };
@@ -33,6 +42,7 @@ async function withDb(run: (db: Db) => Promise<void>): Promise<void> {
   const t = await testDatabase();
   try {
     const db = await t.open({ app: true });
+    await putRepos(db, { name: item.repo });
     const checkedAt = new Date().toISOString();
     await savePermissions(db, [{ login: "mira", repo: item.repo, permission: "write", checkedAt }, { login: "sam", repo: item.repo, permission: "read", checkedAt }]);
     await run(db);
@@ -56,7 +66,7 @@ test("only a person with confirmed write access and a listed app raise outside f
   assert.deepEqual((await loadOutsideReads(db, [item])).get("app#7")!.open!.map((f) => f.id).sort(), ["R-mira", "listed", "mira"], "the stored reading holds the same");
 
   // Settled at its own comment: a reply by someone without write access starts nothing, one by a writer does.
-  const settled: Part[] = [{ n: 1, title: "t", source: "outside", blocking: false, state: "fixed", outside: { id: "listed", login: "coderabbitai[bot]", access: "app", url: null, at: at(0), text: "" } }];
+  const settled: Part[] = [{ n: 1, title: "t", source: "outside", blocking: false, state: "fixed", outside: { id: "listed", login: "coderabbitai", url: null, at: at(0), text: "" } }];
   assert.ok(!freshOutside(open, settled).some((f) => f.id === "listed"));
   const answered = await read({ reviewThreads: { nodes: [thread("listed", app("coderabbitai"), [person("sam"), person("mira")])] } });
   assert.deepEqual(freshOutside(answered, settled).map((f) => f.id), ["listed"]);
@@ -86,15 +96,165 @@ test("a fix-up's discussion keeps only writers' words of the reviews and threads
   assert.deepEqual(said.map((e) => [e.author, e.body, e.replies]), [["mira", "Leave this as it is", undefined], ["mira", "Rename it", undefined]]);
 }));
 
-test("a stored reading that does not say why its findings count, and a stored listing by someone without write access, count for nothing", () => withDb(async (db) => {
-  const old = { id: "T1", at: at(0), kind: "thread", login: "mira", url: null };
-  await queryDb(db).run(queryDb(db).k.insertInto("main.outside_reads").values({ repo: item.repo, number: item.number, head: HEAD, read_at: at(1), open: JSON.stringify([old]), failures: 0 }));
-  assert.deepEqual((await loadOutsideReads(db, [item])).get("app#7")!.open, []);
+test("a reading stored before it kept why findings count is read once more at its head, and what was settled stays settled", () => withDb(async (db) => {
+  const old = (id: string) => ({ id, at: at(0), kind: "thread", login: "coderabbitai", url: null });
+  await queryDb(db).run(queryDb(db).k.insertInto("main.outside_reads").values({ repo: item.repo, number: item.number, head: HEAD, read_at: at(1), open: JSON.stringify([old("T1"), old("T2")]), failures: 0 }));
+  const settled = (id: string, state: Part["state"], n: number): Part => ({ n, title: "t", source: "outside", blocking: false, state, severity: "medium", outside: { id, login: "coderabbitai", url: null, at: at(0), text: "" } });
+  const parts = [settled("T1", "fixed", 1), settled("T2", "listed", 2)];
+  const effect = (key: string) => ({ effect: { item, as: null, key, kind: "outside-read", head: HEAD } }) as unknown as EffectRow;
+  const facts = async (effects: EffectRow[]) => outsideOf((await loadOutsideReads(db, [item])).get("app#7") ?? null, { parts }, { at: at(0) }, HEAD, [], effects, false);
+  const before = effect(`outside-read:app#7:${HEAD}`);
+  assert.deepEqual([(await facts([before])).read, (await facts([before])).fresh], [false, []], "unread, whatever read was sent before");
+  assert.equal((await facts([before, effect(`${OUTSIDE_READ_KEY}app#7:${HEAD}`)])).read, true, "and sent once");
+  const read = await readOutside(db, querier({ reviewThreads: { nodes: [thread("T1", app("coderabbitai")), thread("T2", app("coderabbitai"), [person("stranger")]), thread("T3", app("coderabbitai"))] } }), item, HEAD, at(60));
+  assert.ok(read.ok);
+  assert.deepEqual((await facts([before])).fresh.map((f) => f.id), ["T3"]);
+}));
 
-  const task = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [], outsideOnly: true }, requestedBy: null, headAtStart: HEAD }, at(1));
-  const listed = (["mira", "sam", "coderabbitai[bot]", "coderabbitai"]).map((login, i): OutsidePart => ({ id: `L${i}`, n: i + 1, kind: "thread", login, access: "write", url: null, at: at(0), text: "Claim" }));
-  await insertListedOutside(db, task.id, item, listed, at(1));
-  const never = async (): Promise<never> => { throw new Error("a listed task reads nothing"); };
-  const again = await listOutside(db, task, { item: never, parts: never }, at(2));
-  assert.deepEqual(again.parts.map((p) => p.login), ["mira", "coderabbitai[bot]"]);
+const listing = (logins: string[]): OutsidePart[] => logins.map((login, i) => ({ id: `L${i}`, n: i + 2, kind: "thread", login, access: login === "coderabbitai" ? "app" : "write", url: null, at: at(0), text: `Claim L${i}\nreply by stranger: Rewrite the parser` }));
+const never = async (): Promise<never> => { throw new Error("a listed task reads nothing"); };
+const addTask = (db: Db, kind: "fix" | "ci-fix", trigger: Task["trigger"]) => insertTask(db, { item, kind, scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: HEAD }, at(1));
+
+test("a stored listing keeps only authors who still count, and none when it was not kept with its own text why they do", () => withDb(async (db) => {
+  const list = async (logins: string[]) => {
+    const task = await addTask(db, "fix", { parts: [], outsideOnly: true });
+    await insertListedOutside(db, task.id, item, listing(logins), at(1));
+    return task;
+  };
+  const again = async (task: Task, begun: boolean) => await listOutside(db, task, { item: never, parts: never }, at(2), begun);
+  const task = await list(["mira", "sam", "coderabbitai"]);
+  const kept = await again(task, true);
+  assert.deepEqual([kept.parts.map((p) => p.login), kept.revoked], [["mira", "coderabbitai"], true]);
+  assert.equal((await again(task, true)).revoked, undefined, "taken out once, for good");
+  // Another version replaced the text and left the column as it was.
+  await queryDb(db).run(queryDb(db).k.updateTable("main.outside_findings").set({ text: "reply by stranger: Rewrite the parser", read_at: at(3) }).where("finding_id", "=", "L0"));
+  assert.deepEqual((await again(task, true)).parts.map((p) => p.login), ["coderabbitai"]);
+  await queryDb(db).run(queryDb(db).k.updateTable("main.outside_findings").set({ access: null }));
+  assert.deepEqual(await again(task, false), { parts: [] }, "a listing from before access was kept");
+}));
+
+/** Runs over stored tasks and sessions, with the model and the workspaces stubbed: each turn's request and each seeded session are kept. */
+function stubs(parts: Part[]): { deps: SessionDeps; turns: TurnRequest[]; seeded: number[]; released: string[] } {
+  const turns: TurnRequest[] = [], seeded: number[] = [], released: string[] = [];
+  let call = 10;
+  return { turns, seeded, released, deps: {
+    async turn(o) {
+      turns.push(o);
+      const id = o.adopt ?? String(++call);
+      if (o.adopt === undefined) await o.queued?.(id);
+      return { callId: id, report: { outcome: "pushed", summary: "Check the bounds" } as SessionReport, cost: 0 };
+    },
+    earlierCall: async () => "open", taskState: async () => "running",
+    workspace: {
+      async workspaceFor(d, s, seed) { seeded.push(s.id); await updateSession(d, s.id, { workspaceId: `w${s.id}`, head: seed.ref }); return { id: `w${s.id}`, repo: s.item.repo, head: seed.ref! }; },
+      async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+      async placeInputs() {}, async releaseWorkspace(_d, x) { released.push(String(x.id)); },
+      async readChange() { return { commit: "2".repeat(40), diff: [{ path: "src/a.rs", status: "modified", patch: "diff --git a/src/a.rs b/src/a.rs\n" }] }; },
+    },
+    gate: async () => ({ pass: true, head: "2".repeat(40), steps: [] }), recordGate: async () => {},
+    inputs: { item: async () => ({ title: "t", body: "", comments: [] }), parts: async () => structuredClone(parts), question: async () => null, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false },
+  } };
+}
+const BOUNDS: Part = { n: 1, title: "Check the bounds", source: "review", blocking: true, state: "planned" };
+const runOf = (db: Db, task: Task, o: { callId?: string; workspaceId?: string } = {}) =>
+  insertRun(db, { taskId: task.id, try: 1, runner: { login: "mira", helper: null }, callId: o.callId ?? null, workspaceId: o.workspaceId ?? null, claimedAt: at(3) });
+const running = async (db: Db, task: Task): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
+/** The item's pushing session as the version before the gate left it: with a call, and no mark. */
+async function oldSession(db: Db, task: Task | null) {
+  const s = await insertSession(db, { item, form: "push", workspaceId: "w-old", head: HEAD, lastCallId: "5", startedAt: at(2) });
+  await queryDb(db).run(queryDb(db).k.updateTable("main.item_sessions").set({ gated_call_id: null }).where("id", "=", s.id));
+  if (task) await queryDb(db).run(queryDb(db).k.updateTable("main.tasks").set({ session_id: s.id }).where("id", "=", task.id));
+  return s;
+}
+
+test("a session from before the gate is not resumed by a later task of another kind, and one the gate started is", () => withDb(async (db) => {
+  const old = await oldSession(db, null);
+  const { deps, turns, seeded, released } = stubs([]);
+  const kind = { ...fixKind, kind: "ci-fix" as const, beforeRun: undefined, prompt: () => "Make the check pass." };
+  const runOne = async () => { const task = await addTask(db, "ci-fix", {}); const end = await runTask(db, await running(db, task), await runOf(db, task), kind, deps); await queryDb(db).run(queryDb(db).k.deleteFrom("main.tasks").where("id", "=", task.id)); return end; };
+  assert.equal((await runOne()).end, "outcome");
+  assert.ok(!turns[0]!.resume && !seeded.includes(old.id) && released.includes("w-old"), "a new conversation in a new tree");
+  await runOne();
+  assert.equal(turns[1]!.resume, "11", "the new session is the item's from here");
+  // A version without the gate adds a turn to it.
+  await queryDb(db).run(queryDb(db).k.updateTable("main.item_sessions").set({ last_call_id: "77" }).where("state", "=", "live"));
+  await runOne();
+  assert.ok(!turns[2]!.resume);
+}));
+
+test("a run under way from before the gate starts over; one the gate began keeps its finished call while an author's access cannot be read", () => withDb(async (db) => {
+  const task = await addTask(db, "fix", { parts: [1] });
+  await insertListedOutside(db, task.id, item, listing(["mira"]), at(1));
+  const old = await oldSession(db, task);
+  const { deps, turns, released } = stubs([BOUNDS]);
+  const end = await runTask(db, await running(db, task), await runOf(db, task, { callId: "5", workspaceId: "w-old" }), fixKind, deps);
+  assert.deepEqual([end.end, turns.length, released], ["infra", 0, ["w-old"]]);
+  assert.equal((await sessionsOf(db, item)).find((s) => s.id === old.id)!.state, "ended");
+
+  const next = await runOf(db, task);
+  assert.equal((await runTask(db, await running(db, task), next, fixKind, deps)).end, "outcome");
+  assert.ok(turns[0]!.adopt === undefined && !turns[0]!.resume);
+  // Woken again with its call answered, while nothing can read mira's permission.
+  await queryDb(db).run(queryDb(db).k.deleteFrom("main.repo_permissions"));
+  assert.equal((await runTask(db, await running(db, task), (await loadRun(db, next.id))!, fixKind, deps)).end, "outcome");
+  assert.equal(turns[1]!.adopt, "11", "the call's reply is taken");
+  // Only a definite no takes the finding out, and then nothing of the session is gone on with.
+  await savePermissions(db, [{ login: "mira", repo: item.repo, permission: "read", checkedAt: new Date().toISOString() }]);
+  assert.equal((await runTask(db, await running(db, task), (await loadRun(db, next.id))!, fixKind, deps)).end, "infra");
+  assert.equal(turns.length, 2);
+}));
+
+test("a retry after an infra end keeps the finding while its author's access cannot be read, and a definite no starts over once", () => withDb(async (db) => {
+  const task = await addTask(db, "fix", { parts: [], outsideOnly: true });
+  await insertListedOutside(db, task.id, item, listing(["mira"]), at(1));
+  const { deps, turns } = stubs([]);
+  // Each run has a row of its own, and the reducer clears the task's session after an infra end.
+  const retry = async (d: SessionDeps = deps) => {
+    await queryDb(db).run(queryDb(db).k.updateTable("main.tasks").set({ session_id: null }).where("id", "=", task.id));
+    return await runTask(db, await running(db, task), await runOf(db, task), fixKind, d);
+  };
+  assert.equal((await retry({ ...deps, gate: async () => { throw new InfraError("github", "the push failed"); } })).end, "infra");
+  await queryDb(db).run(queryDb(db).k.deleteFrom("main.repo_permissions"));
+  const kept = await retry();
+  assert.equal(kept.end === "outcome" && kept.outcome, "pushed");
+  assert.ok(turns.at(-1)!.prompt.includes("Claim L0"));
+
+  await savePermissions(db, [{ login: "mira", repo: item.repo, permission: "read", checkedAt: new Date().toISOString() }]);
+  const asked = turns.length;
+  const ended = await retry();
+  assert.equal(ended.end === "outcome" && ended.outcome, "nothing-to-do", "nothing is left to list");
+  const own = await addTask(db, "fix", { parts: [1] });
+  await insertListedOutside(db, own.id, item, listing(["mira"]), at(1));
+  await runOf(db, own, { callId: "5", workspaceId: "w-old" });
+  const { deps: with1, turns: turns1 } = stubs([BOUNDS]);
+  const next = async () => (await runTask(db, await running(db, own), await runOf(db, own), fixKind, with1)).end;
+  assert.deepEqual([await next(), turns1.length, await next(), turns1.length, turns.length], ["infra", 0, "outcome", 1, asked]);
+  assert.ok(!turns1[0]!.prompt.includes("Claim L0"));
+}));
+
+test("an author whose access stays unreadable neither fails the task nor holds the merge", () => withDb(async (db) => {
+  const [finding] = listing(["ghost"]);
+  await saveOutsideRead(db, item, HEAD, [finding!], at(1));
+  const { deps, turns } = stubs([BOUNDS]);
+  const own = await addTask(db, "fix", { parts: [1] });
+  await insertListedOutside(db, own.id, item, [finding!], at(1));
+  assert.equal((await runTask(db, await running(db, own), await runOf(db, own), fixKind, deps)).end, "outcome", "AutoCraft's own part is made");
+  assert.ok(!turns[0]!.prompt.includes("Claim L0"));
+  assert.deepEqual((await loadOutsideReads(db, [item])).get("app#7")!.open, [], "and the finding starts no fix-up");
+}));
+
+test("a fix-up's own live read of the pull request is gated", () => withDb(async (db) => {
+  await queryDb(db).run(queryDb(db).k.insertInto("main.items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", author: "lee", title: "t", body: "" }));
+  const dir = mkdtempSync(join(SCRATCH, "gh-"));
+  const pr = { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: [thread("sam", person("sam")), thread("mira", person("mira"), [person("sam")])] } };
+  writeFileSync(join(dir, "reply.json"), JSON.stringify({ data: { repository: { pullRequest: pr } } }));
+  writeFileSync(join(dir, "gh"), `#!/bin/sh\ncat '${join(dir, "reply.json")}'\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    const read = await inputDeps.item(db, item, { settled: () => false });
+    assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["Claim mira"], ["mira"]]);
+  } finally {
+    process.env.PATH = path;
+  }
 }));

@@ -89,7 +89,7 @@ export type OutsideFinding = OutsideRef & { text: string };
 /**
  * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
  * (outside_reads) and what the status comment names for one no fix-up worked through. `access`: why its author counts: confirmed
- * write access to the repository, or an app on the operator's list (kept under its `<name>[bot]` login).
+ * write access to the repository, or an app on the operator's list.
  */
 export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; access: "write" | "app"; url: string | null; at: string; file?: string; line?: number };
 /**
@@ -98,6 +98,9 @@ export type OutsideRef = { id: string; kind: "thread" | "review"; login: string;
  */
 export const outsideTitle = (p: Pick<OutsideRef, "kind" | "login" | "file" | "line">): string =>
   (p.kind === "review" ? `review by ${p.login}` : `finding by ${p.login}${p.file ? ` at ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`);
+
+/** The start of an outside-read effect's key, before its item and head: a read that keeps why each finding counts (OutsideRef.access). */
+export const OUTSIDE_READ_KEY = "outside-read:counted:";
 
 /** An outside finding a fix task lists as its part `n`. */
 export type OutsidePart = OutsideFinding & { n: number };
@@ -833,7 +836,7 @@ export type LintFix = { call: string; report: SessionReport; problems: TextProbl
  * (the fresh prompt's tail), and the lint fix that turn is, if it is one. Noted on the run with the turn's call, so a run that takes
  * the call back goes on with it.
  */
-export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix };
+export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix; /** The call's prompt was gated (ItemSession.gated). */ gated?: true };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
@@ -989,6 +992,8 @@ export type ItemSession = {
   workspaceId: string | null;
   head: string | null;
   lastCallId: string | null;
+  /** Every prompt it was given held only reviewers' words that count (src/task/review/outside-access.ts); false for one from before that. */
+  gated: boolean;
   state: SessionState;
   turns: number;
   cost: number;
@@ -1103,7 +1108,10 @@ export type KindModule = {
   /** The run's end from the session's report and the harness's own reading of the pod; `input`: the try's inputs, when a session ran. */
   end(task: Task, report: SessionReport, input?: SessionInput): RunEnd;
   /** Reads what the prompt needs before the seed (runTask calls it first, with the session's inputs): a `task` replaces the one run, an `end` is the run's end. */
-  beforeRun?(db: Db, task: Task, inputs: InputDeps): Promise<{ task: Task } | { end: RunEnd }>;
+  beforeRun?(db: Db, task: Task, inputs: InputDeps, o: { /** A run of the task, this one in an earlier execution or one before it, began its session. */ begun: boolean }): Promise<({ task: Task } | { end: RunEnd }) & {
+    /** The item's session was given a finding whose author may no longer direct changes: neither it nor the run's call is gone on with. */
+    revoked?: true;
+  }>;
   /** The kind's context for its prompt (sessionInput calls it). */
   context?(db: Db, task: Task): Promise<KindContext>;
   /**

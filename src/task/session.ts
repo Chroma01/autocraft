@@ -247,13 +247,13 @@ const ageMs = (s: ItemSession, at: string): number => Date.parse(at) - Date.pars
 
 /**
  * The item's session for a task of `form`. Pushing: the live one, unless `fresh` (a later try starts a fresh session, design
- * 3.5) or it is past SESSION_TURNS_MAX or SESSION_AGE_MS, which are ended first. Read-only: always a new one, so a review never
+ * 3.5), one of its prompts was not gated (ItemSession.gated), or it is past SESSION_TURNS_MAX or SESSION_AGE_MS, which are ended first. Read-only: always a new one, so a review never
  * shares a tree or a harness session with another task.
  */
 export async function sessionFor(db: Db, item: ItemKey, form: SessionForm, at: string, o: { fresh?: boolean; workspace?: WorkspaceDeps } = {}): Promise<ItemSession> {
   if (form === "push") {
     const live = await liveSession(db, item, "push");
-    if (live && !o.fresh && live.turns <= SESSION_TURNS_MAX && ageMs(live, at) <= SESSION_AGE_MS) return live;
+    if (live && live.gated && !o.fresh && live.turns <= SESSION_TURNS_MAX && ageMs(live, at) <= SESSION_AGE_MS) return live;
     if (live) await endSession(db, live, at, o.workspace);
   }
   return await insertSession(db, { item, form, workspaceId: null, head: null, lastCallId: null, startedAt: at });
@@ -554,8 +554,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     // A restricted review gets no private reference documentation either: its author controls the machine that holds the lease.
     task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]));
-  // A fix-up and its check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
-  const item = task.kind === "fix" || task.scope === "fix-check" ? { ...read, comments: await writersDiscussion(db, task.item.repo, read.comments) } : read;
+  // A session that changes code and a fix-up's check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
+  const item = gatedTask(task) ? { ...read, comments: await writersDiscussion(db, task.item.repo, read.comments) } : read;
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
@@ -1031,14 +1031,29 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   try {
     if (kind.beforeRun) {
-      const p = await kind.beforeRun(db, task, d);
+      const began = (r: TaskRun): boolean => r.callId !== null || r.workspaceId !== null || r.requestedWorkspaceId != null;
+      const begun = began(run) || (await runsOf(db, task.id)).some(began);
+      const p = await kind.beforeRun(db, task, d, { begun });
+      if (p.revoked) {
+        const live = await liveSession(db, task.item, "push");
+        if (live) await endSession(db, live, now(), w);
+      }
+      // A run that ends here goes on with nothing: a fix's call an earlier execution left open is taken back.
+      if ((p.revoked || "end" in p) && run.callId !== null && task.kind === "fix") await withdrawRunCalls(db, run.callId, null, "its run ended before a session went on with it");
       if ("end" in p) return p.end;
+      if (p.revoked && begun) return startsOver("the author of a finding its session was given may no longer direct changes");
       task = p.task;
     }
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
     // One statement reads what the run goes on with from where its job left it, and the item's and repo's rows its inputs read.
     await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
     const cut = await cutOff(db, task, run, deps, w, rows);
+    if (cut?.ungated) {
+      session = cut.session;
+      await withdrawRunCalls(db, run.callId, cut.record, "its prompt is from before reviewers' words were gated");
+      await endSession(db, session, now(), w);
+      return (ended = startsOver("its session is from before reviewers' words were gated"));
+    }
     // The tree is the one the workspace was seeded at for this try, whatever the default branch did since: a merge seed keeps
     // the default head the run first merged, so only a pin gone from the branch, a changed CI-named base in a ci-fix, or a run with
     // no pin yet (a continuation after a progress stop) makes another one.
@@ -1283,6 +1298,12 @@ export function runCallIds(callId: string | null, record: PassRecord | null): nu
     .filter((c): c is string => typeof c === "string").map(Number).filter((id) => Number.isSafeInteger(id)))];
 }
 
+/** Whether every prompt of the task's session is gated (src/task/review/outside-access.ts): a session that changes code, and a fix-up's check, which plans changes. */
+const gatedTask = (task: Pick<Task, "pushes" | "scope">): boolean => task.pushes || task.scope === "fix-check";
+
+/** The end of a run whose session is not gone on with: the task's next run starts a new one in a new tree. */
+const startsOver = (why: string): RunEnd => ({ end: "infra", layer: "call", error: `${why}; the task starts over` });
+
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
 async function goesOn(db: Db, taskId: number, runId: number, end: RunEnd | null, rows: RunRows): Promise<boolean> {
   if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size" && end?.end !== "clone-incomplete" && end?.end !== "packages-missing") return false;
@@ -1335,7 +1356,7 @@ async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, 
   if (!stop || stop.end?.end !== "stopped") return null;
   const found = await (async () => {
     if (task.sessionId === null || !w.workspaceAsIs || stop.workspaceId === null) return null;
-    const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
+    const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live" && (s.gated || !gatedTask(task)));
     const ws = session ? await w.workspaceAsIs(db, session, stop.workspaceId) : null;
     const seed = ws ? resumedSeed(task, kind, ws.head) : null;
     return session && ws && seed ? { session, ws, seed } : null;
@@ -1388,9 +1409,10 @@ type First = { adopt: string; askAgain?: true; state?: TurnState } | { ask: stri
  * A run with a passes record (`record`, the plan a kind's passes kept) goes on in the workspace as its tree is whatever its last
  * call did, with no call to take back (`first` null) when it had none open or read: the passes take back their own calls, and
  * the workspace is never reseeded under them; with the workspace lost, their open calls are withdrawn too. Null: a run no
- * executor began, or its session ended.
+ * executor began, or its session ended. `ungated`: the session or its call was given a prompt from before reviewers' words were
+ * gated (gatedTask), so nothing of it is gone on with.
  */
-async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps, rows: RunRows): Promise<{ session: ItemSession; record: PassRecord | null; go: { ws: WorkspaceRef; first: First | null } | null; lost?: LintFix } | null> {
+async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps, rows: RunRows): Promise<{ session: ItemSession; record: PassRecord | null; go: { ws: WorkspaceRef; first: First | null } | null; lost?: LintFix; ungated?: true } | null> {
   if (task.sessionId === null) return null;
   // Each read is the wake's (RunRows.wake), or its own when the wake did not read it.
   const session = (rows.sessions() ?? await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
@@ -1398,6 +1420,7 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   const woken = rows.passRecord();
   const kept = run.workspaceId === null ? null : woken !== undefined ? woken : await loadPassRecord(db, run.id);
   const record = kept?.plan != null ? kept : null;
+  if (gatedTask(task) && (!session.gated || (run.callId !== null && !run.turnState?.gated))) return { session, record, go: null, ungated: true };
   if (run.workspaceId === null || (run.callId === null && !record)) return { session, record, go: null };
   const read = deps.earlierCall || run.callId === null ? undefined : rows.call(Number(run.callId));
   const call = run.callId === null ? null : read !== undefined ? earlierOfCall(read) : await (deps.earlierCall ?? earlierCallOf)(db, run.callId);
@@ -1553,7 +1576,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     fixing = kept.lint ?? null;
   }
   // The state before a turn, noted on the run with the turn's call.
-  const stateNow = (lint: LintFix | null): TurnState => ({ n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, again, ...(lint && { lint }) });
+  const stateNow = (lint: LintFix | null): TurnState => ({ n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, again, gated: true, ...(lint && { lint }) });
   // The task's runs as the run keeps them, or read when it keeps none.
   const taskRuns = async (): Promise<readonly TaskRun[]> => c.deps.rows?.runs() ?? await runsOf(db, task.id);
   // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,

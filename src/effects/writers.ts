@@ -16,7 +16,7 @@ import { isRateLimited, rateLimited } from "../github/unsent.ts";
 import { emit } from "../item/events.ts";
 import { readCovers, readOutside } from "../task/outside.ts";
 import { loadOutsideReads } from "../data/task/index.ts";
-import { uncounted } from "../task/review/outside-access.ts";
+import { leftOut, uncounted } from "../task/review/outside-access.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
@@ -395,7 +395,7 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
   }
   // A part whose author does not count (src/task/review/outside-access.ts) files nothing, also when its filing was queued already.
   const part = e.part === undefined ? undefined : (await loadItemRow(db, e.item))?.parts.find((p) => p.n === e.part);
-  if (part && (uncounted(part) || part.outside?.unconfirmed)) return { skipped: `part ${part.n} is a finding by ${part.outside!.login}, whose write access is not confirmed` };
+  if (part && (uncounted(part) || leftOut(part))) return { skipped: `part ${part.n} is a finding by ${part.outside!.login}, whose write access is not confirmed` };
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
   const compared = comparedIssuesOf(row.result);
@@ -508,7 +508,7 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
 async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promise<unknown> {
   if (e.after !== undefined) {
     const read = (await loadOutsideReads(db, [e.item])).get(itemId(e.item));
-    if (read?.head === e.head && readCovers(read.at, e.after)) return { head: e.head, covered: read.at };
+    if (read?.open && read.head === e.head && readCovers(read.at, e.after)) return { head: e.head, covered: read.at };
   }
   const at = new Date().toISOString();
   const r = await readOutside(db, d.querier(), e.item, e.head, at, isRateLimited);

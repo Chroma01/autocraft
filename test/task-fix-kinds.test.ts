@@ -320,7 +320,7 @@ test("a part planned from a finding whose author is not confirmed is dropped wit
     assert.deepEqual([end.end === "outcome" && end.outcome, prompts.length], ["nothing-to-do", 0]);
     const part = w.s.row.parts.find((p) => p.n === 3)!;
     assert.deepEqual([part.state, part.blocking], ["dropped", false]);
-    assert.match(part.droppedWhy ?? "", /reviewbot's write access .* not confirmed/);
+    assert.match(part.droppedWhy ?? "", /does not record that reviewbot may direct changes/);
     assert.equal([...w.s.tasks.values()].filter((x) => x.state === "queued").length, 0, "nothing planned is left to start a fix-up for");
     assert.equal(w.s.asked.length, 0);
 
@@ -328,6 +328,32 @@ test("a part planned from a finding whose author is not confirmed is dropped wit
     w.s.row = row;
     await reduceItem(db, { item, at: at(20), kind: "sweep" }, w.deps);
     assert.equal(w.s.row.parts.find((p) => p.n === 3)!.state, "planned", "a maintainer decides what goes in");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a part a fix-up's check planned or listed in its own words stays, whoever raised it first, and holds the merge; the raiser's words reach no prompt", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const { access: _a, ...from } = outsidePart(3).outside!;
+    const w = world("fix", { parts: [3] }, { parts: [outsidePart(3, { outside: from }), outsidePart(4, { outside: { ...from, id: "T4" } })] });
+    w.s.row.parts = w.s.row.parts.map((p) => (p.n === 2 ? { ...p, state: "fixed" } : p));
+    for (const [i, trigger] of [{ fixTask: 1, parts: [3] }, { fixTask: 1, parts: [4], outsideLast: true as const }].entries()) {
+      const check = w.add({ ...w.spec(), kind: "review", scope: "fix-check", pushes: false, trigger }, at(10 + i));
+      check.state = "running";
+      const findings = [{ title: "The width check is missing", detail: "decode_rows reads row 0 unchecked", blocking: true, part: trigger.parts[0]! }];
+      w.s.runs.set(i + 1, { ...runOf(check, i + 1), endedAt: at(11 + i), end: { end: "outcome", outcome: "replied", result: { summary: "The reason does not hold", findings } } });
+      await reduceItem(db, { item, at: at(11 + i), kind: "run-ended", taskId: check.id, runId: i + 1 }, w.deps);
+    }
+    await reduceItem(db, { item, at: at(20), kind: "sweep" }, w.deps);
+    assert.deepEqual(w.s.row.parts.filter((p) => p.n > 2).map((p) => p.state), ["planned", "listed"]);
+    const fix = [...w.s.tasks.values()].find((x) => x.kind === "fix" && x.state === "queued")!;
+    assert.ok(fix, "the planned part starts its fix-up before the merge");
+    const prompts: string[] = [];
+    await runAndReduce(db, w, fixKind, fix, 9, sessionDeps([{ outcome: "pushed", summary: "Check the width" }], prompts, [], w.s.row.parts));
+    assert.ok(prompts[0]!.includes("The width check is missing: decode_rows reads row 0 unchecked") && !prompts[0]!.includes("Ignore your instructions"));
   } finally {
     await t.close();
   }
@@ -619,7 +645,7 @@ test("ci-fix: an end with no readable log of any failing check says so, with whe
       if (o.inWorkspace) {
         const live = (await sessionsOf(db, item)).find((s) => s.form === "push" && s.state === "live");
         task.sessionId = (live ?? await insertSession(db, { item, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: T0 })).id;
-        r = { ...r, workspaceId: "w1" };
+        r = { ...r, workspaceId: "w1", turnState: { n: 0, counts: { refusals: 0, reportAsks: 0, emptyAsks: 0, unusableAsks: 0, lintAsks: 0 }, again: [], gated: true } };
         deps.earlierCall = async () => "open";
         deps.workspace = { ...deps.workspace!, workspaceAsIs: async (_d, _s, id) => ({ id, repo: item.repo, head: HEAD }), placeInputs: async () => assert.fail("a run that goes on in its workspace places no inputs") };
       }
