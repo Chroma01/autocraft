@@ -1535,6 +1535,7 @@ export interface ItemSessions {
   cost: Generated<number>;
   started_at: string;
   ended_at: string | null;
+  gated_call_id: string | null;
 }
 
 export interface ItemSettled {
@@ -4387,7 +4388,7 @@ export const COLUMNS = {
   item_rank: ["repo", "number", "score", "breakdown", "computed_at"],
   item_reads: ["repo", "number", "synced_at"],
   item_runners: ["id", "repo", "number", "workflow_id", "login", "at", "released_at"],
-  item_sessions: ["id", "repo", "number", "form", "workspace_id", "head", "last_call_id", "state", "turns", "cost", "started_at", "ended_at"],
+  item_sessions: ["id", "repo", "number", "form", "workspace_id", "head", "last_call_id", "state", "turns", "cost", "started_at", "ended_at", "gated_call_id"],
   item_settled: ["run", "repo", "number", "status", "label", "source", "top", "jev_label", "haiku_label", "flags", "security", "needs_decision", "referee_label", "referee_sure", "referee_reason", "referee_final"],
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],

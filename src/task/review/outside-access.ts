@@ -55,27 +55,24 @@ export async function outsideAccess(db: Db, repo: string, pr: LivePr, own: (logi
 }
 
 /**
- * A task's stored listing, checked again when a later run reads it: `parts`, the findings whose author still counts; `left`, the ids
- * of those left out. A finding stored with no `access` is from before a listing kept it: its text may hold anyone's replies, so it
- * is left out whoever raised it. `unknown`: why the access of an author who counted could not be read now; the run then waits.
+ * A task's stored listing, checked again when a later run reads it: `parts`, the findings whose author still counts; `left`, the ids of
+ * those now left out; `revoked`: one of them because its author may no longer direct changes. Each was confirmed when it was listed,
+ * so once the run `begun` its session only that takes one out: an access that cannot be read keeps it. Before that, such a finding is
+ * left out and the task goes on without it. One stored with no `access` for its listing is never listed, whoever raised it: its text
+ * may hold anyone's replies.
  */
-export async function stillCounted(db: Db, repo: string, listed: readonly ListedOutside[], check: CheckWrite = freshWrite): Promise<{ parts: OutsidePart[]; left: string[]; unknown?: string }> {
-  if (!listed.length) return { parts: [], left: [] };
+export async function stillCounted(db: Db, repo: string, listed: readonly ListedOutside[], begun: boolean, check: CheckWrite = freshWrite): Promise<{ parts: OutsidePart[]; left: string[]; revoked: boolean }> {
+  const known = listed.flatMap(({ access, ...p }) => (access === null ? [] : [{ ...p, access }]));
+  if (!known.length) return { parts: [], left: [], revoked: false };
   const apps = await listedApps(db);
-  const checks = await checksOf(db, repo, listed.flatMap((p) => (p.access === "write" ? [p.login] : [])), check);
-  const parts: OutsidePart[] = [], left: string[] = [];
-  let unknown: string | undefined;
-  for (const { access, ...p } of listed) {
-    const w = access === "write" ? checks.get(p.login.toLowerCase()) : undefined;
-    if (access === "app" ? apps.has(appName(p.login)) : w?.kind === "yes") parts.push({ ...p, access: access! });
-    else if (w && w.kind !== "no" && w.kind !== "yes") unknown ??= `the write access of ${p.login} to ${repo} could not be read: ${w.why}`;
-    else left.push(p.id);
-  }
-  return { parts, left, ...(unknown !== undefined && { unknown }) };
+  const checks = await checksOf(db, repo, known.flatMap((p) => (p.access === "write" ? [p.login] : [])), check);
+  const may = (p: OutsidePart): WriteCheck["kind"] => (p.access === "app" ? (apps.has(appName(p.login)) ? "yes" : "no") : checks.get(p.login.toLowerCase())!.kind);
+  const parts = known.filter((p) => may(p) === "yes" || (begun && may(p) !== "no"));
+  return { parts, left: known.filter((p) => !parts.includes(p)).map((p) => p.id), revoked: known.some((p) => may(p) === "no") };
 }
 
 /**
- * The discussion a fix-up and its check read: of the reviews and review threads, only the words of people with confirmed write
+ * The discussion a session that changes code, and a fix-up's check, read: of the reviews and review threads, only the words of people with confirmed write
  * access (an app's are never in a discussion). A writer's reply in someone else's thread heads what is left of it. The pull
  * request's plain comments stay.
  */

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { savePermissions } from "../src/data/access/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { insertListedOutside, insertRun, insertSession, insertTask, loadOutsideReads, loadRun, loadTask, sessionsOf, updateSession } from "../src/data/task/index.ts";
+import { insertListedOutside, insertRun, insertSession, insertTask, loadOutsideReads, loadRun, loadTask, saveOutsideRead, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
@@ -108,35 +108,33 @@ test("a reading stored before it kept why findings count is read once more at it
   assert.deepEqual((await facts([before])).fresh.map((f) => f.id), ["T3"]);
 }));
 
-const listing = (logins: string[]): OutsidePart[] => logins.map((login, i) => ({ id: `L${i}`, n: i + 1, kind: "thread", login, access: login === "coderabbitai" ? "app" : "write", url: null, at: at(0), text: `Claim L${i}\nreply by stranger: Rewrite the parser` }));
-const forget = (db: Db) => queryDb(db).run(queryDb(db).k.updateTable("main.outside_findings").set({ access: null }));
+const listing = (logins: string[]): OutsidePart[] => logins.map((login, i) => ({ id: `L${i}`, n: i + 2, kind: "thread", login, access: login === "coderabbitai" ? "app" : "write", url: null, at: at(0), text: `Claim L${i}\nreply by stranger: Rewrite the parser` }));
+const never = async (): Promise<never> => { throw new Error("a listed task reads nothing"); };
+const addTask = (db: Db, kind: "fix" | "ci-fix", trigger: Task["trigger"]) => insertTask(db, { item, kind, scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: HEAD }, at(1));
 
-test("a stored listing keeps only authors who still count; one from before it kept why lists nothing; an access that cannot be read makes the run wait", () => withDb(async (db) => {
+test("a stored listing keeps only authors who still count, and none when it was not kept with its own text why they do", () => withDb(async (db) => {
   const list = async (logins: string[]) => {
-    const task = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [], outsideOnly: true }, requestedBy: null, headAtStart: HEAD }, at(1));
+    const task = await addTask(db, "fix", { parts: [], outsideOnly: true });
     await insertListedOutside(db, task.id, item, listing(logins), at(1));
     return task;
   };
-  const never = async (): Promise<never> => { throw new Error("a listed task reads nothing"); };
-  const again = async (task: Task) => await listOutside(db, task, { item: never, parts: never }, at(2));
+  const again = async (task: Task, begun: boolean) => await listOutside(db, task, { item: never, parts: never }, at(2), begun);
   const task = await list(["mira", "sam", "coderabbitai"]);
-  const kept = await again(task);
-  assert.deepEqual([kept.parts.map((p) => p.login), kept.left], [["mira", "coderabbitai"], ["L1"]]);
-  await forget(db);
-  const old = await again(task);
-  assert.deepEqual([old.parts, old.left], [[], ["L0", "L1", "L2"]], "a writer's listed thread may hold a stranger's reply");
-  const unread = await again(await list(["mira", "stranger"]));
-  assert.ok(unread.unknown && unread.failed && !unread.left);
+  const kept = await again(task, true);
+  assert.deepEqual([kept.parts.map((p) => p.login), kept.revoked], [["mira", "coderabbitai"], true]);
+  assert.equal((await again(task, true)).revoked, undefined, "taken out once, for good");
+  // Another version replaced the text and left the column as it was.
+  await queryDb(db).run(queryDb(db).k.updateTable("main.outside_findings").set({ text: "reply by stranger: Rewrite the parser", read_at: at(3) }).where("finding_id", "=", "L0"));
+  assert.deepEqual((await again(task, true)).parts.map((p) => p.login), ["coderabbitai"]);
+  await queryDb(db).run(queryDb(db).k.updateTable("main.outside_findings").set({ access: null }));
+  assert.deepEqual(await again(task, false), { parts: [] }, "a listing from before access was kept");
 }));
 
-test("a run given findings that no longer count is not gone on with: its call, session and tree are dropped, and the next run starts clean", () => withDb(async (db) => {
-  const task = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, at(1));
-  await insertListedOutside(db, task.id, item, listing(["mira"]).map((p) => ({ ...p, n: 2 })), at(1));
-  await forget(db);
-  const part: Part = { n: 1, title: "Check the bounds", source: "review", blocking: true, state: "planned" };
+/** Runs over stored tasks and sessions, with the model and the workspaces stubbed: each turn's request and each seeded session are kept. */
+function stubs(parts: Part[]): { deps: SessionDeps; turns: TurnRequest[]; seeded: number[]; released: string[] } {
   const turns: TurnRequest[] = [], seeded: number[] = [], released: string[] = [];
   let call = 10;
-  const deps: SessionDeps = {
+  return { turns, seeded, released, deps: {
     async turn(o) {
       turns.push(o);
       const id = o.adopt ?? String(++call);
@@ -151,25 +149,67 @@ test("a run given findings that no longer count is not gone on with: its call, s
       async readChange() { return { commit: "2".repeat(40), diff: [{ path: "src/a.rs", status: "modified", patch: "diff --git a/src/a.rs b/src/a.rs\n" }] }; },
     },
     gate: async () => ({ pass: true, head: "2".repeat(40), steps: [] }), recordGate: async () => {},
-    inputs: { item: async () => ({ title: "t", body: "", comments: [] }), parts: async () => [part], question: async () => null, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false },
-  };
-  // The run as the last version left it: its call open in the item's session, whose prompt held the stranger's words.
-  const old = await insertSession(db, { item, form: "push", workspaceId: "w-old", head: HEAD, lastCallId: "5", startedAt: at(2) });
-  await queryDb(db).run(queryDb(db).k.updateTable("main.tasks").set({ session_id: old.id }).where("id", "=", task.id));
-  const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "mira", helper: null }, callId: "5", workspaceId: "w-old", claimedAt: at(2) });
-  const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
-  const end = await runTask(db, await running(), run, fixKind, deps);
-  assert.equal(end.end, "infra");
-  assert.deepEqual([turns.length, released], [0, ["w-old"]]);
+    inputs: { item: async () => ({ title: "t", body: "", comments: [] }), parts: async () => structuredClone(parts), question: async () => null, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false },
+  } };
+}
+const BOUNDS: Part = { n: 1, title: "Check the bounds", source: "review", blocking: true, state: "planned" };
+const runOf = (db: Db, task: Task, o: { callId?: string; workspaceId?: string } = {}) =>
+  insertRun(db, { taskId: task.id, try: 1, runner: { login: "mira", helper: null }, callId: o.callId ?? null, workspaceId: o.workspaceId ?? null, claimedAt: at(3) });
+const running = async (db: Db, task: Task): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
+/** The item's pushing session as the version before the gate left it: with a call, and no mark. */
+async function oldSession(db: Db, task: Task | null) {
+  const s = await insertSession(db, { item, form: "push", workspaceId: "w-old", head: HEAD, lastCallId: "5", startedAt: at(2) });
+  await queryDb(db).run(queryDb(db).k.updateTable("main.item_sessions").set({ gated_call_id: null }).where("id", "=", s.id));
+  if (task) await queryDb(db).run(queryDb(db).k.updateTable("main.tasks").set({ session_id: s.id }).where("id", "=", task.id));
+  return s;
+}
+
+test("a session from before the gate is not resumed by a later task of another kind, and one the gate started is", () => withDb(async (db) => {
+  const old = await oldSession(db, null);
+  const { deps, turns, seeded, released } = stubs([]);
+  const kind = { ...fixKind, kind: "ci-fix" as const, beforeRun: undefined, prompt: () => "Make the check pass." };
+  const runOne = async () => { const task = await addTask(db, "ci-fix", {}); const end = await runTask(db, await running(db, task), await runOf(db, task), kind, deps); await queryDb(db).run(queryDb(db).k.deleteFrom("main.tasks").where("id", "=", task.id)); return end; };
+  assert.equal((await runOne()).end, "outcome");
+  assert.ok(!turns[0]!.resume && !seeded.includes(old.id) && released.includes("w-old"), "a new conversation in a new tree");
+  await runOne();
+  assert.equal(turns[1]!.resume, "11", "the new session is the item's from here");
+  // A version without the gate adds a turn to it.
+  await queryDb(db).run(queryDb(db).k.updateTable("main.item_sessions").set({ last_call_id: "77" }).where("state", "=", "live"));
+  await runOne();
+  assert.ok(!turns[2]!.resume);
+}));
+
+test("a run under way from before the gate starts over; one the gate began keeps its finished call while an author's access cannot be read", () => withDb(async (db) => {
+  const task = await addTask(db, "fix", { parts: [1] });
+  await insertListedOutside(db, task.id, item, listing(["mira"]), at(1));
+  const old = await oldSession(db, task);
+  const { deps, turns, released } = stubs([BOUNDS]);
+  const end = await runTask(db, await running(db, task), await runOf(db, task, { callId: "5", workspaceId: "w-old" }), fixKind, deps);
+  assert.deepEqual([end.end, turns.length, released], ["infra", 0, ["w-old"]]);
   assert.equal((await sessionsOf(db, item)).find((s) => s.id === old.id)!.state, "ended");
 
-  const next = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(3) });
-  assert.equal((await runTask(db, await running(), next, fixKind, deps)).end, "outcome");
-  assert.ok(turns[0]!.adopt === undefined && !turns[0]!.resume && !seeded.includes(old.id), "a new session in a new tree");
-  assert.ok(!turns[0]!.prompt.includes("Rewrite the parser"));
-  // Its own job woken again goes on with its own call.
-  await runTask(db, await running(), (await loadRun(db, next.id))!, fixKind, deps);
-  assert.equal(turns[1]!.adopt, "11");
+  const next = await runOf(db, task);
+  assert.equal((await runTask(db, await running(db, task), next, fixKind, deps)).end, "outcome");
+  assert.ok(turns[0]!.adopt === undefined && !turns[0]!.resume);
+  // Woken again with its call answered, while nothing can read mira's permission.
+  await queryDb(db).run(queryDb(db).k.deleteFrom("main.repo_permissions"));
+  assert.equal((await runTask(db, await running(db, task), (await loadRun(db, next.id))!, fixKind, deps)).end, "outcome");
+  assert.equal(turns[1]!.adopt, "11", "the call's reply is taken");
+  // Only a definite no takes the finding out, and then nothing of the session is gone on with.
+  await savePermissions(db, [{ login: "mira", repo: item.repo, permission: "read", checkedAt: new Date().toISOString() }]);
+  assert.equal((await runTask(db, await running(db, task), (await loadRun(db, next.id))!, fixKind, deps)).end, "infra");
+  assert.equal(turns.length, 2);
+}));
+
+test("an author whose access stays unreadable neither fails the task nor holds the merge", () => withDb(async (db) => {
+  const [finding] = listing(["ghost"]);
+  await saveOutsideRead(db, item, HEAD, [finding!], at(1));
+  const { deps, turns } = stubs([BOUNDS]);
+  const own = await addTask(db, "fix", { parts: [1] });
+  await insertListedOutside(db, own.id, item, [finding!], at(1));
+  assert.equal((await runTask(db, await running(db, own), await runOf(db, own), fixKind, deps)).end, "outcome", "AutoCraft's own part is made");
+  assert.ok(!turns[0]!.prompt.includes("Claim L0"));
+  assert.deepEqual((await loadOutsideReads(db, [item])).get("app#7")!.open, [], "and the finding starts no fix-up");
 }));
 
 test("a fix-up's own live read of the pull request is gated", () => withDb(async (db) => {

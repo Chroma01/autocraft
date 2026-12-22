@@ -17,23 +17,20 @@ export const fixKind: KindModule = {
   // A fix-up the planner started for outside findings alone (TaskTrigger.outsideOnly) that finds none to list has nothing to do:
   // its listing and the reading it stored end what started it. One whose listing failed ends as that infra failure, so the retry
   // rule tries it again and lists then; it ran no session, so it counts as no outside fix-up (outsideCounts).
-  beforeRun: async (db, task, inputs) => {
+  beforeRun: async (db, task, inputs, { begun }) => {
     const at = new Date().toISOString();
-    const gone: string[] = [];
     // A part planned from a finding whose author does not count is not made, by a task queued with it either (countedParts).
     if (task.trigger.parts?.length) {
       const left = new Set(countedParts(await inputs.parts(db, task.item), at).flatMap((p) => (leftOut(p) ? [p.n] : [])));
-      gone.push(...task.trigger.parts.filter((n) => left.has(n)).map((n) => `part ${n}`));
       const parts = task.trigger.parts.filter((n) => !left.has(n));
       if (parts.length < task.trigger.parts.length) task = { ...task, trigger: { ...task.trigger, parts, ...(!parts.length && { outsideOnly: true as const }) } };
     }
-    const { parts: outside, left, failed, unknown } = await listOutside(db, task, inputs, at);
-    gone.push(...(left ?? []));
-    if (failed && (task.trigger.outsideOnly || unknown)) return { end: { end: "infra", ...failed } };
+    const { parts: outside, failed, revoked } = await listOutside(db, task, inputs, at, begun);
+    if (failed && task.trigger.outsideOnly) return { end: { end: "infra", ...failed } };
     if (!outside.length && task.trigger.outsideOnly) {
-      return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No finding is left to work on: each is settled, was listed by an earlier fix-up, or is by someone whose write access is not confirmed." } }, left: gone };
+      return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No finding is left to work on: each is settled, was listed by an earlier fix-up, or is by someone whose write access is not confirmed." } }, ...(revoked && { revoked }) };
     }
-    return { task: outside.length ? { ...task, trigger: { ...task.trigger, outside } } : task, left: gone };
+    return { task: outside.length ? { ...task, trigger: { ...task.trigger, outside } } : task, ...(revoked && { revoked }) };
   },
   prompt: (input) => fixText(input),
   scopeSentence: (task) => scopeOf(task.trigger.parts ?? [], (task.trigger.outside ?? []).map((p) => p.n), task.trigger.outsideLast === true),

@@ -1001,7 +1001,7 @@ function withTurnState(text: string | null): { turnState?: TurnState } {
   const lint = d.lint && typeof d.lint.call === "string" && d.lint.report && Array.isArray(d.lint.problems) ? d.lint : undefined;
   return { turnState: {
     n: d.n!, counts: { refusals: k(c.refusals), reportAsks: k(c.reportAsks), emptyAsks: k(c.emptyAsks), unusableAsks: k(c.unusableAsks), lintAsks: k(c.lintAsks) },
-    again: d.again, ...(lint && { lint }),
+    again: d.again, ...(lint && { lint }), ...(d.gated === true && { gated: true as const }),
   } };
 }
 
