@@ -948,7 +948,8 @@ export function implementedParts(pr: number | undefined, given: readonly number[
 /** A gate pass as kept on its run (task_runs.gate). */
 /** `commit`: the commit the pass judged (`GateInput.commit`), so a later try can find the change whose push or PR failed. */
 /** `given`: the parts the session was given (`GateInput.given`), which a later try that pushes the same commit made. */
-export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string; given?: number[] };
+/** `issueTitle`: GateInput.issueTitle, for that later try. */
+export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string; given?: number[]; issueTitle?: string };
 
 /** A refusal at steps 2–5 goes back to the session at most twice per try; the third ends the try as failed. */
 export const GATE_REFUSALS_MAX = 2;
@@ -980,6 +981,8 @@ export type GateInput = {
    * parts not among them are handed to the PR it opens (handOver). Absent: not known (a run begun before they were recorded).
    */
   given?: number[];
+  /** `implement`: the issue's title as the session was given it (src/task/pinned-issue.ts), never the one it has now. */
+  issueTitle?: string;
 };
 
 // ---- the item session (3.1) -----------------------------------------------------------------------------------------------

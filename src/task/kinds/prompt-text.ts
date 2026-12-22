@@ -91,7 +91,7 @@ export const issueComments = (comments: readonly DiscussionEntry[]): string[] =>
   comments.map((c) => `- ${c.author || "someone"}${c.maintainer ? " (maintainer)" : ""} (${c.at.slice(0, 10)}): ${c.body.trim().replace(/\n/g, "\n  ")}`);
 
 /** What the result of a plan or an implementation says when the issue's title or body changed since the text it worked from. */
-export const ISSUE_CHANGED = "The issue's text changed after the command that asked for this; the work follows the text at the command.";
+export const ISSUE_CHANGED = "The issue's text changed after the command that asked for this; the work follows the text at the command. Send `implement` again to use the current text.";
 
 /** The note on the repository's downstream consumers and the consumer_uses tool (SessionInput.consumers); empty when it has none. */
 /**

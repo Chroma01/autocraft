@@ -5,7 +5,7 @@
 import type { Db } from "../db/index.ts";
 import type { ItemKey, ItemRow } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
-import { lastWorkCommandAt } from "../data/item/index.ts";
+import { issueOfPr, lastWorkCommandAt, loadItemRow } from "../data/item/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { ownLoginTest } from "../github/identity.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
@@ -13,22 +13,22 @@ import { ghNameOf, ownerOf } from "../owners.ts";
 import type { RunEnd, SessionInput } from "./contract.ts";
 import { fitDiscussion, mirrorEntries, type Author } from "./review/discussion.ts";
 import { gh } from "./review/diff.ts";
-import { writersOf, type CheckWrite } from "./review/outside-access.ts";
+import { writersOf } from "./review/outside-access.ts";
 import { freshWrite } from "../remote/permission.ts";
 
-export const ISSUE_HISTORY_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+export const ISSUE_HISTORY_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String, $first: Boolean!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
       title body lastEditedAt
-      userContentEdits(first: 100) { totalCount nodes { editedAt deletedAt diff } }
-      timelineItems(first: 100, itemTypes: [RENAMED_TITLE_EVENT]) { filteredCount nodes { ... on RenamedTitleEvent { createdAt previousTitle } } }
+      userContentEdits(first: 100) @include(if: $first) { totalCount nodes { editedAt deletedAt diff } }
+      timelineItems(first: 100, itemTypes: [RENAMED_TITLE_EVENT]) @include(if: $first) { filteredCount nodes { ... on RenamedTitleEvent { createdAt previousTitle } } }
       comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { author { login __typename } createdAt lastEditedAt body } }
     }
   }
 }`;
 
 type LiveComment = { author: Author; createdAt: string; lastEditedAt: string | null; body: string };
-/** An issue as ISSUE_HISTORY_QUERY returns it, with the comments of every page. An edit's `diff` is the whole body at that revision. */
+/** An issue as ISSUE_HISTORY_QUERY returns it, its history from the first page and the comments of every page. An edit's `diff` is the whole body at that revision, null also for an empty one. */
 export type LiveIssue = {
   title: string; body: string; lastEditedAt: string | null;
   userContentEdits: { totalCount: number; nodes: { editedAt: string; deletedAt: string | null; diff: string | null }[] };
@@ -51,7 +51,7 @@ export class IssueTextUnreadError extends Error {
 /** The end of a run whose issue has no readable text at the command: a maintainer reads it as it is now, and their answer is the new command. */
 export function issueTextUnreadEnd(e: IssueTextUnreadError): RunEnd {
   const { then, thenMerge, instruction } = e.goesOn;
-  const again: Command[] = then === "plan" ? [{ word: "plan", ...(instruction?.trim() && { instructions: instruction.trim() }) }] : [{ word: "implement", thenMerge }];
+  const again: Command[] = then === "plan" ? [{ word: "plan", issueText: "now", ...(instruction?.trim() && { instructions: instruction.trim() }) }] : [{ word: "implement", thenMerge, issueText: "now" }];
   return {
     end: "outcome", outcome: "needs-decision",
     result: {
@@ -68,7 +68,7 @@ const second = (iso: string): number => Math.floor(Date.parse(iso) / 1000);
 
 /**
  * The title and body at `at`, or as filed with none; null when GitHub's history does not give them. `changed`: the issue reads
- * otherwise now. GitHub gives times in whole seconds, so an edit in the command's own second counts as after it. Pure.
+ * otherwise now. Bot blocks are left out. GitHub gives times in whole seconds, so an edit in the command's own second counts as after it. Pure.
  */
 export function issueTextAt(live: Omit<LiveIssue, "comments">, at: string | null): { title: string; body: string; changed: boolean } | null {
   const before = (iso: string): boolean => at !== null && second(iso) < second(at);
@@ -78,14 +78,15 @@ export function issueTextAt(live: Omit<LiveIssue, "comments">, at: string | null
     const newest = nodes.toSorted((a, b) => Date.parse(b.editedAt) - Date.parse(a.editedAt));
     // With every revision listed, the oldest is the body as filed.
     const then = newest.find((e) => before(e.editedAt)) ?? (nodes.length >= totalCount ? newest.at(-1) : undefined);
-    if (!then || then.deletedAt !== null || then.diff === null) return null;
-    body = then.diff;
+    if (!then || then.deletedAt !== null) return null;
+    body = then.diff ?? "";
   }
   const { nodes: renames, filteredCount } = live.timelineItems;
   const renamed = renames.toSorted((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).find((r) => !before(r.createdAt));
   if (!renamed && renames.length < filteredCount) return null;
   const title = renamed?.previousTitle ?? live.title;
-  return { title, body, changed: title !== live.title || body !== live.body };
+  body = withoutBotBlocks(body);
+  return { title, body, changed: title !== live.title || body !== withoutBotBlocks(live.body) };
 }
 
 /** The issue with its history and every comment, read live; a failed read is infra (layer github). */
@@ -93,7 +94,7 @@ async function liveIssue(item: ItemKey): Promise<LiveIssue> {
   const { repo, number } = item;
   let issue: LiveIssue | null = null;
   for (let after: string | null = null; ;) {
-    const r = await gh(["api", "graphql", "-f", `query=${ISSUE_HISTORY_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`, ...(after ? ["-f", `after=${after}`] : [])]);
+    const r = await gh(["api", "graphql", "-f", `query=${ISSUE_HISTORY_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`, "-F", `first=${!after}`, ...(after ? ["-f", `after=${after}`] : [])]);
     if (r.code !== 0) throw new InfraError("github", `the history of ${repo}#${number} could not be read: ${r.err.trim().split("\n")[0] || `gh exited ${r.code}`}`);
     const page: LiveIssue | null | undefined = (JSON.parse(r.out) as { data?: { repository?: { issue?: LiveIssue | null } | null } }).data?.repository?.issue;
     if (!page) throw new InfraError("github", `the history of ${repo}#${number} was not returned`);
@@ -105,17 +106,27 @@ async function liveIssue(item: ItemKey): Promise<LiveIssue> {
 }
 
 /**
- * The issue as it was at the newest command or answer by which a person has it planned or implemented; as filed when nobody read
- * it first (an automatic start). A comment by someone without confirmed write access is given only when it was written and last
+ * The issue as it was when a person last asked for its work (lastWorkCommandAt); as filed when nobody did (an automatic start). A comment by someone without confirmed write access is given only when it was written and last
  * edited before then, and only the comments of people with that access are marked as a maintainer's.
  */
-export async function pinnedIssue(db: Db, item: ItemKey, row: Pick<ItemRow, "approved"> | null, then: GoesOn["then"], instruction: string | null, o: { live?: LiveIssue; check?: CheckWrite } = {}): Promise<SessionInput["item"]> {
-  const [live, at, own] = await Promise.all([o.live ?? liveIssue(item), lastWorkCommandAt(db, item), ownLoginTest(db, item.repo)]);
+export async function pinnedIssue(db: Db, item: ItemKey, row: Pick<ItemRow, "approved"> | null, then: GoesOn["then"], instruction: string | null): Promise<SessionInput["item"]> {
+  const [live, at, own] = await Promise.all([liveIssue(item), lastWorkCommandAt(db, item, async (login) => (await freshWrite(db, login, item.repo)).kind === "yes"), ownLoginTest(db, item.repo)]);
   const text = issueTextAt(live, at);
   if (!text) throw new IssueTextUnreadError({ then, thenMerge: !!row?.approved, instruction });
   const people = live.comments.nodes.filter((c) => c.author?.login && c.author.__typename !== "Bot");
-  const staff = await writersOf(db, item.repo, people.map((c) => c.author!.login!), o.check ?? freshWrite);
+  const staff = await writersOf(db, item.repo, people.map((c) => c.author!.login!), freshWrite);
   const stood = people.filter((c) => staff.has(c.author!.login!.toLowerCase()) || (at !== null && second(c.lastEditedAt ?? c.createdAt) < second(at)));
   const entries = mirrorEntries(stood.map((c) => ({ author: c.author!.login!, association: null, at: c.createdAt, body: c.body, kind: "comment", state: null })), { own, itemAuthor: null, staff });
-  return { title: text.title, body: withoutBotBlocks(text.body), comments: fitDiscussion(entries), ...(text.changed && { changed: true as const }) };
+  return { title: text.title, body: text.body, comments: fitDiscussion(entries, { pinned: true }), ...(text.changed && { changed: true as const }) };
+}
+
+/**
+ * The issue whose text of now a session on `item` must not read with its item tools, or null: its own when it works from the pinned
+ * text, or the one its pull request implements, since a review that judged the change by the edited issue would have it built.
+ */
+export async function hiddenIssue(db: Db, item: ItemKey, promptId: string | undefined): Promise<ItemKey | null> {
+  if (promptId === "task.implement" || promptId === "task.plan") return item;
+  const row = await loadItemRow(db, item);
+  if (row?.kind === "issue") return row.afterReview === "implement" || row.afterReview === "plan" ? item : null;
+  return await issueOfPr(db, item);
 }

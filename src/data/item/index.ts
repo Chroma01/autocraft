@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  AUTO_RULE, INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  AUTO_RULE, isTrustedActor, INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -1120,20 +1120,46 @@ export function instructionsFrom(rows: readonly unknown[], counts: (kind: string
   return out;
 }
 
-/** The commands by which a person has an issue planned or implemented, or goes on with that work. A bare `review` starts neither. */
-const WORK_COMMANDS: ReadonlySet<string> = new Set(["yes", "implement", "plan", "merge", "answer", "resume"]);
+/** Whether a command asks for an issue's work from its text at that time: typed, or the option that takes the text as it is now. */
+const takesText = (c: Command): boolean => (c.word === "implement" || c.word === "plan" || c.word === "review") && c.issueText !== "kept";
 
 /**
- * When a person last sent a command or answer that has the issue planned or implemented (WORK_COMMANDS); null when nobody did,
- * also when AutoCraft started the work in a person's name (By.via `auto` or `red-main`).
+ * When a person last asked for the issue's work: the time they wrote the newest `implement`, `plan` or `review` (also `review and
+ * ...`), and null when nobody did, also when AutoCraft started the work in a person's name (By.via `auto` or `red-main`). Every
+ * other command and answer goes on with the work, so it keeps the time, except the option that takes the issue's text as it is now
+ * (Command `issueText`). A yes to a proposal counts at the message the proposal read. A bare `review` can come from someone without
+ * write access (a trusted user, a review channel), so it counts only when `canWrite` confirms its sender. 2 statements.
  */
-export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<string | null> {
-  const sent = await latestInstructions(db, [issue], (_kind, data) => {
-    const by = data?.by as Partial<By> | undefined;
-    const commands = Array.isArray(data?.commands) ? data.commands as { word?: string }[] : [];
-    return by?.login !== AUTO_RULE && by?.via !== "auto" && by?.via !== "red-main" && commands.some((c) => WORK_COMMANDS.has(c?.word ?? ""));
-  });
-  return [...sent.get(keyOf(issue))?.values() ?? []].reduce<string | null>((a, b) => (a === null || Date.parse(b) > Date.parse(a) ? b : a), null);
+export async function lastWorkCommandAt(db: Db, issue: ItemKey, canWrite: (login: string) => Promise<boolean>): Promise<string | null> {
+  const q = queryDb(db);
+  const [rows, questions] = await Promise.all([
+    q.all(q.k.selectFrom("item_events").select(["event_key", "kind", "data"]).where("repo", "=", issue.repo).where("number", "=", issue.number)
+      .where("kind", "in", ["command", "answer", "message", "proposal"]).orderBy("id")),
+    questionsOf(db, issue),
+  ]);
+  const wrote = new Map<string, string>();
+  const asked: { login: string; at: string; review: boolean }[] = [];
+  let proposal: { login: string; at: string; commands: Command[] } | null = null;
+  for (const r of rows) {
+    const e = parse<{ by?: By; commands?: Command[] | null; recommendation?: Command[]; questionId?: number } | null>(r.data, null);
+    const by = e?.by;
+    if (!e || !by?.at || by.login === AUTO_RULE || by.via === "auto" || by.via === "red-main" || isTrustedActor(by.login)) continue;
+    const key = r.event_key ?? "";
+    if (r.kind === "message") { wrote.set(key, by.at); continue; }
+    // What a message read later ran is stamped when it was read: the person wrote it when they sent the message.
+    const sent = { login: by.login, at: (key.startsWith("read:") ? wrote.get(key.slice("read:".length)) : undefined) ?? by.at };
+    if (r.kind === "proposal") { proposal = { ...sent, commands: e.recommendation ?? [] }; continue; }
+    let from: { login: string; at: string } = sent, commands = e.commands ?? [];
+    const answered = commands.some((c) => c.word === "yes") ? questions.find((x) => x.id === e.questionId) : undefined;
+    if (answered?.cause.kind === "recommendation" && answered.cause.proposal && proposal) {
+      from = proposal;
+      commands = [...commands, ...proposal.commands];
+    } else if (answered) commands = [...commands, ...answered.recommendation.filter((c) => "issueText" in c && c.issueText === "now")];
+    const takes = commands.filter(takesText);
+    if (takes.length) asked.push({ login: from.login, at: from.at, review: takes.every((c) => c.word === "review") });
+  }
+  for (const c of asked.toSorted((a, b) => Date.parse(b.at) - Date.parse(a.at))) if (!c.review || await canWrite(c.login)) return c.at;
+  return null;
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

@@ -5,7 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import { AUTO_RULE, itemId, WEIGHT_DEFAULT, type By, type ItemKey, type ItemRow, type Part } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
-import { implementedParts, SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
+import { implementedParts, SCOPE_SENTENCES, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
 import { loadItemRow, postMergeFindingOf } from "../../data/item/index.ts";
 import { CLASS_FOUND, classTitle, isNamedClass, type NamedClass } from "../../effects/followup-template.ts";
 import { runsOf } from "../../data/task/index.ts";
@@ -101,13 +101,13 @@ export const implementKind: KindModule = {
 
 /**
  * The commit of this task's last gate pass when it got through steps 1–5 (passed, or failed in the github layer at the push) and
- * no later pass refused it: the change a later try can push without a model call, with the parts its session was given.
+ * no later pass refused it: the change a later try can push without a model call, with the parts and the title its session was given.
  */
-export async function pushableCommit(db: Db, taskId: number): Promise<{ commit: string; given?: number[] } | null> {
+export async function pushableCommit(db: Db, taskId: number): Promise<Pick<GateRecord, "given" | "issueTitle"> & { commit: string } | null> {
   const last = (await runsOf(db, taskId)).flatMap((r) => r.gate).at(-1);
   if (!last?.commit) return null;
   const r = last.result;
-  return r.pass || (r.step === "push" && r.infra) ? { commit: last.commit, ...(last.given && { given: last.given }) } : null;
+  return r.pass || (r.step === "push" && r.infra) ? { commit: last.commit, ...(last.given && { given: last.given }), ...(last.issueTitle !== undefined && { issueTitle: last.issueTitle }) } : null;
 }
 
 export type PrepareDeps = PrDeps & { defaultHead(db: Db, repo: string): Promise<string | null>; open(db: Db, input: GateInput): Promise<Awaited<ReturnType<typeof openImplementationPr>>> };
@@ -126,7 +126,7 @@ export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = real
   if (task.kind !== "implement") return { task };
   const pushable = await pushableCommit(db, task.id);
   if (!pushable) return { task };
-  const { commit, given } = pushable;
+  const { commit, given, issueTitle } = pushable;
   const { repo } = task.item;
   const git = new Git(d.exec, d.root, repo);
   await git.init();
@@ -135,7 +135,7 @@ export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = real
   const seed = await d.defaultHead(db, repo);
   if (!seed) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
   if (parent.code !== 0 || parent.stdout.trim() !== seed) return { task };
-  const input: GateInput = { task, repo, base: seed, commit, diff: [], scopeSentence: "", ...(given && { given }) };
+  const input: GateInput = { task, repo, base: seed, commit, diff: [], scopeSentence: "", ...(given && { given }), ...(issueTitle !== undefined && { issueTitle }) };
   const nothing = (step: string, why: string): { end: RunEnd } => ({ end: { end: "outcome", outcome: "nothing-to-do", result: { summary: `Nothing was pushed: the gate refused the push at ${step}: ${why}.` } } });
   const late = await lease(db, input);
   if (late.length) return nothing("lease", late.map((p) => p.detail).join("; "));
@@ -223,7 +223,8 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
   }
   if (!who.bot) await setPipelineLogin(db, who.login);
   const base = await branchOf(db, repo);
-  const branch = implementBranch(number, row.title ?? "", who.login);
+  const title = input.issueTitle ?? "";
+  const branch = implementBranch(number, title, who.login);
   const git = new Git(d.exec, d.root, repo);
   await git.init();
   const pushed = await pushOwnBranch(w, g.item, git, "implement-push", { repo, number, remote: fork, branch, sha: input.commit }, details);
@@ -240,7 +241,7 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
     const finding = await postMergeFindingOf(db, issue);
     // A security or data-loss post-merge finding's fix names the class and links the merged PR.
     const named = finding?.merged.repo === repo && isNamedClass(finding.class) ? { merged: finding.merged.number, class: finding.class } : undefined;
-    const text = prText({ number, title: row.title ?? "" }, message.code === 0 ? message.stdout : "", named);
+    const text = prText({ number, title }, message.code === 0 ? message.stdout : "", named);
     const opened = await ghOpenPr(w, g.item, d.exec, "implement-pr", { repo, target: itemId(issue), base, head: `${owner}:${branch}`, title: text.title, body: text.body },
       { by: "model", kind: "pull request", model: null }, { ...details, branch });
     url = opened.stdout.trim().split("\n").pop() ?? "";

@@ -226,9 +226,9 @@ const RANK = { thread: 0, review: 1, comment: 2, note: 3 } as const;
  * The entries kept within the budget, oldest first: maintainers' entries (and threads they wrote in) first, newest first within
  * MAINT_TOTAL, one that no longer fits keeping its start and end in the room left; then everyone else's, threads before reviews
  * before comments, newest first within OTHERS_TOTAL. What was left out is named in a closing note, so the model knows the
- * discussion is not whole.
+ * discussion is not whole. `pinned`: of an issue the item tools do not show (src/task/pinned-issue.ts).
  */
-export function fitDiscussion(entries: readonly DiscussionEntry[], o: { maintTotal?: number; othersTotal?: number } = {}): DiscussionEntry[] {
+export function fitDiscussion(entries: readonly DiscussionEntry[], o: { maintTotal?: number; othersTotal?: number; pinned?: true } = {}): DiscussionEntry[] {
   const order = entries.map((e, i) => ({ e, i })).sort((a, b) => RANK[a.e.kind ?? "comment"] - RANK[b.e.kind ?? "comment"] || b.e.at.localeCompare(a.e.at) || b.i - a.i);
   const kept = new Map<number, DiscussionEntry>();
   let cutMaint = 0;
@@ -254,7 +254,7 @@ export function fitDiscussion(entries: readonly DiscussionEntry[], o: { maintTot
   if (dropped) {
     out.push({
       kind: "note", author: "", at: "",
-      body: `${dropped} more ${dropped === 1 ? "entry was" : "entries were"} left out for length${cutMaint ? `, ${cutMaint} of them by a maintainer` : ""}; read the item with the item tools for the rest.`,
+      body: `${dropped} more ${dropped === 1 ? "entry was" : "entries were"} left out for length${cutMaint ? `, ${cutMaint} of them by a maintainer` : ""}${o.pinned ? "" : "; read the item with the item tools for the rest"}.`,
     });
   }
   return out;

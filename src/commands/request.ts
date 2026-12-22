@@ -445,11 +445,15 @@ export function planAsked(f: Facts): boolean {
 
 export { planChange };
 
+/** The commands of an answer nobody typed as such: they go on from the issue's text the work had (Command `issueText`). */
+const keepingText = (commands: readonly Command[]): Command[] =>
+  commands.map((c) => ((c.word === "review" || c.word === "implement" || c.word === "plan") && !c.issueText ? { ...c, issueText: "kept" } : { ...c }));
+
 /** The plan change free text on one item makes, when that item's open question is its plan's; else null. */
 const planFeedback = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {
   if (targets.length !== 1 || !planAsked(targets[0]!.facts)) return null;
   const commands = planChange(req.text, o.slug);
-  return commands.length ? commands : null;
+  return commands.length ? keepingText(commands) : null;
 };
 
 /** Words that ask for the retry option of a failed-twice question, beside its label. */
@@ -486,7 +490,7 @@ const optionAnswer = (req: Request, o: RequestOptions, targets: readonly Target[
   for (const option of q.options) {
     const isRetry = option === retry;
     if (optionWords(option.label) !== said && !(isRetry && RETRY_WORDS.includes(said))) continue;
-    if (option.commands.length) return option.commands.map((c) => ({ ...c }));
+    if (option.commands.length) return keepingText(option.commands);
     return isRetry ? [{ word: "yes" }] : null;
   }
   return null;
