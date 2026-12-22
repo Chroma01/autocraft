@@ -8,14 +8,13 @@ import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Q
 import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { loadComments, loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
-import { loginsWithRole } from "../data/access/index.ts";
+import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
 import { appSlug, ownLoginTest } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
-import { outsideAccess, writersDiscussion } from "./review/outside-access.ts";
-import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
+import { outsideAccess, writersDiscussion, writersOf } from "./review/outside-access.ts";
+import { DISCUSSION_QUERY, discussionPeople, fitDiscussion, ISSUE_DISCUSSION_QUERY, liveEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
@@ -163,8 +162,7 @@ export type TurnReply = { callId: string; report: SessionReport | null; error?: 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
   /**
-   * The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's
-   * from the mirror. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
+   * The title, body and discussion (src/task/review/discussion.ts), read live and whole: sessionInput fits it to its budget. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
    * every open one with its newest comment (`open`, openFindings), and the head GitHub gave (`head`).
    */
   item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string }>;
@@ -323,29 +321,31 @@ const ghText = async (args: string[]): Promise<string> => {
   return r.out;
 };
 
-/** The pull request's discussion read live with DISCUSSION_QUERY; a failed read is infra (layer github), so nobody's words are lost silently. */
-async function livePr(repo: string, number: number): Promise<LivePr> {
-  const r = await gh(["api", "graphql", "-f", `query=${DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`]);
+/**
+ * The item's discussion read live, which tells an app from a person (the mirror keeps no account type of a comment's author); a
+ * failed read is infra (layer github), so nobody's words are lost silently.
+ */
+async function liveDiscussion(repo: string, number: number, kind: "pr" | "issue"): Promise<LivePr> {
+  const r = await gh(["api", "graphql", "-f", `query=${kind === "pr" ? DISCUSSION_QUERY : ISSUE_DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`]);
   if (r.code !== 0) throw new InfraError("github", `the discussion of ${repo}#${number} could not be read: ${r.err.trim().split("\n")[0] || `gh exited ${r.code}`}`);
-  const pr = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null } | null } }).data?.repository?.pullRequest;
-  if (!pr) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
-  return pr;
+  const found = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null; issue?: LivePr | null } | null } }).data?.repository;
+  const item = kind === "pr" ? found?.pullRequest : found?.issue;
+  if (!item) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
+  return item;
 }
 
 export const inputDeps: InputDeps = {
   async item(db, item, o) {
     const k = refKey(item.repo, item.number);
     const row = (await loadItems(db, [{ repo: item.repo, number: item.number }], "text")).get(k);
-    const [own, staff] = await Promise.all([ownLoginTest(db, item.repo), loginsWithRole(db, ["operator", "maintainer"])]);
-    const w: Writers = { own, itemAuthor: row?.author ?? null, staff: new Set(staff.map((l) => l.toLowerCase())) };
-    const pr = row?.kind === "pr" ? await livePr(item.repo, item.number) : null;
-    const entries = pr ? liveEntries(pr, w)
-      : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
-        .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
+    const own = await ownLoginTest(db, item.repo);
+    const live = row ? await liveDiscussion(item.repo, item.number, row.kind === "pr" ? "pr" : "issue") : {};
+    const w: Writers = { own, itemAuthor: row?.author ?? null, writers: await writersOf(db, item.repo, discussionPeople(live, own)) };
+    const pr = row?.kind === "pr" ? live : null;
     const access = pr && o ? await outsideAccess(db, item.repo, pr, own) : null;
     const outside = pr && o && access ? outsideFindings(pr, own, access, o.settled) : [];
     const open: OutsideRef[] | undefined = pr && access ? openFindings(pr, own, access) : undefined;
-    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
+    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: liveEntries(live, w), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
   },
   async standing(db, item) {
     const [row, tracked] = await Promise.all([loadItemRow(db, item), loadTrackedRepos(db, [item.repo])]);
@@ -556,7 +556,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]));
   // A session that changes code and a fix-up's check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
-  const item = gatedTask(task) ? { ...read, comments: await writersDiscussion(db, task.item.repo, read.comments) } : read;
+  // What they may not hear is taken out first, so it takes no room in the budget.
+  const item = { ...read, comments: fitDiscussion(gatedTask(task) ? await writersDiscussion(db, task.item.repo, read.comments) : read.comments) };
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
@@ -1919,7 +1920,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
     servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
-    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(o.as?.agents && { agents: o.as.agents }),
+    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(gatedTask(o.task) && { writersOnly: true }), ...(o.as?.agents && { agents: o.as.agents }),
     ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }

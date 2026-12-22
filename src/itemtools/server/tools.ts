@@ -119,7 +119,7 @@ function ftsQuery(text: string, joiner: " " | " OR "): string | null {
   return words.length ? words.map((w) => `"${w}"`).join(joiner) : null;
 }
 
-function search(db: DatabaseSync, a: Record<string, string | number>): ToolResult {
+function search(db: DatabaseSync, a: Record<string, string | number>, reviews: boolean): ToolResult {
   const limit = Math.min(Number(a.limit ?? 10) || 10, 25);
   if (!ftsQuery(String(a.query), " ")) throw new BadArgs('"query" needs at least one word of two or more characters');
   const where: string[] = [];
@@ -135,7 +135,7 @@ function search(db: DatabaseSync, a: Record<string, string | number>): ToolResul
       UNION ALL
       SELECT i.repo, i.number, i.kind, i.state, i.title, 'comment by ' || COALESCE(c.author, '?') || ': ' || snippet(comments_fts, 0, '[', ']', '...', 16), bm25(comments_fts) + 1.0
         FROM comments_fts JOIN comments c ON c.rowid = comments_fts.rowid JOIN items i ON i.repo = c.repo AND i.number = c.number
-        WHERE comments_fts MATCH ? ${filter})
+        WHERE comments_fts MATCH ? ${reviews ? "" : "AND c.kind IS NOT 'review'"} ${filter})
     GROUP BY repo, number ORDER BY rank LIMIT ?`).all(q, ...extra, q, ...extra, limit) as { repo: string; number: number; kind: string; state: string; title: string | null; snippet: string }[];
   let rows = run(ftsQuery(String(a.query), " ")!);
   if (!rows.length) rows = run(ftsQuery(String(a.query), " OR ")!);
@@ -156,15 +156,16 @@ function loadItem(db: DatabaseSync, repo: string, number: number): Item {
   return it;
 }
 
-function item(db: DatabaseSync, a: Record<string, string | number>): ToolResult {
+function item(db: DatabaseSync, a: Record<string, string | number>, reviewers?: readonly string[]): ToolResult {
   const it = loadItem(db, String(a.repo), Number(a.number));
   const n = Math.min(Number(a.comments ?? 10), 30);
   // Other review tools' comments are left out, as they are from review prompts.
   const bots = reviewBotList();
+  const only = reviewers ? `AND (kind IS NOT 'review' OR lower(author) IN (${reviewers.map(() => "?").join(", ")}))` : "";
   const rows = db.prepare(`SELECT kind, author, created_at, body, review_state, commit_oid FROM (
       SELECT * FROM comments WHERE repo = ? AND number = ? AND NOT (lower(coalesce(author, '')) LIKE '%[bot]'
-        OR replace(lower(coalesce(author, '')), '[bot]', '') IN (${bots.map(() => "?").join(", ")}))
-      ORDER BY created_at DESC LIMIT ?) ORDER BY created_at`).all(it.repo, it.number, ...bots, n) as
+        OR replace(lower(coalesce(author, '')), '[bot]', '') IN (${bots.map(() => "?").join(", ")})) ${only}
+      ORDER BY created_at DESC LIMIT ?) ORDER BY created_at`).all(it.repo, it.number, ...bots, ...(reviewers ?? []), n) as
     { kind: string | null; author: string | null; created_at: string | null; body: string | null; review_state: string | null; commit_oid: string | null }[];
   const labels = (() => { try { return (JSON.parse(it.labels ?? "[]") as string[]).join(", "); } catch { return ""; } })();
   const head = [
@@ -254,16 +255,19 @@ export function openDb(path: string): DatabaseSync {
   return new DatabaseSync(path, { readOnly: true, timeout: 30_000 });
 }
 
-/** Runs one tool. Bad arguments and missing items come back as an error result, never as a throw. */
-export function callTool(db: DatabaseSync, cfg: Config, name: string, raw: unknown): ToolResult {
+/**
+ * Runs one tool. Bad arguments and missing items come back as an error result, never as a throw. `reviewers`: the only logins, in
+ * lower case, whose reviews `item` shows, and search finds no review text; absent, everyone's.
+ */
+export function callTool(db: DatabaseSync, cfg: Config, name: string, raw: unknown, reviewers?: readonly string[]): ToolResult {
   try {
     let r: ToolResult;
     switch (name) {
       case "search_items":
-        r = search(db, args(raw, { query: "text", repo: "repo", kind: "kind", state: "state", limit: "int" }, ["query"]));
+        r = search(db, args(raw, { query: "text", repo: "repo", kind: "kind", state: "state", limit: "int" }, ["query"]), reviewers === undefined);
         break;
       case "item":
-        r = item(db, args(raw, { repo: "repo", number: "number", comments: "int" }, ["repo", "number"]));
+        r = item(db, args(raw, { repo: "repo", number: "number", comments: "int" }, ["repo", "number"]), reviewers);
         break;
       case "similar_items":
         r = similar(db, args(raw, { repo: "repo", number: "number", limit: "int" }, ["repo", "number"]));

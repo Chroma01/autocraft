@@ -1008,8 +1008,8 @@ export type StatementConflict = { statement: string; reason: string };
 
 /**
  * One entry of an item's discussion as a session sees it: a comment (no `kind`), a formal review with its state, a review thread
- * with where it sits and its latest replies, or a note of what was left out. `maintainer`: written by a maintainer of the repo
- * other than the item's author.
+ * with where it sits and its latest replies, or a note of what was left out. `maintainer`: its author, or the reply's, is a person
+ * with checked write access to the repo other than the item's author.
  */
 export type DiscussionEntry = {
   author: string; at: string; body: string;
@@ -1018,7 +1018,7 @@ export type DiscussionEntry = {
   path?: string;
   line?: number | null;
   outdated?: boolean;
-  replies?: { author: string; body: string }[];
+  replies?: { author: string; body: string; maintainer?: boolean }[];
   maintainer?: boolean;
 };
 

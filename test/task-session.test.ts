@@ -23,7 +23,7 @@ import { saveSettings } from "../src/data/control/settings.ts";
 import type { GateInput, GateResult, KindModule, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import { CLIPPY_ERR_ARTIFACT, lintPlan, readLint } from "../src/task/lint/index.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
-import { fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
+import { entryText, fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
 import { DEPENDENCY_FETCH_DOWN, logsFirst, runTask, sessionDeps, sessionInput, sessionFor, TaskStoppedError, WORKSPACE_STOPPED, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
@@ -292,10 +292,10 @@ test("a lint step the change made fail, or cargo stopping before it built, is a 
 });
 
 test("a review reads the discussion maintainers first, gets the default branch's rules and what a person settled, and its posted text is linted with one fix turn", async () => {
-  // The discussion: our own post, bots and resolved threads are left out; a maintainer's reply ranks a thread; a flood of long
+  // The discussion: our own post, bots and resolved threads are left out; a thread only its author resolved is not; a flood of long
   // comments does not push out a maintainer's earlier word.
   const at = (h: number) => new Date(Date.UTC(2026, 0, 1, h)).toISOString();
-  const w: Writers = { own: (l) => l === "autocraft-bot", itemAuthor: "alice", staff: new Set(["dana"]) };
+  const w: Writers = { own: (l) => l === "autocraft-bot", itemAuthor: "alice", writers: new Set(["dana", "mira"]) };
   const pr: LivePr = {
     comments: { nodes: [
       { author: { login: "autocraft-bot" }, createdAt: at(0), body: "our own review" },
@@ -307,16 +307,18 @@ test("a review reads the discussion maintainers first, gets the default branch's
     ] },
     reviews: { nodes: [{ author: { login: "dana" }, authorAssociation: "NONE", createdAt: at(1), body: "The parser change needs a test.", state: "CHANGES_REQUESTED" }] },
     reviewThreads: { nodes: [
-      { isResolved: true, path: "src/a.rs", line: 1, head: { nodes: [{ id: "t1", author: { login: "bob" }, createdAt: at(1), body: "resolved one" }] } },
+      { isResolved: true, resolvedBy: { login: "dana" }, path: "src/a.rs", line: 1, head: { nodes: [{ id: "t1", author: { login: "bob" }, createdAt: at(1), body: "resolved one" }] } },
+      { isResolved: true, resolvedBy: { login: "alice" }, path: "src/b.rs", line: 2, head: { nodes: [{ id: "t4", author: { login: "mira" }, createdAt: at(1), body: "still wrong" }] } },
       { isResolved: false, isOutdated: true, path: "src/lib.rs", line: null, originalLine: 12, head: { nodes: [{ id: "t2", author: { login: "bob" }, authorAssociation: "CONTRIBUTOR", createdAt: at(1), body: "off by one here" }] },
         tail: { nodes: [{ id: "t2", author: { login: "bob" }, body: "off by one here" }, { id: "t3", author: { login: "mira" }, authorAssociation: "MEMBER", body: "agreed" }] } },
     ] },
   };
   const entries = liveEntries(pr, w);
   assert.ok(!entries.some((e) => ["autocraft-bot", "coderabbitai", "renovate[bot]"].includes(e.author) || /resume|resolved one/.test(e.body)), "ours, bots, bot commands and resolved threads are left out");
-  const thread = entries.find((e) => e.kind === "thread")!;
-  assert.ok(thread.path === "src/lib.rs" && thread.line === 12 && thread.outdated && thread.maintainer && thread.replies?.length === 1, "a thread keeps its place, outdatedness and replies, and a maintainer's reply ranks it");
-  assert.ok(entries.find((e) => e.author === "dana")?.maintainer, "a dashboard maintainer counts as one");
+  assert.ok(entries.some((e) => e.body === "still wrong" && e.maintainer), "the author cannot hide a maintainer's thread by resolving it");
+  const thread = entries.find((e) => e.kind === "thread" && e.author === "bob")!;
+  assert.ok(thread.path === "src/lib.rs" && thread.line === 12 && thread.outdated && thread.replies?.length === 1, "a thread keeps its place, outdatedness and replies");
+  assert.match(entryText(thread), /^--- review thread by bob at [^(]*\(outdated[^)]*\)\noff by one here\n  reply by mira \(maintainer\): agreed$/, "each author's words carry their own mark");
   const fitted = fitDiscussion(entries);
   assert.ok(fitted.length < entries.length && fitted.at(-1)!.kind === "note", "what does not fit is named");
   assert.ok(fitted.some((e) => e.author === "mira" && e.kind === undefined) && fitted.some((e) => e.author === "dana"), "maintainers' words are kept first");
@@ -340,7 +342,7 @@ test("a review reads the discussion maintainers first, gets the default branch's
     },
     taskState: async () => "running",
     inputs: {
-      item: async () => ({ title: "Add YAML config", body: "", comments: fitted }), parts: async () => [], question: async () => null,
+      item: async () => ({ title: "Add YAML config", body: "", comments: entries }), parts: async () => [], question: async () => null,
       isPr: async () => true, prDiff: async () => ({ ok: true, text: "diff --git a/src/lib.rs b/src/lib.rs\n" }), ciLogs: async () => [], quiet: async () => false,
       ownerStatements: async () => ["demo#3 (2026-01-01): We will not add a second config format."],
       standing: async () => ({ goal: "merge", started: null, approved: { login: "mira", at: at(1), via: "github" } }),

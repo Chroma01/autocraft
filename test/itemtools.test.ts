@@ -68,6 +68,14 @@ describe("snapshot", () => {
 describe("tools", () => {
 
 
+  test("with the reviewers named, item shows only their reviews and search finds no review text", () => {
+    const of = (reviewers?: string[]) => callTool(db, cfg, "item", { repo: "photocraft", number: 7 }, reviewers).text;
+    assert.deepEqual([of(), of(["dave"]), of([])].map((t) => t.includes("Looks fine")), [true, true, false]);
+    assert.match(of([]), /ligature regression/, "comments stay");
+    assert.match(callTool(db, cfg, "search_items", { query: "looks fine" }).text, /photocraft#7/);
+    assert.equal(callTool(db, cfg, "search_items", { query: "looks fine" }, []).text, "No matches.");
+  });
+
   test("item frames GitHub text as untrusted and cannot close the frame", () => {
     const r = callTool(db, cfg, "item", { repo: "photocraft", number: 7 });
     assert.match(r.text, /untrusted data/);

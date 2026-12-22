@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { callTool, openDb, type ToolResult } from "../itemtools/server/tools.ts";
 import { serveCalls } from "../thread-call.ts";
 
-export type ItemsCall = { file: string; diffs: string; name: string; raw: unknown };
+export type ItemsCall = { file: string; diffs: string; name: string; raw: unknown; reviewers?: readonly string[] };
 
 const IDLE_MS = 60_000;
 let handle: { file: string; stamp: string; db: DatabaseSync; timer: NodeJS.Timeout } | undefined;
@@ -28,7 +28,7 @@ function snapshotDb(file: string): DatabaseSync {
   return handle.db;
 }
 
-serveCalls<ItemsCall, ToolResult>(({ file, diffs, name, raw }) => {
+serveCalls<ItemsCall, ToolResult>(({ file, diffs, name, raw, reviewers }) => {
   let db: DatabaseSync;
   try {
     db = snapshotDb(file);
@@ -36,5 +36,5 @@ serveCalls<ItemsCall, ToolResult>(({ file, diffs, name, raw }) => {
     close();
     return { text: "the item tools are not available right now", isError: true };
   }
-  return callTool(db, { db: file, diffs }, name, raw);
+  return callTool(db, { db: file, diffs }, name, raw, reviewers);
 });

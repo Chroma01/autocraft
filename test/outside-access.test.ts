@@ -244,18 +244,39 @@ test("an author whose access stays unreadable neither fails the task nor holds t
   assert.deepEqual((await loadOutsideReads(db, [item])).get("app#7")!.open, [], "and the finding starts no fix-up");
 }));
 
-test("a fix-up's own live read of the pull request is gated", () => withDb(async (db) => {
-  await queryDb(db).run(queryDb(db).k.insertInto("main.items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", author: "lee", title: "t", body: "" }));
+/** The item's inputs as inputDeps reads them live, with GitHub answering `repository`. */
+async function readItem(db: Db, kind: "pr" | "issue", repository: Record<string, unknown>) {
+  await queryDb(db).run(queryDb(db).k.insertInto("main.items").values({ repo: item.repo, number: item.number, kind, state: "OPEN", author: "lee", title: "t", body: "" }));
   const dir = mkdtempSync(join(SCRATCH, "gh-"));
-  const pr = { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: [thread("sam", person("sam")), thread("mira", person("mira"), [person("sam")])] } };
-  writeFileSync(join(dir, "reply.json"), JSON.stringify({ data: { repository: { pullRequest: pr } } }));
+  writeFileSync(join(dir, "reply.json"), JSON.stringify({ data: { repository } }));
   writeFileSync(join(dir, "gh"), `#!/bin/sh\ncat '${join(dir, "reply.json")}'\n`, { mode: 0o755 });
   const path = process.env.PATH;
   process.env.PATH = `${dir}:${path}`;
   try {
-    const read = await inputDeps.item(db, item, { settled: () => false });
-    assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["Claim mira"], ["mira"]]);
+    return await inputDeps.item(db, item, { settled: () => false });
   } finally {
     process.env.PATH = path;
   }
+}
+
+test("a pull request's live read gates its outside findings and marks as a maintainer's only a writer's own words", () => withDb(async (db) => {
+  const nodes = [thread("sam", person("sam"), [person("mira")], "MEMBER"), thread("mira", person("mira"), [person("sam")])];
+  const read = await readItem(db, "pr", { pullRequest: { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes } } });
+  assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["Claim mira"], ["mira"]]);
+  assert.deepEqual(read.comments.map((e) => [e.author, e.maintainer, e.replies!.map((r) => [r.author, r.maintainer])]), [["sam", undefined, [["mira", true]]], ["mira", true, [["sam", undefined]]]]);
+}));
+
+test("an app's comment on an issue reaches no prompt", () => withDb(async (db) => {
+  const said = (author: By) => ({ author, createdAt: at(0), body: `Comment by ${author.login}` });
+  const read = await readItem(db, "issue", { issue: { comments: { nodes: [said(app("echo-app")), said(person("sam"))] } } });
+  assert.deepEqual(read.comments.map((e) => e.author), ["sam"]);
+}));
+
+test("words a session that changes code may not hear take no room from a writer's", () => withDb(async (db) => {
+  const { deps, turns } = stubs([BOUNDS]);
+  const flood = Array.from({ length: 20 }, (_, i) => ({ author: "sam", at: at(i + 1), body: "y".repeat(2000), kind: "review" as const }));
+  deps.inputs!.item = async () => ({ title: "t", body: "", comments: [{ author: "mira", at: at(0), body: `Keep the old flag${".".repeat(1900)}`, kind: "review" }, ...flood] });
+  const task = await addTask(db, "fix", { parts: [1] });
+  await runTask(db, await running(db, task), await runOf(db, task), fixKind, deps);
+  assert.ok(turns[0]!.prompt.includes("Keep the old flag") && !turns[0]!.prompt.includes("yyy"));
 }));
