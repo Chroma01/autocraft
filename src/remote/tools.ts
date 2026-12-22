@@ -23,6 +23,7 @@ import { relayWorkspaceCall } from "../build/workspace-relay.ts";
 import { WORKSPACE_SERVER, WORKSPACE_TOOLS, type WorkspaceToolResult } from "../build/workspace-tools.ts";
 import type { Mount, TaskBundle } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
+import { refreshLeaseLevels } from "./permission.ts";
 import { addPassages, loadLeaseBundle, loadLiveLease, loadPassageCount } from "../data/runners/index.ts";
 import { envVar } from "../env.ts";
 
@@ -84,7 +85,7 @@ export type TaskLease = { id: number; runId: number | null; login: string; serve
 
 /** The live lease of a secret with what its tools need from the call, or null. */
 export async function taskLease(db: Db, secret: string | undefined): Promise<TaskLease | null> {
-  const f = secret ? await loadLeaseBundle(db, secret, Date.now()) : null;
+  const f = secret ? await loadLeaseBundle(db, secret, Date.now(), (login) => refreshLeaseLevels(db, login)) : null;
   if (!f) return null;
   const b = JSON.parse(f.bundle) as Omit<TaskBundle, "callId">;
   return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null, ...(b.workspaceTools && { workspaceTools: b.workspaceTools }),
@@ -207,7 +208,7 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
     if (server === ITEM_SERVER) return await items(name, raw);
     if (server === REFERENCE_SERVER) return await reference(db, lease, name, raw);
     if (server === CONSUMERS_SERVER) return await consumers(db, lease, raw, opts.signal);
-    const live = async (): Promise<boolean> => (await db.fresh(() => loadLiveLease(db, secret, Date.now())))?.id === lease.id;
+    const live = async (): Promise<boolean> => (await db.fresh(() => loadLiveLease(db, secret, Date.now(), (login) => refreshLeaseLevels(db, login))))?.id === lease.id;
     return await relayWorkspaceCall(db, { id: lease.id, runId: lease.runId }, name, raw, { live, secret, ...opts });
   } catch (e) {
     if (e instanceof BadArgs) return { text: e.message, isError: true };

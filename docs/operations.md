@@ -153,7 +153,8 @@ Each person has a level on each tracked repo, `none`, `read` or `write`, and eve
 | Prompts, transcripts, job logs and errors, notes, security scans, quiet pull requests and the repo's audit rows | `write` |
 | Agent workspaces and builds | `write` |
 | The person's Task Runners take model calls that name the repo | `write` |
-| The person's comments and reviews count as a maintainer's | `write` |
+
+Whether a person's comments count as a maintainer's does not follow `write` alone: GitHub's author association on the repo and the role an operator gave count too.
 
 Permissions that name no repo:
 
@@ -162,7 +163,7 @@ Permissions that name no repo:
 
 An operator can lower a person to `read` or `none` on one repo, on the Access page, with `autocraft-server access lower <login> <owner/name> read|none`, or with the `lower_access` MCP tool; `restore` lifts it. The level that counts is then the lower of GitHub's and the operator's. Lowering limits AutoCraft only, not GitHub. It takes effect at once: the person's approvals there stop counting, their agent workspaces on the repo close, and the calls their Task Runners hold for it go back to the queue. An operator cannot be lowered. `access levels <login>` shows a person's level on every tracked repo.
 
-A level read from GitHub is read again as it ages, through the GitHub App for someone with only tokens or Task Runners. One that GitHub has not confirmed for an hour counts for nothing.
+A level read from GitHub is read again as it ages, through the GitHub App for someone with only tokens or Task Runners. One that GitHub has not confirmed for an hour counts for nothing, except that a call a Task Runner already runs goes on until GitHub answers that its user has write on no tracked repo.
 
 The frontend is the React app in `web/`. Build it before serving: `pnpm -C web install && pnpm -C web build` (writes `web/dist`). Without a build the server answers app pages with a 503 that says so. `VITE_MOCK=1 pnpm -C web build` builds a mockup on fake data that runs without the server. `VITE_BRANDING=neutral pnpm -C web build && VITE_BRANDING=neutral node scripts/web-branding.ts web/dist` builds the dashboard without the ArtCraft marks, for an installation that is not the ArtCraft team's: the AutoCraft mark (`web/public-neutral/autocraft-mark.svg`) is the logo and favicon, the sign-in, sign-out and error pages link it, link previews keep their title and description but have no image, and `web/dist` holds no ArtCraft file or mark drawing. The second command, the build step `scripts/web-branding.ts`, swaps the neutral build's public files and icon links (Vite copies the ArtCraft files into every build), records the branding in `web/dist/branding.json` and fails when the package does not match it; run it with the same `VITE_BRANDING` as the build. Without `VITE_BRANDING`, `pnpm -C web build` builds the branded dashboard as before, and the step is optional; any value but `artcraft` or `neutral` makes the step fail. The image build runs both (`--build-arg BRANDING`). The server follows the build it serves, with nothing to set at runtime, and reads the record again at each request, so a `web/dist` rebuilt in place with the other branding is followed without a restart: a `web/dist` without the record counts as branded, and a record it cannot read stops startup (a record that goes bad while the server runs is logged and the branding in use stays).
 

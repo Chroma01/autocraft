@@ -50,9 +50,8 @@ export async function mayCommand(db: Db, keys: DiscordKeys, discordUserId: strin
 }
 
 /**
- * Whether the sender's commands can run: mayCommand, and an operator gave the access row the role operator or maintainer (a viewer's
- * commands are refused, as request()'s act rule does). A maintainer by GitHub write access (source `github`) is left out: its
- * rights are scoped per repo by its dashboard session, and the control panel shows every tracked repo.
+ * Whether the sender's commands can run: mayCommand, and the access row's role is operator or maintainer (a viewer's commands are
+ * refused, as request()'s act rule does). What they may see and do on a repo follows their level on it, which the caller checks.
  */
 export async function mayRunCommands(db: Db, keys: DiscordKeys, discordUserId: string, login: string): Promise<boolean> {
   const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadAccess(db, [login])]);

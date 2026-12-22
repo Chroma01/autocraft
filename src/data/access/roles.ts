@@ -132,16 +132,16 @@ export async function unconfirmedLogins(db: Db, beforeIso: string): Promise<{ lo
 }
 
 /**
- * Ends the sessions (and cached permissions) of a `github` row whose write access GitHub has not confirmed for too long (since
- * `staleBefore` when given, read inside the transaction); the row stays, so a sign-in that GitHub confirms goes on with it. Audited
- * when a session ended; one `db.write`.
+ * Ends the sessions of a `github` row whose write access GitHub has not confirmed for too long (since `staleBefore` when given,
+ * read inside the transaction); the row stays, so a sign-in that GitHub confirms goes on with it, and so do the cached permissions,
+ * which age on their own and which the login's Task Runners count on. Audited when a session ended; one `db.write`.
  */
 export async function endUnconfirmedSessions(db: Db, login: Login, staleBefore?: string): Promise<number> {
   return await db.write(async () => {
     const q = queryDb(db);
     const row = await q.get(q.k.selectFrom("main.access").select("source_checked_at").where((eb) => kx.ciEq(db, "login", eb.val(login))).where("source", "=", "github"));
     if (!row || (staleBefore && row.source_checked_at !== null && row.source_checked_at >= staleBefore)) return 0;
-    const sessions = await endLoginSessions(db, login);
+    const sessions = Number((await q.run(q.k.deleteFrom("main.sessions").where((eb) => kx.ciEq(db, "login", eb.val(login))))).changes);
     if (sessions) await addAudit(db, [{ login: GITHUB_WRITE, action: "session-revoke", target: login, details: { reason: "unconfirmed", sessions } }]);
     return sessions;
   });

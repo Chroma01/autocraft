@@ -587,18 +587,6 @@ export async function listAuditPage(db: Db, f: AuditPageFilter): Promise<{ total
       const tail = before(eb.case().when(colon, ">", 0).then(eb.fn<string>("substr", [target, eb(colon, "+", eb.lit(1))])).else(eb.val("")).end(), "#");
       c.push(eb.or([kx.inList(db, head, f.repos), kx.inList(db, tail, f.repos)]));
     }
-    // Only rows whose target names one of these repos: its head or, for a `stage:repo` key, its tail.
-    if (f.repos !== undefined) {
-      const before = (x: Expression<string>, ch: string): Expression<string> => {
-        const at = eb.fn<number>("instr", [x, eb.val(ch)]);
-        return eb.case().when(at, ">", 0).then(eb.fn<string>("substr", [x, eb.lit(1), eb(at, "-", eb.lit(1))])).else(x).end();
-      };
-      const target = eb.ref("target") as Expression<string>;
-      const colon = eb.fn<number>("instr", [target, eb.val(":")]);
-      const head = before(before(before(target, ":"), "#"), "@");
-      const tail = before(eb.case().when(colon, ">", 0).then(eb.fn<string>("substr", [target, eb(colon, "+", eb.lit(1))])).else(eb.val("")).end(), "#");
-      c.push(eb.or([kx.inList(db, head, f.repos), kx.inList(db, tail, f.repos)]));
-    }
     if (f.hidden?.length) {
       // A target that names a repo: the repo itself, `repo#n`, `repo@sha`, `repo:...` (security rows) or `stage:repo` (breaker keys).
       const before = (x: Expression<string>, ch: string): Expression<string> => {

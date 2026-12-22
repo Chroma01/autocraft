@@ -33,9 +33,11 @@ export type PermissionDeps = { mint?: (owner: string) => Promise<string>; apiBas
 
 const cache = new Map<string, { at: number; value: AppPermission }>();
 const inflight = new Map<string, Promise<AppPermission>>();
+/** The last refreshLeaseLevels of each login, by lower-cased login. */
+const leaseReads = new Map<string, { at: number; read: Promise<void> }>();
 
 /** Test hook: forget every cached answer. */
-export function clearPermissionCache(): void { cache.clear(); inflight.clear(); }
+export function clearPermissionCache(): void { cache.clear(); inflight.clear(); leaseReads.clear(); }
 
 /** `login`'s permission on `repo` from the GitHub App: cached 60 s, concurrent lookups share one request. Written to repo_permissions. */
 export function appPermission(db: Db, login: string, repo: string, deps: PermissionDeps = {}): Promise<AppPermission> {
@@ -106,7 +108,7 @@ export const githubLevels = (permission: PermissionFn = (d, l, r) => appPermissi
 
 /**
  * Whether a login holds a repo permission now, for a surface with no dashboard session to read its level with: an operator's lowering
- * decides first, then a cached level younger than PERM_WRITE_TTL, else the source is asked, which refreshes the cache. When nothing
+ * decides first (read again after the source answered), then a cached level younger than PERM_WRITE_TTL, else the source is asked, which refreshes the cache. When nothing
  * can ask it, a cached level within PERM_READ_TTL decides, and with none it is unread, not a no. When it fails, the answer is
  * unknown, never a no.
  */
@@ -120,9 +122,11 @@ export async function freshPermission(source: LevelSource, db: Db, login: string
   const recent = within(had, PERM_WRITE_TTL);
   if (recent) return recent;
   const now = await source.live(db, login, repo);
+  const after = await known();
+  // Lowered while the source was asked.
+  if (loweredBelow(after?.lowered, p)) return { kind: "no" };
   if (now.kind === "level") return { kind: atLeast(now.level, REPO_PERMISSIONS[p]) ? "yes" : "no" };
   if (now.kind === "unknown") return now;
-  const after = await known();
   const read = within(after, PERM_READ_TTL);
   if (read) return read;
   // Nothing can tell: a dashboard sign-in reads it again.
@@ -171,4 +175,17 @@ export async function refreshLevels(db: Db, login: string, permission: Permissio
     return !s || now - Date.parse(s.checkedAt) >= (s.level === "write" ? REFRESH_AFTER : HOLD_MAX / 2);
   });
   await Promise.all(due.map((repo) => permission(db, login, repo)));
+}
+
+/**
+ * refreshLevels for a lease under way, whose heartbeats and tool calls all ask while GitHub cannot confirm its user: one read per
+ * login every APP_PERMISSION_TTL, shared by everything that asks meanwhile. A failed read is logged: the stored levels decide.
+ */
+export function refreshLeaseLevels(db: Db, login: string): Promise<void> {
+  const key = login.toLowerCase();
+  const last = leaseReads.get(key);
+  if (last && Date.now() - last.at < APP_PERMISSION_TTL) return last.read;
+  const read = refreshLevels(db, login).catch((e: unknown) => console.error(`levels of ${login}: ${(e as Error).message}`));
+  leaseReads.set(key, { at: Date.now(), read });
+  return read;
 }

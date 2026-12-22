@@ -13,7 +13,7 @@
 // app write. A repo's trusted users (src/data/access/trusted.ts), matched by GitHub id, may send only a bare `review`,
 // `investigate` or `fix-up` with no AutoCraft login (carryOutTrusted); anything more from them is answered with those forms, at
 // most once an hour. Answers go through write.ts.
-import { actorOf, trustedUser, type AccessRow, type TrustedUser } from "../data/access/index.ts";
+import { actorOf, loadLowered, permKey, trustedUser, type AccessRow, type TrustedUser } from "../data/access/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -333,7 +333,7 @@ const isStaff = (a: AccessRow | null): boolean => a?.role === "operator" || a?.r
  * this settles what a comment adds: who the commenter is, that the comment still says the same, the head it was written at for
  * an answer that may run work on a PR, and that it acts on its own item. "retry" when GitHub could not be read, "wait" while the
  * PR needs a read since the comment. A commenter the act rule would refuse for want of an AutoCraft role or of write access, who is
- * on the repo's trusted list, is carried out as a trusted user (carryOutTrusted); anyone else goes the way they did without it.
+ * on the repo's trusted list and not lowered there, is carried out as a trusted user (carryOutTrusted); anyone else goes the way they did without it.
  */
 async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: Date): Promise<Outcome> {
   const clock = deps.now ?? (() => new Date());
@@ -346,7 +346,11 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   }
   const bound = await boundAccess(db, r);
   // The trusted list is read only for a commenter the act rule refuses, so a maintainer's command costs nothing more.
-  const trusted = () => trustedUser(db, r.repo, Number(r.github_id));
+  // What an operator lowered on the repo wins over the list.
+  const trusted = async (): Promise<TrustedUser | null> => {
+    const listed = await trustedUser(db, r.repo, Number(r.github_id));
+    return listed && !loweredBelow((await loadLowered(db, [{ login: r.login, repo: r.repo }])).get(permKey(r.login, r.repo)), "act") ? listed : null;
+  };
   const entry = isStaff(bound) ? null : await trusted();
   if (entry) return await carryOutTrusted(db, d, r, deps, now, entry);
   if (!bound) return await nudge(db, d, r, deps, now);

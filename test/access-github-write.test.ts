@@ -164,6 +164,7 @@ test("the sweep ends an unconfirmed grant's sessions, role, tokens and workspace
   await setWorkspaces(db, "boss", "keeper", true);
   assert.equal((await getAccess(db, "keeper"))?.source, null);
   await age("idle", 2 * 3_600_000);
+  await db.run(db.k.updateTable("repo_permissions").set({ checked_at: new Date(Date.now() - 2 * 3_600_000).toISOString() }).where("login", "=", "idle"));
   assert.ok(await sweepUnconfirmed(db) >= 1);
   assert.equal((await fetch(new URL("/api/me", base), { headers: { cookie } })).status, 401);
   assert.equal((await getAccess(db, "idle"))?.source, "github");
