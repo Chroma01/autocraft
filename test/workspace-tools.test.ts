@@ -225,7 +225,7 @@ test("a command killed because its run ended is charged up to the kill in a sess
 test("a NUL or lone surrogate in a call's input or output fails neither that call nor those of a session rebuilt after it", async () => {
   const argsOf = async (id: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "args", "result"]).where("id", "=", id)))!;
   // Served as the relay serves a queued call: the command gets the bytes as sent, the row keeps a visible stand-in.
-  const args = { command: "cat > src/nul.bin; od -An -tx1 src/nul.bin; cat src/nul.bin", stdin: "a\0b" };
+  const args = { command: "cat > nul.bin; od -An -tx1 nul.bin; cat nul.bin", stdin: "a\0b" };
   const [id] = await addWorkspaceCalls(db, [{ workspace_id: ws, n: null, run_id: null, tool: "shell", args: JSON.stringify(args), state: "queued", result: null, created_at: new Date().toISOString(), started_at: null, deadline_at: null, finished_at: null }]);
   const rows = new WorkspaceRows(db, ws, new WorkspaceSession(db, api, ws), "test:1");
   await rows.serve(async () => [{ id: id!, tool: "shell", args: (await argsOf(id!)).args, runId: null }], () => undefined);
