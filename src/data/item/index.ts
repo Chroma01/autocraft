@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  AUTO_RULE, isTrustedActor, INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -1118,6 +1118,64 @@ export function instructionsFrom(rows: readonly unknown[], counts: (kind: string
     if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
   }
   return out;
+}
+
+/** Whether a command asks for an issue's work from its text at that time: typed, or the option that takes the text as it is now. */
+const takesText = (c: Command): boolean => (c.word === "implement" || c.word === "plan" || c.word === "review") && c.issueText !== "kept";
+/** Whether a command starts an issue's plan or implementation. */
+const startsWork = (c: Command): boolean => c.word === "implement" || c.word === "plan" || c.word === "merge";
+/** Whether a question offers to implement the issue from the text its work had: an `implement` that answers it takes up that offer. */
+const offersKept = (q: Question): boolean =>
+  [...q.recommendation, ...q.options.flatMap((o) => o.commands)].some((c) => c.word === "implement" && c.issueText !== "now");
+
+/**
+ * The time whose text the issue's work reads: when a person wrote the newest `implement`, `plan` or `review` (also `review and
+ * ...`). Every other command and answer goes on with the work, so it keeps the time; so does an `implement` that takes up a
+ * question's offer (offersKept) and a command marked `kept`, but not the option that takes the issue's text as it is now (Command
+ * `issueText`). A yes to a proposal counts at the message the proposal read. With no such command, the first go-ahead a person gave
+ * for the work, or null, the text as filed, when AutoCraft started the work itself (By.via `auto`) or nobody did. 2 statements.
+ */
+export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<string | null> {
+  const q = queryDb(db);
+  const [rows, questions] = await Promise.all([
+    q.all(q.k.selectFrom("item_events").select(["event_key", "kind", "data"]).where("repo", "=", issue.repo).where("number", "=", issue.number)
+      .where("kind", "in", ["command", "answer", "message", "proposal"]).orderBy("id")),
+    questionsOf(db, issue),
+  ]);
+  const wrote = new Map<string, string>();
+  let last: string | null = null, first: string | null = null, automatic = false;
+  let proposal: { at: string; commands: Command[] } | null = null;
+  for (const r of rows) {
+    const e = parse<{ by?: By; commands?: Command[] | null; recommendation?: Command[]; questionId?: number } | null>(r.data, null);
+    const by = e?.by;
+    if (!e || !by?.at) continue;
+    const said = e.commands ?? [];
+    if (by.via === "auto") { automatic ||= said.some(startsWork); continue; }
+    if (by.login === AUTO_RULE || by.via === "red-main" || isTrustedActor(by.login)) continue;
+    const key = r.event_key ?? "";
+    if (r.kind === "message") { wrote.set(key, by.at); continue; }
+    // What a message read later ran is stamped when it was read: the person wrote it when they sent the message.
+    let at = (key.startsWith("read:") ? wrote.get(key.slice("read:".length)) : undefined) ?? by.at;
+    if (r.kind === "proposal") { proposal = { at, commands: e.recommendation ?? [] }; continue; }
+    const question = r.kind === "answer" ? questions.find((x) => x.id === e.questionId) : undefined;
+    const proposed = question?.cause.kind === "recommendation" && !!question.cause.proposal;
+    const keeps = !!question && !proposed && offersKept(question);
+    let takes = said.some((c) => takesText(c) && !(keeps && c.word === "implement" && !c.reviewFirst));
+    let starts = said.some(startsWork);
+    if (question && said.some((c) => c.word === "yes")) {
+      if (proposed && proposal) {
+        at = proposal.at;
+        takes ||= proposal.commands.some(takesText);
+        starts ||= proposal.commands.some(startsWork);
+      } else {
+        takes ||= question.recommendation.some((c) => "issueText" in c && c.issueText === "now");
+        starts ||= question.recommendation.some(startsWork);
+      }
+    }
+    if (takes && (last === null || Date.parse(at) > Date.parse(last))) last = at;
+    if (starts && (first === null || Date.parse(at) < Date.parse(first))) first = at;
+  }
+  return last ?? (automatic ? null : first);
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

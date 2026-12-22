@@ -26,10 +26,11 @@ import { insertSession } from "../src/data/task/index.ts";
 import { endItemSessions } from "../src/task/stop.ts";
 import { turnTools } from "../src/task/session.ts";
 import { bundleOf } from "../src/remote/calls.ts";
-import { callTaskTool, taskLease } from "../src/remote/tools.ts";
+import { callTaskTool, taskLease, type TaskLease } from "../src/remote/tools.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { writeTestSnapshot } from "./test-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { savePermissions } from "../src/data/access/index.ts";
-import { writeTestSnapshot } from "./test-db.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-relay-"));
@@ -140,6 +141,33 @@ describe("workspace relay", async () => {
       }
     } finally {
       delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+    }
+  });
+
+  test("the item tools show neither an implementation nor a session on its pull request the issue as it is now", { timeout: 20_000 }, async () => {
+    const now = new Date().toISOString();
+    const issue = { repo: "photocraft", number: 7 }, pr = { repo: "photocraft", number: 8 };
+    await db.run(db.k.updateTable("items").set({ title: "Zebra export", body: "Edited since" }).where("repo", "=", issue.repo).where("number", "=", issue.number));
+    await db.run(db.k.insertInto("items").values({ ...pr, kind: "pr", state: "OPEN", title: "Zebra stripes", body: "b", author: "bot", created_at: now, updated_at: now }));
+    const row = await ensureItemRow(db, issue, "issue", now);
+    process.env.AUTOCRAFT_SNAPSHOT_DIR = dir;
+    await writeTestSnapshot(join(dir, "t.db"), join(dir, "items.db"));
+    const s = await session("task.implement");
+    try {
+      const lease = (await taskLease(db, s.secret))!;
+      const shown = async (l: TaskLease): Promise<boolean[]> => {
+        const [item, found] = await Promise.all([callTaskTool(db, l, s.secret, "items", "item", issue), callTaskTool(db, l, s.secret, "items", "search_items", { query: "zebra" })]);
+        assert.match(found.text, /photocraft#8/, "the search runs");
+        return [item.text.includes("Edited since"), found.text.includes("photocraft#7")];
+      };
+      assert.deepEqual(await shown(lease), [false, false], "its own implementation");
+      const review: TaskLease = { ...lease, item: pr, promptId: "task.review.find" };
+      assert.deepEqual(await shown(review), [true, true], "a pull request that does not implement it");
+      await writeItemRow(db, { ...row, prNumber: pr.number }, row.version);
+      assert.deepEqual(await shown(review), [false, false], "the pull request that implements it");
+    } finally {
+      delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+      await submitCall(db, s.secret, ok);
     }
   });
 

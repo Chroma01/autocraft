@@ -15,6 +15,7 @@ import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { outsideAccess, writersDiscussion, writersOf } from "./review/outside-access.ts";
 import { DISCUSSION_QUERY, discussionPeople, fitDiscussion, ISSUE_DISCUSSION_QUERY, liveEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
+import { IssueTextUnreadError, issueTextUnreadEnd, pinnedIssue } from "./pinned-issue.ts";
 import {
   addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
@@ -162,10 +163,12 @@ export type TurnReply = { callId: string; report: SessionReport | null; error?: 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
   /**
-   * The title, body and discussion (src/task/review/discussion.ts), read live and whole: sessionInput fits it to its budget. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
+   * The title, body and discussion (src/task/review/discussion.ts), read live and whole: sessionInput fits it to its budget. For a
+   * `task` that plans or implements an issue they are as at the maintainer's command (src/task/pinned-issue.ts), and `pinned`.
+   * With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
    * every open one with its newest comment (`open`, openFindings), and the head GitHub gave (`head`).
    */
-  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string }>;
+  item(db: Db, item: ItemKey, o?: { settled?: (id: string, at: string) => boolean; task?: Task }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string; pinned?: true }>;
   /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
@@ -337,13 +340,20 @@ async function liveDiscussion(repo: string, number: number, kind: "pr" | "issue"
 export const inputDeps: InputDeps = {
   async item(db, item, o) {
     const k = refKey(item.repo, item.number);
+    if (o?.task && (isIssueReview(o.task) || o.task.kind === "plan" || o.task.kind === "implement")) {
+      // An issue review that work follows without coming back gives that work its instructions, so it reads the same text.
+      const state = await loadItemRow(db, item);
+      const then = o.task.kind === "plan" || o.task.kind === "implement" ? o.task.kind : state?.afterReview;
+      if (then === "plan" || then === "implement") return await pinnedIssue(db, item, state, then, o.task.kind === "plan" ? o.task.instruction : null);
+    }
+    const settled = o?.settled;
     const row = (await loadItems(db, [{ repo: item.repo, number: item.number }], "text")).get(k);
     const own = await ownLoginTest(db, item.repo);
     const live = row ? await liveDiscussion(item.repo, item.number, row.kind === "pr" ? "pr" : "issue") : {};
     const w: Writers = { own, itemAuthor: row?.author ?? null, writers: await writersOf(db, item.repo, discussionPeople(live, own)) };
     const pr = row?.kind === "pr" ? live : null;
-    const access = pr && o ? await outsideAccess(db, item.repo, pr, own) : null;
-    const outside = pr && o && access ? outsideFindings(pr, own, access, o.settled) : [];
+    const access = pr && settled ? await outsideAccess(db, item.repo, pr, own) : null;
+    const outside = pr && settled && access ? outsideFindings(pr, own, access, settled) : [];
     const open: OutsideRef[] | undefined = pr && access ? openFindings(pr, own, access) : undefined;
     return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: liveEntries(live, w), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
   },
@@ -545,7 +555,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item, o.rows);
   // The inputs' reads go out together: each level of their awaits is one round trip, not one per read.
   const [read, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await db.together(() => Promise.all([
-    d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
+    d.item(db, task.item, { task }), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), task.restricted ? Promise.resolve([]) : d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run, o.rows), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo, o.rows),
@@ -557,7 +567,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   ]));
   // A session that changes code and a fix-up's check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
   // What they may not hear is taken out first, so it takes no room in the budget.
-  const item = { ...read, comments: fitDiscussion(gatedTask(task) ? await writersDiscussion(db, task.item.repo, read.comments) : read.comments) };
+  const heard = gatedTask(task) ? await writersDiscussion(db, task.item.repo, read.comments) : read.comments;
+  const item = { ...read, comments: fitDiscussion(heard, read.pinned ? { pinned: true } : {}) };
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
@@ -1167,6 +1178,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
       return (ended = sourceSizeEnd(task, kind.seed(task).at === "default-head", e.sha, e, e.message));
     }
+    // An issue whose text at the maintainer's command cannot be read back: a maintainer decides, and no model ran.
+    if (e instanceof IssueTextUnreadError) {
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = issueTextUnreadEnd(e));
+    }
     // A commit AutoCraft's clone lacks objects of, which its repair did not bring: no try and no infra failure, the item waits for a new head.
     if (e instanceof CloneIncompleteError) {
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
@@ -1593,7 +1609,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
   // try pushes it again when the push failed in the github layer (implement's beforeRun).
   const recordGate = async (st: GateStageRow, g: GateResult): Promise<void> =>
-    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g, ...(st.data.input.given && { given: st.data.input.given }) });
+    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g, ...(st.data.input.given && { given: st.data.input.given }), ...(st.data.input.issueTitle !== undefined && { issueTitle: st.data.input.issueTitle }) });
   const settled = async (st: GateStageRow, g: GateResult): Promise<void> => {
     await endStage(db, run.id, st.stage, g, c.now());
     await recordGate(st, g);
@@ -1820,6 +1836,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       input: {
         repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
         scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }), ...(c.given && { given: c.given }),
+        ...(task.kind === "implement" && { issueTitle: c.input.item.title }),
       },
     };
     const stage = gateStage(at.callId);
