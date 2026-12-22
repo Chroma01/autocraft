@@ -947,6 +947,8 @@ test("a resume its runner could never take starts a fresh session at once, and o
     const o: TurnRequest = { db, session, task, run, workspace: ws0, prompt, resume: null, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) };
     const request = await turnCallRequest(db, await itemSessionPrompt(db, task), o, of);
     assert.equal(request.writersOnly, true, "the item tools of a session that changes code show only writers' reviews");
+    const reads = async (scope: Task["scope"]) => (await turnCallRequest(db, await itemSessionPrompt(db, task), { ...o, task: { ...task, kind: "review", pushes: false, scope }, readOnly: true }, of)).writersOnly;
+    assert.deepEqual([await reads("fix-check"), await reads("full")], [true, undefined], "a fix-up's check too, and no other review");
     const id = String(await queueWorkspaceCall(db, request));
     await noteRun(db, run.id, { callId: id });
     return { of, run, id, o };

@@ -16,8 +16,8 @@ import type { Querier } from "../src/mirror.ts";
 import { OUTSIDE_READ_PREFIX, type OutsidePart, type SessionReport, type Task } from "../src/task/contract.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { freshOutside, listOutside, readOutside } from "../src/task/outside.ts";
-import type { LivePr } from "../src/task/review/discussion.ts";
-import { outsideAccess, writersDiscussion } from "../src/task/review/outside-access.ts";
+import { openFindings, type LivePr } from "../src/task/review/discussion.ts";
+import { outsideAccess, writersDiscussion, writersOf } from "../src/task/review/outside-access.ts";
 import { inputDeps, runTask, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -29,12 +29,12 @@ const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 10, min)).toISOString
 type By = { login: string; __typename?: string };
 const person = (login: string): By => ({ login, __typename: "User" });
 const app = (login: string): By => ({ login, __typename: "Bot" });
-const thread = (id: string, by: By, replies: By[] = [], association = "NONE") => ({
-  id, isResolved: false, isOutdated: false, path: "src/a.rs", line: 3,
-  head: { nodes: [{ id: `${id}c`, url: null as unknown as string, author: by, authorAssociation: association, createdAt: at(0), body: `Claim ${id}` }] },
-  tail: { nodes: replies.map((r, i) => ({ id: `${id}r${i}`, author: r, authorAssociation: association, createdAt: at(30 + i), body: `Reply by ${r.login}` })) },
+const thread = (id: string, by: By, replies: By[] = [], resolvedBy?: string) => ({
+  id, isResolved: resolvedBy !== undefined, resolvedBy: resolvedBy ? { login: resolvedBy } : null, isOutdated: false, path: "src/a.rs", line: 3,
+  head: { nodes: [{ id: `${id}c`, url: null as unknown as string, author: by, createdAt: at(0), body: `Claim ${id}` }] },
+  tail: { nodes: replies.map((r, i) => ({ id: `${id}r${i}`, author: r, createdAt: at(30 + i), body: `Reply by ${r.login}` })) },
 });
-const review = (id: string, by: By) => ({ id, url: null as unknown as string, author: by, authorAssociation: "MEMBER", createdAt: at(0), body: `Claim ${id}`, state: "CHANGES_REQUESTED" });
+const review = (id: string, by: By) => ({ id, url: null as unknown as string, author: by, createdAt: at(0), body: `Claim ${id}`, state: "CHANGES_REQUESTED" });
 const querier = (pr: LivePr) => ({ query: async () => ({ repository: { pullRequest: { headRefOid: HEAD, ...pr } } }) }) as unknown as Querier;
 
 /** `mira` can write, `sam` can only read; nothing can read anyone else's permission. */
@@ -55,7 +55,7 @@ test("only a person with confirmed write access and a listed app raise outside f
   const pr: LivePr = {
     reviews: { nodes: [review("R-mira", person("mira")), review("R-sam", person("sam")), review("R-stranger", person("stranger"))] },
     reviewThreads: { nodes: [
-      thread("mira", person("mira")), thread("sam", person("sam"), [], "MEMBER"), thread("stranger", person("stranger"), [person("mira")]),
+      thread("mira", person("mira")), thread("sam", person("sam")), thread("stranger", person("stranger"), [person("mira")]),
       thread("listed", app("coderabbitai"), [person("sam"), app("other-reviewer")]), thread("other", app("other-reviewer")),
       thread("lookalike", person("coderabbitai")), thread("suffix", person("coderabbitai[bot]")),
     ] },
@@ -73,6 +73,26 @@ test("only a person with confirmed write access and a listed app raise outside f
 
   await writeSetting(db, "outside_review_apps", "[]");
   assert.deepEqual((await read(pr)).map((f) => f.id).sort(), ["R-mira", "mira"], "an empty list counts no app");
+}));
+
+test("a writer's thread stays open until a writer or AutoCraft resolves it, an app's is closed by anyone, and a settled one does not come back", () => withDb(async (db) => {
+  const pr: LivePr = { reviewThreads: { nodes: [
+    thread("by-author", person("mira"), [], "sam"), thread("unread", person("mira"), [], "stranger"), thread("unnamed", person("mira"), [], ""),
+    thread("by-writer", person("mira"), [], "Mira"), thread("by-us", person("mira"), [], "autocraft-bot"),
+    thread("app", app("coderabbitai"), [], "sam"), thread("reader", person("sam"), [], "sam"),
+  ] } };
+  const own = (login: string | null) => login === "autocraft-bot";
+  const open = openFindings(pr, own, await outsideAccess(db, item.repo, pr, own));
+  assert.deepEqual(open.map((f) => f.id), ["by-author", "unread", "unnamed"]);
+  const settled = open.map((f, i): Part => ({ n: i + 1, title: "t", source: "outside", blocking: false, state: "dropped", outside: { id: f.id, login: f.login, access: "write", url: null, at: f.at, text: "" } }));
+  assert.deepEqual(freshOutside(open, settled), [], "one fix-up's outcome settles it, resolved or not");
+}));
+
+test("once GitHub's rate limit refuses a check, no more are sent and the rest are unknown", () => withDb(async (db) => {
+  let asked = 0;
+  const people = Array.from({ length: 30 }, (_, i) => `p${i}`);
+  const writers = await writersOf(db, item.repo, people, async (_db, login) => (asked++, login === "p3" ? { kind: "unknown", why: "rate limit", limited: true } : { kind: "yes" }));
+  assert.ok(asked < people.length && writers.has("p0") && !writers.has("p3") && !writers.has("p29"), `${asked} asked`);
 }));
 
 test("a permission check that fails counts its author out and stops nothing; each login is checked once", () => withDb(async (db) => {
@@ -260,7 +280,7 @@ async function readItem(db: Db, kind: "pr" | "issue", repository: Record<string,
 }
 
 test("a pull request's live read gates its outside findings and marks as a maintainer's only a writer's own words", () => withDb(async (db) => {
-  const nodes = [thread("sam", person("sam"), [person("mira")], "MEMBER"), thread("mira", person("mira"), [person("sam")])];
+  const nodes = [thread("sam", person("sam"), [person("mira")]), thread("mira", person("mira"), [person("sam")])];
   const read = await readItem(db, "pr", { pullRequest: { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes } } });
   assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["Claim mira"], ["mira"]]);
   assert.deepEqual(read.comments.map((e) => [e.author, e.maintainer, e.replies!.map((r) => [r.author, r.maintainer])]), [["sam", undefined, [["mira", true]]], ["mira", true, [["sam", undefined]]]]);

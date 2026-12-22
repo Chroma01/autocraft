@@ -598,11 +598,16 @@ test("a fresh outside finding at the landing takes its PR out only while a fix-u
   };
   const found = new Map([[1, [eve]]]);
   assert.deepEqual((await pass(async () => {}, found)).left, [1], "a fix-up would start: the PR leaves its car");
-  // Someone GitHub calls a member but who cannot write to the repo, and someone whose permission nothing can read.
+  // Someone who cannot write to the repo, and someone whose permission nothing can read.
   for (const login of ["sam", "stranger"]) {
-    const by = { ...eve, head: { nodes: [{ ...eve.head.nodes[0], author: { login }, authorAssociation: "MEMBER" }] } };
+    const by = { ...eve, head: { nodes: [{ ...eve.head.nodes[0], author: { login } }] } };
     assert.deepEqual(await pass(async () => {}, new Map([[1, [by]]])), { left: [], moved: true }, `${login} has no confirmed write access: the PR lands`);
   }
+  const resolved = (login: string, thread: object = eve) => new Map([[1, [{ ...thread, isResolved: true, resolvedBy: { login } }]]]);
+  assert.deepEqual((await pass(async () => {}, resolved("sam"))).left, [1], "someone without write access resolved the writer's thread: it still takes the PR out");
+  assert.deepEqual(await pass(async () => {}, resolved("eve")), { left: [], moved: true }, "a writer resolved it: the PR lands");
+  const rabbit = { ...eve, head: { nodes: [{ ...eve.head.nodes[0], author: { login: "coderabbitai", __typename: "Bot" } }] } };
+  assert.deepEqual(await pass(async () => {}, resolved("sam", rabbit)), { left: [], moved: true }, "anyone's resolution closes an app's thread");
   const paused = await pass(async (w) => { await w.db.prepare("UPDATE tracked_repos SET fix_on = 0 WHERE name = ?").run(REPO); }, found);
   assert.deepEqual(paused, { left: [], moved: true }, "the repo's Fix switch is off: it lands with the finding");
   const usedUp = await pass(async (w) => {

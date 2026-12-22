@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_REVIEW_BOTS, withoutBotBlocks } from "./bot-text.ts";
+import { oneLine, quoted } from "./quote.ts";
 
 export type Config = { db: string; diffs: string | null };
 export type ToolResult = { text: string; isError?: boolean };
@@ -181,10 +182,10 @@ function item(db: DatabaseSync, a: Record<string, string | number>, reviewers?: 
     ] : []),
     `comments: ${it.comments_count ?? 0} (showing the latest ${rows.length})`,
   ];
-  const parts = [head.join("\n"), `--- body ---\n${cut(withoutBotBlocks(it.body), 8000)}`];
+  const parts = [head.map(oneLine).join("\n"), `--- body ---\n${quoted(cut(withoutBotBlocks(it.body), 8000))}`];
   for (const c of rows) {
     const what = c.kind === "review" ? `review${c.review_state ? ` ${c.review_state.toLowerCase()}` : ""}` : "comment";
-    parts.push(`--- ${what} by ${c.author ?? "?"} at ${c.created_at ?? ""}${c.commit_oid ? ` on ${c.commit_oid.slice(0, 8)}` : ""} ---\n${cut(c.body, 2000)}`);
+    parts.push(`--- ${what} by ${c.author ?? "?"} at ${c.created_at ?? ""}${c.commit_oid ? ` on ${c.commit_oid.slice(0, 8)}` : ""} ---\n${quoted(cut(c.body, 2000))}`);
   }
   const body = cut(parts.join("\n"), MAX_RESULT - 4000);
   return { text: frame(`${it.repo}#${it.number}`, body) };
