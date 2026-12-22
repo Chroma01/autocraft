@@ -343,7 +343,7 @@ Requirements: Node 22 or later, `git` and `tar`, a signed-in harness (`claude` o
    mkdir -p ~/.local/bin && curl -fsSL <dashboard URL>/mcp/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft setup <dashboard URL>
    ```
    `setup` looks at what the machine lacks and, one item at a time, prints the problem and the command that fixes it, and runs the command only when you answer yes (see [setup](#setup)). It ends with `doctor`.
-2. Log in: behind Cloudflare Access, click **Add Task Runner** on the Connect page and run the `autocraft login <dashboard URL> --stdin --runner` command it shows and paste the credential it shows (once). Otherwise `setup <dashboard URL>` runs `autocraft login <dashboard URL> --runner`; approve the code on the Connect page. The URL must be `https` (`http` only for localhost).
+2. Log in: behind Cloudflare Access, click **Add Task Runner** on the Connect page and run the `autocraft login <dashboard URL> --stdin --runner` command it shows and paste the credential it shows (once). Otherwise `setup <dashboard URL>` runs `autocraft login <dashboard URL> --runner`; approve the code on the Connect page. Without a URL, `setup` points to the credential from Add Task Runner (or `/autocraft runner connect`) and `autocraft login <dashboard URL> --stdin --runner` first. The URL must be `https` (`http` only for localhost).
 3. Choose how the harness signs in:
 
    | Command | Harness login |

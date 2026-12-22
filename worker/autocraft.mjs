@@ -5428,8 +5428,8 @@ export function setupSteps(f) {
   }
   if (!f.loggedIn) {
     const other = f.server && f.loggedInTo && f.loggedInTo !== f.server;
-    if (f.server) out.push({ id: "login", problem: other ? `logged in to ${f.loggedInTo}, not to ${f.server}` : "not logged in to a dashboard", fix: `Log in to ${f.server}${other ? ` (this replaces the login to ${f.loggedInTo})` : ""}, then approve the code on its Connect page.`, cmd: `${f.me} login ${shq(f.server)} --runner` });
-    else out.push({ id: "login", problem: "not logged in to a dashboard", fix: "Run `autocraft setup <dashboard URL>`, or `autocraft login <dashboard URL> --runner`." });
+    if (f.server) out.push({ id: "login", problem: other ? `logged in to ${f.loggedInTo}, not to ${f.server}` : "not logged in to a dashboard", fix: `Log in to ${f.server}${other ? ` (this replaces the login to ${f.loggedInTo})` : ""}, then approve the code on its Connect page. With a credential from Add Task Runner there (or \`/autocraft runner connect\` in Discord), run \`autocraft login ${f.server} --stdin --runner\` and paste it instead.`, cmd: `${f.me} login ${shq(f.server)} --runner` });
+    else out.push({ id: "login", problem: "not logged in to a dashboard", fix: "Get a credential with Add Task Runner on the dashboard's Connect page (or `/autocraft runner connect` in Discord), then run `autocraft login <dashboard URL> --stdin --runner` and paste it. Where the server still approves device logins, `autocraft setup <dashboard URL>` or `autocraft login <dashboard URL> --runner` works too." });
   }
   return out;
 }
