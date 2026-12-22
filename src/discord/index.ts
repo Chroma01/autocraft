@@ -33,14 +33,18 @@ import { DiscordConfigError, readKeyFile, readTokenFile, type DiscordKeys } from
 import { forgetAuthor, forgetMessages, handleDispatch, setStatus } from "./store.ts";
 import { forgetFollowsOf } from "./threads.ts";
 import { ThreadResults } from "./results.ts";
-import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerChannels, loadRunnerRoles, markCommand, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
+import { ChannelAlerts } from "./channel-alerts.ts";
+import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerChannels, loadRunnerRoles, markAlerts, markCommand, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 type Channel = { id: string; name?: string; type?: number; parent_id?: string | null; position?: number; permission_overwrites?: Overwrite[] };
 const CATEGORY = 4;
 // Text, announcement and forum channels can be watched; their threads and forum posts count under them.
 const LISTED = new Set([0, 5, 15]);
+const FORUM = 15;
 
 /** Keeps the channel list the admin page shows; no message is involved. Rows of deleted channels are removed by handleDispatch, which runs first. */
 export async function handleMeta(db: Db, type: string, d: unknown): Promise<void> {
@@ -72,7 +76,7 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
       await saveCategories(db, channels.filter((c) => c.type === CATEGORY).map((c) => category(guildId, c)));
       await saveChannels(db, [
         ...channels.filter((c) => c.type !== CATEGORY && (c.type === undefined || LISTED.has(c.type)))
-          .map((c): ChannelReport => ({ channelId: c.id, guildId, guildName: x.name ?? null, name: c.name ?? null, position: c.position, categoryId: c.parent_id, viewable: guildPerms.viewable(guildId, c.id) })),
+          .map((c): ChannelReport => ({ channelId: c.id, guildId, guildName: x.name ?? null, name: c.name ?? null, position: c.position, categoryId: c.parent_id, viewable: guildPerms.viewable(guildId, c.id), forum: c.type === FORUM })),
         ...threads(guildId, x.threads ?? []),
       ]);
     });
@@ -80,7 +84,7 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
     await saveCategories(db, [category(x.guild_id, { id: x.id, name: x.name, position: x.position })]);
   } else if ((type === "CHANNEL_CREATE" || type === "CHANNEL_UPDATE") && x.id && x.guild_id && (x.type === undefined || LISTED.has(x.type))) {
     guildPerms.setChannel(x.guild_id, x.id, x.permission_overwrites);
-    await saveChannels(db, [{ channelId: x.id, guildId: x.guild_id, guildName: null, name: x.name ?? null, position: x.position, categoryId: x.parent_id, viewable: guildPerms.viewable(x.guild_id, x.id) }]);
+    await saveChannels(db, [{ channelId: x.id, guildId: x.guild_id, guildName: null, name: x.name ?? null, position: x.position, categoryId: x.parent_id, viewable: guildPerms.viewable(x.guild_id, x.id), forum: x.type === FORUM }]);
   } else if ((type === "THREAD_CREATE" || type === "THREAD_UPDATE") && x.id && x.guild_id) {
     await saveChannels(db, threads(x.guild_id, [x as Channel]));
   } else if (type === "THREAD_LIST_SYNC" && x.guild_id) {
@@ -170,6 +174,8 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   watchRunnerMembers(db, keys, rest, log, signal);
   const results = new ThreadResults({ db, keys, rest, log });
   results.start(signal);
+  // The health-check status board of each alert channel (src/discord/channel-alerts.ts).
+  new ChannelAlerts({ db, rest, log, baseUrl: envVar("BASE_URL") ?? null }).start(signal);
   const review = new ReviewChannel({ db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null, followed: () => void results.sync() });
   const pings = new Pings({ db, keys, rest, search, log, review, commands: new AtCommands({ db, keys, rest, log, followed: () => void results.sync() }) });
   const signals = new Signals({ db, keys, log });
@@ -192,11 +198,12 @@ const USAGE = `usage: autocraft-server discord forget --message <message link or
        autocraft-server discord review <channel id> | unreview <channel id>
        autocraft-server discord runner-channel <channel id> on|off
        autocraft-server discord command-channel <channel id> on|off
+       autocraft-server discord alerts-channel <channel id> on|off
        autocraft-server discord runner-roles [<guild id>] | runner-role add|remove <guild id> <role id> | roles [<guild id>]
        autocraft-server discord panel post <channel id>
        autocraft-server discord role-panel | role-panel set <channel id> <role id> | role-panel off
        autocraft-server discord filing list | add <owner/name> | remove <owner/name>
-       autocraft-server discord offer list | hide <name> | show <name>`;
+       autocraft-server discord offer list | hide <[owner/]name> | show <[owner/]name>`;
 
 function die(msg: string): never {
   console.error(msg);
@@ -247,7 +254,7 @@ async function discord(args: string[]): Promise<void> {
     }
   } else if (sub === "channels") {
     for (const c of await listChannelBriefs(db))
-      console.log(`${c.watched ? "watched " : "-       "} ${c.review ? "review " : "-      "} ${c.runner ? "runner " : "-      "} ${c.command ? "command " : "-       "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
+      console.log(`${c.watched ? "watched " : "-       "} ${c.review ? "review " : "-      "} ${c.runner ? "runner " : "-      "} ${c.command ? "command " : "-       "} ${c.alerts ? "alerts " : "-      "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
   } else if (sub === "command-channel" && a && (b === "on" || b === "off")) {
     if (!await markCommand(db, a, b === "on")) die("no such channel; the bot has not reported it");
     await audit(db, "cli", b === "on" ? "discord-command-channel" : "discord-uncommand-channel", a);
@@ -261,6 +268,12 @@ async function discord(args: string[]): Promise<void> {
     const guild = b === "on" ? (await loadRunnerChannels(db, [a])).get(a)?.guildId : undefined;
     const allowed = guild !== undefined && (await loadRunnerRoles(db, guild)).length > 0;
     console.log(b === "off" ? `no Task Runner may be connected in ${a}` : allowed ? `Task Runners may be connected in ${a}` : `the Task Runner switch of ${a} is on, but no role of its server is allowed: nobody can connect one yet`);
+  } else if (sub === "alerts-channel" && a && (b === "on" || b === "off")) {
+    const marked = await markAlerts(db, a, b === "on");
+    if (marked === "unknown") die("no such channel; the bot has not reported it");
+    if (marked === "forum") die("that is a forum channel, which takes posts, not messages: the status board cannot be kept there");
+    await audit(db, "cli", b === "on" ? "discord-alert-channel" : "discord-unalert-channel", a);
+    console.log(b === "on" ? `the status board of health checks is kept in ${a}` : `no status board of health checks in ${a}; the board is removed`);
   } else if (sub === "runner-roles") {
     const roles = await loadRunnerRoles(db, a);
     if (!roles.length) console.log("no role allows connecting a Task Runner: nobody can connect one");
@@ -320,14 +333,14 @@ async function discord(args: string[]): Promise<void> {
     console.log(`the Discord bot no longer files into ${b}`);
   } else if (sub === "offer" && a === "list") {
     const o = await offerState(db);
-    for (const r of o.repos) console.log(`${r.offered ? "offered" : "hidden "}  ${r.name}${r.label !== r.name ? `  (${r.label})` : ""}`);
+    for (const r of o.repos) console.log(`${r.offered ? "offered" : "hidden "}  ${shownRepo(r.name)}${r.label !== r.name ? `  (${r.label})` : ""}`);
     console.log(`${o.used} of ${o.max} places used`);
   } else if (sub === "offer" && (a === "hide" || a === "show") && b) {
-    if (!await setOffered(db, "cli", b, a === "show")) die(`${b} is not a public tracked repo`);
+    if (!await setOffered(db, "cli", repoArg(b), a === "show")) die(`${b} is not a public tracked repo`);
     console.log(`the Discord bot ${a === "show" ? "offers" : "no longer offers"} ${b}`);
   } else die(USAGE);
 }
 
 export const commands = {
-  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | review | unreview | runner-channel | runner-roles | runner-role add|remove | roles | panel post | command-channel on|off | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
+  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | review | unreview | runner-channel | alerts-channel | runner-roles | runner-role add|remove | roles | panel post | command-channel on|off | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
 };

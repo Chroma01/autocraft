@@ -141,7 +141,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   });
 
   // Round trip through the pod phases.
-  assert.equal(await podPhase("warm-publish", env({ AUTOCRAFT_WARM_TARGET: src.target, AUTOCRAFT_WARM_CARGO_HOME: src.cargoHome, AUTOCRAFT_WARM_REPO: "storytold/deckcraft", AUTOCRAFT_WARM_COMMIT: "a".repeat(40) })), 0);
+  assert.equal(await podPhase("warm-publish", env({ AUTOCRAFT_WARM_TARGET: src.target, AUTOCRAFT_WARM_CARGO_HOME: src.cargoHome, AUTOCRAFT_WARM_REPO: "home-org/deckcraft", AUTOCRAFT_WARM_COMMIT: "a".repeat(40) })), 0);
   const first = blobPuts();
   assert.ok(first > 0);
   const r1 = { target: join(tmp, "r1/target"), cargoHome: join(tmp, "r1/cargo") };
@@ -153,7 +153,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   assert.ok(!want.some((e) => e.path.includes("incremental") || e.path.startsWith("cargo/bin")), "exclusions and the CARGO_HOME subset hold");
 
   // Republishing the same tree uploads no blob.
-  const pub = (commit: string) => store.publish({ key: "deckcraft", repo: "storytold/deckcraft", commit, image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+  const pub = (commit: string) => store.publish({ key: "deckcraft", repo: "home-org/deckcraft", commit, image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
   assert.equal((await pub("a".repeat(40))).uploaded, 0);
   assert.equal(blobPuts(), first);
 
@@ -170,7 +170,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   sameTree(await walkTree({ target: r2.target, cargoHome: r2.cargo }), await walkTree(src));
 
   // A stored blob close to gc's age limit is uploaded again, which renews its time.
-  const refresh = await store.publish({ key: "deckcraft", repo: "storytold/deckcraft", commit: "b".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, minBlobAgeMs: 1 });
+  const refresh = await store.publish({ key: "deckcraft", repo: "home-org/deckcraft", commit: "b".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, minBlobAgeMs: 1 });
   assert.equal(refresh.uploaded, refresh.blobs);
 
   // gc keeps the newest three manifests and drops blobs only the older ones use, once they are old enough.
@@ -213,7 +213,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   const report = JSON.parse(readFileSync(msg, "utf8"));
   assert.deepEqual([report.warm, report.badBlobs], [null, [(rlib as { sha256: string }).sha256]]);
   assert.deepEqual([readdirSync(r8.target), readdirSync(r8.cargo)], [[], []]);
-  const fixed = await store.publish({ key: "deckcraft", repo: "storytold/deckcraft", commit: "e".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, recheck: report.badBlobs });
+  const fixed = await store.publish({ key: "deckcraft", repo: "home-org/deckcraft", commit: "e".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, recheck: report.badBlobs });
   assert.equal(fixed.repaired, 1);
   assert.ok(await store.restore("deckcraft", { target: join(tmp, "r9/target") }, [publicKey]));
 
@@ -232,7 +232,7 @@ test("warm store: two publishers of the same blob both succeed through the serve
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const src = makeTree(join(tmp, "src"));
   const store = () => new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } });
-  const pub = (key: string) => store().publish({ key, repo: "storytold/deckcraft", commit: "a".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+  const pub = (key: string) => store().publish({ key, repo: "home-org/deckcraft", commit: "a".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
   const [a, b] = await Promise.all([pub("one"), pub("two")]);
   assert.ok(a.uploaded > 0 && b.uploaded > 0, "both found the blobs missing");
   assert.ok(dav.refusedMoves() > 0, "the later move kept the stored blob");
@@ -290,7 +290,7 @@ test("warm restore onto a non-empty target: one built with this image and Cargo.
   writeFileSync(join(src.target, WARM_BASE_MARK), "{}");
   assert.ok(!(await walkTree(src)).some((e) => e.path.endsWith(WARM_BASE_MARK)));
   await new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } })
-    .publish({ key: "photocraft", repo: "storytold/photocraft", commit: "a".repeat(40), image: "rust:1", rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+    .publish({ key: "photocraft", repo: "home-org/photocraft", commit: "a".repeat(40), image: "rust:1", rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
   // The checkout is read-only, as in the build pod; the target dir is the writable volume inside it.
   const target = join(tmp, "checkout/target");
   mkdirSync(join(tmp, "checkout"));
@@ -327,7 +327,7 @@ test("warm restore: a producer's checkout gets old mtimes for unchanged files, a
   writeFileSync(join(tmp, "verify.pem"), publicKey.export({ type: "spki", format: "pem" }));
   const commit = "c".repeat(40);
   await new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } })
-    .publish({ key: "photocraft", repo: "storytold/photocraft", commit, image: "rust:1", rustc: null, envHash: "env-a", checkout: null, trimmed: true, source: makeTree(join(tmp, "src")), signKey: privateKey });
+    .publish({ key: "photocraft", repo: "home-org/photocraft", commit, image: "rust:1", rustc: null, envHash: "env-a", checkout: null, trimmed: true, source: makeTree(join(tmp, "src")), signKey: privateKey });
   const work = join(tmp, "work");
   for (const f of ["src/crates/a/lib.rs", "src/crates/b/lib.rs", "ext/craft-fonts/fonts.toml"]) {
     mkdirSync(join(work, f, ".."), { recursive: true });

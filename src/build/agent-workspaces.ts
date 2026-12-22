@@ -29,6 +29,7 @@ import { patchProblem } from "../worker/patch.ts";
 import { workspaceDiff } from "../task/diff.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
+import { kubeletMarker } from "./lost-nodes.ts";
 import { forgetBuildPods } from "./workspace-build.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
 import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./workspace-relay.ts";
@@ -224,7 +225,17 @@ export function patchState(setup: { state: string; result: string | null } | und
   if (setup.state === "queued" || setup.state === "running") return "queued";
   const r = setup.result ? parseResult(setup.result) : null;
   // The shell tool's first line is its status: `exited 0 after 0.2 s` when git applied the patch.
-  return r && !r.isError && r.text.startsWith("exited 0 ") ? "applied" : `failed: ${(r?.text ?? "no result").replace(/\s+/g, " ").slice(0, 300)}`;
+  if (r && !r.isError && r.text.startsWith("exited 0 ")) return "applied";
+  return `failed: ${r?.isError ? setupFailure(r.text) : (r?.text ?? "no result").replace(/\s+/g, " ").slice(0, 300)}`;
+}
+
+/**
+ * The text of a setup call that did not run git apply, as a model call's text says it: `failed: ` or `not run: ` first, and
+ * "call it again", which a setup cannot be. Without those, and with what to do instead.
+ */
+function setupFailure(text: string): string {
+  const reason = text.replace(/\s+/g, " ").replace(/^(?:(?:failed|not run): )+/, "").replace(/ \(it waited [^)]*\)/, "").replace(/[;,]? call it again[^.]*\.?/, "").trim().replace(/[.;,]$/, "");
+  return `${reason.slice(0, 250)}; the patch was not applied, so close the workspace and open a new one`;
 }
 
 export async function viewOf(db: Db, w: WorkspaceRow & { login: string }): Promise<WorkspaceView> {
@@ -473,8 +484,11 @@ export class AgentWorkspaceServer {
   /**
    * At start: rows an earlier runner left running. A build carries on from its saved progress (#build): its lines' start rows
    * are left to it, and its other rows (a status wait, a kill, a log tail, the file list, a read) are failed, since the build
-   * makes them again. Any other shell command the session started is handed back to it (it re-attaches); any other row is failed,
-   * since its outcome is unknown. A command that waited for an agent build slot asks again, keeping its place (resumeBuilds).
+   * makes them again. Any other shell command the session started is handed back to it (it re-attaches). A patch setup whose
+   * git apply had not started (no call number: it still waited for the workspace or the seed's fetch) runs again with the whole
+   * patch its row keeps while it runs; one whose stored patch an older runner's claim cut short is failed without applying it.
+   * Any other row is failed, since its outcome is unknown. A command that waited for an agent build slot asks again, keeping
+   * its place (resumeBuilds).
    */
   async recover(): Promise<void> {
     const left = await loadRunningAgentCalls(this.db);
@@ -486,8 +500,16 @@ export class AgentWorkspaceServer {
     }
     for (const r of left) {
       if (r.parent_id !== null && builds.has(r.parent_id)) continue;
+      // The session writes a call number just before git apply's exec, so a setup without one never reached the pod.
+      if (r.tool === SETUP_TOOL && r.n === null) {
+        // workspace_open ends every patch with a newline; one without it was cut by a claim that capped the row's args.
+        const patch = (parseArgs(r.args) as { patch?: unknown } | null)?.patch;
+        if (typeof patch === "string" && patch.endsWith("\n")) this.#run(r, true);
+        else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted before the patch was applied, and the patch stored with the setup is cut short", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
+        continue;
+      }
       if (r.tool === BUILD_TOOL || (r.n !== null && isToolName(r.tool))) this.#run(r, true);
-      else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
+      else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true }, r.tool === SETUP_TOOL ? parseArgs(r.args) : undefined)) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
     await Promise.all([...new Set((await loadAgentSlots(this.db)).map((r) => r.workspace_id))].map(async (id) => await this.sessionOf(id).resumeBuilds?.()
       .catch((e: unknown) => this.log(`agent workspaces: workspace ${id}: its waiting build commands were not resumed: ${(e as Error)?.message ?? e}`))));
@@ -526,7 +548,10 @@ export class AgentWorkspaceServer {
         if (await this.#settle(r.id, "failed", refusal(`the workspace's patch did not apply (${patch.slice("failed: ".length, 200)}); close it and open a new one with a patch against its base`))) await db.notify(REPLY_CHANNEL, String(r.id));
         continue;
       }
-      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set: { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) } }]);
+      // A setup keeps its whole patch (at most 5 MiB, checked at workspace_open) while it runs, so a runner that restarts before
+      // git apply starts can apply it (recover); #run cuts it once the setup ends.
+      const set = r.tool === SETUP_TOOL ? { state: "running", started_at: iso() } : { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) };
+      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set }]);
       if (!claimed.has(r.id)) continue;
       this.#run(r);
       started++;
@@ -538,13 +563,17 @@ export class AgentWorkspaceServer {
   #run(r: Row, resumed = false): void {
     this.#running.add(r.id);
     const args = parseArgs(r.args);
+    // A setup's claim left its args whole; they are cut in the write that settles it.
+    const cut = r.tool === SETUP_TOOL ? args ?? {} : undefined;
     void (async () => {
       try {
         if (r.tool === SETUP_TOOL) {
           const patch = (args as { patch?: unknown } | null)?.patch;
-          if (typeof patch !== "string") await this.#settle(r.id, "failed", refusal("the setup has no patch"));
+          if (typeof patch !== "string") await this.#settle(r.id, "failed", refusal("the setup has no patch"), cut);
           // The shell result says whether git applied it. A WorkspaceSession has settled the row already; the conditional settle keeps its result.
-          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id));
+          // The setup waits for the workspace and the seed's fetch until their own limits, not the call wait limit, so the patch
+          // goes onto the fetched base tree, and a fetch that fails or passes its deadline fails the setup.
+          else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id, { ownLimits: true, rowArgs: JSON.stringify(capJson(cut)) }), cut);
         } else if (r.tool === BUILD_TOOL) {
           let input: BuildInput | null = null;
           try { input = parseBuild((args ?? {}) as Record<string, unknown>); } catch (e) { await this.#settle(r.id, "failed", refusal((e as Error).message)); }
@@ -561,8 +590,10 @@ export class AgentWorkspaceServer {
           await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call(r.tool, args, r.id));
         }
       } catch (e) {
-        await this.#settle(r.id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true });
+        await this.#settle(r.id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true }, cut);
       }
+      // A row the session found settled already (a job restarted after settling it) was not written with the cut: cut it now, and let a failed write not skip the notify.
+      if (r.tool === SETUP_TOOL) await markCalls(this.db, [{ id: r.id, set: { args: JSON.stringify(capJson(args ?? {})) } }]).catch(() => {});
       await this.db.notify(REPLY_CHANNEL, String(r.id));
     })().catch(() => { /* the database is closed: the process is ending */ }).finally(() => this.#running.delete(r.id));
   }
@@ -762,8 +793,10 @@ export class AgentWorkspaceServer {
     }
   }
 
-  async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult): Promise<boolean> {
-    return (await markCalls(this.db, [{ id, where: ["queued", "running"], set: { state, result: JSON.stringify(res), finished_at: iso() } }])).has(id);
+  /** `args`: a setup's arguments, cut in the same write that ends it (its claim left them whole). */
+  async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult, args?: unknown): Promise<boolean> {
+    const set = { state, result: JSON.stringify(res), finished_at: iso(), ...(args === undefined ? {} : { args: JSON.stringify(capJson(args ?? {})) }) };
+    return (await markCalls(this.db, [{ id, where: ["queued", "running"], set }])).has(id);
   }
 
   /** Calls running on the sessions now. */
@@ -774,7 +807,7 @@ export class AgentWorkspaceServer {
 
 /** Serves agent workspace calls until `signal` aborts. Started by the runner next to the pod launcher; `guard` is the leader fence. */
 export function startAgentWorkspaces(db: Db, signal: AbortSignal, log: (line: string) => void, guard?: () => Promise<void>): void {
-  const cluster = inClusterApi();
+  const cluster = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   const api = cluster && guard ? guardedApi(cluster, guard) : cluster;
   const server = new AgentWorkspaceServer(db, api, log);
   let wake: (() => void) | null = null;

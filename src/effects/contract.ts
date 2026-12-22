@@ -3,12 +3,12 @@
 // item's state. The two exceptions of design 3.6, a refused merge and a missing token, come from the merge mechanics as
 // MergeEvents (src/merge/adapter.ts), never from an effect's outcome.
 import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
-import { INFRA_BACKOFF_MS, type DescriptionEdit, type FindingClass, type Severity } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type DescriptionEdit, type FindingClass, type PrReview, type Severity } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
-  "dismiss-review", "pr-description", "leave-merge",
+  "dismiss-review", "pr-description", "leave-merge", "outside-read",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -22,9 +22,10 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * `note`: a task reply's kind and model, which the writer passes to src/github/write.ts as the model note line. `own`: a review that
    * ran on its author's own restricted Task Runner (src/remote/restricted.ts), posted as that author (`as`) with their GitHub App user
    * authorization and never as AutoCraft; without one nothing is posted and the poster is told how to authorize where they asked
-   * (`replyRef`, a Discord reply; null: nowhere).
+   * (`replyRef`, a Discord reply; null: nowhere). `review`: a review of a pull request, posted as one pull request review with inline
+   * comments while the PR is open at its head; otherwise, or when GitHub refuses its anchors, `body` and `more` are posted as comments.
    */
-  | { kind: "comment"; body: string; note?: { kind: string; model: string | null }; own?: { replyRef: string | null }; more?: string[] }
+  | { kind: "comment"; body: string; note?: { kind: string; model: string | null }; own?: { replyRef: string | null }; more?: string[]; review?: PrReview }
   | { kind: "comment-edit"; commentId: string; body: string }
   /**
    * The one status comment per started item, edited when the state line changes. Set by the queue pass (absent on rows queued
@@ -107,6 +108,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * author is AutoCraft's; an edit already made counts as made (src/github/write.ts ghEditOwnPr).
    */
   | { kind: "pr-description"; parts: number[]; title?: string; edits: DescriptionEdit[] }
+  /**
+   * Reads the PR's open outside findings live and stores the reading at `head` (src/task/outside.ts readOutside); a read that failed
+   * counts as a failure at `head`, and one that found another head stores nothing. Then emits `outside-read`. Nothing waits on it; writes nothing to GitHub.
+   */
+  | { kind: "outside-read"; head: string }
 );
 
 export type EffectState = "pending" | "done" | "failed";

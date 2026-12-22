@@ -12,6 +12,7 @@ import { runRepin } from "./repin-run.ts";
 import { runTask } from "../session.ts";
 import { takeoverRun } from "../takeover.ts";
 import { reviewersOf } from "../takeover-text.ts";
+import { shownRef, shownRepo } from "../../owners.ts";
 
 /** Bounds on the item text placed in the prompt; the session reads the rest with its item tools. */
 const BODY_MAX = 20_000;
@@ -27,11 +28,11 @@ function prompt(input: SessionInput): string {
   const { task, item } = input;
   const reviewers = task.trigger.preset === "takeover" ? reviewersOf(task.trigger.takeover?.reviews ?? []) || "a maintainer" : null;
   const who = reviewers ?? task.requestedBy?.login ?? "a maintainer";
-  const ref = `${task.item.repo}#${task.item.number}`;
+  const ref = shownRef(task.item.repo, task.item.number);
   const out: string[] = [
     reviewers
-      ? `You are working for the maintainers of ${task.item.repo} on pull request ${ref}: ${reviewers} requested changes in a review, and its author did not act on it, so AutoCraft makes the requested changes.`
-      : `You are working for ${who}, a maintainer of ${task.item.repo}, on ${isPr(task) ? "pull request" : "issue"} ${ref}.`,
+      ? `You are working for the maintainers of ${shownRepo(task.item.repo)} on pull request ${ref}: ${reviewers} requested changes in a review, and its author did not act on it, so AutoCraft makes the requested changes.`
+      : `You are working for ${who}, a maintainer of ${shownRepo(task.item.repo)}, on ${isPr(task) ? "pull request" : "issue"} ${ref}.`,
     `The tree in /work/src is ${isPr(task) ? `the pull request's head ${task.headAtStart!.slice(0, 12)}` : "the default branch"}.`,
     `Form: ${readOnly(task) ? "a question" : "a change"}.`,
     ...(task.trigger.afterUpdate ? ["AutoCraft merged the default branch into the pull request before this task, as the maintainer asked: the head above holds that merge."] : []),

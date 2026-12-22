@@ -24,10 +24,12 @@ import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
 import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
+import { repoGatesSqlite } from "./db/repo-gates.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { weightAutoSqlite } from "./db/weight-auto.ts";
+import { carPrsRetiredSqlite } from "./db/car-prs-retired.ts";
 import { workspacesOffSqlite } from "./db/workspaces-off.ts";
 import { passRecordsEndedSqlite } from "./db/pass-records-ended.ts";
 import { inboxKeysSqlite } from "./db/inbox-keys.ts";
@@ -225,6 +227,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_repo_state", "train_marks", "TEXT"],
   // The train's recent rebuilds for outside pushes, for its rebuild cap (src/data/merge/train.ts OutsideState): JSON.
   ["merge_repo_state", "outside_state", "TEXT"],
+  // The landing whose merge commit was last built (src/merge/train/land.ts): JSON { expected, tip, at }, so a retry of the same
+  // pair is dated the same and builds the same commit.
+  ["merge_repo_state", "landing", "TEXT"],
   ["fixups", "source", "TEXT"],
   // A model patch waiting for its lint task: the patch, the task, the lint round and the lint state (pending, requeued).
   ["fixups", "patch", "TEXT"],
@@ -511,6 +516,13 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // Time a build pod run's pods waited, unscheduled, for room on a node, and since when its current pod waits: its deadline counts neither (src/build/launcher.ts).
   ["build_pod_runs", "waited_ms", "INTEGER NOT NULL DEFAULT 0"],
   ["build_pod_runs", "waiting_since", "TEXT"],
+  // The repo's Fix and Merge switches (src/data/control/switch.ts), each with who last flipped it and when; Review is `pipeline`.
+  ["tracked_repos", "fix_on", "INTEGER NOT NULL DEFAULT 0"],
+  ["tracked_repos", "fix_by", "TEXT"],
+  ["tracked_repos", "fix_at", "TEXT"],
+  ["tracked_repos", "merge_on", "INTEGER NOT NULL DEFAULT 0"],
+  ["tracked_repos", "merge_by", "TEXT"],
+  ["tracked_repos", "merge_at", "TEXT"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
@@ -738,6 +750,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The scheduler's score of a queued call's and a requested workspace's task (src/sched/pass.ts); NULL: no task.
   ["remote_calls", "sched_score", "REAL"],
   ["workspaces", "sched_score", "REAL"],
+  // Starts moved off a node whose kubelet the API server could not reach (src/build/workspace-launch.ts unreachableReseat).
+  ["workspaces", "kubelet_moves", "INTEGER NOT NULL DEFAULT 0"],
   // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim from a helper of 1.16.2 (STEER_HELPER, src/remote/calls.ts) or newer, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
   // Why a merge train car of one rides alone (src/merge/train/risk.ts aloneText): its PR was flagged risky when it was packed; null: not so.
@@ -778,11 +792,17 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // read. A session started again with logs read afresh records those. SQL NULL: nothing recorded (no such read, or a run started
   // before the column).
   ["task_runs", "no_log_checks", "TEXT"],
+  // An open run's turn loop state before its latest call (src/task/contract.ts TurnState), written with the call's note on the run,
+  // so a run that takes the call back after a park or a restart goes on with it: JSON. NULL: no call noted with one, or the run ended.
+  ["task_runs", "turn_state", "TEXT"],
   // When a person last asked for a plain issue review, investigated before or not; `investigate` clears it (src/item/contract.ts ItemRow.reviewAskedAt).
   ["item_state", "review_asked_at", "TEXT"],
   // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
   // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
   ["merge_batches", "rerun_refused_at", "TEXT"],
+  // 1: the car's integration PR is closed or merged, or is being closed (a silent car's, a sweep's close): no new car reuses it as a
+  // spare PR (src/merge/train/outside.ts prSlots), and the sweep closes it whatever waits. Set on every car row with that PR number.
+  ["merge_batches", "pr_retired", "INTEGER NOT NULL DEFAULT 0"],
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],
@@ -807,6 +827,13 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_channels", "command_message", "TEXT"],
   // When a manual break (pulled from the control panel, src/data/control/trips.ts pullBreak) ends by itself; NULL: until released.
   ["stage_trips", "expires_at", "TEXT"],
+  // 1: the health-check status board is kept in this channel and its failures and recoveries posted (src/discord/channel-alerts.ts); alerts_message is the board's message.
+  ["discord_channels", "alerts", "INTEGER NOT NULL DEFAULT 0"],
+  ["discord_channels", "alerts_message", "TEXT"],
+  // 1: a forum parent (Discord type 15), which takes posts and no plain message, so it cannot be an alert channel; set at the bot's next report.
+  ["discord_channels", "forum", "INTEGER NOT NULL DEFAULT 0"],
+  // Counts the times the status board was switched off, so a pass sees an off and on within one interval (src/discord/channel-alerts.ts).
+  ["discord_channels", "alerts_epoch", "INTEGER NOT NULL DEFAULT 0"],
   // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
   ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // A try that ran on its starter's restricted Task Runner: its error is that runner's own text, which the self-eval does not read.
@@ -837,6 +864,27 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "cf_client_hash", "TEXT"],
   // ms since epoch: when a Task Runner was last given a service token to move to; another is given only UPGRADE_RETRY_MS later.
   ["mcp_tokens", "cf_offered_at", "INTEGER"],
+  // JSON AutoReviewMark: the repo's automatic review of the PR was decided, once (src/item/contract.ts ItemRow.autoReview).
+  ["item_state", "auto_review", "TEXT"],
+  // When a sync last saw the PR marked ready for review (src/item/contract.ts ItemRow.readyAt).
+  ["item_state", "ready_at", "TEXT"],
+  // The highest part number a fix-up gave one of the PR's outside findings (src/item/contract.ts ItemRow.outsideN).
+  ["item_state", "outside_n", "INTEGER"],
+  // The open outside findings no fix-up works through before the merge, JSON (src/item/contract.ts ItemRow.outsideLeft).
+  ["item_state", "outside_left", "TEXT"],
+  // `github`: AutoCraft added the login as a maintainer because GitHub grants it write access to a tracked repo (src/dash/server/write-access.ts);
+  // NULL: an operator set the row. `source_checked_at`: when GitHub last confirmed that write access for a `github` row.
+  ["access", "source", "TEXT"],
+  ["access", "source_checked_at", "TEXT"],
+  // The blocked row's GitHub account, so a renamed account stays blocked (src/dash/server/write-access.ts); NULL when it never signed in.
+  ["access_blocks", "github_id", "INTEGER"],
+  // GitHub's repo identity (src/owners.ts keyById, keyOf): its databaseId, and its current name when that is not the key `name`.
+  ["repos", "github_id", "INTEGER"],
+  ["repos", "gh_name", "TEXT"],
+  // The repo's AutoCraft Enabled switch (src/data/control/switch.ts), with who last flipped it and when: 0, AutoCraft starts and writes nothing there.
+  ["tracked_repos", "enabled", "INTEGER NOT NULL DEFAULT 1"],
+  ["tracked_repos", "enabled_by", "TEXT"],
+  ["tracked_repos", "enabled_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -878,6 +926,10 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
   // A credential found by its service token's client id (src/data/access/tokens.ts loadCaller).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_cf_client ON mcp_tokens(cf_client_hash) WHERE cf_client_hash IS NOT NULL",
+  // The issue in work whose PR an item is (src/data/control/started.ts startedExpr): without it Postgres may scan the repo's
+  // item_state rows once per row it scopes, which took the label plan past the statement timeout.
+  "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.repos_github_id ON repos(github_id)",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
@@ -903,7 +955,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 39;
+const MIGRATION_VERSION = 40;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -948,10 +1000,12 @@ function backfill(db: DatabaseSync): void {
   sonarPrefixSqlite(db);
   repoSwitchSqlite(db);
   switchOffUnapprovedSqlite(db);
+  repoGatesSqlite(db);
   runsRecheckSqlite(db);
   ownersExplicitSqlite(db);
   linksOnRowsSqlite(db);
   weightAutoSqlite(db);
+  carPrsRetiredSqlite(db);
   workspacesOffSqlite(db);
   passRecordsEndedSqlite(db);
   inboxKeysSqlite(db);
@@ -1194,7 +1248,7 @@ function stampOf(db: DatabaseSync): string | null {
 }
 
 const ownerRows = (db: DatabaseSync): OwnerTable => ({
-  rows: db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[],
+  rows: db.prepare("SELECT name, owner, github_id, gh_name FROM main.repos").all() as OwnerRow[],
   home: (db.prepare("SELECT value FROM main.settings WHERE key = ?").get(HOME_OWNER_KEY) as { value: string } | undefined)?.value ?? null,
 });
 

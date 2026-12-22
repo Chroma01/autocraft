@@ -18,6 +18,7 @@ import { t } from "../../../../src/i18n/index.ts";
 import { Fold } from "./Fold";
 import { AGENT, ANSWER, platform, withAgent, withAnswer } from "./Runners";
 import { SectionTitle, touch } from "./SectionTitle";
+import { addedStaff } from "../../registry/permissions";
 
 type Service = McpTokenCreated["service"];
 /** The headers an agent sends: a Cloudflare Access service token's pair where the server is behind Access, else the bearer token. */
@@ -38,7 +39,7 @@ const facts = "text-xs text-ink/55";
 export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const api = useApi();
   const write = useWrite();
-  const staff = user.role !== "viewer";
+  const staff = addedStaff(user);
   const { data, error } = useQuery("mcp-tokens", (a) => a.mcp.tokens());
   const runners = useQuery("runners", (a) => a.runners.list(), { enabled: staff });
   const [form, setForm] = useState(false);

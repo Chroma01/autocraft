@@ -3,6 +3,7 @@
 // viewer only reads; anyone may list and revoke their own. Only an operator or a maintainer
 // makes a command token (`answer: true`): its agent may also send commands as its user, and it lasts 7 days.
 // Task Runner credentials come from a device login instead (runners.ts).
+import { isAddedStaff } from "./staff.ts";
 import type { McpTokenCreated, McpTokens } from "../../../web/src/api/types.ts";
 import { audit } from "../audit.ts";
 import { cfAccessConfig } from "../server/cf-access.ts";
@@ -23,6 +24,7 @@ export const tokens = async (db: Db, req: Req): Promise<McpTokens> => ({ tokens:
 /** `parent`: the token making this one (an agent's create_token); the new token ends no later than it, and the audit entry names it. */
 export async function create(db: Db, req: Req, parent?: TokenParent): Promise<McpTokenCreated> {
   if (req.user.role === "viewer") throw new HttpError(403, "viewers cannot make agent tokens");
+  if (!isAddedStaff(req.user)) throw new HttpError(403, "only operators and maintainers an operator added make agent tokens");
   const b = body(req);
   if (b.answer !== undefined && typeof b.answer !== "boolean") throw new HttpError(400, "answer must be true or false");
   if (b.run === true) throw new HttpError(400, "a Task Runner gets its credential from Add Task Runner on the Connect page");

@@ -42,7 +42,7 @@ describe("workspace relay", async () => {
     allocation.pollMs = 10;
     await addLogin(db, "cli", "bob", "maintainer", null);
     const now = new Date().toISOString();
-    await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
   });
@@ -161,12 +161,14 @@ describe("workspace relay", async () => {
     assert.ok((await calls(db, op({ id: String(s.ws) }))).calls.every((c) => c.notKept !== null));
   });
 
-  test("a tool call whose claim fails half way stays queued and runs at the next poll", { timeout: 20_000 }, async (t) => {
+  test("a tool call whose claim fails half way stays queued and runs at the next poll, also for a serve asked for during that claim", { timeout: 20_000 }, async (t) => {
     const s = await session();
     const fake: ToolSession = { call: async () => ({ text: "ran" }) };
     const server = (await WorkspaceServer.open(db, s.id, () => fake))!;
     const all = db.all.bind(db);
     let failed = false;
+    // A serve asked for while the failing claim is in flight, as a wake (CALL_CHANNEL) asks for one: it gets the pass after it.
+    const joined: Promise<void>[] = [];
     t.mock.method(db, "all", (async (q: Parameters<typeof db.all>[0], o?: Parameters<typeof db.all>[1]) => {
       // Enough frames to reach markCalls through the transaction and retry wrappers.
       const limit = Error.stackTraceLimit;
@@ -175,6 +177,7 @@ describe("workspace relay", async () => {
       Error.stackTraceLimit = limit;
       if (!failed && stack.includes("markCalls")) {
         failed = true;
+        joined.push(server.serve());
         throw new Error("the second write failed");
       }
       return await all(q, o);
@@ -184,6 +187,7 @@ describe("workspace relay", async () => {
     while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))) await new Promise((r) => setTimeout(r, 5));
     for (let i = 0; i < 100 && !failed; i++) await server.serve().catch(() => new Promise((r) => setTimeout(r, 5)));
     assert.ok(failed);
+    await Promise.all(joined);
     await server.serve();
     assert.equal((await relayed).text, "ran");
     await server.end();

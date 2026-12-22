@@ -3,6 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
+import { roleLive } from "./permissions.ts";
 import type { Login, LoginState, McpCaller, McpTokenRow, NewRunnerLogin, NewToken, Role, RunnerLoginRow, RunnerTokenRow, TokenScopes } from "./types.ts";
 
 const DAY = 86_400_000;
@@ -187,14 +188,18 @@ async function retireBearer(db: Db, by: string, id: number, tokenHash: string, c
   await q.run(q.k.updateTable("mcp_tokens").set({ token_hash: cfClientHash }).where("id", "=", id).where("cf_client_hash", "=", cfClientHash));
 }
 
-/** Joins `access` for the role and the workspaces permission (never a restricted runner's credential: loadRestrictedCaller) (granted, or turned off); moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
+/**
+ * Joins `access` for the role, its source and the workspaces permission (granted, or turned off); never a restricted runner's
+ * credential (loadRestrictedCaller). Null also while the role does not count (roleLive: a `github` row GitHub has not confirmed
+ * within HOLD_MAX), and then nothing moves. Otherwise moves `last_used_at`, and a runner's expiry, forward at most once a minute.
+ */
 export async function loadCaller(db: Db, hash: string, by: "token_hash" | "cf_client_hash" = "token_hash"): Promise<McpCaller | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   // The status row's report time (runners.remote_helpers) tells a Task Runner from a CLI login (taskRunnerOf).
   const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "t.cf_token_id", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"]).where(`t.${by}`, "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
-  if (!row) return null;
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "t.cf_token_id", "h.reported_at", "a.role", "a.source", "a.source_checked_at", "a.workspaces", "a.workspaces_off"]).where(`t.${by}`, "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
+  if (!row || !roleLive(row, nowMs)) return null;
   await retireBearer(db, by, row.id, row.token_hash, row.cf_client_hash);
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")

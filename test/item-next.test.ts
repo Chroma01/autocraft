@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, keptBeside, next, queuedHold } from "../src/item/next.ts";
+import { causeHolds, keptBeside, next, outsideReadEffect, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
 import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
@@ -15,6 +15,7 @@ import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind, TaskResult } from "../src/task/contract.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { outsideCounts } from "../src/task/outside.ts";
 import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -83,6 +84,51 @@ function decide(f: Facts): Next {
 const approved = (over: Partial<ItemRow> = {}) => row({ goal: "merge", approved: MIRA, started: MIRA, ...over });
 
 describe("next() on a pull request", () => {
+  test("an approved PR's open outside findings start a fix-up before the merge; nothing waits on their reading", () => {
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
+    const facts = (outside: PrFacts["review"]["outside"]) => pr({ row: approved(), review: { ...covered, outside } });
+    const at = (outside: PrFacts["review"]["outside"]) => decide(facts(outside));
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", url: null, at: NOW }));
+    assert.equal(at({ read: true, fresh: [], capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
+
+    // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up for them alone, before any merge step.
+    const fix = at({ read: true, fresh: ten, capped: false });
+    assert.ok(fix.type === "start-task" && fix.task.kind === "fix" && fix.task.trigger.outsideOnly === true, JSON.stringify(fix));
+    assert.equal(fix.task.trigger.outsideLast, undefined);
+    const last = at({ read: true, fresh: ten, capped: true });
+    assert.ok(last.type === "start-task" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
+    for (const left of ["fixes-off", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
+
+    // No reading at the head holds nothing: the read is sent beside the merge, once per head.
+    assert.equal(at({ read: false, fresh: [], capped: false }).type, "merge", "an unread head merges");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false }))?.kind, "outside-read");
+    assert.equal(outsideReadEffect(facts({ read: true, fresh: [], capped: false })), null, "one read per head");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false, updated: true })), null, "none at a head AutoCraft's own update pushed");
+
+    // Sessions: fix-ups for outside findings alone since the approval, whatever their outcome. Rounds: finished fix-ups that listed
+    // outside findings, at a head a fix-up of AutoCraft's pushed since the approval.
+    const listed = { summary: "", outsideN: 9 };
+    const tasks = [
+      task("fix", { id: 1, createdAt: "2026-11-29T08:00:00.000Z", headAtStart: "aaa1111", pushedHead: "bbb2222", endedAt: "2026-11-29T08:30:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 2, createdAt: "2026-11-29T09:10:00.000Z", headAtStart: "aaa1111", pushedHead: "ccc3333", endedAt: "2026-11-29T09:20:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 3, createdAt: "2026-11-29T09:30:00.000Z", headAtStart: "ccc3333", pushedHead: "ddd4444", endedAt: "2026-11-29T09:40:00.000Z", outcome: "pushed", result: listed, trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 4, createdAt: "2026-11-29T09:50:00.000Z", headAtStart: "ddd4444", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 5, createdAt: "2026-11-29T09:55:00.000Z", headAtStart: "ddd4444", outcome: "nothing-to-do", result: { summary: "" } }),
+      // Its listing's read kept failing and it ended before any session ran.
+      task("fix", { id: 6, createdAt: "2026-11-29T09:56:00.000Z", headAtStart: "ddd4444", state: "done", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
+    ];
+    assert.deepEqual(outsideCounts(tasks, MIRA.at), { sessions: 2, rounds: 1 }, "a failed one counts as a session, not a round, unless it ran no session; neither one before the approval nor one that listed none is a round");
+  });
+
+  test("`drop n` on an outside part drops it at once in the person's name, with no fresh check first", () => {
+    const part = { n: 3, title: "finding by eve at src/a.rs:3", source: "outside" as const, blocking: true, class: "regression" as const, taskId: 40, state: "listed" as const, outside: { id: "T1", login: "eve", url: null, at: NOW, text: "This breaks decoding." } };
+    const r = applyCommands(approved({ parts: [part] }), [{ word: "drop", part: 3 }], MIRA, { question: null, head: "aaa1111", live: { pushing: null, readOnly: [] } });
+    const p = r.row.parts.find((x) => x.n === 3)!;
+    assert.equal(p.state, "dropped");
+    assert.equal(p.droppedBy, MIRA.login);
+    assert.equal(p.verify, undefined, "no fresh review is asked for another reviewer's finding");
+  });
+
   test("walks an approved PR from the command to the merge", () => {
     const idle = decide(pr());
     assert.ok(idle.type === "done" && idle.state === "idle");
@@ -329,7 +375,7 @@ describe("next() on a pull request", () => {
     assert.ok(n.type === "merge", "the car on the current default branch decides");
     assert.equal(endsWithoutProgress({ kind: "ci-fix", scope: null, pushes: true }, "nothing-to-do", { summary: "", landing: { why: "fork-workflows", detail: ".github/workflows/ci.yml" } }), false, "that fix is no failed try");
     // The train ejected the head from a car as the culprit of its failure: that failure is the PR's own, and gets the CI fix.
-    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: null, failing: [{ id: "lint", check: "lint" }], onMain: null } };
+    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: null, failing: [{ id: "lint", check: "lint" }], onMain: null, source: "trace" as const, held: false } };
     const fixed = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...red }, merge: alone, landing: viaFix }));
     assert.ok(fixed.type === "start-task" && fixed.task.kind === "ci-fix" && fixed.task.trigger.failedBatch?.id === 8);
   });
@@ -352,10 +398,10 @@ describe("next() on a pull request", () => {
 
     const human = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, humanRule: "human-review" } }));
     assert.ok(human.type === "ask" && human.ask.kind === "cannot");
-    // A repin-failed refusal stored before the rename to "landing queue" still asks, in the new name.
-    const oldRepin = { reason: "the merge train could not repin dep to 12345678 for its car: lockfile", canClear: false, at: NOW };
+    // A repin-failed refusal stored stored while the page was named "Landing queue" still asks, in the current name.
+    const oldRepin = { reason: "the landing queue could not repin dep to 12345678 for its car: lockfile", canClear: false, at: NOW };
     const repin = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, refused: oldRepin, humanRule: "repin-failed" } }));
-    assert.ok(repin.type === "ask" && repin.ask.kind === "cannot" && repin.ask.text.includes("landing queue could not repin dep") && !repin.ask.text.includes("merge train"));
+    assert.ok(repin.type === "ask" && repin.ask.kind === "cannot" && repin.ask.text.includes("merge train could not repin dep") && !repin.ask.text.includes("landing queue"));
 
     // Two failed tries of ci-fix at this head: a question, never a third try.
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], noNewFailures: false as const };
@@ -502,7 +548,7 @@ describe("next() on a pull request", () => {
   test("a PR the train ejected from a car goes to its CI fix, and a re-approval keeps the full review", () => {
     const covered = { ...pr().review, finalCovered: true };
     const failing = [{ id: "test suite::adds", check: "test" }, { id: "test suite::subs", check: "test" }];
-    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: "named by the failure's trace", failing, onMain: null as string | null } };
+    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: "named by the failure's trace", failing, onMain: null as string | null, source: "trace" as const, held: false } };
     // Its own CI is green: without the ejection it would go into the next car.
     const stale = pr().ci;
     const fix = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone }));
@@ -590,7 +636,7 @@ describe("next() on a pull request", () => {
     const { openBatch, recordEjections } = await import("../src/data/merge/index.ts");
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), OLD = "9".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40), MOVED = "e".repeat(40);
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', '');`);
     const item = { repo: "app", number: 5 };
@@ -636,7 +682,7 @@ describe("next() on a pull request", () => {
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40), TIP2 = "f".repeat(40), MOVED = "e".repeat(40);
     const T2 = "2026-11-29T11:00:00.000Z", T3 = "2026-11-29T12:00:00.000Z";
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', '');`);
     await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
@@ -683,6 +729,64 @@ describe("next() on a pull request", () => {
     const held = decide(pr({ row: approved(), review: { ...pr().review, finalCovered: true }, merge: { ...pr().merge, ejected: merge.ejected }, tries }));
     assert.ok(held.type === "ask" && held.ask.cause.kind === "failed-twice", JSON.stringify(held));
     assert.equal(held.ask.cause.batch, car9);
+  });
+
+  test("a CI fix that finds nothing of the PR's does not set aside an ejection a car triage made or one that held: it counts as a failed try", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { openBatch, recordEjections } = await import("../src/data/merge/index.ts");
+    const { endRun, insertRun, insertTask, liveTasks, moveTask } = await import("../src/data/task/index.ts");
+    const { reduceItem } = await import("../src/item/reduce.ts");
+    const { saveSettings, SETTINGS } = await import("../src/data/control/index.ts");
+    const db = await connectDb(":memory:");
+    const H = "a".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, base_ref, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', 'main', '');`);
+    await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+    const item = { repo: "app", number: 5 };
+    await ensureItemRow(db, item, "pr", NOW);
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
+    const { id: car } = await openBatch(db, { repo: "app", baseSha: BASE, commitSha: TIP, parentId: null, taskId: null, members: [{ number: 5, head_oid: H }], at: NOW, build: null, runId: "1", prs: [5] });
+    await recordEjections(db, [{ repo: "app", number: 5, head: H, car, at: NOW, source: "triage", reason: "the car's triage names it" }]);
+    const facts = async (at: string) => { const f = await loadFacts(db, item, at); assert.ok(f?.kind === "pr"); return f; };
+    // Each try: a CI fix of the car (the one a step queued, else a new one) runs and finds the failure is not the PR's.
+    const notMine = async (at: string) => {
+      const t = (await liveTasks(db, item)).find((x) => x.kind === "ci-fix" && x.trigger.failedBatch?.id === car)
+        ?? await insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { failedBatch: { id: car, summary: null }, ciAt: TIP }, requestedBy: null, headAtStart: H }, NOW);
+      await moveTask(db, t.id, ["queued"], { state: "running", at });
+      const run = await insertRun(db, { taskId: t.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+      await endRun(db, run.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "cannot reproduce", notThePrs: true } }, { at });
+      await reduceItem(db, { item, at, kind: "run-ended", taskId: t.id, runId: run.id }, { prefetchSensitive: async () => {}, prefetchReads: async () => new Map() });
+    };
+    await notMine("2026-11-29T11:00:00.000Z");
+    const once = await facts("2026-11-29T11:00:00.000Z");
+    assert.equal(once.merge.ejected?.car, car, "the ejection still holds the head");
+    assert.equal(once.tries["ci-fix"]?.work, 1, "the end counts as a failed try");
+    const decideOn = (f: PrFacts) => decide(pr({ row: approved(), review: { ...pr().review, finalCovered: true }, merge: { ...pr().merge, ejected: f.merge.ejected }, tries: f.tries }));
+    const again = decideOn(once);
+    assert.ok(again.type === "start-task" && again.task.kind === "ci-fix" && again.task.trigger.failedBatch?.id === car, JSON.stringify(again));
+    await notMine("2026-11-29T12:00:00.000Z");
+    const twice = await facts("2026-11-29T12:00:00.000Z");
+    assert.equal(twice.merge.ejected?.car, car);
+    const asked = decideOn(twice);
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "failed-twice", "the second such end asks a person");
+
+    // The same holds for an ejection the trace made once the car rebuilt without the PR ran green (outcome held); a trace
+    // ejection that did not hold is still set aside by the first such end.
+    const fixTask = task("ci-fix", { id: 50, state: "running", headAtStart: "aaa1111", trigger: { failedBatch: { id: 8, summary: null } } });
+    const end = { end: "outcome" as const, outcome: "nothing-to-do" as const, result: { summary: "cannot reproduce", notThePrs: true } };
+    const ejection = (held: boolean) => ({ car: 8, commit: "ddd4444", reason: null, failing: [], onMain: null, source: "trace" as const, held });
+    const ended = (held: boolean) => { const f = pr({ row: approved(), merge: { ...pr().merge, ejected: ejection(held) } }); return applyIntent(f.row, { item: f.item, at: NOW, kind: "run-ended", taskId: 50, runId: 1 }, { facts: f, task: fixTask, end }); };
+    assert.equal(ended(true).release, null);
+    assert.equal(ended(false).release?.batch, 8);
+    // A CI fix on the moved default branch that finds the failure gone there sets a triage's ejection aside: the triage's
+    // evidence is of the car's base.
+    const onMainTask = task("ci-fix", { id: 51, state: "running", headAtStart: "aaa1111", trigger: { failedBatch: { id: 8, summary: null }, onMain: "eee5555" } });
+    const triaged = pr({ row: approved(), merge: { ...pr().merge, ejected: { ...ejection(false), source: "triage" as const, onMain: "eee5555" } } });
+    assert.equal(applyIntent(triaged.row, { item: triaged.item, at: NOW, kind: "run-ended", taskId: 51, runId: 1 }, { facts: triaged, task: onMainTask, end }).release?.batch, 8);
   });
 
   test("a CI fix that finds the failure not the PR's is no failed try: the branch takes the default branch, the failed jobs rerun, and only then a person is asked", async () => {
@@ -1176,8 +1280,9 @@ describe("next() on a pull request", () => {
     const { insertTask, moveTask } = await import("../src/data/task/index.ts");
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), UP = "b".repeat(40), MAIN = "c".repeat(40), H2 = "d".repeat(40);
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1), ('lib', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+      INSERT INTO settings (key, value) VALUES ('home_owner', 'acme') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
       INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${NOW}'), ('lib', 'app', 'm2', '[]', '${NOW}');
       INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${MAIN}', 'main', 'green', '[]', '[]', '${NOW}', '${NOW}', '${NOW}', '${NOW}');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
@@ -1239,7 +1344,7 @@ describe("next() on a pull request", () => {
       DELETE FROM pr_files WHERE repo = 'app' AND number = 5;
       UPDATE items SET changed_files = NULL WHERE repo = 'app' AND number = 5`);
 
-    // The upstream merges with its commit on the default branch: no autorepin of the PR, the landing-queue car repins it.
+    // The upstream merges with its commit on the default branch: no autorepin of the PR, the merge-train car repins it.
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for a pin on a commit");
     await db.script(`UPDATE items SET head_oid = '${"1".repeat(40)}' WHERE repo = 'app' AND number = 5`);
@@ -1282,7 +1387,7 @@ describe("next() on a pull request", () => {
     const { OFF_DEFAULT_MOVES } = await import("../src/item/contract.ts");
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), UP = "b".repeat(40), X = "3".repeat(40), MAIN = "c".repeat(40);
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1), ('lib', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
       INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${NOW}');
       INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${MAIN}', 'main', 'green', '[]', '[]', '${NOW}', '${NOW}', '${NOW}', '${NOW}');
@@ -1390,7 +1495,7 @@ describe("next() on a pull request", () => {
     const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
     const db = await connectDb(":memory:");
     const t = (h: number) => `2026-11-29T0${h}:00:00.000Z`;
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, review_decision) VALUES
         ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'five', 'acme/app', '', NULL), ('app', 6, 'pr', 'OPEN', '${"b".repeat(40)}', 'six', 'acme/app', '', NULL),
@@ -1465,7 +1570,7 @@ describe("next() on a pull request", () => {
     const db = await connectDb(":memory:");
     const HEAD = "a".repeat(40);
     const REVIEWED = "2026-11-20T09:00:00.000Z", BEFORE = "2026-11-20T21:00:00.000Z", AFTER = "2026-11-21T10:00:00.000Z";
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('off', 0);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1), ('off', 0, 0, 0);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('off', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, author) VALUES
         ('app', 5, 'pr', 'OPEN', '${HEAD}', 'five', 'acme/app', '', 'lee'), ('app', 6, 'pr', 'OPEN', '${HEAD}', 'six', 'acme/app', '', 'lee'),
@@ -1568,7 +1673,7 @@ describe("next() on a pull request", () => {
     const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
     const db = await connectDb(":memory:");
     const REVIEWED = "2026-11-20T09:00:00.000Z", NOW = "2026-11-20T12:00:00.000Z";
-    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline, fix_on, merge_on) VALUES ('app', 1, 1, 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, author) VALUES ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'five', 'acme/app', '', 'lee');`);
     const app5 = { repo: "app", number: 5 };
@@ -1612,7 +1717,7 @@ describe("next() on a pull request", () => {
     const { bodyRefs } = await import("../src/deps/links.ts");
     // The owner names in the text are checked against the repos' owners, which the test sets rather than taking from another test's database.
     const { loadOwners } = await import("../src/owners.ts");
-    loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }, { name: "lib", owner: "acme" }], home: null }));
+    loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }, { name: "lib", owner: "acme" }], home: "acme" }));
     const refs = (body: string) => bodyRefs(body, "app", ["app", "lib"]).map((k) => k.number);
     assert.deepEqual(refs("Needs acme/lib#13 and lib#14 first."), [13, 14]);
     assert.deepEqual(refs("<!-- depends on lib#1 -->\n> depends on lib#2\n```\ndepends on lib#3\n```\n`needs lib#4`\nThis depends heavily on lib#5.\nFixes #3"), []);

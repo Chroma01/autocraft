@@ -7,7 +7,7 @@ import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
 import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import { ownedBy } from "../owners.ts";
+import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
@@ -118,10 +118,13 @@ export function recommendedImplement(rec: Recommendation | null | undefined): Ex
   return implement && !commands.some((c) => STOPS_IMPLEMENT.has(c.word)) ? implement : null;
 }
 
-/** The parts with instructions for the implementation added as a person's planned part, once. */
-export function withInstructions(parts: readonly Part[], instructions: string | undefined): Part[] {
+/**
+ * The parts with instructions for the implementation added as a person's planned part, once, numbered after the parts and `floor`
+ * (the item's highest outside finding number, ItemRow.outsideN).
+ */
+export function withInstructions(parts: readonly Part[], instructions: string | undefined, floor = 0): Part[] {
   if (!instructions || parts.some((p) => p.source === "person" && p.title === instructions)) return [...parts];
-  return [...parts, { n: Math.max(0, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
+  return [...parts, { n: Math.max(0, floor, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
 }
 
 /** The head the person saw (`head` of a request, a command or an answer event); null when the surface did not give one. */
@@ -235,16 +238,18 @@ export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? [])
 export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
   (f?.links?.waitsOn ?? []).flatMap((l) => (l.hold && (l.state === "open" || l.state === "closed") ? [{ item: l.item, source: l.source === "after" ? "after" as const : "body" as const }] : []));
 
-/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
+/** The pins among `pins` a target `[owner/]<repo>@<commit>` names (parsePinRef; writtenRepo's rules for the repo). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
   const m = parsePinRef(target);
-  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && (m.owner === null || ownedBy(p.upstream, m.owner)) && p.commit.startsWith(m.commit)) : [];
+  const repo = m && writtenRepo(m.owner, m.name);
+  return m && repo ? pins.filter((p) => p.upstream === repo && p.commit.startsWith(m.commit)) : [];
 }
 
-/** The links among `linked` to the pull request a target as written names. */
+/** The links among `linked` to the pull request a target as written names (writtenRepo's rules for the repo). */
 function linkedNamed(linked: readonly Linked[], target: string): Linked[] {
   const ref = parsePrRef(target);
-  return ref ? linked.filter((l) => l.item.repo.toLowerCase() === ref.name.toLowerCase() && l.item.number === ref.number) : [];
+  const repo = ref && writtenRepo(ref.owner, ref.name);
+  return ref && repo ? linked.filter((l) => l.item.repo === repo && l.item.number === ref.number) : [];
 }
 
 /** An autorepin target's upstream in a tracked repo and its `via` branch, for the task's trigger; none for `off` or another repo. */
@@ -319,7 +324,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         if (!found.length) return no(typeof c.part === "number" ? t("{ref} has no part {n}.", { ref, n: c.part }) : t("No open part of {ref} matches “{words}”.", { ref, words: c.part }));
         if (found.length > 1) return no(t("“{words}” names parts {parts} of {ref}: drop them by number.", { ref, words: String(c.part), parts: listOf(found.map((p) => p.n)) }));
         if (found[0]!.state === "fixed") return no(t("Part {n} of {ref} is fixed already.", { ref, n: found[0]!.n }));
-        if (found[0]!.verify?.verdict === "confirmed") return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
+        if (found[0]!.verify?.verdict === "confirmed" && !found[0]!.outside) return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
         break;
       }
       case "resume":
@@ -541,7 +546,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         start(reviews ? "review" : "implement");
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
-        r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
         if (c.reviewFirst === true && !investigates) issueReviewAsked();
         if (investigates) {
           investigation();
@@ -588,7 +593,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           r.approved = c.thenMerge ? keepApproval() : null;
           r.fullReview = false;
           if (!ended || recommended) r.afterReview = "plan";
-          r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+          r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
           if (investigates) investigation();
           else issueReviewAsked();
           lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
@@ -674,6 +679,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "drop": {
         const [p] = partNamed(r, c.part);
         if (!p || p.state === "fixed") break;
+        // An outside part is dropped at once in the person's name: it came from another reviewer, so no fresh review is asked first.
+        if (p.outside) {
+          p.state = "dropped";
+          p.droppedBy = by.login;
+          p.droppedAt = by.at;
+          delete p.verify;
+          lines.push(t("Dropped: part {n}.", { n: p.n }));
+          break;
+        }
         // A classed blocker is dropped only once a fresh review of the head has read it (Part.verify): that review drops it, or confirms it.
         if (verifiedClass(p) && p.verify === undefined) {
           p.verify = { want: "drop", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };

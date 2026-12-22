@@ -6,6 +6,7 @@ import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
 import type { InputDeps, SessionDeps, TurnAs, TurnReply } from "./session.ts";
 import type { UpstreamClones } from "./upstreams.ts";
+import type { EjectSource } from "../merge/train/types.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -79,6 +80,35 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
   implement: "Implements the issue as planned.",
 };
 
+/**
+ * An outside finding as a fix-up reads it live (src/task/outside.ts): an open review thread or a review body on the pull request by
+ * anyone but AutoCraft. `id`: GitHub's id of the thread or review; `at`: its newest comment; `text`: what it says, with a thread's
+ * latest replies, cut to its budget (untrusted).
+ */
+export type OutsideFinding = OutsideRef & { text: string };
+/**
+ * Where an outside finding is, without its text: what a reading of the pull request's open outside findings keeps
+ * (outside_reads) and what the status comment names for one no fix-up worked through.
+ */
+export type OutsideRef = { id: string; kind: "thread" | "review"; login: string; url: string | null; at: string; file?: string; line?: number };
+/**
+ * An outside part's title: who raised it and where, never what it says ("finding by <login> at <file>:<line>", "review by
+ * <login>"). Its text stays in OutsideSource.text.
+ */
+export const outsideTitle = (p: Pick<OutsideRef, "kind" | "login" | "file" | "line">): string =>
+  (p.kind === "review" ? `review by ${p.login}` : `finding by ${p.login}${p.file ? ` at ${p.file}${p.line ? `:${p.line}` : ""}` : ""}`);
+
+/** An outside finding a fix task lists as its part `n`. */
+export type OutsidePart = OutsideFinding & { n: number };
+export const OUTSIDE_OUTCOMES = ["fixed", "not-changed", "follow-up"] as const;
+/**
+ * The outcome a fix-up gave an outside part: `fixed` in its change (or already made at its head); `not-changed`, with the reason
+ * and the file:line that shows it; `follow-up`, real but outside the pull request's purpose, with its issue's `title` and `body` in
+ * the session's own words. `lens`: the review lens that would have caught a real one. `blocking`, with its `class` when it names one:
+ * a follow-up of a fix-up that changes no file for outside findings (TaskTrigger.outsideLast) that blocks the merge.
+ */
+export type OutsideOutcome = OutsidePart & { outcome: (typeof OUTSIDE_OUTCOMES)[number]; reason?: string; severity?: Severity; lens?: string; title?: string; body?: string; blocking?: true; class?: FindingClass };
+
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
   /**
@@ -91,6 +121,20 @@ export type TaskTrigger = {
    * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
    */
   parts?: number[];
+  /**
+   * `fix`: the outside findings the run lists beside its parts (src/task/outside.ts), each under the part number it gives it. Set
+   * for the run by the fix kind's beforeRun from the rows it listed for the task (outside_findings); not stored with the task.
+   */
+  outside?: OutsidePart[];
+  /** `fix`: started for open outside findings alone, with no part of the item to make (src/item/next.ts). */
+  outsideOnly?: true;
+  /**
+   * `fix`: started once outside findings had their fix-ups since the approval (src/task/outside.ts outsideCapped): it changes no
+   * file for outside findings, and gives each a reason or a follow-up, a blocking one with its class, which asks a person
+   * (src/item/reduce.ts outsideEnds). Its fix-check carries it too: a reason the check rejects becomes a follow-up, not a part to
+   * make (fixCheckEnds).
+   */
+  outsideLast?: true;
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];
@@ -273,8 +317,22 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
  * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
+ * `fix`: how to fix it, in the review's words. `suggestion`: the exact replacement of lines `start` to `end` of `file` at the reviewed
+ * head, for a small fix inside the diff; posted as a suggested change.
  */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass };
+export type Finding = {
+  title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass;
+  fix?: string; suggestion?: Suggestion;
+};
+/** A finding's replacement for lines `start` to `end` (1-based, inclusive) of its file at the reviewed head. */
+export type Suggestion = { start: number; end: number; code: string };
+
+/**
+ * A review posted on a pull request as one GitHub pull request review at `head`: `body`, and one comment per finding anchored on a
+ * line of the PR's diff (`line`, or the range `startLine` to `line`). Its effect's comment body is the same review as one comment,
+ * which is posted instead when GitHub refuses the anchors or the head moved.
+ */
+export type PrReview = { head: string; body: string; comments: { path: string; line: number; startLine?: number; body: string }[] };
 /**
  * Work a task found beside its own, filed as a follow-up issue after the merge: `file` and `line` say where (the issue's
  * Location), `severity` how much it matters (a low one is noted on the item, not filed).
@@ -381,6 +439,10 @@ export type TaskResult = {
   summary: string;
   /** `replied`: the reply text, posted on the item's conversation and on the surface that asked. */
   reply?: string;
+  /** A review of a pull request: the reply as a pull request review with inline comments, posted in place of `reply` on GitHub. */
+  prReview?: PrReview;
+  /** Reviews: the reviewer's account of what it read and traced, posted folded under the findings. */
+  checked?: string;
   /** Reviews: findings become parts. */
   findings?: Finding[];
   /** Non-blocking work filed as follow-up issues. */
@@ -392,6 +454,11 @@ export type TaskResult = {
   uncovered?: string[];
   /** Verification review: targeted parts explicitly found absent after checking the current source. */
   verifiedClear?: number[];
+  /**
+   * Reviews of automatic work in a repo whose Fix switch is off (ItemStanding.fixesOff): the findings are posted as suggestions, and
+   * the closing recommendation says AutoCraft pushes no fix of its own.
+   */
+  suggestions?: true;
   /**
    * Reviews of a pull request: what the code does by type, whatever its label says (ChangeType). The automatic merge rule merges
    * only a head whose reviews state it and find none of the three.
@@ -409,6 +476,13 @@ export type TaskResult = {
   accepted?: boolean;
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
+  /**
+   * `fix` (pushed, nothing-to-do): the outside findings the run listed and the outcome the session gave each (src/task/outside.ts);
+   * one with no readable outcome is left out, so the next fix-up lists it again. The reducer adds them as outside parts.
+   */
+  outside?: OutsideOutcome[];
+  /** `fix`: the highest part number the run gave an outside finding, settled or not (ItemRow.outsideN). */
+  outsideN?: number;
   /**
    * `fix`, `do` a person asked for with instructions: the parts of the item those instructions leave out of the pull request, as
    * the session read them (SessionReport.dropped). The reducer drops each one the instructions name by number (personDrops).
@@ -735,7 +809,27 @@ export type TaskRun = {
    * whose session starts again with logs read afresh records what those show instead.
    */
   noLogChecks?: string[] | null;
+  /** The turn loop's state before the run's latest call (TurnState), noted with that call; absent when none was, and once the run ends. */
+  turnState?: TurnState;
 };
+
+/** The asks a try's turn loop counts, each with its own cap (src/task/session.ts turns). */
+export type TurnCounts = { refusals: number; reportAsks: number; emptyAsks: number; unusableAsks: number; lintAsks: number };
+
+/**
+ * A lint fix turn under way: the call whose report the posted-text lint refused, that report, the problems and the model it ran on.
+ * Whatever keeps the fix turn from giving a usable report ends the try with this report, without the refused texts. `end`: that
+ * end, as the try's plan finishes it, kept for a try that cannot go on from the fix call at all (its workspace lost); absent
+ * for a report the kind would push.
+ */
+export type LintFix = { call: string; report: SessionReport; problems: TextProblem[]; model?: string; end?: RunEnd };
+
+/**
+ * A turn loop's state before a turn: the turns taken, the asks counted, the follow-ups asked so far as a new session reads them
+ * (the fresh prompt's tail), and the lint fix that turn is, if it is one. Noted on the run with the turn's call, so a run that takes
+ * the call back goes on with it.
+ */
+export type TurnState = { n: number; counts: TurnCounts; again: string[]; lint?: LintFix };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
@@ -918,8 +1012,16 @@ export type DiscussionEntry = {
   maintainer?: boolean;
 };
 
-/** Who started the item and who approved its merge, as a task's prompt states them. */
-export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved">;
+/**
+ * Who started the item and who approved its merge, as a task's prompt states them. `fixesOff`: the item is automatic work and its
+ * repo's Fix switch is off (src/core/scope.ts gatesOf), so AutoCraft pushes no fix of its own to it.
+ */
+/** `outsideN`: new parts are numbered after it as after the item's parts (src/task/review/prompts.ts firstNewPart). */
+export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved" | "outsideN"> & {
+  fixesOff?: boolean;
+  /** The item is the repo's automatic review (src/item/auto-review.ts): the name people address AutoCraft by, for its post's last note. */
+  autoReview?: { mention: string };
+};
 
 export type SessionInput = {
   task: Task;
@@ -974,6 +1076,12 @@ export type KindContext = {
    * bug (src/task/investigate.ts investigationLines), its root cause and the test that failed before the fix.
    */
   investigation?: string;
+  /**
+   * A ci-fix's of a car the PR was ejected from (TaskTrigger.failedBatch), at the head it was ejected at: what named the PR
+   * (merge_ejections; its reason is the trigger's failedBatch summary), whether the cars rebuilt without it ran green with its
+   * failure gone (outcome `held`), and, when a car triage named it, the triage's cause and the commands it ran.
+   */
+  ejection?: { source: EjectSource; held: boolean; triage: { why: string; ran: string | null } | null };
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
@@ -1075,4 +1183,4 @@ export type ReviewSteer = { from: string; to: string; at: number; calls: { id: n
 /** A car triage session's verdict (TaskResult.carTriage). */
 export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
 
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown; outside?: unknown };

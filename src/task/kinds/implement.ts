@@ -18,7 +18,7 @@ import { pipelineActor, setPipelineLogin, type Actor, type BotDeps } from "../..
 import { ghOpenPr, pushOwnBranch, type Writer } from "../../github/write.ts";
 import { exec as realExec, fixupDir, Git, type Exec } from "../../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../../mirror.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghRepo, shownRef, slugOf } from "../../owners.ts";
 import { reduceItem, type ReduceDeps } from "../../item/reduce.ts";
 import { consumersLines, turnText, upstreamRepinLines } from "./prompt-text.ts";
 import { followUpsOf, plainText, unreadQuestionEnd } from "./report.ts";
@@ -47,7 +47,7 @@ export function implementPrompt(input: SessionInput): string {
   const parts = input.parts.filter((p) => p.state === "planned").map((p) => `${p.n}. ${p.title}${p.detail ? `: ${p.detail}` : ""}`);
   const instruction = input.instruction.trim();
   const given = [...(instruction ? [instruction] : []), ...parts];
-  const text = `Issue: ${itemId(task.item)}
+  const text = `Issue: ${shownRef(task.item.repo, task.item.number)}
 
 Issue title: ${item.title}
 
@@ -188,7 +188,7 @@ async function mirrorPr(db: Db, d: PrDeps, pr: ItemKey, head: string): Promise<b
   const sentAt = new Date();
   let data: { repository?: { issueOrPullRequest?: Parameters<typeof writeItemNode>[2] } };
   try {
-    data = await d.querier.query(ONE_QUERY, { owner: ownerOf(pr.repo), name: pr.repo, number: pr.number }) as typeof data;
+    data = await d.querier.query(ONE_QUERY, { ...ghRepo(pr.repo), number: pr.number }) as typeof data;
   } catch (e) {
     throw new InfraError("github", `${itemId(pr)} could not be read into the mirror: ${oneLine((e as Error).message)}`, { cause: e });
   }
