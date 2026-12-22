@@ -532,7 +532,7 @@ function cannotWhy(rule: string | null): string {
     case "human-review": return t("A person must review this on GitHub");
     case "repin-failed": return t("The merge train could not repin its dependency");
     case "protected-file": return t("The fix needs a protected file only a person can change");
-    case "approver-access": return t("The approver's write access is not confirmed");
+    case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");

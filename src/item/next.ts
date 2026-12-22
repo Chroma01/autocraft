@@ -15,7 +15,7 @@ import { partsMatching } from "../commands/parts.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
-import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
+import { APPROVER_READ_RETRY_MS, REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import { takeoverText } from "../task/takeover-text.ts";
 import { namedFailure } from "../merge/flakes.ts";
 import { TRAIN_NAME } from "../core/scope.ts";
@@ -541,21 +541,17 @@ export function nextPr(f: PrFacts): Next {
   if (held) return held;
   const unread = f.merge.reviewsUnread;
   if (unread) {
-    // Held until a read succeeds (the sync's or the landing's reads reset the failures; the read event re-plans it at once). The
-    // wait's period is the registered backoff: the planner checks again at each one, still held while the reads fail.
-    const k = Math.floor(Math.max(0, Date.parse(f.now) - Date.parse(unread.at)) / REVIEW_READ_RETRY_MS) + 1;
-    const until = iso(Date.parse(unread.at) + k * REVIEW_READ_RETRY_MS);
-    const ref = refs.item(f.item);
-    const reason = `its reviews could not be read from GitHub ${unread.failures} times in a row`;
-    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { merge: reason } }, [], `Not merged: ${reason}; read again at ${until}`);
+    // Held until a read succeeds (the sync's or the landing's reads reset the failures; the read event re-plans it at once).
+    return unreadWait(f, unread.at, REVIEW_READ_RETRY_MS, `its reviews could not be read from GitHub ${unread.failures} times in a row`);
   }
   // A rule only a person can satisfy refuses a car's landing, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
-    const unread = f.merge.approverUnread;
-    const text = unread ? `The write access of ${as} to ${f.item.repo} could not be read ${unread.failures} times in a row.` : `${as} no longer has write access to ${f.item.repo}.`;
-    return { type: "ask", ask: cannotAsk(f, "approver-access", `${text} A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: unread ? "The approver's write access could not be read" : "The approver lost write access" };
+    return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
   }
+  // The landing could not read that access: nobody can say more than GitHub, so the item reads it again on its backoff and asks no one.
+  const access = f.merge.approverUnread;
+  if (access) return unreadWait(f, access.at, APPROVER_READ_RETRY_MS, `the write access of its approver ${access.login} could not be read from GitHub ${access.failures} times in a row`);
   if (f.merge.humanRule) {
     // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).
     const again: Command[] = f.merge.humanRule === "human-review" || f.merge.humanRule === "repin-failed" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
@@ -1883,6 +1879,17 @@ function baseUnbuildableAsk(f: PrFacts, u: UnbuildableBase): Next {
   return { type: "ask", ask: { kind: "cannot", text, recommendation: [], cause }, why: `The merge queue's base ${short(u.base)} takes no conflict resolution (conflict task ${u.taskId})` };
 }
 
+/**
+ * The wait of a PR the landing left out because a live read it needs failed, last at `at`: its merge is tried again at each
+ * `period` after it (a registered backoff), and stays held while the reads fail.
+ */
+function unreadWait(f: PrFacts, at: string, period: number, reason: string): Next {
+  const k = Math.floor(Math.max(0, Date.parse(f.now) - Date.parse(at)) / period) + 1;
+  const until = iso(Date.parse(at) + k * period);
+  const ref = refs.item(f.item);
+  return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { merge: reason } }, [], `Not merged: ${reason}; read again at ${until}`);
+}
+
 function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: Command[], detail = f.merge.refused?.reason): Ask {
   return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail } };
 }
@@ -2019,7 +2026,7 @@ function reviewHold(f: PrFacts): Next | null {
     const head = f.github.head;
     const spec: TaskSpec = {
       item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: takeoverText(reviews),
-      trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews, clock, proof: { taskId: proof.taskId, commit: head, points: proof.points } } }, requestedBy: null, headAtStart: head,
+      trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews, clock, proof: { taskId: proof.taskId, commit: head, points: proof.points, reading: proof.reading, ...(proof.leftOut && { leftOut: proof.leftOut }) } } }, requestedBy: null, headAtStart: head,
     };
     return startSpec(f, spec, `the check of the changes ${reviewer ?? "a maintainer"} requested could not run: it runs again at ${head.slice(0, 7)}`);
   }

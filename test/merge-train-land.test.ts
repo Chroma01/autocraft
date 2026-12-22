@@ -447,70 +447,103 @@ test("a landing whose review read fails waits for the next pass, and after three
   await w.db.close();
 });
 
-/** Two green cars whose PR 1 mira approved; `answer` is what GitHub says of a login's permission, stored as the real read stores it. */
-async function approvedCars(answer: () => AppPermission) {
+/** Two green cars whose PRs mira and dana approved; `answer` is what GitHub says of a login's permission, stored as the real read stores it. */
+async function approvedCars(answer: (login: string) => AppPermission) {
   const w = await world();
   const two = await twoCars(w);
-  await w.db.prepare("UPDATE item_state SET approved_by = 'mira' WHERE repo = 'app' AND number = 1").run();
-  const waiting = two.waiting.map((x) => (x.item.number === 1 ? { ...x, approver: "mira" } : x));
-  const events: MergeEvent[] = [], asked: string[] = [];
+  await w.db.prepare("UPDATE item_state SET approved_by = CASE number WHEN 1 THEN 'mira' ELSE 'dana' END WHERE repo = 'app'").run();
+  const events: MergeEvent[] = [];
   const permission: PermissionFn = async (db, login, repo) => {
-    asked.push(login);
-    const a = answer();
+    const a = answer(login);
     if (a.kind === "ok") await savePermissions(db, [{ login, repo, permission: a.permission, checkedAt: new Date().toISOString() }]);
     return a;
   };
-  const pass = async () => {
-    const ctx = ctxOf(w, waiting, two.heads, fakeCi().ci, events);
+  /** A pass `minutes` after the approvals. */
+  const pass = async (minutes = 0) => {
+    const ctx = ctxOf(w, two.waiting, two.heads, fakeCi().ci, events);
     const train = await loadTrain(w.db, REPO);
-    await land({ ...ctx, deps: { ...ctx.deps, permission } }, train, planLanding(train, new Set([two.cars[1]!.id]), two.m0));
+    await land({ ...ctx, now: new Date(Date.parse(T0) + minutes * 60_000), deps: { ...ctx.deps, permission } }, train, planLanding(train, new Set([two.cars[1]!.id]), two.m0));
   };
-  const left = () => events.filter((e) => e.kind === "left-car");
-  return { w, ...two, events, asked, pass, left };
+  const left = () => events.flatMap((e) => (e.kind === "left-car" ? [{ number: e.item.number, reason: e.reason }] : []));
+  return { w, ...two, events, pass, left };
 }
+const FAILED: AppPermission = { kind: "error", why: "GitHub did not answer" };
 
 test("the approver's write access is read right before the landing: one who lost it does not get their merge, one who has it does", async () => {
-  const lost = await approvedCars(() => ({ kind: "ok", permission: "read" }));
+  const lost = await approvedCars((login) => ({ kind: "ok", permission: login === "mira" ? "read" : "write" }));
   // A check from before the approver lost access does not count.
   await savePermissions(lost.w.db, [{ login: "mira", repo: REPO, permission: "write", checkedAt: "2026-11-01T00:00:00.000Z" }]);
   await lost.pass();
   assert.equal(await lost.w.remoteMain(), lost.m0, "the default branch did not move");
   assert.deepEqual(await merged(lost.w.db), []);
-  assert.deepEqual(lost.left().map((e) => e.item.number), [1], "the PR leaves its car");
-  assert.ok(lost.left()[0]!.kind === "left-car" && /mira/.test((lost.left()[0] as { reason: string }).reason), "the reason names the approver");
+  assert.deepEqual(lost.left().map((e) => e.number), [1], "the PR leaves its car");
+  assert.match(lost.left()[0]!.reason, /mira/, "the reason names the approver");
   assert.ok(lost.events.some((e) => e.kind === "joined-car" && e.item.number === 2), "the PR behind it rides a rebuilt car");
   await lost.w.db.close();
 
   const kept = await approvedCars(() => ({ kind: "ok", permission: "write" }));
   await kept.pass();
   assert.equal(await kept.w.remoteMain(), kept.c2, "both cars landed");
-  assert.deepEqual(kept.asked, ["mira"], "a PR the automatic merge rule approved has no approver to read");
   await kept.w.db.close();
 });
 
-test("an approver whose write access cannot be read does not get their merge: the landing waits two passes, then the PR leaves its car and asks for a new approval", async () => {
-  for (const answer of [{ kind: "error", why: "GitHub did not answer" }, { kind: "unavailable" }] as AppPermission[]) {
+test("an outage that hides several approvers' access merges nothing and asks nobody, counts once however often the lane passes, and the PRs go on once a read works", async () => {
+  for (const answer of [FAILED, { kind: "unavailable" }] as AppPermission[]) {
     const c = await approvedCars(() => answer);
-    await c.pass();
-    await c.pass();
+    for (const minute of [0, 0, 1, 2, 6, 7]) await c.pass(minute);
+    assert.deepEqual(c.left(), [], "passes in one outage window count one failure");
+    await c.pass(12);
+    assert.deepEqual(c.left().map((e) => e.number).sort(), [1, 2], "the third counted failure takes the PRs out of the train");
     assert.equal(await c.w.remoteMain(), c.m0, "nothing landed on an unread permission");
-    assert.deepEqual(c.left(), [], "and nobody left: the next pass reads again");
-    await c.pass();
-    assert.equal(await c.w.remoteMain(), c.m0);
-    assert.deepEqual(c.left().map((e) => e.item.number), [1], "the third failed read takes the PR out of the train");
-    assert.ok(c.events.some((e) => e.kind === "joined-car" && e.item.number === 2), "the PR behind it rides a rebuilt car");
 
-    const merge = async () => { const f = await loadFacts(c.w.db, { repo: REPO, number: 1 }, T0); assert.ok(f?.kind === "pr"); return f.merge; };
-    await c.w.db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, base_ref, author, title) VALUES ('app', 1, 'pr', 'OPEN', ?, 'main', 'lee', 'One')").run(c.heads.get(1)!);
-    assert.equal((await merge()).approverCanWrite, false, "the item asks for a new approval");
-    // A new approval, or a later read that finds the access, ends it.
-    await c.w.db.prepare("UPDATE item_state SET approved_at = '2026-12-01T11:00:00.000Z' WHERE repo = 'app' AND number = 1").run();
-    assert.equal((await merge()).approverCanWrite, true, "a new approval is read on its own");
-    await c.w.db.prepare("UPDATE item_state SET approved_at = ? WHERE repo = 'app' AND number = 1").run(T0);
-    await savePermissions(c.w.db, [{ login: "mira", repo: REPO, permission: "write", checkedAt: new Date().toISOString() }]);
-    assert.equal((await merge()).approverCanWrite, true, "a later read that finds the access lets it merge");
+    // An item reads the access again at most once in a while per process, so one kind of failure shows the recovery.
+    for (const [number, login] of answer === FAILED ? [[1, "mira"], [2, "dana"]] as const : []) {
+      const item = { repo: REPO, number };
+      await c.w.db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, base_ref, author, title) VALUES ('app', ?, 'pr', 'OPEN', ?, 'main', 'lee', 'One')").run(number, c.heads.get(number)!);
+      const later: (() => Promise<unknown>)[] = [];
+      const deps = {
+        readLater: (_k: string, read: () => Promise<unknown>) => void later.push(read),
+        approverAccess: (_db: unknown, l: string, repo: string) => savePermissions(c.w.db, [{ login: l, repo, permission: "write", checkedAt: new Date().toISOString() }]),
+      };
+      const merge = async () => { const f = await loadFacts(c.w.db, item, T0, deps); assert.ok(f?.kind === "pr"); return f.merge; };
+      const held = await merge();
+      assert.equal(held.approverUnread?.login, login, "the PR waits for the read");
+      assert.equal(held.approverCanWrite, true, "which is no question to a person");
+      assert.equal(later.length, 1, "the item reads the access again itself");
+      await later[0]!();
+      assert.ok(!(await merge()).approverUnread, "and goes on once that read works");
+    }
     await c.w.db.close();
   }
+});
+
+test("a read GitHub's rate limit holds back counts no failure, and a check that worked since the last failure starts the count afresh", async () => {
+  const limited = await approvedCars(() => ({ kind: "error", why: "HTTP 403", limited: true }));
+  for (const minute of [0, 10, 20, 30]) await limited.pass(minute);
+  assert.deepEqual(limited.left(), []);
+  assert.equal(await limited.w.remoteMain(), limited.m0, "nothing landed either");
+  await limited.w.db.close();
+
+  const c = await approvedCars((login) => (login === "mira" ? FAILED : { kind: "ok", permission: "write" }));
+  await c.pass(0);
+  await c.pass(10);
+  // Another surface read it in between, too long ago by now for the landing to use.
+  await savePermissions(c.w.db, [{ login: "mira", repo: REPO, permission: "write", checkedAt: new Date(Date.parse(T0) + 15 * 60_000).toISOString() }]);
+  await c.pass(20);
+  await c.pass(30);
+  assert.deepEqual(c.left(), [], "the failures before that check do not count");
+  await c.pass(40);
+  assert.deepEqual(c.left().map((e) => e.number), [1]);
+  await c.w.db.close();
+});
+
+test("a PR whose approval is gone at the landing leaves its car", async () => {
+  const c = await approvedCars(() => ({ kind: "ok", permission: "write" }));
+  await c.w.db.prepare("UPDATE item_state SET approved_by = NULL, approved_at = NULL WHERE repo = 'app' AND number = 1").run();
+  await c.pass();
+  assert.equal(await c.w.remoteMain(), c.m0, "it did not land");
+  assert.deepEqual(c.left().map((e) => e.number), [1]);
+  await c.w.db.close();
 });
 
 test("a PR pushed to between the landing's guard and its fast-forward is not recorded merged", async () => {

@@ -720,7 +720,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],
-  // The landings in a row that could not read the write access of the PR's approver, and the last of them (src/merge/train/land.ts).
+  // The failed reads in a row of the write access of the PR's approver at its landing, and the last one counted (src/merge/train/land.ts).
   ["review_gates", "approver_failures", "INTEGER NOT NULL DEFAULT 0"],
   ["review_gates", "approver_failed_at", "TEXT"],
   // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.

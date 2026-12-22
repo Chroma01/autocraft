@@ -16,9 +16,10 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, type ItemRow, type StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { WriteCheck } from "../remote/permission.ts";
+import { t } from "../i18n/index.ts";
 import { FORMAL_REVIEWS, gateRow, writerReviews, type FormalNode, type WriterReview } from "./writer-reviews.ts";
 
-export { FORMAL_REVIEWS, formalReviews, REVIEW_READ_FAILURES, writerReviews, type WriterReview } from "./writer-reviews.ts";
+export { APPROVER_READ_FAILURES, FORMAL_REVIEWS, formalReviews, REVIEW_READ_FAILURES, writerReviews, type WriterReview } from "./writer-reviews.ts";
 
 /** Each person's latest instruction on the item that starts or approves work, by lower-case login. */
 export type Instructions = ReadonlyMap<string, string>;
@@ -154,7 +155,8 @@ export async function liveGateChecked(db: Db, q: Querier, repo: string, number: 
  */
 export type ReviewText = {
   id: string; login: string; state: string; body: string; commit: string | null; at: string | null;
-  threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[] }[];
+  /** `leftOut`: what of the thread the reading does not show, in words. */
+  threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[] }[];
 };
 
 /** Who counts in a reading of the reviews: a login's checked write access to the repo (src/remote/permission.ts freshWrite), and AutoCraft's own logins. */
@@ -172,7 +174,7 @@ export const REVIEW_TEXTS_QUERY = `query($owner: String!, $name: String!, $numbe
 const THREAD_COMMENTS_QUERY = `query($id: ID!, $after: String) { node(id: $id) { ... on PullRequestReviewThread { ${THREAD_COMMENTS} } } }`;
 /** The most pages of threads, and of one thread's comments, a reading takes: past it the reading fails, since what it left out could be a requested change. */
 const REVIEW_PAGES_MAX = 20;
-/** The latest comments of a thread the reading keeps. */
+/** The comments of a thread the reading keeps: the reviewer's first, then the latest. */
 const THREAD_COMMENTS_KEPT = 20;
 
 type Page<T> = { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null; nodes?: (T | null)[] } | null;
@@ -200,10 +202,10 @@ async function allNodes<T>(first: Page<T> | undefined, next: (after: string) => 
  * Reads the reviews `ids` of a PR live, with the reviewer's review threads that still stand: those the reviewer wrote in, in this
  * review or another. Only people with write access to the repo have a say in it (`who.access`):
  * - A thread is resolved only when one of them, or AutoCraft, resolved it: GitHub lets a PR's author resolve threads too.
- * - Every other comment of a thread is left out, an app's included.
+ * - Every other comment of a thread is left out, an app's included, and the thread says so (`leftOut`).
  * - A review whose reviewer has no write access is left out, as one GitHub no longer returns is.
- * A commenter or resolver whose permission nothing could read counts as having no access. Throws when GitHub failed to answer a check, when the
- * reviewer's own could not be read (the review may still stand), and what the querier throws.
+ * A commenter or resolver whose permission nothing could read counts as having no access. Throws when a check failed (GitHub or the app's
+ * token), when the reviewer's own could not be read (the review may still stand), and what the querier throws.
  */
 export async function readReviewTexts(q: Querier, repo: string, number: number, ids: readonly string[], who: ReviewAccess): Promise<ReviewText[]> {
   if (!ids.length) return [];
@@ -218,7 +220,7 @@ export async function readReviewTexts(q: Querier, repo: string, number: number, 
   const canWrite = async (login: string, reviewer = false): Promise<boolean> => {
     const key = lower(login);
     const w = await (checks.get(key) ?? checks.set(key, who.access(login)).get(key)!);
-    if (w.kind === "unknown" || (w.kind === "unread" && reviewer)) throw new Error(`the write access of ${login} could not be checked: ${w.why}`);
+    if (w.kind === "unknown" || (w.kind === "unread" && (reviewer || w.failed))) throw new Error(`the write access of ${login} could not be checked: ${w.why}`);
     return w.kind === "yes";
   };
   const resolved = async (t: ThreadJson): Promise<boolean> => {
@@ -230,14 +232,23 @@ export async function readReviewTexts(q: Querier, repo: string, number: number, 
     if (!n?.id || !n.author?.login || !n.state || !(await canWrite(n.author.login, true))) continue;
     const login = lower(n.author.login);
     const standing: ReviewText["threads"] = [];
-    for (const { t, comments } of threads) {
-      if (!comments.some((c) => c.pullRequestReview?.id === n.id || (c.author?.login && lower(c.author.login) === login)) || (await resolved(t))) continue;
+    for (const { t: th, comments } of threads) {
+      if (!comments.some((c) => c.pullRequestReview?.id === n.id || (c.author?.login && lower(c.author.login) === login)) || (await resolved(th))) continue;
       const said: { author: string; body: string }[] = [];
       for (const c of comments) {
         // GitHub gives an app's login without its `[bot]`, which a person may have as their name.
         if (c.author?.login && c.author.__typename !== "Bot" && (await canWrite(c.author.login))) said.push({ author: c.author.login, body: c.body ?? "" });
       }
-      standing.push({ path: t.path ?? "", line: t.line ?? null, outdated: t.isOutdated === true, comments: said.slice(-THREAD_COMMENTS_KEPT) });
+      // The reviewer's first comment says what they ask for, so it stays whatever came after it.
+      const first = said.findIndex((c) => lower(c.author) === login);
+      const from = said.length - (THREAD_COMMENTS_KEPT - 1);
+      const kept = said.length <= THREAD_COMMENTS_KEPT ? said : first < from ? [said[first]!, ...said.slice(from)] : said.slice(-THREAD_COMMENTS_KEPT);
+      const others = comments.length - said.length, more = said.length - kept.length;
+      const leftOut = [
+        ...(others ? [t("{n} comments by apps or by people without write access", { n: String(others) })] : []),
+        ...(more ? [t("{n} comments past the {max} read", { n: String(more), max: String(THREAD_COMMENTS_KEPT) })] : []),
+      ];
+      standing.push({ path: th.path ?? "", line: th.line ?? null, outdated: th.isOutdated === true, comments: kept, ...(leftOut.length && { leftOut }) });
     }
     out.push({ id: n.id, login: n.author.login, state: n.state, body: n.body ?? "", commit: n.commit?.oid ?? null, at: n.submittedAt ?? null, threads: standing });
   }

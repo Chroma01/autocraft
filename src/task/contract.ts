@@ -202,9 +202,9 @@ export type TaskTrigger = {
    * A review takeover (src/task/takeover.ts): the standing changes-requested reviews it takes over and the clock they were due by
    * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it. `proof`:
    * a proof-only retry of task `taskId`'s proof, which a layer's failure stopped (TakeoverResult.infra): the run reads the reviews
-   * live and proves `points` at `commit`, with no reading of the reviews and no session.
+   * live and proves `points` at `commit`, with no reading of the reviews and no session. `reading`, `leftOut`: as TakeoverResult has them.
    */
-  takeover?: { reviews: StandingReview[]; clock: string; proof?: { taskId: number; commit: string; points: string[] } };
+  takeover?: { reviews: StandingReview[]; clock: string; proof?: { taskId: number; commit: string; points: string[]; reading?: number; leftOut?: string[] } };
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -541,6 +541,8 @@ export type TaskResult = {
  * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
  * `infra`: the proof was stopped by a layer's failure (a Task Runner with no room, a failed call, a commit GitHub did not give):
  * the reducer asks nothing about it, and next() runs the proof again at the PR's head after the infra backoff (TaskTrigger.takeover.proof).
+ * `reading`: the version of the rules the points were read by (src/task/takeover-text.ts TAKEOVER_READING): points of any other are
+ * neither proven nor dismissed on. `leftOut`: what of the reviews the points were made without, in words: such a takeover dismisses nothing.
  */
 export type TakeoverResult = {
   reviews: StandingReview[];
@@ -550,6 +552,8 @@ export type TakeoverResult = {
   commit: string | null;
   error?: string;
   infra?: { layer: InfraLayer; error: string };
+  reading?: number;
+  leftOut?: string[];
 };
 /** One requested change and its proof: `evidence` are the places at the head that show it made, each checked to exist there. */
 export type TakeoverPoint = { text: string; proven: boolean; evidence: { path: string; line: number }[]; why?: string };

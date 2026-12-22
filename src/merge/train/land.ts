@@ -14,15 +14,16 @@ import { keepMergeLane, landingTime, MERGE_LANE_LEASE_MS, MergeLaneLost, openBur
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
-import { rateLimited } from "../../github/unsent.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
+import { loadPermissions, permKey } from "../../data/access/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { clearApproverFailures, markApproverFailure } from "../../data/mirror/index.ts";
 import { runsAs } from "../../item/contract.ts";
 import { freshWrite } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leaseItem } from "../../runner/leases.ts";
-import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
+import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
+import { APPROVER_READ_FAILURES, liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
@@ -501,25 +502,34 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[], b: Land
 
 /**
  * Whether each member's approver, as the item has them now, still has write access to the repo (src/remote/permission.ts
- * freshWrite). A member leaves when they do not, or when it could not be read REVIEW_READ_FAILURES times in a row since the
- * approval; the item then asks for a new approval (MergeFacts.approverCanWrite). A read GitHub's rate limit held back is not
- * counted. The automatic merge rule's approval has no approver.
+ * freshWrite). A member leaves when GitHub answered that they do not (the item asks for a new approval, MergeFacts.approverCanWrite)
+ * or when its approval is gone. One whose approver's access could not be read holds the landing, and leaves once
+ * APPROVER_READ_FAILURES reads in a row failed, counted once per APPROVER_READ_WINDOW_MS: its item then reads it again on a backoff
+ * (MergeFacts.approverUnread) and asks nobody. A read GitHub's rate limit held back counts no failure. The automatic merge rule's
+ * approval has no approver.
  */
 async function approverBlocks(ctx: PassCtx, members: readonly CarMember[], b: LandBlocks): Promise<void> {
-  const rows = await loadItemRows(ctx.db, members.map((m) => ({ repo: ctx.repo, number: m.number })));
+  const { db, repo } = ctx;
+  const rows = await loadItemRows(db, members.map((m) => ({ repo, number: m.number })));
   for (const m of members) {
-    const row = rows.get(`${ctx.repo}#${m.number}`);
-    const login = row ? runsAs(row) : null;
-    if (!row?.approved || login === null) continue;
-    const w = await freshWrite(ctx.db, login, ctx.repo, ctx.deps.permission);
+    const row = rows.get(`${repo}#${m.number}`);
+    if (!row?.approved) { b.out.set(m.number, "it is no longer approved for merge"); continue; }
+    const login = runsAs(row);
+    if (login === null) continue;
+    const w = await freshWrite(db, login, repo, ctx.deps.permission);
     if (w.kind === "yes" || w.kind === "no") {
-      await clearApproverFailures(ctx.db, ctx.repo, m.number);
+      await clearApproverFailures(db, repo, m.number);
       if (w.kind === "no") b.out.set(m.number, `its approver ${login} has no write access to the repo any more`);
       continue;
     }
-    ctx.log(`  ${ctx.repo}#${m.number}: the write access of its approver ${login} could not be read (${w.why.replace(/\s+/g, " ").slice(0, 200)})`);
-    const failures = rateLimited(w.why) ? 0 : await markApproverFailure(ctx.db, ctx.repo, m.number, ctx.now.toISOString(), row.approved.at);
-    if (failures >= REVIEW_READ_FAILURES) b.out.set(m.number, `the write access of its approver ${login} could not be read ${failures} times in a row`);
+    ctx.log(`  ${repo}#${m.number}: the write access of its approver ${login} could not be read (${w.why.replace(/\s+/g, " ").slice(0, 200)})`);
+    let failures = 0;
+    if (!w.limited) {
+      const checkedAt = (await loadPermissions(db, [{ login, repo }])).get(permKey(login, repo))?.checkedAt;
+      const since = checkedAt && Date.parse(checkedAt) > Date.parse(row.approved.at) ? checkedAt : row.approved.at;
+      failures = await markApproverFailure(db, repo, m.number, ctx.now.toISOString(), since, APPROVER_READ_WINDOW_MS);
+    }
+    if (failures >= APPROVER_READ_FAILURES) b.out.set(m.number, `the write access of its approver ${login} could not be read ${failures} times in a row`);
     else b.unread.set(m.number, `the write access of its approver ${login} could not be read`);
   }
 }

@@ -252,15 +252,18 @@ export async function upsertGates(db: Db, rows: readonly GateRead[]): Promise<vo
 }
 
 /**
- * Counts a landing at `at` that could not read the write access of the PR's approver; returns how many in a row could not since
- * `since`, when the approval was given: a new approval is read afresh.
+ * Counts a landing at `at` that could not read the write access of the PR's approver; returns how many count in a row since `since`,
+ * the later of the approval and the newest check of that access, either of which starts the count afresh. A failure less than
+ * `windowMs` after the last counted one is the same outage and adds none.
  */
-export async function markApproverFailure(db: Db, repo: string, number: number, at: string, since: string): Promise<number> {
+export async function markApproverFailure(db: Db, repo: string, number: number, at: string, since: string, windowMs: number): Promise<number> {
   const q = queryDb(db);
   return await db.write(async () => {
     const r = await q.get(q.k.selectFrom("review_gates").select(["approver_failures", "approver_failed_at"]).where("repo", "=", repo).where("number", "=", number));
-    const counts = !!r?.approver_failed_at && Date.parse(r.approver_failed_at) >= Date.parse(since);
-    const approver_failures = (counts ? Number(r.approver_failures) : 0) + 1;
+    const last = r?.approver_failed_at ? Date.parse(r.approver_failed_at) : NaN;
+    const counts = last >= Date.parse(since) ? Number(r!.approver_failures) : 0;
+    if (counts > 0 && Date.parse(at) - last < windowMs) return counts;
+    const approver_failures = counts + 1;
     await q.run(q.k.insertInto("review_gates").values({ repo, number, approver_failures, approver_failed_at: at })
       .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet({ approver_failures, approver_failed_at: at })));
     return approver_failures;

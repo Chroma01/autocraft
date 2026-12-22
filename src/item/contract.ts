@@ -625,7 +625,7 @@ export type ChangesRequested = {
   reviews?: StandingReview[];
   clock?: string | null;
   takeoverAt?: string | null;
-  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
+  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; reading?: number; leftOut?: string[]; at: string } };
 };
 export type QuestionState = "open" | "answered" | "withdrawn";
 
@@ -1245,14 +1245,15 @@ export type MergeFacts = {
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
   /**
    * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
-   * stored, since every landing reads it live (src/merge/train/land.ts approverBlocks). False too once `approverUnread` holds.
+   * stored, since every landing reads it live (src/merge/train/land.ts approverBlocks).
    */
   approverCanWrite: boolean;
   /**
-   * The landing could not read the approver's write access REVIEW_READ_FAILURES times in a row since their approval, and the PR left
-   * its car: a new approval, or a later check of that access, ends it. Absent or null: none.
+   * The landing could not read the approver's write access APPROVER_READ_FAILURES times in a row since their approval, the last
+   * counted at `at`, and the PR left its car: its merge waits the approver-read backoff, and the item reads the access again
+   * (FactsDeps.approverAccess). A later check of it, from any source, or a new approval ends it. Absent or null: none.
    */
-  approverUnread?: { failures: number } | null;
+  approverUnread?: { login: string; failures: number; at: string } | null;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */
   humanRule: CannotRule | null;
   /**

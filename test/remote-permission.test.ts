@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { appPermission, clearPermissionCache, unreadWhy, writeAccess, type PermissionFn } from "../src/remote/permission.ts";
+import { AppError } from "../src/github/app.ts";
+import { appPermission, clearPermissionCache, freshWrite, unreadWhy, writeAccess, type PermissionFn } from "../src/remote/permission.ts";
 import { PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../src/data/access/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -56,4 +57,18 @@ test("a write check the app cannot read and no recent check decides is refused w
   assert.equal(await reader.canWrite("photocraft"), false);
   assert.equal(await reader.writeError("photocraft"), null);
   assert.equal(await writeAccess(db, "writer", unavailable).canWrite("photocraft"), true);
+});
+
+test("an app token GitHub did not give is asked for again at the next check, and says whether a rate limit held it back", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-permission-")), "t.db"));
+  await putRepos(db, { name: "photocraft", owner: "acme" });
+  clearPermissionCache();
+  let mints = 0;
+  const refused = Object.assign(new AppError("POST /app/installations/1/access_tokens: HTTP 403"), { status: 403, rateLimited: true });
+  const read: PermissionFn = (d, l, r) => appPermission(d, l, r, { mint: async () => { mints++; throw refused; } });
+  for (const n of [1, 2]) {
+    const w = await freshWrite(db, "alice", "photocraft", read);
+    assert.ok(w.kind === "unread" && w.failed && w.limited, JSON.stringify(w));
+    assert.equal(mints, n, "a failed token is not kept as an answer");
+  }
 });

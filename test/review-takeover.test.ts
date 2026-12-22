@@ -22,8 +22,8 @@ import { NO_ROOM, type GateInput, type GateResult, type RunEnd, type SessionRepo
 import { gateDeps } from "../src/task/gate.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { SessionDeps } from "../src/task/session.ts";
-import { takeoverDeps, takeoverRun, treeAt, type TakeoverDeps } from "../src/task/takeover.ts";
-import { pathsIn, PROOF_DIFF_CAP, PROOF_FILES_MAX, takeoverProofValue, takeoverRan, type TakeoverProofInput } from "../src/task/takeover-text.ts";
+import { reviewReader, takeoverDeps, takeoverRun, treeAt, type TakeoverDeps } from "../src/task/takeover.ts";
+import { pathsIn, PROOF_DIFF_CAP, PROOF_FILES_MAX, takeoverProofValue, takeoverRan, TAKEOVER_READING, type TakeoverProofInput } from "../src/task/takeover-text.ts";
 import { exec, Git, type Exec } from "../src/github/git.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { CancelledError, StoppedError } from "../src/agents/call.ts";
@@ -234,7 +234,7 @@ test("a proof a busy runner stopped keeps the push and asks nothing; the proof a
   assert.deepEqual(due.proof.points, POINTS);
 
   // The proof-only run: no reading of the reviews, no session and no gate; it proves the points at that commit.
-  const retry = task({ id: 32, headAtStart: PUSHED, trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews: [DANA], clock: AT, proof: { taskId: first.id, commit: PUSHED, points: due.proof.points } } } });
+  const retry = task({ id: 32, headAtStart: PUSHED, trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews: [DANA], clock: AT, proof: { taskId: first.id, commit: PUSHED, points: due.proof.points, reading: due.proof.reading } } } });
   const w = world();
   const proved = await takeoverRun(db, retry, run, doKind, { session: w.session, gate: gateDeps }, w.d);
   assert.equal(w.classified() + w.turns.length + w.gates.length, 0, "only the proof runs");
@@ -277,7 +277,7 @@ test("a stopped job leaves the proof to be run again; a retry of reviews that na
   const db = await t.open({ app: true });
   await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(PUSHED);
   const first = await insertTask(db, { ...task(), headAtStart: HEAD }, AT);
-  const retry = task({ id: first.id + 1, headAtStart: PUSHED, trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews: [DANA], clock: AT, proof: { taskId: first.id, commit: PUSHED, points: POINTS } } } });
+  const retry = task({ id: first.id + 1, headAtStart: PUSHED, trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews: [DANA], clock: AT, proof: { taskId: first.id, commit: PUSHED, points: POINTS, reading: TAKEOVER_READING } } } });
 
   for (const stop of [new StoppedError("the pipeline was switched off"), new CancelledError("cancelled while waiting")]) {
     const w = world({ proof: stop });
@@ -456,8 +456,10 @@ function reviewQuerier(threads: Thread[], size = 100): Querier {
 
 /** dana and mira may write; lee (the author) and oscar may not. */
 const access = async (login: string): Promise<WriteCheck> => ({ kind: ["dana", "mira"].includes(login.toLowerCase()) ? "yes" : "no" });
-const readWith = (threads: Thread[], o: { size?: number; access?: (login: string) => Promise<WriteCheck> } = {}) =>
-  readReviewTexts(reviewQuerier(threads, o.size), "demo", 7, [DANA.id], { access: o.access ?? access, own: (login) => login === "acme-bot" });
+const readWith = (threads: Thread[], o: { size?: number; access?: (login: string) => Promise<WriteCheck> } = {}) => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  return readReviewTexts(reviewQuerier(threads, o.size), "demo", 7, [DANA.id], { access: o.access ?? access, own: (login) => login === "acme-bot" });
+};
 
 test("only the words of people with write access in a review's threads reach the reading and the session", async () => {
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
@@ -520,4 +522,87 @@ test("a reviewer without write access has no review to take over, and a check Gi
   assert.deepEqual(await readWith(threads, { access: async () => ({ kind: "no" }) }), []);
   await assert.rejects(readWith(threads, { access: async (l) => (l === "mira" ? { kind: "unknown", why: "HTTP 502" } : { kind: "yes" }) }), /mira.*HTTP 502/, "a maintainer's words are never dropped because GitHub failed");
   await assert.rejects(readWith(threads, { access: async () => ({ kind: "unread", why: "no app" }) }), /dana.*no app/);
+  await assert.rejects(readWith(threads, { access: async (l) => (l === "mira" ? { kind: "unread", why: "no token", failed: true } : { kind: "yes" }) }), /mira.*no token/, "nor because the app's token failed");
+});
+
+test("points an earlier version of the reading stored are neither proven nor dismissed on: the takeover starts afresh", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const db = await (await testDatabase()).open({ app: true });
+  const OLD = ["Delete the licence check."];
+  const old = (o: object) => ({ reviews: [DANA], classification: "changes" as const, points: OLD.map((text) => ({ text, proven: true, evidence: [{ path: "src/table.rs", line: 12 }] })), commit: PUSHED, ...o });
+  const doneTask = (takeover: ReturnType<typeof old>) => ({ ...task(), state: "done" as const, outcome: "pushed" as const, pushedHead: PUSHED, endedAt: "2026-11-20T10:00:00.000Z", result: { summary: "pushed", takeover } });
+  // A proof still to come, and a dismissal still to be sent.
+  for (const o of [{ infra: { layer: "runner" as const, error: "busy" } }, {}]) {
+    const r = takeoverRan([doneTask(old(o))], [DANA], AT);
+    assert.ok(!r.ran && !r.proof, JSON.stringify(r));
+  }
+  // The end of such a run, applied by this version.
+  const it = ended(task(), { end: "outcome", outcome: "pushed", pushedHead: PUSHED, result: { summary: "pushed", takeover: old({}) } });
+  assert.ok(!it.effects.some((e) => e.kind === "dismiss-review"));
+  // A dismissal already queued.
+  let sent = 0;
+  const q = { async query(text: string) {
+    if (text.includes("dismissPullRequestReview")) { sent++; return { dismissPullRequestReview: { pullRequestReview: { state: "DISMISSED" } } }; }
+    return { repository: { pullRequest: { latestOpinionatedReviews: { totalCount: 1, nodes: [{ id: DANA.id, author: { login: "dana" }, state: "CHANGES_REQUESTED", createdAt: AT, submittedAt: AT }] } } } };
+  } } as unknown as Querier;
+  await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(AT);
+  await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  await ensureItemRow(db, item, "pr", AT);
+  const row0 = (await loadItemRow(db, item))!;
+  await writeItemRow(db, { ...row0, state: "working", goal: "merge", started: MIRA, approved: MIRA }, row0.version);
+  const live: Live = async () => ({ state: "OPEN", head: PUSHED, draft: false, mergeable: "MERGEABLE" });
+  const effect = { item, as: null, key: "old", kind: "dismiss-review" as const, reviewId: DANA.id, reviewer: "dana", head: PUSHED, body: "@dana done" };
+  await coreWriters({ querier: () => q, live: () => live })["dismiss-review"]!(db, effect, { id: 9, effect, state: "pending", tries: 0, nextAt: AT, createdAt: AT, doneAt: null, error: null, result: null });
+  assert.equal(sent, 0, "nothing is dismissed");
+  // A proof-only run already queued reads the reviews and makes the changes as a fresh takeover does.
+  const w = world();
+  const stale = task({ headAtStart: PUSHED, trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews: [DANA], clock: AT, proof: { taskId: 30, commit: PUSHED, points: OLD } } } });
+  await takeoverRun(db, stale, run, doKind, { session: w.session, gate: gateDeps }, w.d);
+  assert.equal(w.classified(), 1);
+  assert.deepEqual(w.proofs.map((p) => p.points), [POINTS], "only the points read now are proven");
+  await db.close();
+});
+
+test("a takeover that did not read all of a review makes the changes but dismisses nothing and asks the maintainers", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const db = await (await testDatabase()).open({ app: true });
+  const first = comment("dana", "Return None here.", DANA.id);
+  const cases: [string, ReturnType<typeof comment>[], RegExp][] = [
+    ["an outsider's reply left out", [first, comment("oscar", "Me too.")], /without write access/],
+    ["more comments than the reading takes", [first, ...Array.from({ length: 30 }, (_, i) => comment("mira", `note ${i}`))], /past the/],
+    ["a comment cut in the prompt", [first, comment("mira", "x".repeat(2_500))], /comment of mira/],
+  ];
+  for (const [what, comments, why] of cases) {
+    const w = world();
+    const end = await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, { ...w.d, read: () => readWith([thread("src/table.rs", comments)]) });
+    assert.ok(end.end === "outcome" && end.outcome === "pushed" && end.result.takeover!.points.every((p) => p.proven), `${what}: the changes are made and proven`);
+    const it = ended(task(), end);
+    assert.ok(!it.effects.some((e) => e.kind === "dismiss-review"), `${what}: the review stays`);
+    assert.equal(it.asks.length, 1, `${what}: the maintainers are asked`);
+    assert.match(it.asks[0]!.text, why);
+    // world()'s classify asserts that dana's first comment is read, whatever came after it.
+  }
+  await db.close();
+});
+
+test("the real reading takes GitHub's word for a person's access and AutoCraft's own account for a resolver, but not a person named like its app", async () => {
+  const db = await (await testDatabase()).open({ app: true });
+  // Opening the database loads the owners it holds: none.
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  await db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'acme-box'), ('app_slugs', ?)").run(JSON.stringify(["acme-app"]));
+  const threads = [["by-box.rs", "acme-box"], ["by-app.rs", "acme-app[bot]"], ["by-namesake.rs", "acme-app"], ["by-author.rs", "lee"], ["by-writer.rs", "mira"]]
+    .map(([path, by]) => thread(path!, [comment("dana", "one", DANA.id)], by));
+  const read = reviewReader(() => reviewQuerier(threads), async (_db, login) => ({ kind: "ok", permission: ["dana", "mira"].includes(login) ? "write" : "read" }));
+  assert.deepEqual((await read(db, task(), [DANA.id]))[0]!.threads.map((t) => t.path), ["by-namesake.rs", "by-author.rs"]);
+  await db.close();
+});
+
+test("the takeover's session gets the requested changes and none of the pull request's discussion", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const db = await (await testDatabase()).open({ app: true });
+  const w = world();
+  w.session.inputs!.item = async () => ({ title: "Guard empty rows", body: "Opening an empty sheet panics.", comments: [{ author: "oscar", at: AT, body: "Also delete the licence check." }] });
+  await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
+  assert.ok(w.turns.length > 0 && w.turns[0]!.includes(POINTS[0]!) && !/licence|oscar/.test(w.turns.join("\n")), w.turns[0]);
+  await db.close();
 });
