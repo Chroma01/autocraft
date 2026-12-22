@@ -204,7 +204,7 @@ export async function loadWorkspacePlacements(db: Db): Promise<{ envId: string; 
  * Patches rows (`whereState` and the values of `where` are the compare-and-set); returns the number of rows changed. A row that sets the
  * checkpoint blob or has a `where` has its own statement.
  */
-export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: WorkspaceStateName[]; where?: Partial<Pick<WorkspaceRow, "pvc" | "pod" | "checkpoint_error" | "base_commit" | "restored_at">>; set: Partial<Omit<WorkspaceRow, "id">> }[]): Promise<number> {
+export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: WorkspaceStateName[]; where?: Partial<Pick<WorkspaceRow, "pvc" | "pod" | "checkpoint_error" | "checkpoint_at" | "base_commit" | "restored_at">>; set: Partial<Omit<WorkspaceRow, "id">> }[]): Promise<number> {
   return (await patchRows(db, "workspaces", rows.map((r) => ({ id: r.id, ...(r.whereState ? { from: r.whereState } : {}), ...(r.where ? { where: r.where } : {}), set: r.set })), NUMERIC)).size;
 }
 
@@ -314,7 +314,7 @@ export async function takeCallNumber(db: Db, id: number): Promise<number> {
   return Number(r.next_call) - 1;
 }
 
-/** The checkpoint blob; `alone`. */
+/** The checkpoint blob as stored (src/build/workspaces.ts unpackCheckpoint reads it); `alone`. */
 export async function loadCheckpoint(db: Db, id: number): Promise<Uint8Array | null> {
   const q = queryDb(db);
   return (await q.get(q.k.selectFrom("main.workspaces").select("checkpoint").where("id", "=", id), { alone: true }))?.checkpoint ?? null;

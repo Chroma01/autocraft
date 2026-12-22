@@ -2,6 +2,8 @@
 // the pod labelled with the row's id, runs the helper `ws` with fixed argv positions for anything that came from a
 // session, and records the call in workspace_calls. Output from the pod is untrusted: it is decoded as UTF-8 with
 // replacement and stripped of control characters before it is stored or printed.
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import type { Db } from "../db/index.ts";
 import { WORKSPACE_SLOTS } from "../db/domains.ts";
 import { domainWrite } from "../db/domain-write.ts";
@@ -35,7 +37,17 @@ export const MAX_CALL_OUTPUT = 64 * 1024;
 
 
 export const getWorkspace = async (db: Db, id: number): Promise<WorkspaceRow | undefined> => (await loadWorkspaces(db, { ids: [id] })).get(id);
-export const getCheckpoint = async (db: Db, id: number): Promise<Uint8Array | null> => await loadCheckpoint(db, id);
+/** The largest diff a checkpoint holds, uncompressed. */
+export const MAX_CHECKPOINT_BYTES = 32 * 1024 ** 2;
+const gunzipAsync = promisify(gunzip);
+/** The diff in a stored checkpoint: gzipped, or plain as older rows hold it (a diff never starts with gzip's magic bytes). Throws when it is damaged or over MAX_CHECKPOINT_BYTES. */
+export const unpackCheckpoint = async (stored: Uint8Array): Promise<Uint8Array> =>
+  stored[0] === 0x1f && stored[1] === 0x8b ? await gunzipAsync(stored, { maxOutputLength: MAX_CHECKPOINT_BYTES }) : stored;
+/** The workspace's checkpoint as a plain diff, or null when it has none. */
+export async function getCheckpoint(db: Db, id: number): Promise<Uint8Array | null> {
+  const stored = await loadCheckpoint(db, id);
+  return stored && await unpackCheckpoint(stored);
+}
 
 /** A running call holds the pod until this long past its own time limit. */
 export const CALL_GRACE_MS = 30_000;
