@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { savePermissions } from "../src/data/access/index.ts";
 import { readMessage, request, type RequestStore } from "../src/commands/request.ts";
 import { insertQuestion, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { insertTask } from "../src/data/task/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { Ask, By } from "../src/item/contract.ts";
 import { failedTwiceAsk } from "../src/item/next.ts";
@@ -141,17 +142,27 @@ test("a command a model reads later counts at the time its message was written",
   assert.deepEqual([got.title, got.body], ["Filed title", "Text at the command"]);
 });
 
+/** The question at `min` of an issue review asked for at `from` that recommends implementing. */
+async function askOfReview(db: Db, from: number, min: number): Promise<void> {
+  const { id } = await insertTask(db, { item, kind: "review", scope: "issue", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: null }, at(from));
+  await ask(db, { kind: "recommendation", text: "Implement it?", recommendation: [{ word: "implement", thenMerge: false }], cause: { kind: "recommendation", head: null, taskId: id } }, min);
+}
+
 test("work that follows a trusted user's review reads the issue at the maintainer's first yes", async () => {
-  const review: Ask = { kind: "recommendation", text: "Implement it?", recommendation: [{ word: "implement", thenMerge: false }], cause: { kind: "recommendation", head: null, taskId: null } };
   const later: Ask = { kind: "decision", text: "Which way?", recommendation: [{ word: "implement", thenMerge: false, instructions: "The short way" }], cause: { kind: "decision", head: null, taskId: 1 } };
   const got = await read(async (db) => {
     await reviewBy(db, "sam (trusted)", { trusted: true }, 8);
-    await ask(db, review, 9);
+    await askOfReview(db, 8, 9);
     await say(db, "yes", 10);
     await ask(db, later, 25);
     await say(db, "yes", 30);
   }, issue());
   assert.deepEqual([got.title, got.body, got.changed], ["Filed title", "Text at the command", true]);
+});
+
+test("a yes to a review from a review channel asks a maintainer when the issue was edited after the review was asked for", async () => {
+  const got = read(async (db) => { await reviewBy(db, "sam", { reviewOnly: true }, 8); await askOfReview(db, 8, 9); await say(db, "yes", 30); }, issue());
+  await assert.rejects(got, (e) => e instanceof IssueTextUnreadError && /review that was answered/.test(e.message));
 });
 
 test("a review from a review channel keeps the issue's text; the answer that takes it as it is now moves it", async () => {
