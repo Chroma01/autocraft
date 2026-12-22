@@ -24,23 +24,17 @@ async function listedApps(db: Db): Promise<ReadonlySet<string>> {
   return new Set((await readConfig(db, [SETTINGS.outsideReviewApps.name])).outsideReviewApps.map(appName));
 }
 
-/** The write access of each of `logins` (by lower-cased login) to `repo`, each checked once. A check that fails is unknown, and so is every one left when GitHub's rate limit refuses one; none throws. */
+/** The write access of each of `logins` (by lower-cased login) to `repo`, each checked once. A check that fails is unknown; none throws. */
 async function checksOf(db: Db, repo: string, logins: Iterable<string>, check: CheckWrite): Promise<Map<string, WriteCheck>> {
   const all = [...new Set([...logins].map((l) => l.toLowerCase()))];
   const out = new Map<string, WriteCheck>();
-  let limited = false;
-  for (let i = 0; i < all.length && !limited; i += CHECKS_AT_ONCE) {
+  for (let i = 0; i < all.length; i += CHECKS_AT_ONCE) {
     await Promise.all(all.slice(i, i + CHECKS_AT_ONCE).map(async (login) => {
       const w = await check(db, login, repo).catch((e: unknown): WriteCheck => ({ kind: "unknown", why: e instanceof Error ? e.message : String(e) }));
       out.set(login, w);
-      if (w.kind === "yes" || w.kind === "no") return;
-      limited ||= w.limited === true;
-      console.log(`core: the write access of ${login} to ${repo} is not known, so their words do not count as a maintainer's: ${w.why}`);
+      if (w.kind !== "yes" && w.kind !== "no") console.log(`core: the write access of ${login} to ${repo} is not known, so their words do not count as a maintainer's: ${w.why}`);
     }));
   }
-  const left = all.filter((login) => !out.has(login));
-  for (const login of left) out.set(login, { kind: "unknown", why: "GitHub's rate limit", limited: true });
-  if (left.length) console.log(`core: the write access of ${left.length} more people to ${repo} was not asked for, so their words do not count as a maintainer's: GitHub's rate limit`);
   return out;
 }
 

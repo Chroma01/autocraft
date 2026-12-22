@@ -10,6 +10,7 @@ import type { Db } from "./helpers/raw-db.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
 import { InfraError } from "../src/effects/infra.ts";
+import { isRateLimited } from "../src/github/unsent.ts";
 import { outsideOf } from "../src/item/facts.ts";
 import type { Part } from "../src/item/contract.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -17,7 +18,7 @@ import { OUTSIDE_READ_PREFIX, type OutsidePart, type SessionReport, type Task } 
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { freshOutside, listOutside, readOutside } from "../src/task/outside.ts";
 import { openFindings, type LivePr } from "../src/task/review/discussion.ts";
-import { outsideAccess, writersDiscussion, writersOf } from "../src/task/review/outside-access.ts";
+import { outsideAccess, writersDiscussion } from "../src/task/review/outside-access.ts";
 import { inputDeps, runTask, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -88,11 +89,12 @@ test("a writer's thread stays open until a writer or AutoCraft resolves it, an a
   assert.deepEqual(freshOutside(open, settled), [], "one fix-up's outcome settles it, resolved or not");
 }));
 
-test("once GitHub's rate limit refuses a check, no more are sent and the rest are unknown", () => withDb(async (db) => {
-  let asked = 0;
-  const people = Array.from({ length: 30 }, (_, i) => `p${i}`);
-  const writers = await writersOf(db, item.repo, people, async (_db, login) => (asked++, login === "p3" ? { kind: "unknown", why: "rate limit", limited: true } : { kind: "yes" }));
-  assert.ok(asked < people.length && writers.has("p0") && !writers.has("p3") && !writers.has("p29"), `${asked} asked`);
+test("an access check GitHub's rate limit held back holds the reading, and one unknown for another reason does not", () => withDb(async (db) => {
+  const read = (limited: boolean) => readOutside(db, querier({ reviewThreads: { nodes: [thread("mira", person("mira"))] } }), item, HEAD, at(60), isRateLimited,
+    async () => ({ kind: "unknown", why: "HTTP 403", ...(limited && { limited: true as const }) }));
+  await assert.rejects(read(true), isRateLimited);
+  assert.equal((await loadOutsideReads(db, [item])).get("app#7"), undefined, "nothing is stored and no failure is counted");
+  assert.deepEqual(await read(false), { ok: true, open: [] });
 }));
 
 test("a permission check that fails counts its author out and stops nothing; each login is checked once", () => withDb(async (db) => {
@@ -282,7 +284,7 @@ async function readItem(db: Db, kind: "pr" | "issue", repository: Record<string,
 test("a pull request's live read gates its outside findings and marks as a maintainer's only a writer's own words", () => withDb(async (db) => {
   const nodes = [thread("sam", person("sam"), [person("mira")]), thread("mira", person("mira"), [person("sam")])];
   const read = await readItem(db, "pr", { pullRequest: { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes } } });
-  assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["Claim mira"], ["mira"]]);
+  assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["    Claim mira"], ["mira"]]);
   assert.deepEqual(read.comments.map((e) => [e.author, e.maintainer, e.replies!.map((r) => [r.author, r.maintainer])]), [["sam", undefined, [["mira", true]]], ["mira", true, [["sam", undefined]]]]);
 }));
 

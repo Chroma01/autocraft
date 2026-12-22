@@ -141,7 +141,7 @@ function search(db: DatabaseSync, a: Record<string, string | number>, reviews: b
   let rows = run(ftsQuery(String(a.query), " ")!);
   if (!rows.length) rows = run(ftsQuery(String(a.query), " OR ")!);
   if (!rows.length) return { text: "No matches." };
-  const lines = rows.map((r) => `${r.repo}#${r.number} ${r.kind} ${r.state.toLowerCase()}: ${cut(r.title, 200)}\n    ${cut(r.snippet, 300).replace(/\s+/g, " ")}`);
+  const lines = rows.map((r) => `${r.repo}#${r.number} ${r.kind} ${r.state.toLowerCase()}: ${cut(oneLine(r.title ?? ""), 200)}\n    ${cut(r.snippet, 300).replace(/\s+/g, " ")}`);
   return { text: frame("search results", lines.join("\n")) };
 }
 
@@ -215,7 +215,7 @@ function similar(db: DatabaseSync, a: Record<string, string | number>): ToolResu
   const get = db.prepare("SELECT kind, state, title FROM items WHERE repo = ? AND number = ?");
   const lines = best.map((b) => {
     const r = get.get(b.repo, b.number) as { kind: string; state: string; title: string | null } | undefined;
-    return `${b.repo}#${b.number} ${r?.kind ?? "?"} ${(r?.state ?? "?").toLowerCase()} similarity ${b.score.toFixed(3)}: ${cut(r?.title, 200)}`;
+    return `${b.repo}#${b.number} ${r?.kind ?? "?"} ${(r?.state ?? "?").toLowerCase()} similarity ${b.score.toFixed(3)}: ${cut(oneLine(r?.title ?? ""), 200)}`;
   });
   return { text: lines.length ? frame(`items similar to ${it.repo}#${it.number}`, lines.join("\n")) : "No other embedded items." };
 }

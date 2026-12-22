@@ -3,7 +3,7 @@
 // It holds the latest 100 of each; nothing tells the model of older ones.
 // Our own posts, apps and bots and one-line bot commands are left out. A maintainer is a person with checked write access to the
 // repo, and only their own words are marked as a maintainer's. Maintainers' words are kept first within the budget, so neither a
-// noisy bot nor a long thread can push out a maintainer's instruction. All text here is written by others and is untrusted.
+// noisy bot nor a long thread can push out a maintainer's instruction within what was read. All text here is written by others and is untrusted.
 import { isBotCommand, isBotLogin } from "../../github/bots.ts";
 import { cleanBody } from "../../github/counted.ts";
 import { oneLine, quoted } from "../../itemtools/server/quote.ts";
@@ -172,14 +172,14 @@ export function outsideFindings(pr: LivePr, own: (login: string | null) => boole
  * A person's thread stays open until AutoCraft or someone with confirmed write access resolves it: GitHub lets the pull request's author resolve threads too.
  * A thread AutoCraft's own comment opened is its own finding's discussion, not an outside one. `at`: its newest comment that counts;
  * `posted`: when that comment became visible, which for one written in a draft review is the review's submission, after `at`;
- * a reply by anyone else is left out of the text and moves nothing. Each text cut to ENTRY_CHARS (a reply to half that). All text
+ * a reply by anyone else is left out of the text and moves nothing. Each text cut to ENTRY_CHARS (a reply to half that) and set in from the replies' headers (quoted). All text
  * here is untrusted.
  */
 export function openFindings(pr: LivePr, own: (login: string | null) => boolean, access: OutsideAccess): OutsideFinding[] {
   const found: OutsideFinding[] = [];
   for (const { node: r, text } of openReviews(pr, own)) {
     const by = access(r.author);
-    if (by) found.push({ id: r.id!, kind: "review", ...by, url: r.url ?? null, at: r.createdAt!, posted: r.submittedAt ?? r.createdAt!, text: clip(text, ENTRY_CHARS) });
+    if (by) found.push({ id: r.id!, kind: "review", ...by, url: r.url ?? null, at: r.createdAt!, posted: r.submittedAt ?? r.createdAt!, text: quoted(clip(text, ENTRY_CHARS)) });
   }
   for (const { node: t, first, text: said, replies: all } of openThreads(pr, own)) {
     const by = access(first.author);
@@ -187,7 +187,7 @@ export function openFindings(pr: LivePr, own: (login: string | null) => boolean,
     const replies = all.flatMap((r) => { const from = access(r.author); return from ? [{ ...r, from: from.login }] : []; });
     const at = [first.createdAt!, ...replies.map((r) => r.createdAt ?? "")].sort().at(-1)!;
     const posted = [first, ...replies].map((r) => r.publishedAt ?? r.createdAt ?? "").sort().at(-1)!;
-    const text = [clip(said, ENTRY_CHARS), ...replies.map((r) => `reply by ${r.from}: ${clip(cleanBody(r.body), ENTRY_CHARS / 2)}`)].join("\n");
+    const text = [quoted(clip(said, ENTRY_CHARS)), ...replies.map((r) => `reply by ${r.from}:\n${quoted(clip(cleanBody(r.body), ENTRY_CHARS / 2))}`)].join("\n");
     const line = t.line ?? t.originalLine ?? null;
     found.push({ id: t.id!, kind: "thread", ...by, url: first.url ?? null, at, posted, ...(t.path && { file: t.path }), ...(t.path && line && { line }), text });
   }
