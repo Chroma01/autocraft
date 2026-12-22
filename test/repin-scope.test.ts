@@ -10,6 +10,7 @@ import { SCRATCH } from "./scratch.ts";
 import { putRepos, TEST_OWNER, trackRepo } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
+import { cancelTasks, claimTasks, loadTasks } from "../src/data/build/index.ts";
 import { cancelTask, pickTasks } from "../src/build/tasks.ts";
 import type { Task, TaskRun } from "../src/task/contract.ts";
 import type { RepinDeps } from "../src/task/kinds/autorepin.ts";
@@ -63,11 +64,14 @@ test("with automatic work off, an autorepin's lockfile build is claimed for a st
     picked = (await pickTasks(db, "pods", 1, Date.now())).picks.map((p) => p.id);
   }
   assert.equal(picked.length, 1, `an environment claims the started pull request's build (the run's end: ${JSON.stringify(end)})`);
+  assert.deepEqual(await claimTasks(db, "pods", [{ id: picked[0]! }], at), picked);
+  assert.equal((await cancelTasks(db, { ids: picked, queued: true }, "core"))[0]?.result, "already", "a cancel of queued builds leaves a claimed one running");
   await cancelTask(db, picked[0]!, "op");
   await started;
 
   const refused = await repin(8);
   assert.ok(refused.end === "outcome" && refused.outcome === "failed" && refused.cannot?.rule === "build-scope", JSON.stringify(refused));
   assert.match(refused.why, /automatic work is off for app and nobody started app#8/);
-  assert.equal((await db.all(db.k.selectFrom("build_tasks").select("id").where("state", "=", "queued"))).length, 0, "the build nobody may take leaves the queue");
+  const build = Number(/build task (\d+)/.exec(refused.why)?.[1]);
+  assert.equal((await loadTasks(db, [build])).get(build)?.state, "cancelled", "the build nobody may take leaves the queue");
 });

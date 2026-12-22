@@ -563,7 +563,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /**
  * `build-scope`: the claim's scope rule refuses a build the task waits for (src/task/build-check.ts awaitBuildTask), since automatic
- * work is off for the repo and the item is no person's work. A yes, a person's command that resets the tries, or a new head tries
+ * work is off for the repo and the item holds no started work. A yes, a person's command that resets the tries, or a new head tries
  * again.
  */
 export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock" | "build-scope";

@@ -91,7 +91,7 @@ const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set
  * read by that stage; outside one only this execution knows it read it.
  *
  * A queued task the claim's scope rule refuses (src/build/choose.ts scopeRefusal: automatic work went off in the repo, and the item
- * is no person's work) is claimed by no environment, so no end signal comes: each look at a queued task asks the rule too, and a
+ * holds no started work) is claimed by no environment, so no end signal comes: each look at a queued task asks the rule too, and a
  * refused one is cancelled and ends the wait with GateCannot rule `build-scope`. The looks are the wait's own, no timer is added.
  */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
@@ -126,7 +126,7 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
         // A run that parked from another of its waits goes no further, though this task ended.
         if (!t || TERMINAL.includes(t.state)) return finish(park?.parked() ?? undefined);
         queued = t.state === "queued";
-        if (queued) await refuseOutOfScope(db, t);
+        if (queued && !(await stillWaits(db, t))) { again = true; return; }
         await look();
       })().then(() => {
         busy = false;
@@ -145,12 +145,16 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
   if (stage !== null) await markTaskRead(db, id, stage);
 }
 
-/** Cancels queued build task `t` and throws GateCannot when the claim's scope rule refuses it; else returns. */
-async function refuseOutOfScope(db: Db, t: TaskRecord): Promise<void> {
+/**
+ * Whether queued build task `t` waits for an environment. One the claim's scope rule refuses is cancelled and throws GateCannot;
+ * false when it was claimed or ended before the cancel, so the wait reads it again.
+ */
+async function stillWaits(db: Db, t: TaskRecord): Promise<boolean> {
   const r = scopeRefusal(t, await loadScopeInputs(db, [t]));
-  if (r === null) return;
+  if (r === null) return true;
   const why = refusalText(r, t.repo);
-  await cancelTasks(db, { ids: [t.id] }, "core", () => `Cancelled: no environment may take it: ${why}.`);
+  const [out] = await cancelTasks(db, { ids: [t.id], queued: true }, "core", () => `Cancelled: no environment may take it: ${why}.`);
+  if (out?.result === "already") return false;
   throw new GateCannot({ rule: "build-scope", detail: `no build environment may take build task ${t.id} (${t.step}): ${why}` });
 }
 

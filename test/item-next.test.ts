@@ -1460,6 +1460,9 @@ describe("next() on a pull request", () => {
     await readAt(app11, SQ, false, 0, { number: 7, commit: MERGE });
     const squashed = await decideAt(app11);
     assert.ok(squashed.type === "start-task" && squashed.task.trigger.preset === "autorepin" && squashed.task.trigger.upstream?.repo === "lib" && squashed.task.trigger.upstream.number === 7, JSON.stringify(squashed));
+    const refused = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
+    await moveTask(db, refused.id, ["queued"], { state: "done", outcome: "failed", result: { summary: "no build", cannot: { rule: "build-scope", detail: "no build" } }, at: NOW });
+    assert.equal((await decideAt(app11)).type, "start-task", "a repin whose build no environment might take did not run: it starts again");
     const sqRepin = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
     await moveTask(db, sqRepin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
     const sqAsked = await decideAt(app11);

@@ -2437,8 +2437,9 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       neededBy.set(keyOf(l.item), l.item);
       for (const login of [r.started?.login, r.approved?.login]) if (login && login !== AUTO_RULE) people.set(login.toLowerCase(), login);
     }
-    // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
-    const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
+    // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has. One
+    // whose build no environment might take (build-scope) did not run: its question holds the item until a person's yes or a new head.
+    const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done" && x.result?.cannot?.rule !== "build-scope");
     // A head whose whole file list touches no manifest only inherits its pins from its base: the base update brings the default
     // branch's pins, so none of them is the PR's to repin (pinsInherited). Its manifest links wait on nothing and start no repin.
     const paths = (files.get(key) ?? []).map((f) => f.path);
