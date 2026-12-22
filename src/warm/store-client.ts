@@ -125,9 +125,11 @@ export class WebDav {
       } catch (e) {
         if (!(e instanceof RetryableError)) throw e;
         const giveUp = () => new StoreError(`${e.message}, ${tries.locked + tries.lost} attempts`);
+        // `retries` counts both kinds together; the delays follow each kind's own count.
+        const total = tries.locked + tries.lost;
         const n = tries[e.why]++;
-        const limit = Math.min(o.retries ?? Infinity, e.why === "lost" ? o.lostRetries ?? Infinity : Infinity);
-        const base = n < limit ? RETRY_MS[e.why][n] : undefined;
+        const allowed = total < (o.retries ?? Infinity) && n < (e.why === "lost" ? o.lostRetries ?? Infinity : Infinity);
+        const base = allowed ? RETRY_MS[e.why][n] : undefined;
         // The jitter counts: the next attempt starts after the whole wait.
         const wait = base === undefined ? undefined : base + Math.floor(Math.random() * base);
         if (wait === undefined || Date.now() - started + wait > budget) throw giveUp();
@@ -225,9 +227,15 @@ export class WebDav {
   async move(from: string, to: string, overwrite: boolean): Promise<boolean> {
     let sent = false;
     let lost: RetryableError | undefined;
+    let last: Error | undefined;
+    const started = Date.now();
     try {
       return await this.retried(async () => {
-        if (sent && !(await this.stat1(from))) return true;
+        if (sent) {
+          if (!(await this.stat1(from))) return true;
+          // The check took time too: no resend starts after the retry window.
+          if (Date.now() - started > this.o.retryForMs) throw new StoreError(`${last?.message ?? `MOVE ${from}`}, gave up after ${this.o.retryForMs} ms`);
+        }
         sent = true;
         try {
           return await this.send("MOVE", from, { headers: { destination: this.url(to), overwrite: overwrite ? "T" : "F" } }, async (r) => {
@@ -237,6 +245,7 @@ export class WebDav {
             return true;
           });
         } catch (e) {
+          if (e instanceof Error) last = e;
           if (!overwrite || !(e instanceof RetryableError) || e.why !== "lost") throw e;
           lost = e;
           throw new StoreError(e.message);
