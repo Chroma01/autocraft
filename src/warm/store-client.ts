@@ -115,18 +115,24 @@ export class WebDav {
    * Runs `attempt` again while it throws a RetryableError, within the delays above. The error it gives up with is a plain
    * StoreError, so a caller that retries a larger step does not multiply the attempts.
    */
-  async retried<T>(attempt: () => Promise<T>, o: { retries?: number; forMs?: number } = {}): Promise<T> {
+  async retried<T>(attempt: () => Promise<T>, o: { retries?: number; lostRetries?: number; forMs?: number } = {}): Promise<T> {
     const started = Date.now();
+    const budget = o.forMs ?? this.o.retryForMs;
     const tries = { locked: 0, lost: 0 };
     for (;;) {
       try {
         return await attempt();
       } catch (e) {
         if (!(e instanceof RetryableError)) throw e;
+        const giveUp = () => new StoreError(`${e.message}, ${tries.locked + tries.lost} attempts`);
         const n = tries[e.why]++;
-        const delay = n < (o.retries ?? Infinity) ? RETRY_MS[e.why][n] : undefined;
-        if (delay === undefined || Date.now() - started + delay > (o.forMs ?? this.o.retryForMs)) throw new StoreError(`${e.message}, ${tries.locked + tries.lost} attempts`);
-        await sleep(delay + Math.floor(Math.random() * delay));
+        const limit = Math.min(o.retries ?? Infinity, e.why === "lost" ? o.lostRetries ?? Infinity : Infinity);
+        const base = n < limit ? RETRY_MS[e.why][n] : undefined;
+        // The jitter counts: the next attempt starts after the whole wait.
+        const wait = base === undefined ? undefined : base + Math.floor(Math.random() * base);
+        if (wait === undefined || Date.now() - started + wait > budget) throw giveUp();
+        await sleep(wait);
+        if (Date.now() - started > budget) throw giveUp();
       }
     }
   }
@@ -211,31 +217,47 @@ export class WebDav {
 
   /**
    * Renames `from` to `to`. Without `overwrite` an existing `to` stays and the answer is false (412); true when moved.
-   * The server deletes an existing `to` before it renames, so a move that is sent again after it went through would delete
-   * what it moved: each retry first checks that `from` is still there.
+   * The server deletes an existing `to` before it renames, so an overwriting move whose answer was lost is not sent again:
+   * the first one may still be running, and the second would delete what it moved. It throws a retryable error instead, for
+   * the caller to start over with a new `from`. A move without `overwrite` is sent again after a check that `from` is still
+   * there (an existing `to` is left alone, 412).
    */
-  move(from: string, to: string, overwrite: boolean): Promise<boolean> {
+  async move(from: string, to: string, overwrite: boolean): Promise<boolean> {
     let sent = false;
-    return this.retried(async () => {
-      if (sent && !(await this.stat1(from))) return true;
-      sent = true;
-      return this.send("MOVE", from, { headers: { destination: this.url(to), overwrite: overwrite ? "T" : "F" } }, async (r) => {
-        await r.body?.cancel();
-        if (r.status === 412) return false;
-        if (!r.ok) throw new StoreError(`MOVE ${from} answered ${r.status}`);
-        return true;
+    let lost: RetryableError | undefined;
+    try {
+      return await this.retried(async () => {
+        if (sent && !(await this.stat1(from))) return true;
+        sent = true;
+        try {
+          return await this.send("MOVE", from, { headers: { destination: this.url(to), overwrite: overwrite ? "T" : "F" } }, async (r) => {
+            await r.body?.cancel();
+            if (r.status === 412) return false;
+            if (!r.ok) throw new StoreError(`MOVE ${from} answered ${r.status}`);
+            return true;
+          });
+        } catch (e) {
+          if (!overwrite || !(e instanceof RetryableError) || e.why !== "lost") throw e;
+          lost = e;
+          throw new StoreError(e.message);
+        }
       });
-    });
+    } catch (e) {
+      throw lost ?? e;
+    }
   }
 
-  /** true when something was deleted. */
-  delete(path: string, retries?: number): Promise<boolean> {
+  /**
+   * true when something was deleted. A delete that is sent again after its answer was lost removes whatever is at the path
+   * by then, not what the caller chose: `lostRetries: 0` leaves a lost answer to the caller (423 is still retried).
+   */
+  delete(path: string, o: { retries?: number; lostRetries?: number } = {}): Promise<boolean> {
     return this.retried(() => this.send("DELETE", path, {}, async (r) => {
       await r.body?.cancel();
       if (r.status === 404) return false;
       if (!r.ok) throw new StoreError(`DELETE ${path} answered ${r.status}`);
       return true;
-    }), { retries });
+    }), o);
   }
 
   /** The members of a collection (Depth 1, without the collection itself); null when it does not exist. */
@@ -422,7 +444,7 @@ export class WarmStore {
       if (file) {
         uploadedBytes += await this.uploadBlob(dav, sha, file, true);
         uploaded++;
-      } else await dav.delete(WarmStore.blobPath(sha));
+      } else await dav.delete(WarmStore.blobPath(sha), { lostRetries: 0 });
       repaired++;
       p.log?.(`warm store: blob ${sha.slice(0, 12)} was bad, ${file ? "uploaded again" : "deleted"}`);
     }
@@ -498,7 +520,7 @@ export class WarmStore {
       // A request that never connected leaves its body, and the open file, unread.
       body.destroy();
       // Once: gc deletes what stays behind.
-      await dav.delete(temp, 0).catch(() => {});
+      await dav.delete(temp, { retries: 0 }).catch(() => {});
       throw e;
     }
     return sent;
@@ -549,7 +571,7 @@ export class WarmStore {
       for (const m of kept) await reference(key, m.commit);
       for (const m of list) {
         if (kept.includes(m)) continue;
-        if (await dav.delete(WarmStore.manifestPath(key, m.commit))) stats.manifestsDeleted++;
+        if (await dav.delete(WarmStore.manifestPath(key, m.commit), { lostRetries: 0 })) stats.manifestsDeleted++;
       }
       stats.manifestsKept += kept.length;
     });
@@ -568,7 +590,7 @@ export class WarmStore {
     });
     const doomed = blobs.filter((b) => !referenced.has(b.sha) && now - b.modified > minAge);
     await mapLimit(doomed, this.concurrency, async (b) => {
-      if (await dav.delete(WarmStore.blobPath(b.sha))) {
+      if (await dav.delete(WarmStore.blobPath(b.sha), { lostRetries: 0 })) {
         stats.blobsDeleted++;
         stats.bytesDeleted += b.size;
       }
