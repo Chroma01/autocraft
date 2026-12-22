@@ -613,6 +613,26 @@ test("the sync stores each writer's latest opinion of a PR; a cut-short list or 
   assert.equal(await held(), "", "a dismissed review leaves the list");
 });
 
+test("a review started before an outside reading and submitted after it is activity that reading does not hold", async () => {
+  const { writeItemNode } = await import("../src/mirror.ts");
+  const { loadOutsideReads, saveOutsideRead } = await import("../src/data/task/index.ts");
+  const { newerActivity } = await import("../src/task/outside.ts");
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "submitted-")), "m.db"));
+  await putRepos(db, { name: "a" });
+  const item = { repo: "a", number: 7 };
+  await writeItemNode(db, "a", {
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "home-org" } }, number: 7, title: "Change", body: "", url: "https://github.com/home-org/a/pull/7",
+    author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:20:00Z", closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, comments: { nodes: [] },
+    reviews: { nodes: [{ id: "R1", author: { login: "dana", __typename: "User" }, authorAssociation: "MEMBER", createdAt: "2026-11-02T10:00:00Z", submittedAt: "2026-11-02T10:20:00Z", body: "The width overflows.", url: null, state: "COMMENTED", commit: { oid: "h1" }, comments: { totalCount: 0 } }] },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "home-org/a" },
+    baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] }, latestOpinionatedReviews: { totalCount: 0, nodes: [] },
+  }, new Date("2026-11-02T10:21:00Z"));
+  await saveOutsideRead(db, item, "h1", [], "2026-11-02T10:05:00.000Z");
+  const read = (await loadOutsideReads(db, [item])).get("a#7") ?? null;
+  assert.equal(newerActivity(read, () => false, "h1", [], "2026-11-02T10:21:00.000Z"), "2026-11-02T10:20:00Z");
+});
+
 test("a PR whose writer opinions did not fit the page is read once on its own, and that reading clears a stale hold", async () => {
   const { writeItemNode } = await import("../src/mirror.ts");
   const { loadGates } = await import("../src/data/mirror/index.ts");

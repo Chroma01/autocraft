@@ -626,6 +626,13 @@ const commitMessage = (task: Task, report: SessionReport): string => {
 };
 
 const failed = (why: string, cannot?: CannotBlock): RunEnd => ({ end: "outcome", outcome: "failed", why, ...(cannot && { cannot }) });
+/** `end` with, when it failed or the gate could not run, what the session's pushed report `of` said of the outside findings (src/item/reduce.ts outsideBlockers). */
+function keepOutside(end: RunEnd, of: OutcomeEnd): RunEnd {
+  const { outside, outsideN } = of.result;
+  if (end.end === "infra" || end.end === "source-size" || end.end === "packages-missing") return outside ? { ...end, outside } : end;
+  if (end.end !== "outcome" || end.outcome !== "failed" || (!outside && outsideN === undefined)) return end;
+  return { ...end, result: { summary: end.why, ...end.result, ...(outside && { outside }), ...(outsideN !== undefined && { outsideN }) } };
+}
 /** The model a session ran on, kept on its result for the note line of a reply posted on GitHub. */
 function withModel(end: RunEnd, model: string | undefined): RunEnd {
   if (!model || end.end !== "outcome" || !end.result) return end;
@@ -1631,22 +1638,22 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     if (g.infra) {
       // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
       await c.stopIfEnded();
-      return gateInfraEnd(task, c.seed.at === "default-head", g.infra);
+      return keepOutside(gateInfraEnd(task, c.seed.at === "default-head", g.infra), end);
     }
     if (g.cannot) {
       await c.stopIfEnded();
-      return failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot);
+      return keepOutside(failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot), end);
     }
     if (g.step === "lease" || g.step === "push") {
       await c.stopIfEnded();
-      return superseded(g);
+      return keepOutside(superseded(g), end);
     }
     const why = g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ");
     if (refusals >= GATE_REFUSALS_MAX) {
       const outside = await outsideRefusal(task, c.input, g.problems, (id) => (c.deps.inputs?.reviewedDiff ?? inputDeps.reviewedDiff)(db, id));
       if (outside) return outside;
       const prot = g.problems.find((p) => p.code === "protected-path");
-      return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
+      return keepOutside(failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined), end);
     }
     refusals++;
     followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));
@@ -1798,13 +1805,13 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
 
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
     if (!change) {
-      if (emptyAsks++ >= 1) return failed("the session reported a change, but the tree holds none");
+      if (emptyAsks++ >= 1) return keepOutside(failed("the session reported a change, but the tree holds none"), end);
       followUp(NO_CHANGE_MESSAGE, NO_CHANGE_FRESH_MESSAGE);
       continue;
     }
-    if ("fails" in change) return failed(change.fails);
+    if ("fails" in change) return keepOutside(failed(change.fails), end);
     if ("unusable" in change) {
-      if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
+      if (unusableAsks++ >= 1) return keepOutside(failed(`the change could not be taken from the tree: ${change.unusable}`), end);
       followUp(unusableMessage(change.unusable), unusableMessage(change.unusable, { fresh: true }));
       continue;
     }

@@ -102,7 +102,7 @@ test("a reading stored before it kept why findings count is read once more at it
   const settled = (id: string, state: Part["state"], n: number): Part => ({ n, title: "t", source: "outside", blocking: false, state, severity: "medium", outside: { id, login: "coderabbitai", url: null, at: at(0), text: "" } });
   const parts = [settled("T1", "fixed", 1), settled("T2", "listed", 2)];
   const effect = (key: string) => ({ effect: { item, as: null, key, kind: "outside-read", head: HEAD } }) as unknown as EffectRow;
-  const facts = async (effects: EffectRow[]) => outsideOf((await loadOutsideReads(db, [item])).get("app#7") ?? null, { parts }, { at: at(0) }, HEAD, [], effects, false);
+  const facts = async (effects: EffectRow[]) => outsideOf((await loadOutsideReads(db, [item])).get("app#7") ?? null, { parts }, { at: at(0) }, HEAD, [], effects, { fixesOff: false, pushDenied: false, own: () => false, now: at(60) });
   const before = effect(`outside-read:app#7:${HEAD}`);
   assert.deepEqual([(await facts([before])).read, (await facts([before])).fresh], [false, []], "unread, whatever read was sent before");
   assert.equal((await facts([before, effect(`${OUTSIDE_READ_PREFIX}app#7:${HEAD}`)])).read, true, "and sent once");

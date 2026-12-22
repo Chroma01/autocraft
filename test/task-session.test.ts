@@ -301,16 +301,16 @@ test("a review reads the discussion maintainers first, gets the default branch's
       { author: { login: "autocraft-bot" }, createdAt: at(0), body: "our own review" },
       { author: { login: "coderabbitai", __typename: "Bot" }, createdAt: at(0), body: "walkthrough" },
       { author: { login: "renovate[bot]" }, createdAt: at(0), body: "update" },
-      { author: { login: "bob" }, authorAssociation: "NONE", createdAt: at(1), body: "@coderabbitai resume" },
-      { author: { login: "mira" }, authorAssociation: "MEMBER", createdAt: at(1), body: "Please keep the old flag working." },
-      ...Array.from({ length: 40 }, (_, i) => ({ author: { login: `u${i}` }, authorAssociation: "NONE", createdAt: at(2 + i), body: "y".repeat(1900) })),
+      { author: { login: "bob" }, createdAt: at(1), body: "@coderabbitai resume" },
+      { author: { login: "mira" }, createdAt: at(1), body: "Please keep the old flag working." },
+      ...Array.from({ length: 40 }, (_, i) => ({ author: { login: `u${i}` }, createdAt: at(2 + i), body: "y".repeat(1900) })),
     ] },
-    reviews: { nodes: [{ author: { login: "dana" }, authorAssociation: "NONE", createdAt: at(1), body: "The parser change needs a test.", state: "CHANGES_REQUESTED" }] },
+    reviews: { nodes: [{ author: { login: "dana" }, createdAt: at(1), body: "The parser change needs a test.", state: "CHANGES_REQUESTED" }] },
     reviewThreads: { nodes: [
       { isResolved: true, resolvedBy: { login: "dana" }, path: "src/a.rs", line: 1, head: { nodes: [{ id: "t1", author: { login: "bob" }, createdAt: at(1), body: "resolved one" }] } },
       { isResolved: true, resolvedBy: { login: "alice" }, path: "src/b.rs", line: 2, head: { nodes: [{ id: "t4", author: { login: "mira" }, createdAt: at(1), body: "still wrong" }] } },
-      { isResolved: false, isOutdated: true, path: "src/lib.rs", line: null, originalLine: 12, head: { nodes: [{ id: "t2", author: { login: "bob" }, authorAssociation: "CONTRIBUTOR", createdAt: at(1), body: "off by one here" }] },
-        tail: { nodes: [{ id: "t2", author: { login: "bob" }, body: "off by one here" }, { id: "t3", author: { login: "mira" }, authorAssociation: "MEMBER", body: "agreed" }] } },
+      { isResolved: false, isOutdated: true, path: "src/lib.rs", line: null, originalLine: 12, head: { nodes: [{ id: "t2", author: { login: "bob" }, createdAt: at(1), body: "off by one here" }] },
+        tail: { nodes: [{ id: "t2", author: { login: "bob" }, body: "off by one here" }, { id: "t3", author: { login: "mira" }, body: "agreed" }] } },
     ] },
   };
   const entries = liveEntries(pr, w);
