@@ -52,7 +52,7 @@ const limitOf = async (db: Db, login: Login, repo: string) => {
 };
 
 /** Lowers the login on the repo, or changes the level it is lowered to, audited; "same" when it is so already, "operator" (and nothing written) for an operator. */
-export async function setRepoLimit(db: Db, by: string, l: { login: Login; repo: string; level: LoweredLevel }, at: string = new Date().toISOString()): Promise<"set" | "same" | "operator"> {
+export async function setRepoLimit(db: Db, by: string, l: { login: Login; repo: string; level: LoweredLevel }, o: { via?: string } = {}, at: string = new Date().toISOString()): Promise<"set" | "same" | "operator"> {
   const q = queryDb(db);
   return await db.write(async () => {
     const row = await q.get(q.k.selectFrom("main.access").select(["login", "role"]).where((eb) => kx.ciEq(db, "login", eb.val(l.login))));
@@ -62,19 +62,19 @@ export async function setRepoLimit(db: Db, by: string, l: { login: Login; repo: 
     const login = row?.login ?? was?.login ?? l.login;
     await q.run(q.k.insertInto("main.repo_level_limits").values({ login, repo: l.repo, level: l.level, set_by: by, set_at: at })
       .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["level", "set_by", "set_at"]))));
-    await addAudit(db, [{ login: by, action: "access-lower", target: login, details: { repo: l.repo, to: l.level, ...(was ? { from: was.level } : {}) }, at }]);
+    await addAudit(db, [{ login: by, action: "access-lower", target: login, details: { repo: l.repo, to: l.level, ...(was ? { from: was.level } : {}), ...(o.via && { via: o.via }) }, at }]);
     return "set";
   });
 }
 
 /** Lifts the login's limit on the repo, audited; false when there is none. */
-export async function clearRepoLimit(db: Db, by: string, login: Login, repo: string): Promise<boolean> {
+export async function clearRepoLimit(db: Db, by: string, login: Login, repo: string, o: { via?: string } = {}): Promise<boolean> {
   const q = queryDb(db);
   return await db.write(async () => {
     const was = await limitOf(db, login, repo);
     if (!was) return false;
     await q.run(q.k.deleteFrom("main.repo_level_limits").where((eb) => kx.ciEq(db, "login", eb.val(login))).where("repo", "=", repo));
-    await addAudit(db, [{ login: by, action: "access-restore", target: was.login, details: { repo, from: was.level } }]);
+    await addAudit(db, [{ login: by, action: "access-restore", target: was.login, details: { repo, from: was.level, ...(o.via && { via: o.via }) } }]);
     return true;
   });
 }

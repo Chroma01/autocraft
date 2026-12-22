@@ -6,7 +6,9 @@ import type { MockRole } from "./fixtures";
 const MOCK_ROLES: [MockRole, string][] = [
   ["operator", "Operator"],
   ["maintainer", "Maintainer (write on 6 repos)"],
-  ["viewer", "Viewer (no write access)"],
+  ["writer", "Writer of one repo"],
+  ["reader", "Reader (no write access)"],
+  ["viewer", "Viewer (read only)"],
 ];
 
 /** Mockup builds only: switch the fake signed-in user. */

@@ -22,7 +22,7 @@ import type {
   DiscordSetup,
   Health,
   MaintainRepo,
-  AccessOverview,
+  AccessOverview, PersonLevels,
   McpTokenCreated,
   McpTokens,
   GithubAppStatus,
@@ -207,6 +207,11 @@ export interface Api {
     revokeToken(id: number): Promise<AccessOverview>;
     /** Sets an operator's limits for one login's agents; null clears one (the instance setting applies), a field left out stays. */
     setLimits(login: string, limits: { workspaces?: number | null; builds?: number | null }): Promise<AccessOverview>;
+    /** One login's level on every tracked repo. */
+    levels(login: string): Promise<PersonLevels>;
+    /** Lowers a login on one repo, in AutoCraft only. */
+    lower(login: string, repo: RepoName, level: "none" | "read"): Promise<PersonLevels>;
+    restore(login: string, repo: RepoName): Promise<PersonLevels>;
     audit(filter: AuditFilter): Promise<AuditPage>;
   };
   /** Operator only. */

@@ -188,6 +188,9 @@ export function createHttpApi(): Api {
       revokeSession: (id) => post("/api/access/sessions/revoke", { id }),
       revokeToken: (id) => post("/api/access/tokens/revoke", { id }),
       setLimits: (login, limits) => post("/api/access/limits", { login, ...limits }),
+      levels: (login) => get(`/api/access/levels?login=${encodeURIComponent(login)}`),
+      lower: (login, repo, level) => post("/api/access/lower", { login, repo, level }),
+      restore: (login, repo) => post("/api/access/restore", { login, repo }),
       audit: (filter) => get(`/api/audit${qs(filter)}`),
     },
     githubApp: {

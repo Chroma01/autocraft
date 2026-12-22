@@ -8,8 +8,9 @@ import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
 import { closeLoginWorkspaces, OWNER_PREFIX } from "./build/agent-workspaces.ts";
 import { loadLiveOwnerRepos } from "./data/build/index.ts";
-import { answerOf } from "./permissions/model.ts";
-import { refreshLevels, type PermissionFn } from "./remote/permission.ts";
+import { answerOf, capped, type Level, type LoweredLevel, type RepoLevel } from "./permissions/model.ts";
+import { keyOrWritten, shownRepo } from "./owners.ts";
+import { githubLevels, refreshLevels, type PermissionFn } from "./remote/permission.ts";
 import { loadTrackedRepos } from "./data/control/index.ts";
 import { dropSnapshotCache, returnLeasesOn } from "./data/runners/index.ts";
 import { audit } from "./dash/audit.ts";
@@ -142,11 +143,11 @@ export async function setWorkspaces(db: Db, by: string, login: string, on: boole
  * and the calls their Task Runners hold for it go back to the queue. False when they were lowered so already. An operator cannot be
  * lowered. Only operators call this and restoreLevel: the dashboard route, the MCP tools and the CLI check the role.
  */
-export async function lowerLevel(db: Db, by: string, login: string, repo: string, level: unknown): Promise<boolean> {
+export async function lowerLevel(db: Db, by: string, login: string, repo: string, level: unknown, o: { via?: string } = {}): Promise<boolean> {
   if (!LOGIN.test(login)) throw new AccessError(`not a GitHub login: ${JSON.stringify(login)}`);
   if (level !== "read" && level !== "none") throw new AccessError("a person can be lowered to read or none");
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new AccessError(`${repo} is not a tracked repo`);
-  const r = await access.setRepoLimit(db, by, { login, repo, level });
+  const r = await access.setRepoLimit(db, by, { login, repo, level }, o);
   if (r === "operator") throw new AccessError(`${login} is an operator, who cannot be lowered on a repo`);
   dropSnapshotCache(db);
   await closeWorkspaces(db, by, login, repo);
@@ -155,10 +156,48 @@ export async function lowerLevel(db: Db, by: string, login: string, repo: string
 }
 
 /** Lifts what lowerLevel set, so the person's level on the repo is GitHub's again; false when they were not lowered there. */
-export async function restoreLevel(db: Db, by: string, login: string, repo: string): Promise<boolean> {
-  const lifted = await access.clearRepoLimit(db, by, login, repo);
+export async function restoreLevel(db: Db, by: string, login: string, repo: string, o: { via?: string } = {}): Promise<boolean> {
+  const lifted = await access.clearRepoLimit(db, by, login, repo, o);
   if (lifted) dropSnapshotCache(db);
   return lifted;
+}
+
+/**
+ * One person on one repo: the level that counts (null: not read from GitHub yet), GitHub's as AutoCraft last read it, and what an
+ * operator lowered them to.
+ */
+export type RepoAccess = { repo: string; level: Level | null; source: Level | null; lowered: LoweredLevel | null };
+export type PersonLevels = { login: string; role: Role | null; repos: RepoAccess[] };
+
+/** The level that counts (src/permissions/model.ts): an operator writes everywhere, a viewer reads at most, and a lowering caps the rest. */
+function accessOf(repo: string, role: Role | null, known: RepoLevel | undefined): RepoAccess {
+  const source = known?.source?.level ?? null;
+  if (role === "operator") return { repo, level: "write", source, lowered: null };
+  const lowered = known?.lowered ?? null;
+  const own = source && role === "viewer" ? capped(source, "read") : source;
+  return { repo, level: lowered === "none" ? "none" : own && capped(own, lowered), source, lowered };
+}
+
+/** Every person's level on every tracked repo, from one read of what is already known. */
+export async function peopleLevels(db: Db, people: readonly { login: string; role: Role | null }[]): Promise<PersonLevels[]> {
+  const repos = [...(await loadTrackedRepos(db)).keys()].sort();
+  const known = await githubLevels().cached(db, people.flatMap((p) => repos.map((repo) => ({ login: p.login, repo }))));
+  return people.map(({ login, role }) => ({ login, role, repos: repos.map((repo) => accessOf(repo, role, known.get(access.permKey(login, repo)))) }));
+}
+
+/** One person's levels, after reading again from GitHub those that are due (an operator's decide nothing, so they are left). */
+export async function personLevels(db: Db, login: string, permission?: PermissionFn): Promise<PersonLevels> {
+  if (!LOGIN.test(login)) throw new AccessError(`not a GitHub login: ${JSON.stringify(login)}`);
+  const row = await getAccess(db, login);
+  const role = (row?.role ?? null) as Role | null;
+  if (role !== "operator") await refreshLevels(db, row?.login ?? login, permission);
+  return (await peopleLevels(db, [{ login: row?.login ?? login, role }]))[0]!;
+}
+
+/** personLevels as lines, for the CLI and MCP. */
+export function levelsText(p: PersonLevels): string {
+  const lines = p.repos.map((r) => `  ${shownRepo(r.repo)}: ${r.level ?? "not read"}${r.lowered ? ` (lowered to ${r.lowered}; GitHub: ${r.source ?? "not read"})` : ""}`);
+  return [`${p.login}${p.role ? ` (${p.role})` : " (not on the access list)"}`, ...(lines.length ? lines : ["  no tracked repos"])].join("\n");
 }
 
 export type AgentLimits = access.AgentLimits;
@@ -187,7 +226,7 @@ export async function setAgentLimits(db: Db, by: string, login: string, limits: 
 
 export const operatorCount = access.countOperators;
 
-const USAGE = "usage: autocraft-server access list | add <login> [--operator|--maintainer] [--note TEXT] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off | limits <login> [--workspaces N|default] [--builds N|default]";
+const USAGE = "usage: autocraft-server access list | add <login> [--operator|--maintainer] [--note TEXT] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off | limits <login> [--workspaces N|default] [--builds N|default] | levels <login> | lower <login> <repo> read|none | restore <login> <repo>";
 
 /** A CLI limit: a whole number, or `default` for the instance setting. */
 function cliLimit(v: string | undefined, flag: string): number | null {
@@ -250,6 +289,24 @@ async function run(args: string[]): Promise<void> {
         console.log(`${login} ${changed ? "now" : "already"} ${on === "on" ? "has" : "lacks"} the workspaces permission${on === "off" ? " (turned off, also for an operator or maintainer, who have it by default); their workspaces are closed" : ""}`);
         return;
       }
+      case "levels": {
+        if (!login || rest.length) break;
+        console.log(levelsText(await personLevels(db, login)));
+        return;
+      }
+      case "lower": {
+        const [repo, level] = rest;
+        if (!login || !repo || rest.length !== 2) break;
+        const changed = await lowerLevel(db, "cli", login, keyOrWritten(repo), level, { via: "cli" });
+        console.log(`${login} ${changed ? "is now" : "was already"} lowered to ${level} on ${repo}. This limits AutoCraft only, not GitHub.`);
+        return;
+      }
+      case "restore": {
+        const [repo] = rest;
+        if (!login || !repo || rest.length !== 1) break;
+        console.log((await restoreLevel(db, "cli", login, keyOrWritten(repo), { via: "cli" })) ? `restored ${login} on ${repo}` : `${login} is not lowered on ${repo}`);
+        return;
+      }
       case "limits": {
         if (!login || !rest.length) break;
         const limits: { workspaces?: number | null; builds?: number | null } = {};
@@ -274,5 +331,5 @@ async function run(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  access: { summary: "dashboard access list: list | add <login> [--operator|--maintainer] [--note] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off | limits <login> [--workspaces N|default] [--builds N|default]", run },
+  access: { summary: "dashboard access list: list | add <login> [--operator|--maintainer] [--note] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off | limits <login> [--workspaces N|default] [--builds N|default] | levels <login> | lower <login> <repo> read|none | restore <login> <repo>", run },
 };

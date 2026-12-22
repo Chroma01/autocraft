@@ -91,7 +91,7 @@ async function me(db: Db, req: Req): Promise<User> {
     writeRepos: await writeRepos(db, req),
     runRepos: runs,
     levels: Object.fromEntries((await allVisibleRepos(db, req)).map((r) => [r, runs.includes(r) ? "write" as const : "read" as const])),
-    credentials: { held, reason: held ? null : req.user.role === "viewer" ? "viewers have no agent tokens or Task Runners" : "needs write access to a tracked repo" },
+    credentials: { held, reason: held ? null : req.user.role === "viewer" ? "Viewers have no agent tokens or Task Runners." : "Agent tokens and Task Runners need write access to a tracked repo." },
   };
 }
 
@@ -274,6 +274,9 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/access/remove", operator: true, handler: ok(adm.accessRemove) },
     { method: "POST", pattern: "/api/access/role", operator: true, handler: ok(adm.accessRole) },
     { method: "POST", pattern: "/api/access/limits", operator: true, handler: ok(adm.accessLimits) },
+    { method: "GET", pattern: "/api/access/levels", operator: true, handler: ok(adm.accessLevels) },
+    { method: "POST", pattern: "/api/access/lower", operator: true, handler: ok(adm.accessLower) },
+    { method: "POST", pattern: "/api/access/restore", operator: true, handler: ok(adm.accessRestore) },
     { method: "POST", pattern: "/api/access/sessions/revoke", operator: true, handler: ok(adm.revokeSession) },
     { method: "POST", pattern: "/api/access/tokens/revoke", operator: true, handler: ok(adm.revokeAgentToken) },
     get("/api/audit", adm.auditLog),

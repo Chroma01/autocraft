@@ -323,8 +323,22 @@ export interface AccessEntry {
   agentWorkspaces: number | null;
   /** An operator's limit for the login's agent build pods at once; null: the instance setting. */
   agentBuilds: number | null;
-  /** A maintainer because GitHub grants write on a tracked repo; it lapses with that access. An operator's role change makes the row theirs. */
-  viaGithub: boolean;
+  /** The tracked repos by the level that counts, and those the login is lowered on. */
+  repos: { write: number; read: number; none: number; unread: number; lowered: RepoName[] };
+}
+
+export type RepoLevelName = "none" | "read" | "write";
+/** One person on one repo: the level that counts (null: not read from GitHub yet), GitHub's, and what an operator lowered them to. */
+export interface RepoAccess {
+  repo: RepoName;
+  level: RepoLevelName | null;
+  source: RepoLevelName | null;
+  lowered: "none" | "read" | null;
+}
+export interface PersonLevels {
+  login: string;
+  role: Role | null;
+  repos: RepoAccess[];
 }
 
 /** A login an operator removed: GitHub write access does not add it again until an operator adds it. */

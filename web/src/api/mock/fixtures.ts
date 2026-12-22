@@ -61,7 +61,7 @@ export const mockOwnerOf = (repo: string): string => MOCK_REPO_OWNERS[repo] ?? M
 export const mockSlugOf = (repo: string): string => `${mockOwnerOf(repo)}/${MOCK_GH_NAMES[repo] ?? repo}`;
 
 /** Signed-in user per mock role; pick one with `?as=` or the user menu. */
-export const MOCK_USERS: Record<"operator" | "maintainer" | "viewer", User> = {
+export const MOCK_USERS: Record<"operator" | "maintainer" | "writer" | "reader" | "viewer", User> = {
   operator: {
     login: "ochre-fox",
     role: "operator",
@@ -78,7 +78,9 @@ export const MOCK_USERS: Record<"operator" | "maintainer" | "viewer", User> = {
     levels: Object.fromEntries(["photocraft", "designcraft", "vectorcraft", "deckcraft", "pdfcraft", "filmcraft"].map((r) => [r, "write" as const])),
     credentials: { held: true, reason: null },
   },
-  viewer: { login: "glasswing", role: "viewer", writeRepos: [], runRepos: [], levels: {}, credentials: { held: false, reason: "viewers have no agent tokens or Task Runners" } },
+  writer: { login: "lumen-tide", role: "maintainer", writeRepos: ["photocraft"], runRepos: ["photocraft"], levels: { photocraft: "write", designcraft: "read", filmcraft: "read" }, credentials: { held: true, reason: null } },
+  reader: { login: "pixel-wrangler", role: "maintainer", writeRepos: [], runRepos: [], levels: { photocraft: "read", designcraft: "read" }, credentials: { held: false, reason: "Agent tokens and Task Runners need write access to a tracked repo." } },
+  viewer: { login: "glasswing", role: "viewer", writeRepos: [], runRepos: [], levels: {}, credentials: { held: false, reason: "Viewers have no agent tokens or Task Runners." } },
 };
 export type MockRole = keyof typeof MOCK_USERS;
 

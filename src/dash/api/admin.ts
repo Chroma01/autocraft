@@ -12,7 +12,7 @@ import { mayRunRepo } from "../repo-access.ts";
 import type {
   AccessOverview, AuditEntry, TrustedUser, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
-import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setAgentLimits, setRole } from "../../access.ts";
+import { AccessError, addLogin, getAccess, isRole, lowerLevel, LOGIN, listAccess, peopleLevels, personLevels, removeLogin, restoreLevel, ROLES, setAgentLimits, setRole, type PersonLevels } from "../../access.ts";
 import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional-checks.ts";
 import { setWorkspaceExcluded, workspaceExcluded } from "../../sandbox/workspace.ts";
 import { isFeature, repoSwitches, shownFeatures } from "../../build/features.ts";
@@ -415,11 +415,13 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
   const perLogin = new Map<string, number>();
   for (const s of sessions) perLogin.set(s.login.toLowerCase(), (perLogin.get(s.login.toLowerCase()) ?? 0) + 1);
   const defaults = await readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name, SETTINGS.agentBuildSlots.name]);
+  const rows = await listAccess(db);
+  const levels = new Map((await peopleLevels(db, rows.map((r) => ({ login: r.login, role: r.role })))).map((p) => [p.login, p.repos]));
   return {
-    entries: (await listAccess(db)).map((r) => ({
+    entries: rows.map((r) => ({
       login: r.login, role: r.role, addedBy: r.added_by, addedAt: r.added_at, note: r.note, sessions: perLogin.get(r.login.toLowerCase()) ?? 0,
       agentWorkspaces: r.agent_workspaces_max === null ? null : Number(r.agent_workspaces_max), agentBuilds: r.agent_build_slots_max === null ? null : Number(r.agent_build_slots_max),
-      viaGithub: r.source === "github",
+      repos: repoSummary(levels.get(r.login) ?? []),
     })),
     blocks: await listAccessBlocks(db),
     sessions: sessions.map((s) => ({
@@ -429,6 +431,36 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
     tokens: await listAllTokens(db),
     agentDefaults: { workspaces: defaults.agentWorkspacesPerLogin, builds: Math.min(defaults.agentBuildSlotsPerLogin, defaults.agentBuildSlots) },
   };
+}
+
+/** What the access list shows of a person's repos: how many at each level, and the ones they are lowered on. */
+function repoSummary(repos: PersonLevels["repos"]) {
+  const at = (level: string | null) => repos.filter((r) => r.level === level).length;
+  return { write: at("write"), read: at("read"), none: at("none"), unread: at(null), lowered: repos.filter((r) => r.lowered).map((r) => r.repo) };
+}
+
+/** GET /api/access/levels?login=: an operator reads one person's level on every tracked repo. */
+export async function accessLevels(db: Db, req: Req): Promise<PersonLevels> {
+  requireOperator(req, "manage access");
+  return await refused(async () => await personLevels(db, required(req.query.get("login"), "login")));
+}
+
+/** POST /api/access/lower `{login, repo, level}`: an operator lowers a person on one repo to read or none. */
+export async function accessLower(db: Db, req: Req): Promise<PersonLevels> {
+  requireOperator(req, "manage access");
+  const b = body(req);
+  const login = required(b.login, "login");
+  await refused(async () => await lowerLevel(db, req.user.login, login, required(b.repo, "repo"), b.level));
+  return await accessLevels(db, { ...req, query: new URLSearchParams({ login }) });
+}
+
+/** POST /api/access/restore `{login, repo}`: lifts what an operator lowered. */
+export async function accessRestore(db: Db, req: Req): Promise<PersonLevels> {
+  requireOperator(req, "manage access");
+  const b = body(req);
+  const login = required(b.login, "login");
+  await refused(async () => await restoreLevel(db, req.user.login, login, required(b.repo, "repo")));
+  return await accessLevels(db, { ...req, query: new URLSearchParams({ login }) });
 }
 
 const roleOf = (v: unknown) => {

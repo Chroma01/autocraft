@@ -81,9 +81,8 @@ function useRail(user: User, routes: RouteDef[]) {
     const r = routeOf(p, routes);
     return !!r && (!r.permission || can(user, r.permission)) && (!p.rail || can(user, p.rail));
   };
-  const staff = user.role !== "viewer";
   return {
-    main: [...MAIN, ...(staff ? [CONNECT] : [])].filter(opens),
+    main: [...MAIN, CONNECT].filter(opens),
     groups: [
       { id: "reference", label: tk("Reference"), icon: BookOpenIcon, pages: REFERENCE.filter(opens) },
       { id: "admin", label: tk("Admin"), icon: GearSixIcon, pages: ADMIN.filter(opens) },

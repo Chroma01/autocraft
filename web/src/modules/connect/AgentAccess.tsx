@@ -30,14 +30,14 @@ const facts = "text-xs text-ink/55";
 
 /**
  * Every credential of the reader that runs no model calls: agent tokens (the MCP Connector) and CLI logins (`autocraft login`),
- * each with whether it sends commands. A viewer sees their own tokens and makes none.
+ * each with whether it sends commands. Someone without credentials revokes what they have and reads why they make none.
  */
 export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const api = useApi();
   const write = useWrite();
-  const staff = holdsCredentials(user);
+  const held = holdsCredentials(user);
   const { data, error } = useQuery("mcp-tokens", (a) => a.mcp.tokens());
-  const runners = useQuery("runners", (a) => a.runners.list(), { enabled: staff });
+  const runners = useQuery("runners", (a) => a.runners.list(), { enabled: held });
   const [form, setForm] = useState(false);
   const [label, setLabel] = useState("");
   const [answer, setAnswer] = useState(false);
@@ -55,7 +55,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   };
   const create = () =>
     void write.run("create", async () => {
-      const r = await api.mcp.create(label, staff && !!data?.answering && answer);
+      const r = await api.mcp.create(label, held && !!data?.answering && answer);
       setMade({ id: r.id, token: r.token });
       close();
     });
@@ -67,7 +67,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
       className="mt-4"
       title={<SectionTitle icon={PlugsConnectedIcon}>{t("Agent and CLI access")}</SectionTitle>}
       aside={
-        staff &&
+        held &&
         data &&
         !form && (
           <Button size="sm" icon={PlusIcon} disabled={full} title={full ? t("Revoke a token to make another") : undefined} onClick={() => { setMade(null); setForm(true); }} className={touch}>
@@ -85,7 +85,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
           }}
         >
           <Input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={t("Label, e.g. laptop")} aria-label={t("Token label")} className="min-w-[12rem] flex-1 sm:max-w-xs" />
-          {staff && data?.answering && (
+          {held && data?.answering && (
             <span className="flex items-center gap-2 text-sm text-ink/80">
               <Switch on={answer} onChange={setAnswer} label={t(ANSWER)} />
               {t(ANSWER)}
@@ -123,21 +123,20 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
           ))}
         </ul>
       )}
-      {data && tokens.length === 0 && logins.length === 0 && <p className="px-3 py-3 text-sm text-ink/65">{t("No agent token or CLI login yet.")}</p>}
-      {data && !made && (
+      {!held && <p className="px-3 py-3 text-sm text-ink/80">{t(user.credentials.reason ?? "")}</p>}
+      {held && data && tokens.length === 0 && logins.length === 0 && <p className="px-3 py-3 text-sm text-ink/65">{t("No agent token or CLI login yet.")}</p>}
+      {held && data && !made && (
         <div className="border-t border-line px-3 py-1">
           <Fold title={t("Connect an agent (MCP)")}>
             <div className="pb-2 pt-1">
               <Snippets url={url} token="<token>" />
             </div>
           </Fold>
-          {staff && (
-            <Fold title={t("Log in the CLI")}>
-              <div className="pb-2 pt-1">
-                <CodeBlock compact title={t("Log in the CLI")} text={installCommand(location.origin, `login ${location.origin}`)} />
-              </div>
-            </Fold>
-          )}
+          <Fold title={t("Log in the CLI")}>
+            <div className="pb-2 pt-1">
+              <CodeBlock compact title={t("Log in the CLI")} text={installCommand(location.origin, `login ${location.origin}`)} />
+            </div>
+          </Fold>
         </div>
       )}
     </Block>
@@ -189,7 +188,7 @@ function CliLoginRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
   const set = (s: { agent: boolean; answer: boolean }) => void write.run("scopes", () => api.runners.setScopes(r.tokenId, s));
   return (
     <li className={row}>
-      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+      <div className="flex min-w-[12rem] flex-1 flex-col gap-0.5">
         <span className="flex flex-wrap items-center gap-2 font-medium">
           {name}
           <Badge>{t("CLI login")}</Badge>
