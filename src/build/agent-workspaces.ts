@@ -551,7 +551,8 @@ export class AgentWorkspaceServer {
       // A setup keeps its whole patch (at most 5 MiB, checked at workspace_open) while it runs, so a runner that restarts before
       // git apply starts can apply it (recover); #run cuts it once the setup ends.
       const set = r.tool === SETUP_TOOL ? { state: "running", started_at: iso() } : { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) };
-      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set }]);
+      // The claim's copy of the arguments is stored as sent (exactArgs): recover runs the call from it again.
+      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], exactArgs: true, set }]);
       if (!claimed.has(r.id)) continue;
       this.#run(r);
       started++;

@@ -24,7 +24,8 @@ const STUCK = { text: "failed: the process running this call ended before it fin
 /**
  * Call text (JSON from JSON.stringify, or a plain line) as `workspace_calls` stores it: U+FFFD for each NUL and lone surrogate,
  * escaped or not, which Postgres cannot read out of a JSON document. The writers below apply it to all they store, except the
- * arguments of a queued call: the call runs with those as they were sent.
+ * arguments of a queued call and the claim's copy of them (markCalls `exactArgs`): a call that a restart takes over and finds
+ * not started in the pod runs from the row's arguments, so those keep the characters as they were sent (kx.jsonReadable reads them).
  */
 export function storedCallText(s: string): string {
   const json = /\\u(?:0000|d[89a-f])/.test(s) ? s.replace(/\\(?:u(?:0000|d[89a-f][0-9a-f]{2})|[^])/g, (m) => (m.length > 2 ? "\\ufffd" : m)) : s;
@@ -224,10 +225,14 @@ export async function settleToolCall(db: Db, id: number, where: string[], set: P
 
 /**
  * Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in) and on `heldBy` (the
- * holder the row must still name); returns the ids changed.
+ * holder the row must still name); returns the ids changed. Texts are set as storedCallText stores them; with `exactArgs`, the
+ * `args` of that row are set as given (a claim's copy of the arguments the call may be run from again).
  */
-export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
-  return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: stored(r.set), ...(r.heldBy !== undefined && { where: { held_by: r.heldBy } }) })), NUMERIC);
+export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; exactArgs?: boolean; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
+  return await patchRows(db, "workspace_calls", rows.map((r) => ({
+    id: r.id, from: r.where, set: r.exactArgs && r.set.args !== undefined ? { ...stored(r.set), args: r.set.args } : stored(r.set),
+    ...(r.heldBy !== undefined && { where: { held_by: r.heldBy } }),
+  })), NUMERIC);
 }
 
 /** True while no workspace tool host holds the workspace's serve lease (src/build/workspace-host.ts): its holder serves every call. */

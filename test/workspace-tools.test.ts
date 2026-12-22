@@ -224,7 +224,7 @@ test("a command killed because its run ended is charged up to the kill in a sess
 
 test("a NUL or lone surrogate in a call's input or output fails neither that call nor those of a session rebuilt after it", async () => {
   const argsOf = async (id: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "args", "result"]).where("id", "=", id)))!;
-  // Served as the relay serves a queued call: the command gets the bytes as sent, the row keeps a visible stand-in.
+  // Served as the relay serves a queued call: the command gets the bytes as sent, and so does the row a takeover would run it from.
   const args = { command: "cat > nul.bin; od -An -tx1 nul.bin; cat nul.bin", stdin: "a\0b" };
   const [id] = await addWorkspaceCalls(db, [{ workspace_id: ws, n: null, run_id: null, tool: "shell", args: JSON.stringify(args), state: "queued", result: null, created_at: new Date().toISOString(), started_at: null, deadline_at: null, finished_at: null }]);
   const rows = new WorkspaceRows(db, ws, new WorkspaceSession(db, api, ws), "test:1");
@@ -233,8 +233,14 @@ test("a NUL or lone surrogate in a call's input or output fails neither that cal
   const row = await argsOf(id!);
   assert.equal(row.state, "done", row.result!);
   assert.match((JSON.parse(row.result!) as { text: string }).text, /61 00 62/);
-  assert.equal((JSON.parse(row.args) as { stdin: string }).stdin, "a\ufffdb");
-  // Rows that hold the characters themselves, as a call does until it is claimed.
+  assert.equal((JSON.parse(row.args) as { stdin: string }).stdin, "a\0b");
+  // A claim that cuts the arguments (a string past the record size) keeps the NUL of what it keeps.
+  const [long] = await addWorkspaceCalls(db, [{ workspace_id: ws, n: null, run_id: null, tool: "shell", args: JSON.stringify({ command: "true", stdin: `a\0${"b".repeat(3000)}` }), state: "queued", result: null, created_at: new Date().toISOString(), started_at: null, deadline_at: null, finished_at: null }]);
+  await rows.serve(async () => [{ id: long!, tool: "shell", args: (await argsOf(long!)).args, runId: null }], () => undefined);
+  while (rows.running) await new Promise((r) => setTimeout(r, 10));
+  const cut = JSON.parse((await argsOf(long!)).args) as { stdin: string };
+  assert.ok(cut.stdin.startsWith("a\0b") && cut.stdin.length < 3000, `${cut.stdin.length} characters`);
+  // Rows that hold the characters themselves, as a call does from its queueing on, with the two above.
   for (const stdin of ["a\0b", "a\ud83d"]) await queue("shell", { command: "true", stdin }, "done");
   const next = await new WorkspaceSession(db, api, ws).call("shell", { command: "echo hi" }, await queue("shell", { command: "echo hi" }));
   assert.ok(!next.isError && next.text.includes("hi"), next.text);
