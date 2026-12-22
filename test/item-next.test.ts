@@ -580,6 +580,9 @@ describe("next() on a pull request", () => {
     const lost = decide(pr({ row: approved({ fullReview: true }), review: { ...covered, fullCovered: true }, merge: { ...pr().merge, approverCanWrite: false } }));
     assert.ok(lost.type === "ask" && lost.ask.kind === "cannot");
     assert.deepEqual(lost.ask.recommendation, [{ word: "merge", fullReview: true }]);
+    // The landing could not read that access: the same question, which does not claim the access is gone.
+    const unread = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, approverCanWrite: false, approverUnread: { failures: 3 } } }));
+    assert.ok(unread.type === "ask" && unread.ask.cause.kind === "cannot" && unread.ask.cause.rule === "approver-access" && /could not be read/.test(unread.ask.text) && !/no longer/.test(unread.ask.text));
   });
 
   test("an ejected head stays out of cars after its CI fix ended; once the default branch moved past the car's base, the facts name it for the next CI fix", async () => {

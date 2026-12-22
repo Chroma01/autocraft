@@ -26,7 +26,7 @@ const BLOCKERS: Partial<Record<QuestionKind, string>> = {
   decision: "A review names a decision about scope, policy or architecture.",
   "author-work": "The author added work beyond what was approved.",
   "failed-twice": "A step failed twice at the same commit.",
-  cannot: "Only a person can go on: a required human review, a protected file the fix needs, an approver who lost write access, or a base branch that is not the default branch.",
+  cannot: "Only a person can go on: a required human review, a protected file the fix needs, an approver whose write access is gone or cannot be read, or a base branch that is not the default branch.",
 };
 const ITEM = "app#803";
 /** Commands whose example ends in the person's own words: an item written after them would be part of the words, so it goes after a colon. */

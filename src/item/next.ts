@@ -552,7 +552,9 @@ export function nextPr(f: PrFacts): Next {
   // A rule only a person can satisfy refuses a car's landing, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
-    return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
+    const unread = f.merge.approverUnread;
+    const text = unread ? `The write access of ${as} to ${f.item.repo} could not be read ${unread.failures} times in a row.` : `${as} no longer has write access to ${f.item.repo}.`;
+    return { type: "ask", ask: cannotAsk(f, "approver-access", `${text} A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: unread ? "The approver's write access could not be read" : "The approver lost write access" };
   }
   if (f.merge.humanRule) {
     // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).

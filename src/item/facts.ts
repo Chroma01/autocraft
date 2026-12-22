@@ -2379,6 +2379,12 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const g = gates.get(keyOf(k));
     return g && Number(g.failures) >= REVIEW_READ_FAILURES && g.failed_at ? { failures: Number(g.failures), at: g.failed_at } : null;
   };
+  const approverUnreadOf = (k: ItemKey, row: ItemRow, perm: { checkedAt: string } | undefined): MergeFacts["approverUnread"] => {
+    const g = gates.get(keyOf(k));
+    if (!g?.approver_failed_at || !row.approved || Number(g.approver_failures) < REVIEW_READ_FAILURES) return null;
+    const at = Date.parse(g.approver_failed_at);
+    return at >= Date.parse(row.approved.at) && !(perm && Date.parse(perm.checkedAt) > at) ? { failures: Number(g.approver_failures) } : null;
+  };
   const tripSet = new Set(trips.keys());
 
   /**
@@ -2588,6 +2594,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const membership = batches.get(key);
     const as = runsAs(row);
     const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
+    const approverUnread = as === null ? null : approverUnreadOf(k, row, perm);
     const inFlight = row.mergeStarted && row.mergeStarted.head === head && ask({ kind: "merge-call", item: k, started: row.mergeStarted }) ? { head, since: row.mergeStarted.at } : null;
     // A landing's refusal stops counting once the default branch moved from the head it was refused at, as a poll after the refusal
     // read it: a mirror that lags the live read the landing made, or whose polls fail, moved nothing. A refusal of a car's landing
@@ -2611,8 +2618,9 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
-      // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
-      approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
+      // A permission not yet read counts as kept: the landing reads it live before its push (src/merge/train/land.ts approverBlocks).
+      approverCanWrite: as === null || (!approverUnread && (!perm || WRITE.has(perm.permission))),
+      approverUnread,
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,
       carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,

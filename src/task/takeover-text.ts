@@ -71,10 +71,10 @@ export function takeoverInstruction(reviews: readonly Pick<StandingReview, "logi
 
 // ---- the classification (takeover.classify) ----------------------------------------------------------------------------------
 
-/** One review as the classification and the session read it: its body and the reviewer's unresolved threads. */
+/** One review as the classification reads it: its body and the reviewer's standing threads, in the words of people with write access. */
 export type TakeoverReviewInput = { reviewer: string; body: string; threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[] }[] };
-/** The classification's input: the pull request, and the standing reviews. */
-export type TakeoverClassifyInput = { ref: string; title: string; reviews: TakeoverReviewInput[] };
+/** The classification's input: the pull request's reference (its title is its author's words), and the standing reviews. */
+export type TakeoverClassifyInput = { ref: string; reviews: TakeoverReviewInput[] };
 /** How the classification read the reviews: concrete changes, numbered, or an objection to the scope or design. */
 export type TakeoverClass = { kind: "changes"; points: string[] } | { kind: "objection"; why: string };
 
@@ -85,7 +85,7 @@ const cut = (s: string, n = BODY_MAX): string => (s.length > n ? `${s.slice(0, n
 /** The classification's input as its prompt shows it: JSON with `<` escaped, so no text closes the block. */
 export const takeoverClassifyValue = (c: TakeoverClassifyInput): string =>
   JSON.stringify({
-    ref: shownOf(c.ref), title: c.title,
+    ref: shownOf(c.ref),
     reviews: c.reviews.map((r) => ({ ...r, body: cut(r.body), threads: r.threads.map((t) => ({ ...t, comments: t.comments.map((x) => ({ ...x, body: cut(x.body, 2_000) })) })) })),
   }, null, 1).replace(/</g, "\\u003c");
 

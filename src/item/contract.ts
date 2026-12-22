@@ -1243,8 +1243,16 @@ export type MergeFacts = {
    * refused landing of a car (`batch`) counts only while the PR is in that car.
    */
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
-  /** From the access tables: the person the merge runs as still has write access; true when it runs as the app. */
+  /**
+   * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
+   * stored, since every landing reads it live (src/merge/train/land.ts approverBlocks). False too once `approverUnread` holds.
+   */
   approverCanWrite: boolean;
+  /**
+   * The landing could not read the approver's write access REVIEW_READ_FAILURES times in a row since their approval, and the PR left
+   * its car: a new approval, or a later check of that access, ends it. Absent or null: none.
+   */
+  approverUnread?: { failures: number } | null;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */
   humanRule: CannotRule | null;
   /**

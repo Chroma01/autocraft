@@ -64,7 +64,7 @@ async function lookup(db: Db, login: string, repo: string, deps: PermissionDeps)
     // A 404 does not prove the user lacks access: the installation may not see the repo, or the login may have been renamed.
     // A collaborator without access is answered 200 with permission "none". The session decides instead.
     if (e instanceof AppError && e.status === 404) return { kind: "unavailable" };
-    return { kind: "error", why: `GitHub permission check failed: ${(e as Error).message}` };
+    return { kind: "error", why: `GitHub permission check failed: ${(e as Error).message}${e instanceof AppError && e.rateLimited ? " (rate limit)" : ""}` };
   }
 }
 

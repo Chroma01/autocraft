@@ -6,14 +6,20 @@
 // compare-and-swap. A car that does not merge cleanly lets the highest green car below it that does land first, then the cars left
 // are rebuilt on the new head; a car whose base the default branch no longer holds (a rewind) is rebuilt on it, and a tip the
 // branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
-// train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR a writer's changes-requested review holds, read live right before the
-// push, does not land.
+// train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR does
+// not land when a writer's changes-requested review holds it or its approver has no write access to the repo, both read live right
+// before the push.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { keepMergeLane, landingTime, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
+import { rateLimited } from "../../github/unsent.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
+import { loadItemRows } from "../../data/item/index.ts";
+import { clearApproverFailures, markApproverFailure } from "../../data/mirror/index.ts";
+import { runsAs } from "../../item/contract.ts";
+import { freshWrite } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
@@ -341,10 +347,11 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. A PR that leaves
     // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends. Not under a car held for
     // its triage (keptForTriage): the PR stays in its car and nothing lands until the triage ends.
-    const reviews = await reviewBlocks(ctx, members);
-    if (reviews.unread.length || reviews.out.size) {
-      const out = [...reviews.out];
-      ctx.log(`  ${repo}: not landed: ${[...out.map(([n, why]) => `#${n} ${why}`), ...reviews.unread.map((n) => `#${n} its reviews could not be read`)].join("; ")}`);
+    // The approver's write access is read here too, by the same rule: the landing is pushed as the app, so GitHub checks nobody's.
+    const blocks = await landBlocks(ctx, members);
+    if (blocks.unread.size || blocks.out.size) {
+      const out = [...blocks.out];
+      ctx.log(`  ${repo}: not landed: ${[...out, ...blocks.unread].map(([n, why]) => `#${n} ${why}`).join("; ")}`);
       if (plan.kind === "single") {
         // A read that failed fewer than REVIEW_READ_FAILURES times skips the pass and leaves the car as it is.
         if (!out.length) return train;
@@ -353,12 +360,12 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
         return train;
       }
-      if (reviews.unread.length) return train;
+      if (blocks.unread.size) return train;
       const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
       // above the landing that waits for its triage, the car is left as it is until the triage ends.
       if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) return train;
-      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the merge train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
+      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the merge train: ${why}`).join("; "), cause: "left" }, { drop: new Set(blocks.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     const branch = await branchOf(ctx.db, repo);
@@ -466,22 +473,55 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
   return await rebuildUnder(ctx, train, 0, expected, { text: `${why}; rebuilt on it`, cause: "outside" });
 }
 
+/** The members that leave the train and why (`out`), and those one of whose reads failed, so the landing waits for the next pass (`unread`). */
+type LandBlocks = { out: Map<number, string>; unread: Map<number, string> };
+
+/** What the live reads right before the push say against landing `members`: their reviews (reviewBlocks), then their approvers (approverBlocks). */
+async function landBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<LandBlocks> {
+  const b: LandBlocks = { out: new Map(), unread: new Map() };
+  await reviewBlocks(ctx, members, b);
+  await approverBlocks(ctx, members.filter((m) => !b.out.has(m.number) && !b.unread.has(m.number)), b);
+  return b;
+}
+
 /**
  * Each member's live review read (src/merge/changes-requested.ts liveGateChecked), with the reviewer's own later instructions on
- * the item from the queue. `out`: the members that leave and why: a writer's review holds them, or their reads failed
- * REVIEW_READ_FAILURES times in a row. `unread`: members whose read failed fewer times; the landing waits for the next pass.
+ * the item from the queue. A member leaves when a writer's review holds it, or its reads failed REVIEW_READ_FAILURES times in a row.
  */
-async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<{ out: Map<number, string>; unread: number[] }> {
+async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[], b: LandBlocks): Promise<void> {
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
-  const out = new Map<number, string>(), unread: number[] = [];
   for (const m of members) {
     const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at: ctx.now.toISOString() });
     if ("failures" in r) {
-      if (r.failures >= REVIEW_READ_FAILURES) out.set(m.number, `its reviews could not be read from GitHub ${r.failures} times in a row`);
-      else unread.push(m.number);
-    } else if (r.blocked) out.set(m.number, r.blocked);
+      if (r.failures >= REVIEW_READ_FAILURES) b.out.set(m.number, `its reviews could not be read from GitHub ${r.failures} times in a row`);
+      else b.unread.set(m.number, "its reviews could not be read");
+    } else if (r.blocked) b.out.set(m.number, r.blocked);
   }
-  return { out, unread };
+}
+
+/**
+ * Whether each member's approver, as the item has them now, still has write access to the repo (src/remote/permission.ts
+ * freshWrite). A member leaves when they do not, or when it could not be read REVIEW_READ_FAILURES times in a row since the
+ * approval; the item then asks for a new approval (MergeFacts.approverCanWrite). A read GitHub's rate limit held back is not
+ * counted. The automatic merge rule's approval has no approver.
+ */
+async function approverBlocks(ctx: PassCtx, members: readonly CarMember[], b: LandBlocks): Promise<void> {
+  const rows = await loadItemRows(ctx.db, members.map((m) => ({ repo: ctx.repo, number: m.number })));
+  for (const m of members) {
+    const row = rows.get(`${ctx.repo}#${m.number}`);
+    const login = row ? runsAs(row) : null;
+    if (!row?.approved || login === null) continue;
+    const w = await freshWrite(ctx.db, login, ctx.repo, ctx.deps.permission);
+    if (w.kind === "yes" || w.kind === "no") {
+      await clearApproverFailures(ctx.db, ctx.repo, m.number);
+      if (w.kind === "no") b.out.set(m.number, `its approver ${login} has no write access to the repo any more`);
+      continue;
+    }
+    ctx.log(`  ${ctx.repo}#${m.number}: the write access of its approver ${login} could not be read (${w.why.replace(/\s+/g, " ").slice(0, 200)})`);
+    const failures = rateLimited(w.why) ? 0 : await markApproverFailure(ctx.db, ctx.repo, m.number, ctx.now.toISOString(), row.approved.at);
+    if (failures >= REVIEW_READ_FAILURES) b.out.set(m.number, `the write access of its approver ${login} could not be read ${failures} times in a row`);
+    else b.unread.set(m.number, `the write access of its approver ${login} could not be read`);
+  }
 }
 
 /**
