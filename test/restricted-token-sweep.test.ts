@@ -1,6 +1,6 @@
 // The release check of restricted Task Runners (src/remote/restricted.ts): a live sweep of every route the dashboard server answers,
 // every MCP tool, and every Discord command and component, with a restricted Task Runner's credential connected through the real
-// path (login start over HTTP, `/autocraft runner connect` and its Approve button in Discord, login poll over HTTP). Everything
+// path (`/autocraft runner connect` in Discord, which replies with the credential, used as the Task Runner uses it). Everything
 // refuses it, or answers it exactly as it answers no credential at all (public pages), except the Task Runner's own routes: its login
 // poll, status and claim, whose claim leases only its owner's review-channel review. The lease secret that claim returns reaches no
 // other route either.

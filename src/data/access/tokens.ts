@@ -280,11 +280,6 @@ export async function approveRunnerLoginRestricted(db: Db, login: Login, discord
   });
 }
 
-/**
- * Adds `login`'s restricted Task Runner from a credential AutoCraft minted (`hash`, and `cfTokenId` for a Cloudflare service token),
- * bound like approveRunnerLoginRestricted's to the Discord user and the server and roles they hold. "taken" when the login already
- * has a live one (an expired one is deleted to make room).
- */
 /** A restricted runner row whose Discord server no longer allows it: no runner channel there, or none of its held roles allowed. */
 const unqualified = (db: Db) => (eb: any) => eb.or([
   eb("discord_guild", "is", null),
@@ -293,6 +288,18 @@ const unqualified = (db: Db) => (eb: any) => eb.or([
     .where(kx.like(db, "mcp_tokens.discord_roles", kx.concat(kx.concat(eb.val("% "), "r.role_id"), eb.val(" %")))))),
 ]);
 
+/** Whether `login` has a live restricted runner credential (what addRestrictedRunner calls "taken"), for a check before a credential is minted. */
+export async function hasLiveRestrictedRunner(db: Db, login: Login, nowMs: number): Promise<boolean> {
+  const q = queryDb(db);
+  const had = await q.get(q.k.selectFrom("mcp_tokens").select("id").where("login", "=", login).where("kind", "=", "runner").where("restricted", "=", 1).where("expires_at", ">", iso(nowMs)));
+  return !!had;
+}
+
+/**
+ * Adds `login`'s restricted Task Runner from a credential AutoCraft minted (`hash`, and `cfTokenId` for a Cloudflare service token),
+ * bound like approveRunnerLoginRestricted's to the Discord user and the server and roles they hold. "taken" when the login already
+ * has a live one (an expired one is deleted to make room); "unqualified" when the Discord server stopped allowing runners meanwhile.
+ */
 export async function addRestrictedRunner(db: Db, login: Login, discordUser: string, held: RestrictedHeld, hash: string, cfTokenId: string | null, nowMs: number): Promise<McpTokenRow | "taken" | "unqualified"> {
   const q = queryDb(db);
   return await db.write(async () => {

@@ -92,8 +92,14 @@ export async function add(db: Db, req: Req): Promise<RunnerAdded> {
   const b = body(req);
   const scopes = await scopesOf(db, req, b);
   const made = await createToken(db, req.user.login, b.label, { kind: "runner", canAgent: scopes.agent, canAnswer: scopes.answer });
-  await audit(db, req.user.login, "runner-approve", req.user.login, { id: made.row.id, label: made.row.label ?? undefined, via: "dashboard", ...scopes });
-  return { ...await list(db, req), id: made.row.id, token: made.token, ...(made.service && { service: made.service }) };
+  // The credential is shown only in this reply: when the audit or the list fails, it is revoked again, not left unseen in the list.
+  try {
+    await audit(db, req.user.login, "runner-approve", req.user.login, { id: made.row.id, label: made.row.label ?? undefined, via: "dashboard", ...scopes });
+    return { ...await list(db, req), id: made.row.id, token: made.token, ...(made.service && { service: made.service }) };
+  } catch (e) {
+    await revokeToken(db, req.user.login, made.row.id, "runner").catch(() => {});
+    throw e;
+  }
 }
 
 export async function scopes(db: Db, req: Req): Promise<RunnersReply> {

@@ -29,9 +29,15 @@ export async function create(db: Db, req: Req, parent?: TokenParent): Promise<Mc
   if (b.answer === true && req.user.role !== "operator" && req.user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers make tokens that send commands");
   const made = await createToken(db, req.user.login, b.label, { canAnswer: b.answer === true, ...(parent && { parent }) });
   const row = made.row;
-  await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}), ...(parent ? { parentId: parent.id } : {}) });
-  const list = await tokens(db, req);
-  return { ...list, id: row.id, token: made.token, ...(made.service && { service: made.service }) };
+  // The credential is shown only in this reply: when the audit or the list fails, it is revoked again, not left unseen in the list.
+  try {
+    await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}), ...(parent ? { parentId: parent.id } : {}) });
+    const list = await tokens(db, req);
+    return { ...list, id: row.id, token: made.token, ...(made.service && { service: made.service }) };
+  } catch (e) {
+    await revokeToken(db, req.user.login, row.id, "connector").catch(() => {});
+    throw e;
+  }
 }
 
 /** Replaces one of the user's bearer connector tokens with a service token on the same credential; the new headers are shown once. */
@@ -40,8 +46,14 @@ export async function replace(db: Db, req: Req): Promise<McpTokenCreated> {
   if (!Number.isInteger(id)) throw new HttpError(400, "id must be a token id");
   const r = await replaceToken(db, req.user.login, id as number);
   if (!r) throw new HttpError(404, "you have no such token");
-  await audit(db, req.user.login, "mcp-token-replace", req.user.login, { id });
-  return { ...await tokens(db, req), id: id as number, token: `${r.service.clientId} ${r.service.clientSecret}`, service: r.service };
+  // The bearer token has ended and the new headers are shown only in this reply: when the audit or the list fails, the token is revoked, since nobody holds a working value.
+  try {
+    await audit(db, req.user.login, "mcp-token-replace", req.user.login, { id });
+    return { ...await tokens(db, req), id: id as number, token: `${r.service.clientId} ${r.service.clientSecret}`, service: r.service };
+  } catch (e) {
+    await revokeToken(db, req.user.login, id as number, "connector").catch(() => {});
+    throw e;
+  }
 }
 
 export async function revoke(db: Db, req: Req): Promise<McpTokens> {

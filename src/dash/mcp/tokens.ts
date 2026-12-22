@@ -91,11 +91,6 @@ async function insert(db: Db, login: string, hash: string, label: string | null,
   return toRow(row);
 }
 
-/**
- * A new credential for `login`; the plain value is returned once and never stored. Connectors are made on the Connect page;
- * a runner credential made here (server CLI, tests, benchmarks) skips the device login. The caller checks who may make an
- * answering credential. `canAgent` applies to runners only.
- */
 /** A Cloudflare service token's pair, as the agent sends it (CF-Access-Client-Id, CF-Access-Client-Secret). */
 export type ServiceCredential = { clientId: string; clientSecret: string };
 

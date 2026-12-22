@@ -8,9 +8,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { bearerStillUsed, callerOfRequest, createToken, listTokens, replaceToken, revokeToken, syncServiceTokens, upgradeRunner, UPGRADE_RETRY_MS } from "../src/dash/mcp/tokens.ts";
-import { serviceClientOf, setAccessKeysForTest, tokenPrefix, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
+import { listServiceTokens, serviceClientOf, setAccessKeysForTest, tokenPrefix, type CfAccessConfig } from "../src/dash/server/cf-access.ts";
 import * as access from "../src/data/access/index.ts";
 import { sha256hex } from "../src/dash/server/crypto.ts";
+import { connectRestricted } from "../src/remote/restricted.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -56,7 +57,11 @@ globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
     tokens.set(t.id, t);
     return ok(t);
   }
-  if (method === "GET") return ok([...tokens.values()].map(({ client_secret: _, ...t }) => t));
+  if (method === "GET") {
+    // Pages like Cloudflare's, with no result_info.
+    const per = Number(url.searchParams.get("per_page") ?? 20), page = Number(url.searchParams.get("page") ?? 1);
+    return ok([...tokens.values()].slice((page - 1) * per, page * per).map(({ client_secret: _, ...t }) => t));
+  }
   if (method === "DELETE" && failDeletes.has(id!)) return new Response(JSON.stringify({ success: false, errors: [{ message: "internal error" }] }), { status: 500 });
   if (method === "DELETE") return tokens.delete(id!) ? ok({ id }) : new Response(JSON.stringify({ success: false, errors: [{ message: "not found" }] }), { status: 404 });
   if (method === "POST" && url.pathname.endsWith("/refresh")) {
@@ -155,6 +160,33 @@ test("a restricted runner is not stored when its Discord server stopped allowing
   assert.equal(await access.loadRestrictedOf(db, "mia"), null);
 });
 
+test("the listing goes on past a full page when Cloudflare sends no page count", async () => {
+  for (let i = 0; i < 130; i++) tokens.set(`p${i}`, { id: `p${i}`, client_id: `p${i}.access`, client_secret: "x", name: `autocraft:other:runner:${i}`, created_at: new Date(0).toISOString(), expires_at: new Date(Date.now() + 86_400_000).toISOString() });
+  try {
+    const listed = await listServiceTokens(cf);
+    assert.equal(listed.filter((t) => t.id.startsWith("p")).length, 130, "every token past the first 100 is listed");
+  } finally {
+    for (let i = 0; i < 130; i++) tokens.delete(`p${i}`);
+  }
+});
+
+test("a login with a live restricted runner is refused before a service token is minted", async () => {
+  const held = { guild: "g1", roles: ["r1"], userSealed: "sealed" };
+  const now = Date.now();
+  await db.run(db.k.insertInto("main.mcp_tokens").values({
+    login: "mia", token_hash: sha256hex("held.access"), label: null, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: new Date(now).toISOString(),
+    expires_at: new Date(now + 86_400_000).toISOString(), parent_id: null, restricted: 1, task_runner: 1, discord_user: "user-hash-held", discord_guild: "g1", discord_roles: " r1 ", discord_user_sealed: "sealed",
+  }));
+  try {
+    const before = { calls: calls.length, size: tokens.size };
+    assert.equal(await connectRestricted(db, "mia", "user-hash", held, cf, now), "taken");
+    assert.equal(calls.length, before.calls, "no Cloudflare call was made");
+    assert.equal(tokens.size, before.size);
+  } finally {
+    await db.run(db.k.deleteFrom("main.mcp_tokens").where("token_hash", "=", sha256hex("held.access")));
+  }
+});
+
 test("a Task Runner on a bearer token moves to a service token on the same credential; the bearer ends at its first call with it", async () => {
   const legacy = await createToken(db, "mia", "old-box", { kind: "runner" }, null);
   const asBearer = { authorization: `Bearer ${legacy.token}` };
@@ -171,6 +203,17 @@ test("a Task Runner on a bearer token moves to a service token on the same crede
   assert.equal(viaAccess?.tokenId, legacy.row.id, "the same credential, with its row and settings");
   assert.equal(await callerOfRequest(db, asBearer, cf), null, "the bearer ended at the first call with the service token");
   assert.equal((await listTokens(db, "mia", "runner")).find((t) => t.id === legacy.row.id)?.bearer, false);
+});
+
+test("two overlapping reports of a Task Runner on a bearer token get one service token between them", async () => {
+  const legacy = await createToken(db, "mia", "overlap-box", { kind: "runner" }, null);
+  const caller = (await callerOfRequest(db, { authorization: `Bearer ${legacy.token}` }, cf))!;
+  const before = tokens.size;
+  const both = await Promise.all([upgradeRunner(db, caller, cf), upgradeRunner(db, caller, cf)]);
+  const given = both.filter((x) => x !== null);
+  assert.equal(given.length, 1, "only one report is handed a credential");
+  assert.equal(tokens.size, before + 1, "the other's service token was deleted again");
+  assert.equal((await callerOfRequest(db, { "cf-access-jwt-assertion": jwt({ common_name: given[0]!.clientId }) }, cf))?.tokenId, legacy.row.id, "the one handed out authenticates");
 });
 
 test("replacing a connector's bearer token ends it at once and shows the service token's pair", async () => {
@@ -198,6 +241,28 @@ test("JWTs naming key ids never seen reload the signing keys at most once a minu
     await Promise.all(Array.from({ length: 20 }, (_, i) => serviceClientOf(cf, jwt({ common_name: "x" }, privateKey, `forged-${i}`))));
     await serviceClientOf(cf, jwt({ common_name: "x" }, privateKey, "forged-again"));
     assert.ok(fetched <= 1, `fetched the keys ${fetched} times`);
+  } finally {
+    globalThis.fetch = outer;
+    setAccessKeysForTest(new Map<string, KeyObject>([["k1", publicKey]]));
+  }
+});
+
+test("aged signing keys reload once for overlapping requests, a key found there verifies, and another unknown key id costs no fetch", async () => {
+  const second = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwk = second.publicKey.export({ format: "jwk" });
+  let fetched = 0;
+  const outer = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/cdn-cgi/access/certs")) { fetched++; return new Response(JSON.stringify({ keys: [{ kid: "k2", kty: "RSA", n: jwk.n, e: jwk.e }] }), { status: 200 }); }
+    return outer(input, init);
+  }) as typeof fetch;
+  try {
+    setAccessKeysForTest(new Map<string, KeyObject>([["k1", publicKey]]), Date.now() - 11 * 60_000);
+    const ids = await Promise.all(Array.from({ length: 5 }, () => serviceClientOf(cf, jwt({ common_name: "c.access" }, second.privateKey, "k2"))));
+    assert.deepEqual(ids, Array(5).fill("c.access"));
+    assert.equal(fetched, 1, "overlapping requests shared one fetch");
+    assert.equal(await serviceClientOf(cf, jwt({ common_name: "c.access" }, privateKey, "k3")), null);
+    assert.equal(fetched, 1, "an unknown key id right after a reload costs no fetch");
   } finally {
     globalThis.fetch = outer;
     setAccessKeysForTest(new Map<string, KeyObject>([["k1", publicKey]]));

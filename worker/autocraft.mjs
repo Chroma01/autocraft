@@ -4281,7 +4281,7 @@ const loginMissing = (server) => new Error(`${server} does not offer Task Runner
  * runners there log in with a service token from the Connect page. @param {unknown} e @param {string} server
  */
 const accessBlockedLogin = (e, server) => (e instanceof ProxyBlocked
-  ? new Error(`${server} is behind Cloudflare Access, which answered this login instead of AutoCraft: add a Task Runner on the dashboard's Connect page and pipe the credential it shows into \`autocraft login ${server} --stdin\``)
+  ? new Error(`${server} is behind Cloudflare Access, which answered this login instead of AutoCraft: add a Task Runner on the dashboard's Connect page and pipe the credential it shows into \`autocraft login ${server} --stdin --runner\``)
   : e);
 
 /**

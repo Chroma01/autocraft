@@ -1,5 +1,5 @@
 import { PlugsConnectedIcon, PlusIcon } from "@phosphor-icons/react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useApi, useQuery } from "../../api/client";
 import type { McpToken, McpTokenCreated, RunnerInfo } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
@@ -45,6 +45,13 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const [label, setLabel] = useState("");
   const [answer, setAnswer] = useState(false);
   const [made, setMade] = useState<Pick<McpTokenCreated, "id" | "token" | "service"> | null>(null);
+  // The one-time value takes focus when it appears (the button that made it, or the form's field, is gone by then) and the button
+  // returns it when the value is dismissed.
+  const shown = useRef<HTMLDivElement>(null);
+  const newButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (made) shown.current?.focus();
+  }, [made]);
   const url = `${location.origin}${data?.path ?? "/mcp"}`;
   const tokens = data?.tokens.filter((x) => x.kind === "connector") ?? [];
   const logins = runners.data?.runners.filter((r) => !r.taskRunner) ?? [];
@@ -79,7 +86,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
         staff &&
         data &&
         !form && (
-          <Button size="sm" icon={PlusIcon} disabled={full || !!made || write.busy !== null} title={full ? t("Revoke a token to make another") : made ? t("Copy the value shown, then press Done") : undefined} onClick={() => setForm(true)} className={touch}>
+          <Button ref={newButton} size="sm" icon={PlusIcon} disabled={full || !!made || write.busy !== null} title={full ? t("Revoke a token to make another") : made ? t("Copy the value shown, then press Done") : undefined} onClick={() => setForm(true)} className={touch}>
             {t("New token")}
           </Button>
         )
@@ -112,10 +119,18 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
       )}
       <ErrorLine error={error?.message ?? runners.error?.message ?? write.error} className="px-3 pt-2" />
       {made && (
-        <div className="space-y-2 border-b border-line bg-accent/[0.04] px-3 py-2.5">
+        <div ref={shown} tabIndex={-1} role="group" aria-labelledby="agent-token-once" className="space-y-2 border-b border-line bg-accent/[0.04] px-3 py-2.5 focus:outline-none">
           <div className="flex items-center gap-2">
-            <p className="flex-1 text-sm font-medium">{t("Copy it now: the token is shown only this once.")}</p>
-            <Button size="sm" variant="ghost" onClick={() => setMade(null)} className={touch}>
+            <p id="agent-token-once" className="flex-1 text-sm font-medium">{t("Copy it now: the token is shown only this once.")}</p>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setMade(null);
+                requestAnimationFrame(() => newButton.current?.focus());
+              }}
+              className={touch}
+            >
               {t("Done")}
             </Button>
           </div>

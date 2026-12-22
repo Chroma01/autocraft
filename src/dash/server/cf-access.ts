@@ -2,7 +2,8 @@
 // the Cloudflare API, with the credential's lifetime as its duration; the agent sends CF-Access-Client-Id and
 // CF-Access-Client-Secret, Access lets it through to /mcp and /api/remote (no bypass), and adds a signed
 // Cf-Access-Jwt-Assertion whose `common_name` is the client id. AutoCraft checks that JWT and finds the credential by
-// sha256(client id) in mcp_tokens.token_hash, so the role, scopes and rate limits stay AutoCraft's.
+// sha256(client id) in mcp_tokens.cf_client_hash, so the role, scopes and rate limits stay AutoCraft's. (token_hash holds the same
+// value once the credential takes no bearer token any more; until then it is the bearer token's hash.)
 // Configured by AUTOCRAFT_CF_ACCESS_ACCOUNT, AUTOCRAFT_CF_ACCESS_TOKEN_FILE (an API token with Access: Service Tokens Edit),
 // AUTOCRAFT_CF_ACCESS_TEAM (the team domain, e.g. example.cloudflareaccess.com) and AUTOCRAFT_CF_ACCESS_AUD (the Access
 // applications' AUD tags, comma-separated). Unset: credentials are the older acmcp_/acrun_ bearer tokens.
@@ -102,7 +103,8 @@ export async function listServiceTokens(cfg: CfAccessConfig, base?: string): Pro
     const r = await call(cfg, "GET", `?per_page=100&page=${page}`, undefined, base);
     const rows = Array.isArray(r.result) ? (r.result as Raw[]) : [];
     out.push(...rows.map(toToken).filter((t) => t.name.startsWith(prefix)));
-    if (rows.length < 100 || page >= (r.result_info?.total_pages ?? page)) break;
+    // Without result_info.total_pages only a short page ends the listing.
+    if (rows.length < 100 || page >= (r.result_info?.total_pages ?? Infinity)) break;
   }
   return out;
 }
@@ -121,10 +123,11 @@ let lastAttempt = 0;
 
 async function loadKeys(team: string, force: boolean): Promise<Map<string, KeyObject>> {
   if (keys && Date.now() - keys.at < KEYS_FOR_MS && !force) return keys.byKid;
+  // Concurrent requests share one fetch, also those that arrive while it runs (its start counts as the last attempt below).
+  if (loading) return await loading;
   // A forced reload (an unknown key id) and a retry after a failure wait RELOAD_AT_MOST_MS since the last attempt of either kind.
   if (keys && Date.now() - keys.at < STALE_KEYS_MAX_MS && Date.now() - Math.max(keys.at, lastAttempt) < RELOAD_AT_MOST_MS) return keys.byKid;
-  // Concurrent requests share one fetch.
-  loading ??= fetchKeys(team).finally(() => { loading = null; });
+  loading = fetchKeys(team).finally(() => { loading = null; });
   return await loading;
 }
 
@@ -148,9 +151,9 @@ async function fetchKeys(team: string): Promise<Map<string, KeyObject>> {
   }
 }
 
-/** Test hook: sets the signing keys as if fetched now. */
-export function setAccessKeysForTest(byKid: Map<string, KeyObject> | null): void {
-  keys = byKid ? { at: Date.now(), byKid } : null;
+/** Test hook: sets the signing keys as if fetched at `at` (default now). */
+export function setAccessKeysForTest(byKid: Map<string, KeyObject> | null, at = Date.now()): void {
+  keys = byKid ? { at, byKid } : null;
   lastAttempt = 0;
 }
 

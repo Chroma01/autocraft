@@ -440,8 +440,8 @@ export type LoginStartReply = {
   /** Seconds until the login expires unapproved. */
   expiresIn: number;
   /**
-   * While an operator allows connecting restricted Task Runners from Discord: the bot command that approves this login there
-   * (`/autocraft runner connect <userCode>`, src/discord/runner-connect.ts). Absent otherwise.
+   * No longer sent: Discord does not approve a login code any more (`/autocraft runner connect` hands out a credential, src/discord/runner-connect.ts).
+   * A Task Runner still prints it when an older server sends it.
    */
   discordConnect?: string;
 };
