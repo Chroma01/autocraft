@@ -15,6 +15,7 @@
 import { WORKSPACE_SLOTS } from "../db/domains.ts";
 import { AGENT_OWNER_PREFIX, agentLoginOf } from "./agent-build-slots.ts";
 import type { Db } from "../db/index.ts";
+import { retryRows } from "../db/rows.ts";
 import { audit } from "../dash/audit.ts";
 import {
   addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadAgentSlots, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
@@ -371,13 +372,16 @@ export function progressText(workspaceId: number, call: number, p: BuildProgress
   return [`Build call ${call} in workspace ${workspaceId}: ${buildSummary(p)}.`, ...p.lines.map(lineText)].join("\n");
 }
 
-/** Queues a build on the workspace; returns its call id. The queued row and its audit row are one write. */
+/**
+ * Queues a build on the workspace; returns its call id. The queued row and its audit row are one write, a row write as both are
+ * appends: a serializable one conflicts at its commit with every other workspace call, as each moves the `workspaces` topic's row.
+ */
 export async function queueBuild(db: Db, w: { id: number; repo: string }, input: BuildInput, login: string): Promise<number> {
-  return await db.write(async () => {
+  return await retryRows(db, () => db.write(async () => {
     const id = await queueCall(db, w.id, BUILD_TOOL, { steps: input.steps, step_minutes: input.stepMinutes, files: input.files, log_lines: input.logLines }, login);
     await audit(db, login, "mcp-workspace-build", w.repo, { workspace: w.id, call: id, steps: input.steps.length, via: "mcp" });
     return id;
-  });
+  }, { rows: true }));
 }
 
 /** A call's progress while it is a running build; null for any other call or once it ended. */
