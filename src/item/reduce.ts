@@ -1251,6 +1251,7 @@ function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
   if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
   if (c.rule === "stale-lock") return t("AutoCraft cannot fetch this repository's crates: {detail}. A person updates or adds Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
+  if (c.rule === "build-scope") return t("AutoCraft stopped this work: {detail}. Start the item or turn automatic work on for the repository, then answer yes to try again; AutoCraft also goes on at a new head.", { detail: c.detail });
   // A rule with no template asks its detail as the whole question.
   if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;

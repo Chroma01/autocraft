@@ -8,10 +8,11 @@ import type { Db } from "../db/index.ts";
 import { NO_ROOM, type CannotBlock, type GateInput, type GateProblem, type InfraLayer, type LicenceFailure } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
+import { refusalText, scopeRefusal } from "../build/choose.ts";
 import { createTask, createTaskOnce, MAX_PATCH_BYTES, sourceRefusalOf, warmKeyOf, type SourceRefusal } from "../build/tasks.ts";
 import { SOURCE_SUMMARY_MAX } from "../worker/tarball.ts";
 import { parsePackagesMissing, type PackagesMissing } from "../build/pods.ts";
-import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadStepTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, cancelTasks, loadScopeInputs, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadStepTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
@@ -88,6 +89,10 @@ const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set
  * a wait beside it (the gate's lint and build-test) waits for this task's end too. The end wakes the job, and its resumed run
  * asks for the same task (queue, createTaskOnce) and reads the result here. Inside a task run's stage the task is then marked
  * read by that stage; outside one only this execution knows it read it.
+ *
+ * A queued task the claim's scope rule refuses (src/build/choose.ts scopeRefusal: automatic work went off in the repo, and the item
+ * is no person's work) is claimed by no environment, so no end signal comes: each look at a queued task asks the rule too, and a
+ * refused one is cancelled and ends the wait with GateCannot rule `build-scope`. The looks are the wait's own, no timer is added.
  */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
   const stage = currentStage();
@@ -121,6 +126,7 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
         // A run that parked from another of its waits goes no further, though this task ended.
         if (!t || TERMINAL.includes(t.state)) return finish(park?.parked() ?? undefined);
         queued = t.state === "queued";
+        if (queued) await refuseOutOfScope(db, t);
         await look();
       })().then(() => {
         busy = false;
@@ -137,6 +143,15 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
     check();
   });
   if (stage !== null) await markTaskRead(db, id, stage);
+}
+
+/** Cancels queued build task `t` and throws GateCannot when the claim's scope rule refuses it; else returns. */
+async function refuseOutOfScope(db: Db, t: TaskRecord): Promise<void> {
+  const r = scopeRefusal(t, await loadScopeInputs(db, [t]));
+  if (r === null) return;
+  const why = refusalText(r, t.repo);
+  await cancelTasks(db, { ids: [t.id] }, "core", () => `Cancelled: no environment may take it: ${why}.`);
+  throw new GateCannot({ rule: "build-scope", detail: `no build environment may take build task ${t.id} (${t.step}): ${why}` });
 }
 
 /**
