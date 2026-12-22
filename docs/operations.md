@@ -1509,7 +1509,7 @@ autocraft-server envs warm-interval 15
 | Credentials | The writer Secret (keys `username`, `password`) reaches the build step, the clippy step, the publish and the gc as `secretKeyRef` env; the signing Secret (key `private.pem`) is mounted only into the restore, the publish and the gc, which verify with its public half. |
 | Labels | The build pod carries `craft.build/network=none` and `craft.build/cache=write`, which reaches the cache's read and write ports. |
 | Memory | The target dir is in memory, so `--memory-limit` must hold the target plus the build's peak. |
-| Results | The task's results end with `warm publish`; a failed publish fails the task, a failed gc only logs. |
+| Results | The task's results end with `warm publish`; a failed publish fails the task, a failed gc only logs. A publish lists the store's blob folders once, then uploads what is missing. A request that meets a broken connection, a timeout or a 502, 503 or 504 is sent again for up to a minute, and a broken blob upload starts again from the file, up to three times; the error then names the cause (`ECONNREFUSED`, `EAI_AGAIN`). |
 
 Worker environments keep their own warm builds (step `verify`, once a day per repo, queued only while a worker environment is enabled); build pods never take those.
 
