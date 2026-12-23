@@ -43,7 +43,7 @@ Both suites end with the slowest files and tests (`--slowest N` sets how many) a
 
 The limit is `JOB_TRIPS_LIMIT` in `src/db/path-meter.ts`, and three things hold jobs to it:
 
-- `test/budgets/job-trips*.test.ts` run every job type of the step registry whole, on Postgres, over 1 item and over 100. A new job type needs a world in `test/budgets/job-worlds.ts`. The types over the limit today are in `OVER_LIMIT` in `test/budgets/job-trips.ts` with their numbers. That list only gets shorter: lower or remove a number with the change that cuts it, and never add or raise one.
+- `test/budgets/job-trips*.test.ts` run every job type of the step registry whole, on Postgres, over 1 item and over 100. They count round trips and measure no time, so they do not go through the latency proxy. A new job type needs a world in `test/budgets/job-worlds.ts`. The types over the limit today are in `OVER_LIMIT` in `test/budgets/job-trips.ts` with their numbers. That list only gets shorter: lower or remove a number with the change that cuts it, and never add or raise one.
 - The tests stop at 100 items and stand in for some models and workspaces (`PARTIAL`); the `job-trips` [health check](docs/operations.md#health-checks) fails while a job of the last hour went over it.
 - The log of a job that went over it ends with its round trips and the three call sites that made most of them.
 

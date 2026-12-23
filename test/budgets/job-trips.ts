@@ -92,8 +92,9 @@ async function jobTrips(step: StepDef, x: JobWorld, off: boolean): Promise<{ tri
   const id = Number((await db.get(db.k.insertInto("jobs").values({
     step: step.name, params: JSON.stringify(x.params), repo: typeof x.params.repo === "string" ? x.params.repo : null, requested_by: "op", requested_at: now, state: "running", started_at: now,
   }).returning("id")))!.id);
-  // The job runs on a handle of its own on the world's database, warm as a running service's is.
-  const own = await connectDb(await testRedirect()!(file));
+  // The job runs on a handle of its own on the world's database, warm as a running service's is. Its connections stay open: one
+  // closed for being unused is a round trip to open again, which only a slow run would pay.
+  const own = await connectDb(await testRedirect()!(file), { idleConnectionMs: 0 });
   current.run = x.run ?? null;
   try {
     await warmHandle(own);

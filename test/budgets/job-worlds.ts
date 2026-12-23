@@ -40,7 +40,7 @@ import type { TrainDeps } from "../../src/merge/train/types.ts";
 import { exec as realExec, type Exec } from "../../src/github/exec.ts";
 import { EMPTY_TREE } from "../../src/github/git.ts";
 import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
-import { setClassifyRun } from "../../src/data/triage/index.ts";
+import { classifyRun, setClassifyRun } from "../../src/data/triage/index.ts";
 import { endRun, insertRun, insertTask, loadSteerRecord, loadTask, moveTask, updateSession } from "../../src/data/task/index.ts";
 import { REPO_SETTINGS, saveSettings, setRepoSwitches, writeSetting } from "../../src/data/control/index.ts";
 import { MESSAGE_PREFIX, readMessage, request, type RequestStore } from "../../src/commands/request.ts";
@@ -223,10 +223,11 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
     for (const i of ns(k)) await w.pr(i);
     await w.db.run(w.db.k.updateTable("items").set({ embed_hash: "h", class_hash: "c", class_scheme: SCHEME_ID }).where("repo", "=", "app"));
     await w.db.run(w.db.k.insertInto("item_priority").values(ns(k).map((number) => ({ repo: "app", number, text_hash: "h", impact: "P2", score: 0, model: "jev", at: T0 }))));
+    await setClassifyRun(w.db, "r1", "test");
     let labelled = 0;
     return {
       w, params: { repo: "app" },
-      run: async (ctx) => { labelled = (await applyLabels(ctx.db, labelGithub(true), "app", { runId: "r1", apply: true, by: "pipeline", wait: async () => {}, onLabeled: ctx.handled })).labeled; return `labelled ${labelled}`; },
+      run: async (ctx) => { labelled = (await applyLabels(ctx.db, labelGithub(true), "app", { runId: (await classifyRun(ctx.db))!, apply: true, by: "pipeline", wait: async () => {}, onLabeled: ctx.handled })).labeled; return `labelled ${labelled}`; },
       did: async () => assert.equal(labelled, k),
     };
   },
@@ -337,6 +338,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
           now: () => now, runnerFreshMs: 10 * 60_000, checks: async () => [], checkout: async () => null,
           ask: async () => ({ value: { real_defect: false, severity: "low", title: "Intended wait", cause: "A documented wait.", evidence: [], fix: "" }, model: "opus" }),
         });
+        ctx.usageRun(r.runId);
         groups = r.groups;
         return `${r.groups} groups, ${r.investigated} investigated`;
       },
@@ -360,12 +362,14 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
     return {
       w, params: { repo: "app" },
       run: async (ctx) => {
-        checked = (await runGroom(ctx.db, { repo: "app", sweep: false, by: { operator: OPERATOR }, onHandled: ctx.handled, stopping: ctx.stopping }, ctx.log, {
+        const r = await runGroom(ctx.db, { repo: "app", sweep: false, by: { operator: OPERATOR }, onHandled: ctx.handled, stopping: ctx.stopping }, ctx.log, {
           now: () => new Date("2026-02-01T00:00:00.000Z"), querier: w.gh.querier, gh: async () => ({ code: 1, out: "", err: "no reads" }),
           exec: async (_c, args) => ({ code: 0, stdout: `https://github.com/home-org/app/issues/${args[2]}#issuecomment-1\n`, stderr: "" }),
           diffOf: async () => ({ ok: true, text: "diff --git a/src/table.rs b/src/table.rs\n" }), checkout: async () => dir,
           confirm: async () => ({ value: { verdict: "done", evidence: [{ path: "src/table.rs", line: 12, change: "returns None" }], missing: [] }, model: "claude-sonnet" }),
-        })).checked;
+        });
+        ctx.usageRun(r.runId);
+        checked = r.checked;
         return `${checked} checked`;
       },
       did: async () => assert.ok(checked >= Math.min(k, 10), `${checked} issues were checked`),
@@ -466,7 +470,10 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
         readers: { choose: async () => null, translate: async () => ({ plan: { kind: "skills", skills: [{ skill: "hold" }], weight: null }, confidence: 0.9 }), score: async () => 0.97 },
         store, now: () => new Date(Date.parse(sent) + 60_000).toISOString(),
       }),
-      did: async () => assert.ok(await count(w, "SELECT count(*) AS n FROM item_events WHERE kind = 'reply'") > 0, "the message is answered"),
+      did: async () => {
+        assert.equal(await count(w, "SELECT count(*) AS n FROM item_state WHERE parked_kind = 'hold'"), k, "the hold applied to every pull request");
+        assert.ok(await count(w, "SELECT count(*) AS n FROM item_events WHERE kind = 'reply'") > 0, "the message is answered");
+      },
     };
   },
 
