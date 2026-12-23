@@ -5,6 +5,7 @@
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
 import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, STOP_CLASSES, type StopClass, type Suggestion, type PrReview, type Task, type TaskResult, type ChangeType, type ItemStanding } from "../contract.ts";
+import type { Part } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
@@ -330,9 +331,10 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
  * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
  * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps the blocking findings and any finding that names a part
  * the fix targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when the fix
- * targeted that part.
+ * targeted that part. A fix-check also keeps a finding that restates a targeted part of `parts` (its title, file and line) with no
+ * part named, whatever its class: the reducer reads it as that part not made (src/item/reduce.ts fixCheckEnds).
  */
-function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
+function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined, parts: readonly Part[] = []): Finding[] {
   if (scope === "pre-merge") {
     const changed = new Set(diff ? splitDiff(diff).map((f) => f.path) : []);
     return findings.map((f) => (!f.blocking && f.file && changed.has(f.file) ? { ...f, inPr: true as const } : f));
@@ -340,7 +342,9 @@ function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], dif
   if (scope === "fix-check") {
     const targeted = new Set(task.trigger.parts ?? []);
     const names = (f: Finding): boolean => f.part !== undefined && targeted.has(f.part);
-    return findings.filter((f) => f.blocking || names(f)).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
+    const keyOf = (x: { title: string; file?: string | null; line?: number | null }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
+    const restated = new Set(parts.filter((p) => targeted.has(p.n)).map(keyOf));
+    return findings.filter((f) => f.blocking || names(f) || restated.has(keyOf(f))).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
   }
   const verifying = scope === "final" ? task.trigger.verify : undefined;
   return findings.map(({ part, ...f }) => (f.blocking && part !== undefined && verifying?.includes(part) ? { ...f, part } : f));
@@ -488,7 +492,7 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemS
     : t("Reviewed at {head}.", { head: short(task.headAtStart) });
   const comments: Layout["comments"] = [];
   // A finding as the body shows it, and the text folded under it (whole), if any.
-  const entry = (f: Finding): { shown: string; folded: string } => {
+  const entry = (f: Finding, finding: number): { shown: string; folded: string } => {
     const kind = f.class ? classWord(f.class) : f.stop ? stopWord(f.stop) : "";
     const heading = `**${f.n !== undefined ? `${f.n}. ` : ""}${severityWord(f)}${kind ? ` · ${kind}` : ""}** ${clean(f.title)}`;
     const file = f.file?.replace(/`/g, "");
@@ -505,13 +509,13 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemS
         : s.code ? `${t("Suggested change to {lines}:", { lines })}\n\n${fenced("", s.code)}` : t("Suggested change: remove {lines}.", { lines }),
     ];
     if (anchor && file) {
-      comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: whole([heading, ...text(true)]) });
+      comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: whole([heading, ...text(true)]), finding });
       return { shown: `${heading}\n${t("See the comment on {where}.", { where })}`, folded: "" };
     }
     const shown = where ? `${heading}\n${where}` : heading;
     return f.blocking ? { shown: [shown, ...text(false)].filter(Boolean).join("\n\n"), folded: "" } : { shown, folded: whole(text(false)) };
   };
-  const findings = (r.findings ?? []).map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f }) => entry(f));
+  const findings = (r.findings ?? []).map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f, i }) => entry(f, i));
   // An investigation names where the bug goes wrong, and the test that shows it.
   const inv = r.investigation;
   const cause = inv?.rootCause ? [
@@ -599,7 +603,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
   const ofIssue = scope === "issue" || scope === "investigate";
-  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts, input.standing?.outsideN) : undefined, input?.context?.upstreams ?? []), input?.diff);
+  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts, input.standing?.outsideN) : undefined, input?.context?.upstreams ?? []), input?.diff, input?.parts);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);

@@ -470,4 +470,13 @@ test("a pre-merge review marks its non-blocking findings in the PR's files and p
   assert.ok(checked.end === "outcome" && checked.outcome === "replied" && !checked.result?.reply);
   assert.deepEqual(checked.result?.findings?.map((f) => [f.title, f.part ?? null]), [["Part 2 is still open", 2], ["Names part 5", null], ["Name still unclear", 2]], "a finding that names a targeted part is kept whatever its class");
   assert.ok(!(end.result?.reply ?? "").includes("merge after CI passes"), "a pre-merge review whose findings AutoCraft fixes first does not tell the maintainer to merge");
+
+  // A non-blocking finding that restates a targeted part (its title, file and line) without naming it is kept, so the reducer reads the part as not made.
+  const targeted = { ...input(check), parts: [{ n: 2, title: "Name unclear", detail: "d", source: "review" as const, blocking: false, file: "src/lib.rs", line: 4, state: "fixed" as const }] };
+  const restated = reviewKind.end(check, JSON.parse(JSON.stringify({ outcome: "replied", summary: "s", findings: [
+    { title: "Name unclear", detail: "d", class: null, file: "src/lib.rs", line: 4 },
+    { title: "Style", detail: "d", class: null, file: "src/lib.rs", line: 3 },
+  ] })), targeted);
+  assert.ok(restated.end === "outcome" && restated.outcome === "replied");
+  assert.deepEqual(restated.result?.findings?.map((f) => f.title), ["Name unclear"]);
 });

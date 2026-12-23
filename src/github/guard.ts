@@ -29,7 +29,7 @@ export const CLI_BY: By = { operator: "cli" };
 export const byOfJob = (requestedBy: string): By => (requestedBy === "pipeline" ? "pipeline" : { operator: requestedBy });
 
 /** The kinds of write a PR grant is made for; src/github/write.ts lets each grant make only its own kind's writes. */
-export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "label" | "act" | "implement" | "dismiss-review";
+export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "label" | "act" | "implement" | "dismiss-review" | "resolve-thread";
 
 /** An action as a grant names it: its kind, and the bucket where the kind has several. */
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
@@ -377,6 +377,15 @@ export async function guardCoreDismiss(db: Db, ref: Ref, head: string, live: Liv
   const g = await guardCoreEffect(db, ref, as, reads);
   if ("refused" in g) return g;
   return await liveAt(ref, head, live, "head", true) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
+}
+
+/**
+ * The item core's grant to resolve AutoCraft's own review threads on a PR whose fixes were confirmed at `head`: guardCoreEffect's rule
+ * for the item. The write itself reads the thread, the PR's state and its head live (src/github/write.ts ghResolveThread).
+ */
+export async function guardCoreResolve(db: Db, ref: Ref, head: string, as: string | null, reads?: GuardReads): Promise<Guarded<"resolve-thread"> | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
+  return "refused" in g ? g : make(ref, { kind: "resolve-thread" }, head, g.item.as);
 }
 
 /** The write kind and bucket a pushing task's push goes as: a fix or a person's change is a fix-up, a CI fix a CI fix, a merge of the default branch a conflict push. */
