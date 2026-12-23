@@ -353,6 +353,11 @@ export interface CarCi {
   start(car: Car): Promise<{ ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string }>;
   /** Reads the car's runs and jobs at its tip, and records them (merge_car_runs). */
   read(car: Car): Promise<CarCiReading>;
+  /**
+   * `read` of several cars of one repo, by id, stored in one write: the error in place of a reading for a car GitHub could not be read
+   * for. Absent (a stand-in): the pass reads the cars one by one.
+   */
+  readAll?(cars: readonly Car[]): Promise<Map<number, CarCiReading | Error>>;
   /** The failing tests and locations of the car's tip (stored in pr_head_failures); `unread` while a log is not read yet. */
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */

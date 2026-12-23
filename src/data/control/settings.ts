@@ -727,7 +727,8 @@ export async function saveSettingsIfAbsent(db: Db, rows: { key: string; value: s
 /** Read model for the admin settings page: every stored row with its registry entry (null for a key the registry does not carry). `shown` keeps the rows the page lists. */
 export async function listSettings(db: Db, f?: { scope?: "instance" | "repo"; shown?: boolean }): Promise<SettingRow[]> {
   const q = queryDb(db);
-  const held = processSettings(db, "all")?.value;
+  // A job's snapshot serves the repo-scope rows: no live key is among them. The settings page reads outside one.
+  const held = (f?.scope === "repo" ? await snapshotOf(db) : undefined) ?? processSettings(db, "all")?.value;
   const stored = held ? [...held].map(([key, value]) => ({ key, value })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) : await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).orderBy("key"));
   const rows = stored.map((r): SettingRow => {
     const d = defOf(r.key);

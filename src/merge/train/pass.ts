@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { handOverCarBranch, loadCarRepin, retireCarPrs, loadCars, loadEndedCarBranches, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
+import { handOverCarBranch, loadCarRepin, retireCarPrs, loadCars, loadEndedCarBranches, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type CarUpdate, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -587,34 +587,52 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
  */
 async function readCars(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<{ train: Train; readings: Map<number, CarCiReading> }> {
   const readings = new Map<number, CarCiReading>();
-  for (const [idx, car] of stackOf(train).entries()) {
-    if (car.state !== "open") continue;
-    let r: CarCiReading;
-    try {
-      r = await ctx.ci.read(car);
-    } catch (e) {
-      ctx.log(`  ${car.branch}: its CI could not be read: ${errorOf(e)}; waits`);
+  const stack = stackOf(train);
+  const read = await readEach(ctx, stack.filter((c) => c.state === "open"));
+  // What the cars wait for, stored in one write once every car was looked at.
+  const notes: CarUpdate[] = [];
+  const noted = async (): Promise<void> => { await updateCars(ctx.db, ctx.repo, notes.splice(0)); };
+  const wait = (car: Car, summary: string): void => {
+    if (car.summary === summary) return;
+    notes.push({ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH });
+    ctx.log(`  ${car.branch}: ${summary}`);
+  };
+  for (const [idx, car] of stack.entries()) {
+    const got = read.get(car.id);
+    if (!got) continue;
+    if (got instanceof Error) {
+      ctx.log(`  ${car.branch}: its CI could not be read: ${errorOf(got)}; waits`);
       continue;
     }
+    let r: CarCiReading = got;
     // A failed car goes on to failure handling (a PR that breaks a workflow file also leaves its checks unreported); it cannot land
     // while the check is missing, and failure.ts names this wait when nothing new failed.
     if (r.unreported?.length && r.state !== "failed") {
-      await note(ctx, car, `${UNREPORTED_NOTE}: ${r.unreported.join(", ")}`);
+      wait(car, `${UNREPORTED_NOTE}: ${r.unreported.join(", ")}`);
       continue;
     }
     if (r.state === "none") {
       const v = silentCar(car, ctx.params.ciMs, ctx.now);
-      if (v.kind === "wait") { await note(ctx, car, v.note); continue; }
+      if (v.kind === "wait") { wait(car, v.note); continue; }
       // A moved car above it that waits for its triage is rebuilt in its place with its triage kept (outside.ts rebuildUnder).
-      if (v.kind === "rebuild") return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, silent: true }), readings };
+      if (v.kind === "rebuild") { await noted(); return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, silent: true }), readings }; }
       const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
-      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
+      notes.push({ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH });
       r = { ...r, state: "failed", first, ended: true };
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, failedJob: v.note, firstFailedAt: c.firstFailedAt ?? first.at } : c)) };
     }
     readings.set(car.id, r);
   }
+  await noted();
   return { train, readings };
+}
+
+/** The readings of `cars` by id, each car's error in place of one: in one go where the CI side can (CarCi.readAll). */
+async function readEach(ctx: PassCtx, cars: readonly Car[]): Promise<Map<number, CarCiReading | Error>> {
+  if (ctx.ci.readAll) return await ctx.ci.readAll(cars);
+  const out = new Map<number, CarCiReading | Error>();
+  for (const c of cars) out.set(c.id, await ctx.ci.read(c).catch((e: unknown) => (e instanceof Error ? e : new Error(String(e)))));
+  return out;
 }
 
 export { UNREPORTED_NOTE } from "./ci.ts";

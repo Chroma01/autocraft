@@ -177,20 +177,18 @@ function columnsOf(p: CarPatch): Record<string, string | number | null> {
   return out;
 }
 
-/** Applies the updates to cars of `repo` in one write, under the repo's merge domain; the ids of the cars that changed. One statement per update. */
+/** updateCars' statements: one per update, returning the id of the car it changed. */
+function carUpdates(db: Db, repo: string, rows: readonly CarUpdate[]) {
+  const q = queryDb(db);
+  return rows.map((r) => q.k.updateTable("merge_batches").set({ ...columnsOf(r.set), updated_at: r.at }).where("id", "=", r.id).where("repo", "=", repo)
+    .$if(!!r.onlyIf?.length, (u) => u.where("state", "in", [...r.onlyIf!])).returning("id"));
+}
+
+/** Applies the updates to cars of `repo` in one write, under the repo's merge domain; the ids of the cars that changed. One round trip. */
 export async function updateCars(db: Db, repo: string, rows: readonly CarUpdate[]): Promise<number[]> {
   if (!rows.length) return [];
-  const q = queryDb(db);
-  return await db.write(async () => {
-    const changed: number[] = [];
-    for (const r of rows) {
-      const set = { ...columnsOf(r.set), updated_at: r.at };
-      const out = await q.all(q.k.updateTable("merge_batches").set(set).where("id", "=", r.id).where("repo", "=", repo)
-        .$if(!!r.onlyIf?.length, (u) => u.where("state", "in", [...r.onlyIf!])).returning("id"));
-      if (out.length) changed.push(r.id);
-    }
-    return changed;
-  }, { locks: [mergeDomain(repo)] });
+  const out = await queryDb(db).batch(carUpdates(db, repo, rows), { locks: [mergeDomain(repo)] });
+  return rows.filter((_, i) => out[i]!.rows.length > 0).map((r) => r.id);
 }
 
 /**
@@ -305,7 +303,7 @@ export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | 
   const recorded = history?.map(({ head, at }) => seen?.ready && seen.head === head ? { head, at, readySince: seen.first } : { head, at });
   const row = recorded ? { ...values, outside_history: JSON.stringify(recorded) } : values;
   const set = history ? kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at", "outside_history"]) : kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"]);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values(row).onConflict((oc) => oc.column("repo").doUpdateSet(set))), { locks: [mergeDomain(repo)] });
+  await q.batch([q.k.insertInto("merge_repo_state").values(row).onConflict((oc) => oc.column("repo").doUpdateSet(set))], { locks: [mergeDomain(repo)] });
 }
 
 /** The train's outside rebuilds within the rebuild cap's window (src/merge/train/outside.ts outsideCap): when each ran. */
@@ -327,8 +325,8 @@ export async function loadOutsideState(db: Db, repo: string): Promise<OutsideSta
 export async function saveOutsideState(db: Db, repo: string, state: OutsideState, at: string): Promise<void> {
   const q = queryDb(db);
   const value = JSON.stringify(state);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_state: value })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_state", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  await q.batch([q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_state: value })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_state", "updated_at"])))], { locks: [mergeDomain(repo)] });
 }
 
 /** The landing whose merge commit was last built in a repo (src/merge/train/land.ts): its expected head, its tip, and its date. */
@@ -349,8 +347,8 @@ export async function landingTime(db: Db, repo: string, expected: string, tip: s
   }
   if (stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at))) return stored.at;
   const value = JSON.stringify({ expected, tip, at: now } satisfies Landing);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: now, landing: value })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["landing", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  await q.batch([q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: now, landing: value })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["landing", "updated_at"])))], { locks: [mergeDomain(repo)] });
   return now;
 }
 
@@ -360,8 +358,8 @@ export async function landingTime(db: Db, repo: string, expected: string, tip: s
  */
 export async function handOverCarBranch(db: Db, repo: string, o: { branch: string; fork: string; pr: number }, car: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo).where("branch", "=", o.branch)
-    .where("fork", "=", o.fork).where("pr_number", "=", o.pr).where("id", "<>", car).where("state", "not in", ACTIVE_BATCH)), { locks: [mergeDomain(repo)] });
+  await q.batch([q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo).where("branch", "=", o.branch)
+    .where("fork", "=", o.fork).where("pr_number", "=", o.pr).where("id", "<>", car).where("state", "not in", ACTIVE_BATCH)], { locks: [mergeDomain(repo)] });
 }
 
 /**
@@ -394,40 +392,49 @@ export async function saveTrainMarks(db: Db, repo: string, marks: TrainMarks, at
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["train_marks", "updated_at"])))], { rows: true });
 }
 
-/** Records the runs of car `car` (a run read again replaces its row). */
-export async function recordCarRuns(db: Db, repo: string, car: number, runs: readonly CarRun[]): Promise<void> {
-  if (!runs.length) return;
-  const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches(runs.map((r) => ({
-      repo, batch_id: car, run_id: r.runId, workflow: r.workflow, created_at: r.createdAt, started_at: r.startedAt, completed_at: r.completedAt, conclusion: r.conclusion, cancelled: r.cancelled ? 1 : 0,
-    })))) {
-      await q.run(q.k.insertInto("merge_car_runs").values(part)
-        .onConflict((oc) => oc.columns(["batch_id", "run_id"]).doUpdateSet(kx.excluded(["workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"]))));
-    }
-  }, { locks: [mergeDomain(repo)] });
-}
+/** What a pass read of a car's CI: its runs and checks at the tip, and the car's own fields that follow from them. `checks` absent: the stored ones stay. */
+export type CarRecord = { car: number; runs: readonly CarRun[]; checks?: readonly CarCheck[]; update?: Omit<CarUpdate, "id"> };
+
+const sameRun = (a: CarRun, b: CarRun): boolean => a.workflow === b.workflow && a.createdAt === b.createdAt && a.startedAt === b.startedAt && a.completedAt === b.completedAt && a.conclusion === b.conclusion && a.cancelled === b.cancelled;
+const sameCheck = (a: CarCheck, b: CarCheck): boolean => a.role === b.role && a.status === b.status && a.conclusion === b.conclusion && a.startedAt === b.startedAt && a.completedAt === b.completedAt && a.url === b.url;
 
 /**
- * Makes the stored checks of car `car` equal `checks`: a row is written only when it differs, and a check gone from the tip is removed,
- * so an unchanged read writes nothing (the queue page refreshes on writes). 1 read and at most 1 write.
+ * Records what a pass read of the CI of cars of `repo`: a run read again replaces its row, a car's stored checks become `checks` (one
+ * gone from its tip is removed), and each car takes its `update`. Only what differs from the stored rows is written, so an unchanged
+ * reading writes nothing (the queue page refreshes on writes). One read wave and at most one write, one round trip each, for all cars.
  */
-export async function recordCarChecks(db: Db, repo: string, car: number, checks: readonly CarCheck[]): Promise<void> {
+export async function recordCars(db: Db, repo: string, cars: readonly CarRecord[]): Promise<void> {
+  if (!cars.length) return;
   const q = queryDb(db);
-  const had = new Map((await loadCarChecks(db, [car])).get(car)?.map((c) => [c.name, c] as const) ?? []);
-  const same = (a: CarCheck, b: CarCheck) => a.role === b.role && a.status === b.status && a.conclusion === b.conclusion && a.startedAt === b.startedAt && a.completedAt === b.completedAt && a.url === b.url;
-  const changed = checks.filter((c) => { const h = had.get(c.name); return !h || !same(h, c); });
-  const gone = [...had.keys()].filter((n) => !checks.some((c) => c.name === n));
-  if (!changed.length && !gone.length) return;
-  await db.write(async () => {
-    for (const part of kx.batches(changed.map((c) => ({
-      repo, batch_id: car, name: c.name, role: c.role, status: c.status, conclusion: c.conclusion, started_at: c.startedAt, completed_at: c.completedAt, url: c.url,
-    })))) {
-      await q.run(q.k.insertInto("merge_car_checks").values(part)
-        .onConflict((oc) => oc.columns(["batch_id", "name"]).doUpdateSet(kx.excluded(["role", "status", "conclusion", "started_at", "completed_at", "url"]))));
+  const withRuns = cars.filter((c) => c.runs.length).map((c) => c.car);
+  const withChecks = cars.filter((c) => c.checks).map((c) => c.car);
+  const [runs, checks] = await db.together(() => Promise.all([
+    withRuns.length ? q.all(carRunsQuery(db).where(kx.inList(db, "batch_id", withRuns, "bigint")), { label: "merge.carRunsStored" }) : [], loadCarChecks(db, withChecks),
+  ]));
+  const hadRuns = new Map(runs.map(toCarRun).map((r) => [`${r.car}:${r.runId}`, r] as const));
+  const putRuns = cars.flatMap((c) => c.runs.filter((r) => { const h = hadRuns.get(`${c.car}:${r.runId}`); return !h || !sameRun(h, r); }).map((r) => ({
+    repo, batch_id: c.car, run_id: r.runId, workflow: r.workflow, created_at: r.createdAt, started_at: r.startedAt, completed_at: r.completedAt, conclusion: r.conclusion, cancelled: r.cancelled ? 1 : 0,
+  })));
+  const putChecks: { repo: string; batch_id: number; name: string; role: string; status: string; conclusion: string | null; started_at: string | null; completed_at: string | null; url: string | null }[] = [];
+  const gone: [number, string][] = [];
+  for (const c of cars) {
+    if (!c.checks) continue;
+    const had = new Map(checks.get(c.car)?.map((x) => [x.name, x] as const) ?? []);
+    for (const x of c.checks) {
+      const h = had.get(x.name);
+      if (!h || !sameCheck(h, x)) putChecks.push({ repo, batch_id: c.car, name: x.name, role: x.role, status: x.status, conclusion: x.conclusion, started_at: x.startedAt, completed_at: x.completedAt, url: x.url });
+      had.delete(x.name);
     }
-    if (gone.length) await q.run(q.k.deleteFrom("merge_car_checks").where("batch_id", "=", car).where("name", "in", gone));
-  }, { locks: [mergeDomain(repo)] });
+    for (const name of had.keys()) gone.push([c.car, name]);
+  }
+  await q.batch([
+    ...kx.batches(putRuns).map((part) => q.k.insertInto("merge_car_runs").values(part)
+      .onConflict((oc) => oc.columns(["batch_id", "run_id"]).doUpdateSet(kx.excluded(["workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"])))),
+    ...kx.batches(putChecks).map((part) => q.k.insertInto("merge_car_checks").values(part)
+      .onConflict((oc) => oc.columns(["batch_id", "name"]).doUpdateSet(kx.excluded(["role", "status", "conclusion", "started_at", "completed_at", "url"])))),
+    ...(gone.length ? [q.k.deleteFrom("merge_car_checks").where((eb) => kx.tupleIn(db, [eb.ref("batch_id"), eb.ref("name")], gone, ["bigint", "text"]))] : []),
+    ...carUpdates(db, repo, cars.flatMap((c) => (c.update ? [{ id: c.car, ...c.update }] : []))),
+  ], { locks: [mergeDomain(repo)] });
 }
 
 /** Cars whose stored required checks loadRequiredCheckNames joins. */
@@ -490,15 +497,17 @@ export async function loadCarLeaves(db: Db, repo: string, since: string, ids: re
   return out;
 }
 
+const carRunsQuery = (db: Db) => queryDb(db).k.selectFrom("merge_car_runs").select(["batch_id", "run_id", "workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"]);
+
+const toCarRun = (r: { batch_id: number; run_id: number; workflow: string; created_at: string; started_at: string | null; completed_at: string | null; conclusion: string | null; cancelled: number }): CarRun & { car: number } => ({
+  car: Number(r.batch_id), runId: Number(r.run_id), workflow: r.workflow, createdAt: r.created_at, startedAt: r.started_at, completedAt: r.completed_at,
+  conclusion: r.conclusion, cancelled: !!Number(r.cancelled),
+});
+
 /** The repo's car runs created at or after `since`, oldest first. 1 statement. */
 export async function loadCarRuns(db: Db, repo: string, since: string): Promise<(CarRun & { car: number })[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_car_runs").select(["batch_id", "run_id", "workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"])
-    .where("repo", "=", repo).where("created_at", ">=", since).orderBy("created_at").orderBy("run_id"), { label: "merge.carRuns" });
-  return rows.map((r) => ({
-    car: Number(r.batch_id), runId: Number(r.run_id), workflow: r.workflow, createdAt: r.created_at, startedAt: r.started_at, completedAt: r.completed_at,
-    conclusion: r.conclusion, cancelled: !!Number(r.cancelled),
-  }));
+  const rows = await queryDb(db).all(carRunsQuery(db).where("repo", "=", repo).where("created_at", ">=", since).orderBy("created_at").orderBy("run_id"), { label: "merge.carRuns" });
+  return rows.map(toCarRun);
 }
 
 export type NewEjection = { repo: string; number: number; head: string; car: number | null; at: string; source: EjectSource; reason: string | null };
@@ -526,8 +535,7 @@ export async function recordEjections(db: Db, rows: readonly NewEjection[]): Pro
 export async function settleEjections(db: Db, repo: string, ids: readonly number[], outcome: "held" | "wrong"): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.updateTable("merge_ejections").set({ outcome }).where(kx.inList(db, "id", [...ids], "bigint")).where("repo", "=", repo).where("outcome", "is", null)),
-    { locks: [mergeDomain(repo)] });
+  await q.batch([q.k.updateTable("merge_ejections").set({ outcome }).where(kx.inList(db, "id", [...ids], "bigint")).where("repo", "=", repo).where("outcome", "is", null)], { locks: [mergeDomain(repo)] });
 }
 
 /** The repo's ejections at or after `since` (all when null), oldest first; `open` keeps only those not settled. 1 statement. */
@@ -610,16 +618,14 @@ export async function loadEndedCarPrs(db: Db, repo: string): Promise<EndedCarPr[
 export async function retireCarPrs(db: Db, repo: string, prs: readonly number[]): Promise<void> {
   if (!prs.length) return;
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.updateTable("merge_batches").set({ pr_retired: 1 }).where("repo", "=", repo).where(kx.inList(db, "pr_number", [...prs], "bigint"))),
-    { locks: [mergeDomain(repo)] });
+  await q.batch([q.k.updateTable("merge_batches").set({ pr_retired: 1 }).where("repo", "=", repo).where(kx.inList(db, "pr_number", [...prs], "bigint"))], { locks: [mergeDomain(repo)] });
 }
 
 /** Records that the integration branches of cars of `repo` are deleted. 1 statement. */
 export async function markCarBranchesGone(db: Db, repo: string, ids: readonly number[]): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where(kx.inList(db, "id", [...ids], "bigint")).where("repo", "=", repo)),
-    { locks: [mergeDomain(repo)] });
+  await q.batch([q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where(kx.inList(db, "id", [...ids], "bigint")).where("repo", "=", repo)], { locks: [mergeDomain(repo)] });
 }
 
 /**
