@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { T0, world } from "./world-db.ts";
 import type { Db } from "../src/db/index.ts";
 import { Transient, type Querier } from "../src/mirror.ts";
-import { mergeStep, taskWork } from "../src/runner/core-steps.ts";
-import { loadPassFaults, recordPassFault } from "../src/runner/core-pass-faults.ts";
+import { ciReadStep, mergeStep, scheduleMerges, taskWork } from "../src/runner/core-steps.ts";
+import { loadPassFaults, recordPassFaults } from "../src/runner/core-pass-faults.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { insertTask } from "../src/data/task/index.ts";
 import { enqueue } from "../src/effects/outbox.ts";
@@ -76,7 +76,8 @@ test("a goal PR with no stored checks is read from GitHub by the merge job and l
   const gh = greenQuerier();
   const merge = { run: async () => { throw new Error("the batch did not form"); } };
   const logs: string[] = [];
-  await mergeStep(db, now, { querier: gh, send: async () => ({ ok: true, result: null }), merge: merge as never }, { log: (l) => logs.push(l) });
+  await mergeStep(db, now, { send: async () => ({ ok: true, result: null }), merge: merge as never }, { log: (l) => logs.push(l) });
+  await ciReadStep(db, now, { querier: gh });
 
   assert.equal(gh.asked, 1, "the checks were read once");
   const row = await loadItemRow(db, { repo: "app", number: 1 });
@@ -87,7 +88,7 @@ test("a goal PR with no stored checks is read from GitHub by the merge job and l
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "health lists the failed merge pass");
 
   // A later pass with nothing failing clears it.
-  await mergeStep(db, new Date(Date.now() + CI_READ_MS).toISOString(), { querier: gh, send: async () => ({ ok: true, result: null }), merge: { run: async () => ({ events: [], batches: [] }) } as never });
+  await mergeStep(db, new Date(Date.now() + CI_READ_MS).toISOString(), { send: async () => ({ ok: true, result: null }), merge: { run: async () => ({ events: [], batches: [] }) } as never });
   assert.deepEqual(await loadPassFaults(db), []);
 });
 
@@ -327,9 +328,9 @@ test("a CI read cut short at time-up stores what it read, keeps the faults of th
 
   // The next job's time is up before its read: its one query reads the repo left last time, though "app" is due again and comes
   // first by name, and only the repo it did not reach keeps its stored fault.
-  for (const repo of ["app", "lib"]) await recordPassFault(db, { pass: "ci", repo, at: T0, error: "an earlier read failed" });
+  await recordPassFaults(db, ["app", "lib"].map((repo) => ({ pass: "ci", repo, at: T0, error: "an earlier read failed" })));
   asked.length = 0;
-  await mergeStep(db, later, { querier: q as never, send: async () => ({ ok: true, result: null }), merge: { run: async () => ({ events: [], batches: [] }) } as never }, { timeUp: async () => true });
+  await ciReadStep(db, later, { querier: q as never }, { timeUp: async () => true });
   assert.deepEqual(asked, ["lib"], "the repo whose readings are oldest is read first");
   assert.equal(await storedIn("lib"), n);
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["ci app"], "the repo the read did not reach keeps its fault; the one it read clears");
@@ -348,21 +349,15 @@ test("a merge pass GitHub's rate limit stops is that repo's merge fault, and the
     { item: { repo: "lib", number: 1 }, as: null, key: "rm:lib#1", kind: "request-merge", head: HEAD },
   ], now);
   const ran: string[] = [];
-  let stored: string[] = [];
   // A pass the train's reserve error escapes from (the reads of src/merge/train/land.ts and guard.ts let it through): mergeStep records it for that repo only.
   const merge = { run: async (_db: Db, repo: string) => {
     ran.push(repo);
     if (repo === "app") throw new Transient("rate limit reserve: 10 points left, reserve 1000");
-    // A slow pass: by its end the other repo's fault is stored, so a later job's pass of that repo can clear it.
-    for (let i = 0; i < 200 && !stored.length; i++) {
-      await new Promise((done) => setTimeout(done, 5));
-      stored = (await loadPassFaults(db)).map((f) => f.repo);
-    }
     return { events: [], batches: [] };
   } };
-  await mergeStep(db, now, { send: async () => ({ ok: true, result: null }), merge: merge as never });
+  assert.equal(await scheduleMerges(db, now), 2);
+  for (const repo of ["app", "lib"]) await mergeStep(db, now, { send: async () => ({ ok: true, result: null }), merge: merge as never }, { repo });
   assert.deepEqual(ran.sort(), ["app", "lib"], "both repos' passes ran");
-  assert.deepEqual(stored, ["app"], "the failed pass's fault does not wait for the job's slow pass");
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "only the stopped repo has a merge fault");
   w.close();
 });

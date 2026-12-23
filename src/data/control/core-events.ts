@@ -3,6 +3,7 @@
 // re-runs the items paused on it (wait `paused`). The item core is loaded on first use: it reads these modules itself.
 import type { Db } from "../../db/index.ts";
 import type { RecheckEvent } from "../../item/contract.ts";
+import { wakeWaitingLanes } from "../merge/lanes.ts";
 
 async function send(db: Db, events: RecheckEvent[]): Promise<void> {
   if (!events.length) return;
@@ -25,6 +26,7 @@ export async function switchesChanged(db: Db, repos: (string | null)[]): Promise
     kind: "switch-changed", repo, at,
     keys: [{ kind: "paused", ref: `switch:${repo ?? "*"}` }, ...(repo !== null ? [{ kind: "ci" as const, ref: `queue:${repo}` as const }] : [])],
   })));
+  await wakeWaitingLanes(db, repos.filter((r) => r !== null), at);
 }
 
 /** Breakers (stage_trips keys: `<stage>` or `<stage>:<repo>`) that tripped or were resumed. */
@@ -35,6 +37,7 @@ export async function breakersChanged(db: Db, keys: string[]): Promise<void> {
     // A repo's merge breaker (`merge:<repo>`) also stops the merges already queued: their rows wait `ci` on the repo's queue.
     keys: [{ kind: "paused", ref: `breaker:${key}` }, ...(key.startsWith("merge:") ? [{ kind: "ci" as const, ref: `queue:${key.slice("merge:".length)}` as const }] : [])],
   })));
+  await wakeWaitingLanes(db, keys.flatMap((k) => (k.startsWith("merge:") ? [k.slice("merge:".length)] : [])), at);
 }
 
 /** The source size limit (`source_max_mib`) of these repos changed: the items held by a source over it are re-checked. */

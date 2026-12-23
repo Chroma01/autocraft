@@ -77,12 +77,12 @@ export function taskOfParams(params: string): number | null {
   try { const n = (JSON.parse(params) as { task?: unknown }).task; return typeof n === "number" ? n : null; } catch { return null; }
 }
 
-/** Merge jobs that run at once at most: a further one starts on due lanes while the others' passes run. */
-export const MERGE_JOBS_AT_ONCE = 3;
+/** Merge jobs that run at once at most, one per repo: each runs one pass of its repo (src/data/merge/lanes.ts). */
+export const MERGE_JOBS_AT_ONCE = 24;
 
 /**
- * Steps whose jobs run beside each other though none names a repo, and how many at once: each job claims its work row by row (a
- * merge job its due merge lanes, src/data/merge/lanes.ts).
+ * Steps whose jobs run one per repo with a limit of their own on the repos at once, in place of the setting step_parallel. A job
+ * that names no repo is one more beside them.
  */
 export const SHARED_STEPS: ReadonlyMap<string, number> = new Map([["merge", MERGE_JOBS_AT_ONCE]]);
 
@@ -630,19 +630,35 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "merge",
-    title: "Run merge passes and CI reads",
-    description: "Reads the CI of pull requests with a goal whose read is due, then runs a merge pass for each repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. A job stops starting merge passes at half its deadline and leaves the rest to the next one.",
+    title: "Run a merge pass",
+    description: "Runs one merge pass of one repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. Without a repo it takes the one that has been due longest. As it ends it queues the merge jobs that are due.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [{ name: "repo", label: "Repo", kind: "repo", help: "the repo to pass; without one, the repo due longest" }],
+    run: async (ctx) => {
+      const { mergeStep } = await import("./core-steps.ts");
+      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes, epoch: currentScope()?.lease?.epoch ?? null }, ...(ctx.params.repo ? { repo: String(ctx.params.repo) } : {}), log: ctx.log, timeUp: ctx.timeUp });
+      // Never ctx.handled: the daily merge limit shares this step's name and counts the items its jobs handled.
+      ctx.acted(r.did);
+      return r.note ?? `${r.did} merge events`;
+    },
+  },
+  {
+    name: "ci-read",
+    title: "Read CI",
+    description: "Reads the checks and the mergeable state of the pull requests with a goal whose read is due, several repos per query. Writes nothing to GitHub. A job sends no further query at half its deadline and leaves the rest to the next one.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,
     models: [],
     params: [],
     run: async (ctx) => {
-      const { mergeStep } = await import("./core-steps.ts");
-      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes, epoch: currentScope()?.lease?.epoch ?? null }, log: ctx.log, timeUp: ctx.timeUp });
-      // Never ctx.handled: the daily merge limit shares this step's name and counts the items its jobs handled.
+      const { ciReadStep } = await import("./core-steps.ts");
+      const r = await ciReadStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
-      return r.note ?? `${r.did} CI reads and merge events`;
+      return r.note ?? `${r.did} pull requests read`;
     },
   },
   {
