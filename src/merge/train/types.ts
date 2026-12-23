@@ -30,7 +30,7 @@ import type { Db } from "../../db/index.ts";
 import type { Exec } from "../../github/exec.ts";
 import type { BotDeps } from "../../github/pipeline-account.ts";
 import type { Writer } from "../../github/write.ts";
-import type { FailingTest, ItemKey } from "../../item/contract.ts";
+import type { FailingTest, ItemEvent, ItemKey } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { PermissionFn } from "../../remote/permission.ts";
@@ -477,6 +477,8 @@ export type TrainDeps = {
   mainHead: (repo: string, branch: string) => Promise<string | null>;
   /** Replaces how the landing reads an approver's permission on the repo (tests); default: the GitHub App (src/remote/permission.ts). */
   permission?: PermissionFn;
+  /** Tells items of the outside readings a landing stored; default: the item core at once (src/item/events.ts emit). */
+  tell?: (events: readonly ItemEvent[]) => Promise<void>;
   /** Replaces how the app's bot is read (tests). */
   bot?: BotDeps;
   /** Replaces the GitHub CI side (the simulator). */

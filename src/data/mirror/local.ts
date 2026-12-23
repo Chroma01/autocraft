@@ -44,6 +44,16 @@ function itemUpdates(db: Db, rows: Record<string, Param>[], cols: Parameters<typ
 
 const ONE = { repo: "text", number: "bigint" } as const;
 
+/** What a merge at `v.at` sets on the item. */
+const mergedSet = (eb: kx.AnyEb) => ({ state: eb.val("MERGED"), merged_at: eb.fn.coalesce("it.merged_at", eb.ref("v.at")), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) });
+
+/**
+ * The statements that show the PRs a merge train car landed as merged, each while it is OPEN and its car (`car`) is not recorded as merged
+ * yet, for the write that records the cars (src/data/merge/train.ts carsLanded). The model calls queued for them are withdrawn by the caller, as applyLocal does.
+ */
+export const landedItems = (db: Db, rows: readonly { repo: string; number: number; at: string; car: number }[]) => itemUpdates(db, lastOf(rows), { ...ONE, at: "text", car: "bigint" }, mergedSet,
+  (eb) => [eb("it.state", "=", "OPEN"), eb.exists(eb.selectFrom("merge_batches as lc").select(eb.lit(1).as("one")).where("lc.id", "=", eb.ref("v.car")).where("lc.state", "<>", "merged"))]);
+
 /** The mirror held the item as it was just before our own write: at `v.before` or later, and before `v.after`. */
 const heldBefore = (eb: kx.AnyEb) => [eb("it.updated_at", ">=", eb.ref("v.before")), eb("it.updated_at", "<", eb.ref("v.after"))];
 /** Our own write's update time, when the mirror held the item as it was just before the write (LocalPatch `updatedAt`). */
@@ -80,7 +90,7 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
     const ended: RefKey[] = [];
     const based: { item: { repo: string; number: number }; base: string; head: string }[] = [];
     if (merged.length) ended.push(...await updateItemsFrom(db, merged.map((p) => ({ repo: p.repo, number: p.number, at: p.at })), { ...ONE, at: "text" },
-      (eb) => ({ state: eb.val("MERGED"), merged_at: eb.fn.coalesce("it.merged_at", eb.ref("v.at")), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) }), open));
+      mergedSet, open));
     const stated = state.length ? await updateItemsFrom(db, state.map((p) => ({ repo: p.repo, number: p.number, state: p.state, at: p.at ?? null })), { ...ONE, state: "text", at: "text" },
       (eb) => ({ state: eb.ref("v.state"), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) }), open) : [];
     ended.push(...stated);

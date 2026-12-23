@@ -98,18 +98,20 @@ function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querie
 /** One pass of the held lane in job JOB; what it told, by kind, and what it wrote to GitHub. */
 export async function onePass(db: Db, o: { green: boolean; log?: (l: string) => void }): Promise<{ told: Map<string, number>; calls: Calls }> {
   const calls: Calls = { writes: [] };
+  const told = new Map<string, number>();
+  const tell = (kind: string, n = 1): void => { told.set(kind, (told.get(kind) ?? 0) + n); };
   const train: TrainDeps = {
     ...outside(o.green, calls), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => MAIN,
     writer: { mint: async () => "installation-token" }, permission: async () => ({ kind: "ok", permission: "write" }),
+    tell: async (events) => tell("outside-read", events.length),
   };
   const rebuild: RebuildOptions = {
     who: { name: "bot", email: "bot@example.test" },
     build: async (_git, i) => ({ tip: REBUILT_TIP, merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [] }),
   };
-  const told = new Map<string, number>();
   await new JobScope(JOB, () => {}).run(async () => {
     setCallContext({ jobId: JOB, step: "merge", stage: 6, cancelled: async () => false });
-    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild }, apply: async (e) => { told.set(e.kind, (told.get(e.kind) ?? 0) + 1); } });
+    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild }, apply: async (e) => tell(e.kind) });
   });
   return { told, calls };
 }

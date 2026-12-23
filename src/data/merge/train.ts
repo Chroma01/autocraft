@@ -9,8 +9,9 @@ import { AUTO_RULE } from "../../item/contract.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Car, CarCheck, CarMember, CarRun, Ejection, EjectSource, MainMark, NewCar, Train } from "../../merge/train/types.ts";
 import { addAudit, type AlongWrite } from "../control/index.ts";
-import { applyLocal } from "../mirror/index.ts";
-import { addStageEvents } from "../stages/index.ts";
+import { landedItems } from "../mirror/index.ts";
+import { goneItemCalls, withdrawGoneItemCalls } from "../runners/index.ts";
+import { mergeCheckIntent, type MergeCheckRow } from "./checks.ts";
 import { keepLaneRow, type LaneHolder } from "./lanes.ts";
 import { refOf, short } from "./read.ts";
 import { ACTIVE_BATCH, type BatchState, type CloseReason, type RebuildReason } from "./types.ts";
@@ -262,45 +263,88 @@ export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdat
   return cars.length ? out[out.length - 1]!.rows.map(toCar) : [];
 }
 
+/** A car that landed, with the members to record as merged. */
+export type LandedCar = { car: number; members: readonly { number: number; head: string; ci?: string | null; mergeable?: string | null }[] };
+/** What a landing records (recordCarsLanded). `mark`: the default branch head the train accepts with it (saveMainMark). */
+export type Landed = { repo: string; at: string; mainSha: string; runId: string; by: string; mark?: MainMark; cars: readonly LandedCar[] };
+
 /**
- * Records that car `car` landed: the car merged at `mainSha`, a `merges` row, the mirror's merged state, a stage event and a `merge`
- * audit row per member. A `merges` row's path is read from the member's item row in the same statement: `maintainer` when a person
+ * The rows of a landing, for the write that carries them (recordCarsLanded, or the end of the landing's GitHub writes): the train's
+ * mark, and for each car the car merged at `mainSha`, a `merges` row, the mirror's merged state, a stage event and a `merge` audit row
+ * per member. A `merges` row's path is read from the member's item row in the same statement: `maintainer` when a person
  * approved the merge, `rule` when the automatic merge rule did, and `rule` when the row names no person, so a merge nobody can be
- * shown to have approved never counts toward an author's standing (loadAuthorHistory). Returns the state the car was in (a control may have ended it while the push ran; the landing still counts).
- * A car recorded as landed already writes nothing again. Under the repo's merge domain and each member's item domain, whose mirror
- * rows it writes.
+ * shown to have approved never counts toward an author's standing (loadAuthorHistory).
+ * A car recorded as landed already writes nothing again: the cars' own rows change last, and every other statement leaves out a car
+ * that is merged. Under the repo's merge domain and each member's item domain, whose mirror rows it writes. `after`, once that write
+ * committed: withdraws the model calls still queued for the PRs, and gives the state each car was in (a control may have ended it
+ * while the push ran; the landing still counts).
  */
-export async function recordCarLanded(db: Db, r: {
-  repo: string; car: number; at: string; mainSha: string; runId: string; by: string;
-  members: readonly { number: number; head: string; ci?: string | null; mergeable?: string | null }[];
-}): Promise<{ was: BatchState }> {
-  const q = queryDb(db);
-  return await db.write(async () => {
-    const b = await q.get(q.k.selectFrom("merge_batches").select(["repo", "branch", "state"]).where("id", "=", r.car).where("repo", "=", r.repo));
-    if (!b) throw new Error(`no car ${r.car} in ${r.repo}`);
-    const was = b.state as BatchState;
-    if (was === "merged") return { was };
-    await q.run(q.k.updateTable("merge_batches").set({ state: "merged", summary: null, merge_sha: r.mainSha, updated_at: r.at }).where("id", "=", r.car));
-    for (const part of kx.batches(r.members.map((m) => ({
-      repo: b.repo, number: m.number, head_oid: m.head, run_id: r.runId, at: r.at, method: "merge", outcome: "merged", ci: m.ci ?? "success", mergeable: m.mergeable ?? "MERGEABLE",
-    })))) {
-      const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", head_oid: "text", run_id: "text", at: "text", method: "text", outcome: "text", reason: "text", ci: "text", mergeable: "text" }, "v");
-      const rows = q.k.selectFrom(v).leftJoin("item_state as s", (j) => j.onRef("s.repo", "=", "v.repo").onRef("s.number", "=", "v.number"))
-        .select((eb) => ["v.repo", "v.number", "v.head_oid", "v.run_id", "v.at",
-          eb.case().when(eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])).then(eb.val("maintainer")).else(eb.val("rule")).end().as("path"),
-          "v.method", "v.outcome", "v.reason", "v.ci", "v.mergeable"]);
-      await q.run(q.k.insertInto("merges").columns(["repo", "number", "head_oid", "run_id", "at", "path", "method", "outcome", "reason", "ci", "mergeable"]).expression(rows as any));
-    }
-    if (r.members.length) {
-      await applyLocal(db, r.members.map((m) => ({ kind: "merged" as const, repo: b.repo, number: m.number, at: r.at })));
-      await addStageEvents(db, r.members.map((m) => ({ repo: b.repo, number: m.number, stage: "merged", at: r.at, actor: r.by, note: `merge in ${b.branch} at ${short(m.head)}` })));
-    }
-    await addAudit(db, [
-      ...(ACTIVE_BATCH.includes(was) ? [] : [{ login: r.by, action: "batch-merged-after-end", target: `${b.repo}:${b.branch}`, at: r.at, details: { run: r.runId, was, prs: r.members.map((m) => m.number) } }]),
-      ...r.members.map((m) => ({ login: r.by, action: "merge", target: refOf(b.repo, m.number), at: r.at, details: { run: r.runId, head: m.head, method: "merge", batch: b.branch } })),
-    ]);
-    return { was };
-  }, { locks: [...r.members.map((m) => itemDomain({ repo: r.repo, number: m.number })), mergeDomain(r.repo)] });
+export function carsLanded(db: Db, r: Landed): { write: AlongWrite; after: () => Promise<Map<number, BatchState>> } {
+  const { k } = queryDb(db);
+  const was = new Map<number, BatchState>();
+  let queued = false;
+  const ids = r.cars.map((c) => c.car);
+  const members = r.cars.flatMap((c) => c.members.map((m) => ({ car: c.car, repo: r.repo, number: m.number, head_oid: m.head, short: short(m.head), ci: m.ci ?? "success", mergeable: m.mergeable ?? "MERGEABLE" })));
+  /** `rows`, each beside its car `b`, without those of a car that is merged. */
+  const open = (rows: readonly Record<string, string | number>[], cols: Parameters<typeof kx.valuesTable>[2]) =>
+    (k as any).selectFrom(kx.valuesTable(db, rows, cols, "v")).innerJoin("merge_batches as b", (j: any) => j.onRef("b.id", "=", "v.car").on("b.repo", "=", r.repo)).where("b.state", "<>", "merged");
+  const text = (a: kx.Ex, b: kx.Ex, ...more: kx.Ex[]) => more.reduce<ReturnType<typeof kx.concat>>((x, y) => kx.concat(x, y), kx.concat(a, b));
+  const audit = (rows: any) => k.insertInto("audit").columns(["at", "login", "action", "target", "details"]).expression(rows);
+  const cars = k.selectFrom("merge_batches").select(["id", "state"]).where("repo", "=", r.repo).where(kx.inList(db, "id", ids, "bigint"));
+  const statements = [
+    cars,
+    ...(r.mark ? [mainMarkRow(db, r.repo, r.mark)] : []),
+    ...(members.length ? [
+      k.insertInto("merges").columns(["repo", "number", "head_oid", "run_id", "at", "path", "method", "outcome", "ci", "mergeable"])
+        .expression(open(members, { car: "bigint", repo: "text", number: "bigint", head_oid: "text", ci: "text", mergeable: "text" })
+          .leftJoin("item_state as s", (j: any) => j.onRef("s.repo", "=", "v.repo").onRef("s.number", "=", "v.number"))
+          .select((eb: any) => ["v.repo", "v.number", "v.head_oid", eb.val(r.runId).as("run_id"), eb.val(r.at).as("at"),
+            eb.case().when(eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])).then(eb.val("maintainer")).else(eb.val("rule")).end().as("path"),
+            eb.val("merge").as("method"), eb.val("merged").as("outcome"), "v.ci", "v.mergeable"])),
+      ...landedItems(db, members.map((m) => ({ repo: m.repo, number: m.number, at: r.at, car: m.car }))),
+      k.insertInto("main.stages").columns(["repo", "number", "stage", "at", "actor", "note"])
+        .expression(open(members, { car: "bigint", repo: "text", number: "bigint", short: "text" })
+          .select((eb: any) => ["v.repo", "v.number", eb.val("merged").as("stage"), eb.val(r.at).as("at"), eb.val(r.by).as("actor"), text(eb.val("merge in "), "b.branch", eb.val(" at "), "v.short").as("note")])),
+    ] : []),
+    // A branch and a state are AutoCraft's own words, which need no escaping inside the JSON.
+    audit(open(r.cars.map((c) => ({ car: c.car, head: `{"run":${JSON.stringify(r.runId)},"was":"`, tail: `","prs":${JSON.stringify(c.members.map((m) => m.number))}}` })), { car: "bigint", head: "text", tail: "text" })
+      .where("b.state", "not in", ACTIVE_BATCH)
+      .select((eb: any) => [eb.val(r.at).as("at"), eb.val(r.by).as("login"), eb.val("batch-merged-after-end").as("action"), text(eb.val(`${r.repo}:`), "b.branch").as("target"), text("v.head", "b.state", "v.tail").as("details")])),
+    ...(members.length ? [
+      audit(open(members.map((m) => ({ car: m.car, number: m.number, target: refOf(r.repo, m.number), head: `{"run":${JSON.stringify(r.runId)},"head":${JSON.stringify(m.head_oid)},"method":"merge","batch":"` })), { car: "bigint", number: "bigint", target: "text", head: "text" })
+        .select((eb: any) => [eb.val(r.at).as("at"), eb.val(r.by).as("login"), eb.val("merge").as("action"), "v.target", text("v.head", "b.branch", eb.val('"}')).as("details")])),
+    ] : []),
+    k.updateTable("merge_batches").set({ state: "merged", summary: null, merge_sha: r.mainSha, updated_at: r.at }).where("repo", "=", r.repo).where(kx.inList(db, "id", ids, "bigint")).where("state", "<>", "merged"),
+    ...(members.length ? [goneItemCalls(db, members)] : []),
+  ];
+  return {
+    write: {
+      statements, locks: [...members.map((m) => itemDomain({ repo: r.repo, number: m.number })), mergeDomain(r.repo)],
+      done: (results) => {
+        for (const c of results[0]!.rows) was.set(Number(c.id), c.state as BatchState);
+        queued = members.length > 0 && results.at(-1)!.rows.length > 0;
+      },
+    },
+    after: async () => {
+      if (queued) await withdrawGoneItemCalls(db, members);
+      for (const id of ids) if (!was.has(id)) throw new Error(`no car ${id} in ${r.repo}`);
+      return was;
+    },
+  };
+}
+
+/** Records the cars of a landing (carsLanded) in one write; the state each was in. One round trip. */
+export async function recordCarsLanded(db: Db, r: Landed): Promise<Map<number, BatchState>> {
+  if (!r.cars.length) return new Map();
+  const { write, after } = carsLanded(db, r);
+  write.done!(await queryDb(db).batch(write.statements, { locks: write.locks }));
+  return await after();
+}
+
+/** recordCarsLanded of one car. */
+export async function recordCarLanded(db: Db, r: Omit<Landed, "cars"> & LandedCar): Promise<{ was: BatchState }> {
+  const { car, members, ...landed } = r;
+  return { was: (await recordCarsLanded(db, { ...landed, cars: [{ car, members }] })).get(car)! };
 }
 
 /** merge_repo_state.batch_size stays NOT NULL until the column is dropped; the train does not read it. */
@@ -308,11 +352,12 @@ const BATCH_SIZE_COLUMN = 20;
 
 /** Sets the default branch head the train accepted, and ends the series of outside pushes it waited on (OutsideSeen). 1 statement. */
 export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promise<void> {
-  const q = queryDb(db);
   // An upsert of one row with values computed beforehand: a row write, one round trip.
-  await q.batch([q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at", "outside_sha", "outside_at", "outside_first"])))], { rows: true });
+  await queryDb(db).batch([mainMarkRow(db, repo, mark)], { rows: true });
 }
+
+const mainMarkRow = (db: Db, repo: string, mark: MainMark) => queryDb(db).k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at", "outside_sha", "outside_at", "outside_first"])));
 
 /** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
 export type OutsideSeen = { head: string; at: string; first: string; ready?: true };
@@ -390,27 +435,47 @@ export async function saveOutsideState(db: Db, repo: string, state: OutsideState
 }
 
 /** The landing whose merge commit was last built in a repo (src/merge/train/land.ts): its expected head, its tip, and its date. */
-type Landing = { expected: string; tip: string; at: string };
+export type Landing = { expected: string; tip: string; at: string };
+
+/** The landing last stored for `repo`, or null. 1 statement. */
+export async function storedLanding(db: Db, repo: string): Promise<Partial<Landing> | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["landing"]).where("repo", "=", repo));
+  try {
+    return JSON.parse(r?.landing ?? "null") as Partial<Landing> | null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The date of the merge commit that lands `tip` onto `expected`: the time stored when a landing of this same pair was first built,
- * so a retry builds the same commit; else `now`, stored as the repo's landing. One pair per repo. 1 statement to read, 1 to write.
+ * so a retry builds the same commit; else `now`, to be stored as the repo's landing (`save`, landingBegun). One pair per repo. Pure.
  */
-export async function landingTime(db: Db, repo: string, expected: string, tip: string, now: string): Promise<string> {
-  const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["landing"]).where("repo", "=", repo));
-  let stored: Partial<Landing> | null = null;
-  try {
-    stored = JSON.parse(r?.landing ?? "null") as Partial<Landing> | null;
-  } catch {
-    stored = null;
-  }
-  if (stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at))) return stored.at;
-  const value = JSON.stringify({ expected, tip, at: now } satisfies Landing);
-  await q.batch([q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: now, landing: value })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["landing", "updated_at"])))], { locks: [mergeDomain(repo)] });
-  return now;
+export function landingTime(stored: Partial<Landing> | null, expected: string, tip: string, now: string): { at: string; save?: Landing } {
+  if (stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at))) return { at: stored.at };
+  return { at: now, save: { expected, tip, at: now } };
 }
+
+/**
+ * What a landing stores ahead of its GitHub writes, with their `started` rows (src/github/write.ts beginGroup): the date of its new
+ * merge commit (`landing`), the success about to be posted on its tip (`check`, mergeCheckIntent), and whether `lane`'s holder still
+ * has the repo's lane, told by `lost` when not.
+ */
+export function landingBegun(db: Db, repo: string, o: { now: string; landing?: Landing; check?: MergeCheckRow; lane?: { holder: LaneHolder; until: string; lost: () => void } }): AlongWrite {
+  const { landing, check, lane } = o;
+  const first = [
+    ...(landing ? [queryDb(db).k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: o.now, landing: JSON.stringify(landing) })
+      .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["landing", "updated_at"])))] : []),
+  ];
+  return {
+    statements: [...first, ...(lane ? [keepLaneRow(db, repo, lane.holder, lane.until)] : []), ...(check ? [mergeCheckIntent(db, check, lane)] : [])], locks: [mergeDomain(repo)],
+    ...(lane ? { done: (results) => { if (!results[first.length]!.rows.length) lane.lost(); } } : {}),
+  };
+}
+
+/** What a landing that did not go through stores with its GitHub writes' results: `rows`, and its top car as `car` says. */
+export const landingFailed = (db: Db, repo: string, rows: AlongWrite["statements"], car?: CarUpdate): AlongWrite => ({ statements: [...rows, ...(car ? carUpdates(db, repo, [car]) : [])], locks: [mergeDomain(repo)] });
 
 /**
  * Records that the ended cars of `repo` with integration PR `pr` on branch `branch` of `fork` handed them to car `car`, which started

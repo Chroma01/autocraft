@@ -238,51 +238,54 @@ export const gateReplaces = (stored: Gate | null | undefined, read: GateRead): b
 /** The upsert of saveGates for readings of distinct PRs; call inside a write. */
 export async function upsertGates(db: Db, rows: readonly GateRead[]): Promise<void> {
   const q = queryDb(db);
-  for (const part of kx.batches(rows)) {
-    const w = q.k.insertInto("review_gates").values(part.map((r) => ({ repo: r.repo, number: r.number, blocked: r.blocked, by_login: r.by_login, reviews: r.reviews, read_at: r.read_at, failures: 0, failed_at: null })))
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["blocked", "by_login", "reviews", "read_at", "failures", "failed_at"]))
-        .where((eb) => eb.and([
-          eb.or([eb("review_gates.read_at", "is", null), eb("review_gates.read_at", "<=", eb.ref("excluded.read_at"))]),
-          // Unchanged opinions with no failed reads to reset leave the row (and its read time) as it is.
-          eb.or([eb("review_gates.reviews", "is", null), eb("review_gates.reviews", "<>", eb.ref("excluded.reviews")), eb("review_gates.failures", ">", 0), eb("review_gates.failed_at", "is not", null)]),
-        ])));
-    // Nothing reads its result: in a pipelined write it goes with the next message.
-    if (q.defers()) await q.defer(w); else await q.run(w);
-  }
+  // Nothing reads its result: in a pipelined write it goes with the next message.
+  for (const w of gateUpserts(db, rows)) if (q.defers()) await q.defer(w); else await q.run(w);
+}
+
+/** upsertGates' statements, for a write that sends them with its own. */
+export const gateUpserts = (db: Db, rows: readonly GateRead[]) => kx.batches(rows).map((part) => queryDb(db).k.insertInto("review_gates")
+  .values(part.map((r) => ({ repo: r.repo, number: r.number, blocked: r.blocked, by_login: r.by_login, reviews: r.reviews, read_at: r.read_at, failures: 0, failed_at: null })))
+  .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["blocked", "by_login", "reviews", "read_at", "failures", "failed_at"]))
+    .where((eb) => eb.and([
+      eb.or([eb("review_gates.read_at", "is", null), eb("review_gates.read_at", "<=", eb.ref("excluded.read_at"))]),
+      // Unchanged opinions with no failed reads to reset leave the row (and its read time) as it is.
+      eb.or([eb("review_gates.reviews", "is", null), eb("review_gates.reviews", "<>", eb.ref("excluded.reviews")), eb("review_gates.failures", ">", 0), eb("review_gates.failed_at", "is not", null)]),
+    ]))));
+
+/**
+ * The landings in a row that could not read the write access of a PR's approver, with one at `at` counted: those stored on its gate
+ * row `g` since `since`, the later of the approval and the newest check of that access, either of which starts the count afresh. A
+ * failure less than `windowMs` after the last counted one is the same outage and adds none (`counted` false: nothing to store). Pure.
+ */
+export function approverFailures(g: Pick<Gate, "approver_failures" | "approver_failed_at"> | undefined, at: string, since: string, windowMs: number): { failures: number; counted: boolean } {
+  const last = g?.approver_failed_at ? Date.parse(g.approver_failed_at) : NaN;
+  const counts = last >= Date.parse(since) ? Number(g!.approver_failures) : 0;
+  return counts > 0 && Date.parse(at) - last < windowMs ? { failures: counts, counted: false } : { failures: counts + 1, counted: true };
 }
 
 /**
- * Counts a landing at `at` that could not read the write access of the PR's approver; returns how many count in a row since `since`,
- * the later of the approval and the newest check of that access, either of which starts the count afresh. A failure less than
- * `windowMs` after the last counted one is the same outage and adds none.
+ * Stores what a landing at `at` found of its PRs' approvers: `failed`, the failed reads in a row of each whose access could not be
+ * read (approverFailures); `read`, the PRs whose approver's access it read, which ends their row of failed reads. One round trip,
+ * none with nothing to store.
  */
-export async function markApproverFailure(db: Db, repo: string, number: number, at: string, since: string, windowMs: number): Promise<number> {
+export async function saveApproverReads(db: Db, repo: string, o: { failed: readonly { number: number; failures: number }[]; read: readonly number[]; at: string }): Promise<void> {
   const q = queryDb(db);
-  return await db.write(async () => {
-    const r = await q.get(q.k.selectFrom("review_gates").select(["approver_failures", "approver_failed_at"]).where("repo", "=", repo).where("number", "=", number));
-    const last = r?.approver_failed_at ? Date.parse(r.approver_failed_at) : NaN;
-    const counts = last >= Date.parse(since) ? Number(r!.approver_failures) : 0;
-    if (counts > 0 && Date.parse(at) - last < windowMs) return counts;
-    const approver_failures = counts + 1;
-    await q.run(q.k.insertInto("review_gates").values({ repo, number, approver_failures, approver_failed_at: at })
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet({ approver_failures, approver_failed_at: at })));
-    return approver_failures;
-  });
-}
-
-/** Ends the row of failed reads of the approver's write access (markApproverFailure) once a landing read it. */
-export async function clearApproverFailures(db: Db, repo: string, number: number): Promise<void> {
-  const q = queryDb(db);
-  await db.write(async () => { await q.run(q.k.updateTable("review_gates").set({ approver_failures: 0, approver_failed_at: null }).where("repo", "=", repo).where("number", "=", number).where("approver_failures", ">", 0)); });
+  const statements = [
+    ...kx.batches(o.failed).map((part) => q.k.insertInto("review_gates").values(part.map((f) => ({ repo, number: f.number, approver_failures: f.failures, approver_failed_at: o.at })))
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["approver_failures", "approver_failed_at"])))),
+    ...(o.read.length ? [q.k.updateTable("review_gates").set({ approver_failures: 0, approver_failed_at: null }).where("repo", "=", repo).where(kx.inList(db, "number", [...o.read], "bigint")).where("approver_failures", ">", 0)] : []),
+  ];
+  if (statements.length) await q.batch(statements);
 }
 
 /** Counts a failed live read of the PR's reviews at `at`; returns the failed reads in a row. */
 export async function markGateFailures(db: Db, repo: string, number: number, at: string): Promise<number> {
-  const q = queryDb(db);
-  return await db.write(async () => {
-    await q.run(q.k.insertInto("review_gates").values({ repo, number, failures: 1, failed_at: at })
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({ failures: eb("review_gates.failures", "+", 1), failed_at: eb.ref("excluded.failed_at") }))));
-    const r = await q.get(q.k.selectFrom("review_gates").select("failures").where("repo", "=", repo).where("number", "=", number));
-    return Number(r?.failures ?? 1);
-  });
+  const [r] = await queryDb(db).batch([gateFailureRows(db, repo, [number], at)]);
+  return Number(r?.rows[0]?.failures ?? 1);
 }
+
+/** The statement that counts a failed live read of the reviews of each of `numbers` (distinct), returning its failed reads in a row. */
+export const gateFailureRows = (db: Db, repo: string, numbers: readonly number[], at: string) => queryDb(db).k.insertInto("review_gates")
+  .values(numbers.map((number) => ({ repo, number, failures: 1, failed_at: at })))
+  .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({ failures: eb("review_gates.failures", "+", 1), failed_at: eb.ref("excluded.failed_at") })))
+  .returning(["number", "failures"]);
