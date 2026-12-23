@@ -13,15 +13,24 @@ export type ServeLease = { workspaceId: number; servedBy: string | null; servedU
 
 /**
  * Takes the serve lease of live workspace `workspaceId` for `holder` until `untilIso` when nobody holds it, it ran out before
- * `nowIso`, `holder` has it already, or `from` holds it (a holder found gone). True when taken. 1 statement.
+ * `nowIso`, `holder` has it already, or `from` holds it (a holder found gone). When taken, `from` is the holder the lease still
+ * named (null: it had been given up), else null. On Postgres 1 statement.
  */
-export async function takeServeLease(db: Db, workspaceId: number, holder: string, nowIso: string, untilIso: string, from?: string): Promise<boolean> {
-  const q = queryDb(db);
-  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspaces").set({ served_by: holder, served_until: untilIso })
+export async function takeServeLease(db: Db, workspaceId: number, holder: string, nowIso: string, untilIso: string, from?: string): Promise<{ from: string | null } | null> {
+  const q = queryDb(db), k = q.k as any;
+  const before = k.selectFrom("main.workspaces").select("served_by").where("id", "=", workspaceId);
+  const take = (b: any) => b.updateTable("main.workspaces").set({ served_by: holder, served_until: untilIso })
     .where("id", "=", workspaceId).where("state", "in", LIVE_STATES)
-    .where((eb) => eb.or([eb("served_by", "is", null), eb("served_until", "<", nowIso), eb("served_by", "=", holder), ...(from ? [eb("served_by", "=", from)] : [])]))
-    .returning("id"))));
-  return rows.length > 0;
+    .where((eb: any) => eb.or([eb("served_by", "is", null), eb("served_until", "<", nowIso), eb("served_by", "=", holder), ...(from ? [eb("served_by", "=", from)] : [])]));
+  if (db.dialect === "postgres") {
+    const stmt = take(k.with("before", () => before)).returning((eb: any) => eb.selectFrom("before").select("before.served_by").as("was"));
+    const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(stmt))) as { was: string | null } | undefined;
+    return r ? { from: r.was } : null;
+  }
+  return await retryRows(db, () => atomically(db, 2, async () => {
+    const was = await q.get(before) as { served_by: string | null } | undefined;
+    return (await q.all(take(k).returning("id"))).length ? { from: was?.served_by ?? null } : null;
+  }));
 }
 
 /**

@@ -79,6 +79,8 @@ export class WorkspaceHost {
   readonly #elsewhere = new Map<number, { by: string; until: number; woken: boolean }>();
   /** Leases being given up: a take waits, so the release cannot clear the lease it takes. */
   readonly #releasing = new Map<number, Promise<void>>();
+  /** The lease reads under way, with the workspaces given up and woken since each began: what it returns of them is out of date. */
+  readonly #reads = new Set<{ freed: Set<number>; woken: Set<number> }>();
   /** Takes in flight, so a wake and a pass never take one workspace twice. */
   readonly #taking = new Map<number, Promise<void>>();
   /** When another holder's lease over work runs out (ms), as the last pass read it; Infinity for none. */
@@ -107,7 +109,7 @@ export class WorkspaceHost {
    */
   async tick(nowMs: number = Date.now()): Promise<void> {
     const sent = [...this.#held].map(([id, h]) => ({ id, h, calls: [...h.calls] }));
-    const p = await hostPass(this.db, this.holder, sent.map((x) => x.id), sent.flatMap((x) => x.calls), iso(nowMs + SERVE_TTL_MS));
+    const { r: p, since } = await this.#reading(() => hostPass(this.db, this.holder, sent.map((x) => x.id), sent.flatMap((x) => x.calls), iso(nowMs + SERVE_TTL_MS)));
     const idle: number[] = [];
     const work: Promise<void>[] = [];
     for (const { id, h, calls } of sent) {
@@ -126,19 +128,36 @@ export class WorkspaceHost {
     }
     this.#elsewhere.clear();
     this.#expiryAt = Infinity;
+    const found: ServeLease[] = [];
     for (const o of p.others) {
-      if (o.servedBy === null || o.servedUntil === null) continue;
-      const until = Date.parse(o.servedUntil);
-      this.#elsewhere.set(o.workspaceId, { by: o.servedBy, until, woken: o.work });
+      const work = o.work || since.woken.has(o.workspaceId);
+      const free = o.servedBy === null || o.servedUntil === null || since.freed.has(o.workspaceId);
+      if (free) {
+        if (work) found.push({ workspaceId: o.workspaceId, servedBy: null, servedUntil: null });
+        continue;
+      }
+      const until = Date.parse(o.servedUntil!);
+      this.#elsewhere.set(o.workspaceId, { by: o.servedBy!, until, woken: work });
+      if (o.work) found.push(o);
       if (o.work && until > nowMs) this.#expiryAt = Math.min(this.#expiryAt, until);
     }
     if (idle.length) work.push(this.#giveUp(idle).catch((e: unknown) => this.#failed("giving idle workspaces up", e)));
-    const found = p.others.filter((o) => o.work);
     if (found.length && await this.#o.accepting()) {
       const waited = await this.#yield();
       for (const w of found) work.push(this.#take(w, nowMs + waited).catch((e: unknown) => this.#failed(`workspace ${w.workspaceId}`, e)));
     }
     await Promise.allSettled(work);
+  }
+
+  /** Runs a read of leases; `since`: the workspaces given up and woken since it began. */
+  async #reading<T>(read: () => Promise<T>): Promise<{ r: T; since: { freed: Set<number>; woken: Set<number> } }> {
+    const since = { freed: new Set<number>(), woken: new Set<number>() };
+    this.#reads.add(since);
+    try {
+      return { r: await read(), since };
+    } finally {
+      this.#reads.delete(since);
+    }
   }
 
   /** Whether held workspace `h` has had no open model call and nothing running for IDLE_RELEASE_MS. */
@@ -172,6 +191,7 @@ export class WorkspaceHost {
   /** A tool call was queued in workspace `id`: serves it when held, else tries to take it. */
   async wake(id: number): Promise<void> {
     if (this.#held.has(id)) return await this.pass(id);
+    for (const r of this.#reads) r.woken.add(id);
     if (this.#isElsewhere(id) || !(await this.#o.accepting())) return;
     await this.#yield();
     if (this.#held.has(id)) return await this.pass(id);
@@ -182,6 +202,7 @@ export class WorkspaceHost {
   /** Another host gave workspace `id` up: takes it when a call's wake was left to that host, which may not have served it. */
   async freed(id: number): Promise<void> {
     const e = this.#elsewhere.get(id);
+    for (const r of this.#reads) r.freed.add(id);
     this.#elsewhere.delete(id);
     if (e?.woken) await this.wake(id);
   }
@@ -248,15 +269,13 @@ export class WorkspaceHost {
     await this.#releasing.get(id);
     let from: string | undefined;
     if (w.servedBy !== null && w.servedBy !== this.holder && w.servedUntil !== null && w.servedUntil >= iso(nowMs)) {
-      if (!holderGone(w.servedBy)) {
-        this.#elsewhere.set(id, { by: w.servedBy, until: Date.parse(w.servedUntil), woken: true });
-        return;
-      }
+      if (!holderGone(w.servedBy)) return;
       from = w.servedBy;
     }
     let taken = await takeServeLease(this.db, id, this.holder, iso(nowMs), iso(nowMs + SERVE_TTL_MS), from);
     if (!taken) {
-      const now = await loadServeLease(this.db, id);
+      const { r: now, since } = await this.#reading(() => loadServeLease(this.db, id));
+      if (since.freed.has(id)) return await this.#takeOnce({ workspaceId: id, servedBy: null, servedUntil: null }, Date.now());
       if (now?.servedBy && now.servedBy !== this.holder && holderGone(now.servedBy)) taken = await takeServeLease(this.db, id, this.holder, iso(nowMs), iso(nowMs + SERVE_TTL_MS), now.servedBy);
       else if (now?.servedBy && now.servedUntil) this.#elsewhere.set(id, { by: now.servedBy, until: Date.parse(now.servedUntil), woken: true });
       if (!taken) return;
@@ -265,8 +284,8 @@ export class WorkspaceHost {
     const h: Hosted = { rows: new WorkspaceRows(this.db, id, this.#session(id), this.holder), calls: new Set(), idleSince: null, passing: null, again: false, left: new Map() };
     // The lease's earlier holder lost it (ran out, or its process exited): the rows it ran are taken over. Rows a live process
     // runs (a job serving the workspace when the setting moved to `pool`) settle there, and are taken over once it exits.
-    const lost = from ?? (w.servedBy !== null && w.servedBy !== this.holder ? w.servedBy : undefined);
-    this.#o.log?.(`workspace host: serves workspace ${id}${w.servedBy && w.servedBy !== this.holder ? ` (taken over from ${w.servedBy})` : ""}`);
+    const lost = taken.from !== null && taken.from !== this.holder ? taken.from : undefined;
+    this.#o.log?.(`workspace host: serves workspace ${id}${lost ? ` (taken over from ${lost})` : ""}`);
     // Held only once the takeover has read the rows left running, so no pass claims a call the takeover would then fail.
     // A takeover that failed gives the lease up, so the next pass takes it over again.
     try {
@@ -295,6 +314,8 @@ export class WorkspaceHost {
       loadHostedCalls(this.db, id, [...h.calls]), loadWorkspaces(this.db, { ids: [id] }).then((w) => w.get(id)?.remote_call_id),
     ]));
     const open = (c: number): boolean => { const s = calls.get(c)?.state; return s === "queued" || s === "leased"; };
+    // A call that is open, or ended since the last pass, starts the idle time over.
+    if (h.calls.size || [...calls.keys()].some(open)) h.idleSince = null;
     for (const c of [...h.calls]) {
       if (open(c)) continue;
       h.calls.delete(c);
