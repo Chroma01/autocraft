@@ -70,14 +70,17 @@ async function wave(k: number, calls: number, issues: number, run: (db: Db) => P
 /** The reads of a wait vary by one: replies that all come before its first read need no second. A read of the prompts' counter on SQLite, which has no notifications, is shared by the Jev calls that run side by side. */
 const BUDGET: Budget = { perUnit: 0, slack: 1 + K / 2, tripsSlack: 1 };
 const batches = (id: keyof typeof CLAUDE_PROMPTS, k: number): number => Math.ceil(k / CLAUDE_PROMPTS[id].limits.perCall);
-/** On Postgres: `most` round trips for the whole run, whatever its size. */
+/**
+ * On Postgres: `most` round trips for the whole run, whatever its size. About 10 are the wave's and the Jev stage's; most of the others in prioritize
+ * and classify-new fill the item hashes, refresh the settled items and recompute the reach.
+ */
 const within = (name: string, most: number, { one, many }: { one: Measured; many: Measured }): void => {
   if (one.roundTrips > 0) assert.ok(Math.max(one.roundTrips, many.roundTrips) <= most, `${name}: ${one.roundTrips} round trips at 1 item, ${many.roundTrips} at ${K}, at most ${most}`);
 };
 
 test("a prioritize job asks Haiku about all its items in one wave", async () => {
   unsureJev();
-  within("prioritize", 20, await expectBudget("prioritize job", async (k) => await wave(k, batches("priority.haiku", k), k, async (on) => {
+  within("prioritize", 40, await expectBudget("prioritize job", async (k) => await wave(k, batches("priority.haiku", k), k, async (on) => {
     const r = await runPrioritize(on, { limit: 500 });
     assert.deepEqual([r.sent, r.haiku, r.saved], [k, k, k], "Haiku rates every item");
   }, true), BUDGET));
@@ -101,7 +104,7 @@ test("the duplicate check asks Haiku about all its pairs in one wave", async () 
 
 test("a classify-new job asks Haiku for its second opinions and unsure priorities in one wave", async () => {
   unsureJev();
-  within("classify-new", 60, await expectBudget("classify-new job", async (k) => await wave(k, batches("classify.haiku", k) + batches("priority.haiku", k), k, async (on) => {
+  within("classify-new", 48, await expectBudget("classify-new job", async (k) => await wave(k, batches("classify.haiku", k) + batches("priority.haiku", k), k, async (on) => {
     const ctx: StepContext = {
       db: on, job: { id: 0, requestedBy: "pipeline", startedAt: new Date().toISOString(), resumes: 0 }, params: { limit: 500 },
       progress: async () => {}, log: () => {}, usageRun: () => {}, handled: () => {}, acted: () => {}, cancelled: async () => false, stopping: async () => false, timeUp: async () => false, sliceEndsAt: () => null,
