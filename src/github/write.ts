@@ -7,7 +7,8 @@
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
 import type { PrReview } from "../task/contract.ts";
 import { isBotLogin } from "./bots.ts";
-import { auditIdentity, githubIdentity, identityFor, ownLoginTest, type WriteKind } from "./identity.ts";
+import { auditIdentity, githubIdentity, identityFor, ownLoginTest, plainLogin, type WriteKind } from "./identity.ts";
+import { pipelineLogin } from "./pipeline-account.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
 export type AskKind = "fixup" | "conflict" | "cifix";
@@ -993,7 +994,8 @@ type ThreadNow = {
  * Resolves one of AutoCraft's own review threads (GraphQL resolveReviewThread), under a grant for that PR at the head a check
  * confirmed the fix at. The thread is read live first: `moved`, the PR is at another head; `already`, it is resolved; `refused`, the PR
  * was closed unmerged, the thread is another account's, or a person replied in it (a reply by a deleted account counts as one, and
- * so do replies past the first 100 comments). Only a thread none of these holds for is resolved. Made once per thread and `fix`
+ * so do replies past the first 100 comments, and a reply by a User whose name is an app's bare slug: only the box account counts as ours
+ * among Users, and a Bot's reply never counts as a person's). Only a thread none of these holds for is resolved. Made once per thread and `fix`
  * over every try of its effect, so one a person reopened between two tries stays open; so is one found resolved already (noted as
  * done with no request, `already` in its details). A try whose outcome was never learned (the request went out, the answer was lost)
  * is not made again either: it is noted done (`outcomeUnknown`) and the thread is left as it is, except after a refusal for the app's
@@ -1031,9 +1033,14 @@ export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q
   const own = await ownLoginTest(w.db, o.repo);
   const [first, ...replies] = t.comments?.nodes ?? [];
   if (!own(first?.author?.login ?? null)) return { refused: "the thread is another account's" };
+  // GitHub gives an app's login without its `[bot]`, which a person may have as their name: a reply by a User under a name that is
+  // an app slug is a person's, and only the box account (also a User) counts as ours among the Users.
+  const box = plainLogin(await pipelineLogin(w.db));
   const person = (c: (typeof replies)[number]): boolean => {
     const login = c?.author?.login;
-    return !login || !(own(login) || c?.author?.__typename === "Bot" || isBotLogin(login));
+    if (!login) return true;
+    if (c?.author?.__typename === "User") return !(box !== "" && plainLogin(login) === box);
+    return !(own(login) || c?.author?.__typename === "Bot" || isBotLogin(login));
   };
   if (replies.some(person) || (t.comments?.totalCount ?? 0) > replies.length + 1) return { refused: "a person replied in the thread" };
   await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head },

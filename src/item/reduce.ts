@@ -1950,14 +1950,13 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
 
 /**
  * Resolves the review threads of the parts a fix-check found made (`made`): the only reading that judges a fixed part, as the other
- * reviews are told not to report a listed part again, so their silence confirms nothing. A part whose file the check did not read
- * is not confirmed.
+ * reviews are told not to report a listed part again, so their silence confirms nothing. A part does not record which files its fix
+ * changed, so when the check names any changed file it did not read (`uncovered`), no fix is confirmed whole and every thread stays open.
  */
 function threadsFixed(it: Intent, task: Task, result: TaskResult, made: ReadonlySet<number>): void {
   const head = result.steeredTo ?? task.headAtStart;
-  if (it.row.kind !== "pr" || head === null) return;
-  const unread = result.uncovered ?? [];
-  const parts = it.row.parts.flatMap((p) => (made.has(p.n) && p.state === "fixed" && p.fixedAt !== undefined && p.file !== undefined && !unread.includes(p.file) ? [{ n: p.n, fixedAt: p.fixedAt }] : []));
+  if (it.row.kind !== "pr" || head === null || result.uncovered?.length) return;
+  const parts = it.row.parts.flatMap((p) => (made.has(p.n) && p.state === "fixed" && p.fixedAt !== undefined && p.file !== undefined ? [{ n: p.n, fixedAt: p.fixedAt }] : []));
   if (parts.length) it.effects.push({ item: it.row.item, as: null, key: `resolve-threads:${itemId(it.row.item)}:${task.id}`, kind: "resolve-threads", head, parts });
 }
 

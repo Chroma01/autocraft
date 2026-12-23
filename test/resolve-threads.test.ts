@@ -49,11 +49,16 @@ test("a posted finding names its part, and a fix-check resolves the threads of t
   assert.deepEqual(comment?.kind === "comment" && comment.review?.comments.map((c) => c.part), [5, 1]);
   assert.equal(resolves(posted.effects).length, 0, "a review other than the fix-check confirms no fix");
 
-  // Part 2 is not made, part 3 a follow-up, part 4 dropped, and the check did not read part 5's file.
-  const row = rowWith([part(1), part(2), part(3, { state: "listed" }), part(4, { state: "dropped" }), part(5, { file: "src/unread.rs" })]);
+  // Part 2 is not made, part 3 a follow-up, part 4 dropped; the check read every changed file.
+  const row = rowWith([part(1), part(2), part(3, { state: "listed" }), part(4, { state: "dropped" }), part(5)]);
   const check = review("fix-check", { trigger: { fixTask: 39, parts: [1, 2, 3, 4, 5] } });
-  const out = ended(row, check, { end: "outcome", outcome: "replied", result: { summary: "s", uncovered: ["src/unread.rs"], findings: [{ title: "Still wrong", detail: "", blocking: true, part: 2 }] } });
-  assert.deepEqual(resolves(out.effects).map((e) => [e.head, e.parts]), [[FIXED, [{ n: 1, fixedAt: FIXED }]]]);
+  const out = ended(row, check, { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Still wrong", detail: "", blocking: true, part: 2 }] } });
+  assert.deepEqual(resolves(out.effects).map((e) => [e.head, e.parts]), [[FIXED, [{ n: 1, fixedAt: FIXED }, { n: 5, fixedAt: FIXED }]]]);
+
+  // The finding is on src/a.ts, the fix also changed src/b.ts and the check did not read it: no thread is resolved, though a.ts was read.
+  const split = rowWith([part(1, { file: "src/a.ts" })]);
+  const unread = ended(split, review("fix-check", { trigger: { fixTask: 39, parts: [1] } }), { end: "outcome", outcome: "replied", result: { summary: "s", uncovered: ["src/b.ts"] } });
+  assert.equal(resolves(unread.effects).length, 0, "a changed file the check did not read keeps every thread open");
 });
 
 type Reply = { login: string; bot?: true };
@@ -127,6 +132,20 @@ test("only AutoCraft's own threads with no reply by a person are resolved, and a
     gh.threads.get("T1")!.resolved = false;
     await w.send("second");
     assert.deepEqual(gh.resolved, ["T1", "T3"]);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a reply by a person whose login is the app's bare slug keeps the thread open, and the app's own bot reply does not", async () => {
+  const w = await world([1, 2]);
+  try {
+    // GitHub gives a bot's login without `[bot]`, which a User may have as their name: only the type tells them apart.
+    w.gh.threads.get("T1")!.replies.push({ login: "autocraft-app" });
+    w.gh.threads.get("T2")!.replies.push({ login: "autocraft-app", bot: true });
+    const out = await w.send("first");
+    assert.deepEqual(w.gh.resolved, ["T2"]);
+    assert.deepEqual(out.left?.map((l) => l.part), [1]);
   } finally {
     await w.t.close();
   }
