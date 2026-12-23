@@ -39,7 +39,7 @@ export async function carWorld(n: number): Promise<World> {
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'box') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
   await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, state, requested_at, started_at) VALUES (?, 'merge', '{}', 'pipeline', 'running', ?, ?)").run(JOB, T0, T0);
   await wakeMergeLane(w.db, "app", at);
-  const lane = await claimMergeLane(w.db, { holder: { job: JOB, epoch: null }, at: PASS_AT.toISOString(), leaseUntil: new Date(PASS_AT.getTime() + MERGE_LANE_LEASE_MS).toISOString(), kinds: [], faultStep: "merge" });
+  const lane = await claimMergeLane(w.db, { holder: { job: JOB, epoch: null }, at: PASS_AT.toISOString(), leaseUntil: new Date(PASS_AT.getTime() + MERGE_LANE_LEASE_MS).toISOString(), kinds: ["none"], faultStep: "merge" });
   assert.ok(lane, "the job holds the repo's lane");
   return w;
 }

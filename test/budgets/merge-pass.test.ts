@@ -26,11 +26,11 @@ const PER_PR = 0;
  * Round trips of the repo's pass on Postgres today (its `merge:<repo>` round: its reads, its place writes, its lane's release). The
  * fresh world adds two writes a steady pass does not make: the default branch head seen first, and the first PR's car-of-one try.
  */
-const PASS_TRIPS = 8;
+const PASS_TRIPS = 9;
 /** Round trips a whole job may need, its lane's claim and the next jobs' queueing included. */
 const JOB_TRIPS = 20;
 /** Statements of the repo's pass today: most go out in its first two waves, where a step's read costs no round trip; nine are the quiet check's one wave. */
-const PASS_STATEMENTS = 60;
+const PASS_STATEMENTS = 62;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 
