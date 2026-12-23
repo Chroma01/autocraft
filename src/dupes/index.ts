@@ -17,9 +17,9 @@ import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
 /** Pairs checked per job unless the step's limit says otherwise. */
-export const DEFAULT_LIMIT = 2000;
-/** Pairs whose verdicts are stored before the next ones are asked: what a stop can lose. */
-const CHECK_SLICE = 200;
+export const DEFAULT_LIMIT = 500;
+/** Pairs checked together: one round of Jev requests, then one wave of Haiku batches. A job with the default limit makes one. */
+const CHECK_SLICE = 500;
 /** Items whose neighbours are looked up in one run. */
 const SCAN_MAX = 5000;
 

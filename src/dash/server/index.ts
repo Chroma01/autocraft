@@ -762,16 +762,17 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   };
 
   /**
-   * One request, counted by the database meter as one unit of the `mcp` path (the MCP routes) or the `dashboard` path (the rest;
-   * src/db/path-meter.ts); a request that ran many statements is logged. The live stream is not a request-sized unit.
+   * One request, counted by the database meter as one unit of its path (pathOf; src/db/path-meter.ts), with what it did on the helper
+   * routes' own handle (rdb); a request that ran many statements is logged. The live stream is not a request-sized unit.
    */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     followBranding();
     const pathname = (req.url ?? "").split("?")[0] ?? "";
     if (pathname === "/api/live") return await serve(req, res);
     const t = Date.now();
-    const { stats } = await db.meter(() => serve(req, res));
-    notePath(isMcpPath(pathname) ? "mcp" : "dashboard", stats, { units: 1 }, t);
+    const { value: own, stats: main } = await db.meter(async () => (rdb === db ? void await serve(req, res) : (await rdb.meter(() => serve(req, res))).stats));
+    const stats = own ? { statements: main.statements + own.statements, roundTrips: main.roundTrips + own.roundTrips, ms: main.ms + own.ms } : main;
+    notePath(pathOf(pathname), stats, { units: 1 }, t);
     const seconds = (Date.now() - t) / 1000;
     if (stats.statements > REQUEST_STATEMENTS_LOGGED) {
       console.log(`${req.method} ${pathname}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database${seconds > SLOW_REQUEST_SECONDS ? `, ${seconds.toFixed(1)} s` : ""}`);
@@ -1352,8 +1353,9 @@ type RequestReads = { settings?: SettingsSnapshot; permissions?: CachedPermissio
 
 const settled = <T>(r: PromiseSettledResult<T>): T | undefined => (r.status === "fulfilled" ? r.value : undefined);
 
-/** Whether a request is one of an MCP server's (`/mcp`, and a remote call's tools under ROUTES.mcp): the `mcp` path, else `dashboard`. */
-const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname.startsWith(`${ROUTES.mcp}/`);
+/** The path a request counts under: `mcp` (the MCP Connector), `mcp-task` (the helper routes: a Task Runner's and its calls' tools), else `dashboard`. */
+const pathOf = (pathname: string): string =>
+  pathname === "/mcp" ? "mcp" : pathname.startsWith("/api/remote/") || pathname.startsWith(`${ROUTES.mcp}/`) ? "mcp-task" : "dashboard";
 
 /** A request that runs more statements than this is logged with its counts. */
 const REQUEST_STATEMENTS_LOGGED = 100;

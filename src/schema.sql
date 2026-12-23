@@ -3636,8 +3636,8 @@ CREATE TABLE IF NOT EXISTS merge_repo_state (
   main_by TEXT,                       -- train (its own fast-forward) | outside (a push it did not make)
   main_at TEXT                        -- when main_sha was set
 ) WITHOUT ROWID;
--- Each repo's merge lane (src/data/merge/lanes.ts): when its next merge pass is due and who holds it. A merge job's workers claim
--- due lanes (FOR UPDATE SKIP LOCKED on Postgres), so repos pass side by side and none waits for another's pass.
+-- Each repo's merge lane (src/data/merge/lanes.ts): when its next merge pass is due and who holds it. A merge job claims
+-- one due lane (FOR UPDATE SKIP LOCKED on Postgres) and runs one pass, so repos pass side by side and none waits for another's.
 CREATE TABLE IF NOT EXISTS merge_lanes (
   repo TEXT PRIMARY KEY,
   due_at TEXT,                        -- when the next pass is due; null: asleep until a wake

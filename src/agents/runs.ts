@@ -67,6 +67,12 @@ export async function finishCallRunWith(db: Db, o: Outcome, also: inference.RowW
   if (e) setImmediate(runEnded);
 }
 
+/** Ends the runs of several calls with `also`, the caller's row writes that go with their replies, in one write: on Postgres one round trip. */
+export async function finishRunsWith(db: Db, ends: readonly ModuleRunEnd[], also: inference.RowWrites): Promise<void> {
+  await inference.finishRuns(db, [...ends], scrub, also);
+  if (ends.length) setImmediate(runEnded);
+}
+
 /** The end of the run that a remote call's lease opened, from the outcome its caller read; null when it opened none. */
 function callRunEnd(o: Outcome, summary?: string): ModuleRunEnd | null {
   if (o.state === "unclaimed" || o.runId === null) return null;

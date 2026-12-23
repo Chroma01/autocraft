@@ -4,6 +4,7 @@
 // is left. T1.3.
 import type { Db } from "../db/index.ts";
 import { noteUnits } from "../db/path-meter.ts";
+import { limiter } from "../async-seq.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { addInbox, claimDueInbox, findInbox, inboxTries, releaseInbox, removeInbox, removeInboxEvent, removeInboxMany, resumeInbox, retryInbox, type InboxRow } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
@@ -26,18 +27,29 @@ export async function emit(db: Db, ...events: Event[]): Promise<void> {
 
 /**
  * emit() for a caller that read the core's switch itself and found it on: one that reads it before its write, so the setting's
- * row stays out of what the write reads.
+ * row stays out of what the write reads. `inOrder`, for a sync page's write in the background: its events wait for
+ * those of earlier such pages on the same items (applyInOrder).
  */
-export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
+export async function emitOn(db: Db, events: readonly Event[], o: { inOrder?: boolean } = {}): Promise<void> {
   if (!events.length) return;
   noteEmit(events);
   const at = new Date().toISOString();
   if (db.inTransaction("write")) {
     const ids = await addInbox(db, events, at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString());
-    db.afterCommit(() => applyPage(db, events, ids));
+    db.afterCommit(() => (o.inOrder ? applyInOrder(db, events, ids) : applyPage(db, events, ids)));
     return;
   }
   for (const e of events) await applyOne(db, e, { id: null, tries: 0 });
+}
+
+/**
+ * emit() for several item events told outside a write, applied together as a write's are (applyPage): one round for those of the
+ * FOLDS kinds, whatever their number.
+ */
+export async function emitTogether(db: Db, events: readonly ItemEvent[]): Promise<void> {
+  if (!events.length || !(await coreOn(db))) return;
+  noteEmit(events);
+  await applyPage(db, events, []);
 }
 
 /**
@@ -111,6 +123,39 @@ async function applyInParts(db: Db, e: RecheckEvent, row: InboxRow, now: string,
   return true;
 }
 
+/**
+ * Pages of a handle applied at once: past it a page waits here for an earlier one to end. Its events are stored meanwhile, and the
+ * item step applies them once their INBOX_LEASE_MS is over.
+ */
+const PAGES_AT_ONCE = 8;
+/** Per handle: the turns of its pages, and each item's latest page not applied yet. */
+const pages = new WeakMap<Db, { turn: ReturnType<typeof limiter>; latest: Map<string, Promise<void>> }>();
+
+/**
+ * applyPage for the background pages of the sync, which no longer wait for each other once one is held up (src/mirror.ts
+ * APPLY_WAIT_MS): the events of an item an earlier page still holds are applied after that page, the others at once, so an older push
+ * never lands on a newer one.
+ */
+async function applyInOrder(db: Db, events: readonly Event[], ids: readonly number[]): Promise<void> {
+  const p = pages.get(db) ?? { turn: limiter(PAGES_AT_ONCE), latest: new Map<string, Promise<void>>() };
+  pages.set(db, p);
+  const parts = new Map<Promise<void> | undefined, number[]>();
+  for (const [i, e] of events.entries()) {
+    const before = isItemEvent(e) ? p.latest.get(itemId(e.item)) : undefined;
+    parts.set(before, [...(parts.get(before) ?? []), i]);
+  }
+  await Promise.all([...parts].map(([before, at]) => {
+    // The ids of a pipelined insert are filled by now: this runs after the commit. A part's failure never keeps the next one back.
+    const mine = at.map((i) => events[i]!);
+    const run = Promise.resolve(before).then(() => p.turn(() => applyPage(db, mine, at.map((i) => ids[i]!))));
+    const ended = run.catch(() => {});
+    const items = new Set(mine.flatMap((e) => (isItemEvent(e) ? [itemId(e.item)] : [])));
+    for (const id of items) p.latest.set(id, ended);
+    void ended.then(() => { for (const id of items) if (p.latest.get(id) === ended) p.latest.delete(id); });
+    return run;
+  }));
+}
+
 type InboxRef = { id: number | null; tries: number };
 
 /**
@@ -155,7 +200,39 @@ async function applyPage(db: Db, events: readonly Event[], ids: readonly number[
     }
   }
   for (const g of alone) for (const [i, e] of g.events.entries()) await applyOne(db, e, g.rows[i]!);
-  for (const [e, row] of rest) await applyOne(db, e, row);
+  for (const group of keyedTogether(rest)) {
+    if (group.length === 1) await applyOne(db, ...group[0]!);
+    else await applyKeyed(db, group);
+  }
+}
+
+/** The re-checks that do nothing but re-check who waits on their keys, which several of one kind and time may do as one. */
+const KEYED_ONLY: readonly EventKind[] = ["item-moved", "batch-changed"];
+
+/** `rest` in order, neighbours of one KEYED_ONLY kind and time in one group. */
+function keyedTogether(rest: readonly [Event, InboxRef][]): [Event, InboxRef][][] {
+  const out: [Event, InboxRef][][] = [];
+  for (const x of rest) {
+    const prev = out.at(-1)?.[0]?.[0];
+    if (prev && KEYED_ONLY.includes(prev.kind) && prev.kind === x[0].kind && prev.at === x[0].at) out.at(-1)!.push(x);
+    else out.push([x]);
+  }
+  return out;
+}
+
+/** Applies re-checks of keyedTogether as one, over all their keys: one read finds who waits, one round re-checks them. */
+async function applyKeyed(db: Db, group: readonly [Event, InboxRef][]): Promise<void> {
+  const { reduce } = await import("./reduce.ts");
+  const events = group.map(([e]) => e as RecheckEvent);
+  const all = { ...events[0]!, keys: events.flatMap((e) => e.keys) } as RecheckEvent;
+  try {
+    await underEmitter(all, () => reduce(db, all));
+  } catch (err) {
+    for (const [e, row] of group) await keep(db, e, row, err);
+    return;
+  }
+  // Applied: rows left behind are applied again, which changes nothing.
+  await removeInboxMany(db, group.flatMap(([, row]) => (row.id !== null ? [row.id] : []))).catch(() => undefined);
 }
 
 /**
@@ -186,6 +263,9 @@ async function keep(db: Db, e: Event, row: InboxRef, err: unknown): Promise<void
     console.error(`core: event ${e.kind} could not be kept for a retry: ${failed instanceof Error ? failed.message : String(failed)}`);
   }
 }
+
+/** keep() for an event another module applied (src/item/merge-tell.ts); `row`: its inbox row, when it has one. */
+export const keepFailed = (db: Db, e: Event, row: number | null, err: unknown): Promise<void> => keep(db, e, { id: row, tries: 0 }, err);
 
 /** The events the task step sends again when their run's end was not applied (src/runner/core-steps.ts taskStep). */
 const RESENT: readonly EventKind[] = ["run-ended", "run-lost"];
@@ -250,7 +330,8 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "merge-event": {
       const m = event.event;
       if (m.kind === "merged") return `merge:merged:${m.sha}`;
-      if (m.kind === "merge-started") return `merge:started:${m.head}:${m.call.by === "job" ? `job:${m.call.job.id}:${m.call.job.resumes}` : `batch:${m.call.batch}`}`;
+      // A car whose landing was refused may be landed again: each try is an event of its own.
+      if (m.kind === "merge-started") return `merge:started:${m.head}:${m.call.by === "job" ? `job:${m.call.job.id}:${m.call.job.resumes}` : `batch:${m.call.batch}:${event.at}`}`;
       return null;
     }
     default: return null;

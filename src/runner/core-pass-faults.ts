@@ -1,9 +1,8 @@
-// A repo's pass in the core's merge job that failed (a merge pass, the CI read), or a cached clone whose compaction kept failing
+// A repo's merge pass or CI read that failed, or a cached clone whose compaction kept failing
 // (src/github/compact.ts), kept as a lane_state mark per pass and repo (a compaction's also per host, so each disk's clone has its
-// own) until the same pass succeeds there: health lists each one (src/health-checks.ts). The other repos' passes and the rest of the
-// job go on.
+// own) until the same pass succeeds there: health lists each one (src/health-checks.ts). The other repos' passes go on.
 import type { Db } from "../db/index.ts";
-import { loadLaneState, removeLaneState, saveLaneState, type LaneStateRow } from "../data/jobs/index.ts";
+import { changeMarks, loadLaneState, removeLaneState, saveLaneState, type LaneStateRow } from "../data/jobs/index.ts";
 
 export const PASS_STEPS = { merge: "core_merge_pass", ci: "core_ci_read", compact: "git_compact" } as const;
 export type PassKind = keyof typeof PASS_STEPS;
@@ -41,12 +40,18 @@ export async function loadPassFaults(db: Db, marks?: ReadonlyMap<string, LaneSta
   return out;
 }
 
-/** Stores a pass's failure on a repo; its newest failure replaces the one before. */
-export async function recordPassFault(db: Db, f: PassFault): Promise<void> {
-  await saveLaneState(db, [{ kind: "mark", step: stepOf(f), repo: f.repo, value: JSON.stringify({ at: f.at, error: f.error }) }]);
+/** Stores passes' failures, each on its repo; a repo's newest failure replaces the one before (a compaction's: its host's). */
+export async function recordPassFaults(db: Db, faults: readonly PassFault[]): Promise<void> {
+  await saveLaneState(db, faults.map((f) => ({ kind: "mark", step: stepOf(f), repo: f.repo, value: JSON.stringify({ at: f.at, error: f.error }) })));
 }
 
 /** Clears stored failures. */
 export async function clearPassFaults(db: Db, done: readonly PassKey[]): Promise<void> {
   if (done.length) await removeLaneState(db, done.map((f) => ({ kind: "mark", step: stepOf(f), repo: f.repo })));
+}
+
+/** The outcome of one round of `pass` over every repo: stores `faults` and clears the pass's stored failures of the repos not in `kept`. One round trip. */
+export async function settlePassFaults(db: Db, pass: PassKind, faults: readonly Omit<PassFault, "pass">[], kept: readonly string[]): Promise<void> {
+  const step = PASS_STEPS[pass];
+  await changeMarks(db, { only: { step, keep: kept }, put: faults.map((f) => ({ step, repo: f.repo, value: JSON.stringify({ at: f.at, error: f.error }) })) });
 }

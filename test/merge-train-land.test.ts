@@ -22,7 +22,7 @@ import { CAR_FIX_NOTE, NOT_GRANTED, TIP_MISSING } from "../src/merge/train/ci.ts
 import { startLayers } from "../src/merge/train/failure.ts";
 import { CAR_PUBLISH_TRIES, OUTSIDE_HISTORY_MAX, OUTSIDE_HOLD_MAX_MS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
-import type { BuildInput } from "../src/merge/train/build.ts";
+import { buildCar, type BuildInput } from "../src/merge/train/build.ts";
 import type { Car, CarCi, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { createTask } from "../src/build/tasks.ts";
@@ -1778,4 +1778,53 @@ test("an outside push keeps the cars that still merge and lands them with a merg
     }
     await w.db.close();
   }
+});
+
+test("a car built on the older root that conflicts with the accepted head is rebuilt on that head, once, and an unchanged stack is not checked again", async () => {
+  const w = await world();
+  const who = { name: "t", email: "t@example.com" };
+  const files = async (f: Record<string, string>, ...parents: string[]): Promise<string> => {
+    let rows = "";
+    for (const [name, text] of Object.entries(f)) rows += `100644 blob ${(await w.git.must(["hash-object", "-w", "--stdin"], { input: text })).trim()}\t${name}\n`;
+    return await w.git.mergeCommit((await w.git.must(["mktree"], { input: rows })).trim(), parents, "files", who, "1700000000 +0000");
+  };
+  const m0 = await files({ a: "base\n", b: "base\n" });
+  const head = await files({ a: "pushed\n", b: "base\n" }, m0);
+  const heads = new Map([[1, await files({ a: "base\n", b: "PR 1\n" }, m0)], [2, await files({ a: "PR 2\n", b: "base\n" }, m0)]]);
+  const waiting = await queue(w.db, [...heads].map(([number, h]) => ({ number, head: h })));
+  /** An open car of PR `number` on `base`, a stack whose root is m0. */
+  const car = async (number: number, base: string, below: number | null): Promise<string> => {
+    const { tip } = await buildCar(w.git, { repo: REPO, base, prs: [{ number, head: heads.get(number)! }], who, resolution: async () => null });
+    const [c] = await openBurst(w.db, [{ repo: REPO, base, tip, below, root: m0, members: [{ number, head: heads.get(number)!, resolved: false }], state: "open" }], T0, "test");
+    await updateCars(w.db, REPO, [{ id: c!.id, at: T0, set: { pr: { number: 900 + number, url: `https://github.com/home-org/app/pull/${900 + number}` }, fork: "home-org/app", prAt: T0 } }]);
+    return tip;
+  };
+  const c1 = await car(1, m0, null);
+  await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
+  await w.pushMain(head);
+  let checks = 0;
+  const exec: Exec = async (cmd, args, opts) => {
+    if (args.includes("merge-tree") && args.includes(head)) checks++;
+    return w.exec(cmd, args, opts);
+  };
+  const pass = async (queued: Waiting[]) => {
+    checks = 0;
+    await trainPass(w.db, REPO, queued, { log: () => {}, failure: { rebuild: { build: buildCar, who } } }, {
+      exec, querier: querier(heads) as never, now: () => new Date(Date.parse(T0) + 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain(),
+      ci: { ...fakeCi().ci, upToDate: async () => false, read: async () => ({ state: "pending", runs: [], first: null, at: T0, ended: false }) },
+    });
+    return await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason", "base_sha"]).orderBy("id").execute();
+  };
+  const accepted = await pass(waiting.slice(0, 1));
+  assert.deepEqual(accepted.map((r) => r.state), ["open"], "the car merges onto the new head and stays");
+  assert.equal((await loadTrain(w.db, REPO)).main?.sha, head);
+  await pass(waiting.slice(0, 1));
+  assert.equal(checks, 0, "the same head and top tip are not checked again");
+
+  await car(2, c1, accepted[0]!.id);
+  const rebuilt = await pass(waiting);
+  assert.deepEqual(rebuilt.slice(0, 2).map((r) => [r.state, r.rebuild_reason]), [["superseded", "outside"], ["superseded", "outside"]]);
+  assert.deepEqual((await loadTrain(w.db, REPO)).cars.map((c) => [c.base, c.members.map((m) => m.number)]), [[head, [1]]], "rebuilt on the accepted head, without the PR that conflicts with it");
+  assert.deepEqual(await pass(waiting), rebuilt, "a train on the head is not rebuilt again");
+  await w.db.close();
 });

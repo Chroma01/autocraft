@@ -3,6 +3,7 @@
 // re-runs the items paused on it (wait `paused`). The item core is loaded on first use: it reads these modules itself.
 import type { Db } from "../../db/index.ts";
 import type { RecheckEvent } from "../../item/contract.ts";
+import { wakeWaitingLanes } from "../merge/lanes.ts";
 
 async function send(db: Db, events: RecheckEvent[]): Promise<void> {
   if (!events.length) return;
@@ -12,6 +13,15 @@ async function send(db: Db, events: RecheckEvent[]): Promise<void> {
   } catch (e) {
     // The sweep re-runs every waiting item: a lost re-check is a delay.
     console.error(`core: control re-check not sent: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/** Wakes the merge lanes that wait for a switch or breaker of `repos`; a failure is a delay, like send()'s: the change is stored. */
+async function wakeLanes(db: Db, repos: string[], at: string): Promise<void> {
+  try {
+    await wakeWaitingLanes(db, repos, at);
+  } catch (e) {
+    console.error(`core: merge lanes of ${repos.join(", ")} not woken; they wait for their poll: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
@@ -25,6 +35,7 @@ export async function switchesChanged(db: Db, repos: (string | null)[]): Promise
     kind: "switch-changed", repo, at,
     keys: [{ kind: "paused", ref: `switch:${repo ?? "*"}` }, ...(repo !== null ? [{ kind: "ci" as const, ref: `queue:${repo}` as const }] : [])],
   })));
+  await wakeLanes(db, repos.filter((r) => r !== null), at);
 }
 
 /** Breakers (stage_trips keys: `<stage>` or `<stage>:<repo>`) that tripped or were resumed. */
@@ -35,6 +46,7 @@ export async function breakersChanged(db: Db, keys: string[]): Promise<void> {
     // A repo's merge breaker (`merge:<repo>`) also stops the merges already queued: their rows wait `ci` on the repo's queue.
     keys: [{ kind: "paused", ref: `breaker:${key}` }, ...(key.startsWith("merge:") ? [{ kind: "ci" as const, ref: `queue:${key.slice("merge:".length)}` as const }] : [])],
   })));
+  await wakeLanes(db, keys.flatMap((k) => (k.startsWith("merge:") ? [k.slice("merge:".length)] : [])), at);
 }
 
 /** The source size limit (`source_max_mib`) of these repos changed: the items held by a source over it are re-checked. */

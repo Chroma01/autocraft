@@ -83,14 +83,21 @@ export async function resolutionAt(db: Db, item: Key, head: string): Promise<Res
   return (await loadLanding(db, [{ ...item, head }])).get(refOf(item.repo, item.number))?.resolution ?? null;
 }
 
-/** The branches AutoCraft pushed an item's conflict resolutions and car fixes to, each with its repository (owner/name), once each. 2 statements. */
-export async function resolutionBranches(db: Db, item: Key): Promise<{ remote: string; branch: string }[]> {
+/**
+ * The branches AutoCraft pushed each item's conflict resolutions and car fixes to, each with its repository (owner/name), once each, by
+ * `<repo>#<n>`; an item with none is absent. 2 statements.
+ */
+export async function resolutionBranchesOf(db: Db, items: readonly Key[]): Promise<Map<string, { remote: string; branch: string }[]>> {
   const q = queryDb(db);
-  const [resolved, fixed] = await Promise.all((["resolutions", "car_fixes"] as const).map((table) => q.all(q.k.selectFrom(table).select(["remote", "branch"]).distinct()
-    .where("repo", "=", item.repo).where("number", "=", item.number).where("remote", "is not", null).where("branch", "is not", null), { label: "landing.branches" })));
-  const out = new Map<string, { remote: string; branch: string }>();
-  for (const r of [...resolved!, ...fixed!]) out.set(`${r.remote} ${r.branch}`, { remote: r.remote!, branch: r.branch! });
-  return [...out.values()];
+  const pairs = items.map((i): [string, number] => [i.repo, i.number]);
+  const [resolved, fixed] = await Promise.all((["resolutions", "car_fixes"] as const).map((table) => q.all(q.k.selectFrom(table).select(["repo", "number", "remote", "branch"]).distinct()
+    .where(kx.refIn(db, table, pairs)).where("remote", "is not", null).where("branch", "is not", null), { label: "landing.branches" })));
+  const out = new Map<string, Map<string, { remote: string; branch: string }>>();
+  for (const r of [...resolved!, ...fixed!]) {
+    const ref = refOf(r.repo, Number(r.number));
+    (out.get(ref) ?? out.set(ref, new Map()).get(ref)!).set(`${r.remote} ${r.branch}`, { remote: r.remote!, branch: r.branch! });
+  }
+  return new Map([...out].map(([ref, m]) => [ref, [...m.values()]]));
 }
 
 /**
@@ -148,10 +155,19 @@ export async function retireCarFixes(db: Db, ids: readonly number[], at: string)
   await db.write(() => q.run(q.k.updateTable("main.car_fixes").set({ retired_at: at }).where(kx.inList(db, "id", [...ids], "bigint")).where("retired_at", "is", null)));
 }
 
-/** Drops the PR's car fixes once it merged or closed. 1 statement. */
+/** Drops the PR's car fixes once it merged or closed. 1 statement, deferred in a pipelined write. */
 export async function pruneCarFixes(db: Db, item: Key): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.deleteFrom("main.car_fixes").where("repo", "=", item.repo).where("number", "=", item.number)));
+  const drop = q.k.deleteFrom("main.car_fixes").where("repo", "=", item.repo).where("number", "=", item.number);
+  if (q.defers()) return await q.defer(drop);
+  await db.write(() => q.run(drop));
+}
+
+/** Each PR's car fixes, newest first, by `<repo>#<n>`; a PR with none is absent. 1 statement. */
+export async function carFixesOfItems(db: Db, items: readonly Key[]): Promise<Map<string, CarFix[]>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where(kx.refIn(db, "car_fixes", items.map((i): [string, number] => [i.repo, i.number]))).orderBy("id", "desc"), { label: "landing.car-fixes-items" });
+  return new Map([...Map.groupBy(rows, (r) => refOf(r.repo, Number(r.number)))].map(([ref, rs]) => [ref, rs.map(carFixOf)]));
 }
 
 /**

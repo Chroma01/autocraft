@@ -1,6 +1,8 @@
 // Item priority and reach (M08 triage-a).
+import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { namedKeys, resolveKeys, type KeySource } from "../keys.ts";
 import { loadCommentStats } from "../mirror/comments.ts";
@@ -30,18 +32,23 @@ export async function loadPriorities(db: Db, keys: KeySource): Promise<Map<RefKe
   return out;
 }
 
-/** Batched upsert, one statement per 500 rows; joins the caller's transaction. A row that exists keeps its reach score. Returns the refs saved. */
-export async function savePriorities(db: Db, rows: PriorityRow[]): Promise<Set<RefKey>> {
+/**
+ * Batched upsert, one statement per 500 rows, in one row write (values computed here): one round trip on Postgres. Joins the caller's
+ * transaction. A row that exists keeps its reach score. Returns the refs saved.
+ */
+export async function savePriorities(db: Db, rows: readonly PriorityRow[]): Promise<Set<RefKey>> {
+  const stmts = priorityWrites(db, rows);
+  if (stmts.length) await retryRows(db, () => queryDb(db).batch(stmts, { rows: true }));
+  return new Set(rows.map((r) => refKey(r.repo, r.number)));
+}
+
+/** savePriorities' statements, for a write that sends them with its own; of two rows of one item the last counts. */
+export function priorityWrites(db: Db, rows: readonly PriorityRow[]): Compilable<unknown>[] {
   const last = new Map(rows.map((r) => [refKey(r.repo, r.number), r]));
-  if (!last.size) return new Set();
-  const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches([...last.values()]))
-      await q.run(q.k.insertInto("main.item_priority").values(part.map((r) => ({
+  const k = queryDb(db).k;
+  return kx.batches([...last.values()]).map((part) => k.insertInto("main.item_priority").values(part.map((r) => ({
         repo: r.repo, number: r.number, text_hash: r.textHash, impact: r.impact, jev_impact: r.jevImpact, jev_p: r.jevP, haiku_impact: r.haikuImpact, score: r.score, model: r.model, reason: r.reason, at: r.at,
       }))).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["text_hash", "impact", "jev_impact", "jev_p", "haiku_impact", "model", "reason", "at"]))));
-  });
-  return new Set(last.keys());
 }
 
 /**
