@@ -31,6 +31,17 @@ const limited = (e: unknown): { limited?: true } => ((e instanceof AppError && e
 
 export type PermissionDeps = { mint?: (owner: string) => Promise<string>; apiBase?: string; now?: () => number };
 
+/**
+ * Reads a login's level on one repo through its newest live dashboard session and saves it (src/dash/server/sessions.ts readThroughSession);
+ * set by the dashboard server, which holds the session keys. It does not throw.
+ */
+export type SessionRead = (db: Db, login: string, repo: string) => Promise<void>;
+let sessionRead: SessionRead | null = null;
+/** Sets the session read of this process (null: none); only the one that is set is cleared by `clear`. */
+export function setSessionRead(read: SessionRead | null, clear?: SessionRead): void {
+  if (read !== null || clear === sessionRead) sessionRead = read;
+}
+
 const cache = new Map<string, { at: number; value: AppPermission }>();
 const inflight = new Map<string, Promise<AppPermission>>();
 /** The last refreshLeaseLevels of each login, by lower-cased login. */
@@ -164,7 +175,8 @@ export function writeAccess(db: Db, login: string, permission?: PermissionFn): {
 
 /**
  * Reads again, through the GitHub App, a login's levels on the tracked repos that are due: a write older than REFRESH_AFTER, anything
- * else older than half of HOLD_MAX, or never read. It keeps the rights of someone with a credential and no dashboard session.
+ * else older than half of HOLD_MAX, or never read. It keeps the rights of someone with a credential and no dashboard session; for a repo
+ * the App cannot read, it asks the login's live dashboard session, when it has one (setSessionRead).
  */
 export async function refreshLevels(db: Db, login: string, permission: PermissionFn = (d, l, r) => appPermission(d, l, r)): Promise<void> {
   const repos = [...(await loadTrackedRepos(db)).keys()];
@@ -174,7 +186,11 @@ export async function refreshLevels(db: Db, login: string, permission: Permissio
     const s = known.get(repo)?.source;
     return !s || now - Date.parse(s.checkedAt) >= (s.level === "write" ? REFRESH_AFTER : HOLD_MAX / 2);
   });
-  await Promise.all(due.map((repo) => permission(db, login, repo)));
+  // Where the App cannot read a repo (not registered or installed for its owner, or GitHub answers 404), the login's live dashboard
+  // session can: it reads the level and saves it, so a credential of someone who writes there does not lapse with the last visit.
+  await Promise.all(due.map(async (repo) => {
+    if ((await permission(db, login, repo)).kind === "unavailable") await sessionRead?.(db, login, repo);
+  }));
 }
 
 /**

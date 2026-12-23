@@ -165,6 +165,21 @@ export async function userForLogin(db: Db, box: TokenBox, provider: Provider, lo
   };
 }
 
+/**
+ * Reads the login's level on `repo` through its newest live dashboard session, which saves it (the permission rows its credentials count
+ * on, src/remote/permission.ts refreshLevels); nothing without a live session. A failed read saves nothing and is logged, never thrown.
+ */
+export async function readThroughSession(db: Db, box: TokenBox, provider: Provider, login: string, repo: string): Promise<void> {
+  try {
+    const role = (await access.loadAccess(db, [login])).get(login.toLowerCase())?.role;
+    if (!role || role === "viewer") return;
+    const s = (await access.loadLiveSessionsOf(db, login)).find((x) => Date.now() < sessionEndsAt(x.created_at, role));
+    if (s) await makeUser(db, box, provider, { rowid: s.rowid, idHash: s.id_hash, login: s.login, role, csrf: s.csrf, tokenEnc: s.token_enc }, true, false).canWrite(repo);
+  } catch (e) {
+    console.error(`permission read through the session of ${login} on ${repo}: ${(e as Error).message}`);
+  }
+}
+
 /** Reads a login's cached permissions at the first call, unless given; a failed read is tried again. */
 function permissionsOnce(db: Db, login: string, given?: CachedPermissions): () => Promise<CachedPermissions> {
   let read: Promise<CachedPermissions> | undefined = given && Promise.resolve(given);

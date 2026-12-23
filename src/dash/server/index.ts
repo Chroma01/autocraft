@@ -42,8 +42,8 @@ import { saveUserTokens } from "./user-tokens.ts";
 import { writesSomewhere } from "../../data/access/index.ts";
 import { grantHolds, signInAccess } from "./write-access.ts";
 import { FakeProvider, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
-import { appPermission, unreadWhy } from "../../remote/permission.ts";
-import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
+import { appPermission, setSessionRead, unreadWhy } from "../../remote/permission.ts";
+import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, readThroughSession, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
@@ -283,6 +283,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // The org setup link signs in with the OAuth App even when dashboard sign-in uses the GitHub App.
   const setupProvider = config.secrets.oauth ? opts.provider ?? (config.devAuth ? provider : oauthProviderFor(config)) : null;
   const box = new TokenBox(config.secrets.sessionKey);
+  // A credential's levels the GitHub App cannot read are read through the login's live session (src/remote/permission.ts refreshLevels).
+  const sessionRead = (d: Db, login: string, repo: string): Promise<void> => readThroughSession(d, box, provider, login, repo);
+  setSessionRead(sessionRead);
   // The GitHub App's keys live in the database, imported once from the secrets file; `config.secrets.app` reads them.
   const dbAppKeys = await new AppKeys(db, box, config.secretsFile).load();
   if (!config.secrets.oauth && !dbAppKeys.current()) throw new ConfigError(t("GitHub App keys are required for sign-in. Restore the app's keys and session_key."));
@@ -1334,7 +1337,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   }
 
   // Shutting down answers the held claims at once, each with its own short retry, and holds no new ones.
-  return { handle, routes: opts.routes, provider, live, close: () => { clearInterval(maintenance); claimWaits.close(); live.close(); } };
+  return { handle, routes: opts.routes, provider, live, close: () => { clearInterval(maintenance); claimWaits.close(); live.close(); setSessionRead(null, sessionRead); } };
 }
 
 /** What a read request has read along with its session; what is missing was not read ahead, or failed. */
