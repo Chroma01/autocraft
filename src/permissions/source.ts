@@ -12,6 +12,6 @@ export type LevelAnswer = { kind: "level"; level: Level } | { kind: "unknown"; w
 export interface LevelSource {
   /** What is known of many pairs, by `permKey` (src/data/access), in one read that never asks the backend; with what an operator lowered. */
   cached(db: Db, pairs: readonly { login: string; repo: string }[]): Promise<Map<string, RepoLevel>>;
-  /** One pair's level as the backend has it now, without what an operator lowered; the answer refreshes the cache. */
-  live(db: Db, login: string, repo: string): Promise<LevelAnswer>;
+  /** Each pair's level as the backend has it now, by `permKey`, without what an operator lowered; the answers refresh the cache in one write. */
+  live(db: Db, pairs: readonly { login: string; repo: string }[]): Promise<Map<string, LevelAnswer>>;
 }

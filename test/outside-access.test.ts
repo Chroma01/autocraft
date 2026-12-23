@@ -91,7 +91,7 @@ test("a writer's thread stays open until a writer or AutoCraft resolves it, an a
 
 test("an access check GitHub's rate limit held back holds the reading, and one unknown for another reason does not", () => withDb(async (db) => {
   const read = (limited: boolean) => readOutside(db, querier({ reviewThreads: { nodes: [thread("mira", person("mira"))] } }), item, HEAD, at(60), isRateLimited,
-    async () => ({ kind: "unknown", why: "HTTP 403", ...(limited && { limited: true as const }) }));
+    async (_db, logins) => new Map(logins.map((l) => [l, { kind: "unknown", why: "HTTP 403", ...(limited && { limited: true as const }) }])));
   await assert.rejects(read(true), isRateLimited);
   assert.equal((await loadOutsideReads(db, [item])).get("app#7"), undefined, "nothing is stored and no failure is counted");
   assert.deepEqual(await read(false), { ok: true, open: [] });
@@ -100,13 +100,14 @@ test("an access check GitHub's rate limit held back holds the reading, and one u
 test("a permission check that fails counts its author out and stops nothing; each login is checked once", () => withDb(async (db) => {
   const asked: string[] = [];
   const pr: LivePr = { reviewThreads: { nodes: [thread("a", person("Mira"), [person("mira")]), thread("b", person("lee")), thread("c", person("zoe"))] } };
-  const access = await outsideAccess(db, item.repo, pr, () => false, async (_db, login) => {
-    asked.push(login);
-    if (login === "lee") throw new Error("GitHub did not answer");
-    return login === "zoe" ? { kind: "unknown", why: "rate limit" } : { kind: "yes" };
+  const access = await outsideAccess(db, item.repo, pr, () => false, async (_db, logins) => {
+    asked.push(...logins);
+    return new Map(logins.map((l) => [l, l === "mira" ? { kind: "yes" } : { kind: "unknown", why: "GitHub did not answer" }]));
   });
   assert.deepEqual(asked.sort(), ["lee", "mira", "zoe"]);
   assert.deepEqual(["Mira", "lee", "zoe"].map((l) => access(person(l))?.access ?? null), ["write", null, null]);
+  const none = await outsideAccess(db, item.repo, pr, () => false, async () => { throw new Error("the database is gone"); });
+  assert.equal(none(person("Mira")), null);
 }));
 
 test("a fix-up's discussion keeps only writers' words of the reviews and threads", () => withDb(async (db) => {

@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { mock, test } from "node:test";
-import { freshConfig, loadTrackedRepos, setting, settingsReading, withSettingsSnapshot, writeSetting } from "../src/data/control/index.ts";
+import { confirmHeld, freshConfig, heldMarksQuery, loadLiveConfig, loadTrackedRepos, setting, settingsReading, withSettingsSnapshot, writeSetting } from "../src/data/control/index.ts";
+import { CONFIRMED_MS } from "../src/data/control/held.ts";
 import { scopeRepos } from "../src/runner/scope.ts";
 import { testRedirect } from "../src/db/role.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -70,6 +71,50 @@ test("a held settings reading gives way to every change: another process's, the 
     assert.deepEqual([...await scopeRepos(a)].sort(), ["app", "lib"]);
     await b.run(b.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "lib"));
     await soon(async () => !(await scopeRepos(a)).has("lib"), "a repo switched off elsewhere leaves the scope at once");
+  } finally {
+    mock.timers.reset();
+    await b.close();
+    await a.close();
+  }
+});
+
+test("a pulse's marks let a job read the switches from memory, and end the reading when a notification was lost", async () => {
+  const file = join(tmpdir("settings-marks"), "t.db");
+  const a = await connectDb(file);
+  if (a.dialect !== "postgres") return await a.close();
+  const b = await connectDb(await testRedirect()!(file));
+  // A listening connection that died without a word: it says it listens, and nothing arrives.
+  a.listen = () => ({ listening: () => true, off: () => {} });
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const pulse = async () => { const at = Date.now(); confirmHeld(a, (await a.get(heldMarksQuery(a)))!, at); };
+  const on = async () => (await freshConfig(a, ["pipeline_enabled"])).pipelineEnabled;
+  try {
+    await writeSetting(b, "pipeline_enabled", "1");
+    await pulse();
+    await settingsReading(a);
+    // Fifty seconds of pulses: past the safety re-read, no statement.
+    for (let i = 0; i < 25; i++) { mock.timers.tick(2000); await pulse(); }
+    const { value, stats } = await a.meter(async () => [await on(), (await loadLiveConfig(a)).pipelineEnabled]);
+    assert.deepEqual([value, stats.statements], [[true, true], 0]);
+
+    await writeSetting(b, "pipeline_enabled", "0");
+    await pulse();
+    assert.equal(await on(), false, "the next pulse ends the reading");
+
+    await writeSetting(b, "pipeline_enabled", "1");
+    mock.timers.tick(CONFIRMED_MS);
+    assert.equal(await on(), true, "without a pulse the switch comes from the table");
+
+    // The process's own write of a known key is read back without another read of the table.
+    await pulse();
+    await settingsReading(a);
+    const own = await a.meter(async () => { await writeSetting(a, "core_due_at", "x"); return await setting(a, "core_due_at"); });
+    assert.deepEqual([own.value, own.stats.statements], ["x", 1]);
+
+    await a.write(async () => {
+      await writeSetting(a, "core_due_at", "y");
+      await withSettingsSnapshot(a, async () => assert.equal(await setting(a, "core_due_at"), "y"), undefined, { watchWrites: true });
+    });
   } finally {
     mock.timers.reset();
     await b.close();
