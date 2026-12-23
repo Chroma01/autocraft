@@ -355,8 +355,9 @@ describe("next() on a pull request", () => {
     const cannot = { rule: "build-scope" as const, detail: "no build environment may take build task 5" };
     const it = applyIntent(approved(), ended, { facts: pr({ row: approved() }), task: task("ci-fix", { state: "running", headAtStart: pr().github.head }), end: { end: "outcome", outcome: "failed", why: cannot.detail, cannot }, startAccepted: true });
     const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...it.asks[0] } as unknown as Question;
-    assert.equal(causeHolds(q, pr({ row: approved() })), true, "it holds while automatic work is off");
-    assert.equal(causeHolds(q, pr({ row: approved(), repoOn: true })), false);
+    assert.equal(causeHolds(q, pr({ row: row({ goal: "merge", started: null, approved: null }) })), true, "it holds while automatic work is off and nobody started the item");
+    assert.equal(causeHolds(q, pr({ row: row({ goal: "merge", started: null, approved: null }), repoOn: true })), false);
+    assert.equal(causeHolds(q, pr({ row: approved() })), false, "a person starting the item ends it, also when that came before the question was asked");
   });
 
   test("a stale-lock question records the default head its lint ran on, not the one at the run's end", () => {
