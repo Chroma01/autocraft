@@ -5,7 +5,7 @@
 // model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
-import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
@@ -17,8 +17,8 @@ import { outsideAccess, writersDiscussion, writersOf } from "./review/outside-ac
 import { DISCUSSION_QUERY, discussionPeople, fitDiscussion, ISSUE_DISCUSSION_QUERY, liveEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
 import { IssueTextUnreadError, issueTextUnreadEnd, pinnedIssue } from "./pinned-issue.ts";
 import {
-  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
+  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
+  runsOf, savePassRecord, sessionItems, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage, type SessionItem,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
@@ -64,7 +64,7 @@ import { listOf, taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
 import { inPrDiff, inReadDiff, notInPr, partsNaming } from "./pr-scope.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
 import { ghNameOf, ownerOf, slugOf } from "../owners.ts";
-import { endItemSessions, withdrawIfStopped } from "./stop.ts";
+import { endSessionsWork, withdrawIfStopped } from "./stop.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
@@ -274,32 +274,32 @@ export async function endSession(db: Db, session: ItemSession, at: string, works
 const STOPPED_STATES: readonly string[] = ["parked", "merged", "closed"];
 
 /**
- * The session sweep, beside the item sweep: ends the live sessions that nothing will use again, with their workspaces, so the
- * live set stays as large as the work. Of an item that stopped (parked, merged, closed) or has no row; a read-only session no
- * live task runs in (its job ended before its run's own end); a pushing session past SESSION_TURNS_MAX or SESSION_AGE_MS, which
- * the item's next task would end anyway. A session a live task runs in, or of an item with a running task, stays. Returns how
- * many it ended.
+ * The session sweep, beside the item sweep: ends the live sessions that nothing will use again (dueSessions), with their
+ * workspaces, so the live set stays as large as the work. One read, then one write for all that are due, which checks each again
+ * on current rows; a write that fails is done again item by item, so one bad item leaves only its own sessions for the next sweep.
+ * Returns how many it ended.
  */
 export async function sweepSessions(db: Db, now: string): Promise<number> {
-  const live = await liveSessions(db);
-  if (!live.length) return 0;
-  const items = [...new Map(live.map((s) => [`${s.item.repo}#${s.item.number}`, s.item])).values()];
-  const [rows, tasks] = await db.together(() => Promise.all([loadItemRows(db, items), liveTasksMany(db, items)]));
-  const due = new Map<string, { item: ItemKey; why: string }>();
-  for (const s of live) {
-    const key = `${s.item.repo}#${s.item.number}`;
-    const row = rows.get(key);
-    const t = tasks.get(key) ?? [];
-    if (t.some((x) => x.sessionId === s.id) || !sweepable(s, t, row?.state, now)) continue;
-    const why = !row || STOPPED_STATES.includes(row.state) ? `${key} is ${row?.state ?? "not tracked"}`
-      : s.form === "read-only" ? "its task ended" : "the session is past its turn or age limit";
-    if (!due.has(key)) due.set(key, { item: s.item, why });
+  const [live, items] = await db.together(() => Promise.all([liveSessions(db), sessionItems(db)]));
+  const reasons = dueSessions(live, items, now);
+  const due = live.filter((s) => reasons.has(s.id));
+  if (!due.length) return 0;
+  const end = (sessions: readonly ItemSession[]): Promise<number> => db.write(() => endSessionsWork(db, sessions, now, async () => {
+    const current = await sessionItems(db, sessions.map((s) => s.id));
+    return (x) => dueSessions(x, current, now);
+  }), { pipeline: true });
+  const byItem = Map.groupBy(due, (s) => refKey(s.item.repo, s.item.number));
+  if (byItem.size > 1) {
+    try {
+      return await end(due);
+    } catch (e) {
+      console.error(`item sessions of ${byItem.size} items not ended together; each item is tried alone: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   let n = 0;
-  for (const { item, why } of due.values()) {
-    // One item at a time in its own transaction; a failure leaves the rest for the next sweep.
-    n += await db.write(async () => await endItemSessions(db, item, now, why, { only: (s, t) => sweepable(s, t, rows.get(`${item.repo}#${item.number}`)?.state, now) })).catch((e: unknown) => {
-      console.error(`item sessions of ${item.repo}#${item.number} not ended: ${e instanceof Error ? e.message : String(e)}`);
+  for (const [key, sessions] of byItem) {
+    n += await end(sessions).catch((e: unknown) => {
+      console.error(`item sessions of ${key} not ended: ${e instanceof Error ? e.message : String(e)}`);
       return 0;
     });
   }
@@ -307,13 +307,25 @@ export async function sweepSessions(db: Db, now: string): Promise<number> {
 }
 
 /**
- * Whether the sweep ends `s`, of an item in `state` with live tasks `t` (endItemSessions already skips a session a live task
- * runs in): a running task of an open item may be between making its session and binding it, so that item's sessions stay.
+ * Which of `live` the sweep ends, with the reason their calls are withdrawn for (one per item, its first session's): those of an
+ * item that stopped (parked, merged, closed) or has no row; a read-only session (its job ended before its run's own end); a
+ * pushing session past SESSION_TURNS_MAX or SESSION_AGE_MS, which the item's next task would end anyway. A session a live task
+ * runs in stays, and so do all of an open item with a running task, which may be between making its session and binding it. Pure.
  */
-function sweepable(s: ItemSession, t: readonly Task[], state: string | undefined, now: string): boolean {
-  if (state === undefined || STOPPED_STATES.includes(state)) return true;
-  if (t.some((x) => x.state === "running")) return false;
-  return s.form === "read-only" || s.turns > SESSION_TURNS_MAX || ageMs(s, now) > SESSION_AGE_MS;
+function dueSessions(live: readonly ItemSession[], items: ReadonlyMap<string, SessionItem>, now: string): Map<number, string> {
+  const whys = new Map<string, string>();
+  const out = new Map<number, string>();
+  for (const s of live) {
+    const key = refKey(s.item.repo, s.item.number);
+    const { state, tasks } = items.get(key) ?? { state: null, tasks: [] };
+    const stopped = state === null || STOPPED_STATES.includes(state);
+    if (tasks.some((t) => t.sessionId === s.id) || (!stopped && tasks.some((t) => t.state === "running"))) continue;
+    if (!stopped && s.form !== "read-only" && s.turns <= SESSION_TURNS_MAX && ageMs(s, now) <= SESSION_AGE_MS) continue;
+    const why = whys.get(key) ?? (stopped ? `${key} is ${state ?? "not tracked"}` : s.form === "read-only" ? "its task ended" : "the session is past its turn or age limit");
+    whys.set(key, why);
+    out.set(s.id, `withdrawn: ${why}`);
+  }
+  return out;
 }
 
 // ---- inputs -----------------------------------------------------------------------------------------------------------

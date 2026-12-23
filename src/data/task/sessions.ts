@@ -8,7 +8,7 @@ import { takeRepliesQuery } from "../runners/calls-read.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult, TurnState } from "../../task/contract.ts";
+import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, Task, TaskKind, TaskResult, TaskState, TurnState } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
@@ -72,6 +72,50 @@ export async function endSessionRow(db: Db, id: number, at: string): Promise<{ w
   const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
     .where("id", "=", id).where("state", "=", "live").returning(["id", "workspace_id"]))));
   return r ? { workspaceId: str(r.workspace_id) } : null;
+}
+
+/**
+ * Of sessions `ids`, those still live, oldest first; inside a write on Postgres their rows are locked for it, so a workspace
+ * request that moves one (updateSession) has either committed and shows here, or waits and then finds the session ended. 1 statement.
+ */
+export async function lockLiveSessions(db: Db, ids: readonly number[]): Promise<ItemSession[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("main.item_sessions").select(kx.cols("item_sessions")).where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "live").orderBy("id");
+  return sessionRowsOf(await q.all(db.dialect === "postgres" ? sel.forUpdate() : sel));
+}
+
+/** endSessionRow for sessions `ids`: the ids that ended, each once. 1 statement. */
+export async function endSessionRows(db: Db, ids: readonly number[], at: string): Promise<Set<number>> {
+  if (!ids.length) return new Set();
+  const q = queryDb(db);
+  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
+    .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "live").returning("id"))));
+  return new Set(rows.map((r) => Number(r.id)));
+}
+
+/** The ids of the workspaces sessions `ids` name now, for a statement that reads those workspaces' rows. */
+export const sessionWorkspaceIds = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.item_sessions")
+  .select((eb) => eb.cast<number>("workspace_id", "bigint").as("id")).where(kx.inList(db, "id", ids, "bigint")).where("workspace_id", "is not", null);
+
+/** What decides whether an item's live sessions may end: its state (null: it has no row) and its live tasks. */
+export type SessionItem = { state: string | null; tasks: Pick<Task, "sessionId" | "state">[] };
+
+/** The items of the live sessions, or of those among `ids`, by `repo#number`. 1 statement. */
+export async function sessionItems(db: Db, ids?: readonly number[]): Promise<Map<string, SessionItem>> {
+  const q = queryDb(db);
+  const items = q.k.selectFrom("main.item_sessions").select(["repo", "number"]).distinct().where("state", "=", "live").$if(ids !== undefined, (b) => b.where(kx.inList(db, "id", ids!, "bigint")));
+  const rows = await q.all(q.k.selectFrom(items.as("i"))
+    .leftJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "i.repo").onRef("st.number", "=", "i.number"))
+    .leftJoin("main.tasks as t", (j) => j.onRef("t.repo", "=", "i.repo").onRef("t.number", "=", "i.number").on("t.state", "in", ["queued", "running"]))
+    .select(["i.repo", "i.number", "st.state as item_state", "t.id as task_id", "t.session_id", "t.state as task_state"]));
+  const out = new Map<string, SessionItem>();
+  for (const r of rows) {
+    const key = `${r.repo}#${r.number}`;
+    const it = out.get(key) ?? out.set(key, { state: r.item_state, tasks: [] }).get(key)!;
+    if (r.task_id !== null) it.tasks.push({ sessionId: r.session_id === null ? null : Number(r.session_id), state: r.task_state as TaskState });
+  }
+  return out;
 }
 
 /** The item's sessions, oldest first. 1 statement. */

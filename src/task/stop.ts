@@ -8,10 +8,10 @@
 import type { Db } from "../db/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 import type { ItemSession, Task, TaskRun } from "./contract.ts";
-import { endSessionRow, liveTasks, loadTask, runsOf, sessionsOf } from "../data/task/index.ts";
-import { loadCalls, withdrawWorkCalls } from "../data/runners/index.ts";
-import { cancelTasks, liveBoundCalls, loadOpenTasks, loadWorkspaces } from "../data/build/index.ts";
-import { endWorkspace } from "../build/workspaces.ts";
+import { endSessionRows, liveTasks, loadTask, lockLiveSessions, runsOf, sessionsOf, sessionWorkspaceIds } from "../data/task/index.ts";
+import { loadCalls, withdrawCalls, withdrawWorkCalls } from "../data/runners/index.ts";
+import { cancelTasks, endWorkspaces, liveBoundCalls, loadOpenTasks, loadWorkspaces, openCallsOfWorkspaces } from "../data/build/index.ts";
+import { workspaceFreed } from "../build/core-events.ts";
 import { LICENCES_STEP, LINT_STEP } from "./build-check.ts";
 import { PUSH_CHECK_ID } from "./push-check.ts";
 import { RESOLUTION_REVIEW_ID } from "./review/resolution.ts";
@@ -40,20 +40,42 @@ export async function cancelGateBuildTasks(db: Db, task: Pick<Task, "item" | "he
   return (await cancelTasks(db, { ids }, BY, () => "Cancelled: the AutoCraft task it checked ended.")).filter((o) => o.result === "cancelled").length;
 }
 
+/** Says which of the live sessions it is given end, by id, each with the reason its calls are withdrawn for; called on current rows, inside the write. */
+export type EndCheck = (live: readonly ItemSession[]) => ReadonlyMap<number, string>;
+
 /**
- * Ends a live session and its workspace, withdrawing the calls bound to the workspace first. `s` may be stale: a workspace
- * request (src/task/workspace.ts make) that committed after it was read moved the session to a new workspace, which the
- * ended row names; that one ends too, with its bound calls, so no live workspace stays on an ended session.
+ * Ends live sessions and their workspaces in the caller's write, withdrawing the calls bound to the workspaces first; in a pipelined
+ * write (WriteOptions.pipeline) the cost does not grow with the sessions. `read` may be stale: the sessions are locked and read
+ * again, and `check` gives those that end. It starts what it reads itself at once, so its reads go out behind the lock. A
+ * workspace request (src/task/workspace.ts make) that committed after the caller's read moved the session to a new workspace; that
+ * one ends too, with its bound calls, so no live workspace stays on an ended session. Returns how many ended.
  */
+export async function endSessionsWork(db: Db, read: readonly ItemSession[], at: string, check: () => Promise<EndCheck>): Promise<number> {
+  if (!read.length) return 0;
+  const ids = read.map((s) => s.id);
+  const [live, ends, calls] = await Promise.all([
+    lockLiveSessions(db, ids),
+    check(),
+    openCallsOfWorkspaces(db, { ids: read.flatMap((s) => (s.workspaceId === null ? [] : [Number(s.workspaceId)])), idsFrom: sessionWorkspaceIds(db, ids) }),
+  ]);
+  const reasons = ends(live);
+  const reasonOf = new Map<number, string>();
+  for (const s of [...read, ...live]) {
+    const reason = reasons.get(s.id);
+    if (reason !== undefined && s.workspaceId !== null) reasonOf.set(Number(s.workspaceId), reason);
+  }
+  const bound = calls.flatMap((c) => { const reason = reasonOf.get(c.workspaceId); return reason === undefined ? [] : [{ id: c.id, reason }]; });
+  const [, ended] = await Promise.all([
+    withdrawCalls(db, bound),
+    endSessionRows(db, [...reasons.keys()], at),
+    endWorkspaces(db, [...reasonOf.keys()], new Date(at).toISOString()).then(async (w) => { if (w.freed) await workspaceFreed(db); }),
+  ]);
+  return ended.size;
+}
+
+/** endSessionsWork for one session, with `reason` for its calls. False when it was no longer live. */
 export async function endSessionWork(db: Db, s: ItemSession, at: string, reason: string): Promise<boolean> {
-  const ws = s.workspaceId === null ? [] : [Number(s.workspaceId)];
-  await withdrawWorkCalls(db, { ids: await boundCalls(db, ws), reason });
-  const ended = await endSessionRow(db, s.id, at);
-  if (!ended) return false;
-  const moved = ended.workspaceId === null || ws.includes(Number(ended.workspaceId)) ? [] : [Number(ended.workspaceId)];
-  if (moved.length) await withdrawWorkCalls(db, { ids: await boundCalls(db, moved), reason });
-  for (const w of [...ws, ...moved]) await endWorkspace(db, w, Date.parse(at));
-  return true;
+  return await endSessionsWork(db, [s], at, async () => (live) => new Map(live.map((x) => [x.id, reason]))) > 0;
 }
 
 /**
@@ -96,17 +118,13 @@ export async function stopTasks(db: Db, ids: readonly number[], at: string, know
 
 /**
  * The item stopped (held, put in the backlog, merged or closed): every live session of it that no live task runs in ends, with
- * its workspace and the call bound to it. A post-merge review queued in the same step has no session yet. `only` narrows the
- * sessions (the session sweep's rule), read with the item's live tasks inside the caller's transaction. Returns how many ended.
+ * its workspace and the calls bound to it. A post-merge review queued in the same step has no session yet. Returns how many ended.
  */
-export async function endItemSessions(db: Db, item: ItemKey, at: string, why = "the item stopped", o?: { only?: (s: ItemSession, live: Task[]) => boolean }): Promise<number> {
+export async function endItemSessions(db: Db, item: ItemKey, at: string, why = "the item stopped"): Promise<number> {
   const live = (await sessionsOf(db, item)).filter((s) => s.state === "live");
   if (!live.length) return 0;
-  const tasks = await liveTasks(db, item);
-  const busy = new Set(tasks.flatMap((t) => (t.sessionId === null ? [] : [t.sessionId])));
-  let n = 0;
-  for (const s of live) if (!busy.has(s.id) && (!o?.only || o.only(s, tasks)) && (await endSessionWork(db, s, at, `withdrawn: ${why}`))) n++;
-  return n;
+  const busy = new Set((await liveTasks(db, item)).flatMap((t) => (t.sessionId === null ? [] : [t.sessionId])));
+  return await endSessionsWork(db, live.filter((s) => !busy.has(s.id)), at, async () => (now) => new Map(now.map((s) => [s.id, `withdrawn: ${why}`])));
 }
 
 /**
