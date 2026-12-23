@@ -10,7 +10,7 @@ import { installFactsDeps } from "../src/item/facts.ts";
 import { MergeLaneLost } from "../src/data/merge/lanes.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
 import { asJob } from "./budgets/budget.ts";
-import { carWorld, leaveQueue, onePass } from "./helpers/train-world.ts";
+import { type Calls, carWorld, leaveQueue, onePass } from "./helpers/train-world.ts";
 import { T0, type World } from "./world-db.ts";
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
@@ -28,11 +28,11 @@ for (const [what, stop] of Object.entries(STOPS)) {
     test(`no GitHub write goes out once ${what} while a pass ${green ? "reads a landing's reviews" : "builds its cars"}`, async () => {
       const w = await carWorld(green ? 2 : 3);
       if (!green) await leaveQueue(w.db, 3);
-      let calls: string[] = [];
+      const calls: Calls = { writes: [] };
       // The settings snapshot of the pass is from before the stop.
-      const pass = asJob(w.db, () => onePass(w.db, { green, during: async () => { await stop(w); } }).then((r) => { calls = r.calls.writes; }));
+      const pass = asJob(w.db, () => onePass(w.db, { green, calls, during: async () => { await stop(w); } }));
       if (what.includes("lane")) await assert.rejects(pass, MergeLaneLost); else await pass;
-      assert.deepEqual(calls, []);
+      assert.deepEqual(calls.writes, []);
       assert.deepEqual(await w.rows("SELECT action FROM audit WHERE details LIKE '%\"state\":\"started\"%'"), [], "no write is left as begun");
       assert.deepEqual(await w.rows("SELECT number FROM merge_checks WHERE status = 'success'"), [], "and no success is stored as about to be posted");
       assert.deepEqual(await w.rows("SELECT key FROM work_leases"), []);

@@ -491,9 +491,12 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       throw new MergeLaneLost(repo, ctx.lane!, `the landing of ${topCar.branch}`);
     }
     const refused = async (why: string, canClear: boolean): Promise<Train> => {
-      await endGroup(w, group, landingFailed(ctx.db, repo, check?.rows() ?? [], unlanded(`not landed: ${why}`)));
-      // Also after a post that failed: GitHub may have taken the success before the failure.
-      await reopen();
+      try {
+        await endGroup(w, group, landingFailed(ctx.db, repo, check?.rows() ?? [], unlanded(`not landed: ${why}`)));
+      } finally {
+        // Also after a post that failed: GitHub may have taken the success before the failure.
+        await reopen();
+      }
       for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear, main: plan.expected, batch: topCar.id });
       return train;
     };

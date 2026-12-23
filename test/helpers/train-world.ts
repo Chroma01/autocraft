@@ -59,8 +59,9 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
 /**
  * `green`: the cars' CI is green, else it runs. `during`: run while the pass works, once a rebuild builds its cars and once a landing
  * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
+ * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string };
+export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
@@ -119,7 +120,7 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "
 
 /** One pass of the held lane in job JOB; what it told, by kind, and what it wrote to GitHub. */
 export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<string, number>; calls: Calls }> {
-  const calls: Calls = { writes: [] };
+  const calls: Calls = o.calls ?? { writes: [] };
   const told = new Map<string, number>();
   const tell = (kind: string, n = 1): void => { told.set(kind, (told.get(kind) ?? 0) + n); };
   const train: TrainDeps = {
