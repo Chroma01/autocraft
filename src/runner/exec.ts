@@ -249,7 +249,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
   const sliceMs = o.deadlineMin !== null ? o.deadlineMin * 60_000 * SLICE_SHARE : null;
   const ctx: StepContext = {
     db,
-    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0), requestedAt: row.requested_at },
+    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0), requestedAt: row.requested_at, repo: row.repo },
     params,
     async progress(text) {
       const t = Date.now();

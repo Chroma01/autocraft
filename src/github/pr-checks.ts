@@ -329,6 +329,8 @@ export async function refreshChecks(db: Db, client: Querier, repo: string, numbe
   const all: PrChecks[] = [];
   // Rows are stored once BATCH_ROWS are read (and at the end), so the statements per PR stay a fraction of one.
   let unsaved: PrChecks[] = [];
+  // They carry the time before the first of their queries: what happens on GitHub after it comes after them (saveChecks).
+  let askedAt = "";
   // A query GitHub gives up on (a 504, a timeout, too heavy) is asked again in halves, down to one PR, as the mirror's pages are.
   const read = async (chunk: number[]): Promise<PrChecks[]> => {
     try {
@@ -349,19 +351,20 @@ export async function refreshChecks(db: Db, client: Querier, repo: string, numbe
   for (let i = 0; i < list.length;) {
     const chunk = list.slice(i, i + checksPerQuery(db, repo));
     i += chunk.length;
+    if (!unsaved.length) askedAt = new Date().toISOString();
     let rows: PrChecks[];
     try {
       rows = await read(chunk);
     } catch (e) {
       // The rows read before a failed query are stored: a chunk that keeps failing loses only its own rows and the ones after it.
-      if (unsaved.length) await saveChecks(db, unsaved).catch((s: unknown) => log(`checks: ${repo}: storing the rows read before the failed query failed: ${String((s as Error).message ?? s)}`));
+      if (unsaved.length) await saveChecks(db, unsaved, askedAt).catch((s: unknown) => log(`checks: ${repo}: storing the rows read before the failed query failed: ${String((s as Error).message ?? s)}`));
       throw e;
     }
     unsaved.push(...rows);
     all.push(...rows);
-    if (unsaved.length >= SAVE_CHECKS_ROWS) { await saveChecks(db, unsaved); unsaved = []; }
+    if (unsaved.length >= SAVE_CHECKS_ROWS) { await saveChecks(db, unsaved, askedAt); unsaved = []; }
   }
-  if (unsaved.length) await saveChecks(db, unsaved);
+  if (unsaved.length) await saveChecks(db, unsaved, askedAt);
   log(`checks: ${repo}: ${all.length} PRs (${(["success", "failure", "pending", "none"] as const).map((o) => `${all.filter((r) => r.overall === o).length} ${o}`).join(", ")})`);
   return all;
 }

@@ -237,14 +237,15 @@ const dueUncovered = (db: Db, at: string, self: number | null) =>
 
 /**
  * Queues a merge job for each lane due and free at `at` that has none (dueUncovered), the earliest due first, requested by `by`;
- * `self`: the merge job that asks, as it ends. The params read as `enqueueJobs` writes them, so it finds these jobs queued. Returns
- * how many it queued. One round trip.
+ * `self`: the merge job that asks, as it ends. The job names its repo in its row (jobs.repo), not in its
+ * params, which a worker of a version without that param would refuse during a rollout: it takes the lanes that are due. Returns how
+ * many it queued. One round trip.
  */
 export async function queueMergeJobs(db: Db, o: { at: string; by: string; self?: number }): Promise<number> {
   const k = queryDb(db).k;
   const [r] = await jobsBatch(db, [k.insertInto("jobs").columns(["step", "params", "repo", "requested_by", "requested_at", "state"])
     .expression(dueUncovered(db, o.at, o.self ?? null).select((eb) => [
-      eb.val("merge").as("step"), kx.concat(kx.concat(eb.val('{"repo":"'), "l.repo"), eb.val('"}')).as("params"), "l.repo",
+      eb.val("merge").as("step"), eb.val("{}").as("params"), "l.repo",
       eb.val(o.by).as("requested_by"), eb.val(o.at).as("requested_at"), eb.val("queued").as("state"),
     ]).orderBy("l.due_at").orderBy("l.repo"))]);
   return r?.changes ?? 0;

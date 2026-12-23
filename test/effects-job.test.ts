@@ -241,7 +241,8 @@ async function queuedRepos(w: World, repos: readonly string[]): Promise<Map<stri
   assert.equal(await scheduleMerges(w.db, AT), repos.length, "the schedule queues one job per due repo");
   assert.equal(await scheduleMerges(w.db, AT), 0, "and no second one while it waits");
   for (const r of await w.rows("SELECT id, repo, params FROM jobs WHERE step = 'merge'")) {
-    assert.deepEqual(JSON.parse(String(r.params)), { repo: r.repo });
+    assert.equal(r.params, "{}", "the row alone names the repo: a worker of an older version refuses a param it does not know");
+    assert.ok(r.repo);
     jobs.set(String(r.repo), Number(r.id));
   }
   return jobs;

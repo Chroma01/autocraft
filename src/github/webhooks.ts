@@ -16,9 +16,8 @@ import { reloadRepoOwners } from "../repos.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadStoredComment, moveRepos, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { activeBatchRepos, clearRunDenials, suiteMovesCar, wakeMergeLane } from "../data/merge/index.ts";
+import { activeBatchRepos, clearRunDenials, queueMergeJobs, suiteMovesCar, wakeMergeLane } from "../data/merge/index.ts";
 import { mergeQueueRepos } from "../data/item/index.ts";
-import { enqueueJobs } from "../data/jobs/index.ts";
 
 export const WEBHOOK_PATH = "/webhooks/github";
 export const WEBHOOK_BODY_LIMIT = 1024 * 1024;
@@ -122,7 +121,7 @@ const CORE_USER = "core";
  * A push to the default branch of a repo with a merge queue or cars in flight, or a check suite that ended on
  * commit `suite` and can move a car in flight (suiteMovesCar): the repo's merge lane is due now and its `merge` job is queued, so its merge pass sees the new head (an
  * outside push rebuilds the train on it, the train's own landing is confirmed) or the car's CI without waiting for the queue poll.
- * A job already queued takes it. A failure is logged; the queue poll is the backstop.
+ * A job already queued takes it, and one that runs queues the next as it ends. A failure is logged; the queue poll is the backstop.
  */
 async function wakeMergePass(db: Db, repo: string, suite?: { sha: string; onMain: boolean }): Promise<void> {
   try {
@@ -132,8 +131,9 @@ async function wakeMergePass(db: Db, repo: string, suite?: { sha: string; onMain
       const [queued, cars] = await Promise.all([mergeQueueRepos(db), activeBatchRepos(db)]);
       if (!queued.includes(repo) && !cars.includes(repo)) return;
     }
-    await wakeMergeLane(db, repo, new Date().toISOString());
-    await enqueueJobs(db, [{ step: "merge", params: { repo }, repo, by: CORE_USER }]);
+    const at = new Date().toISOString();
+    await wakeMergeLane(db, repo, at);
+    await queueMergeJobs(db, { at, by: CORE_USER });
   } catch (e) {
     console.log(`webhook push in ${repo}: merge pass not woken: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
