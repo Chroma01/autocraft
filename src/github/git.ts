@@ -225,12 +225,17 @@ export class Git {
    * so without it the next fetch would download this commit's history again. `timeoutMs` bounds the fetch.
    */
   async fetchCommit(org: string, repo: string, sha: string, o: { timeoutMs?: number } = {}): Promise<boolean> {
+    return (await this.fetchCommitChecked(org, repo, sha, o)).have;
+  }
+
+  /** fetchCommit with the failed fetch's own message, for a caller that tells a missing commit from a fetch that failed (`failed`: null when no fetch ran or it succeeded). */
+  async fetchCommitChecked(org: string, repo: string, sha: string, o: { timeoutMs?: number } = {}): Promise<{ have: boolean; failed: string | null }> {
     await this.init();
     const have = async () => (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
-    if (await have()) return true;
+    if (await have()) return { have: true, failed: null };
     const spec = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `+${sha}:refs/fixup/commit/${sha[0]}` : sha;
-    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
-    return have();
+    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
+    return { have: await have(), failed: r.code !== 0 || r.signal ? `git fetch failed: ${failReason(r)}` : null };
   }
 
   /** The blob at `sha:path` as text with its mode, or why it can't be used. */

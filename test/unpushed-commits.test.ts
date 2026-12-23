@@ -9,7 +9,8 @@ import { cloneWith, type CommitFetch, haveCommit, keepUnpushed, pruneUnpushed, r
 import { missingObjects, type RepairFetch } from "../src/build/clone-repair.ts";
 import { withArchive } from "../src/build/workspace-launch.ts";
 import { createWorkspace, endWorkspace } from "../src/build/workspaces.ts";
-import { exec, Git } from "../src/github/git.ts";
+import { InfraError } from "../src/effects/infra.ts";
+import { exec, Git, HARDENING } from "../src/github/git.ts";
 import { saveUnpushed } from "../src/data/build/index.ts";
 import { loadOwners, resetOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
@@ -130,6 +131,27 @@ test("a kept pack git refuses leaves the commit to GitHub; a parent the clone ho
     assert.ok(await restoreUnpushed(db, b, "app", seed, fetchHub, repair));
     assert.deepEqual(await missingObjects(b, seed), []);
   } finally {
+    await t.close();
+  }
+});
+
+test("haveCommit: a fetch that failed is a GitHub infrastructure failure, and only a commit GitHub lacks gives false", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  const sha = "a".repeat(40);
+  const gitWith = (fetchStderr: string, signal?: string): Git => new Git(async (_cmd, all) => {
+    const args = all.slice(HARDENING.length);
+    if (args[0] === "fetch") return { code: 128, stdout: "", stderr: fetchStderr, ...(signal ? { signal } : {}) };
+    if (args[0] === "cat-file") return { code: 1, stdout: "", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  }, join(dir, "have"), "app");
+  try {
+    await assert.rejects(haveCommit(db, gitWith("fatal: unable to access 'https://github.com/acme/app.git/': timed out"), "app", sha), (e) => e instanceof InfraError && e.layer === "github");
+    await assert.rejects(haveCommit(db, gitWith("", "SIGTERM"), "app", sha), (e) => e instanceof InfraError && e.layer === "github");
+    assert.equal(await haveCommit(db, gitWith(`fatal: remote error: upload-pack: not our ref ${sha}`), "app", sha), false);
+  } finally {
+    resetOwners();
     await t.close();
   }
 });

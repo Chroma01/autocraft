@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { exec as realExec, Git, HARDENING, type Exec } from "../src/github/git.ts";
+import { FETCH_LOCK, withFileLock } from "../src/github/fetch-lock.ts";
 
 /** A remote whose fetches take a moment and bring the tip as it was when they started, as git's do. */
 function fakeRemote(remote: Map<string, string>) {
@@ -84,4 +85,19 @@ test("a clone left behind by a killed git is completed and its leftover lock fil
   utimesSync(lock, old, old);
   await g.must(["update-ref", "refs/heads/x", commit]);
   assert.equal((await g.must(["rev-parse", "refs/heads/x"])).trim(), commit);
+});
+
+test("an abort ends the wait for a lock another process holds, and the work runs without it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fetch-lock-"));
+  const path = join(root, FETCH_LOCK);
+  writeFileSync(path, "another process");
+  const ctl = new AbortController();
+  const started = Date.now();
+  setTimeout(() => ctl.abort(), 150);
+  const held = await withFileLock(path, async (h) => h, { signal: ctl.signal });
+  assert.equal(held, false);
+  assert.ok(Date.now() - started < 5_000, "it did not wait out the 60 s");
+  assert.equal(readFileSync(path, "utf8"), "another process", "the other holder's lock is untouched");
+  // Already aborted: no wait at all.
+  assert.equal(await withFileLock(path, async (h) => h, { signal: ctl.signal }), false);
 });

@@ -238,7 +238,7 @@ export async function compactClone(root: string, repo: string, o: CompactOptions
     else await unlink(join(dir, COMPACT_RECORD)).catch(() => {});
     if (error && failures >= COMPACT_FAULT_AFTER) await o.fault?.(repo, failures, error, host);
     return { repo, before, after, ms, failures: error ? failures : 0, host, ...(error ? { error } : {}) };
-  });
+  }, { signal: o.signal });
 }
 
 /**

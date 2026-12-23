@@ -154,10 +154,19 @@ async function restoreOrGet(db: Db, g: Git, repo: string, sha: string, get: () =
 
 /**
  * Whether the clone `g` of `repo` has commit `sha`, taken from the database or fetched from GitHub when it lacks it. Throws when
- * the database's copy could not be restored and the fetch brought none either.
+ * the database's copy could not be restored and the fetch brought none either, and InfraError("github") when the fetch failed
+ * for a reason other than GitHub lacking the commit (false is only that).
  */
 export async function haveCommit(db: Db, g: Git, repo: string, sha: string): Promise<boolean> {
-  return await holds(g, sha) || await restoreOrGet(db, g, repo, sha, () => g.fetchCommit(ownerOf(repo), ghNameOf(repo), sha));
+  const get = async (): Promise<boolean> => {
+    const r = await g.fetchCommitChecked(ownerOf(repo), ghNameOf(repo), sha);
+    if (r.have) return true;
+    if (r.failed === null) return false;
+    const e = new Error(r.failed);
+    if (commitGone(e)) return false;
+    throw fetchFailure(e);
+  };
+  return await holds(g, sha) || await restoreOrGet(db, g, repo, sha, get);
 }
 
 /**
