@@ -1086,10 +1086,11 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       done("replied", result);
       // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row. A fix-check's
       // findings judge the fix-up it read (fixCheckEnds).
+      let partOf: PartOf | undefined;
       if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
       else if (!(task.kind === "review" && task.scope === "post-merge")) {
         if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at, liveHead);
-        addFindings(row, task, result, result.recommendation);
+        partOf = addFindings(row, task, result, result.recommendation);
       }
       reviewEnds(row, task, result, false);
       steeredOn(row, task, result);
@@ -1105,7 +1106,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
           });
         }
       }
-      if (result.reply) postReply(it, task, result, result.reply);
+      if (result.reply) postReply(it, task, result, result.reply, partOf);
       break;
     }
     case "nothing-to-do": {
@@ -1145,7 +1146,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
         break;
       }
       // A full review's recommended fixes are planned before the question; the answer's commands (drop, close, hold) still win.
-      addFindings(row, task, result, result.recommendation);
+      const partOf = addFindings(row, task, result, result.recommendation);
       reviewEnds(row, task, result, true);
       const q = result.question;
       const text = textOr(q?.text, result.summary) ?? noReason(task);
@@ -1155,7 +1156,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
         ? { kind: "author-work" as const, head: task.headAtStart ?? "", from: task.trigger.from ?? row.acceptedHead ?? "", taskId: task.id }
         : { kind: "decision" as const, head: task.headAtStart, taskId: task.id, ...objection };
       it.asks.push({ kind: q?.kind ?? "decision", text, recommendation: q?.recommendation ?? [], options: q?.options, cause });
-      if (result.reply) postReply(it, task, result, result.reply);
+      if (result.reply) postReply(it, task, result, result.reply, partOf);
       break;
     }
   }
@@ -1463,10 +1464,10 @@ function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; w
  * (`more`: the pieces after the first; commentPieces). The body is scrubbed (src/runner/scrub.ts) before it is split, so a credential
  * is hidden as a whole and no piece grows past its limit when it is posted.
  */
-function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null; prReview?: PrReview }, body: string): void {
+function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null; prReview?: PrReview }, body: string, partOf?: PartOf): void {
   const item = it.row.item;
   const [first, ...more] = commentPieces(scrub(body));
-  const review = result.prReview && prReviewFits(result.prReview);
+  const review = result.prReview && prReviewFits(result.prReview, partOf);
   it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null }, ...(review && { review }) });
   const to = task.trigger.replyTo;
   if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
@@ -1476,12 +1477,16 @@ function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, resu
 
 /**
  * A review's pull request form, scrubbed like the reply, when its body and every inline comment fit in one GitHub comment each;
- * null otherwise, and the reply goes out as split comments.
+ * null otherwise, and the reply goes out as split comments. Each comment names its finding's part (`partOf`), by which the part's
+ * thread is found once its fix is confirmed (threadsFixed).
  */
-function prReviewFits(r: PrReview): PrReview | null {
+function prReviewFits(r: PrReview, partOf?: PartOf): PrReview | null {
   const body = scrub(r.body);
   if (commentPieces(body).length > 1) return null;
-  const comments = r.comments.map((c) => ({ ...c, body: scrub(c.body) }));
+  const comments = r.comments.map(({ finding, ...c }) => {
+    const part = finding === undefined ? undefined : partOf?.get(finding);
+    return { ...c, body: scrub(c.body), ...(part !== undefined && { part }) };
+  });
   return comments.every((c) => commentPieces(c.body).length === 1) ? { ...r, body, comments } : null;
 }
 
@@ -1748,7 +1753,8 @@ function outsideBlockers(it: Intent, task: Task, result: TaskResult | undefined,
  * On an item the automatic merge rule approved, a part with a stop (Part.stop) is only listed, whatever blocks or recommends it:
  * nothing is fixed before a person answers the question next() asks about it.
  */
-function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
+function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): PartOf {
+  const partOf = new Map<number, number>();
   const approved = row.goal === "merge" && row.approved !== null;
   const held = (p: Pick<Part, "stop">): boolean => approved && row.approved?.login === AUTO_RULE && p.stop !== undefined;
   // A person's fix-up sent before anything was listed, with no merge approval: the full review's findings are theirs to fix. An
@@ -1761,7 +1767,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const before = new Set(row.parts.map((p) => p.n));
   if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement && !p.outside ? plan(p) : p));
   else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && !p.outside && recommends(p.n) && !held(p) ? plan(p) : p));
-  if (!result.findings?.length) return;
+  if (!result.findings?.length) return partOf;
   const keyOf = (x: { title: string; file?: string; line?: number }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding a part already has (the same title, file and line) is that part, not a new one; a blocking one promotes it (promoted).
   const known = new Map(row.parts.flatMap((p, i) => (p.state !== "dropped" ? [[keyOf(p), i] as const] : [])));
@@ -1775,17 +1781,19 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const k = keyOf(f);
     const at = known.get(k);
     if (at !== undefined) {
+      partOf.set(i, row.parts[at]!.n);
       if (f.blocking) promote.set(at, f);
       return;
     }
     // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
-    if (f.blocking && verifying.some((n) => n === f.part)) return;
+    if (f.blocking && verifying.some((n) => n === f.part)) { partOf.set(i, f.part!); return; }
     if (addedKeys.has(k)) return;
     addedKeys.add(k);
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
     const said = f.n ?? nextFree(row, before) + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
+    partOf.set(i, n);
     // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
     const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...(f.stop && { stop: f.stop }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
@@ -1799,7 +1807,11 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     return row.approved !== null ? promoted(p, row.approved, task, finding) : escalated(p, finding);
   });
   if (added.length) row.parts = [...row.parts, ...added];
+  return partOf;
 }
+
+/** The part each finding of a review became or names, by the finding's place in TaskResult.findings (addFindings). */
+type PartOf = ReadonlyMap<number, number>;
 
 /**
  * A blocking finding of an item not yet approved that a part the item has already names (the same title, file and line) escalates:
@@ -1929,7 +1941,21 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
     });
   }
+  threadsFixed(it, task, result, new Set([...targeted].filter((n) => !reasons.has(n))));
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
+}
+
+/**
+ * Resolves the review threads of the parts a fix-check found made (`made`): the only reading that judges a fixed part, as the other
+ * reviews are told not to report a listed part again, so their silence confirms nothing. A part whose file the check did not read
+ * is not confirmed.
+ */
+function threadsFixed(it: Intent, task: Task, result: TaskResult, made: ReadonlySet<number>): void {
+  const head = result.steeredTo ?? task.headAtStart;
+  if (it.row.kind !== "pr" || head === null) return;
+  const unread = result.uncovered ?? [];
+  const parts = it.row.parts.flatMap((p) => (made.has(p.n) && p.state === "fixed" && p.fixedAt !== undefined && p.file !== undefined && !unread.includes(p.file) ? [{ n: p.n, fixedAt: p.fixedAt }] : []));
+  if (parts.length) it.effects.push({ item: it.row.item, as: null, key: `resolve-threads:${itemId(it.row.item)}:${task.id}`, kind: "resolve-threads", head, parts });
 }
 
 /** The fix whose parts failed twice a check of its fix-up (or of its claim that such a part was made already) stops like one that failed twice. */

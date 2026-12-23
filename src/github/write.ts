@@ -6,6 +6,7 @@
 // injected so tests fake them and assert the rows.
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
 import type { PrReview } from "../task/contract.ts";
+import { isBotLogin } from "./bots.ts";
 import { auditIdentity, githubIdentity, identityFor, ownLoginTest, type WriteKind } from "./identity.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
@@ -875,6 +876,11 @@ const UNASSIGN = `mutation($id: ID!, $user: ID!) {
 }`;
 const TRANSFER_ISSUE = `mutation($id: ID!, $repo: ID!) { transferIssue(input: { issueId: $id, repositoryId: $repo }) { issue { url number } } }`;
 const CREATE_LABEL = `mutation($input: CreateLabelInput!) { createLabel(input: $input) { label { id } } }`;
+/** A review thread as it is now: who opened it and who replied, and its PR's state and head. */
+const REVIEW_THREAD = `query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread {
+  isResolved pullRequest { number state headRefOid repository { nameWithOwner } } comments(first: 100) { totalCount nodes { author { login __typename } } }
+} } }`;
+const RESOLVE_THREAD = `mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }`;
 const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullRequestReview(input: { pullRequestReviewId: $id, message: $message }) { pullRequestReview { state } } }`;
 
 /** One aliased `addLabelsToLabelable` per item, with variables `i<k>` (node id) and `l<k>` (label ids). */
@@ -973,6 +979,44 @@ export async function ghDismissReview(w: Writer, g: Guarded<"dismiss-review">, q
     (x) => ({ state: x.dismissPullRequestReview?.pullRequestReview?.state ?? null }), undefined,
     { key: onceKey(o.reviewId), replay: (d) => ({ dismissPullRequestReview: { pullRequestReview: { state: typeof d.state === "string" ? d.state : "DISMISSED" } } }) });
   return { state: r.dismissPullRequestReview?.pullRequestReview?.state ?? null };
+}
+
+type ThreadNow = {
+  isResolved?: boolean; pullRequest?: { number?: number; state?: string; headRefOid?: string; repository?: { nameWithOwner?: string } } | null;
+  comments?: { totalCount?: number; nodes?: ({ author?: { login?: string; __typename?: string } | null } | null)[] };
+};
+
+/**
+ * Resolves one of AutoCraft's own review threads (GraphQL resolveReviewThread), under a grant for that PR at the head a check
+ * confirmed the fix at. The thread is read live first: `moved`, the PR is at another head; `already`, it is resolved; `refused`, the PR
+ * was closed unmerged, the thread is another account's, or a person replied in it (a reply by a deleted account counts as one, and
+ * so do replies past the first 100 comments). Only a thread none of these holds for is resolved. Made once per thread and `fix`
+ * over every try of its effect, so one a person reopened between two tries stays open. Audited as `core-resolve-thread`.
+ */
+export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (g.action.kind !== "resolve-thread") throw new Error(`a grant for ${g.action.kind} does not allow resolving a review thread`);
+  if (g.head !== o.head) throw new Error(`the grant holds ${o.repo}#${o.number} at ${g.head.slice(0, 7)}, not ${o.head.slice(0, 7)}`);
+  const t = ((await q.query(REVIEW_THREAD, { id: o.threadId })) as { node?: ThreadNow | null } | null)?.node;
+  const pr = t?.pullRequest;
+  if (!t || !pr) return { refused: "the thread is gone" };
+  if (pr.number !== o.number || pr.repository?.nameWithOwner?.toLowerCase() !== slugOf(o.repo).toLowerCase()) return { refused: "the thread is another pull request's" };
+  if (pr.state !== "OPEN" && pr.state !== "MERGED") return { refused: "the pull request was closed" };
+  if (pr.headRefOid !== o.head) return { moved: pr.headRefOid ?? "" };
+  if (t.isResolved) return "already";
+  const own = await ownLoginTest(w.db, o.repo);
+  const [first, ...replies] = t.comments?.nodes ?? [];
+  if (!own(first?.author?.login ?? null)) return { refused: "the thread is another account's" };
+  const person = (c: (typeof replies)[number]): boolean => {
+    const login = c?.author?.login;
+    return !login || !(own(login) || c?.author?.__typename === "Bot" || isBotLogin(login));
+  };
+  if (replies.some(person) || (t.comments?.totalCount ?? 0) > replies.length + 1) return { refused: "a person replied in the thread" };
+  q = await laneQuery(w, g, q);
+  await recorded(w, idOf(w, g), "core-resolve-thread", refOf(o.repo, o.number), { ...details, thread: o.threadId, head: o.head },
+    () => q.query(RESOLVE_THREAD, { id: o.threadId }), undefined, undefined,
+    { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async () => null });
+  return "resolved";
 }
 
 export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: string, repoId: string, label: { name: string; color: string; description: string }, retry: Retry = direct, details: Details = {}): Promise<void> {

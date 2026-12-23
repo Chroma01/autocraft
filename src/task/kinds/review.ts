@@ -488,7 +488,7 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemS
     : t("Reviewed at {head}.", { head: short(task.headAtStart) });
   const comments: Layout["comments"] = [];
   // A finding as the body shows it, and the text folded under it (whole), if any.
-  const entry = (f: Finding): { shown: string; folded: string } => {
+  const entry = (f: Finding, finding: number): { shown: string; folded: string } => {
     const kind = f.class ? classWord(f.class) : f.stop ? stopWord(f.stop) : "";
     const heading = `**${f.n !== undefined ? `${f.n}. ` : ""}${severityWord(f)}${kind ? ` · ${kind}` : ""}** ${clean(f.title)}`;
     const file = f.file?.replace(/`/g, "");
@@ -505,13 +505,13 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemS
         : s.code ? `${t("Suggested change to {lines}:", { lines })}\n\n${fenced("", s.code)}` : t("Suggested change: remove {lines}.", { lines }),
     ];
     if (anchor && file) {
-      comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: whole([heading, ...text(true)]) });
+      comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: whole([heading, ...text(true)]), finding });
       return { shown: `${heading}\n${t("See the comment on {where}.", { where })}`, folded: "" };
     }
     const shown = where ? `${heading}\n${where}` : heading;
     return f.blocking ? { shown: [shown, ...text(false)].filter(Boolean).join("\n\n"), folded: "" } : { shown, folded: whole(text(false)) };
   };
-  const findings = (r.findings ?? []).map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f }) => entry(f));
+  const findings = (r.findings ?? []).map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f, i }) => entry(f, i));
   // An investigation names where the bug goes wrong, and the test that shows it.
   const inv = r.investigation;
   const cause = inv?.rootCause ? [

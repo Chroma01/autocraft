@@ -8,7 +8,8 @@ import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
 import type { PrReview } from "../task/contract.ts";
 import { effectMarker, FOLLOW_UP_CAPPED, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
-import { clearEffectError } from "../data/effects/index.ts";
+import { clearEffectError, sentEffects } from "../data/effects/index.ts";
+import { postedReviews, readThreads, threadFix, threadsOf, type ResolveResult } from "./resolve-threads.ts";
 import { comparedDigest, comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
 import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
@@ -21,8 +22,8 @@ import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
-import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghPrReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
+import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreResolve, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghPrReview, ghRerunFailed, ghResolveThread, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { TAKEOVER_READING } from "../task/takeover-text.ts";
@@ -542,6 +543,44 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
 }
 
 /**
+ * Resolves the review threads AutoCraft posted for parts whose fix a fix-check confirmed (src/item/reduce.ts threadsFixed), under the
+ * core's grant at the checked head. A part that is no longer fixed by that fix is left out, and so is a thread an earlier send for the
+ * same fix found or made resolved: a person who reopened it has the last word. A thread GitHub no longer has, one a person replied
+ * in, and a PR at another head are no failures. Every thread is tried before a failure is thrown, so the outbox sends the rest again.
+ */
+async function resolveThreads(db: Db, d: WriterDeps, e: Of<"resolve-threads">, row: EffectRow, batch?: OutboxBatch): Promise<ResolveResult | { skipped: string }> {
+  const { repo, number } = e.item;
+  const now = (await readsOf(db, batch).itemRow(e.item))?.parts ?? [];
+  const parts = e.parts.filter((p) => now.some((x) => x.n === p.n && x.state === "fixed" && x.fixedAt === p.fixedAt));
+  const sent = await sentEffects(db, e.item, ["comment", "resolve-threads"]);
+  const reviews = postedReviews(sent, new Set(parts.map((p) => p.n)));
+  if (!reviews.length) return { skipped: "no inline comment of AutoCraft's is about these parts" };
+  const before = new Set(sent.flatMap((r) => (r.effect.kind === "resolve-threads" ? (r.result as Partial<ResolveResult> | null)?.settled ?? [] : [])));
+  const g = await guardCoreResolve(db, e.item, e.head, e.as, batch?.reads);
+  if ("refused" in g) throw new Error(g.refused);
+  const q = d.querier();
+  const threads = await readThreads(q, e.item);
+  const settled: string[] = [], left: NonNullable<ResolveResult["left"]> = [];
+  let failure: { error: unknown } | undefined;
+  for (const p of parts) {
+    for (const t of threadsOf(p.n, reviews, threads)) {
+      const fix = threadFix(t.id, p.fixedAt);
+      if (before.has(fix)) continue;
+      try {
+        const r = await ghResolveThread({ db, login: ACTOR }, g, q, { repo, number, threadId: t.id, head: e.head, fix }, { effect: row.id, part: p.n });
+        if (typeof r === "string") settled.push(fix);
+        else if ("moved" in r) return { settled, moved: r.moved };
+        else left.push({ part: p.n, why: r.refused });
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  }
+  if (failure) throw failure.error;
+  return { settled, ...(left.length && { left }) };
+}
+
+/**
  * Edits the title and description of one of AutoCraft's own PRs as a fix's description-only parts asked (src/item/reduce.ts
  * describeEnds), under the core's grant for the item. The write reads the PR live: a PR whose author is not AutoCraft's, or one
  * where no edit's text is in the body, is skipped; an edit whose text is gone is left out (named in the result) and the rest is made;
@@ -616,6 +655,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     notify: (db, e) => notify(db, d, e),
     assignment: (db, e, row, batch) => assignment(db, d, e, row, batch),
     "dismiss-review": (db, e, row, batch) => dismissReview(db, d, e, row, batch),
+    "resolve-threads": (db, e, row, batch) => resolveThreads(db, d, e, row, batch),
     "pr-description": (db, e, row, batch) => prDescription(db, d, e, row, batch),
     "outside-read": (db, e) => outsideRead(db, d, e),
     ...redMainWriters(),
