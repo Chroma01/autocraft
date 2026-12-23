@@ -97,6 +97,13 @@ export async function loadCars(db: Db, ids: readonly number[]): Promise<Map<numb
   return new Map(rows.map((r) => { const c = toCar(r); return [c.id, c] as const; }));
 }
 
+/** The ended car of `repo` with tip `tip`: the landed one, else the newest replaced one (its PRs merged by hand), or null. 1 statement. */
+export async function loadEndedCarAt(db: Db, repo: string, tip: string): Promise<Car | null> {
+  const rows = await queryDb(db).all(carViews(db).where("b.repo", "=", repo).where("b.state", "in", ["merged", "superseded"]).where("b.commit_sha", "=", tip)
+    .orderBy("b.state").orderBy("b.id", "desc").limit(1), { label: "merge.endedCarAt" });
+  return rows[0] ? toCar(rows[0]) : null;
+}
+
 /** The repo's `limit` most recently landed cars, newest first; a landed car's `updatedAt` is when it landed. 1 statement. */
 export async function loadLandedCars(db: Db, repo: string, limit: number): Promise<Car[]> {
   const rows = await queryDb(db).all(carViews(db).where("b.repo", "=", repo).where("b.state", "=", "merged").orderBy("b.updated_at", "desc").orderBy("b.id", "desc").limit(limit),

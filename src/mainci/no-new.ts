@@ -590,6 +590,11 @@ export function mainFailingIn(view: MainView, sha: string, now: number = Date.no
   return [...set].map((id) => ({ id: bare(id) }));
 }
 
+/** Whether commit `sha` is a head of the default branch the CI poll has seen. */
+export async function isMainHead(db: Db, repo: string, sha: string): Promise<boolean> {
+  return (await MainView.load(db, repo)).row(sha) !== undefined;
+}
+
 /** Whether default-branch head `sha`'s failing set is read (mainFailingAt counts a set unread past its bound as empty). */
 export async function mainFailingKnown(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<boolean> {
   const set = setAt(await MainView.load(db, repo), sha, now);
