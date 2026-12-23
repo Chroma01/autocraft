@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { heldSlug, holdSlug } from "../control/held.ts";
 import { freshConfig } from "../control/settings.ts";
 import type { Config } from "../control/types.ts";
 import { addAudit } from "../control/audit.ts";
@@ -331,11 +332,15 @@ export async function actorOf(db: Db, login: Login, githubId: number, repo: stri
 /** The app bot logins (bare slug and `<slug>[bot]` of the registered app and every slug seen) plus the box login, lower case. */
 export async function loadOwnLogins(db: Db): Promise<Set<string>> {
   const q = queryDb(db);
-  const [app, cfg] = await db.together(() => Promise.all([
-    q.get(q.k.selectFrom("main.github_app").select("slug").where("id", "=", 1)),
+  const held = heldSlug(db);
+  const [slug, cfg] = await db.together(() => Promise.all([
+    held ? held.slug : q.get(q.k.selectFrom("main.github_app").select(["slug", "updated_at"]).where("id", "=", 1)).then((r) => {
+      holdSlug(db, r?.updated_at ?? null, r?.slug ?? null);
+      return r?.slug ?? null;
+    }),
     freshConfig(db, ["pipeline_login", "app_slugs"]),
   ]));
-  return ownLoginsOf(cfg, app?.slug ?? null);
+  return ownLoginsOf(cfg, slug);
 }
 
 /** loadOwnLogins from the settings and the installed app's slug. */

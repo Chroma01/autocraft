@@ -1,6 +1,7 @@
 // Members of a car merged by hand on GitHub (src/merge/train/by-hand.ts), in a repo that does not require up-to-date branches: the car
 // keeps its CI and lands the others, and no landing undoes a later change of the default branch. Git is real, with real trees and a
-// local bare repository standing in for GitHub; GitHub's reads and the car CI are faked.
+// local bare repository standing in for GitHub; GitHub's reads and the car CI are faked, and the
+// items, which have no checks here, are not told of the landing's live reads.
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -113,7 +114,7 @@ async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: 
       cancel: async () => { calls.push("cancel"); return true; }, close: async () => { calls.push("close"); }, tipGreen: async () => ({ green: false, why: "", pending: true }), upToDate: async () => false,
     };
     return await trainPass(db, REPO, waiting, { log: () => {}, failure: { culprit: null, readLog: async () => null, newFailuresOf: async () => [{ id: "test a", check: "ci" }], rebuild: { build: buildCar, who: WHO } } },
-      { exec, querier: querier as never, now: () => new Date(NOW), root: dirname(git.dir), mainHead: async () => (firstHead !== undefined && reads++ === 0 ? firstHead : await remoteMain()), ci });
+      { exec, querier: querier as never, now: () => new Date(NOW), root: dirname(git.dir), tell: async () => {}, mainHead: async () => (firstHead !== undefined && reads++ === 0 ? firstHead : await remoteMain()), ci });
   };
   const members = async () => (await loadTrain(db, REPO)).cars.map((c) => c.members.map((m) => m.number));
   const recorded = async () => (await db.k.selectFrom("merges").select("number").orderBy("number").execute()).map((r) => r.number);

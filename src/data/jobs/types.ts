@@ -30,15 +30,17 @@ export type JobResult = { usage?: string | null; summary?: string | null; error?
    */
   stats?: { statements: number; roundTrips: number; ms: number; effects: number; sites?: readonly ReadonlyMap<string, DbSiteStats>[]; sitesBefore?: string | null; countsBefore?: Pick<JobRow, "db_statements" | "db_round_trips" | "db_ms"> } };
 
-/** Buffered progress writer of one running job (replaces `ctx.progress`, `handled`, `acted`, `cancelled`, `timeUp`). */
+/** One running job's side of the process's pulse (lifecycle.ts openJobPulse): behind `ctx.progress`, `handled`, `acted`, `cancelled` and `timeUp`. */
 export interface JobPulse {
   progress(text: string): void;
   handled(n: number): void;
   acted(n: number): void;
   cancelled(): Promise<boolean>;
   timeUp(sliceMs: number): Promise<boolean>;
-  /** Writes the buffered job items and waits for a pulse under way; the progress and counts not written yet, for the final write. */
+  /** Takes the job out of the pulse, once one under way has ended: the progress, counts and item rows not written yet, for the final write. */
   end(): Promise<JobPatch>;
+  /** Takes the job out of the pulse without storing what is pending: a job whose scope was cut. */
+  drop(): void;
 }
 
 export type JobItemRow = { id: number; job_id: number; repo: string; number: number; outcome: string | null; at: string };
@@ -90,4 +92,6 @@ export type StatRow = {
 };
 /** A db_stats row as read back, every column present. */
 export type PathStatRow = Required<StatRow>;
+/** One step's jobs of a window by database round trips: how many ended, how many cost over the limit, the median and the worst, when the first over it ended (`since`), and the worst job's record of sites (jobs.db_sites). */
+export type JobTripsRow = { step: string; jobs: number; over: number; median: number; worst: number; worstJob: number; since: string; sites: string | null };
 export type StepQueryStat = { step: string; items: number; effects: number; statements: number; round_trips: number; ms: number; started_at: string };

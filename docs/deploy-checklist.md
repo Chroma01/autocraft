@@ -112,7 +112,7 @@ Both endpoints need no sign-in and return no data. `deploy/k8s/autocraft.yaml` p
 {"status":"fail","checks":[{"id":"runner","state":"ok"},{"id":"workers","state":"fail"},{"id":"sync-repos","state":"warn"}]}
 ```
 
-It lists check ids and states; build workers and repos are one entry each. A request with an operator's or maintainer's session also gets the time a check turned bad (`since`), counts (`count` bad of `of`) and the answer's time (`at`). It carries no repo, environment or account names and no error text. The answer is cached for 5 seconds. Point an external monitor at it and alert on a non-200 answer or on a `warn` that persists. The checks are described in `docs/operations.md` (Health checks).
+It lists check ids and states; build workers and repos are one entry each. A request with an operator's or maintainer's session also gets the time a check turned bad (`since`), counts (`count` bad of `of`) and the answer's time (`at`). It carries no repo, environment or account names and no error text. The answer is cached for 5 seconds. `job-trips` fails while a job type goes over its limit of database round trips, a fault of the code and not an outage. Point an external monitor at it and alert on a non-200 answer or on a `warn` that persists. The checks are described in `docs/operations.md` (Health checks).
 
 ## Runner security settings (bubblewrap)
 

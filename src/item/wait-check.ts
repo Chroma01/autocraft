@@ -61,7 +61,7 @@ const POOL_LAYERS: readonly HealthLayer[] = ["pod", "workspace"];
  * and the routing pass are the same for every item; the live tasks, mirror rows, core rows, tries and quiet marks are read for all
  * the items in one statement each. A re-check that wakes K items thus reads what it reads for one.
  */
-export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKey }[], at: string) {
+export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKey }[], at: string, loadRows: typeof loadItemRows = loadItemRows) {
   const nowMs = Date.parse(at);
   const items = [...new Map(keyed.map((x) => [itemId(x.item), x.item] as const)).values()];
   const once = <T>(read: () => Promise<T>): (() => Promise<T>) => {
@@ -74,7 +74,7 @@ export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKe
   })).values()];
   const live = once(() => liveTasksMany(db, items));
   const mirror = once(() => loadItems(db, items, "pr"));
-  const rows = once(() => loadItemRows(db, items));
+  const rows = once(() => loadRows(db, items));
   const cfg = once(() => readConfig(db, ["pipeline_enabled"]));
   const tracked = once(() => loadTrackedRepos(db, [...new Set(items.map((i) => i.repo))]));
   const trips = once(() => loadTrips(db, { active: true }));
@@ -98,7 +98,7 @@ export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKe
     envs: once(() => loadEnvs(db, { enabled: true, nowMs })),
     ahead: once(() => aheadFor(db, nowMs)),
     quiet: once(() => loadQuiet(db, items.map(itemId))),
-    mirror, health, switches,
+    mirror, rows, health, switches,
     /** The holds next() checks before the pod and the runner, for the item (Holds). */
     async holds(item: ItemKey): Promise<Holds> {
       const id = itemId(item);

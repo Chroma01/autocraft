@@ -4,8 +4,9 @@ import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { AppError } from "../src/github/app.ts";
-import { appPermission, clearPermissionCache, freshWrite, unreadWhy, writeAccess, type AppPermission, type PermissionFn } from "../src/remote/permission.ts";
+import { appPermission, appPermissions, clearPermissionCache, freshWrite, refreshLevels, unreadWhy, writeAccess, type AppPermission, type PermissionFn } from "../src/remote/permission.ts";
 import { PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../src/data/access/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -34,6 +35,33 @@ test("the app token path answers without a session and one request serves parall
     assert.equal(row!.permission, "maintain");
     clearPermissionCache();
     assert.equal((await appPermission(db, "bob", "photocraft", { ...deps, mint: async () => { throw new Error("no app"); } })).kind, "unavailable");
+  } finally { srv.close(); }
+});
+
+test("a login's answer serves other callers while its batch waits for another's, and does not replace a level checked later", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-permission-")), "t.db"));
+  await putRepos(db, { name: "photocraft", owner: "acme" });
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }));
+  let answerSlow!: () => void;
+  const srv = createServer((req, res) => {
+    const send = () => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ permission: "write", role_name: "write" })); };
+    if (req.url!.includes("/slow/")) answerSlow = send; else send();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    clearPermissionCache();
+    const deps = { mint: async () => "tok", apiBase: `http://127.0.0.1:${(srv.address() as { port: number }).port}` };
+    const batch = appPermissions(db, ["alice", "slow"].map((login) => ({ login, repo: "photocraft" })), deps);
+    const alice = await appPermission(db, "alice", "photocraft", deps);
+    assert.equal(alice.kind === "ok" && alice.permission, "write");
+    await refreshLevels(db, "alice", (d, l, r) => appPermission(d, l, r, deps));
+    const stored = async () => (await db.all(db.k.selectFrom("repo_permissions").select(["login", "permission"]).orderBy("login"))).map((r) => [r.login, r.permission]);
+    assert.deepEqual(await stored(), [["alice", "write"]], "a refresh stores the shared answer, which its callers read from the table");
+    await savePermissions(db, [{ login: "alice", repo: "photocraft", permission: "read", checkedAt: new Date(Date.now() + 1000).toISOString() }]);
+    while (!answerSlow) await sleep(5);
+    answerSlow();
+    await batch;
+    assert.deepEqual(await stored(), [["alice", "read"], ["slow", "write"]]);
   } finally { srv.close(); }
 });
 

@@ -7,9 +7,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { finishRun, insertRun, type RunStart } from "../src/agents/runs.ts";
+import { holderId } from "../src/build/holder.ts";
 import { claimJob, markCancelQueued, markResumed } from "../src/data/jobs/index.ts";
 import { forgetDomainSetting } from "../src/db/domains.ts";
-import { assertFence, FENCED_CODE, FencedError, isFenced, setFence } from "../src/db/fence.ts";
+import { assertFence, FENCED_CODE, FencedError, isFenced, LEASE_MARGIN_MS, leaseGivenUp, setFence } from "../src/db/fence.ts";
 import { jobsWrite } from "../src/data/jobs/queue.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
@@ -166,6 +167,26 @@ test("a taken-back job that is cancelled before anyone claims it still refuses t
     await markCancelQueued(db, { ids: [p.id] }, "someone");
     for (const w of Object.values(writes(db, rowDb, p.id))) await p.scope.run(w);
     await p.scope.run(() => assertFence(db));
+  });
+});
+
+test("a job taken back makes no cluster call past the time its lease was last known to be good, nor after its own park", { skip: needsPg }, async () => {
+  await withApp(async (db) => {
+    const lease = async (ms: number) => {
+      const a = await claimed(db, holderId());
+      await db.prepare("UPDATE jobs SET held_until = ? WHERE id = ?").run(new Date(Date.now() + ms).toISOString(), a.id);
+      await a.scope.run(() => assertFence(db));
+      return a;
+    };
+    const short = await lease(LEASE_MARGIN_MS + 300);
+    await takeBack(db, short.id);
+    await sleep(350);
+    await assert.rejects(short.scope.run(() => assertFence(db)), FencedError);
+
+    const parked = await lease(600_000);
+    parked.scope.run(() => leaseGivenUp(parked.id));
+    await takeBack(db, parked.id);
+    await assert.rejects(parked.scope.run(() => assertFence(db)), FencedError);
   });
 });
 

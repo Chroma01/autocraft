@@ -1,8 +1,8 @@
 // A round's write (src/item/batch.ts reduceRound) when another writer moves one of its items between the round's facts load and
-// its write: nothing of the moved item's plan is written, the others commit, and it ends as its own step ends on the moved row. On
-// SQLite the locking read (lockItemRowsApplied) leaves the moved item out, and the next round takes it alone. On Postgres the write is
-// pipelined and its guard (guardItemRows) fails it whole: the next round takes every item again, and the last one's write runs on
-// the locking read once its guard failed.
+// its write: the moved item is left out of the write, the others commit, the moved item is taken again by the next round, and it
+// ends as its own step ends on the moved row. On Postgres the first round's write is pipelined with a guard (guardItemRows), which
+// fails all of it: the next round takes every item again, on the locking read (lockItemRowsApplied), which finds a move at once and
+// leaves out that item alone. On SQLite every round runs on the locking read.
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { afterEach, test } from "node:test";
@@ -27,8 +27,8 @@ const push = (n: number): ItemEvent => ({ item: item(n), at: T1, kind: "head-mov
 const units = () => ITEMS.map((n) => { const e = push(n); return { item: e.item as ItemKey, events: [e], at: e.at, kind: e.kind }; });
 
 /**
- * `redone` false: the locking read finds the item's event applied, so the item stays in the write and its step applies nothing, as
- * its own step would. The guard of a pipelined write fails on it in every round.
+ * `redone` false: the write's locking read finds the item's event applied, so the item stays in the write and its step applies
+ * nothing, as its own step would.
  */
 type Move = { name: string; redone?: false; before?: (w: World) => Promise<void>; move: (w: World) => Promise<void> };
 
@@ -123,10 +123,11 @@ for (const m of MOVES) test(`a round whose item moves between its load and its w
   const r = await rounds(m, 1);
   assert.deepEqual(r.others, [1, 1], "the other items' writes committed");
   if (r.pg) assert.ok(r.guards >= 1, "the pipelined write's guard ran");
-  if (!r.pg || m.redone === false) assert.ok(r.locks >= 1, "the write ran on the locking read");
-  if (m.redone === false) assert.deepEqual(r.loads, r.pg ? Array.from({ length: ROUNDS }, () => ITEMS) : [ITEMS], "no other round, or on Postgres all of them");
-  else {
-    assert.deepEqual(r.loads, [ITEMS, r.pg ? ITEMS : [MOVED]], "the next round loads what the first did not write");
+  assert.ok(r.locks >= 1, "the write ran on the locking read");
+  if (r.pg) assert.deepEqual(r.loads, [ITEMS, ITEMS], "the guard failed the first write: the next round takes every item, on the locking read");
+  else if (m.redone === false) assert.deepEqual(r.loads, [ITEMS], "no other round");
+  if (m.redone !== false) {
+    if (!r.pg) assert.deepEqual(r.loads, [ITEMS, [MOVED]], "the next round loads only the moved item");
     assert.deepEqual(r.pushedWhenReloaded, [0], "nothing of the moved item's plan was written by the first round");
   }
   assertSame(await ownSteps(m, 1), r.end);
@@ -135,7 +136,8 @@ for (const m of MOVES) test(`a round whose item moves between its load and its w
 test(`an item moved under each of ${ROUNDS} rounds takes its own step, and ends as its own step does`, async () => {
   const m = MOVES[0]!;
   const r = await rounds(m, ROUNDS);
-  assert.deepEqual(r.loads, [ITEMS, ...Array.from({ length: ROUNDS - 1 }, () => (r.pg ? ITEMS : [MOVED]))], `${ROUNDS} rounds, then no round load`);
+  // On Postgres the second round takes every item (the guard failed the first write), and commits the others.
+  assert.deepEqual(r.loads, [ITEMS, ...Array.from({ length: ROUNDS - 1 }, (_, i) => (r.pg && i === 0 ? ITEMS : [MOVED]))], `${ROUNDS} rounds, then no round load`);
   assert.deepEqual(r.pushedWhenReloaded, Array.from({ length: ROUNDS - 1 }, () => 0), "no round wrote the moved item");
   assert.deepEqual(r.others, [1, 1]);
   assertSame(await ownSteps(m, ROUNDS), r.end);
@@ -172,7 +174,7 @@ test("on Postgres, a writer that holds the item's row lock and changes its task 
       })();
     } };
     const r = await rounds(move, 1, w);
-    assert.deepEqual(r.loads, [ITEMS, ITEMS], "the round's write fails whole and its items are taken again");
+    assert.deepEqual(r.loads, [ITEMS, ITEMS], "the first round's write failed, and the next round takes its items again");
     assert.deepEqual(r.pushedWhenReloaded, [0], "nothing of its plan was written by the first round");
     assert.deepEqual(r.others, [1, 1], "the other items' writes committed");
   } finally {

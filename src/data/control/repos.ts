@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { isRepoKey, shownRepo } from "../../owners.ts";
 import { addAudit } from "./audit.ts";
-import { holdTracked, processTracked, readingMark } from "./held.ts";
+import { holdTracked, processTracked, readingMark, readOnce } from "./held.ts";
 import type { TrackedRepo } from "./types.ts";
 import type { AutoSwitch } from "../../core/scope.ts";
 
@@ -31,9 +31,12 @@ export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<st
     return trackedReposOf(want ? held.filter((r) => want.has(r.name)) : held);
   }
   const q = queryDb(db);
-  const mark = readingMark(db);
-  const rows = await q.all(trackedReposQuery(db));
-  holdTracked(db, mark, rows);
+  const rows = await readOnce(db, "tracked", async () => {
+    const mark = readingMark(db);
+    const read = await q.all(trackedReposQuery(db));
+    holdTracked(db, mark, read);
+    return read;
+  });
   const want = names && new Set(names);
   return trackedReposOf(want ? rows.filter((r) => want.has(r.name)) : rows);
 }

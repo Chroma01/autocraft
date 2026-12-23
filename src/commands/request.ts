@@ -210,7 +210,7 @@ const STORE: RequestStore = {
   reduceEach: async (db, events) => {
     if (events.length === 1) { await reduceItem(db, events[0]!, undefined, { afterCommit: "background" }); return; }
     const done = await reduceRound(db, events.map((e) => ({ item: e.item, events: [e], at: e.at, kind: e.kind })));
-    for (const e of events) { const r = done.get(itemId(e.item)); if (r && !r.ok) throw r.error; }
+    for (const e of events) { const r = done.get(itemId(e.item)); if (!r?.ok) throw r?.error ?? new Error(`${itemId(e.item)} was not written: too many writes failed`); }
   },
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),

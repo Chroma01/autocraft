@@ -5,8 +5,9 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
 import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ref, type Eb } from "../../db/kx.ts";
 import { approvedLaneJob, openRunCall, resumingJobs } from "../jobs/fragments.ts";
-import { loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
+import { deferWakeJobs, loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
+import { deferFinishRuns } from "../inference/index.ts";
 import { finishCalls } from "./calls-unlease.ts";
 import { DECLARED_CALLS_MAX, ITEM_WITHDRAWN_PREFIX, callDomain, callsWrite, dropQueueCache, jobCallsDomain, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
 import { itemsGoneExpr } from "./cross.ts";
@@ -374,24 +375,45 @@ async function withdrawWhere(db: Db, reason: string, now: number, where: (eb: Eb
 /** Withdraws calls in the given states with a per-row reason and finishes their runs in the same transaction. Returns the ids withdrawn. */
 export async function withdrawCalls(db: Db, rows: { id: number; reason: string }[], opts: { states?: string[]; now?: number } = {}): Promise<number[]> {
   if (!rows.length) return [];
-  const now = opts.now ?? Date.now(), states = opts.states ?? ["queued", "leased"];
+  const now = opts.now ?? Date.now(), states = opts.states ?? OPEN_CALL;
   const q = queryDb(db);
   const reasons = new Map(rows.map((r) => [r.id, r.reason]));
   const ended = await callsWrite(db, reasons.size <= DECLARED_CALLS_MAX ? [...reasons.keys()].map(callDomain) : [], async () => {
     const out: { id: number; run_id: number | null }[] = [];
-    for (const chunk of batches(rows.map((r) => ({ id: r.id, reason: r.reason })))) {
-      const v = valuesTable(db, chunk, { id: "bigint", reason: "text" }, "v");
-      const got = await q.all((q.k.updateTable("main.remote_calls") as any).from(v)
-        .set((eb: Eb) => ({ state: "failed", error: eb.ref("v.reason"), ended_at: now, queued_ms: queuedMsAfter(db, eb, now), queued_since: null }))
-        .where((eb: Eb) => eb.and([eb("remote_calls.id", "=", eb.ref("v.id")), eb("remote_calls.state", "in", states)])).returning(["remote_calls.id as id", "remote_calls.run_id as run_id"]));
+    for (const chunk of batches(rows)) {
+      const got = await q.all(withdrawal(db, chunk, states, now).returning(["remote_calls.id as id", "remote_calls.run_id as run_id"]));
       out.push(...got.map((r: any) => ({ id: Number(r.id), run_id: r.run_id as number | null })));
     }
     await finishCalls(db, out.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reasons.get(r.id)!, summary: "withdrawn" })));
-    await wakeCallJobs(db, out.map((r) => r.id));
+    if (db.defers()) await deferWakeJobs(db, out.map((r) => wakeKey.call(r.id)));
+    else await wakeCallJobs(db, out.map((r) => r.id));
     return out;
   });
   if (ended.length) dropQueueCache(db);
   return ended.map((r) => r.id);
+}
+
+const OPEN_CALL: readonly string[] = ["queued", "leased"];
+
+/** The update of withdrawCalls: those of `rows` in one of `states` fail with their own reason. */
+const withdrawal = (db: Db, rows: readonly { id: number; reason: string }[], states: readonly string[], now: number) =>
+  (queryDb(db).k.updateTable("main.remote_calls") as any).from(valuesTable(db, rows.map((r) => ({ id: r.id, reason: r.reason })), { id: "bigint", reason: "text" }, "v"))
+    .set((eb: Eb) => ({ state: "failed", error: eb.ref("v.reason"), ended_at: now, queued_ms: queuedMsAfter(db, eb, now), queued_since: null }))
+    .where((eb: Eb) => eb.and([eb("remote_calls.id", "=", eb.ref("v.id")), eb("remote_calls.state", "in", [...states])]));
+
+/**
+ * withdrawCalls for open calls whose rows the caller's write has locked, with the run each one had (`runId`): deferred in a pipelined
+ * write. The caller wakes the jobs parked on the calls (wakeKey.call).
+ */
+export async function withdrawHeldCalls(db: Db, rows: readonly { id: number; runId: number | null; reason: string }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db), now = Date.now();
+  for (const chunk of batches(rows)) {
+    const update = withdrawal(db, chunk, OPEN_CALL, now);
+    if (q.defers()) await q.defer(update); else await q.run(update);
+  }
+  await deferFinishRuns(db, rows.flatMap((r) => (r.runId === null ? [] : [{ id: r.runId, state: "failed" as const, error: r.reason, summary: "withdrawn" }])));
+  dropQueueCache(db);
 }
 
 /**
@@ -455,10 +477,20 @@ export async function withdrawUnownedItemCalls(db: Db, a: { ref: string; steps: 
  */
 export async function withdrawGoneItemCalls(db: Db, refs: readonly { repo: string; number: number }[], now: number = Date.now()): Promise<number[]> {
   if (!refs.length) return [];
-  const named = (eb: Eb) => eb.exists(schemaEb(eb).selectFrom("main.remote_call_items as ni").select(eb.lit(1).as("one")).where("ni.call_id", "=", ref<number>("remote_calls.id"))
-    .where(tupleIn(db, ["ni.repo", "ni.number"], refs.map((r) => [r.repo, r.number] as const), ["text", "bigint"])));
-  return await withdrawGone(db, now, named);
+  return await withdrawGone(db, now, naming(db, refs));
 }
+
+/** The calls withdrawGoneItemCalls withdraws for `refs` (not empty), as a statement for a write that ends the items in the same message: with no row there is nothing to withdraw. */
+export const goneItemCalls = (db: Db, refs: readonly { repo: string; number: number }[]) => queryDb(db).k.selectFrom("main.remote_calls").select("id").where((eb) => goneExpr(eb, naming(db, refs)));
+
+/** A call that names one of `refs`. */
+const naming = (db: Db, refs: readonly { repo: string; number: number }[]) => (eb: Eb) =>
+  eb.exists(schemaEb(eb).selectFrom("main.remote_call_items as ni").select(eb.lit(1).as("one")).where("ni.call_id", "=", ref<number>("remote_calls.id"))
+    .where(tupleIn(db, ["ni.repo", "ni.number"], refs.map((r) => [r.repo, r.number] as const), ["text", "bigint"])));
+
+/** A queued call whose items all merged or closed (itemsGoneExpr), within `more`. */
+const goneExpr = (eb: Eb, more: (eb: Eb) => Expression<SqlBool> | null): Expression<SqlBool> => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
+  itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]);
 
 /** Withdraws every queued call whose items all merged or closed (itemsGoneExpr), however they got there: the maintenance sweep's backstop for sync. Returns the ids withdrawn. */
 export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promise<number[]> {
@@ -466,8 +498,7 @@ export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promi
 }
 
 const withdrawGone = async (db: Db, now: number, more: (eb: Eb) => Expression<SqlBool> | null): Promise<number[]> =>
-  await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
-    itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]), { declare: true });
+  await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => goneExpr(eb, more), { declare: true });
 
 /** Sets the claim level of the queued calls of each item (the highest level named when a call has several items). */
 export async function setCallLevels(db: Db, rows: { ref: string; level: number }[]): Promise<number> {

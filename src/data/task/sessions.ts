@@ -8,8 +8,11 @@ import { takeRepliesQuery } from "../runners/calls-read.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult, TurnState } from "../../task/contract.ts";
+import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, Task, TaskKind, TaskResult, TaskState, TurnState } from "../../task/contract.ts";
+import type { NewWorkspace } from "../build/index.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
+import { domainWrite } from "../../db/domain-write.ts";
+import { sessionWorkspaceDomain } from "../../db/domains.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
 type Raw = Record<string, any>;
@@ -64,6 +67,46 @@ const sessionUpdate = (db: Db, id: number, patch: SessionPatch) => queryDb(db).k
 })).where("id", "=", id).where("state", "=", "live");
 
 /**
+ * Requests workspace `row` for live session `o.sessionId`: inserts it, moves the session to it at `o.head` and, with `o.runId`, notes
+ * it on that live run (requested_workspace_id), so the run's next job finds it while it starts. Its id, or null with nothing
+ * written when the session is not live. One commit under the session's own domain, not the workspace slots' or the item's: the
+ * claim that started the run counted its slot as an unplaced run, and this write moves that count to the workspace row and the
+ * session that holds it at once, so a claim counting the slots meanwhile counts it once either way (src/item/facts.ts
+ * workspacePool). It writes no item core row. On Postgres one statement and one round trip.
+ */
+export async function requestSessionWorkspace(db: Db, row: NewWorkspace, o: { sessionId: number; head: string; runId?: number }): Promise<number | null> {
+  const q = queryDb(db);
+  const locks = [sessionWorkspaceDomain(o.sessionId)], why = "rows outside the session's workspace request";
+  if (db.dialect === "postgres") {
+    const k = q.k as any;
+    const names = Object.keys(row) as (keyof NewWorkspace)[];
+    const v = kx.valuesTable(db, [row], Object.fromEntries(names.map((n) => [n, typeof row[n] === "number" ? "bigint" as const : "text" as const])), "v");
+    const id = (eb: any) => eb.cast("w.id", "text");
+    let stmt = k.with("s", (c: any) => c.selectFrom("main.item_sessions").select("id").where("id", "=", o.sessionId).where("state", "=", "live").forUpdate())
+      .with("w", (c: any) => c.insertInto("main.workspaces").columns(names)
+        .expression((eb: any) => eb.selectFrom("s").innerJoin(v, (j: any) => j.onTrue()).select(names.map((n) => `v.${n}`))).returning("id"))
+      .with("m", (c: any) => c.updateTable("main.item_sessions").from("w").set((eb: any) => ({ workspace_id: id(eb), head: o.head }))
+        .where("item_sessions.id", "=", o.sessionId).where("item_sessions.state", "=", "live"));
+    if (o.runId !== undefined) {
+      stmt = stmt.with("r", (c: any) => c.updateTable("main.task_runs").from("w").set((eb: any) => ({ requested_workspace_id: id(eb) }))
+        .where("task_runs.id", "=", o.runId).where("task_runs.ended_at", "is", null));
+    }
+    const request = stmt.selectFrom("w").select("w.id");
+    const [out] = db.inTransaction("write") ? await domainWrite(db, locks, why, () => q.batch([request])) : await q.batch([request], { locks });
+    const made = out!.rows[0] as { id: unknown } | undefined;
+    return made ? Number(made.id) : null;
+  }
+  return await domainWrite(db, locks, why, async () => {
+    if (!await q.get(q.k.selectFrom("main.item_sessions").select("id").where("id", "=", o.sessionId).where("state", "=", "live"))) return null;
+    const id = Number((await q.get(q.k.insertInto("main.workspaces").values(row).returning("id")))!.id);
+    await q.run(sessionUpdate(db, o.sessionId, { workspaceId: String(id), head: o.head }));
+    const note = o.runId === undefined ? null : runNote(db, o.runId, { requestedWorkspaceId: String(id) });
+    if (note) await q.run(note);
+    return id;
+  });
+}
+
+/**
  * Ends a live session once: the workspace the ended row held (which a workspace request may have set after the caller read
  * the session), or null when it had ended. 1 statement.
  */
@@ -72,6 +115,60 @@ export async function endSessionRow(db: Db, id: number, at: string): Promise<{ w
   const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
     .where("id", "=", id).where("state", "=", "live").returning(["id", "workspace_id"]))));
   return r ? { workspaceId: str(r.workspace_id) } : null;
+}
+
+/** Ends live sessions whose rows the caller's write has locked, each at its own time: 1 statement, deferred in a pipelined write. */
+export async function endHeldSessions(db: Db, rows: readonly { id: number; at: string }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  const update = (q.k.updateTable("main.item_sessions") as any).from(kx.valuesTable(db, rows, { id: "bigint", at: "text" }, "v"))
+    .set((eb: kx.Eb) => ({ state: "ended", ended_at: eb.ref("v.at") }))
+    .where((eb: kx.Eb) => eb.and([eb("item_sessions.id", "=", eb.ref("v.id")), eb("item_sessions.state", "=", "live")]));
+  if (q.defers()) await q.defer(update); else await q.run(update);
+}
+
+/**
+ * Of sessions `ids`, those still live, oldest first; inside a write on Postgres their rows are locked for it, so a workspace
+ * request that moves one (updateSession) has either committed and shows here, or waits and then finds the session ended. 1 statement.
+ */
+export async function lockLiveSessions(db: Db, ids: readonly number[]): Promise<ItemSession[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("main.item_sessions").select(kx.cols("item_sessions")).where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "live").orderBy("id");
+  return sessionRowsOf(await q.all(db.dialect === "postgres" ? sel.forUpdate() : sel));
+}
+
+/** endSessionRow for sessions `ids`: the ids that ended, each once. 1 statement. */
+export async function endSessionRows(db: Db, ids: readonly number[], at: string): Promise<Set<number>> {
+  if (!ids.length) return new Set();
+  const q = queryDb(db);
+  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
+    .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "live").returning("id"))));
+  return new Set(rows.map((r) => Number(r.id)));
+}
+
+/** The ids of the workspaces sessions `ids` name now, for a statement that reads those workspaces' rows. */
+export const sessionWorkspaceIds = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.item_sessions")
+  .select((eb) => eb.cast<number>("workspace_id", "bigint").as("id")).where(kx.inList(db, "id", ids, "bigint")).where("workspace_id", "is not", null);
+
+/** What decides whether an item's live sessions may end: its state (null: it has no row) and its live tasks. */
+export type SessionItem = { state: string | null; tasks: Pick<Task, "sessionId" | "state">[] };
+
+/** The items of the live sessions, or of those among `ids`, by `repo#number`. 1 statement. */
+export async function sessionItems(db: Db, ids?: readonly number[]): Promise<Map<string, SessionItem>> {
+  const q = queryDb(db);
+  const items = q.k.selectFrom("main.item_sessions").select(["repo", "number"]).distinct().where("state", "=", "live").$if(ids !== undefined, (b) => b.where(kx.inList(db, "id", ids!, "bigint")));
+  const rows = await q.all(q.k.selectFrom(items.as("i"))
+    .leftJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "i.repo").onRef("st.number", "=", "i.number"))
+    .leftJoin("main.tasks as t", (j) => j.onRef("t.repo", "=", "i.repo").onRef("t.number", "=", "i.number").on("t.state", "in", ["queued", "running"]))
+    .select(["i.repo", "i.number", "st.state as item_state", "t.id as task_id", "t.session_id", "t.state as task_state"]));
+  const out = new Map<string, SessionItem>();
+  for (const r of rows) {
+    const key = `${r.repo}#${r.number}`;
+    const it = out.get(key) ?? out.set(key, { state: r.item_state, tasks: [] }).get(key)!;
+    if (r.task_id !== null) it.tasks.push({ sessionId: r.session_id === null ? null : Number(r.session_id), state: r.task_state as TaskState });
+  }
+  return out;
 }
 
 /** The item's sessions, oldest first. 1 statement. */

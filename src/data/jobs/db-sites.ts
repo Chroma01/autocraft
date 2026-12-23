@@ -65,3 +65,7 @@ export function mergeDbSites(before: string | null | undefined, ...runs: readonl
   if (other.statements || other.roundTrips || other.rows || other.ms) out.push(other);
   return out.map((e) => ({ ...e, ms: Math.round(e.ms * 1000) / 1000 }));
 }
+
+/** The `n` sites of a job's record with the most round trips, as text: `src/a.ts:12 340, src/b.ts:7 21`; the folded rest is not a site. */
+export const topSitesText = (sites: readonly JobDbSite[], n = 3): string =>
+  sites.filter((s) => s.site !== OTHER_SITE && s.roundTrips > 0).sort((a, b) => b.roundTrips - a.roundTrips).slice(0, n).map((s) => `${s.site} ${s.roundTrips}`).join(", ");

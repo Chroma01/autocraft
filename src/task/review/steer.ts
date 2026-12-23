@@ -67,16 +67,19 @@ export function steerNote(record: Pick<ReviewSteer, "from" | "to">, scope: strin
 export const STEER_STEP = "steer";
 
 /**
- * For someone else's push to `head` that kept the running reviews `taskIds`: queues one `steer` job per review. The steer reads
+ * For someone else's pushes that kept running reviews: queues one `steer` job per review, all together. The steer reads
  * git and writes into the review's workspace pod, which only the runner and the job workers can reach, and a fetch of a large
  * repository takes minutes; the item core's step that kept the reviews may run anywhere and must not wait for it.
  */
-export async function queueSteers(db: Db, item: ItemKey, taskIds: readonly number[], head: string): Promise<void> {
-  if (!taskIds.length) return;
-  await enqueueJobs(db, [...new Set(taskIds)].map((task) => ({
+export async function queueSteers(db: Db, steers: readonly KeptReviews[]): Promise<void> {
+  const jobs = steers.flatMap(({ item, taskIds, head }) => [...new Set(taskIds)].map((task) => ({
     step: STEER_STEP, params: { repo: item.repo, number: item.number, task, head, lane: "approved" }, repo: item.repo, by: "core",
   })));
+  if (jobs.length) await enqueueJobs(db, jobs);
 }
+
+/** The running reviews `taskIds` of `item` that someone else's push to `head` kept. */
+export type KeptReviews = { item: ItemKey; taskIds: readonly number[]; head: string };
 
 /**
  * For someone else's push to `head` that kept the running reviews `taskIds`: steers each (steerReview). A failure is logged and

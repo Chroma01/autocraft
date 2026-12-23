@@ -17,7 +17,7 @@ import { handLate } from "../task/kinds/implement.ts";
 import { GIVEN_BACK, harnessTask, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { unpushedBlockers } from "../task/outside.ts";
 import { itemId, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent } from "../item/contract.ts";
-import { drainInbox, emit } from "../item/events.ts";
+import { drainInbox, emit, type DueCheck } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { prepareStep, recheckItem, reduce, reduceItem, type RecheckRounds } from "../item/reduce.ts";
@@ -36,7 +36,7 @@ import { restrictedStarter } from "../remote/restricted.ts";
 import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
-import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
+import { codeVersion, coreHealthOf, loadCoreHealth, released, releasedIn, releaseFaults, storeLayerHealth, type CoreHealth } from "./core-health.ts";
 import { emitAutoEligible, type IdleCache } from "../item/auto-rule.ts";
 import { emitAutoReview } from "../item/auto-review.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
@@ -128,29 +128,39 @@ export const LAYER_PROBE_MS = 5 * 60_000;
  * the drain and the re-check take turns going first, so neither keeps the other from running.
  */
 export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
-  if (!(await coreOn(db))) return OFF;
-  // The facts of the items it reduces read the queue ahead of each (core-route.ts aheadFor): one pass, outside the writes.
-  await primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`));
-  const flips = await healthFlips(db, now, deps);
-  const cfg = await freshConfig(db, [SETTINGS.coreDueAt.name, SETTINGS.coreDuePart.name]);
+  // One wave: the settings the step decides by, the layers waited on, and the queue ahead of each item (core-route.ts aheadFor), which
+  // the facts of the items it reduces read.
+  const [cfg, waited] = await db.together(() => Promise.all([
+    freshConfig(db, [SETTINGS.coreV2.name, SETTINGS.coreDueAt.name, SETTINGS.coreDuePart.name, SETTINGS.coreHealth.name]), infraWaitLayers(db),
+    primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`)),
+  ]));
+  if (!cfg.coreV2) return OFF;
+  const flips = await healthFlips(db, now, { health: coreHealthOf(cfg.coreHealth), waited }, deps);
   const mark = cfg.coreDueAt, part = duePartOf(cfg.coreDuePart);
   // Events a commit stored and never applied (a crash, a failed reduce whose retry came due): one `core-inbox` round (src/db/path-meter.ts).
-  const drain = () => metered(db, "core-inbox", () => drainInbox(db, now, undefined, o.timeUp ? { timeUp: o.timeUp } : {}));
-  const due = !!part || mark === null || mark < now;
+  const drain = (due?: DueCheck) => metered(db, "core-inbox", () => drainInbox(db, now, undefined, { ...(o.timeUp ? { timeUp: o.timeUp } : {}), ...(due ? { due } : {}) }));
+  const goesOn = "the time-due re-check goes on in the next item step";
   if (part?.lead === "drain") {
-    const r = await timeDue(db, now, mark, part, "time", o);
+    const r = await timeDue(db, now, mark, part, o);
     const drained = o.timeUp && (await o.timeUp()) ? 0 : await drain();
-    return { did: flips + r.changed + drained, ...(!r.done && { note: "the time-due re-check goes on in the next item step" }) };
+    return { did: flips + r.changed + drained, ...(!r.done && { note: goesOn }) };
   }
-  const drained = await drain();
-  if (!due) return { did: flips + drained };
-  if (o.timeUp && (await o.timeUp())) {
-    // The window is fixed now, and the re-check goes first in the next item step, so the drain cannot keep it from running.
-    await writeSetting(db, SETTINGS.coreDuePart.name, `${part?.at ?? now} ${part?.after ?? ""} drain`);
-    return { did: flips + drained, note: "the time-due re-check goes on in the next item step" };
+  if (!part && mark !== null && mark >= now) return { did: flips + (await drain()) };
+  const due: DueCheck = {
+    mark, end: part?.at ?? now, after: part?.after ?? null,
+    stored: async () => {
+      await writeSetting(db, SETTINGS.coreDueAt.name, due.end);
+      if (part) await writeSetting(db, SETTINGS.coreDuePart.name, "");
+    },
+  };
+  const drained = await drain(due);
+  if (!due.done) {
+    // Its window is fixed now, and it goes first in the next item step, so the drain cannot keep it from running.
+    const keep = writeSetting(db, SETTINGS.coreDuePart.name, duePartText(due.end, due.after, "drain"));
+    if (due.error === undefined) await keep;
+    else { await keep.catch(() => undefined); throw due.error; }
   }
-  const r = await timeDue(db, now, mark, part, "drain", o);
-  return { did: flips + drained + r.changed, ...(!r.done && { note: "the time-due re-check goes on in the next item step" }) };
+  return { did: flips + drained + (due.reduced ?? []).filter((r) => r.changed).length, ...(!due.done && { note: goesOn }) };
 }
 
 /**
@@ -158,11 +168,11 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
  * wait from when it came due), its items stepped at `now`. Done: core_due_at moves to the window's end. Stopped by the deadline or
  * by a failure that is not an item's own (RecheckRounds): core_due_part keeps where it got to, with `lead`, which went first.
  */
-async function timeDue(db: Db, now: string, mark: string | null, part: DuePart | null, lead: DuePart["lead"], o: StepOptions): Promise<{ changed: number; done: boolean }> {
-  const end = part?.at ?? now;
+async function timeDue(db: Db, now: string, mark: string | null, part: DuePart, o: StepOptions): Promise<{ changed: number; done: boolean }> {
+  const end = part.at;
   return await metered(db, "core-item", async () => {
-    const rounds: RecheckRounds = { after: part?.after ?? null, ...(o.timeUp && { stop: o.timeUp }) };
-    const keep = () => writeSetting(db, SETTINGS.coreDuePart.name, `${end} ${rounds.after ?? ""} ${lead}`);
+    const rounds: RecheckRounds = { after: part.after, ...(o.timeUp && { stop: o.timeUp }) };
+    const keep = () => writeSetting(db, SETTINGS.coreDuePart.name, duePartText(end, rounds.after, "time"));
     let out;
     try {
       out = await reduce(db, { kind: "time-due", at: now, keys: [] }, { ...(mark !== null && { after: mark }), dueBy: end, rounds });
@@ -172,7 +182,7 @@ async function timeDue(db: Db, now: string, mark: string | null, part: DuePart |
     }
     if (rounds.done) {
       await writeSetting(db, SETTINGS.coreDueAt.name, end);
-      if (part) await writeSetting(db, SETTINGS.coreDuePart.name, "");
+      await writeSetting(db, SETTINGS.coreDuePart.name, "");
     } else await keep();
     noteUnits(out.length);
     return { changed: out.filter((r) => r.changed).length, done: !!rounds.done };
@@ -181,6 +191,9 @@ async function timeDue(db: Db, now: string, mark: string | null, part: DuePart |
 
 /** A stored time-due part (SETTINGS.coreDuePart): the end of its window, the last item it tried, and which went first in its job. */
 type DuePart = { at: string; after: string | null; lead: "drain" | "time" };
+
+/** A time-due part as it is stored (duePartOf reads it). */
+const duePartText = (end: string, after: string | null, lead: DuePart["lead"]): string => `${end} ${after ?? ""} ${lead}`;
 
 /** The stored time-due part; null when none. */
 function duePartOf(v: string | null): DuePart | null {
@@ -196,9 +209,10 @@ function duePartOf(v: string | null): DuePart | null {
  * (layersToProbe) run, and the infra waits on a layer are re-checked when its check passed (whether or not that changed what was
  * stored) or flipped to failing. Checks run at most every LAYER_PROBE_MS per layer, and only while something needs them.
  */
-async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {
+async function healthFlips(db: Db, now: string, read: LayerReads, deps?: Partial<CoreDeps>): Promise<number> {
   let n = 0;
-  if (await releaseFaults(db, deps?.codeVersion ?? codeVersion(), now)) {
+  const version = deps?.codeVersion ?? codeVersion();
+  if (!releasedIn(read.health, version, now) && await releaseFaults(db, version, now)) {
     // Events the reducer failed on to the end of the retry series: new code may apply them.
     await releaseFailedInbox(db, now);
     await emit(db, { kind: "health-changed", layer: "harness", healthy: true, at: now, keys: [{ kind: "infra", ref: "harness" }] });
@@ -206,7 +220,7 @@ async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promi
   }
   const probe = deps?.probe ?? (deps?.session ? null : probeLayers);
   if (!probe) return n;
-  const layers = await layersToProbe(db, Date.parse(now));
+  const layers = layersToProbe(read, Date.parse(now));
   if (!layers.length) return n;
   const found = await probe(db, layers);
   const flips = await storeLayerHealth(db, found, now);
@@ -214,20 +228,20 @@ async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promi
   // infra retries waits for a pass after its last failure (next.ts queuedHold).
   const sent = new Map<InfraLayer, boolean>([...flips.filter((x) => !x.healthy).map((x) => [x.layer, false] as const), ...[...found].filter(([, ok]) => ok)]);
   const recovered = new Set(flips.filter((x) => x.healthy).map((x) => x.layer));
-  for (const [layer, healthy] of sent) {
-    await emit(db, { kind: "health-changed", layer, healthy, ...(recovered.has(layer) && { recovered: true as const }), at: now, keys: [{ kind: "infra", ref: layer }] });
-    n++;
-  }
-  return n;
+  await emit(db, ...[...sent].map(([layer, healthy]) => ({ kind: "health-changed" as const, layer, healthy, ...(recovered.has(layer) && { recovered: true as const }), at: now, keys: [{ kind: "infra" as const, ref: layer }] })));
+  return n + sent.size;
 }
+
+/** The stored core health and the layers an item waits on in an infra wait. */
+type LayerReads = { health: CoreHealth; waited: readonly string[] };
 
 /**
  * The layers whose health check is due: a layer with a check that an item waits on in an infra wait, or whose last check
  * failed, and that was not checked in the last LAYER_PROBE_MS. Layers nothing waits on are not checked.
  */
-async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
-  const seen = (await loadCoreHealth(db)).layers;
-  const waited = new Set<string>(await infraWaitLayers(db));
+function layersToProbe(read: LayerReads, nowMs: number): InfraLayer[] {
+  const seen = read.health.layers;
+  const waited = new Set<string>(read.waited);
   return probedLayers().filter((l) => {
     const s = seen[l];
     if (!waited.has(l) && s?.healthy !== false) return false;
@@ -241,7 +255,7 @@ async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
  */
 export async function itemWork(db: Db, now: string): Promise<boolean> {
   if (!(await released(db, codeVersion(), now))) return true;
-  if ((await layersToProbe(db, Date.parse(now))).length) return true;
+  if (layersToProbe({ health: await loadCoreHealth(db), waited: await infraWaitLayers(db) }, Date.parse(now)).length) return true;
   if (await inboxDue(db, now)) return true;
   const cfg = await freshConfig(db, [SETTINGS.coreDueAt.name, SETTINGS.coreDuePart.name]);
   if (duePartOf(cfg.coreDuePart)) return true;

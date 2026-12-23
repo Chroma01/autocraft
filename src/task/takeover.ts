@@ -16,7 +16,7 @@ import { loadTask } from "../data/task/index.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { exec, fixupDir, Git, GitKilledError } from "../github/git.ts";
 import { isOwnLogin, ownLogins } from "../github/identity.ts";
-import { freshWrite, type PermissionFn } from "../remote/permission.ts";
+import { freshWrites, type PermissionFn } from "../remote/permission.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ghNameOf, ownerOf } from "../owners.ts";
 import { t } from "../i18n/index.ts";
@@ -54,14 +54,14 @@ export type TakeoverDeps = {
 
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 300);
 
-/** TakeoverDeps.read over GitHub's `querier`, with each login's write access from `permission` (default: the GitHub App). */
+/** TakeoverDeps.read over GitHub's `querier`, with the logins' write access from `permission` (default: the GitHub App). */
 export const reviewReader = (querier: () => Querier, permission?: PermissionFn): TakeoverDeps["read"] =>
   async (db, task, ids) => {
     const { repo, number } = task.item;
     try {
       const own = await ownLogins(db, repo);
       return await readReviewTexts(querier(), repo, number, ids, {
-        access: (login) => freshWrite(db, login, repo, permission),
+        access: (logins) => freshWrites(db, logins, repo, permission),
         // A bare app slug is not taken as AutoCraft's: a person may have that name.
         own: (login) => isOwnLogin(own, login) && !own.has(`${login.toLowerCase()}[bot]`),
       });

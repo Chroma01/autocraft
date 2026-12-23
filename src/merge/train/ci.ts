@@ -8,33 +8,38 @@
 // replaced does not count. The repo's optional checks and AutoCraft's own merge check play no part. In a repo with no CI,
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
 import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, type RequiredReading } from "../required-checks.ts";
-import { cancelTasks, ciRunKey, loadCiRunsAt, type CiConclusion, type CiRunRow } from "../../data/build/index.ts";
+import { cancelTasks, ciRunKey, loadCiRunsAt, loadTasks, type CiConclusion, type CiRunRow, type TaskRecord } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarChecks, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
+import { carStartsBegun, carStartsEnded, loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadBatches, loadRunApprovals, markRereads, MERGE_LANE_LEASE_MS, MergeLaneLost, recordCars, RUNS_DENIED, savePrHeadFailures, saveRunResults, tipBuildPassed, updateCars, type BatchView, type CarPatch, type CarRecord, type CheckFailures, type RunResult } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
-import { cloneTask, createTask, getTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
+import { cloneTask, createTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
-import { buildTestPlanOf, repoToolchain } from "../../build/toolchain-choice.ts";
+import { buildTestPlanOf, repoToolchain, type ToolchainChoice } from "../../build/toolchain-choice.ts";
 import { ownPrSelect } from "../../github/adopt.ts";
-import { branchOf, forkOf } from "../../github/fork.ts";
+import { branchOf, findFork, forkOf } from "../../github/fork.ts";
+import { ownLogins } from "../../github/identity.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { readHeads, type PrHead } from "../../github/pr-checks.ts";
+import { readHeads } from "../../github/pr-checks.ts";
 import { isRateLimited, rateLimited, refusedWrite } from "../../github/unsent.ts";
-import { ghCancelOwnRuns, ghClosePr, ghEditBatchPr, ghOpenPr, ghRerunMainFailed, pushOwnBranch, type Writer } from "../../github/write.ts";
+import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghOpenPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, type Writer } from "../../github/write.ts";
 import { AUTO_RULE, ciReportBoundMs, MERGE_CHECK_NAME, type By, type FailingTest, type ItemRow } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
+import { repoDisabledText } from "../../core/scope.ts";
+import { loadCoreOn, loadRepoGuards, trainBreak, type AlongWrite } from "../../data/control/index.ts";
 import { slugOf } from "../../owners.ts";
+import { JobEndedError } from "../../runner/job-scope.ts";
 import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts";
 import { hasKnownBuild } from "../../task/build-check.ts";
 import { BatchGit } from "../batch-git.ts";
-import { getBatch, MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
-import { approveBatchRuns, markReread, STALE_RUNS_NOTE } from "../ci-approval.ts";
+import { MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
+import { approveBatchRuns, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
-import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailure, OwnCi, RerunStart, TipGreen, TrainDeps } from "./types.ts";
+import { takeStoredCi, type FirstReads } from "./reads.ts";
+import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
@@ -75,6 +80,7 @@ export const TIP_BUILD_JOB = "AutoCraft tip build";
 
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
 const oneLine = (s: string, n = 300): string => s.replace(/\s+/g, " ").trim().slice(0, n);
+const textOf = (e: unknown): string => oneLine(String((e as Error).message ?? e));
 
 /** A GitHub login as it may be named in a PR text; anything else (not a login) is not named. */
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
@@ -282,8 +288,8 @@ type JobJson = { name?: string; status?: string; conclusion?: string | null; com
 /** The jobs of a run are read while it goes on (to find a failed job before it ends) and when it did not pass. */
 const readsJobs = (r: TipRun): boolean => !awaitsApproval(r) && (r.status !== "completed" || !PASSED.has(r.conclusion ?? ""));
 
-/** `readHead`: reads a head's failed logs for its failing set (tests replace it). */
-export type CarCiOptions = { log?: (line: string) => void; readHead?: HeadRead };
+/** `readHead`: reads a head's failed logs for its failing set (tests replace it). `reads`: what the pass this CarCi serves read first. */
+export type CarCiOptions = { log?: (line: string) => void; readHead?: HeadRead; reads?: FirstReads };
 
 /** The GitHub CarCi. Every read and write goes through `deps.exec`; writes go through src/github/write.ts. Reads throw when GitHub cannot be read. */
 export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarCi {
@@ -310,7 +316,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
     if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo;
-    const branch = await branchOf(db, repo);
+    const branch = o.reads?.branch ?? await branchOf(db, repo);
     let names: Set<string> | null = null;
     // Each side: true or false once read, null when it could not be read.
     let ruleStrict: boolean | null = null;
@@ -380,25 +386,25 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return { sha, checks, statuses, runs, jobs };
   }
 
-  async function judgeAt(repo: string, sha: string): Promise<{ facts: TipFacts; judged: TipJudgement; rules: TipRules }> {
-    const facts = await factsAt(repo, sha);
+  /** What a tip of the repo is judged by; one reading serves every car of a pass. */
+  async function tipRules(repo: string): Promise<TipRules> {
     const [optional, required, ours] = await Promise.all([optionalChecks(db, repo), rulesOf(repo).then((x) => x.names), ciRepos(db)]);
-    const rules: TipRules = { optional: optionalMatcher(optional), required, expected: ours.has(repo) ? [CI_CHECK_NAME] : [] };
-    return { facts, judged: judgeTip(facts, rules, at()), rules };
+    return { optional: optionalMatcher(optional), required, expected: ours.has(repo) ? [CI_CHECK_NAME] : [] };
   }
 
-  /** The repo-level grant for the car's writes: every member is in the merge queue at its car head (a person approved its merge). */
-  async function carGrant(car: Car): Promise<GuardedRepo | null> {
-    return (await carGrantRows(car))?.g ?? null;
+  async function judgeAt(repo: string, sha: string): Promise<TipJudgement> {
+    const facts = await factsAt(repo, sha);
+    return judgeTip(facts, await tipRules(repo), at());
   }
-  /** carGrant, with the members' item rows it read. */
-  async function carGrantRows(car: Car): Promise<{ g: GuardedRepo; rows: Map<string, ItemRow> } | null> {
+
+  /** The repo-level grant for a rerun of the car's jobs: every member is in the merge queue at its car head (a person approved its merge). */
+  async function carGrant(car: Car): Promise<GuardedRepo | null> {
     const rows = await loadItemRows(db, car.members.map((m) => ({ repo: car.repo, number: m.number })));
     const members = car.members.map((m) => ({ ok: rows.get(`${car.repo}#${m.number}`)?.mergeQueued?.head === m.head }));
     if (!members.length || !members.every((m) => m.ok)) return null;
     const g = await guardRepo(db, car.repo, "merge", "pipeline", undefined, { members });
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
-    return { g, rows };
+    return g;
   }
   /** Closing the car's own PR and cancelling its runs is cleanup: it passes whatever the switches say. */
   async function closeOwnGrant(repo: string): Promise<GuardedRepo | null> {
@@ -414,9 +420,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return (await loadCiRunsAt(db, [t])).get(ciRunKey(t)) ?? null;
   }
 
-  /** The car's AutoCraft CI run while its final check is not on GitHub (CarCiReading `ownCi`); decideFailure bounds the wait. */
-  async function ownCiOf(car: Car): Promise<OwnCi | null> {
-    const run = await ownCiRun(car);
+  /** A car's AutoCraft CI run while its final check is not on GitHub (CarCiReading `ownCi`); decideFailure bounds the wait. */
+  function ownCiOf(run: CiRunRow | undefined): OwnCi | null {
     if (!run) return null;
     if (run.state === "active") return { state: "running", since: run.createdAt };
     if (run.posted === "completed" || run.posted === "skipped") return null;
@@ -425,23 +430,32 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
   const reading = (state: CarCiState, first: FirstFailure | null = null): CarCiReading => ({ state, runs: [], first, at: at(), ended: state === "green" || state === "failed" });
 
+  /** The stored rows tipBuild judges the cars `cars` by, in one wave; the repo's toolchain is read when a car first needs it. */
+  type TipBuildRows = { tasks: ReadonlyMap<number, TaskRecord>; rows: ReadonlyMap<number, BatchView>; toolchain: () => Promise<ToolchainChoice> };
+  async function tipBuildRows(repo: string, cars: readonly Car[]): Promise<TipBuildRows> {
+    const open = cars.filter((c) => c.buildState !== "passed" && c.buildState !== "skipped");
+    const [tasks, rows] = await db.together(() => Promise.all([loadTasks(db, open.flatMap((c) => (c.taskId === null ? [] : [c.taskId]))), loadBatches(db, open.map((c) => c.id))]));
+    let toolchain: Promise<ToolchainChoice> | null = null;
+    return { tasks, rows, toolchain: () => (toolchain ??= repoToolchain(db, repo)) };
+  }
+
   /**
    * The check of a car in a repo with no CI: AutoCraft's build and test of its tip. Green once a build passed, or when the tip has no
    * build AutoCraft runs (no member had a check either). Pending while the build is queued or running; a build not finished within
    * CAR_BUILD_MAX_MS is queued again. A failed step fails the car with that step as its first failed job; a build-environment error
    * queues it again (at once, then after each CAR_BUILD_RETRY_MIN in turn) and fails the car after MAX_BUILD_TRIES.
    */
-  async function tipBuild(car: Car): Promise<CarCiReading> {
+  async function tipBuild(car: Car, stored: TipBuildRows): Promise<CarCiReading> {
     if (car.buildState === "passed" || car.buildState === "skipped") return reading("green");
-    const task = car.taskId !== null ? await getTask(db, car.taskId) : null;
+    const task = car.taskId !== null ? stored.tasks.get(car.taskId) ?? null : null;
     if (car.buildState === "failed" && car.failedJob) return reading("failed", { runId: car.taskId ?? 0, job: car.failedJob, at: car.firstFailedAt ?? car.updatedAt });
-    const row = await getBatch(db, car.id);
+    const row = stored.rows.get(car.id)!;
     const tries = row.build_tries ?? 0;
     const git = new BatchGit(deps.exec, deps.root, car.repo);
     if (!task) {
       if (!await git.haveCar({ id: car.id, commit_sha: car.tip, branch: car.branch, fork: car.fork })) return reading("pending");
     }
-    const tc = await repoToolchain(db, car.repo);
+    const tc = await stored.toolchain();
     if (!task && !await hasKnownBuild(git, car.tip, tc.toolchain)) {
       await updateBatch(db, car.repo, car.id, at(), { build_state: "skipped" });
       return reading("green");
@@ -485,18 +499,35 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   }
 
   /**
-   * Approves the fork runs GitHub holds on the car's PR (its members were reviewed at their car heads), unless GitHub refused the
-   * identity. Returns what approveBatchRuns did, or null when it was not called.
+   * Approves the fork runs GitHub holds on the cars' PRs (their members were reviewed at their car heads), unless GitHub refused the
+   * identity. Returns what approveBatchRuns did for each car it was called for, or its error, which holds back that car only. The rows are
+   * read, marked and stored for all cars together.
    */
-  async function approveRuns(car: Car): Promise<string | null> {
-    if (!car.pr) return null;
-    const stored = (await loadRunApprovals(db, [{ repo: car.repo, number: car.pr.number }])).get(`${car.repo}#${car.pr.number}@${car.tip}`);
-    if (stored && RUNS_DENIED in stored.failed) return null;
-    await markReread(db, car.repo, car.pr.number, car.tip, at());
-    const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { repo: car.repo, number: car.pr.number, head: car.tip },
-      car.members.map((m) => ({ number: m.number, head: m.head })));
-    log(`  ${car.branch}: fork runs: ${did}`);
-    return did;
+  async function approveRuns(cars: readonly Car[]): Promise<Map<number, string | Error>> {
+    const out = new Map<number, string | Error>();
+    const withPr = cars.flatMap((car) => (car.pr ? [{ car, ref: { repo: car.repo, number: car.pr.number }, key: `${car.repo}#${car.pr.number}@${car.tip}` as const }] : []));
+    if (!withPr.length) return out;
+    const before = await loadRunApprovals(db, withPr.map((c) => c.ref));
+    const due = withPr.filter((c) => !(RUNS_DENIED in (before.get(c.key)?.failed ?? {})));
+    if (!due.length) return out;
+    await markRereads(db, due.map((c) => ({ ...c.ref, head: c.car.tip })), at());
+    const stored = await loadRunApprovals(db, due.map((c) => c.ref));
+    const results: RunResult[] = [];
+    try {
+      for (const { car, ref, key } of due) {
+        try {
+          const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { ...ref, head: car.tip },
+            car.members.map((m) => ({ number: m.number, head: m.head })), { stored: stored.get(key), save: (r) => results.push(r) });
+          log(`  ${car.branch}: fork runs: ${did}`);
+          out.set(car.id, did);
+        } catch (e) {
+          out.set(car.id, e instanceof Error ? e : new Error(String(e)));
+        }
+      }
+    } finally {
+      await saveRunResults(db, results);
+    }
+    return out;
   }
 
   /** Whether the car's runs were cancelled (or none was open); false when nothing could be asked of GitHub (no fork, no grant, refused). */
@@ -509,111 +540,358 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     if ("off" in c) { log(`  ${car.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`); return false; }
     if (!c.cancelled.length) return true;
     log(`  ${car.branch}: cancelled ${c.cancelled.length} CI run${c.cancelled.length === 1 ? "" : "s"} still going`);
+    o.reads?.ciUsed.add(car.id);
     const known = (await loadCarRuns(db, car.repo, car.createdAt)).filter((r) => r.car === car.id && c.cancelled.includes(r.runId));
-    await recordCarRuns(db, car.repo, car.id, known.map(({ car: _car, ...r }) => ({ ...r, cancelled: true })));
+    await recordCars(db, car.repo, [{ car: car.id, runs: known.map(({ car: _car, ...r }) => ({ ...r, cancelled: true })) }]);
     return true;
+  }
+
+  /**
+   * CarCi.readAll: GitHub is read car by car, then everything the readings say is stored for all cars in one write (recordCars), so the
+   * cars add no round trip. A car GitHub could not be read for has its error in place of a reading; nothing of it is stored.
+   */
+  async function readAll(cars: readonly Car[]): Promise<Map<number, CarCiReading | Error>> {
+    const out = new Map<number, CarCiReading | Error>();
+    if (!cars.length) return out;
+    const repo = cars[0]!.repo;
+    const read: { car: Car; facts: TipFacts }[] = [];
+    for (const car of cars) {
+      try {
+        read.push({ car, facts: await factsAt(repo, car.tip) });
+      } catch (e) {
+        out.set(car.id, e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+    if (!read.length) return out;
+    const rules = await tipRules(repo);
+    const all = read.map((r) => ({ ...r, judged: judgeTip(r.facts, rules, at()) }));
+    const silent = all.filter((r) => r.judged.state === "none");
+    const noCi = silent.length > 0 && (o.reads?.noCi ?? await repoHasNoCi(db, repo));
+    if (noCi) {
+      const stored = await tipBuildRows(repo, silent.map((r) => r.car));
+      for (const { car } of silent) {
+        try {
+          out.set(car.id, await tipBuild(car, stored));
+        } catch (e) {
+          out.set(car.id, e instanceof Error ? e : new Error(String(e)));
+        }
+      }
+    }
+    const reported = noCi ? all.filter((r) => r.judged.state !== "none") : all;
+    const waiting = reported.filter((r) => r.judged.state === "approval").map((r) => r.car);
+    const approved = waiting.length ? await approveRuns(waiting) : new Map<number, string | Error>();
+    const judged = reported.filter(({ car }) => {
+      const did = approved.get(car.id);
+      if (did instanceof Error) out.set(car.id, did);
+      return !(did instanceof Error);
+    });
+    const records = judged.map(({ car, facts, judged: j }): CarRecord & { runs: CarRun[] } => {
+      const runs = facts.runs.map((r): CarRun => ({
+        runId: r.id, workflow: r.name, createdAt: r.createdAt, startedAt: r.startedAt, completedAt: r.completedAt,
+        conclusion: r.status === "completed" ? r.conclusion : null, cancelled: r.conclusion === "cancelled",
+      }));
+      const ids = latestRuns(facts.runs).map((r) => r.id).sort((a, b) => a - b);
+      const set: CarPatch = {};
+      if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
+      if (j.first && car.firstFailedAt === null) { set.firstFailedAt = j.first.at; set.failedJob = j.first.job; }
+      // A note about a check that did not report is true until one does: the first check that reports takes it off.
+      if (j.state !== "none" && !j.unreported && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
+      // Runs GitHub keeps at action_required after it stopped accepting their approval: a person acts, and the note says so until
+      // the tip leaves `approval`.
+      if (approved.get(car.id) === STALE_RUNS_NOTE) { if (car.summary !== STALE_RUNS_NOTE) set.summary = STALE_RUNS_NOTE; }
+      else if (j.state !== "approval" && car.summary?.startsWith(STALE_RUNS_NOTE)) set.summary = null;
+      return { car: car.id, runs, checks: carChecksOf(facts, rules), ...(Object.keys(set).length ? { update: { at: at(), set } } : {}) };
+    });
+    // A failed car's AutoCraft CI run, in a repo whose CI AutoCraft runs (ownCiRun), is read in the wave that reads what is stored.
+    const own = rules.expected?.length ? judged.flatMap(({ car, judged: j }) => (j.state === "failed" && car.pr ? [{ repo, number: car.pr.number, head: car.tip }] : [])) : [];
+    const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
+    for (const [i, { car, judged: j }] of judged.entries()) {
+      const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
+      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(mine ? { ownCi: mine } : {}) });
+    }
+    return out;
+  }
+
+  /** The ended cars whose runs still going are to be cancelled, with those runs as GitHub shows them; their tip builds are cancelled here. */
+  async function openRunsOf(cars: readonly Car[]): Promise<{ car: Car; runs: number[] }[]> {
+    const out: { car: Car; runs: number[] }[] = [];
+    const builds = cars.flatMap((c) => (c.buildState === "pending" && c.taskId !== null ? [c.taskId] : []));
+    if (builds.length) await cancelTasks(db, { ids: builds }, ACTOR);
+    for (const car of cars) {
+      if (!car.fork) continue;
+      const g = await closeOwnGrant(car.repo);
+      if (!g) continue;
+      try {
+        const r = await openRunsAt(w, g, deps.exec, { repo: car.repo, head: car.tip });
+        if ("off" in r) log(`  ${car.branch}: could not cancel its CI runs: ${oneLine(r.off.stderr || r.off.stdout)}`);
+        else if (r.runs.length) out.push({ car, runs: r.runs });
+      } catch (e) {
+        log(`  ${car.branch}: could not cancel its CI runs: ${oneLine(String((e as Error).message ?? e))}`);
+      }
+    }
+    return out;
+  }
+
+  /** Cancels the runs openRunsOf found of one ended car, in a write group; those that were cancelled. */
+  async function cancelRuns(g: GuardedRepo, c: { car: Car; runs: number[] }, run: string): Promise<{ car: number; runId: number }[]> {
+    try {
+      const r = await ghCancelRuns(w, g, deps.exec, { repo: c.car.repo, head: c.car.tip }, c.runs, { run, batch: c.car.branch });
+      if ("off" in r) { log(`  ${c.car.branch}: could not cancel its CI runs: ${oneLine(r.off.stderr || r.off.stdout)}`); return []; }
+      if (r.cancelled.length) log(`  ${c.car.branch}: cancelled ${r.cancelled.length} CI run${r.cancelled.length === 1 ? "" : "s"} still going`);
+      return r.cancelled.map((id) => ({ car: c.car.id, runId: id }));
+    } catch (e) {
+      if (e instanceof JobEndedError) throw e;
+      log(`  ${c.car.branch}: could not cancel its CI runs: ${textOf(e)}`);
+      return [];
+    }
+  }
+
+  /** CarCi.closeAll. A car whose PR cannot be closed does not hold the others back. */
+  async function closeAll(ends: readonly { car: Car; reason: string }[], along?: AlongWrite): Promise<void> {
+    const repo = ends[0]?.car.repo;
+    if (repo === undefined) return;
+    const run = runId(repo);
+    const g = await closeOwnGrant(repo);
+    const cancels = await openRunsOf(ends.map((e) => e.car));
+    const planned = g ? await Promise.all([
+      ...ends.flatMap(({ car, reason }) => (car.pr ? [plannedWrite.closePr(w, g, { repo, number: car.pr.number }, { by: "fixed" }, `Closing: ${reason}`, { run, batch: car.branch })] : [])),
+      ...cancels.flatMap((c) => c.runs.map((id) => plannedWrite.cancel(w, g, { repo, head: c.car.tip }, id, { run, batch: c.car.branch }))),
+    ]) : [];
+    const group = await beginGroup(w, planned, along);
+    const cancelled: { car: number; runId: number }[] = [];
+    try {
+      if (g) await inGroup(group, async () => {
+        for (const { car, reason } of ends) {
+          if (!car.pr) continue;
+          try {
+            const r = await ghClosePr(w, g, deps.exec, { repo, number: car.pr.number }, { by: "fixed" }, `Closing: ${reason}`, { run, batch: car.branch });
+            if (r.code !== 0) log(`  ${car.branch}: could not close the car's PR: ${oneLine(r.stderr)}`);
+          } catch (e) {
+            if (e instanceof JobEndedError) throw e;
+            log(`  ${car.branch}: could not close the car's PR: ${textOf(e)}`);
+          }
+        }
+        for (const c of cancels) cancelled.push(...await cancelRuns(g, c, run));
+      });
+    } finally {
+      await endGroup(w, group, cancelled.length ? carStartsEnded(db, repo, { opened: [], refused: [], cancelled }, () => {}) : undefined);
+    }
+  }
+
+  /** The text of a car's integration PR. `below`: the car it is built on, as far as it is known. */
+  function prText(car: Car, rows: ReadonlyMap<string, ItemRow>, below: Pick<Car, "branch" | "pr"> | null): string {
+    const repo = car.repo;
+    const on = below ? `Builds on ${below.pr ? `[${repo}#${below.pr.number}](${below.pr.url})` : `\`${below.branch}\``}; lands after it.\n\n` : "";
+    const links = car.members.map((m) => `- [${repo}#${m.number}](https://github.com/${slugOf(repo)}/pull/${m.number})${approvalText(rows.get(`${repo}#${m.number}`)?.approved ?? null)}`).join("\n");
+    return `${on}Lands ${car.members.length} approved pull request${car.members.length === 1 ? "" : "s"} together. Each one is merged with its own commits.\n\n${links}\n`;
+  }
+
+  const reads = o.reads;
+  /**
+   * CarCi.startAll. In order: git and GitHub are read for every car; one wave reads what lets the cars start, straight from the tables
+   * (each member in the merge queue at its car head, the repo's Merge train and AutoCraft Enabled switches, the item core's); one write
+   * stores the start of every GitHub write to come and checks the lane; the writes are made, the cancels first, then each car's bottom
+   * first; one write stores what came of them. A car whose start fails does not hold the others back.
+   */
+  async function startAll(cars: readonly Car[], o: StartAllOptions = {}): Promise<Map<number, CarStart>> {
+    const out = new Map<number, CarStart>();
+    const repo = (cars[0] ?? o.cancel?.[0])?.repo;
+    if (repo === undefined) return out;
+    const run = runId(repo);
+    const refused: { car: number; summary: string; at: string }[] = [];
+    const refuse = (car: Car, error: string, waits?: "limit" | "pause", cause?: unknown): void => {
+      out.set(car.id, { ok: false, error, ...(waits ? { waits } : {}), ...(cause !== undefined ? { cause } : {}) });
+      const summary = waits ? null : o.refused?.(car, error) ?? null;
+      if (summary !== null) refused.push({ car: car.id, summary, at: at() });
+    };
+    const cancels = await openRunsOf(o.cancel ?? []);
+
+    // The push runs git in the cache: a cache that lost the tip (or was removed) can never push it, so nothing reaches GitHub.
+    const git = new BatchGit(deps.exec, deps.root, repo);
+    let ready: Car[] = [];
+    let inited: Promise<unknown> | null = null;
+    for (const car of cars) {
+      try {
+        await (inited ??= git.init());
+        if (await git.hasCommit(car.tip)) ready.push(car);
+        else refuse(car, TIP_MISSING);
+      } catch (e) {
+        refuse(car, textOf(e));
+      }
+    }
+    // Time passes between building and pushing: the members must still be open at their car heads.
+    // A read GitHub fails is a start that did not go through: it counts a try (startPending), so a car whose members cannot be read
+    // ends after its last try instead of failing the pass again each time. A rate limit counts none: the callers wait it out.
+    // Only their state, draft flag and head are read: the members' checks are a heavy query on a repo with many checks per head.
+    if (ready.length) {
+      try {
+        const heads = new Map((await readHeads(deps.querier, repo, [...new Set(ready.flatMap((c) => c.members.map((m) => m.number)))])).map((h) => [h.number, h]));
+        ready = ready.filter((car) => {
+          const open = car.members.every((m) => { const h = heads.get(m.number); return h?.state === "OPEN" && !h.is_draft && h.head_oid === m.head; });
+          if (!open) refuse(car, MEMBER_LEFT);
+          return open;
+        });
+      } catch (e) {
+        for (const car of ready) isRateLimited(e) ? refuse(car, textOf(e), "limit", e) : refuse(car, `the members could not be read: ${textOf(e)}`);
+        ready = [];
+      }
+    }
+
+    // The open PR of each car's branch on the pipeline's fork: one a rebuilt car reuses from a car it replaces (outside.ts
+    // reusePrs), or one a crash after `gh pr create` left, adopted instead of failing on "already exists".
+    const open = new Map<number, { number: number; url: string }>();
+    let own: ReadonlySet<string> = new Set();
+    let base = "";
+    let login = "";
+    let fork: string | null = null;
+    if (ready.length) {
+      try {
+        [base, own] = reads ? [reads.branch, reads.own] : await db.together(() => Promise.all([branchOf(db, repo), ownLogins(db, repo)]));
+        login = (await pipelineActor(db, repo, deps.exec, deps.bot)).login;
+        fork = await findFork(db, deps.exec, login, repo);
+        const sel = fork ? await ownPrSelect(db, repo, [fork.split("/")[0]!], base, { own }) : null;
+        for (const car of sel ? ready : []) {
+          const found = await deps.exec("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", car.branch, "--json", sel!.json, "--jq", sel!.jq]);
+          const url = found.code === 0 ? found.stdout.trim().split("\n")[0] ?? "" : "";
+          const m = url.match(PR_URL);
+          if (m) open.set(car.id, { number: Number(m[1]), url });
+        }
+      } catch (e) {
+        for (const car of ready) refuse(car, textOf(e));
+        ready = [];
+      }
+    }
+
+    // What lets the writes go out, read now, never from a settings snapshot.
+    const starting = new Map(cars.map((c): [number, Pick<Car, "branch" | "pr">] => [c.id, { branch: c.branch, pr: c.pr }]));
+    const others = ready.flatMap((c) => (c.below !== null && !starting.has(c.below) ? [c.below] : []));
+    const [rows, off, guard, coreOn, stored] = !ready.length && !cancels.length ? [new Map<string, ItemRow>(), undefined, undefined, true, new Map<number, Car>()] as const : await db.together(() => Promise.all([
+      loadItemRows(db, ready.flatMap((c) => c.members.map((m) => ({ repo, number: m.number })))), trainBreak(db, repo), loadRepoGuards(db, [repo]).then((g) => g.get(repo)), loadCoreOn(db),
+      loadCars(db, [...others, ...cancels.map((c) => c.car.id)]), readJobRun(db),
+    ]));
+    let g: GuardedRepo | null = null;
+    const may: Car[] = [];
+    for (const car of ready) {
+      const members = car.members.map((m) => ({ ok: rows.get(`${repo}#${m.number}`)?.mergeQueued?.head === m.head }));
+      if (!members.length || !members.every((m) => m.ok)) {
+        refuse(car, NOT_GRANTED, car.members.some((m) => rows.get(`${repo}#${m.number}`)?.mergePaused?.head === m.head) ? "pause" : undefined);
+        continue;
+      }
+      const grant = !coreOn ? { refused: "the item core is off" } : guard?.disabled ? { refused: repoDisabledText(repo) }
+        : await guardRepo(db, repo, "merge", "pipeline", undefined, { members, reads: { repoGate: async () => guard!, trainBreak: async () => off } });
+      if ("refused" in grant) { log(`  ${grant.refused}`); refuse(car, NOT_GRANTED); continue; }
+      g = grant;
+      may.push(car);
+    }
+    if (g && may.length && !fork) {
+      try {
+        fork = await forkOf(w, g, deps.exec, login, repo, { run });
+      } catch (e) {
+        for (const car of may.splice(0)) refuse(car, textOf(e));
+      }
+    }
+
+    // Only the tip of one of our own cars, as its row has it now: never the runs of another commit.
+    // With AutoCraft off for the repo not even those are cancelled.
+    const closing = cancels.length && !guard?.disabled ? await closeOwnGrant(repo) : null;
+    const ends = closing ? cancels.filter((c) => { const row = stored.get(c.car.id); return row?.repo === repo && row.tip === c.car.tip; }) : [];
+    const title = (car: Car): string => `Integration batch ${car.branch}`;
+    const pushOf = (car: Car) => ({ repo, remote: fork!, branch: car.branch, sha: car.tip });
+    // Branch names are reused by rebuilt cars: the car's tip tells its PR creation apart from an earlier car's on the branch.
+    const prOf = (car: Car) => ({ repo, target: `${repo}:${car.branch}`, base, head: `${fork!.split("/")[0]!}:${car.branch}`, once: car.tip });
+    const planned = [
+      ...await Promise.all(ends.flatMap((c) => c.runs.map((id) => plannedWrite.cancel(w, closing!, { repo, head: c.car.tip }, id, { run, batch: c.car.branch })))),
+      ...(await Promise.all(may.map(async (car) => {
+        const pr = open.get(car.id);
+        return [
+          ...(pr ? [await plannedWrite.editBatchPr(w, g!, { repo, number: pr.number, title: title(car) }, { run, batch: car.branch })] : []),
+          await plannedWrite.push(w, g!, "batch-push", pushOf(car), { run, fork: fork! }),
+          ...(pr ? [] : [await plannedWrite.openPr(w, g!, "batch-pr", prOf(car), { run })]),
+        ];
+      }))).flat(),
+    ];
+    let laneLost = false;
+    const lane = o.lane ? { holder: o.lane, until: new Date(now().getTime() + MERGE_LANE_LEASE_MS).toISOString(), lost: () => { laneLost = true; } } : undefined;
+    const group = await beginGroup(w, planned, may.length ? carStartsBegun(db, repo, { forks: may.map((c) => ({ car: c.id, fork: fork! })), at: at(), ...(lane ? { lane } : {}) }) : undefined);
+    if (laneLost) {
+      await endGroup(w, group);
+      throw new MergeLaneLost(repo, o.lane!, `the start of ${may.map((c) => c.branch).join(", ")}`);
+    }
+
+    /** Edits or opens the car's PR and pushes its tip; the PR, or why it did not start. */
+    const startOne = async (car: Car): Promise<{ number: number; url: string } | string> => {
+      const below = car.below === null ? null : starting.get(car.below) ?? stored.get(car.below) ?? null;
+      const body = prText(car, rows, below);
+      const pr = open.get(car.id);
+      if (pr) {
+        // Its text is rewritten for this car before the push: a text that cannot be rewritten fails the start, so the PR never runs a
+        // tip whose PRs and approvals it does not list, and the publish retry tries again.
+        const edit = await ghEditBatchPr(w, g!, deps.exec, { repo, number: pr.number, branch: car.branch, fork: fork!, title: title(car), body, own }, { by: "fixed" }, { run, batch: car.branch });
+        if (edit.code !== 0) return `the text of the car's PR was not rewritten: ${oneLine(edit.stderr || edit.stdout)}`;
+      }
+      const push = await pushOwnBranch(w, g!, git, "batch-push", pushOf(car), { run, fork: fork! });
+      if (push.code !== 0) return `push failed: ${oneLine(push.stderr)}`;
+      if (pr) return pr;
+      const made = await ghOpenPr(w, g!, deps.exec, "batch-pr", { ...prOf(car), title: title(car), body }, { by: "fixed" }, { run });
+      const url = made.stdout.trim().split("\n").pop() ?? "";
+      const m = url.match(PR_URL);
+      return made.code === 0 && m ? { number: Number(m[1]), url } : `the car's PR was not opened: ${oneLine(made.stderr || made.stdout)}`;
+    };
+    const opened: { car: Car; pr: { number: number; url: string }; at: string }[] = [];
+    const cancelled: { car: number; runId: number }[] = [];
+    await inGroup(group, async () => {
+      for (const c of ends) cancelled.push(...await cancelRuns(closing!, c, run));
+      for (const car of may) {
+        try {
+          const pr = await startOne(car);
+          if (typeof pr === "string") { refuse(car, pr); continue; }
+          opened.push({ car, pr, at: at() });
+          starting.set(car.id, { branch: car.branch, pr });
+        } catch (e) {
+          if (e instanceof JobEndedError) throw e;
+          refuse(car, textOf(e));
+        }
+      }
+    });
+    let over = new Set<number>();
+    await endGroup(w, group, opened.length || refused.length || cancelled.length ? carStartsEnded(db, repo, {
+      opened: opened.map((c) => ({ car: c.car.id, branch: c.car.branch, fork: fork!, pr: c.pr, at: c.at, set: o.started ?? {} })), refused, cancelled,
+    }, (cars) => { over = new Set(cars); }) : undefined);
+    for (const c of opened) {
+      if (over.has(c.car.id)) {
+        out.set(c.car.id, { ok: false, error: CAR_ENDED });
+        await closeEnded(c.car, c.pr, run);
+        continue;
+      }
+      log(`  ${c.car.branch}: opened ${c.pr.url}`);
+      out.set(c.car.id, { ok: true, pr: c.pr, fork: fork!, at: c.at });
+    }
+    return out;
+  }
+
+  /** A car that ended while its PR was being opened: the PR is closed again; one that stays open is kept on the row so the sweep closes it. */
+  async function closeEnded(car: Car, pr: { number: number; url: string }, run: string): Promise<void> {
+    const c = await closeOwnGrant(car.repo);
+    const closed = c ? await ghClosePr(w, c, deps.exec, { repo: car.repo, number: pr.number }, { by: "fixed" }, `Closing: ${CAR_ENDED}.`, { run, batch: car.branch }) : null;
+    if (closed?.code !== 0) await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { pr } }]);
   }
 
   return {
     async start(car) {
-      const repo = car.repo;
-      const run = runId(repo);
-      // The push runs git in the cache: a cache that lost the tip (or was removed) can never push it, so nothing reaches GitHub.
-      const git = new BatchGit(deps.exec, deps.root, repo);
-      try {
-        await git.init();
-        if (!await git.hasCommit(car.tip)) return { ok: false, error: TIP_MISSING };
-      } catch (e) {
-        return { ok: false, error: oneLine(String((e as Error).message ?? e)) };
-      }
-      // Time passes between building and pushing: the members must still be open at their car heads.
-      // A read GitHub fails is a start that did not go through: it counts a try (startPending), so a car whose members cannot be read
-      // ends after its last try instead of failing the pass again each time. A rate limit counts none: the callers wait it out.
-      // Only their state, draft flag and head are read: the members' checks are a heavy query on a repo with many checks per head.
-      let heads: PrHead[];
-      try {
-        heads = await readHeads(deps.querier, repo, car.members.map((m) => m.number));
-      } catch (e) {
-        if (isRateLimited(e)) throw e;
-        return { ok: false, error: `the members could not be read: ${oneLine(String((e as Error).message ?? e))}` };
-      }
-      const live = car.members.filter((m) => heads.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head));
-      if (live.length < car.members.length) return { ok: false, error: MEMBER_LEFT };
-      const granted = await carGrantRows(car);
-      if (!granted) return { ok: false, error: NOT_GRANTED };
-      const g = granted.g;
-      try {
-        const who = await pipelineActor(db, repo, deps.exec, deps.bot);
-        const fork = await forkOf(w, g, deps.exec, who.login, repo, { run });
-        const base = await branchOf(db, repo);
-        const below = car.below !== null ? (await loadCars(db, [car.below])).get(car.below) ?? null : null;
-        const on = below ? `Builds on ${below.pr ? `[${repo}#${below.pr.number}](${below.pr.url})` : `\`${below.branch}\``}; lands after it.\n\n` : "";
-        const links = car.members.map((m) => `- [${repo}#${m.number}](https://github.com/${slugOf(repo)}/pull/${m.number})${approvalText(granted.rows.get(`${repo}#${m.number}`)?.approved ?? null)}`).join("\n");
-        const body = `${on}Lands ${car.members.length} approved pull request${car.members.length === 1 ? "" : "s"} together. Each one is merged with its own commits.\n\n${links}\n`;
-        const title = `Integration batch ${car.branch}`;
-        // The open PR of this branch on the pipeline's fork: one a rebuilt car reuses from a car it replaces (outside.ts
-        // reusePrs), or one a crash after `gh pr create` left, adopted instead of failing on "already exists". Its text is
-        // rewritten for this car before the push: a text that cannot be rewritten fails the start, so the PR never runs a tip whose
-        // PRs and approvals it does not list, and the publish retry tries again.
-        const owner = fork.split("/")[0]!;
-        const sel = await ownPrSelect(db, repo, [owner], base);
-        const found = await deps.exec("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", car.branch, "--json", sel.json, "--jq", sel.jq]);
-        const existing = found.code === 0 ? found.stdout.trim().split("\n")[0] ?? "" : "";
-        const adopted = existing.match(PR_URL);
-        if (adopted) {
-          const edit = await ghEditBatchPr(w, g, deps.exec, { repo, number: Number(adopted[1]), branch: car.branch, fork, title, body }, { by: "fixed" }, { run, batch: car.branch });
-          if (edit.code !== 0) return { ok: false, error: `the text of the car's PR was not rewritten: ${oneLine(edit.stderr || edit.stdout)}` };
-        }
-        const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
-        if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
-        await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
-        // Branch names are reused by rebuilt cars: the car's tip tells its PR creation apart from an earlier car's on the branch.
-        const pr = adopted ? { code: 0, stdout: existing, stderr: "" }
-          : await ghOpenPr(w, g, deps.exec, "batch-pr", { repo, target: `${repo}:${car.branch}`, base, head: `${owner}:${car.branch}`, title, body, once: car.tip }, { by: "fixed" }, { run });
-        const url = pr.stdout.trim().split("\n").pop() ?? "";
-        const m = url.match(PR_URL);
-        if (pr.code !== 0 || !m) return { ok: false, error: `the car's PR was not opened: ${oneLine(pr.stderr || pr.stdout)}` };
-        const opened = { number: Number(m[1]), url };
-        const prAt = at();
-        const changed = await updateCars(db, car.repo, [{ id: car.id, at: prAt, set: { state: "open", pr: opened, prAt }, onlyIf: ["checking"] }]);
-        if (!changed.length) {
-          // Ended while the PR was being opened: close it again; one that stays open is kept on the row so the sweep closes it.
-          const c = await closeOwnGrant(repo);
-          const closed = c ? await ghClosePr(w, c, deps.exec, { repo, number: opened.number }, { by: "fixed" }, `Closing: ${CAR_ENDED}.`, { run, batch: car.branch }) : null;
-          if (closed?.code !== 0) await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { pr: opened } }]);
-          return { ok: false, error: CAR_ENDED };
-        }
-        log(`  ${car.branch}: opened ${url}`);
-        return { ok: true, pr: opened, fork, at: prAt };
-      } catch (e) {
-        return { ok: false, error: oneLine(String((e as Error).message ?? e)) };
-      }
+      const r = (await startAll([car])).get(car.id)!;
+      if (!r.ok && r.waits === "limit") throw r.cause;
+      return r.ok ? r : { ok: false, error: r.error };
     },
 
+    startAll,
+
     async read(car) {
-      const { facts, judged, rules } = await judgeAt(car.repo, car.tip);
-      if (judged.state === "none" && await repoHasNoCi(db, car.repo)) return tipBuild(car);
-      const approved = judged.state === "approval" ? await approveRuns(car) : null;
-      const runs: CarRun[] = facts.runs.map((r) => ({
-        runId: r.id, workflow: r.name, createdAt: r.createdAt, startedAt: r.startedAt, completedAt: r.completedAt,
-        conclusion: r.status === "completed" ? r.conclusion : null, cancelled: r.conclusion === "cancelled",
-      }));
-      await recordCarRuns(db, car.repo, car.id, runs);
-      await recordCarChecks(db, car.repo, car.id, carChecksOf(facts, rules));
-      const ids = latestRuns(facts.runs).map((r) => r.id).sort((a, b) => a - b);
-      const set: CarPatch = {};
-      if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
-      if (judged.first && car.firstFailedAt === null) { set.firstFailedAt = judged.first.at; set.failedJob = judged.first.job; }
-      // A note about a check that did not report is true until one does: the first check that reports takes it off.
-      if (judged.state !== "none" && !judged.unreported && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
-      // Runs GitHub keeps at action_required after it stopped accepting their approval: a person acts, and the note says so until
-      // the tip leaves `approval`.
-      if (approved === STALE_RUNS_NOTE) { if (car.summary !== STALE_RUNS_NOTE) set.summary = STALE_RUNS_NOTE; }
-      else if (judged.state !== "approval" && car.summary?.startsWith(STALE_RUNS_NOTE)) set.summary = null;
-      if (Object.keys(set).length) await updateCars(db, car.repo, [{ id: car.id, at: at(), set }]);
-      const own = judged.state === "failed" ? await ownCiOf(car) : null;
-      return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}), ...(own ? { ownCi: own } : {}) };
+      const r = (await readAll([car])).get(car.id)!;
+      if (r instanceof Error) throw r;
+      return r;
     },
+
+    readAll,
 
     async failing(car) {
       if (car.buildState === "failed") return [uncomparable(car.failedJob ?? TIP_BUILD_JOB)];
@@ -710,23 +988,16 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
     cancel,
 
-    async close(car, reason) {
-      if (car.pr) {
-        const g = await closeOwnGrant(car.repo);
-        if (g) {
-          const r = await ghClosePr(w, g, deps.exec, { repo: car.repo, number: car.pr.number }, { by: "fixed" }, `Closing: ${reason}`, { run: runId(car.repo), batch: car.branch });
-          if (r.code !== 0) log(`  ${car.branch}: could not close the car's PR: ${oneLine(r.stderr)}`);
-        }
-      }
-      await cancel(car);
-    },
+    close: (car, reason) => closeAll([{ car, reason }]),
+
+    closeAll,
 
     async upToDate(repo) {
       return (await rulesOf(repo)).strict ?? true;
     },
 
     async tipGreen(repo, sha): Promise<TipGreen> {
-      const { judged } = await judgeAt(repo, sha);
+      const judged = await judgeAt(repo, sha);
       if (judged.state === "green") return { green: true };
       if (judged.state === "none" && await repoHasNoCi(db, repo)) {
         // A repo with no CI: only a car tip whose build passed (or that has no build AutoCraft runs) is green.

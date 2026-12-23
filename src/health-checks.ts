@@ -23,8 +23,8 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
-import { freshWorker, JOB_WORKER_FRESH_MS, RUNNER_CRASH_LIMIT } from "./data/jobs/index.ts";
-import { loadHealthFacts, loadTakerRows, PATHS_LONG_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { freshWorker, JOB_WORKER_FRESH_MS, parseDbSites, RUNNER_CRASH_LIMIT, topSitesText } from "./data/jobs/index.ts";
+import { loadHealthFacts, loadTakerRows, PATHS_LONG_WINDOW_MS, PATHS_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
@@ -32,7 +32,7 @@ import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 import { hhmm, nodeTroubleText } from "./build/lost-nodes.ts";
 import { BACKSTOP_MS, pollRunState, SYNC_RESERVE } from "./mirror.ts";
 import { BULK_RESERVE, lanePath, LANES } from "./sync/lane-names.ts";
-import { CHORE_PREFIX, pathDef, PATHS, PROCESS_PREFIX } from "./db/path-meter.ts";
+import { CHORE_PREFIX, JOB_TRIPS_LIMIT, pathDef, PATHS, PROCESS_PREFIX } from "./db/path-meter.ts";
 import type { PathStatRow } from "./data/jobs/index.ts";
 
 /** Thresholds, in one place. */
@@ -85,7 +85,7 @@ export const THRESHOLDS = {
   laneSilentMs: { reread: 5 * 60_000, bulk: 18 * 60_000, chores: 18 * 60_000 },
   /** The oldest request the re-read lane takes first, in two minutes in a row: a CI request joins those at up to 5 minutes (CI_WAIT_CAP_MS). */
   rereadOldestMs: 5 * 60_000,
-  /** A path whose round trips per unit have stayed over twice its budget this long warns. */
+  /** A path whose round trips per unit have stayed over its budget this long warns. */
   pathTripsMs: 10 * 60_000,
   /** A path's minutes count only while its latest is at most this old: a process that stopped writing is another check's. */
   pathStaleMs: 3 * 60_000,
@@ -105,7 +105,7 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes" | "paths";
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes" | "paths" | "job-trips";
   /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
   /** Set on a warning an operator clears by acknowledging it (other than deadline stops and crash-limit ends). */
@@ -965,9 +965,9 @@ export function overSince(rows: readonly PathStatRow[], over: (r: PathStatRow) =
  * back from the latest are read PATHS_LONG_WINDOW_MS back (loadHealthFacts), so a run that starts at their start is longer than it
  * shows: "at least".
  */
-function runFor(since: string, nowMs: number): string {
+function runFor(since: string, nowMs: number, windowMs: number = PATHS_LONG_WINDOW_MS): string {
   const start = Date.parse(`${since}:00Z`);
-  return `${start - (nowMs - PATHS_LONG_WINDOW_MS) <= 60_000 ? "at least " : ""}${minutes(nowMs - start)}`;
+  return `${start - (nowMs - windowMs) <= 60_000 ? "at least " : ""}${minutes(nowMs - start)}`;
 }
 
 /** A path minute's queue age: the larger of its p95 and the oldest unit it left waiting. */
@@ -1033,24 +1033,36 @@ async function laneChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   });
 }
 
-/** Each path with a round-trip budget whose minutes with units have used over twice the budget per unit for THRESHOLDS.pathTripsMs (warn). */
+/** Each path whose minutes with units have used over its round-trip budget per unit for THRESHOLDS.pathTripsMs (warn), one line each. A run is shown no longer than PATHS_WINDOW_MS. */
 async function pathTripsChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const out: Check[] = [];
   for (const [path, mine] of pathRows(f)) {
     const d = pathDef(path)!;
-    if (d.budget === null) continue;
     const perUnit = (r: PathStatRow): number => r.round_trips / r.units;
-    const since = overSince(mine.filter((r) => r.units > 0), (r) => perUnit(r) > 2 * d.budget!, nowMs);
+    const since = overSince(mine.filter((r) => r.units > 0), (r) => perUnit(r) > d.budget, nowMs);
     if (since === null || nowMs - Date.parse(`${since}:00Z`) < THRESHOLDS.pathTripsMs) continue;
     const run = mine.filter((r) => r.minute >= since && r.units > 0);
     const trips = run.reduce((n, r) => n + r.round_trips, 0), units = run.reduce((n, r) => n + r.units, 0);
     out.push({
       id: `path-trips:${path}`, group: "paths", state: "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
-      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit (units: ${d.units}) for ${runFor(since, nowMs)}, over twice its budget of ${d.budget}`,
+      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit for ${runFor(since, nowMs, PATHS_WINDOW_MS)}, budget ${d.budget}`,
       brief: "A path costs more database round trips than it should",
     });
   }
   return out.length ? out : [ok("path-trips", "/pipeline", { group: "paths" })];
+}
+
+/** Each step with a job over JOB_TRIPS_LIMIT database round trips among those that ended in the last hour (fail): no job may cost more, whatever it handles. */
+async function jobTripsChecks({ f }: CheckCtx): Promise<Check[]> {
+  if (!f.jobTrips.length) return [ok("job-trips", "/pipeline", { group: "job-trips" })];
+  return f.jobTrips.map((r): Check => {
+    const top = topSitesText(parseDbSites(r.sites));
+    return {
+      id: `job-trips:${r.step}`, group: "job-trips", state: "fail", since: r.since, count: r.over, to: `/pipeline/${r.worstJob}`,
+      text: `${stepTitle(r.step)}: ${r.over} of ${r.jobs} job${r.jobs === 1 ? "" : "s"} of the last hour cost over ${JOB_TRIPS_LIMIT} database round trips (median ${r.median}, worst ${r.worst} in job ${r.worstJob}${top && `: ${top}`})`,
+      brief: `${stepTitle(r.step)} jobs cost more database round trips than allowed`,
+    };
+  });
 }
 
 /** Webhook deliveries the delivery checks found failed in the last hour (src/github/deliveries.ts), by status (warn). */
@@ -1096,7 +1108,7 @@ async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> 
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

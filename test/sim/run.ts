@@ -9,7 +9,7 @@ import { SWEEP_EVERY_MS } from "../../src/item/sweep.ts";
 import { settle } from "./clock.ts";
 import { report, type SimReportFull } from "./check.ts";
 import type { CoreSteps, Scenario, SimWorld } from "./contract.ts";
-import { sim } from "./world.ts";
+import { asProcess, sim } from "./world.ts";
 
 /** The real core steps of src/runner/core-steps.ts. */
 export const realSteps: CoreSteps = { item: itemStep, task: taskStep, merge: mergeStep, effects: effectsStep, status: statusStep, sweep: sweepStep };
@@ -53,7 +53,7 @@ export async function runScenario(world: SimWorld, scenario: Scenario, steps: Co
   const startTask = (): void => {
     if (inFlight() || task.draining) return;
     task.process = s.state.process;
-    const flight: Promise<void> = steps.task(db, clock.now(), deps).then(
+    const flight: Promise<void> = asProcess(s.state, () => steps.task(db, clock.now(), deps)).then(
       (r) => { task.did += r.did; },
       (e: unknown) => { task.error ??= e; },
     ).finally(() => { if (task.flight === flight) task.flight = null; });

@@ -1,14 +1,18 @@
 // State writers; the cross-table orchestration is feature code `src/runner/lifecycle.ts` (M07 jobs).
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { atomically } from "../../db/rows.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
+import { isConflict, isLockTimeout } from "../../db/errors.ts";
 import type { Expression, SqlBool } from "kysely";
 import * as kx from "../../db/kx.ts";
+import { JOBS_DOMAIN } from "../../db/domains.ts";
+import { refuseEnded } from "../../runner/job-scope.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
+import { leftoversQuery } from "./cross.ts";
 import { mergeDbSites, OTHER_SITE } from "./db-sites.ts";
 import { addJobItems, drainJobItems, jobItemsInsert, sinkJobItems } from "./items.ts";
-import type { HeldRow, LeaseGuard } from "./leases.ts";
+import { releaseJobLeases, type HeldRow, type LeaseGuard } from "./leases.ts";
+import { jobPulser, pulseTimes, type PulseJob } from "./pulse.ts";
 import { nowIso, numberOf } from "./sql.ts";
 import type { JobFlags, JobPatch, JobPulse, JobResult, NewJobItem, PulseRow } from "./types.ts";
 
@@ -217,34 +221,10 @@ async function withItems<T>(db: Db, rows: readonly NewJobItem[], then: (q: Retur
 }
 
 /**
- * One `UPDATE ... RETURNING` that writes progress or counts and the job's item rows (`jobItems`, at most one batch) and returns
- * the cancel flag, stop error and claim time (a select when the patch has neither). It takes only the job's row lock: it sets the
- * job's own progress and counts, which its one pulse chain writes in order, and reads only that row.
+ * What a result writes: the columns of the job's update, and the item rows its patch carries. Stats add to the four count columns
+ * (integers: Postgres refuses a fraction) so resumed runs accumulate, and their sites to the record of the earlier runs (db_sites, mergeDbSites).
  */
-export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<JobFlags> {
-  const q = queryDb(db);
-  const set: { progress?: string | null; items?: number; acted?: number } = {};
-  if (patch.progress !== undefined) set.progress = patch.progress;
-  if (patch.items !== undefined) set.items = patch.items;
-  if (patch.acted !== undefined) set.acted = patch.acted;
-  const rows = patch.jobItems ?? [];
-  const cols = ["cancel_requested_at", "error", "started_at"] as const;
-  const row = Object.keys(set).length
-    ? await writeWithItems(db, rows, (k) => q.get(k.updateTable("jobs").set(set).where("id", "=", id).returning([...cols])))
-    : rows.length
-      ? await writeWithItems(db, rows, (k) => q.get(k.selectFrom("jobs").select([...cols]).where("id", "=", id)))
-      : await q.get(q.k.selectFrom("jobs").select([...cols]).where("id", "=", id));
-  return row ?? { cancel_requested_at: null, error: null, started_at: null };
-}
-
-/**
- * The final writes of `exec.ts` as one update; stats add to the four count columns (integers: Postgres refuses a fraction) so resumed runs accumulate,
- * and their sites to the record of the earlier runs (db_sites, mergeDbSites).
- * It takes only the job's row lock: the row is the job's own, and the update reads nothing else. Its texts (summary, error, usage)
- * travel as parameters, never in a batch's text.
- */
-export async function recordResult(db: Db, id: number, r: JobResult): Promise<void> {
-  const q = queryDb(db);
+export function jobResultSet(r: JobResult): { set: Record<string, unknown>; items: NewJobItem[] } {
   const s = r.stats;
   const { jobItems = [], ...patch } = r.patch ?? {};
   const set: Record<string, unknown> = { ...patch };
@@ -268,93 +248,138 @@ export async function recordResult(db: Db, id: number, r: JobResult): Promise<vo
       set.db_sites = JSON.stringify(mergeDbSites(s.sitesBefore, ...unsited, ...s.sites));
     }
   }
-  // The rows past one batch (a pulse writes one batch at a time) go first, each batch a statement of its own.
-  const parts = kx.batches(jobItems);
-  const last = parts.pop() ?? [];
-  if (parts.length) await addJobItems(db, parts.flat());
-  if (!Object.keys(set).length) {
-    if (last.length) await addJobItems(db, last);
-    return;
-  }
-  await writeWithItems(db, last, (k) => q.run(k.updateTable("jobs").set(set as never).where("id", "=", id)));
+  return { set, items: jobItems };
 }
 
+/** The lease a run ends its own job under (recordResult's `end`). */
+export type OwnEnd = { holder: string; epoch: number };
+
 /**
- * In-process cache over `pulseJob`: writes merge into the next pulse, at most `minMs` later; `cancelled()` and `timeUp()`
- * return the last flags when younger than `minMs`. `handled` and `acted` take the job's own count; a resumed job's counts add to those of its
- * earlier runs, which `row` carries.
+ * The final writes of `exec.ts` as one update (jobResultSet). It takes only the job's row lock: the row is the job's own, and the
+ * update reads nothing else. Its texts (summary, error, usage) are parameters, which observers of a statement never see.
+ *
+ * With `end` (a run that succeeded) the same statement also ends the job as endJob would (src/runner/lifecycle.ts): `done`, its pid,
+ * lease and progress cleared and its work leases released, but only while the row still runs under that lease with no cancel asked,
+ * no stop error and nothing left behind (jobLeftovers). It then goes under the job queue's domain, as endJob's write does: the
+ * release locks work leases other jobs may be taking. When it cannot get those locks, the result is stored without the end, so a busy
+ * queue costs no job its result. True when it ended the job; else only the result is stored, and the end is the host's.
  */
-export async function openJobPulse(db: Db, row: PulseRow, o: { minMs: number }): Promise<JobPulse> {
+export async function recordResult(db: Db, id: number, r: JobResult, o: { end?: OwnEnd } = {}): Promise<boolean> {
+  const q = queryDb(db);
+  const { set, items } = jobResultSet(r);
+  // The rows past one batch (a pulse writes one batch at a time) go first, each batch a statement of its own.
+  const parts = kx.batches(items);
+  const last = parts.pop() ?? [];
+  if (parts.length) await addJobItems(db, parts.flat());
+  if (o.end) {
+    const end = o.end;
+    try {
+      return await retryRows(db, () => recordEnd(db, id, set, last, end), 2);
+    } catch (e) {
+      if (db.transaction() || !(isLockTimeout(e) || isConflict(e))) throw e;
+      console.error(`job ${id}: its end waits for the runner: ${(e as Error)?.message ?? String(e)}`);
+    }
+  }
+  if (!Object.keys(set).length) {
+    if (last.length) await addJobItems(db, last);
+    return false;
+  }
+  await writeWithItems(db, last, (k) => q.run(k.updateTable("jobs").set(set as never).where("id", "=", id)));
+  return false;
+}
+
+/** How long a run's last write waits for the job queue's locks before it leaves the end to its host. */
+const END_LOCK_WAIT_MS = 5000;
+
+/** recordResult's statement with `end`; `items`: at most one batch of the job's item rows, written with it. */
+async function recordEnd(db: Db, id: number, set: Record<string, unknown>, items: readonly NewJobItem[], end: OwnEnd): Promise<boolean> {
+  const q = queryDb(db);
+  const t = nowIso();
+  const ends = (eb: kx.AnyEb) => eb.and([eb("j.state", "=", "running"), eb("j.held_by", "=", end.holder), eb("j.hold_epoch", "=", end.epoch), eb("j.cancel_requested_at", "is", null), eb("j.error", "is", null), eb("l.left", "=", 0)]);
+  const or = (then: (eb: kx.AnyEb) => unknown, col: string) => (eb: kx.AnyEb) => {
+    const kept = set[col];
+    return eb.case().when(ends(eb)).then(then(eb)).else(kept === undefined ? eb.ref(`j.${col}`) : typeof kept === "function" ? kept(eb) : eb.val(kept)).end();
+  };
+  const none = (eb: kx.AnyEb) => eb.lit(null);
+  const update = (k: any) => k.updateTable("jobs as j").from(leftoversQuery(db, id).as("l")).set({
+    ...set, state: or((eb) => eb.val("done"), "state"), ended_at: or((eb) => eb.val(t), "ended_at"), pid: or(none, "pid"), held_by: or(none, "held_by"), held_until: or(none, "held_until"), progress: or(none, "progress"),
+  }).where("j.id", "=", id).returning("state");
+  if (db.dialect !== "postgres") {
+    return await db.write(async () => {
+      await addJobItems(db, items);
+      const row: { state: string } | undefined = await q.get(update(q.k));
+      if (row?.state !== "done") return false;
+      await q.run(releaseJobLeases(db, [id]));
+      return true;
+    });
+  }
+  let k = q.k as any;
+  if (items.length) k = k.with("added", () => jobItemsInsert(db, items).returning("job_id"));
+  const stmt = k.with("ended", () => update(q.k))
+    .with("released", () => releaseJobLeases(db, [id]).where((eb) => eb.exists((eb as kx.AnyEb).selectFrom("ended").select(eb.lit(1).as("one")).where("ended.state", "=", "done"))).returning("key"))
+    .selectFrom("ended").select("ended.state");
+  const [done] = await q.batch([stmt], { locks: [JOBS_DOMAIN], lockTimeoutMs: END_LOCK_WAIT_MS });
+  return done!.rows[0]?.state === "done";
+}
+
+/** `text` as Postgres stores it from JSON, which the pulse's rows travel as: a NUL or half a surrogate pair (a cut emoji) fails the statement. */
+const storable = (text: string): string => text.toWellFormed().replaceAll("\0", "\ufffd");
+
+const NO_FLAGS: JobFlags = { cancel_requested_at: null, error: null, started_at: null };
+
+/**
+ * A running job's share of the process's pulse (pulse.ts): what it says of its progress, counts and items goes with the next one, and
+ * `cancelled()` and `timeUp()` answer from the last. `lease`: the claim's lease, without which the pulse writes nothing of the job.
+ * `handled` and `acted` take the job's own count; a resumed job's counts add to those of its earlier runs, which `row` carries.
+ */
+export function openJobPulse(db: Db, row: PulseRow, lease: PulseJob["lease"] = null): JobPulse {
   const itemsBefore = row.resumes ? Number(row.items ?? 0) : 0, actedBefore = row.resumes ? Number(row.acted ?? 0) : 0;
   const claimedAt = row.started_at ?? nowIso();
-  let pending: JobPatch = {};
+  const pulser = jobPulser(db);
   // The claimed row's flags, when it carries them, are as fresh as a pulse read now.
-  let flags: JobFlags | null = row.cancel_requested_at !== undefined && row.error !== undefined ? { cancel_requested_at: row.cancel_requested_at, error: row.error, started_at: row.started_at ?? null } : null;
-  let flagsAt = flags ? Date.now() : 0;
-  /** The job's item rows not written yet: each write takes one batch of them. */
-  let rows: NewJobItem[] = [];
-  // Pulses run one after another, so an older count never lands after a newer one.
-  let chain: Promise<unknown> = Promise.resolve();
-  const doPulse = async (): Promise<JobFlags> => {
-    const patch = pending, taken = rows.splice(0, kx.BATCH_ROWS);
-    pending = {};
-    try {
-      flags = await pulseJob(db, row.id, taken.length ? { ...patch, jobItems: taken } : patch);
-    } catch (e) {
-      pending = { ...patch, ...pending };
-      rows.unshift(...taken);
-      throw e;
-    }
-    flagsAt = Date.now();
-    return flags;
+  const flags: JobFlags | null = row.cancel_requested_at !== undefined && row.error !== undefined ? { cancel_requested_at: row.cancel_requested_at, error: row.error, started_at: row.started_at ?? null } : null;
+  const job: PulseJob = { id: row.id, lease, pending: {}, rows: [], flags, flagsAt: performance.now(), lost: false, alone: false };
+  /** Out of the pulse: a look answers from its last one. */
+  let left = false;
+  const fresh = async (): Promise<JobFlags> => {
+    // A job that was stopped and has ended unwinds here, as at any database access.
+    refuseEnded();
+    if (left || job.lost || (job.flags && performance.now() - job.flagsAt < pulseTimes.staleMs)) return job.flags ?? NO_FLAGS;
+    const answered = pulser.next(job);
+    if (!job.flags) void pulser.pulse().catch(() => {});
+    await answered;
+    // It may have been stopped while it waited.
+    refuseEnded();
+    return job.flags ?? NO_FLAGS;
   };
-  const pulse = (): Promise<JobFlags> => {
-    const p = chain.then(doPulse, doPulse);
-    chain = p.catch(() => {});
-    return p;
-  };
-  const fresh = async (): Promise<JobFlags> => (flags && Date.now() - flagsAt < o.minMs ? flags : await pulse());
-  // A note is stored within `minMs`, also when the step says nothing after it. Outside the note's async context: a transaction open there has ended by then.
-  const apart = AsyncLocalStorage.snapshot();
-  let timer: NodeJS.Timeout | null = null, writing = false, ended = false;
-  const later = (ms: number): void => { if (!ended) timer ??= apart(() => setTimeout(() => { timer = null; write(); }, ms).unref()); };
-  const due = (): boolean => Object.keys(pending).length > 0 || rows.length > 0;
-  const write = (): void => {
-    if (writing || !due()) return;
-    writing = true;
-    void apart(pulse).catch(() => {}).finally(() => {
-      writing = false;
-      // Notes made meanwhile, or put back by a write that failed.
-      if (due()) later(o.minMs);
-    });
-  };
-  const lazyWrite = (): void => {
-    const due = flagsAt + o.minMs - Date.now();
-    if (due > 0) later(due);
-    else write();
-  };
-  // The job's item rows (src/runner/job-items.ts) go with the next write; a full batch is written at once.
+  // The job's item rows (src/runner/job-items.ts) go with the next pulse; a full batch is written at once.
   const unsink = sinkJobItems(row.id, (r) => {
-    rows.push(r);
-    if (rows.length >= kx.BATCH_ROWS) write(); else lazyWrite();
+    job.rows.push({ ...r, outcome: storable(r.outcome) });
+    if (job.rows.length % kx.BATCH_ROWS === 0) void pulser.pulse().catch(() => {});
   });
+  pulser.add(job);
+  const leave = async (): Promise<void> => {
+    left = true;
+    unsink();
+    await pulser.remove(job);
+  };
   return {
-    progress(text) { pending.progress = text; lazyWrite(); },
-    handled(n) { pending.items = itemsBefore + n; lazyWrite(); },
-    acted(n) { pending.acted = actedBefore + n; lazyWrite(); },
+    progress(text) { job.pending.progress = storable(text); },
+    handled(n) { job.pending.items = itemsBefore + n; },
+    acted(n) { job.pending.acted = actedBefore + n; },
     cancelled: async () => { const f = await fresh(); return !!f.cancel_requested_at || DEADLINE_ERROR.test(f.error ?? ""); },
     timeUp: async (sliceMs) => { const f = await fresh(); return Date.now() - Date.parse(f.started_at ?? claimedAt) >= sliceMs; },
     async end() {
-      ended = true;
-      unsink();
-      if (timer) clearTimeout(timer);
       await drainJobItems(db, row.id);
       // A pulse under way that fails puts its patch back.
-      await chain;
-      const patch = pending;
-      pending = {};
-      const left = rows.splice(0);
-      return left.length ? { ...patch, jobItems: left } : patch;
+      await leave();
+      const patch = job.pending, rows = job.rows;
+      job.pending = {};
+      job.rows = [];
+      // The row is another run's: nothing of this one is written into it.
+      if (job.lost) return {};
+      return rows.length ? { ...patch, jobItems: rows } : patch;
     },
+    drop: () => void leave(),
   };
 }

@@ -23,20 +23,22 @@
 //   `batch:<car id>`. Both reach the core as `car-place` events (events.ts).
 // - Steps of a pass take a `PassCtx` and the train as it stands and return the train after the step; they emit item events through
 //   `ctx.emit` and write their own rows. Pure deciders (closeRule, orderLayers, decideFailure, planLanding) take plain values.
-import type { EndedCarBranch, LaneHolder, MergeCheckRow, TrainMarks } from "../../data/merge/index.ts";
+import type { AlongWrite } from "../../data/control/index.ts";
+import type { LaneHolder, TrainMarks } from "../../data/merge/index.ts";
 import type { BatchState } from "../../data/merge/types.ts";
 import type { Resolution } from "../../data/landing/index.ts";
 import type { Db } from "../../db/index.ts";
 import type { Exec } from "../../github/exec.ts";
 import type { BotDeps } from "../../github/pipeline-account.ts";
 import type { Writer } from "../../github/write.ts";
-import type { FailingTest, ItemKey } from "../../item/contract.ts";
+import type { FailingTest, ItemEvent, ItemKey } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { PermissionFn } from "../../remote/permission.ts";
 import type { Instructions } from "../changes-requested.ts";
 import type { QueueRank } from "../rank.ts";
 import type { MergeEvent } from "./events.ts";
+import type { PassReads } from "./reads.ts";
 
 /** Thrown by the stubs of the modules whose track has not landed yet. */
 export const notBuilt = (what: string): never => {
@@ -347,12 +349,39 @@ export type RerunStart = "started" | "again" | "used";
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
 
+/**
+ * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
+ * held back the reads before it, or a merge pause (`pause`) holds a member out of the queue.
+ */
+export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause"; cause?: unknown };
+
+export type StartAllOptions = {
+  /** Ended cars whose runs still going are cancelled first (`cancel`). */
+  cancel?: readonly Car[];
+  /** The summary a car whose start failed is left with; null, and a start that waits: its own stays. */
+  refused?: (car: Car, error: string) => string | null;
+  /** More of a started car's fields, stored with its PR. */
+  started?: { summary: null };
+  /** The merge job that holds the repo's lane: MergeLaneLost is thrown before anything is pushed when it no longer does. */
+  lane?: LaneHolder;
+};
+
 /** The CI side of a car. ci.ts is the GitHub one; the simulator gives its own. */
 export interface CarCi {
   /** Pushes the car's branch and opens its integration PR: its CI starts (or, in a repo with no CI, AutoCraft's tip build). */
-  start(car: Car): Promise<{ ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string }>;
+  start(car: Car): Promise<CarStart>;
+  /**
+   * `start` of several cars of one repo, bottom first, by id, after the cancels of ended cars: what it reads and stores costs the same
+   * for one car and for many, one write before the GitHub calls and one after. Absent (a stand-in): the pass starts them one by one.
+   */
+  startAll?(cars: readonly Car[], o?: StartAllOptions): Promise<Map<number, CarStart>>;
   /** Reads the car's runs and jobs at its tip, and records them (merge_car_runs). */
   read(car: Car): Promise<CarCiReading>;
+  /**
+   * `read` of several cars of one repo, by id, stored in one write: the error in place of a reading for a car GitHub could not be read
+   * for. Absent (a stand-in): the pass reads the cars one by one.
+   */
+  readAll?(cars: readonly Car[]): Promise<Map<number, CarCiReading | Error>>;
   /** The failing tests and locations of the car's tip (stored in pr_head_failures); `unread` while a log is not read yet. */
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
@@ -361,6 +390,11 @@ export interface CarCi {
   cancel(car: Car): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */
   close(car: Car, reason: string): Promise<void>;
+  /**
+   * `close` of several cars of one repo, one write before the GitHub calls and one after for all of them; `along` commits with the
+   * first. Absent (a stand-in): the sweep closes them one by one.
+   */
+  closeAll?(cars: readonly { car: Car; reason: string }[], along?: AlongWrite): Promise<void>;
   /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
   tipGreen(repo: string, sha: string): Promise<TipGreen>;
   /**
@@ -450,6 +484,8 @@ export type TrainDeps = {
   mainHead: (repo: string, branch: string) => Promise<string | null>;
   /** Replaces how the landing reads an approver's permission on the repo (tests); default: the GitHub App (src/remote/permission.ts). */
   permission?: PermissionFn;
+  /** Tells items of the outside readings a landing stored; default: the item core at once (src/item/events.ts emitTogether). */
+  tell?: (events: readonly ItemEvent[]) => Promise<void>;
   /** Replaces how the app's bot is read (tests). */
   bot?: BotDeps;
   /** Replaces the GitHub CI side (the simulator). */
@@ -501,10 +537,8 @@ export type PassCtx = {
   lane?: LaneHolder;
   /** The repo's train marks (src/data/merge/train.ts TrainMarks), changed and stored by the pass's steps. Absent: none are kept. */
   marks?: TrainMarks;
-  /**
-   * Reads of the pass's first wave that later steps use while the pass has not changed what they show: the merge checks left as
-   * success (land.ts landedAlready, unless it recorded a landing) and the ended cars' branches (sweep.ts, unless a car of `cars`,
-   * the train's cars at the read, ended in the pass). Absent: each step reads its own.
-   */
-  early?: { openChecks: MergeCheckRow[]; ended: EndedCarBranch[]; cars: ReadonlySet<number> };
+  /** What the pass read before its first step (reads.ts). Absent: each step reads its own. */
+  reads?: PassReads;
+  /** The default branch head a rebuild of this pass recorded as accepted, set once its write committed. */
+  acceptedHead?: string;
 };

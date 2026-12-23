@@ -23,7 +23,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
-export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, releaseInbox, removeInbox, removeInboxEvent, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -307,8 +307,11 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
     // reads the locked row as it is after the wait, but its subqueries (the tasks, the question, the events) as they were when it
     // started. The read after the locks starts later and sees what the lock's holder committed.
     if (db.dialect === "postgres" && db.inTransaction("write")) {
-      await q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"]))
-        .orderBy("st.repo").orderBy("st.number").forUpdate("st"));
+      const lock = q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"]))
+        .orderBy("st.repo").orderBy("st.number").forUpdate("st");
+      // In a pipelined write both go in one message, the lock first.
+      if (q.defers()) await q.defer(lock);
+      else await q.all(lock);
     }
     const rows = (await q.all(sel)) as (StateDbRow & { applied: string | null; live: string | null; question: number | string | null })[];
     for (const r of rows) {
@@ -519,12 +522,13 @@ export async function runnerWaitRows(db: Db, refs: readonly string[]): Promise<I
   return [...itemRowsFrom(rows).values()];
 }
 
-/** Items in any of the states, ordered by repo and number; `after` continues a page after that item. */
-export async function itemsInStates(db: Db, states: readonly State[], o?: { repo?: string; after?: ItemKey; limit?: number }): Promise<ItemKey[]> {
+/** Items in any of the states (of one repo, or of `repos`), ordered by repo and number; `after` continues a page after that item. */
+export async function itemsInStates(db: Db, states: readonly State[], o?: { repo?: string; repos?: readonly string[]; after?: ItemKey; limit?: number }): Promise<ItemKey[]> {
   if (!states.length) return [];
   const q = queryDb(db);
   let sel = q.k.selectFrom("item_state").select(["repo", "number"]).where(kx.inList(db, "state", states));
   if (o?.repo !== undefined) sel = sel.where("repo", "=", o.repo);
+  if (o?.repos) sel = sel.where(kx.inList(db, "repo", [...o.repos]));
   const after = o?.after;
   if (after) sel = sel.where((eb) => eb.or([eb("repo", ">", after.repo), eb.and([eb("repo", "=", after.repo), eb("number", ">", after.number)])]));
   sel = sel.orderBy("repo").orderBy("number");
@@ -1032,9 +1036,9 @@ export const eventsAppliedQuery = (db: Db, keys: readonly { item: ItemKey; key: 
   queryDb(db).k.selectFrom("item_events").select(["repo", "number", "event_key"])
     .where(kx.tupleIn(db, ["repo", "number", "event_key"], keys.map((k) => [k.item.repo, k.item.number, k.key]), ["text", "bigint", "text"]));
 
-/** The applied events of eventsAppliedQuery's rows, as `<repo>#<n>:<event key>`. */
-export const eventsAppliedFrom = (rows: readonly unknown[]): Set<string> =>
-  new Set((rows as { repo: string; number: number | string; event_key: string }[]).map((r) => `${keyOf({ repo: r.repo, number: Number(r.number) })}:${r.event_key}`));
+/** The applied events of eventsAppliedQuery's rows, or of them as a column of another statement (JSON text), as `<repo>#<n>:<event key>`. */
+export const eventsAppliedFrom = (rows: unknown): Set<string> =>
+  new Set(((kx.columnRows(rows) ?? []) as { repo: string; number: number | string; event_key: string }[]).map((r) => `${keyOf({ repo: r.repo, number: Number(r.number) })}:${r.event_key}`));
 
 /** Which of `keys` were applied to their items (eventApplied over a set), as `<repo>#<n>:<event key>`: one statement per chunk. */
 export async function eventsApplied(db: Db, keys: readonly { item: ItemKey; key: string }[]): Promise<Set<string>> {
@@ -1090,13 +1094,16 @@ export async function saidByOf(db: Db, item: ItemKey, eventKey: string): Promise
 /**
  * Each person's latest command or answer on the items (item_events) that `counts` accepts, by item id and then lower-case login, at
  * the time the person sent it: the instructions a changes-requested review they gave before no longer holds against
- * (src/merge/changes-requested.ts).
+ * (src/merge/changes-requested.ts). `o.reviewed`: only of the items whose stored reviews hold a changes-requested one.
  */
-export async function latestInstructions(db: Db, items: readonly ItemKey[], counts: (kind: string, data: Record<string, unknown> | null) => boolean): Promise<Map<string, Map<string, string>>> {
+export async function latestInstructions(db: Db, items: readonly ItemKey[], counts: (kind: string, data: Record<string, unknown> | null) => boolean, o: { reviewed?: boolean } = {}): Promise<Map<string, Map<string, string>>> {
   const out = new Map<string, Map<string, string>>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) instructionsFrom(await q.all(instructionsQuery(db, part)), counts, out);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    instructionsFrom(await q.all(instructionsQuery(db, part).$if(!!o.reviewed, (s) => s.where((eb) => eb.exists(eb.selectFrom("review_gates as g").select(eb.lit(1).as("one"))
+      .whereRef("g.repo", "=", "item_events.repo").whereRef("g.number", "=", "item_events.number").where("g.reviews", "like", '%"CHANGES_REQUESTED"%'))))), counts, out);
+  }
   return out;
 }
 

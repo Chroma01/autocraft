@@ -1,13 +1,13 @@
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { claimJob, claimReady, clearLeases, dispatchJobs, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, markEnded, parkJob, releaseLeases, renewJobHolds, serverNowIso, takeLeases, takenFrom, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
+import { claimJob, claimReady, clearLeases, dispatchJobs, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, markEnded, parkJob, releaseLeases, serverNowIso, takeLeases, takenFrom, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
 import { openRun } from "../../src/data/inference/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import type { Db } from "../../src/db/index.ts";
 import { takeBackExpired } from "../../src/runner/lifecycle.ts";
 import { MAX_RESUMES } from "../../src/runner/resuming.ts";
 import { expectFlat } from "../helpers/query-count.ts";
-import { both, flat, seedJobs } from "./jobs-fixture.ts";
+import { both, flat, seedJobs, renewHolds } from "./jobs-fixture.ts";
 
 both("takeLeases takes free keys, keys of the same job and keys of jobs that are not running, and leaves a running job's keys", async (db) => {
   const [a, b, ended] = await seedJobs(db, [{ state: "running" }, { state: "running" }, { state: "done" }]);
@@ -41,21 +41,21 @@ both("a claim takes the job's lease under a new claim number; once another proce
   const q = queryDb(db);
   const past = new Date(Date.now() - 1000).toISOString();
   await q.run(q.k.updateTable("jobs").set({ held_until: past }).where("id", "=", id!));
-  assert.deepEqual(await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first! }]), [], "the holder renews its own lease");
+  assert.deepEqual(await renewHolds(db, "pod-a:1", [{ id: id!, epoch: first! }]), [], "the holder renews its own lease");
   const renewed = (await loadJobs(db, [id!])).get(id!)!.held_until!;
   assert.ok(renewed > past && renewed > await serverNowIso(db), "the renewal moved the lease's end later, ahead of the server's clock");
-  assert.deepEqual((await renewJobHolds(db, "pod-b:1", [{ id: id!, epoch: first! }])).map((r) => r.id), [id], "another process renews nothing");
+  assert.deepEqual((await renewHolds(db, "pod-b:1", [{ id: id!, epoch: first! }])).map((r) => r.id), [id], "another process renews nothing");
   // The holder gives the job up at its stop; another process claims it.
   assert.equal((await markResumed(db, [{ id: id!, kind: "handover" }])).length, 1);
   const handed = (await loadJobs(db, [id!])).get(id!)!;
   assert.deepEqual([handed.state, handed.held_by, handed.held_until, Number(handed.crash_resumes)], ["queued", null, null, 0], "a handover gives the lease up and is no crash");
   const second = await claimJob(db, { ...rules, id: id!, holder: "pod-b:1" });
   assert.ok(second !== null && second > first!, "the next claim raises the claim number");
-  const lost = await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first! }]);
+  const lost = await renewHolds(db, "pod-a:1", [{ id: id!, epoch: first! }]);
   assert.deepEqual(lost.map((r) => r.id), [id], "the first holder's lease is lost");
   assert.ok(takenFrom("pod-a:1", { id: id!, epoch: first! }, lost[0]!), "it is taken by the later claim");
   assert.equal(await releaseJobHold(db, "pod-a:1", { id: id!, epoch: first! }), false, "nor can it give the lease up");
-  assert.deepEqual(await renewJobHolds(db, "pod-b:1", [{ id: id!, epoch: second! }]), []);
+  assert.deepEqual(await renewHolds(db, "pod-b:1", [{ id: id!, epoch: second! }]), []);
   assert.equal(await releaseJobHold(db, "pod-b:1", { id: id!, epoch: second! }), true);
   return null;
 });
@@ -77,7 +77,7 @@ both("an unrenewed lease comes back with its row: a job that parked itself is no
   assert.equal((await markResumed(db, [{ id: resumed!.id, kind: "crash" }])).length, 1);
   assert.equal((await markResumed(db, [{ id: claimed!.id, kind: "handover" }])).length, 1);
   assert.notEqual(await claimJob(db, { ...rules(4), id: claimed!.id, holder: "pod-b:1" }), null);
-  const rows = new Map((await renewJobHolds(db, "pod-a:1", holds)).map((r) => [r.id, r]));
+  const rows = new Map((await renewHolds(db, "pod-a:1", holds)).map((r) => [r.id, r]));
   assert.deepEqual([...rows.keys()].sort((a, b) => a - b), [...ids].sort((a, b) => a! - b!), "no lease is renewed");
   assert.deepEqual([waiting, queued, ended, resumed, claimed].map((h) => rows.get(h!.id)!.state), ["waiting", "queued", "failed", "queued", "running"]);
   assert.equal(rows.get(claimed!.id)!.held_by, "pod-b:1");
@@ -91,18 +91,6 @@ both("an unrenewed lease comes back with its row: a job that parked itself is no
   assert.equal(takenFrom("pod-a:1", { id: 0, epoch: 1 }, { id: 0, state: null, held_by: null, hold_epoch: null, started_at: null }), false, "a row that is gone is not");
   return [...rows.values()].map((r) => [r.state, r.held_by]);
 });
-
-for (const renew of [true, false]) {
-  test(`renewing job leases is flat for 2 or 12 holds, ${renew ? "all renewed" : "none renewed"}`, async () => {
-    await expectFlat(flat(async (db, size) => {
-      const ids = await seedJobs(db, Array.from({ length: size }, (_, i) => ({ repo: `r${i}` })));
-      const holds: { id: number; epoch: number }[] = [];
-      for (const [i, id] of ids.entries()) holds.push({ id: id!, epoch: (await claimJob(db, { step: "review", repo: `r${i}`, number: null, cap: null, mutexSteps: [], logPath: "/tmp/x.log", id: id!, holder: "pod-a:1" }))! });
-      assert.ok(holds.every((h) => h.epoch !== null), "every job is claimed");
-      return async () => { assert.equal((await renewJobHolds(db, renew ? "pod-a:1" : "pod-b:1", holds)).length, renew ? 0 : size); };
-    }), 2, 12);
-  });
-}
 
 both("expiredHolds finds running jobs whose lease ran out, not one still held or one with no lease", async (db) => {
   // The third, a command-line run, has no lease.
@@ -129,7 +117,7 @@ for (const c of ["claimed again", "claimed again at the crash limit", "renewed b
     const quiet = { skip: () => false, stop: () => {}, log: () => {} };
     let holder = "pod-a:1";
     if (c === "renewed by its holder") {
-      assert.deepEqual(await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first }]), [], "the holder renews its lease before the take-back");
+      assert.deepEqual(await renewHolds(db, "pod-a:1", [{ id: id!, epoch: first }]), [], "the holder renews its lease before the take-back");
     } else {
       // Another process takes the job back and claims it again first.
       assert.deepEqual(await takeBackExpired(db, await expiredHolds(db), quiet), [id]);

@@ -116,11 +116,13 @@ const querier = (heads: Map<number, string | ((read: number) => string)>, review
         if (threads === "fail") throw new Error("GitHub did not answer");
         return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: threads } } } };
       }
-      const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)![1]);
-      const n = (reads.get(number) ?? 0) + 1;
-      reads.set(number, n);
-      const h = heads.get(number);
-      return { repository: { [`pr${number}`]: { number, state: "OPEN", isDraft: false, headRefOid: typeof h === "function" ? h(n) : h, mergeable: "MERGEABLE", maintainerCanModify: false } } };
+      const answer = (number: number) => {
+        const n = (reads.get(number) ?? 0) + 1;
+        reads.set(number, n);
+        const h = heads.get(number);
+        return { number, state: "OPEN", isDraft: false, headRefOid: typeof h === "function" ? h(n) : h, mergeable: "MERGEABLE", maintainerCanModify: false };
+      };
+      return { repository: Object.fromEntries([...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => [`pr${m[1]}`, answer(Number(m[1]))])) };
     },
     spent: 0, remaining: 5000,
   };
@@ -601,7 +603,10 @@ test("a fresh outside finding at the landing takes its PR out only while a fix-u
     await before(w);
     const events: MergeEvent[] = [];
     const train = await loadTrain(w.db, REPO);
-    await land(ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, undefined, outside), train, planLanding(train, new Set([cars[1]!.id]), m0));
+    const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, undefined, outside);
+    // The items have no checks here, so a re-check of one would take it out of the queue.
+    ctx.deps.tell = async () => {};
+    await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
     const out = { left: events.filter((e) => e.kind === "left-car").map((e) => e.item.number), moved: (await w.remoteMain()) !== m0 };
     await w.db.close();
     return out;

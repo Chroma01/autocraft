@@ -6,12 +6,13 @@
 // ROUND_EQUAL_SEEDS (a count, or `a-b`) changes the run.
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
 import type { Db } from "./helpers/raw-db.ts";
 import { useRounds } from "../src/item/batch.ts";
 import { testDatabase } from "./test-db.ts";
 import { coreSimDeps } from "./core-sim.ts";
 import { randomHistory } from "./sim/generate.ts";
+import { useSettleTurns } from "./sim/clock.ts";
 import { realSteps, runScenario } from "./sim/run.ts";
 import { simWorld } from "./sim/world.ts";
 
@@ -68,7 +69,8 @@ async function run(seed: number, rounds: boolean): Promise<Record<string, unknow
   }
 }
 
-after(() => { useRounds(true); });
+before(() => { useSettleTurns(300); });
+after(() => { useRounds(true); useSettleTurns(null); });
 
 test("rounds end every random history as each item's own step does", { timeout: 30 * 60_000 }, async () => {
   const found: string[] = [];

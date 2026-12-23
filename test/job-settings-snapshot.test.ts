@@ -51,7 +51,7 @@ test("a switch changed by another process reaches a running job", async () => {
   }, db);
 });
 
-test("a transaction reads the settings once when they are due, sees its own write, and keeps its reading to itself", async () => {
+test("a transaction reads the settings at most once when they are due, sees its own write, and keeps its reading to itself", async () => {
   const { db } = await world();
   await asJob(async (put, later) => {
     const outside = new AsyncResource("another branch of the job");
@@ -60,7 +60,9 @@ test("a transaction reads the settings once when they are due, sees its own writ
       const { stats } = await db.meter(async () => {
         for (let i = 0; i < 3; i++) assert.equal(await featureOn(db, "pr-builds", "app"), false);
       });
-      assert.equal(stats.statements, 1);
+      // None on Postgres once the process holds a current reading (src/data/control/held.ts).
+      if (db.dialect === "postgres") assert.ok(stats.statements <= 1, `${stats.statements} statements`);
+      else assert.equal(stats.statements, 1);
       await put("on");
       assert.equal(await featureOn(db, "pr-builds", "app"), true);
       assert.equal(config(db).repo("app").buildFeature("pr-builds"), true);
