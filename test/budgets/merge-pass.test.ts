@@ -29,8 +29,8 @@ const PER_PR = 0;
 const PASS_TRIPS = 10;
 /** Round trips a whole job may need, its lane's claim and the next jobs' queueing included. */
 const JOB_TRIPS = 20;
-/** Statements of the repo's pass today: nine are the quiet check's one wave, two the reads of its Merge train and AutoCraft Enabled switches in the queue's wave. */
-const PASS_STATEMENTS = 44;
+/** Statements of the repo's pass today: nine are the quiet check's one wave, three in the queue's wave: its Merge train and AutoCraft Enabled switches, and the events a killed pass left. */
+const PASS_STATEMENTS = 45;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 
@@ -99,7 +99,7 @@ for (const [by, perUnit] of Object.entries(REBUILD_PR_STATEMENTS)) {
 }
 
 /** Round trips of what a landing tells its PRs: `merge-started` before its push, and `merged` at the end of its pass. */
-const STARTED_TRIPS = 3, MERGED_TRIPS = 8;
+const STARTED_TRIPS = 8, MERGED_TRIPS = 10;
 /** Statements of a PR's step in each of the two writes. */
 const STARTED_STATEMENTS = 3, MERGED_STATEMENTS = 3;
 /** Runs `fn` as the merge job runs a pass. */

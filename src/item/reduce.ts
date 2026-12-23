@@ -843,6 +843,9 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     }
     case "merge-event": {
       const m = event.event;
+      // An event from the inbox may come after what a later pass told: an older refusal does not replace it.
+      if ((m.kind === "refused" || m.kind === "needs-resolution" || m.kind === "needs-car-fix")
+        && [row.mergeStarted, row.mergeRefused].some((x) => x && x.at > event.at)) break;
       switch (m.kind) {
         case "merge-started":
           row.mergeStarted = { head: m.head, at: event.at, call: m.call };

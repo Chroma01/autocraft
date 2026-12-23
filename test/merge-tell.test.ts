@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { StoppedError } from "../src/agents/call.ts";
 import { MergeLaneLost } from "../src/data/merge/index.ts";
+import { claimDueInbox, mergeEventsKept } from "../src/data/item/index.ts";
 import { drainInbox } from "../src/item/events.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { mergeTeller } from "../src/item/merge-tell.ts";
@@ -85,4 +86,64 @@ test("an item that cannot be written keeps its event for a retry and drops no ot
     assert.deepEqual(await told(w), [1, 2, 3], write);
     assert.equal(await waiting(w), 0);
   }
+});
+
+/** The handle as one whose writes fail after the first `n`, until `back`. */
+function failsAfter(db: World["db"], n: number): { db: World["db"]; back: () => void } {
+  let left = n;
+  return {
+    back: () => { left = Infinity; },
+    db: new Proxy(db, {
+      get: (t, k) => {
+        const v = Reflect.get(t, k) as unknown;
+        if (k === "write") return async (...a: unknown[]) => { if (left-- <= 0) throw new Error("the database is gone"); return await (v as (...a: unknown[]) => Promise<unknown>).apply(t, a); };
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+      },
+    }),
+  };
+}
+
+test("a landing's events are stored before they are written: a write that fails loses none, whether its pass goes on or is killed", async () => {
+  for (const killed of [false, true]) {
+    const w = await setup(2);
+    const on = failsAfter(w.db, 1);
+    const teller = mergeTeller(on.db, { now: () => AT, log: () => {} });
+    for (const n of [1, 2]) await teller.tell(started(n));
+    await teller.kept({ write: true });
+    assert.deepEqual(await told(w), []);
+    assert.equal(await waiting(w), 2);
+    if (killed) assert.equal(await mergeTeller(w.db, { now: () => AT, log: assert.fail }).takeOver(await mergeEventsKept(w.db, "app")), true);
+    else { on.back(); await teller.finish(); }
+    assert.deepEqual(await told(w), [1, 2]);
+    assert.equal(await waiting(w), 0);
+  }
+});
+
+const refused = (reason: string): MergeEvent => ({ kind: "refused", item: { repo: "app", number: 1 }, head: "1".padEnd(40, "a"), reason, canClear: false });
+const refusal = async (w: World): Promise<string | undefined> => JSON.parse(String((await w.rows("SELECT merge_refused FROM item_state WHERE number = 1"))[0]!.merge_refused))?.reason;
+
+test("the next pass applies what a killed one stored, but not the rows an item job is applying, whose older refusal does not replace a newer one", async () => {
+  const w = await setup(1);
+  const old = mergeTeller(w.db, { now: () => AT, log: assert.fail });
+  await old.tell(refused("old"));
+  await old.kept();
+  // A lane whose lease ran out: the rows are nearly due, and no item job has them.
+  const next = mergeTeller(w.db, { now: () => later(58), log: assert.fail });
+  assert.equal(await next.takeOver(await mergeEventsKept(w.db, "app")), true);
+  assert.equal(await refusal(w), "old");
+  assert.equal(await waiting(w), 0);
+
+  await old.tell(refused("old again"));
+  await old.kept();
+  const read = await mergeEventsKept(w.db, "app");
+  const claimed = await claimDueInbox(w.db, later(61), later(66), 10);
+  assert.equal(claimed.length, 1);
+  const pass = mergeTeller(w.db, { now: () => later(62), log: assert.fail });
+  assert.equal(await pass.takeOver(read), false, "claimed after the pass read it");
+  assert.equal(await pass.takeOver(await mergeEventsKept(w.db, "app")), false, "claimed before the pass read it");
+  await pass.tell(refused("new"));
+  await pass.finish();
+  await drainInbox(w.db, later(67));
+  assert.equal(await refusal(w), "new");
+  assert.equal(await waiting(w), 0);
 });

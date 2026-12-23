@@ -71,10 +71,19 @@ export async function inboxTries(db: Db, id: number): Promise<number> {
 /** The merge events of `repo` stored and not tried yet, oldest first, each with when it is due. 1 statement. */
 export async function mergeEventsKept(db: Db, repo: string): Promise<InboxRow[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "event", "tries", "next_at"]).where("failed_at", "is", null).where("tries", "=", 0)
+  const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "event", "tries", "next_at", "created_at"]).where("failed_at", "is", null).where("tries", "=", 0)
     .where("event_key", "like", `${repo.replace(/[%_\\]/g, "_")}#%|merge-event|%`).orderBy("id"));
-  return rows.map((r) => ({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: r.next_at }))
+  return rows.map((r) => ({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: r.next_at, createdAt: r.created_at }))
     .filter((r) => "item" in r.event && r.event.item.repo === repo);
+}
+
+/** Claims rows as read (mergeEventsKept) until `until`: gives the ids of those no drain claimed since. 1 statement. */
+export async function claimKept(db: Db, rows: readonly InboxRow[], until: string): Promise<number[]> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const got = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.item_event_inbox").set({ next_at: until }).where("failed_at", "is", null)
+    .where((eb) => eb.or([...Map.groupBy(rows, (r) => r.nextAt)].map(([due, rs]) => eb.and([eb("next_at", "=", due), kx.inList(db, "id", rs.map((r) => r.id), "bigint")])))).returning("id"))));
+  return got.map((r) => Number(r.id));
 }
 
 /** The row of an event sent without its row id; null when it has none. */
