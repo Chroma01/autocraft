@@ -38,8 +38,9 @@ test("a page held by a git read of the item core holds later pages only for the 
     await db.run(db.k.insertInto("tasks").values({ repo: "a", number: 1, kind: "review", scope: "full", pushes: 0, state: "running", created_at: "2026-11-02T10:01:00Z", head_at_start: "1".repeat(40) }));
     installFactsDeps({ startsUnder: async () => { reading++; await git; return new Set(); } });
     await write(1, "2".repeat(40), "2026-11-02T10:02:00Z");
-    await backgroundWritesApplied(db, 200);
+    for (const end = Date.now() + 10_000; !reading && Date.now() < end;) await new Promise((r) => setTimeout(r, 10));
     assert.equal(reading, 1);
+    await backgroundWritesApplied(db, 0);
     assert.equal(lateApplying(db).length, 1, "the page is given up on");
     // A later page goes through without waiting for the held one, and so does its own wait.
     await write(2, "3".repeat(40), "2026-11-02T10:03:00Z");
@@ -47,9 +48,14 @@ test("a page held by a git read of the item core holds later pages only for the 
     assert.ok((await loadItemRows(db, [{ repo: "a", number: 2 }])).get("a#2"), "the core knows the later page's item");
     const stored = async () => Number((await db.get(db.k.selectFrom("item_event_inbox").select((eb) => eb.fn.countAll().as("n"))))!.n);
     assert.ok(await stored() > 0, "the held page's events stay stored");
+    // A newer push to the held pull request waits its turn behind the older one, its page for no longer than the limit.
+    await write(1, "4".repeat(40), "2026-11-02T10:04:00Z");
+    await backgroundWritesApplied(db, 0);
     open();
     await db.settled();
     assert.equal(await stored(), 0);
+    const pushes = await db.all(db.k.selectFrom("item_events").select("event_key").where("number", "=", 1).where("kind", "=", "head-moved").orderBy("id"));
+    assert.deepEqual(pushes.map((e) => e.event_key), [`head:${"2".repeat(40)}`, `head:${"4".repeat(40)}`]);
     assert.equal(lateApplying(db).length, 0);
   } finally {
     open();
@@ -63,6 +69,6 @@ test("a command past its limit answers though it ignores SIGTERM, or a child it 
   const run = (script: string) => exec("bash", ["-c", script], { timeoutMs: 300, graceMs: 300 });
   const [stubborn, orphan, quick] = await Promise.all([run("trap '' TERM; while :; do sleep 0.1; done"), run("sleep 5 & exit 0"), run("echo done")]);
   assert.equal(stubborn.signal, "SIGKILL");
-  assert.ok(orphan.signal && orphan.ms! < 4_000);
+  assert.ok(orphan.code === 0 && orphan.signal === undefined && orphan.ms! < 4_000, "its own result, without waiting for the child");
   assert.deepEqual([quick.code, quick.stdout, quick.signal], [0, "done\n", undefined]);
 });

@@ -32,7 +32,7 @@ import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 import { hhmm, nodeTroubleText } from "./build/lost-nodes.ts";
 import { BACKSTOP_MS, pollRunState, SYNC_RESERVE } from "./mirror.ts";
 import { BULK_RESERVE, lanePath, LANES } from "./sync/lanes.ts";
-import { pathDef, PATHS, PROCESS_PREFIX } from "./db/path-meter.ts";
+import { CHORE_PREFIX, pathDef, PATHS, PROCESS_PREFIX } from "./db/path-meter.ts";
 import type { PathStatRow } from "./data/jobs/index.ts";
 
 /** Thresholds, in one place. */
@@ -79,11 +79,11 @@ export const THRESHOLDS = {
   pathQueueWarnMs: 5 * 60_000,
   pathQueueFailMs: 15 * 60_000,
   /**
-   * A sync lane without a finished round for this long (src/sync/lanes.ts): the re-read lane runs every few seconds; a poll takes up
-   * to 10 minutes and a chore holds its lane up to 15. Under PATHS_WINDOW_MS, so a silent lane's process still shows.
+   * A sync lane that finished nothing for this long (src/sync/lanes.ts): the re-read lane ends a round every few seconds; a poll ends
+   * a page at least every few minutes, and a chore holds its lane up to 15. Under PATHS_WINDOW_MS, so a silent lane's process still shows.
    */
   laneSilentMs: { reread: 5 * 60_000, bulk: 18 * 60_000, chores: 18 * 60_000 },
-  /** The oldest request the re-read lane takes first. */
+  /** The oldest request the re-read lane takes first, in two minutes in a row: a CI request joins those at up to 5 minutes (CI_WAIT_CAP_MS). */
   rereadOldestMs: 5 * 60_000,
   /** A path whose round trips per unit have stayed over twice its budget this long warns. */
   pathTripsMs: 10 * 60_000,
@@ -1006,25 +1006,28 @@ async function pathQueueChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
 }
 
 /**
- * The sync lanes (src/sync/lanes.ts), from the minutes of their paths: fail when one has finished no round for its laneSilentMs, and
- * when the re-read lane's oldest request is over rereadOldestMs old; warn when a silent lane waits for the GitHub rate limit's
- * reset. A lane with no round among the minutes read counts from the first minute of the process that runs it.
+ * The sync lanes (src/sync/lanes.ts), from the minutes of their paths: fail when one has finished nothing for its laneSilentMs (a
+ * round, a page of the poll, a chore of the chores), and when the re-read lane's oldest request stays over rereadOldestMs; warn
+ * instead while the lane waits for the GitHub rate limit's reset. A lane with no round among the minutes read counts from the first minute of the process that runs it.
  */
 async function laneChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const ms = (r: PathStatRow): number => Date.parse(`${r.minute}:00Z`);
   const started = f.paths.find((r) => r.scope === `${PROCESS_PREFIX}periodic`);
   const left = Number(f.syncState.rate_remaining ?? NaN), limited = Date.parse(f.syncState.rate_reset_at ?? "") > nowMs;
   return LANES.map((lane) => {
-    const id = `sync-lane:${lane}`, last = f.paths.findLast((r) => r.scope === lanePath(lane)), from = last ?? started;
+    const mine = f.paths.filter((r) => r.scope === lanePath(lane) || (lane === "bulk" && r.scope === "poll-page")
+      || (lane === "chores" && r.scope.startsWith(CHORE_PREFIX) && r.scope !== `${CHORE_PREFIX}main-ci`));
+    const id = `sync-lane:${lane}`, last = mine.at(-1), from = last ?? started;
     if (!from) return ok(id, "/pipeline");
+    const waits = limited && left < (lane === "reread" ? SYNC_RESERVE : BULK_RESERVE);
+    const state = waits ? "warn" : "fail", limit = waits ? "; it waits for the GitHub rate limit's reset" : "";
     const silent = nowMs - ms(from), since = new Date(ms(from)).toISOString();
     if (silent > THRESHOLDS.laneSilentMs[lane]) {
-      const waits = limited && left < (lane === "reread" ? SYNC_RESERVE : BULK_RESERVE);
-      const text = `The sync's ${lane} lane has finished no round for ${last ? "" : "at least "}${minutes(silent)}${waits ? "; it waits for the GitHub rate limit's reset" : ""}`;
-      return { id, state: waits ? "warn" : "fail", text, brief: "Changes on GitHub are read late", since, to: "/pipeline" } satisfies Check;
+      const text = `The sync's ${lane} lane has finished nothing for ${last ? "" : "at least "}${minutes(silent)}${limit}`;
+      return { id, state, text, brief: "Changes on GitHub are read late", since, to: "/pipeline" } satisfies Check;
     }
-    if (lane === "reread" && last && last.queue_oldest_ms > THRESHOLDS.rereadOldestMs) {
-      return { id, state: "fail", text: `The oldest change waiting to be read from GitHub is ${minutes(last.queue_oldest_ms)} old`, brief: "Changes on GitHub are read late", since: new Date(ms(last) - last.queue_oldest_ms).toISOString(), to: "/pipeline" } satisfies Check;
+    if (lane === "reread" && last && mine.length > 1 && mine.slice(-2).every((r) => r.queue_oldest_ms > THRESHOLDS.rereadOldestMs)) {
+      return { id, state, text: `The oldest change waiting to be read from GitHub is ${minutes(last.queue_oldest_ms)} old${limit}`, brief: "Changes on GitHub are read late", since: new Date(ms(last) - last.queue_oldest_ms).toISOString(), to: "/pipeline" } satisfies Check;
     }
     return ok(id, "/pipeline");
   });

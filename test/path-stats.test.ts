@@ -156,8 +156,10 @@ test("a sync lane fails health once it is silent past its limit while its proces
     await addStats(db, [row("lane:reread", 60_000)]);
     assert.equal((await states()).reread, "ok");
     await addStats(db, [row("lane:reread", 60_000, THRESHOLDS.rereadOldestMs + 60_000)]);
+    assert.equal((await states()).reread, "ok", "one minute over is a request that just joined the line");
+    await addStats(db, [row("lane:reread", 120_000, THRESHOLDS.rereadOldestMs + 60_000)]);
     assert.equal((await states()).reread, "fail");
-    await addStats(db, [row("lane:bulk", THRESHOLDS.laneSilentMs.bulk + 60_000), row("lane:chores", THRESHOLDS.laneSilentMs.chores - 120_000)]);
+    await addStats(db, [row("lane:bulk", THRESHOLDS.laneSilentMs.bulk + 60_000), row("lane:chores", THRESHOLDS.laneSilentMs.chores + 60_000), row("chore:deps", 60_000)]);
     assert.deepEqual(await states(), { reread: "fail", bulk: "fail", chores: "ok" });
   });
 });

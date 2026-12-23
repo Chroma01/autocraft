@@ -137,7 +137,7 @@ async function sweepLeftovers(dir: string, now: number): Promise<void> {
 
 /**
  * Runs a command in a process group of its own and ends the whole group at its time limit (SIGTERM, then SIGKILL 10 s later)
- * and when this process exits: `git repack` leaves its `pack-objects` running when only it is ended.
+ * and when this process exits; one still there 10 s after that is given up on. `git repack` leaves its `pack-objects` running when only it is ended.
  */
 export const groupExec: Exec = (cmd, args, opts = {}) => new Promise<ExecResult>((resolve, reject) => {
   const started = Date.now();
@@ -152,7 +152,11 @@ export const groupExec: Exec = (cmd, args, opts = {}) => new Promise<ExecResult>
   const limit = setTimeout(() => {
     ended = "SIGTERM";
     kill("SIGTERM");
-    hard = setTimeout(() => { ended = "SIGKILL"; kill("SIGKILL"); }, 10_000);
+    hard = setTimeout(() => {
+      ended = "SIGKILL";
+      kill("SIGKILL");
+      hard = setTimeout(() => { done(); resolve({ code: 1, stdout, stderr, ms: Date.now() - started, signal: "SIGKILL" }); }, 10_000);
+    }, 10_000);
   }, opts.timeoutMs ?? EXEC_TIMEOUT_MS);
   const done = (): void => { clearTimeout(limit); clearTimeout(hard); process.off("exit", onExit); };
   p.stdout.on("data", (d) => (stdout += d));

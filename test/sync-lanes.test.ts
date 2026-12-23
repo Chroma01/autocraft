@@ -228,15 +228,15 @@ test("a stop ends every lane's loop, though each rests for a minute between roun
   }
 });
 
-test("a lane stuck in a chore ends the lanes with what it waits on, though the other lanes go on; one that only waits for the rate limit's reset does not", { timeout: 30_000 }, async () => {
+test("a lane stuck in a chore ends the lanes with what it waits on, and one that only waits for the rate limit's reset does not", { timeout: 30_000 }, async () => {
   const db = await world(iso(Date.now()));
   const clients = github([]);
   const run = (chores: { sleepingUntil?: number }) => {
     const ac = new AbortController();
     const done = runLanes(db, {
-      signal: ac.signal, clients: { ...clients, chores: { ...clients.bulk, ...chores } }, backup: false, log: () => {}, pollReason: async () => null,
+      signal: ac.signal, lanes: ["chores"], clients: { chores: { ...clients.bulk, ...chores } }, backup: false, log: () => {},
       chores: () => [{ name: "hangs", run: () => new Promise<void>((r) => ac.signal.addEventListener("abort", () => r())) }],
-      every: { reread: 50, rest: 50, watch: 50, stuck: 1_000 },
+      every: { watch: 50, stuck: 1_000 },
     });
     return { done, stop: () => ac.abort() };
   };

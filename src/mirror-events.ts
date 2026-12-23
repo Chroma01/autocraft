@@ -100,9 +100,9 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
 
 /**
  * In a sync write, after saveItems: the item events of what it changed (`saved`), stored with the write, and the links it moves,
- * found again once it committed. `core`: coreView, read before the write. `leave`: the item step applies the events (emitOn).
+ * found again once it committed. `core`: coreView, read before the write. `inOrder`: a background page's (emitOn).
  */
-export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView, o: { leave?: boolean } = {}): Promise<void> {
+export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView, o: { inOrder?: boolean } = {}): Promise<void> {
   const side = (pick: "before" | "after"): Seen => {
     const items = new Map<string, ItemSeen>([...saved[pick]].map(([ref, r]) => [ref, seenOf(r)]));
     const comments = new Map<string, CommentSeen[]>([...saved.comments].map(([ref, c]) => [ref, pick === "before" ? c.before.map((id) => ({ id, author: null, at: null })) : c.after.map((x) => ({ id: x.id, author: x.author, at: x.created_at }))]));

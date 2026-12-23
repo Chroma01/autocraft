@@ -149,6 +149,7 @@ const ALLOWED: Record<string, string> = {
   "github/app-keys.ts:bound": KEYED,
   // The automatic review's backoff of failed permission reads: every job of the process waits out the same failure.
   "github/author-permission.ts:autoReviewFailed": PROCESS,
+  "github/exec.ts:underWay": PROCESS,
   "github/fetch-lock.ts:released": KEYED,
   "github/fetch-lock.ts:warned": PROCESS,
   "github/identity.ts:coverageMemo": CACHE,

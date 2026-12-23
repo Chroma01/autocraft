@@ -348,7 +348,7 @@ export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: Dr
       opts.log?.(`webhook re-reads: not all stored: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
     }
     // The batch's events (an `opened` creates the item's core row) are applied in the background: its requests go only once they
-    // are, so a command in another process (the runner's, src/github/commands.ts) that waits while its new item's read is queued
+    // are, or once the core has held them up for APPLY_WAIT_MS (the command then finds them stored), so a command in another process (the runner's, src/github/commands.ts) that waits while its new item's read is queued
     // finds the item's core row when it goes on.
     await backgroundWritesApplied(db);
     finished = gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at }));

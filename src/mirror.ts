@@ -420,11 +420,10 @@ function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
 /**
  * Longest a background write is waited for once it committed. A page takes the core a few seconds; one whose steps read git from the
  * shared clones can take as long as those commands may (many minutes on a slow volume), and every sync lane waits here. Going on is
- * safe: the events are stored, each is applied once, and a step takes its item's lock.
+ * safe: the events are stored, each is applied once, and an item's events are applied in the order of its pages (src/item/events.ts
+ * applyInOrder).
  */
 export const APPLY_WAIT_MS = 20_000;
-/** Background writes of a handle whose events may be unapplied at once: past it a write leaves its events to the item step. */
-const APPLYING_MAX = 8;
 
 /** A committed background write whose events the item core still applies; `late` once it was waited for in vain. */
 type Applying = { what: string; since: number; done: Promise<void>; late: boolean };
@@ -501,7 +500,6 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
   if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
   const background = !!opts.background && !db.inTransaction("write");
   if (background) await backgroundWritesApplied(db);
-  const leave = background && (applying.get(db)?.size ?? 0) >= APPLYING_MAX;
   // With the names a comment addresses the pipeline by, the core's rows of these items, read before the write: read in it, every
   // item-core step on them would conflict with it. So a step that commits between this read and the write is not seen by the
   // events it hands over (whether the core holds an item, has it closed, or pushed a head itself: mirror-events.ts `changes`);
@@ -529,7 +527,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
       // Before the events are applied: a binding decides whether an author is allowed.
       if (saved.authors.size) db.afterCommit(() => bindAuthors(db, saved.authors));
       if (opts.inside) await opts.inside();
-      if (core) await emitSaved(db, keys, saved, core, { leave });
+      if (core) await emitSaved(db, keys, saved, core, { inOrder: background });
     } else if (opts.inside) await opts.inside();
     if (done) db.afterCommit(applied);
   };

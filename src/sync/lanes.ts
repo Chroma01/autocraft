@@ -84,13 +84,15 @@ const WATCH_EVERY_MS = 30_000;
 /**
  * How long each loop may go without the progress its Watch notes, a few minutes past what its own limits allow: a re-read round
  * ends within 2 minutes; a poll or reconcile request within its pause, its time limit and its longest backoff; a chore is left
- * behind after CHORE_MS.
+ * behind after CHORE_MS; the default-branch poll reads failed logs between its requests.
  */
-const STUCK_MS = { reread: 5 * 60_000, bulk: 15 * 60_000, reconcile: 25 * 60_000, chores: CHORE_MS + 5 * 60_000, "main-ci": 15 * 60_000 } as const;
+const STUCK_MS = { reread: 5 * 60_000, bulk: 15 * 60_000, reconcile: 25 * 60_000, chores: CHORE_MS + 5 * 60_000, "main-ci": 30 * 60_000 } as const;
 /** How long a chore left behind may run on; one with `besideMs` has limits of its own. */
 const LEFT_BEHIND_STUCK_MS = 60 * 60_000;
 /** How old the newest daily snapshot may be before the chores lane takes another. */
 const BACKUP_EVERY_MS = 86_400_000;
+/** How long a snapshot may take. */
+const BACKUP_MAX_MS = 2 * 60 * 60_000;
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -272,7 +274,7 @@ export function lastBackupMs(dir: string): number {
 /** Takes the daily snapshot (deploy/backup.sh daily 7, keeping 7); its failure is logged. */
 async function takeBackup(log: (line: string) => void): Promise<void> {
   await new Promise<void>((resolve) => {
-    execFile("bash", [join(ROOT, "deploy/backup.sh"), "daily", "7"], { cwd: ROOT, maxBuffer: 1 << 20, timeout: CHORE_MS }, (e, out, err) => {
+    execFile("bash", [join(ROOT, "deploy/backup.sh"), "daily", "7"], { cwd: ROOT, maxBuffer: 1 << 20, timeout: BACKUP_MAX_MS }, (e, out, err) => {
       const text = `${out}${err}`.trim();
       if (e) log(`backup: exited ${(e as { code?: unknown }).code ?? "?"}${text ? `: ${text.slice(-300)}` : ""}`);
       else if (text) log(`backup: ${text.slice(-300)}`);
@@ -366,7 +368,7 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
     const mainCi = exclusive(async () => {
       mainCiWatch.at("the default-branch poll");
       try {
-        await (await import("../mainci/index.ts")).pollMainCiIfDue(db, await seedRate(db, mainCiClient));
+        await (await import("../mainci/index.ts")).pollMainCiIfDue(db, watched(await seedRate(db, mainCiClient), mainCiWatch));
       } catch (e) {
         // A failed read of the default branches never fails the lane; the next check asks again.
         log(`main-ci: ${msg(e)}`);
@@ -376,10 +378,11 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
     });
     const timer = setInterval(() => void mainCi.skip(), MAIN_CI_CHECK_MS);
     timer.unref();
-    const chores = o.chores ? o.chores(db, c) : syncChores(db, c, c, mainCi, { compact: true });
+    const chores = [...(o.chores ? o.chores(db, c) : syncChores(db, c, c, mainCi, { compact: true }))];
     const w = watch("chores", c);
     const dir = o.backup === false ? null : backupDir();
     if (o.backup !== false && dir === null) log("backup: AUTOCRAFT_DB_URL is set; no snapshots here, the database provider keeps the backups");
+    if (dir !== null) chores.push({ name: "backup", besideMs: 60_000, run: async () => { if (Date.now() - lastBackupMs(dir) >= BACKUP_EVERY_MS) await takeBackup(log); } });
     let started: number | null = null;
     try {
       await loop("chores", w, signal, log, async () => {
@@ -411,8 +414,6 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
               clearTimeout(t2);
             }
           }
-          w.at("the backup");
-          if (dir !== null && !signal.aborted && Date.now() - lastBackupMs(dir) >= BACKUP_EVERY_MS) await takeBackup(log);
         });
       }, () => every.chores ?? CHORES_EVERY_MS);
     } finally {

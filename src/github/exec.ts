@@ -71,7 +71,8 @@ const spawned = (cmd: string, args: string[], opts: ExecOpts, env: NodeJS.Proces
       done();
       for (const s of [p.stdin, p.stdout, p.stderr]) s.destroy();
       p.unref();
-      resolve({ code: p.exitCode || 1, stdout, stderr, ms: Date.now() - started, signal: p.signalCode ?? "SIGKILL" });
+      // One that exited by itself keeps its own result, with the output so far.
+      resolve({ code: p.exitCode ?? 1, stdout, stderr, ms: Date.now() - started, ...(p.exitCode === null ? { signal: p.signalCode ?? "SIGKILL" } : {}) });
     }, limit + 2 * grace),
   ];
   const done = (): void => { for (const t of timers) clearTimeout(t); underWay.delete(command); };
