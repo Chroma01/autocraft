@@ -108,6 +108,13 @@ describe("tarball archives", () => {
       assert.deepEqual(fetches, [], "a commit the lease does not list is not fetched");
       assert.match((await read((await archiveOf(db, lease, "r3", sha, { local: true, commitFetch }))!)).toString("latin1"), /g\.txt/);
       assert.equal(await archiveOf(db, lease, "r3", gone, { local: true, commitFetch }), null);
+      // A client that went away starts no fetch of a commit the clone lacks, and leaves no archive slot taken.
+      const lease4 = { mounts: [{ kind: "tarball", repo: "r4", sha }] } as unknown as TaskLease;
+      const before = fetches.length;
+      await assert.rejects(archiveOf(db, lease4, "r4", sha, { local: true, commitFetch, signal: AbortSignal.abort(new Error("client went away")) }), /client went away/);
+      assert.equal(fetches.length, before);
+      for (let i = 0; i < 5; i++) await assert.rejects(archiveOf(db, lease4, "r4", sha, { local: true, commitFetch, signal: AbortSignal.abort(new Error("gone")) }), /gone/);
+      assert.match((await read((await archiveOf(db, lease4, "r4", sha, { local: true, commitFetch }))!)).toString("latin1"), /g\.txt/);
     } finally {
       await t.close();
     }

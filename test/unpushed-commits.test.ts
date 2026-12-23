@@ -135,6 +135,26 @@ test("a kept pack git refuses leaves the commit to GitHub; a parent the clone ho
   }
 });
 
+test("haveCommit: a check killed after a successful fetch is a GitHub infrastructure failure, not a missing commit", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  const sha = "b".repeat(40);
+  let fetched = false;
+  const g = new Git(async (_cmd, all) => {
+    const args = all.slice(HARDENING.length);
+    if (args[0] === "fetch") { fetched = true; return { code: 0, stdout: "", stderr: "" }; }
+    if (args[0] === "cat-file") return { code: 1, stdout: "", stderr: "", ...(fetched ? { signal: "SIGTERM" } : {}) };
+    return { code: 0, stdout: "", stderr: "" };
+  }, join(dir, "killed-check"), "app");
+  try {
+    await assert.rejects(haveCommit(db, g, "app", sha), (e) => e instanceof InfraError && e.layer === "github" && /cat-file/.test(e.message));
+  } finally {
+    resetOwners();
+    await t.close();
+  }
+});
+
 test("haveCommit: a fetch that failed is a GitHub infrastructure failure, and only a commit GitHub lacks gives false", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });

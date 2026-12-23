@@ -235,7 +235,11 @@ export class Git {
     if (await have()) return { have: true, failed: null };
     const spec = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `+${sha}:refs/fixup/commit/${sha[0]}` : sha;
     const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
-    return { have: await have(), failed: r.code !== 0 || r.signal ? `git fetch failed: ${failReason(r)}` : null };
+    const failed = r.code !== 0 || r.signal ? `git fetch failed: ${failReason(r)}` : null;
+    const v = await this.git(["cat-file", "-e", `${sha}^{commit}`]);
+    // A check that was killed shows nothing about the commit; only a fetch's own words say GitHub lacks it.
+    if (v.signal && v.code !== 0) return { have: false, failed: failed ?? `git cat-file failed: ${failReason(v)}` };
+    return { have: v.code === 0, failed };
   }
 
   /** The blob at `sha:path` as text with its mode, or why it can't be used. */
