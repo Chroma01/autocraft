@@ -381,11 +381,12 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666")), true);
     assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666", "m2")), true);
     assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("ddd4444")), false, "the train refuses the head onto another base now");
-    // An issue's implementation: held while the default branch's head is the seed the pod built on (`defaultHead`, else the
-    // head the task was queued at), released when it moves.
+    // An issue's implementation: held while the default branch's head is the seed the pod built on (`defaultHead`) or the head the
+    // task was queued at (the mirror may lag the seed's live read), released when it moves past both.
     const issueAt = (defaultHead: string) => issue({ github: { ...issue().github, defaultHead } });
     assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m1")), true, "queued at m0, seeded at m1");
-    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m0")), false);
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m0")), true, "the mirror has not caught up with the seed's live read");
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m2")), false, "the default branch moved past the seed");
     assert.equal(causeHolds(q({ head: "m1" }), issueAt("m1")), true);
     assert.equal(causeHolds(q({ head: "m1" }), issueAt("m2")), false);
   });
