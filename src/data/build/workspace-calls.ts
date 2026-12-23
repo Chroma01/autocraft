@@ -445,7 +445,7 @@ export async function loadToolCalls(db: Db, workspaceId: number, f: ToolCallQuer
 export async function loadCallAccounting(db: Db, workspaceId: number, skipTools: readonly string[]): Promise<CallAccounting[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.workspace_calls")
-    .select((eb) => {
+    .select(() => {
       const res = kx.jsonReadable(db, "result");
       const arg = kx.jsonReadable(db, "args");
       const num = (path: string) => kx.jsonNum(db, res, `$.acct.${path}`);
