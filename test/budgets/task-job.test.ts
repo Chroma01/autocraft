@@ -14,6 +14,7 @@ process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./task-job-steps.ts",
 const { allocation, setCallContext } = await import("../../src/agents/call.ts");
 const { recordNoFetch } = await import("../../src/build/workspace-fetch.ts");
 const { createEnv } = await import("../../src/build/envs.ts");
+const { holderId } = await import("../../src/build/holder.ts");
 const { moveWorkspace } = await import("../../src/build/workspaces.ts");
 const { guardedApi } = await import("../../src/build/kube-api.ts");
 const { saveSettings } = await import("../../src/data/control/settings.ts");
@@ -93,7 +94,7 @@ test("a task job that parks for its workspace and for its model call costs at mo
     const workspace: WorkspaceDeps = {
       workspaceFor: (d, s, seed, stop, run) => workspaceFor(d, s, seed, env(d, stop), run),
       workspaceAsIs: (d, s, id, row) => workspaceAsIs(d, s, id, env(d), row),
-      placeInputs: (d, ws, input, files) => placeInputs(d, ws, input, files, env(d).api),
+      placeInputs: (d, ws, input, files, kept) => placeInputs(d, ws, input, files, env(d).api, kept),
       async readChange() { return null; },
       releaseWorkspace,
     };
@@ -103,8 +104,8 @@ test("a task job that parks for its workspace and for its model call costs at mo
     /** Claims the job and runs it once, as a worker does. */
     const attempt = async (on: Db): Promise<number> => {
       const epoch = Number((await row()).hold_epoch) + 1;
-      await outside.run(outside.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString(), held_by: "worker", held_until: "2999-01-01T00:00:00.000Z", hold_epoch: epoch }).where("id", "=", jobId).where("state", "=", "queued"));
-      const scope = new JobScope(jobId, (t) => { log += t; }, { holder: "worker", epoch });
+      await outside.run(outside.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString(), held_by: holderId(), held_until: "2999-01-01T00:00:00.000Z", hold_epoch: epoch }).where("id", "=", jobId).where("state", "=", "queued"));
+      const scope = new JobScope(jobId, (t) => { log += t; }, { holder: holderId(), epoch });
       const code = await runJobScoped(jobId, { db: on, scope, deadlineMin: null }).done;
       scope.end({ cut: false });
       return code;

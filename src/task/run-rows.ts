@@ -4,6 +4,10 @@
 // whose topic's counter moved since they were read (readRunRows), so a look costs one statement and reads a row again only after
 // a write to its table committed.
 //
+// With the workspace comes its latest seed fetch row, and with the repo what a workspace of it is made from (`basis`: the
+// environments, the repo's stored toolchain and whether it has a warm target), so a workspace is requested, waited for and used
+// from the looks' rows (src/task/workspace.ts).
+//
 // A wake of the run (every start of its job: its first, one resumed after a restart, or one woken from a park) looks once more
 // widely (`wake`): in the same statement it also reads the item's sessions, the run's passes record, its call with the session it
 // continues and the prompt it was queued with, the calls bound to the run's workspace, the environments, the repo and the item,
@@ -23,7 +27,7 @@
 // they are dropped when the run ends (`end`), and the oldest are dropped past KEPT_RUNS_MAX runs (a run that parked here may end
 // in another process).
 import type { Db } from "../db/index.ts";
-import type { BoundCall, EnvRecord, WorkspaceRow } from "../data/build/index.ts";
+import type { BoundCall, EnvRecord, SeedFetchCall, WorkspaceBasis, WorkspaceRow } from "../data/build/index.ts";
 import type { ItemOf, RepoRow } from "../data/mirror/index.ts";
 import type { CallOrigin, CallSummary } from "../data/runners/index.ts";
 import { readRunRows, type EarlierTask, type EarlierTry, type RunRecords, type RunRowPart } from "../data/task/index.ts";
@@ -32,6 +36,9 @@ import type { GateRecord, ItemSession, PassRecord, ReviewSteer, Task, TaskRun, T
 
 /** The parts kept for a run across its wakes in one process, with the counter each was read at. */
 type Kept = { envs?: { seq: number; value: EnvRecord[] }; repo?: { seq: number; name: string; value: RepoRow | null }; item?: { seq: number; key: string; value: ItemOf<"ref"> | null } };
+
+/** A workspace as one look read it; null rows: it is gone, or no seed fetch was recorded for it. */
+export type WorkspaceLook = { row: WorkspaceRow | null; seedFetch: SeedFetchCall | null };
 
 /** The most runs a handle keeps rows for. */
 export const KEPT_RUNS_MAX = 256;
@@ -67,6 +74,9 @@ export class RunRows {
   #task: Task | null | undefined;
   #workspaceId: number | null = null;
   #workspace: WorkspaceRow | null | undefined;
+  #seedFetch: SeedFetchCall | null = null;
+  /** The repo's part of the workspace basis, as the last wake or `refresh` read it. */
+  #repoBasis: Omit<WorkspaceBasis, "envs"> | null = null;
   #steer: ReviewSteer | null | undefined;
   #seqs: Partial<Record<RunRowPart, number>> = {};
   /** The item a wake read, whose repo and item rows `refresh` reads again; null before a wake. */
@@ -93,10 +103,11 @@ export class RunRows {
    * One look: the counters, and the rows whose counter moved (all of them at the first look, and for a workspace not read yet).
    * After a wake every look reads the environments at their counter too; `slow` also the repo and item.
    */
-  async #look(workspaceId: number | null, o: { wake?: { item: ItemKey; callIds: readonly number[]; try?: number; records?: boolean; passCalls?: boolean }; slow?: boolean; earlierOf?: number } = {}): Promise<void> {
+  async #look(workspaceId: number | null, o: { wake?: { item: ItemKey; callIds: readonly number[]; try?: number; records?: boolean; passCalls?: boolean; bound?: false }; slow?: boolean; earlierOf?: number } = {}): Promise<void> {
     if (workspaceId !== null && workspaceId !== this.#workspaceId) {
       this.#workspaceId = workspaceId;
       this.#workspace = undefined;
+      this.#seedFetch = null;
       delete this.#seqs.workspace;
     }
     const wake = o.wake;
@@ -122,6 +133,7 @@ export class RunRows {
     }
     if (r.workspace !== undefined && this.#workspaceId !== null) {
       this.#workspace = r.workspace;
+      this.#seedFetch = r.seedFetch ?? null;
       this.#seqs.workspace = r.seqs.workspace;
     }
     if (r.steer !== undefined) {
@@ -130,8 +142,9 @@ export class RunRows {
     }
     if (r.envs !== undefined) k.envs = { seq: r.seqs.envs, value: r.envs };
     if (item !== null) this.#envsStale = false;
-    if (slow) this.#stale = false;
     if (slow) {
+      this.#stale = false;
+      this.#repoBasis = r.repoBasis ?? null;
       if (r.repo !== undefined) k.repo = { seq: r.seqs.repo, name: item!.repo, value: r.repo };
       if (r.item !== undefined) k.item = { seq: r.seqs.item, key, value: r.item };
       this.#once.repos = new Map(k.repo?.name === item!.repo ? [[item!.repo, k.repo.value]] : []);
@@ -157,15 +170,16 @@ export class RunRows {
   }
 
   /**
-   * The wake's look, before the run goes on from where its job left it: the run's call `callId` and workspace `workspaceId` as they
-   * are now, with the parts RunRowsWake names. With `try`, the run's history too (`records`: with the earlier runs' records).
+   * The wake's look, before the run goes on from where its job left it: the run's call `callId` and workspace `workspaceId` (or,
+   * with none yet, the one it requested, `requestedId`) as they are now, with the parts RunRowsWake names. With `try`, the run's history too (`records`: with the earlier runs' records).
    * `passes`: a kind with passes, whose record's calls the wake reads too, so its passes take back their calls without a read each.
    */
-  async wake(o: { item: ItemKey; callId: string | null; workspaceId: string | null; try?: number; records?: boolean; passes?: boolean }): Promise<void> {
+  async wake(o: { item: ItemKey; callId: string | null; workspaceId: string | null; requestedId?: string | null; try?: number; records?: boolean; passes?: boolean }): Promise<void> {
     const id = o.callId === null ? NaN : Number(o.callId);
-    const ws = o.workspaceId === null ? NaN : Number(o.workspaceId);
+    const of = o.workspaceId ?? o.requestedId ?? null;
+    const ws = of === null ? NaN : Number(of);
     await this.#look(Number.isSafeInteger(ws) ? ws : null, {
-      wake: { item: o.item, callIds: Number.isSafeInteger(id) ? [id] : [], ...(o.try !== undefined && { try: o.try, records: o.records === true }), ...(o.passes && { passCalls: true }) },
+      wake: { item: o.item, callIds: Number.isSafeInteger(id) ? [id] : [], ...(o.try !== undefined && { try: o.try, records: o.records === true }), ...(o.passes && { passCalls: true }), ...(o.workspaceId === null && { bound: false }) },
     });
   }
 
@@ -192,6 +206,23 @@ export class RunRows {
   async workspace(id: number): Promise<WorkspaceRow | null> {
     await this.#look(id);
     return this.#workspace ?? null;
+  }
+
+  /** Workspace `id` with its latest seed fetch and the task's state, as they are now: one look. */
+  async lookAtWorkspace(id: number): Promise<WorkspaceLook & { taskState: TaskState | null }> {
+    await this.#look(id);
+    return { row: this.#workspace ?? null, seedFetch: this.#seedFetch, taskState: this.#task?.state ?? null };
+  }
+
+  /** Workspace `id` as the last look read it, with no read; undefined when the last look was not at it. */
+  lastWorkspace(id: number): WorkspaceLook | undefined {
+    return this.#workspaceId === id && this.#workspace !== undefined ? { row: this.#workspace, seedFetch: this.#seedFetch } : undefined;
+  }
+
+  /** What a workspace of the item's repo is made from, as the wake or `refresh` read it; undefined with no wake, or while stale (dropSlow). */
+  basis(): WorkspaceBasis | undefined {
+    const envs = this.envs();
+    return envs && this.#repoBasis && !this.#stale ? { envs, ...this.#repoBasis } : undefined;
   }
 
   /**

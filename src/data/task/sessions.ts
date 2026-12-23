@@ -9,7 +9,10 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult, TurnState } from "../../task/contract.ts";
+import type { NewWorkspace } from "../build/index.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
+import { domainWrite } from "../../db/domain-write.ts";
+import { sessionWorkspaceDomain } from "../../db/domains.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
 type Raw = Record<string, any>;
@@ -62,6 +65,46 @@ const sessionUpdate = (db: Db, id: number, patch: SessionPatch) => queryDb(db).k
   turns: eb("turns", "+", patch.addTurns ?? 0),
   cost: eb("cost", "+", patch.addCost ?? 0),
 })).where("id", "=", id).where("state", "=", "live");
+
+/**
+ * Requests workspace `row` for live session `o.sessionId`: inserts it, moves the session to it at `o.head` and, with `o.runId`, notes
+ * it on that live run (requested_workspace_id), so the run's next job finds it while it starts. Its id, or null with nothing
+ * written when the session is not live. One commit under the session's own domain, not the workspace slots' or the item's: the
+ * claim that started the run counted its slot as an unplaced run, and this write moves that count to the workspace row and the
+ * session that holds it at once, so a claim counting the slots meanwhile counts it once either way (src/item/facts.ts
+ * workspacePool). It writes no item core row. On Postgres one statement and one round trip.
+ */
+export async function requestSessionWorkspace(db: Db, row: NewWorkspace, o: { sessionId: number; head: string; runId?: number }): Promise<number | null> {
+  const q = queryDb(db);
+  const locks = [sessionWorkspaceDomain(o.sessionId)], why = "rows outside the session's workspace request";
+  if (db.dialect === "postgres") {
+    const k = q.k as any;
+    const names = Object.keys(row) as (keyof NewWorkspace)[];
+    const v = kx.valuesTable(db, [row], Object.fromEntries(names.map((n) => [n, typeof row[n] === "number" ? "bigint" as const : "text" as const])), "v");
+    const id = (eb: any) => eb.cast("w.id", "text");
+    let stmt = k.with("s", (c: any) => c.selectFrom("main.item_sessions").select("id").where("id", "=", o.sessionId).where("state", "=", "live").forUpdate())
+      .with("w", (c: any) => c.insertInto("main.workspaces").columns(names)
+        .expression((eb: any) => eb.selectFrom("s").innerJoin(v, (j: any) => j.onTrue()).select(names.map((n) => `v.${n}`))).returning("id"))
+      .with("m", (c: any) => c.updateTable("main.item_sessions").from("w").set((eb: any) => ({ workspace_id: id(eb), head: o.head }))
+        .where("item_sessions.id", "=", o.sessionId).where("item_sessions.state", "=", "live"));
+    if (o.runId !== undefined) {
+      stmt = stmt.with("r", (c: any) => c.updateTable("main.task_runs").from("w").set((eb: any) => ({ requested_workspace_id: id(eb) }))
+        .where("task_runs.id", "=", o.runId).where("task_runs.ended_at", "is", null));
+    }
+    const request = stmt.selectFrom("w").select("w.id");
+    const [out] = db.inTransaction("write") ? await domainWrite(db, locks, why, () => q.batch([request])) : await q.batch([request], { locks });
+    const made = out!.rows[0] as { id: unknown } | undefined;
+    return made ? Number(made.id) : null;
+  }
+  return await domainWrite(db, locks, why, async () => {
+    if (!await q.get(q.k.selectFrom("main.item_sessions").select("id").where("id", "=", o.sessionId).where("state", "=", "live"))) return null;
+    const id = Number((await q.get(q.k.insertInto("main.workspaces").values(row).returning("id")))!.id);
+    await q.run(sessionUpdate(db, o.sessionId, { workspaceId: String(id), head: o.head }));
+    const note = o.runId === undefined ? null : runNote(db, o.runId, { requestedWorkspaceId: String(id) });
+    if (note) await q.run(note);
+    return id;
+  });
+}
 
 /**
  * Ends a live session once: the workspace the ended row held (which a workspace request may have set after the caller read

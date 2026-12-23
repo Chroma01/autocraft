@@ -143,6 +143,9 @@ const requestedRow = (r: WorkspaceRequest, warm: boolean, now: string) => ({
   owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && warm ? WORKSPACE_LAYOUT_CI : 1, toolchain: r.toolchain,
 });
 
+/** A workspace row to insert in state `requested`. */
+export type NewWorkspace = ReturnType<typeof requestedRow>;
+
 /**
  * Records `requested` workspaces; the launcher creates each volume and pod when the environment has a free slot. Refuses the whole set
  * when a row is invalid or its environment takes no workspaces (checkEnv). A repository with a warm target works at the CI paths.
@@ -199,7 +202,7 @@ export async function loadWorkspaceBasis(db: Db, repo: string): Promise<Workspac
 }
 
 /** The row requestWorkspaces inserts for `r`, decided from `basis` with no read; refuses what requestWorkspaces refuses. */
-export function workspaceRowOf(r: WorkspaceRequest, basis: WorkspaceBasis, now: string): ReturnType<typeof requestedRow> {
+export function workspaceRowOf(r: WorkspaceRequest, basis: WorkspaceBasis, now: string): NewWorkspace {
   checkRequest(r);
   checkEnv(r.envId, basis.envs.find((e) => e.id === r.envId));
   return requestedRow(r, basis.warm, now);
