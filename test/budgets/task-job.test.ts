@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+// Production reads an item's facts in one query.
+process.env.AUTOCRAFT_FACTS_ONE_QUERY = "1";
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./task-job-steps.ts", import.meta.url));
 const { allocation, setCallContext } = await import("../../src/agents/call.ts");
 const { recordNoFetch } = await import("../../src/build/workspace-fetch.ts");
