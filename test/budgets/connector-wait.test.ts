@@ -28,8 +28,9 @@ async function workspace(db: Handle): Promise<number> {
 }
 
 /**
- * `db` for a wait under a clock moved by hand, and `tick`, which moves it once no read of the wait is under way: the driver's time
- * limits and its pause before a new connection run on that clock too, so a slow answer would count as minutes and end the connection.
+ * `db` for a wait under a clock moved by hand, and `tick`, which moves it and returns once the reads that starts are over: the driver's
+ * time limits and its pause before a new connection run on that clock too, so a slow answer would count as minutes and end the
+ * connection.
  */
 function clocked(db: Handle): { db: Handle; tick: (ms: number) => Promise<void> } {
   let reads = 0;
@@ -44,8 +45,8 @@ function clocked(db: Handle): { db: Handle; tick: (ms: number) => Promise<void> 
       return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
     } }),
     tick: async (ms) => {
-      do await pause(5); while (reads);
       mock.timers.tick(ms);
+      do await pause(5); while (reads);
     },
   };
 }
@@ -69,12 +70,12 @@ async function waited(db: Handle, ws: number, seconds: number, noticeMs = 10_000
       assert.equal(out?.text, "done");
     });
     await isQueued;
+    await clock.tick(0);
     for (let s = 0; s < seconds; s++) {
       // The dashboard's other queries keep the pool's connection open: idle for 10 s, it would be closed and opened again for the next read.
       await db.prepare("SELECT 1 AS one").get();
       await clock.tick(1000);
     }
-    await clock.tick(0);
     await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ text: "done" }) }).where("id", "=", id));
     settledAt = Date.now();
     await db.notify(REPLY_CHANNEL, String(id));
