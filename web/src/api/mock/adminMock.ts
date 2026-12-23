@@ -565,12 +565,12 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       lower(login, repo, level) {
         requireOperator("manage access");
         lowered.set(`${entry(login).login}\n${repo}`, level);
-        return wait(levels(login));
+        return write(levels(login));
       },
       restore(login, repo) {
         requireOperator("manage access");
         lowered.delete(`${entry(login).login}\n${repo}`);
-        return wait(levels(login));
+        return write(levels(login));
       },
       async setLimits(login, limits) {
         requireOperator("manage access");

@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AccessError, addLogin, lowerLevel, restoreLevel } from "../src/access.ts";
+import { createEnv } from "../src/build/envs.ts";
+import { createWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { mayRunRepo } from "../src/dash/repo-access.ts";
@@ -116,9 +118,22 @@ test("a Task Runner is handed calls of the other repo only, and a call it holds 
   await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: null }));
   const held = claim(4);
   for (const end = Date.now() + 10_000; !(await db.get(db.k.selectFrom("remote_helpers").select("idle_claim_at").where("idle_claim_at", "is not", null))); await sleep(20)) assert.ok(Date.now() < end, "the claim was not held");
-  await sleep(1100);
   await lowerLevel(db, "boss", "mia", "app", "read");
   await fresh();
   await enqueue("app");
   assert.equal(await held, null);
+});
+
+test("lowering a person closes their workspaces on that repo only, whatever case the operator types their login in", async () => {
+  await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "boss");
+  const open = async (repo: string): Promise<number> => {
+    const id = await createWorkspace(db, { repo, baseSha: "a".repeat(40), envId: "pods", owner: "agent:mia" });
+    await moveWorkspace(db, id, ["requested"], "ready", { pod: `ws-${id}` });
+    return id;
+  };
+  const [app, lib] = [await open("app"), await open("lib")];
+  const state = async (id: number): Promise<string> => (await db.get(db.k.selectFrom("workspaces").select("state").where("id", "=", id)))!.state;
+  await lowerLevel(db, "boss", "MIA", "app", "read");
+  assert.deepEqual([await state(app), await state(lib)], ["ended", "ready"]);
+  await restoreLevel(db, "boss", "mia", "app");
 });

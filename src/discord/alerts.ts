@@ -2,7 +2,7 @@
 // inbox names it (the starter, the approver and the item's chat participants, src/item/questions.ts) in a repo where it may answer,
 // with the link and the command that answers it. A question of an item only the automatic merge rule started has an empty inbox and
 // sends none. Stored per message: the question's id and when it was asked, nothing else about the content.
-import { loadAccess, loadPermissionsOfLogins, permKey, readsUseApp, savePermissions } from "../data/access/index.ts";
+import { loadAccess, loadLowered, loadPermissionsOfLogins, permKey, readsUseApp, savePermissions } from "../data/access/index.ts";
 import { levelOfGithub } from "../permissions/github-words.ts";
 import { answerOf, type RepoLevel } from "../permissions/model.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
@@ -234,6 +234,10 @@ export class Alerts {
         let room = (this.#d.perHour ?? PER_HOUR) - state.sent.filter((s) => s.userHash === p.userHash && s.sentAt > hourAgo).length;
         for (const q of fresh) {
           if (room <= 0) break;
+          // The pass's levels are older than its sends: what an operator lowered since is read again just before each one.
+          const k = permKey(p.login, q.item.repo), known = perms.get(k);
+          if (known) perms.set(k, { ...known, lowered: (await loadLowered(db, [{ login: p.login, repo: q.item.repo }])).get(k) ?? null });
+          if (!mayReceive(facts, p.login, p.role, [q.item.repo], now, this.#kept)) continue;
           let closed = false;
           const row = { userHash: p.userHash, workflowId: q.id, recAt: q.askedAt, sentAt: new Date(now).toISOString() };
           try {

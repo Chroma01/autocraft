@@ -196,8 +196,11 @@ export async function listContributors(db: Db, req: Req): Promise<ContributorLis
   for (const c of rows) byTier[TIER[c.tier]]++;
   if (tier) rows = rows.filter((c) => TIER[c.tier] === tier);
   rows.sort((a, b) => (desc ? -sort(a, b) : sort(a, b)) || a.login.localeCompare(b.login));
-  const operator = await isWriter(db, req);
-  return { rule, total: rows.length, byTier, contributors: rows.slice(offset, offset + limit).map((c) => toContributor(c, rule, operator)) };
+  // The override note is private to the internals of a repo the contributor is seen on; one seen on none of them, only to who sees every repo's.
+  const inside = req.user.role === "operator" ? null : await internalRepos(db, req);
+  const everywhere = inside === null || await seesInternals(db, req, null);
+  const noted = (c: Row): boolean => inside === null || (c.repos ? c.repos.split(",").some((r) => inside.has(r)) : everywhere);
+  return { rule, total: rows.length, byTier, contributors: rows.slice(offset, offset + limit).map((c) => toContributor(c, rule, noted(c))) };
 }
 
 function ruleOf(v: Record<string, unknown>): WhitelistRule {

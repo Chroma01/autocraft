@@ -108,8 +108,9 @@ export async function freshWriters(db: Db, repo: string, authors: readonly { log
     return c?.permission && !old(c.checked_at, nowMs) ? c.permission : null;
   };
   const failedKey = (a: { login: string }) => `${repo}\n${a.login.toLowerCase()}`;
-  const [first, lowered] = await Promise.all([load(), loadLowered(db, unique.map((a) => ({ login: a.login, repo })))]);
-  let entries = first;
+  const lowering = () => loadLowered(db, unique.map((a) => ({ login: a.login, repo })));
+  const [first, firstLowered] = await Promise.all([load(), lowering()]);
+  let entries = first, lowered = firstLowered;
   const due = read ? unique.filter((a) => fresh(entries, a) === null && nowMs - (autoReviewFailed.get(failedKey(a)) ?? -Infinity) >= AUTO_REVIEW_READ_RETRY_MS) : [];
   if (due.length) {
     const at = new Date(nowMs).toISOString();
@@ -123,6 +124,8 @@ export async function freshWriters(db: Db, repo: string, authors: readonly { log
       await saveAuthorPermissions(db, ok.map((g) => ({ login: g.a.login, repo, permission: g.permission, at, authorId: g.a.id })));
       entries = await load();
     }
+    // An operator may have lowered someone while GitHub was asked.
+    lowered = await lowering();
   }
   for (const a of unique) {
     const p = fresh(entries, a);

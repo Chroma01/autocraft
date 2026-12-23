@@ -150,7 +150,8 @@ export async function lowerLevel(db: Db, by: string, login: string, repo: string
   const r = await access.setRepoLimit(db, by, { login, repo, level }, o);
   if (r === "operator") throw new AccessError(`${login} is an operator, who cannot be lowered on a repo`);
   dropSnapshotCache(db);
-  await closeWorkspaces(db, by, login, repo);
+  // A workspace's owner keeps the case of the stored login, which the typed one may not.
+  await closeWorkspaces(db, by, (await getAccess(db, login))?.login ?? login, repo);
   await returnLeasesOn(db, login, repo, `returned to the queue: an operator lowered ${login} on ${repo}`);
   return r === "set";
 }

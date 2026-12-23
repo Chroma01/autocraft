@@ -6559,7 +6559,8 @@ export function buildFailed(tool, text) {
 async function cmdServer(group, argv) {
   const sub = CLI_COMMANDS.find((c) => c.path[0] === group && c.path[1] !== undefined && c.path[1] === argv[0]);
   const cmd = sub ?? CLI_COMMANDS.find((c) => c.path.length === 1 && c.path[0] === group);
-  if (!cmd || (!sub && argv[0] !== undefined && !argv[0].startsWith("-") && CLI_COMMANDS.some((c) => c.path[0] === group && c.path.length > 1))) {
+  // A group whose own command takes arguments (`access <login>`) reads a first word that is no subcommand as the first of them.
+  if (!cmd || (!sub && !cmd.args?.length && argv[0] !== undefined && !argv[0].startsWith("-") && CLI_COMMANDS.some((c) => c.path[0] === group && c.path.length > 1))) {
     throw new UsageError(usageHint(argv[0] === undefined ? `${group} needs a command` : `no command ${group} ${argv[0]}`, [group]));
   }
   const { client } = await agentSession();

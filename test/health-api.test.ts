@@ -35,6 +35,23 @@ test("health lists a failing sync, a tripped breaker and failed jobs, and hides 
   assert.match(of(viewer, "jobs")[0]!.text, /1 job failed/);
 });
 
+test("a writer of one repo reads the problems of the other repos they see, with the raw text of the repos they write only", async () => {
+  const db = await connectDb(":memory:");
+  const at = (minAgo: number) => new Date(Date.now() - minAgo * 60_000).toISOString();
+  await putRepos(db, [{ name: "app", visibility: "public" }, { name: "lib", visibility: "public" }]);
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "app" }, { name: "lib" }]).onConflict((oc) => oc.doNothing()));
+  await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }));
+  await db.run(db.k.insertInto("stage_trips").values([
+    { stage: "merge:lib", reason: "lib's post-merge review found a defect", tripped_at: at(5), active: 1, evidence: "[]" },
+    { stage: "merge:app", reason: "app's post-merge review found a defect", tripped_at: at(5), active: 1, evidence: "[]" },
+  ]));
+  const writer = { ...req("viewer"), user: { login: "mia", role: "maintainer", canWrite: async (repo: string) => repo === "app", canRead: async () => true } } as unknown as Req;
+  const trips = (await health(db, writer)).problems.filter((p) => p.area === "breaker");
+  assert.equal(trips.length, 2, "the public repo's breaker is listed for a writer of another repo, as it is for anyone");
+  const text = JSON.stringify(trips);
+  assert.ok(text.includes("app's post-merge") && !text.includes("lib's post-merge"), "the raw reason only of the repo they write");
+});
+
 test("an outside call made inside a transaction in the last hour warns staff only", async () => {
   const { note } = await import("../src/db/effects.ts");
   const db = await connectDb(":memory:");

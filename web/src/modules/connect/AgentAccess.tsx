@@ -41,7 +41,8 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const write = useWrite();
   const held = holdsCredentials(user);
   const { data, error } = useQuery("mcp-tokens", (a) => a.mcp.tokens());
-  const runners = useQuery("runners", (a) => a.runners.list(), { enabled: held });
+  // Read whether or not the user holds credentials now: the logins they still have stay listed, to revoke.
+  const runners = useQuery("runners", (a) => a.runners.list());
   const [form, setForm] = useState(false);
   const [label, setLabel] = useState("");
   const [answer, setAnswer] = useState(false);

@@ -12,10 +12,9 @@ import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { shownMap, withShown } from "./shown.ts";
 import { stepTitle } from "./step-title.ts";
-import { hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 import { loadCostSamples } from "../../data/inference/index.ts";
-import { hiddenInternals, isWriter } from "./visible.ts";
+import { hiddenRepos, internalRepos, isWriter } from "./visible.ts";
 
 const ESTIMATE_RUNS = 60;
 const ESTIMATE_TTL_MS = 5 * 60_000;
@@ -65,7 +64,10 @@ export async function get(db: Db, req: Req): Promise<ModelQueue> {
   const nowMs = Date.now();
   const staff = await isWriter(db, req);
   const only = await filterOf(db, req, staff);
-  const hidden = staff ? await hiddenInternals(db, req) : await hiddenRepos(db, req);
+  const hidden = await hiddenRepos(db, req);
+  // A call's picker and error are internals: only a reader who sees the internals of every repo it names gets them.
+  const inside = req.user.role === "operator" ? null : await internalRepos(db, req);
+  const insideOf = (c: QueuedCall): boolean => !inside || (c.repos.length > 0 && c.repos.every((r) => inside.has(r)));
   // Operators see every repo; others only repos on their allow-list.
   const visible = req.user.role === "operator" ? null : new Set(hidden.visible ?? []);
   const [{ calls, runners }, state, fresh, onlyPicked] = await Promise.all([queueView(db, nowMs, staff), pickerState(db, req.user, nowMs), pickerLogins(db, nowMs), manualOnly(db, req.user.login)]);
@@ -80,8 +82,8 @@ export async function get(db: Db, req: Req): Promise<ModelQueue> {
     const pickable = state.canPick && (await pickRefusal(state, user, { id: c.id, tier: c.tier, promptId: c.promptId, parentId: c.followUp ? c.id : null, repos: c.repos, seenAt: c.seenAt, pickedBy: c.pickedBy, pickUntil: c.pickUntil, forLogin: c.forLogin }, nowMs, async (l) => fresh.has(l))) === null;
     out.push({
       id: c.id, items: await withShown(db, c.refs, known), step: c.step, kind: stepTitle(c.step), tier: c.tier, model: c.model, estCostUsd: cost.get(c.promptId) ?? null, waitedMs: c.waitedMs, why: c.why,
-      picked: c.pickedBy === null ? null : staff ? { login: c.pickedBy } : {}, pickable, gating: c.gating, followUp: c.followUp,
-      ...(staff && c.lastError && { lastError: c.lastError }),
+      picked: c.pickedBy === null ? null : staff && insideOf(c) ? { login: c.pickedBy } : {}, pickable, gating: c.gating, followUp: c.followUp,
+      ...(staff && insideOf(c) && c.lastError && { lastError: c.lastError }),
     });
   }
   const manual = runners.filter((r) => r.manual);

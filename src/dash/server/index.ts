@@ -991,15 +991,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // past that the call is passed over and `errors` says why.
   // Claims are helper routes: the permission reads and writes use their short busy timeout (rdb).
   async function claimPermission(login: string, role: Role): Promise<{ canWrite: (repo: string) => Promise<boolean>; errors: Map<string, string> }> {
-    // A held claim outlives this read, so each later try reads what an operator lowered again.
-    let lowered = { at: Date.now(), of: sessions.loadLoweredOf(rdb, login) };
-    const [user] = await Promise.all([userForLogin(rdb, box, provider, login, role, true), lowered.of]);
+    // A held claim outlives this read, so each later try reads what an operator lowered again, at the check.
+    const [user] = await Promise.all([userForLogin(rdb, box, provider, login, role, true), sessions.loadLoweredOf(rdb, login)]);
     const errors = new Map<string, string>();
     return {
       errors,
       canWrite: async (repo) => {
-        if (Date.now() - lowered.at >= 1000) lowered = { at: Date.now(), of: sessions.loadLoweredOf(rdb, login) };
-        if (loweredBelow((await lowered.of).get(repo), "takeCalls")) return false;
+        if (loweredBelow((await sessions.loadLoweredOf(rdb, login)).get(repo), "takeCalls")) return false;
         const app = await appPermission(rdb, login, repo);
         if (app.kind === "ok") return levelOfGithub(app.permission) === "write";
         if (app.kind === "error") {

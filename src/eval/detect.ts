@@ -136,7 +136,7 @@ export function detect(x: DetectInput): Group[] {
   for (const [k, rows] of groupBy(failed, (j) => `${j.step}\u0000${normalizeError(j.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [step, norm] = k.split("\u0000") as [string, string];
-    for (const j of rows) collect(out, `job-failed:${step}:${hash8(norm)}`, "step-failing", { id: `job:${j.id}`, at: j.endedAt, note: `${step} failed`, detail: j.error!.slice(0, 200) });
+    for (const j of rows) collect(out, `job-failed:${step}:${hash8(norm)}`, "step-failing", { id: `job:${j.id}`, at: j.endedAt, note: `${step} failed`, detail: j.error!.slice(0, 200), ...(j.repo && { repo: j.repo }) });
   }
   // A job that ended waiting for the GitHub write budget left its work for a later job: it was held back, not idle.
   const idleJobs = f.endedJobs.filter((j) => j.state === "done" && j.repo !== null && j.items === 0 && j.acted === 0 && !j.summary?.startsWith(PACED_SUMMARY) && Date.parse(j.endedAt) >= day);

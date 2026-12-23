@@ -24,7 +24,7 @@ export function ConnectView({ user }: ViewProps) {
   const { tab = "" } = useParams();
   const [sp] = useSearchParams();
   const held = holdsCredentials(user);
-  const runners = useQuery("runners", (a) => a.runners.list(), { enabled: held });
+  const runners = useQuery("runners", (a) => a.runners.list());
   if (!TABS.some(([x]) => x === tab) || (tab && !held)) return <Navigate to="/connect" replace />;
   const any = !!runners.data?.runners.some((r) => r.taskRunner);
   return (
@@ -45,7 +45,7 @@ export function ConnectView({ user }: ViewProps) {
         <>
           {held && <PendingLogin />}
           <AgentAccess user={user} />
-          {held && <TaskRunners />}
+          {(held || any) && <TaskRunners canAdd={held} />}
           {held && any && <MySettings />}
           {held && <Discord />}
         </>

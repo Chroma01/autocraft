@@ -1,6 +1,6 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
-import { MOCK_HOME } from "./fixtures";
+import { MOCK_HOME, MOCK_USERS } from "./fixtures";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS, updatedRange } from "../../../../src/core/item-query.ts";
@@ -111,15 +111,18 @@ const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
   },
 };
 
+/** Whether the signed-in mock user may act on the repo's items: an operator anywhere, others where they may run work. */
+const mayAct = (repo: string): boolean => mockRole() === "operator" || MOCK_USERS[mockRole()].runRepos.includes(repo);
+
 const detail = (r: ItemsRow): ItemResponse => ({
-  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
+  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mayAct(r.item.repo), heldOutside: r.item.number === 12040,
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
   breaks: r.kind === "pr" ? [{ consumer: "photocraft", uses: 12 }] : [], reassign: null,
-  wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: mockRole() === "viewer" ? null : "Order: priority -5, waited 40 min." } : null,
-  // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
-  talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: !mayAct(r.item.repo) ? null : "Order: priority -5, waited 40 min." } : null,
+  // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Someone who may not act on the repo gets none.
+  talk: !mayAct(r.item.repo) ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
   // Staff see why each Task Runner does or does not take a queued task: one item whose review waits for a runner.
-  ...(mockRole() !== "viewer" && r.item.number === 12025 && { runners: MOCK_RUNNERS }),
+  ...(mayAct(r.item.repo) && r.item.number === 12025 && { runners: MOCK_RUNNERS }),
   duplicates: r.item.number === 12031 ? [
     { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
     { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },

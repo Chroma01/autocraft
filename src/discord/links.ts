@@ -59,6 +59,11 @@ export async function mayRunCommands(db: Db, keys: DiscordKeys, discordUserId: s
   return code && !!row && (row.role === "operator" || row.role === "maintainer");
 }
 
+/** Whether the login's access row was made by its GitHub write access (source `github`) and not by an operator. */
+export async function admittedByGithub(db: Db, login: string): Promise<boolean> {
+  return (await access.loadAccess(db, [login])).get(login.toLowerCase())?.source === "github";
+}
+
 // A restricted Task Runner holds only while the Discord account that connected it stays linked to its login: each removal of a link
 // ends the runners it leaves unlinked, with their posting authorization (src/remote/restricted.ts removeUnlinked), in its write.
 

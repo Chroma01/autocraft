@@ -349,7 +349,7 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   // What an operator lowered on the repo wins over the list.
   const trusted = async (): Promise<TrustedUser | null> => {
     const listed = await trustedUser(db, r.repo, Number(r.github_id));
-    return listed && !loweredBelow((await loadLowered(db, [{ login: r.login, repo: r.repo }])).get(permKey(r.login, r.repo)), "act") ? listed : null;
+    return listed && !await loweredOnRepo(db, r) ? listed : null;
   };
   const entry = isStaff(bound) ? null : await trusted();
   if (entry) return await carryOutTrusted(db, d, r, deps, now, entry);
@@ -394,6 +394,9 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   }
   return "settled";
 }
+
+/** Whether an operator lowered the commenter on the repo below acting, read now. */
+const loweredOnRepo = async (db: Db, r: Row): Promise<boolean> => loweredBelow((await loadLowered(db, [{ login: r.login, repo: r.repo }])).get(permKey(r.login, r.repo)), "act");
 
 const changedLine = (r: Row): string => t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` });
 
@@ -441,6 +444,8 @@ async function carryOutTrusted(db: Db, d: Drain, r: Row, deps: CommandDeps, now:
   if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) { await expire(db, d, r, now); await record("expired", null); return "settled"; }
   if (got.head !== undefined && await waitsForRead(db, r, now)) return "wait";
   if (got.head === null) return await refuse(changedLine(r));
+  // Lowered while the comment was read again: the list does not stand against it (carryOutAnswer checks the same after its reads).
+  if (await loweredOnRepo(db, r)) return await refuse(NOT_RUN);
   try {
     const out = await sendRequest(db, {
       repo: r.repo, number: r.number, login: trustedActor(r.login), githubId: Number(r.github_id), commentId: Number(r.comment_id), text: cmd.word, names: got.names, canWrite: false,
