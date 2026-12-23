@@ -18,6 +18,7 @@ import { scheduleCore } from "./core-schedule.ts";
 import { applyProposals, AUTOPILOT_USER, failureDelayMs, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
+import { pruneUnpushed } from "../build/clone-commit.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { wakeWaiters } from "../data/build/index.ts";
 import { loadStaleTasks, pruneCiRuns } from "../data/build/index.ts";
@@ -696,6 +697,11 @@ export class Runner {
         await pruneWebErrors(this.db, t);
       } catch (e) {
         this.o.log(`prune web errors: ${(e as Error).message}`);
+      }
+      try {
+        await pruneUnpushed(this.db, t);
+      } catch (e) {
+        this.o.log(`prune unpushed commits: ${(e as Error).message}`);
       }
     }
   }

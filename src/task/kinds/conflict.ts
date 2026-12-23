@@ -23,11 +23,14 @@ import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
 import { branchOf, defaultIdentity, harnessError, landsOwnSide, lintUnclean, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, pushTarget, reportEnd, upToDate, type MergeDeps, type MergeSide } from "./update.ts";
 import { addResolution } from "../../data/landing/index.ts";
-import { ghNameOf, ownerOf, shownRef, slugOf } from "../../owners.ts";
+import { shownRef, slugOf } from "../../owners.ts";
 import { loadTrain } from "../../data/merge/index.ts";
 import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
 import { isSourceSizeRefusal } from "../../build/source-limit.ts";
+import { haveCommit, keepUnpushed } from "../../build/clone-commit.ts";
+import { CloneIncompleteError } from "../../build/clone-repair.ts";
+import { infraLayerOf } from "../../effects/infra.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
 /**
@@ -46,7 +49,7 @@ const SEED_ENV = {
 };
 const short = (sha: string): string => sha.slice(0, 8);
 
-/** The ref that keeps an item's conflict seed in AutoCraft's clone, so the workspace can be seeded from it. */
+/** The ref that keeps an item's conflict seed in AutoCraft's clone. The launcher, which may have another clone, gets it from the database (keepUnpushed). */
 export const conflictSeedRef = (number: number): string => `refs/item-session/conflict/${number}`;
 /**
  * The ref that keeps an item's conflict resolution for a merge batch in AutoCraft's clone, which the batch builds in: the merge
@@ -117,15 +120,19 @@ export const commitOnGitHub: CommitRead = async (repo, sha) => {
 };
 
 /**
- * The merge side with a merge train car's base in place of the default branch head, fetched from the repository when AutoCraft's
- * clone lost it. `gone` (why) when the build pods, which download the base from GitHub, cannot have it: it is in neither the
- * clone nor GitHub, or only in the clone (a dissolved car whose branch was deleted). The tip of a car the train still runs is
- * kept, as the car's CI start pushes it; so is a base GitHub could not be asked about now (the gate's build reads it again).
+ * The merge side with a merge train car's base in place of the default branch head, which a clone that lacks it takes from the
+ * database (a car not started yet) or the repository. `gone` (why) when the build pods, which download the base from GitHub,
+ * cannot have it: it is nowhere, or only with AutoCraft (a dissolved car whose branch was deleted). The tip of a car the train
+ * still runs is kept, as the car's CI start pushes it; so is a base GitHub could not be asked about now (the gate's build reads it
+ * again).
  */
 async function carBase(db: Db, side: MergeSide, repo: string, base: string, onGitHub: CommitRead): Promise<MergeSide | { gone: string }> {
-  const have = async () => (await side.git.git(["cat-file", "-e", `${base}^{commit}`])).code === 0;
-  if (!await have()) {
-    return await side.git.fetchCommit(ownerOf(repo), ghNameOf(repo), base) ? { ...side, defaultHead: base } : { gone: "is no longer in AutoCraft's clone or on GitHub" };
+  try {
+    if (!await haveCommit(db, side.git, repo, base)) return { gone: "is no longer in AutoCraft's clone or on GitHub" };
+  } catch (e) {
+    // A layer's failure and a clone that lacks objects say nothing about the base: harnessError reads them.
+    if (infraLayerOf(e) || e instanceof CloneIncompleteError) throw e;
+    return { gone: `is not on GitHub, and AutoCraft's kept copy of it could not be restored (${(e as Error).message.replace(/\s+/g, " ").slice(0, 200)})` };
   }
   if (await goneFromGitHub(db, repo, base, onGitHub)) return { gone: GONE };
   return { ...side, defaultHead: base };
@@ -252,6 +259,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     const what = lint ? mergeTitle(side) : `Conflicts of ${mergeTitle(side)}`;
     seed = (await side.git.must(["commit-tree", m.tree, "-p", side.head, "-p", side.defaultHead, "-F", "-"], { input: `${what}\n`, env: SEED_ENV })).trim();
     await side.git.must(["update-ref", conflictSeedRef(task.item.number), seed]);
+    await keepUnpushed(db, side.git, task.item.repo, seed);
     mergeBase = m.base;
     before = await side.git.diffText(m.base, side.head);
   } catch (e) {

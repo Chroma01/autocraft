@@ -8,7 +8,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { finished, PassThrough, Readable } from "node:stream";
 import { dirname, join } from "node:path";
-import { exec, fixupDir, Git, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
+import { type Git, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
+import { cloneWith, commitGone, type CommitFetch } from "../build/clone-commit.ts";
 import { repairClone, SourceArchiveError, type RepairFetch } from "../build/clone-repair.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { TOOLS as ITEM_TOOLS, type ToolResult } from "../itemtools/server/tools.ts";
@@ -236,8 +237,11 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
   }
 }
 
-/** The runner's answer to a tarball request must begin within this. */
-const RUNNER_HEADERS_MS = 30_000;
+/**
+ * The runner's answer to a tarball request must begin within this: it first fetches a commit its clone lacks (cloneWith), which can
+ * take minutes. Under the helper's 10 minutes for one download.
+ */
+const RUNNER_HEADERS_MS = 5 * 60_000;
 
 /** The runner no longer knows the lease (it ended while the dashboard asked). */
 export class LeaseGone extends Error {
@@ -251,9 +255,23 @@ let archiveActive = 0;
 const archiveWaiting: (() => void)[] = [];
 const archiveDir = (): string => join(dirname(diffCacheDir()), "archives");
 
-async function archiveSlot(): Promise<void> {
-  if (archiveActive < ARCHIVE_SLOTS) archiveActive++;
-  else await new Promise<void>((r) => archiveWaiting.push(r));
+/** Waits for a slot; rejects with the signal's reason, leaving the queue, when `signal` aborts first. */
+async function archiveSlot(signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (archiveActive < ARCHIVE_SLOTS) {
+    archiveActive++;
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const turn = (): void => { signal?.removeEventListener("abort", leave); resolve(); };
+    const leave = (): void => {
+      const i = archiveWaiting.indexOf(turn);
+      if (i >= 0) archiveWaiting.splice(i, 1);
+      reject(signal?.reason);
+    };
+    archiveWaiting.push(turn);
+    signal?.addEventListener("abort", leave, { once: true });
+  });
 }
 function archiveSlotDone(): void {
   const next = archiveWaiting.shift();
@@ -274,21 +292,16 @@ function pruneArchives(dir: string, keep: string): void {
   } catch { /* the cache is best effort */ }
 }
 
-const gitOk = (args: string[], env: NodeJS.ProcessEnv): Promise<boolean> =>
-  new Promise((ok) => {
-    const p = spawn("git", [...HARDENING, ...args], { env, stdio: "ignore" });
-    p.on("error", () => ok(false));
-    p.on("close", (code) => ok(code === 0));
-  });
-
 /**
- * The tar stream of a tarball mount the lease's bundle lists, or null when the bundle has no such mount or our clone of
- * the repo lacks the commit. The stream ends normally only when the archive is complete; otherwise it is destroyed with
- * an error. Archives are cached on disk per repo and commit, and at most ARCHIVE_SLOTS `git archive` run at once.
+ * The tar stream of a tarball mount the lease's bundle lists, or null when the bundle has no such mount or the commit is gone: a
+ * clone on this disk that lacks it gets it first (src/build/clone-commit.ts cloneWith; `commitFetch` replaces its fetch from
+ * GitHub), and a fetch that fails for another reason throws. The stream ends normally only when the archive is complete; otherwise it is destroyed with
+ * an error. Archives are cached on disk per repo and commit, and at most ARCHIVE_SLOTS `git archive` runs, each with the fetch of its
+ * commit, at once; `signal` (the client going away) ends the wait for a slot and a clone's recovery of the commit once it is over.
  * Instruction files stay in; the helper removes them. Without the clones on this disk (`runnerUrl`, unless `local`) the
  * runner streams it, authenticated by the lease's `secret`.
  */
-export async function archiveOf(lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal; repairFetch?: RepairFetch } = {}): Promise<Readable | null> {
+export async function archiveOf(db: Db, lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal; repairFetch?: RepairFetch; commitFetch?: CommitFetch } = {}): Promise<Readable | null> {
   if (!lease.mounts.some((m) => m.kind === "tarball" && m.repo === repo && m.sha === sha)) return null;
   const runner = opts.local ? null : runnerUrl();
   if (runner) {
@@ -317,17 +330,28 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
     try { utimesSync(file, now, now); } catch { /* evicted meanwhile */ }
     return createReadStream(file);
   }
-  const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(join(fixupDir(), repo)) };
-  if (!await gitOk(["cat-file", "-e", `${sha}^{commit}`], env)) return null;
-  const out = new PassThrough();
-  let git: ChildProcess | undefined, held = false;
+  let held = false;
   const release = (): void => { if (held) { held = false; archiveSlotDone(); } };
+  // The slot comes before the clone gets the commit, so the recoveries of a commit it lacks (from the database or GitHub) are bounded
+  // by ARCHIVE_SLOTS too, and a client that went away (`signal`) does not start or finish one.
+  await archiveSlot(opts.signal);
+  held = true;
+  let clone: Git;
+  try {
+    clone = await cloneWith(db, repo, sha, "tarball", opts.commitFetch);
+    opts.signal?.throwIfAborted();
+  } catch (e) {
+    release();
+    if (commitGone(e)) return null;
+    throw e;
+  }
+  const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(clone.dir) };
+  const out = new PassThrough();
+  let git: ChildProcess | undefined;
   // `stopped`: the stream closed before git ended, so this process ends git (its failure is not the clone's).
   let stopped = false;
   out.on("close", () => { if (git && git.exitCode === null && git.signalCode === null) { stopped = true; git.kill(); } });
   void (async () => {
-    await archiveSlot();
-    held = true;
     if (out.destroyed) return release();
     mkdirSync(dir, { recursive: true });
     const tmp = join(dir, `.${name}.${process.pid}.${Date.now()}`);
@@ -353,7 +377,7 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
         if (stopped) return;
         // A stream already begun cannot start again: this request fails with git's reason, and a clone that lacks objects of the
         // commit is repaired meanwhile (src/build/clone-repair.ts), so the next request archives the whole tree.
-        void repairClone(new Git(exec, fixupDir(), repo), repo, sha, opts.repairFetch ? { fetch: opts.repairFetch } : {}).catch((e: unknown) => console.error(`clone repair of ${repo}@${sha.slice(0, 8)} after a failed archive: ${(e as Error).message}`));
+        void repairClone(clone, repo, sha, opts.repairFetch ? { fetch: opts.repairFetch } : {}).catch((e: unknown) => console.error(`clone repair of ${repo}@${sha.slice(0, 8)} after a failed archive: ${(e as Error).message}`));
         return;
       }
       out.end();

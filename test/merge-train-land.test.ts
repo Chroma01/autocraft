@@ -3,7 +3,7 @@
 // train on it; a failure two unrelated cars share, or that no PR explains, points at the default branch. Git is real (a bare cache
 // pushing to a local bare repository standing in for GitHub); GitHub's reads and the car CI are faked.
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { Transient } from "../src/mirror.ts";
@@ -25,6 +25,8 @@ import type { MergeEvent } from "../src/merge/train/events.ts";
 import { buildCar, type BuildInput } from "../src/merge/train/build.ts";
 import type { Car, CarCi, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
+import { createTask } from "../src/build/tasks.ts";
+import { addCarRepin } from "../src/data/merge/index.ts";
 import { mergePausedRows } from "../src/data/item/index.ts";
 import { type AppPermission, type PermissionFn } from "../src/remote/permission.ts";
 import { loadFacts } from "../src/item/facts.ts";
@@ -1201,6 +1203,32 @@ test("a car whose tip is not in the cache is started again only when it can be b
     }
     await w.db.close();
   }
+});
+
+test("a car held for its repin whose tip is not in the cache is built again and waits for the repin; it does not start", async () => {
+  const w = await world();
+  const m0 = await w.commit("base");
+  await w.pushMain(m0);
+  await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
+  const pr1 = await w.commit("pr 1", m0);
+  const waiting = await queue(w.db, [{ number: 1, head: pr1 }]);
+  const build = buildOf(w);
+  const { tip } = await build(null, { base: m0, prs: [{ number: 1, head: pr1 }] } as unknown as BuildInput);
+  await openBurst(w.db, [{ repo: REPO, base: m0, tip, below: null, root: m0, members: [{ number: 1, head: pr1, resolved: false }], state: "checking" }], T0, "test");
+  const taskId = await createTask(w.db, { step: "merge-repin", repo: REPO, headSha: m0, plan: [{ name: "repin lockfile", cmd: ["true"], network: "fetch", timeoutSec: 900 }] });
+  const plan = { targets: [{ ecosystem: "cargo", upstream: "libs", slug: "acme/libs", commit: "c".repeat(40), crates: ["libs"] }], movers: [1] };
+  await addCarRepin(w.db, { repo: REPO, from: tip, plan, taskId, state: "pending", at: T0 });
+  // Another process's clone never had the tip.
+  rmSync(join(w.git.dir, "objects", tip.slice(0, 2), tip.slice(2)));
+  assert.equal(await w.git.hasCommit(tip), false);
+
+  const { ci, calls } = fakeCi();
+  const after = await startPending(ctxOf(w, waiting, new Map([[1, pr1]]), ci, []), await loadTrain(w.db, REPO), { build: build as never, who: { name: "t", email: "t@example.com" } });
+  assert.deepEqual(calls, [], "its CI is not started");
+  assert.equal(after.cars[0]!.tip, tip);
+  assert.equal(await w.git.hasCommit(tip), true, "the tip is back for the repin commit");
+  assert.match((await loadTrain(w.db, REPO)).cars[0]!.summary ?? "", /waits for the lockfile rebuild/);
+  await w.db.close();
 });
 
 test("a car below a moved car waiting for its triage whose start tries ran out ends, and the moved car is rebuilt on its base with its triage kept", async () => {

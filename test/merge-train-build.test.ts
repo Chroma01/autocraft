@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { addResolution } from "../src/data/landing/index.ts";
 import { exec, Git } from "../src/github/git.ts";
 import type { RepairFetch } from "../src/build/clone-repair.ts";
+import { keepUnpushed } from "../src/build/clone-commit.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
 import { answerQuestion, insertQuestion } from "../src/data/item/index.ts";
@@ -219,6 +220,17 @@ both("a car whose PRs pin one upstream at different commits is repinned once, to
   assert.equal(await file(tip, "Cargo.toml"), manifest(u3, "serde = \"1\"\n"), "pinned once at the highest needed commit, #2's other change kept");
   assert.equal(await file(tip, "Cargo.lock"), lock(u3));
   for (const c of [a, b]) assert.ok(await isAncestor(c, tip), "contributors' commits stay in");
+
+  // The repin commit was kept before the record said done: a pass in a process with another clone takes it from the database
+  // instead of repeating the lockfile rebuild.
+  await keepUnpushed(db, git, "app", car.tip, { on: [] });
+  const other = new BatchGit(exec, mkdtempSync(join(SCRATCH, "train-other-")), "app");
+  await other.init();
+  assert.ok(!await other.hasCommit(tip));
+  const again = await advanceRepin({ ...env, git: other }, car.tip);
+  assert.deepEqual(again.kind === "done" && again.tip, tip);
+  assert.ok(await other.hasCommit(tip), "the other clone has the repin commit");
+  assert.equal(queued.length, 1, "no second lockfile rebuild");
 });
 
 both("a lockfile rebuild that fails the same way for new targets stops queueing rebuilds and asks; a yes or a repin that works counts again", async ({ db }) => {

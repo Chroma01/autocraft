@@ -62,6 +62,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { exec, failReason, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
+import { cloneWith, type CommitFetch } from "./clone-commit.ts";
 import { CloneIncompleteError, repairClone, SourceArchiveError, type RepairFetch } from "./clone-repair.ts";
 import { slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
@@ -745,7 +746,7 @@ async function prepare(c: Ctx, id: number): Promise<void> {
     const f = c.d.fetchImpl ?? fetch;
     const config = await gateConfig(db);
     const gate = await resolveGate(w.repo, w.base_sha, slugOf, config, f);
-    const g = await cloneWith(w.repo, w.base_sha);
+    const g = await cloneWith(db, w.repo, w.base_sha);
     const lock = await g.git(["cat-file", "blob", `${w.base_sha}:Cargo.lock`]);
     const p: WorkspacePrepared = {
       env: gate ? gateStepEnv(gate) : {}, checkouts: checkoutRefs(gate, config.checkouts), cacheVersion: gate?.cacheVersion ?? null,
@@ -1213,33 +1214,26 @@ async function lost(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
 // ---- seeding ---------------------------------------------------------------------
 
 /**
- * The size of the tar of `sha` from AutoCraft's clone of `repo` (fetching the commit first when the clone lacks it), from its tree:
+ * The size of the tar of `sha` from AutoCraft's clone of `repo` (which gets the commit first when it lacks it, cloneWith), from its tree:
  * a 512-byte header per entry and each blob padded to 512 bytes. What the source size limit (`source_max_mib`) measures.
  */
-export async function sourceBytes(repo: string, sha: string, o: RepairOpts = {}): Promise<number> {
-  return (await measured(repo, sha, o)).bytes;
+export async function sourceBytes(db: Db, repo: string, sha: string, o: RepairOpts = {}): Promise<number> {
+  return (await measured(db, repo, sha, o)).bytes;
 }
 
 /**
  * `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). `commitFetch`: how a commit the
- * clone lacks is fetched into it as `refs/workspace/<ref>` (cloneWith; default from GitHub); it throws when the fetch fails.
+ * clone lacks is fetched into it as `refs/workspace/<ref>` (src/build/clone-commit.ts cloneWith; default from GitHub); it throws when the fetch fails.
  */
 export type RepairOpts = { fetch?: RepairFetch; commitFetch?: CommitFetch };
-/** Fetches commit `sha` of `repo` into AutoCraft's clone `g` as `refs/workspace/<ref>`. */
-export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Promise<void>;
-
-/** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
-const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
-  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${slugOf(repo)}.git`, `+${sha}:refs/workspace/${ref}`]);
-};
 
 /**
  * The clone with `sha` and the size of its tar. A tree the clone cannot read whole (ls-tree fails, as for a missing tree, or a
  * blob's size reads `BAD`, a missing blob) has the clone repaired once (repairClone) and is measured again; objects still
  * missing after it throw CloneIncompleteError.
  */
-async function measured(repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
-  const g = await cloneWith(repo, sha, "base", o.commitFetch);
+async function measured(db: Db, repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
+  const g = await cloneWith(db, repo, sha, "base", o.commitFetch);
   let r = await treeBytes(g, sha);
   if (typeof r !== "number") {
     const repaired = await repairClone(g, repo, sha, o);
@@ -1267,13 +1261,13 @@ async function treeBytes(g: Git, sha: string): Promise<number | { error: string 
 export type SourceTar = { bytes: number; open: () => AsyncIterable<Buffer>; failed: () => SourceArchiveError | null };
 
 /**
- * The tar of `sha` from AutoCraft's clone of `repo`, fetching the commit first when the clone lacks it. Refuses a source over
+ * The tar of `sha` from AutoCraft's clone of `repo`, which gets the commit first when it lacks it (cloneWith). Refuses a source over
  * `limit` (sourceBytes): over the repo's source size limit (src/build/source-limit.ts) with SourceTooLargeError, over a plain
  * byte count (an extra checkout's) with an Error. A stream whose git archive fails throws SourceArchiveError with git's reason,
  * which is the input's failure, not an exec connection's (src/build/kube-api.ts LocalInputError); `failed` keeps it.
  */
-export async function sourceArchive(repo: string, sha: string, limit: SourceLimit | number, o: RepairOpts = {}): Promise<SourceTar> {
-  const { g, bytes } = await measured(repo, sha, o);
+export async function sourceArchive(db: Db, repo: string, sha: string, limit: SourceLimit | number, o: RepairOpts = {}): Promise<SourceTar> {
+  const { g, bytes } = await measured(db, repo, sha, o);
   if (typeof limit !== "number" && bytes > limit.bytes) throw new SourceTooLargeError(repo, sha, bytes, limit);
   if (typeof limit === "number" && bytes > limit) throw new Error(`the source of ${repo}@${sha.slice(0, 8)} is ${Math.round(bytes / 1024 ** 2)} MiB, over the ${limit / 1024 ** 2} MiB limit`);
   const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(g.dir) };
@@ -1314,8 +1308,8 @@ export async function sourceArchive(repo: string, sha: string, limit: SourceLimi
  * run again (a response already partly sent), the clone is still repaired, for the next caller, and the first stream's
  * SourceArchiveError is thrown without measuring the source again.
  */
-export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}, canResend: () => boolean = () => true): Promise<T> {
-  const first = await sourceArchive(repo, sha, limit, o);
+export async function withArchive<T>(db: Db, repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}, canResend: () => boolean = () => true): Promise<T> {
+  const first = await sourceArchive(db, repo, sha, limit, o);
   let out: T;
   try {
     out = await send(first);
@@ -1327,7 +1321,7 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
   if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
   if (!canResend()) throw failure;
-  const again = await sourceArchive(repo, sha, limit, o);
+  const again = await sourceArchive(db, repo, sha, limit, o);
   let second: T;
   try {
     second = await send(again);
@@ -1339,21 +1333,13 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   return second;
 }
 
-/** AutoCraft's clone of `repo`, with `sha` fetched (as refs/workspace/<ref>) when it lacks it. */
-async function cloneWith(repo: string, sha: string, ref = "base", fetchCommit: CommitFetch = githubCommitFetch): Promise<Git> {
-  const g = new Git(exec, fixupDir(), repo);
-  await g.init();
-  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) await fetchCommit(g, repo, sha, ref);
-  return g;
-}
-
 /**
  * The base commit's files that differ from the warm commit's, with the deleted-file rule of a build pod's list
  * (warm-copy.ts changedFrom), from AutoCraft's clone.
  */
-export async function warmChanges(repo: string, warmCommit: string, base: string): Promise<{ files: string[] | null; dirs?: string[] }> {
-  const g = await cloneWith(repo, base);
-  if ((await g.git(["cat-file", "-e", `${warmCommit}^{commit}`])).code !== 0) await cloneWith(repo, warmCommit, "warm");
+export async function warmChanges(db: Db, repo: string, warmCommit: string, base: string): Promise<{ files: string[] | null; dirs?: string[] }> {
+  const g = await cloneWith(db, repo, base);
+  if ((await g.git(["cat-file", "-e", `${warmCommit}^{commit}`])).code !== 0) await cloneWith(db, repo, warmCommit, "warm");
   const tree = parseLsTree(await g.must(["ls-tree", "-r", "-z", "--full-tree", warmCommit]));
   const head = parseLsTree(await g.must(["ls-tree", "-r", "-z", "--full-tree", base]));
   const dirs = new Set<string>();
@@ -1365,14 +1351,14 @@ export async function warmChanges(repo: string, warmCommit: string, base: string
  * Whether the Cargo.lock files of `to` differ from those of `from`, read in AutoCraft's clone; with `from` null, whether `to` has
  * any. A clone that cannot tell counts as a difference.
  */
-export const cargoLocksDiffer = async (repo: string, from: string | null, to: string): Promise<boolean> => (await compareCargoLocks(repo, from, to)) ?? true;
+export const cargoLocksDiffer = async (db: Db, repo: string, from: string | null, to: string): Promise<boolean> => (await compareCargoLocks(db, repo, from, to)) ?? true;
 
 /** As cargoLocksDiffer, but null when the clone cannot tell. */
-export async function compareCargoLocks(repo: string, from: string | null, to: string): Promise<boolean | null> {
+export async function compareCargoLocks(db: Db, repo: string, from: string | null, to: string): Promise<boolean | null> {
   try {
-    const g = await cloneWith(repo, to);
+    const g = await cloneWith(db, repo, to);
     if (from === null) return (await g.must(["ls-tree", "-r", "-z", "--name-only", to])).split("\0").some((p) => p === "Cargo.lock" || p.endsWith("/Cargo.lock"));
-    if ((await g.git(["cat-file", "-e", `${from}^{commit}`])).code !== 0) await cloneWith(repo, from, "warm");
+    if ((await g.git(["cat-file", "-e", `${from}^{commit}`])).code !== 0) await cloneWith(db, repo, from, "warm");
     const r = await g.git(["diff", "--quiet", from, to, "--", "Cargo.lock", ":(glob)**/Cargo.lock"]);
     return r.code === 0 ? false : r.code === 1 ? true : null;
   } catch {
@@ -1425,7 +1411,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
       if (wipe.header?.kind !== "status" || wipe.header.exit !== 0) throw new Error(`could not empty /work/src: ${describeHeader(wipe.header)}`);
       return await untar(src);
     };
-    const r = await withArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
+    const r = await withArchive(db, w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
       if (sentAt !== null) repairedMs += c.now() - sentAt;
       try {
         return await sendSeed(src);
@@ -1588,7 +1574,7 @@ async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: n
   // The clone repair between the sends (withArchive) is not the put's time: its limit moves by the time the repair took.
   let sentAt: number | null = null, repairedMs = 0;
   const left = () => Math.max(10_000, deadline + repairedMs - c.now());
-  const put = await withArchive(name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => {
+  const put = await withArchive(db, name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => {
     if (sentAt !== null) repairedMs += c.now() - sentAt;
     try {
       return await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now);
@@ -1625,7 +1611,7 @@ async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: bo
   if (mark?.state !== "done" || mark.commit !== use.commit) return done(`started cold: ${mark?.why ?? "the warm copy left no result"}`, null);
   let how = "";
   if (mtimes) {
-    const ch = mark.trimmed ? await warmChanges(w.repo, use.commit, w.base_sha).catch((e: Error) => ({ error: errText(e) })) : null;
+    const ch = mark.trimmed ? await warmChanges(db, w.repo, use.commit, w.base_sha).catch((e: Error) => ({ error: errText(e) })) : null;
     let list = ch && "files" in ch && ch.files ? { files: ch.files, dirs: ch.dirs ?? [] } : null;
     if (list) {
       const put = async (file: string, paths: string[]) => {

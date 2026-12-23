@@ -1904,8 +1904,9 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
     }),
     // GitHub App installations on accounts that are not allowed owners.
     chore("github app: sweep", async () => Number(await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db))),
-    // The cached clones' compaction: git's automatic gc is off for them (src/github/compact.ts). Last, as it may run for minutes;
-    // only in the periodic process, whose repack is not left running by a run that ends. The other chores go on beside a long one.
+    // The compaction of the cached clones on this disk: git's automatic gc is off for them (src/github/compact.ts). Last, as it may
+    // run for minutes; of the sync's runs only in the periodic process, whose repack is not left running by a run that ends. The
+    // other chores go on beside a long one.
     ...(o.compact ? [{ ...chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l), undefined, { db })), besideMs: 60_000 }] : []),
   ];
 }

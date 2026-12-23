@@ -26,6 +26,7 @@ import { highestNeeded } from "../../deps/history.ts";
 import { pinCommit } from "../../deps/on-default.ts";
 import { READERS, type DepPin, type DepReader } from "../../deps/reader.ts";
 import { absolute } from "../../build/artifacts.ts";
+import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
 import { createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
 import { scrub } from "../../runner/scrub.ts";
@@ -290,18 +291,26 @@ export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">
 const pendingNote = (plan: RepinPlan, taskId: number | null): string =>
   `its repin of ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} waits for the lockfile rebuild${taskId !== null ? ` in build task #${taskId}` : ""}; its CI starts once the repin is written`;
 
+/** The builder's hook that merges pin-only conflicts with the car's side and repins nothing: for building a car's own tip again. */
+export function carSideHook(git: BatchGit): CarRepinHook {
+  return {
+    // A conflict git cannot judge here is not a pin-only one: the PR takes the conflict path, so a build never stops on it.
+    pinOnly: (onto, head) => pinOnlyMerge(git, onto, head).catch(() => null),
+    after: async () => ({ kind: "none" }),
+  };
+}
+
 /** The car builder's repin (build.ts CarRepinHook) over `env`. */
 export function repinHook(env: RepinEnv): CarRepinHook {
   return {
-    // A conflict git cannot judge here is not a pin-only one: the PR takes the conflict path, so a build never stops on it.
-    pinOnly: (onto, head) => pinOnlyMerge(env.git, onto, head).catch(() => null),
+    pinOnly: carSideHook(env.git).pinOnly,
     async after(car): Promise<RepinStep> {
       const plan = await planRepin(env.git, car, env.upstreams);
       if (plan.uncovered.length) return { kind: "uncovered", numbers: plan.uncovered };
       if (!plan.targets.length) return { kind: "none" };
       const stored: RepinPlan = { targets: plan.targets, movers: plan.movers };
       const had = await loadCarRepin(env.db, env.repo, car.tip);
-      if (had?.state === "done" && had.commit && await env.git.hasCommit(had.commit)) return { kind: "done", tip: had.commit };
+      if (had?.state === "done" && had.commit && await repinHeld(env, had.commit)) return { kind: "done", tip: had.commit };
       if (had?.state === "pending") return { kind: "pending", note: pendingNote(had.plan, had.taskId) };
       if (env.dryRun) return { kind: "pending", note: pendingNote(stored, null) };
       const at = env.now.toISOString();
@@ -359,7 +368,12 @@ export type RepinProgress =
 export async function advanceRepin(env: RepinEnv, tip: string): Promise<RepinProgress> {
   const row = await loadCarRepin(env.db, env.repo, tip);
   if (!row || row.from !== tip) return { kind: "none" };
-  if (row.state === "done") return row.commit ? { kind: "done", tip: row.commit, plan: row.plan } : { kind: "none" };
+  if (row.state === "done") {
+    if (!row.commit) return { kind: "none" };
+    // A clone that lacks the commit takes it from the database; one that cannot gets it from the start's rebuild of the tip.
+    await repinHeld(env, row.commit);
+    return { kind: "done", tip: row.commit, plan: row.plan };
+  }
   const at = env.now.toISOString();
   const fail = async (why: string): Promise<RepinProgress> => {
     if (row.state === "pending") await updateCarRepin(env.db, row.id, at, { state: "failed", reason: why });
@@ -383,8 +397,25 @@ export async function advanceRepin(env: RepinEnv, tip: string): Promise<RepinPro
   } catch (e) {
     return fail(`the repin commit could not be written: ${oneLine(String((e as Error).message ?? e), 160)}`);
   }
+  // The commit is kept in the database before the record says it is done: a pass that stops after it may go on in a process with
+  // another clone, which takes the commit from there (repinHeld) instead of repeating the lockfile rebuild.
+  await keepUnpushed(env.db, env.git, env.repo, commit, { on: [tip] });
   await updateCarRepin(env.db, row.id, at, { state: "done", commit });
   return { kind: "done", tip: commit, plan: row.plan };
+}
+
+/**
+ * Whether the clone has the repin commit `commit` a done record names: a clone that lacks it takes it from the database (the commit
+ * is kept before the record is done). False when it cannot get it; the repin is then made again.
+ */
+async function repinHeld(env: Pick<RepinEnv, "db" | "repo" | "git">, commit: string): Promise<boolean> {
+  if (await env.git.hasCommit(commit)) return true;
+  try {
+    await env.git.init();
+    return await restoreUnpushed(env.db, env.git, env.repo, commit) && await env.git.hasCommit(commit);
+  } catch {
+    return false;
+  }
 }
 
 /** How far back repin failures count. */

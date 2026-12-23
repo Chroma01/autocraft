@@ -2,7 +2,8 @@
 // checkout is untrusted: a bare repository only (no working tree, so no
 // filters, textconv drivers or hooks run), reached over HTTPS with the gh
 // credential helper, with every command given the same locked-down config.
-// The clones are on a shared volume: every file system call here is asynchronous.
+// The clones may be on a network volume that several processes share, or on each pod's own disk (what another process's clone alone
+// holds: src/build/clone-commit.ts): every file system call here is asynchronous.
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -74,7 +75,7 @@ export const GIT_ENV = { GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0", GIT
 export const gitDirEnv = (dir: string): { GIT_DIR: string } => ({ GIT_DIR: resolve(dir) });
 
 /**
- * How long a network git command (fetch, push, ls-remote) may run. Fetches into a shared clone on a network volume can take
+ * How long a network git command (fetch, push, ls-remote) may run. Fetches into a clone on a network volume can take
  * minutes under load while still progressing; ending them at the default limit lost whole sessions' work at their last step.
  */
 export const NETWORK_GIT_TIMEOUT_MS = 30 * 60_000;
@@ -224,12 +225,21 @@ export class Git {
    * so without it the next fetch would download this commit's history again. `timeoutMs` bounds the fetch.
    */
   async fetchCommit(org: string, repo: string, sha: string, o: { timeoutMs?: number } = {}): Promise<boolean> {
+    return (await this.fetchCommitChecked(org, repo, sha, o)).have;
+  }
+
+  /** fetchCommit with the failed fetch's own message, for a caller that tells a missing commit from a fetch that failed (`failed`: null when no fetch ran or it succeeded). */
+  async fetchCommitChecked(org: string, repo: string, sha: string, o: { timeoutMs?: number } = {}): Promise<{ have: boolean; failed: string | null }> {
     await this.init();
     const have = async () => (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
-    if (await have()) return true;
+    if (await have()) return { have: true, failed: null };
     const spec = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `+${sha}:refs/fixup/commit/${sha[0]}` : sha;
-    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
-    return have();
+    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
+    const failed = r.code !== 0 || r.signal ? `git fetch failed: ${failReason(r)}` : null;
+    const v = await this.git(["cat-file", "-e", `${sha}^{commit}`]);
+    // A check that was killed shows nothing about the commit; only a fetch's own words say GitHub lacks it.
+    if (v.signal && v.code !== 0) return { have: false, failed: failed ?? `git cat-file failed: ${failReason(v)}` };
+    return { have: v.code === 0, failed };
   }
 
   /** The blob at `sha:path` as text with its mode, or why it can't be used. */

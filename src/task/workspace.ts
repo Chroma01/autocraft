@@ -132,7 +132,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const now = e.now ?? Date.now;
   const repo = session.item.repo;
   const repair = e.repairFetch ? { fetch: e.repairFetch } : {};
-  const measure = e.sourceBytes ?? ((r: string, sha: string) => sourceBytes(r, sha, repair));
+  const measure = e.sourceBytes ?? ((r: string, sha: string) => sourceBytes(db, r, sha, repair));
   // A source over the repo's limit gets no workspace: SourceTooLargeError, which the run ends on (src/task/session.ts runTask).
   // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed). A clone
   // that lacks objects of the commit after the measure's repair gets no workspace either: CloneIncompleteError, the run's end too.
@@ -213,7 +213,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
     try {
       const reseed = (src: Parameters<typeof reseedWorkspace>[4]) => reseedWorkspace(db, e.api, id, at, src, SEED_LIMIT_MS, now);
-      r = await withArchive(repo, at, await sourceLimit(db, repo), reseed, repair);
+      r = await withArchive(db, repo, at, await sourceLimit(db, repo), reseed, repair);
     } catch (err) {
       // A new workspace would refuse the same source, or fail on the same incomplete clone: the workspace stays as it is, and the
       // run ends on the size or the clone.
@@ -500,7 +500,7 @@ export async function readChange(db: Db, ws: WorkspaceRef, base: string, message
   return { commit: made.commit, diff: await commitDiff(g, base, made.commit) };
 }
 
-/** Whether AutoCraft's clone of `repo` holds `commit`: the clone lives on the pod's own disk, so a change made in another pod is not there. */
+/** Whether AutoCraft's clone of `repo` holds `commit`: a change made in another process may be in that process's own clone alone. */
 export async function hasChange(repo: string, commit: string): Promise<boolean> {
   const g = new Git(exec, fixupDir(), repo);
   await g.init();

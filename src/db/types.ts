@@ -3504,6 +3504,15 @@ export interface TranscriptWaits {
   until_ms: number;
 }
 
+export interface UnpushedCommits {
+  repo: string;
+  sha: string;
+  parents: string;
+  pack: Uint8Array;
+  bytes: number;
+  kept_at: string;
+}
+
 export interface UserSettings {
   login: string;
   key: string;
@@ -3976,6 +3985,7 @@ export interface DB {
   token_usage: TokenUsage;
   tracked_repos: TrackedRepos;
   transcript_waits: TranscriptWaits;
+  unpushed_commits: UnpushedCommits;
   user_settings: UserSettings;
   user_token_revocations: UserTokenRevocations;
   user_tokens: UserTokens;
@@ -4258,6 +4268,7 @@ export interface DB {
   "main.token_usage": TokenUsage;
   "main.tracked_repos": TrackedRepos;
   "main.transcript_waits": TranscriptWaits;
+  "main.unpushed_commits": UnpushedCommits;
   "main.user_settings": UserSettings;
   "main.user_token_revocations": UserTokenRevocations;
   "main.user_tokens": UserTokens;
@@ -4544,6 +4555,7 @@ export const COLUMNS = {
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at", "enabled", "enabled_by", "enabled_at"],
   transcript_waits: ["secret_hash", "run_id", "call_id", "attempt", "outcome", "root", "until_ms"],
+  unpushed_commits: ["repo", "sha", "parents", "pack", "bytes", "kept_at"],
   user_settings: ["login", "key", "value", "updated_at"],
   user_token_revocations: ["id", "login", "token_enc", "queued_at", "kind", "aad", "attempts"],
   user_tokens: ["login", "github_id", "token_enc", "version", "updated_at", "status", "refresh_error"],
@@ -4562,4 +4574,4 @@ export const COLUMNS = {
 } as const;
 
 /** The columns that hold bytes: BLOB on SQLite, bytea on Postgres. */
-export const BYTES_COLUMNS = ["agent_run_texts.prompt", "agent_run_texts.output", "item_embeddings.vec", "owner_statements.embedding", "workspaces.checkpoint"] as const;
+export const BYTES_COLUMNS = ["agent_run_texts.prompt", "agent_run_texts.output", "item_embeddings.vec", "owner_statements.embedding", "unpushed_commits.pack", "workspaces.checkpoint"] as const;

@@ -378,7 +378,7 @@ export type FetchNeed = "fetch" | "unchanged" | "no-mirror";
  */
 export async function seedFetchNeed(db: Db, w: Pick<WorkspaceRow, "repo" | "toolchain" | "env_id" | "warm_commit" | "warm">, at: string, o: { lockChanged?: boolean } = {}): Promise<FetchNeed> {
   if (isNodeToolchain(w.toolchain)) return "fetch";
-  if (!o.lockChanged && !await cargoLocksDiffer(w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
+  if (!o.lockChanged && !await cargoLocksDiffer(db, w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
   const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
   return s.crateMirror ? "fetch" : "no-mirror";
 }

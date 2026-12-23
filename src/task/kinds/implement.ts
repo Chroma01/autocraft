@@ -3,6 +3,7 @@
 // whose push for this kind pushes AutoCraft's own branch and opens the pull request (`openImplementationPr`). The PR is an item
 // of its own and starts with the issue's intent (`handOver`, design 2.8).
 import type { Db } from "../../db/index.ts";
+import { haveCommit } from "../../build/clone-commit.ts";
 import { AUTO_RULE, itemId, WEIGHT_DEFAULT, type By, type ItemKey, type ItemRow, type Part } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { implementedParts, SCOPE_SENTENCES, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
@@ -10,7 +11,7 @@ import { loadItemRow, postMergeFindingOf } from "../../data/item/index.ts";
 import { CLASS_FOUND, classTitle, isNamedClass, type NamedClass } from "../../effects/followup-template.ts";
 import { runsOf } from "../../data/task/index.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
-import { InfraError } from "../../effects/infra.ts";
+import { InfraError, infraLayerOf } from "../../effects/infra.ts";
 import { guardImplementTask } from "../../github/guard.ts";
 import { ownPrSelect } from "../../github/adopt.ts";
 import { branchOf, forkOf, mainHeadOf } from "../../github/fork.ts";
@@ -119,8 +120,8 @@ const realPrepare = (): PrepareDeps => {
 
 /**
  * Before an implement try: a change an earlier try of this task made and the gate passed, whose push or PR failed in the github
- * layer, is pushed again with no model call, while AutoCraft's clone still holds its commit and the commit sits on the head the
- * session would be seeded at now. The item lease is read again first. Anything else runs the session as usual. A GitHub failure
+ * layer, is pushed again with no model call, while its commit can still be had (from AutoCraft's clone, the database or GitHub:
+ * src/build/clone-commit.ts haveCommit) and sits on the head the session would be seeded at now. The item lease is read again first. Anything else runs the session as usual. A GitHub failure
  * throws its InfraError, so the run ends as infra and the next try finds the same commit.
  */
 export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = realPrepare()): Promise<{ task: Task } | { end: RunEnd }> {
@@ -131,7 +132,13 @@ export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = real
   const { repo } = task.item;
   const git = new Git(d.exec, d.root, repo);
   await git.init();
-  if ((await git.git(["cat-file", "-e", `${commit}^{commit}`])).code !== 0) return { task };
+  // A commit that cannot be had (a kept pack git refuses, say) is no reason to stop; only a layer's failure is thrown.
+  const held = await haveCommit(db, git, repo, commit).catch((e: unknown) => {
+    if (infraLayerOf(e)) throw e;
+    console.error(`task ${task.id}: the commit of its earlier try could not be had, so the session runs: ${(e as Error).message}`);
+    return false;
+  });
+  if (!held) return { task };
   const parent = await git.git(["rev-parse", `${commit}^`]);
   const seed = await d.defaultHead(db, repo);
   if (!seed) throw new InfraError("github", `the default branch head of ${repo} could not be read`);

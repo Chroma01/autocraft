@@ -140,7 +140,10 @@ export function handler(o: WorkerServerOptions) {
     if (url.pathname === "/remote/tarball") {
       if (method !== "GET") throw new Refusal(405, "use GET");
       if (!remoteArchives.allow(String(lease.id))) throw new Refusal(429, "too many requests", { "retry-after": "60" });
-      const tar = await archiveOf(lease, url.searchParams.get("repo") ?? "", url.searchParams.get("sha") ?? "", { local: true });
+      // The dashboard going away (it gave up waiting) ends the wait for a slot and the recovery of a commit the clone lacks.
+      const gone = new AbortController();
+      res.on("close", () => { if (!res.writableEnded) gone.abort(); });
+      const tar = await archiveOf(db, lease, url.searchParams.get("repo") ?? "", url.searchParams.get("sha") ?? "", { local: true, signal: gone.signal, ...(o.repair?.commitFetch && { commitFetch: o.repair.commitFetch }) });
       if (!tar) throw new Refusal(404, "the call has no such tarball");
       res.writeHead(200, { "content-type": "application/x-tar", "cache-control": "no-store", "x-content-type-options": "nosniff" });
       // A failed archive cuts the response, so the dashboard and the helper see an error rather than a short tree.

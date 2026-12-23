@@ -1,5 +1,5 @@
 // The PR's own diff at two of its heads, for a review of the commits after an accepted head (src/task/kinds/review.ts): each head diffed against
-// its merge base with the base branch, as GitHub shows a PR's diff. Read from git in the shared repository cache, GitHub's compare when git
+// its merge base with the base branch, as GitHub shows a PR's diff. Read from git in AutoCraft's clone of the repo, GitHub's compare when git
 // cannot say; never from a cache that a new runner process lacks.
 import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
@@ -28,7 +28,7 @@ export async function ownDiffsAt(git: Git, from: string, to: string, baseTip: st
 }
 
 /**
- * The own diffs from git: the base branch, the PR's head ref and each commit fetched into the shared bare cache, which the
+ * The own diffs from git: the base branch, the PR's head ref and each commit fetched into AutoCraft's clone, which the
  * review's checkout uses too. A head the PR no longer has (a force-push) is fetched by its id. No size limit: the diff is computed locally.
  */
 export async function gitOwnDiffs(repo: string, number: number, baseRef: string, from: string, to: string, git = new Git(exec, fixupDir(), repo)): Promise<OwnDiffs> {
@@ -68,7 +68,7 @@ export const roundOwnDiffs: OwnDiffReader = async (repo, number, baseRef, from, 
 
 /**
  * The PR's diff from git when GitHub does not serve it: `head` against its merge base with `base`, as GitHub's compare of the
- * two would show it, from the shared repository cache the workspace's seed reads too. No size limit: the diff is computed locally.
+ * two would show it, from AutoCraft's clone of the repo. No size limit: the diff is computed locally.
  */
 export async function gitPrDiff(repo: string, number: number, at: { head: string; base: string }, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
   if (!sharedName(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };

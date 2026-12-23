@@ -31,6 +31,7 @@ import { forkOf } from "../github/fork.ts";
 import { isFork } from "../github/pushable.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError, unreadablePush } from "../github/push-error.ts";
+import { keepUnpushed } from "../build/clone-commit.ts";
 import { CloneIncompleteError, githubRepairFetch, repairClone, type RepairFetch } from "../build/clone-repair.ts";
 import type { ExecResult } from "../github/exec.ts";
 import { Client } from "../mirror.ts";
@@ -92,10 +93,24 @@ export const gateDeps: GateDeps = {
     return [...lint, ...(lint.some((p) => p.code === "too-large") ? built.filter((p) => p.code !== "too-large") : built)];
   },
   pushCheck: async (input, db) => await pushCheck(input, db),
-  push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
+  push: async (input, db) => input.task.kind === "implement" ? await pushImplementation(db, input) : await pushPrHead(db, input),
   licences: async (input, crates, db) => await licencesOnPod(db, input, crates, await cloneOf(input), licenceAllowed),
   npmLicences: async (input, packages, db) => await npmLicencesOnPod(db, input, packages, await cloneOf(input), licenceAllowed),
 };
+
+/**
+ * An implement task's push (openImplementationPr). A push that throws leaves the commit for a later try, which may run in a process
+ * with another clone (src/task/kinds/implement.ts prepareImplement), so the commit is kept in the database.
+ */
+async function pushImplementation(db: Db, input: GateInput): ReturnType<typeof openImplementationPr> {
+  try {
+    return await openImplementationPr(db, input);
+  } catch (e) {
+    await cloneOf(input).then((g) => keepUnpushed(db, g, input.repo, input.commit))
+      .catch((x: unknown) => console.error(`task ${input.task.id}: the commit whose push failed was not kept for the next try: ${(x as Error).message}`));
+    throw e;
+  }
+}
 
 /**
  * `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. `repairFetch`: the clone repair's

@@ -55,13 +55,16 @@ export async function checkoutForCommit(repo: string, branch: string, sha: strin
 }
 
 /**
- * The first-parent commits of `head` since `sinceIso` (newest first, at most `max`) from the cached clone of `repo` that
- * `checkoutForCommit` fetched into. Throws when the repo name is not a plain one or the log cannot be read (the clone does not
- * hold `head`), so a failed read never passes for a range without commits.
+ * The first-parent commits of `head` since `sinceIso` (newest first, at most `max`) from the cached clone of `repo`, which
+ * fetches `head` when it lacks it. Throws when the repo name is not a plain one or the log cannot be read (`head` could not be
+ * fetched), so a failed read never passes for a range without commits.
  */
 export async function commitsSince(repo: string, head: string, sinceIso: string, max: number): Promise<{ sha: string; at: string; subject: string; files: string[] }[]> {
   if (!sharedName(repo)) throw new Error(`${repo} is not a plain repository name`);
-  return new Git(exec, fixupDir(), repo).logSince(head, sinceIso, max);
+  const g = new Git(exec, fixupDir(), repo);
+  // The checkout may have been made before this clone, which then has nothing of it.
+  await g.fetchCommit(ownerOf(repo), ghNameOf(repo), head);
+  return g.logSince(head, sinceIso, max);
 }
 
 async function checkoutOf(repo: string, sha: string, label: string, log: (line: string) => void, fetch: (g: Git) => Promise<string | null>): Promise<string | null> {
