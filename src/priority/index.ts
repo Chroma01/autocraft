@@ -10,10 +10,11 @@ import { PRIORITY, type HaikuImpactValue, type JevImpact } from "../agents/steps
 import { type Item, refOf } from "../classify/parse.ts";
 import { fillEmbedHashes } from "../itemhash.ts";
 import { priorityWrites, rescoreReach, type PriorityRow } from "../data/triage/index.ts";
+import { loadUnreadCallItems } from "../data/runners/index.ts";
 import { settleImpact } from "./score.ts";
 import { loadUnsure, type RowWrites } from "../data/inference/index.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
-import { itemsOf, triageDue, type TriageDue } from "../triage/select.ts";
+import { itemsOf, priorityDue, triageDue, type TriageDue, type Triaged } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -68,6 +69,9 @@ const savePriority = (db: Db, saved: Set<string>) => (items: Item[], out: Pick<T
   return priorityWrites(db, rows);
 };
 
+/** Items rated together, in one round of Jev requests and one wave of Haiku batches. A job with the default limit makes one. */
+const PASS_ITEMS = 500;
+
 export type PrioritizeOptions = { limit: number; onSent?: (n: number) => void; cancelled?: () => Promise<boolean>; log?: (line: string) => void; /** Who asked; a command-line run is an operator's. */ by?: By };
 export type PrioritizeResult = { due: number; sent: number; jev: number; haiku: number; saved: number; rescored: number; haikuAlone: number };
 
@@ -79,17 +83,19 @@ export async function runPrioritize(db: Db, opts: PrioritizeOptions): Promise<Pr
   const todo = (await takersFirst(db, all, (x) => [x.repo], (x) => [x], "priority.haiku")).slice(0, opts.limit);
   log(`prioritize: ${due} items due, taking ${todo.length}`);
   const res: PrioritizeResult = { due, sent: 0, jev: 0, haiku: 0, saved: 0, rescored: 0, haikuAlone: 0 };
-  const saved = new Set<string>();
-  const t = await runTiered(db, PRIORITY, todo, { save: savePriority(db, saved), cancelled: opts.cancelled });
-  // An item whose Haiku batch did not run, or that Jev's rate-limit wait held, is left for a later pass, unsaved and not counted as sent.
-  const sent = todo.filter((x) => ![t.skipped, t.held, t.unasked].some((s) => s.has(refOf(x))));
-  res.sent = sent.length;
-  res.jev = sent.filter((x) => t.jev.get(refOf(x)) && !t.kept.has(refOf(x))).length;
-  res.haiku = t.haiku.size;
-  res.haikuAlone = t.alone.size;
-  res.saved = saved.size;
-  for (const x of sent) if (!saved.has(refOf(x))) log(`prioritize: no valid answer for ${refOf(x)}`);
-  opts.onSent?.(res.sent);
+  for (let i = 0; i < todo.length && !(i && await opts.cancelled?.()); i += PASS_ITEMS) {
+    const part = todo.slice(i, i + PASS_ITEMS), saved = new Set<string>();
+    const t = await runTiered(db, PRIORITY, part, { save: savePriority(db, saved), cancelled: opts.cancelled });
+    // An item whose Haiku batch did not run, or that Jev's rate-limit wait held, is left for a later pass, unsaved and not counted as sent.
+    const sent = part.filter((x) => ![t.skipped, t.held, t.unasked].some((s) => s.has(refOf(x))));
+    res.sent += sent.length;
+    res.jev += sent.filter((x) => t.jev.get(refOf(x)) && !t.kept.has(refOf(x))).length;
+    res.haiku += t.haiku.size;
+    res.haikuAlone += t.alone.size;
+    res.saved += saved.size;
+    for (const x of sent) if (!saved.has(refOf(x))) log(`prioritize: no valid answer for ${refOf(x)}`);
+    opts.onSent?.(res.sent);
+  }
   res.rescored = await rescoreReach(db);
   if (res.haikuAlone) log(`Jev unavailable: Haiku rated ${res.haikuAlone} items`);
   return res;
@@ -101,6 +107,25 @@ export async function runPrioritize(db: Db, opts: PrioritizeOptions): Promise<Pr
  */
 export const impactWrites = (db: Db, items: Due[], impact: ReadonlyMap<string, JevImpact>, saved: Set<string>): RowWrites =>
   jevAnswerWrites(db, PRIORITY, items, impact, undefined, savePriority(db, saved));
+
+/**
+ * In a resumed classify job: the items its earlier runs asked Haiku to rate in calls it may still adopt, with Jev's kept answers. Jev is not asked
+ * about them again, so nothing else in the run names them. Those rated or edited since are left out.
+ */
+export async function resumedImpacts(db: Db, jobId: number, facts: ReadonlyMap<string, Triaged["facts"]>): Promise<{ items: Due[]; impact: Map<string, JevImpact> }> {
+  const refs = [...new Set((await loadUnreadCallItems(db, jobId, PRIORITY.haiku.id)).flat().map(refOf))].filter((ref) => { const f = facts.get(ref); return f && priorityDue(f); });
+  const kept = await loadUnsure(db, PRIORITY.jev.id, refs);
+  const items: Due[] = [], impact = new Map<string, JevImpact>();
+  for (const { classHash: _, ...item } of await itemsOf(db, [...kept.keys()].map((ref) => facts.get(ref)!))) {
+    const ref = refOf(item), k = kept.get(ref)!;
+    if (!await keptWaitsForHaiku(db, PRIORITY, item, k, undefined)) continue;
+    const answer = JSON.parse(k.answer) as JevImpact | null;
+    if (!answer) continue;
+    items.push({ ...item, hash: facts.get(ref)!.embedHash });
+    impact.set(ref, answer);
+  }
+  return { items, impact };
+}
 
 /** The wave group that asks Haiku about the items whose Jev answers impactWrites kept as unsure, and stores what it settles. `out.haiku` holds its answers. */
 export async function impactGroup(db: Db, items: Due[], impact: ReadonlyMap<string, JevImpact>, saved: Set<string>): Promise<Awaited<ReturnType<typeof haikuGroup<Item, JevImpact, HaikuImpactValue>>> & { out: TieredResult<JevImpact, HaikuImpactValue> }> {

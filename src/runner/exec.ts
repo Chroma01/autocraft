@@ -272,7 +272,8 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
   const switchedOff = async (): Promise<boolean> => row.requested_by === AUTOPILOT_USER && !await liveWrites(db);
   setCallContext({ jobId: id, step: step.name, stage: step.stage, class: step.priority ?? 0, ...(typeof params.repo === "string" && { repo: params.repo }), cancelled: ctx.cancelled,
     // Model calls (local and remote) are withdrawn when the pipeline is switched off, not during a drain: running jobs finish with their calls.
-    stopping: async () => await ctx.cancelled() || await switchedOff(), switchedOff,
+    stopping: async () => await ctx.cancelled() || await switchedOff(), switchedOff, resumed: ctx.job.resumes > 0,
+    ...(o.deadlineMin !== null && { deadlineAt: Date.parse(startedAt) + o.deadlineMin * 60_000 }),
     ...(typeof params.repo === "string" && { repoOff: async () => (await snapshotTrackedRepos(db)).get(params.repo as string)?.enabled === false }) });
   try {
     // One reading of the settings table serves the step's reads; the keys it polls to stop or throttle stay live.

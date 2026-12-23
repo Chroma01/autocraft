@@ -6,14 +6,19 @@ import { afterEach, test } from "node:test";
 import { allocation, setCallContext, StoppedError } from "../src/agents/call.ts";
 import { runPrioritize } from "../src/priority/index.ts";
 import { haikuVerdicts, setRunner } from "../src/classify/run.ts";
+import { runTiered } from "../src/agents/step.ts";
+import { PRIORITY } from "../src/agents/steps.ts";
+import { classifyNew } from "../src/runner/classify.ts";
+import { loadUnsure } from "../src/data/inference/index.ts";
 import { askWave } from "../src/agents/wave.ts";
-import { WAVE_LOOKS_MS } from "../src/remote/await-calls.ts";
+import { nextLook, WAVE_LOOKS_MS } from "../src/remote/await-calls.ts";
 import { JobEndedError, JobScope } from "../src/runner/job-scope.ts";
 import type { Item } from "../src/classify/parse.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { withoutListen } from "./helpers/local-notify.ts";
 import { queuedCalls, waveRunner } from "./helpers/wave-runner.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
+import { setClassifyRun } from "../src/data/triage/index.ts";
 import { T0, world } from "./world-db.ts";
 
 const pollMs = allocation.pollMs, looks = [...WAVE_LOOKS_MS];
@@ -27,34 +32,96 @@ async function until(ok: () => Promise<boolean>, what: string): Promise<void> {
 
 const issues = async (db: Db, n: number): Promise<void> => {
   await db.run(db.k.insertInto("items").values(Array.from({ length: n }, (_, i) => ({ repo: "app", number: i + 1, kind: "issue", state: "OPEN", title: `crash ${i + 1}`, body: "b", author: "someone", created_at: T0, updated_at: T0 }))));
+  // Classified before: prioritize waits for that.
+  await db.run(db.k.insertInto("classifications").values(Array.from({ length: n }, (_, i) => ({ repo: "app", number: i + 1, classifier: "jev", run_id: "r0", at: T0, type_label: "bugfix", flags: "[]", probs: '{"top":0.97}' }))));
 };
 
-test("a job stopped between its replies and their store adopts them when it resumes, and asks nothing again", { timeout: 60_000 }, async () => {
-  const w = await (await world()).repo(), { db } = w;
-  await issues(db, 60);
-  let jev = 0;
-  restore = setRunner(async () => (jev++, { code: 0, stderr: "", stdout: JSON.stringify({ answers: { impact: { choice: "P2", probabilities: { P2: 0.5 } } }, usage: { input_tokens: 10, output_tokens: 1 } }) }));
-  const started = new Date(Date.now() - 1000).toISOString();
-  const jobId = Number((await db.get(db.k.insertInto("jobs").values({ step: "prioritize", params: "{}", requested_by: "pipeline", requested_at: started, state: "running", started_at: started }).returning("id")))!.id);
-  const runner = await waveRunner(w.file, 3);
+/** A `jev` that is unsure of everything it is asked; `asked` counts its requests. */
+const unsureJev = (): { asked: number } => {
+  const n = { asked: 0 };
+  const answers = { type: { choice: "bugfix", confidence: 0.5, probabilities: { bugfix: 0.5, feature: 0.5 } }, security: { noul: 0.1 }, needs_decision: { noul: 0.1 }, impact: { choice: "P2", probabilities: { P2: 0.5 } } };
+  restore = setRunner(async () => (n.asked++, { code: 0, stderr: "", stdout: JSON.stringify({ answers, usage: { input_tokens: 10, output_tokens: 1 } }) }));
+  return n;
+};
+
+/**
+ * Runs `step` as a job until a Task Runner has answered its `calls` calls and stops it there, before it reads a reply; then `between`, and the
+ * job again as its runner resumes it. Returns the model calls made by both runs.
+ */
+async function resumed(w: Awaited<ReturnType<typeof world>>, name: string, calls: number, step: (db: Db, job: { id: number; resumes: number }) => Promise<unknown>, between: () => Promise<unknown> = async () => {}) {
+  const { db } = w, started = new Date(Date.now() - 1000).toISOString();
+  const id = Number((await db.get(db.k.insertInto("jobs").values({ step: name, params: "{}", requested_by: "pipeline", requested_at: started, state: "running", started_at: started }).returning("id")))!.id);
+  const runner = await waveRunner(w.file, calls);
   // The step reads its calls once and then not before the test ends: the replies arrive while it waits.
   allocation.pollMs = 60_000;
-  const run = (scope: JobScope) => scope.run(async () => {
-    setCallContext({ jobId, step: "prioritize", stage: 0, cancelled: async () => false });
-    return await runPrioritize(withoutListen(db), { limit: 500 });
+  const run = (scope: JobScope, resumes: number) => scope.run(async () => {
+    setCallContext({ jobId: id, step: name, stage: 0, cancelled: async () => false, resumed: resumes > 0 });
+    return await step(withoutListen(db), { id, resumes });
   });
-  const first = new JobScope(jobId, () => {}), stopped = run(first).then(() => null, (e: unknown) => e);
-  await until(async () => { const c = await queuedCalls(db); return c.length === 3 && c.every((x) => x.state === "done"); }, "the Task Runner answers the three calls");
+  const first = new JobScope(id, () => {}), stopped = run(first, 0).then(() => null, (e: unknown) => e);
+  await until(async () => { const c = await queuedCalls(db); return c.length === calls && c.every((x) => x.state === "done"); }, "the Task Runner answers the calls");
   first.end({ cut: true });
   assert.ok(await stopped instanceof JobEndedError);
   assert.ok((await queuedCalls(db)).every((c) => c.consumed_at === null), "no reply was read");
-
-  await db.run(db.k.updateTable("jobs").set({ resumes: 1, started_at: new Date(Date.now() + 1).toISOString() }).where("id", "=", jobId));
+  await between();
+  await db.run(db.k.updateTable("jobs").set({ resumes: 1, started_at: new Date(Date.now() + 1).toISOString() }).where("id", "=", id));
   allocation.pollMs = 10;
-  const asked = jev, r = await run(new JobScope(jobId, () => {}));
+  await run(new JobScope(id, () => {}), 1);
   await runner.stop();
-  assert.deepEqual([r.haiku, r.saved], [60, 60], "every answer is stored");
-  assert.deepEqual([(await queuedCalls(db)).length, runner.calls.length, jev], [3, 3, asked], "no call was made again");
+  return runner.calls;
+}
+const rated = async (db: Db): Promise<number> => (await db.all(db.k.selectFrom("item_priority").select("number").where("model", "=", "haiku"))).length;
+
+test("a prioritize job stopped between its replies and their store asks nothing again but the item an earlier reply left out", { timeout: 60_000 }, async () => {
+  const w = await (await world()).repo(), { db } = w;
+  await issues(db, 60);
+  await setClassifyRun(db, "r0", "t");
+  const jev = unsureJev();
+  const calls = await resumed(w, "prioritize", 3, async (on) => await runPrioritize(on, { limit: 500 }), async () => {
+    // The first call's reply was stored before the stop, without an answer for its last item.
+    const c = (await db.all(db.k.selectFrom("remote_calls").select(["id", "items"]).orderBy("id")))[0]!;
+    const numbers = (JSON.parse(String(c.items)) as { number: number }[]).map((i) => i.number).slice(0, -1);
+    const hash = new Map((await db.all(db.k.selectFrom("items").select(["number", "embed_hash"]))).map((r) => [Number(r.number), r.embed_hash!]));
+    await db.run(db.k.insertInto("item_priority").values(numbers.map((number) => ({ repo: "app", number, text_hash: hash.get(number)!, impact: "P3", score: 0, model: "haiku", at: T0 }))));
+    await db.run(db.k.updateTable("remote_calls").set({ consumed_at: Date.now() }).where("id", "=", c.id));
+  });
+  assert.equal(await rated(db), 60, "every item is rated");
+  assert.deepEqual([calls.length, jev.asked], [4, 60], "one more call, for the item left out");
+});
+
+test("a classify-new job stopped between its replies and their store adopts its verdict calls and its priority calls", { timeout: 60_000 }, async () => {
+  const w = await (await world()).repo(), { db } = w;
+  await issues(db, 60);
+  await db.run(db.k.deleteFrom("classifications"));
+  await setClassifyRun(db, "r0", "t");
+  const jev = unsureJev();
+  const calls = await resumed(w, "classify-new", 6, async (on, job) => await classifyNew({
+    db: on, job: { ...job, requestedBy: "pipeline", startedAt: new Date().toISOString() }, params: { limit: 500 },
+    progress: async () => {}, log: () => {}, usageRun: () => {}, handled: () => {}, acted: () => {}, cancelled: async () => false, stopping: async () => false, timeUp: async () => false, sliceEndsAt: () => null,
+  }));
+  assert.deepEqual([(await db.all(db.k.selectFrom("classifications").select("number").where("classifier", "=", "haiku"))).length, await rated(db)], [60, 60]);
+  assert.deepEqual([calls.length, jev.asked], [6, 60], "no call was made again");
+});
+
+test("a cancel before the second round keeps Jev's answers of the items the first reply left out", { timeout: 60_000 }, async () => {
+  const w = await (await world()).repo(), { db } = w;
+  await issues(db, 2);
+  unsureJev();
+  let answered = false;
+  const runner = await fakeTaskRunner(db, async () => (answered = true, JSON.stringify([{ ref: "app#1", impact: "P3", reason: "r" }])));
+  const items = [1, 2].map((number) => ({ repo: "app", number, kind: "issue", title: `crash ${number}`, body: "b" })) as unknown as Item[];
+  const t = await runTiered(db, PRIORITY, items, { save: () => [], cancelled: async () => answered });
+  await runner.stop();
+  assert.deepEqual([[...t.haiku.keys()], [...t.unasked]], [["app#1"], ["app#2"]]);
+  assert.deepEqual([...(await loadUnsure(db, PRIORITY.jev.id, ["app#1", "app#2"])).keys()], ["app#2"]);
+});
+
+test("a wait looks soon after the job's deadline, however long its next look is off", () => {
+  const min = 60_000;
+  assert.equal(nextLook(30 * min, 0, null), 30 * min);
+  const at = nextLook(30 * min, 0, 5 * min);
+  assert.ok(at > 5 * min && at < 6 * min);
+  assert.ok(nextLook(30 * min, 6 * min, 5 * min) < 7 * min, "and again until the stop shows");
 });
 
 /** Two Haiku calls of 25 items each; the Task Runner answers those `answers` returns a text for, and takes no more than `take` calls. */

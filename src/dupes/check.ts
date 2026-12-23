@@ -1,7 +1,7 @@
 // The pair check: Jev for every pair, accepted at 0.9 either way; Haiku for the
 // pairs Jev is not sure about, and for every pair while Jev is unavailable.
 import { loadLiveConfig } from "../data/control/index.ts";
-import { repoBatches } from "../agents/call.ts";
+import { resumedBatches } from "../agents/call.ts";
 import { askWave, failsWhole, type WaveAnswer, type WaveGroup } from "../agents/wave.ts";
 import { inRound } from "../agents/runs.ts";
 import { jevAvailable } from "../agents/jev.ts";
@@ -240,7 +240,7 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
   await settle([...kept.answers.keys()]);
   // In pair order, so a resumed job makes the same Haiku batches and adopts their calls.
   const second = [...pairs.keys()].filter((ref) => jevP.has(ref) && !jevVerdict(ref));
-  const batches = await repoBatches(db, second, HAIKU.limits.perCall, (r) => pairs.get(r)!.pair.repo, (r) => pairRefs(pairs.get(r)!.pair));
+  const batches = await resumedBatches(db, DUPES_HAIKU.id, second, HAIKU.limits.perCall, (r) => pairs.get(r)!.pair.repo, (r) => pairRefs(pairs.get(r)!.pair));
   const haikuRows = (answers: readonly WaveAnswer<DupePair[], PairAnswer[]>[]): Verdicted[] =>
     answers.flatMap((x) => (x.value ?? []).map((a) => row(a.ref, a.verdict, settlePair(jevP.get(a.ref) ?? null, a.verdict, alone.has(a.ref)) ?? "unsure")));
   const group: WaveGroup<DupePair[], PairAnswer[]> = {

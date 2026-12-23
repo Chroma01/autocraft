@@ -42,20 +42,24 @@ async function warm(db: Db): Promise<void> {
   await ensurePrompts(db);
 }
 
-/** `k` open issues that Jev and Haiku have not seen, and a Task Runner that takes the step's calls once all `calls` of them are queued. */
-async function wave(k: number, calls: number, issues: number, run: (db: Db) => Promise<unknown>): Promise<BudgetUnit> {
+/** `issues` open issues for a step at `k` units, classified before when `classified` (prioritize waits for that), and a Task Runner that takes the step's calls once all `calls` of them are queued. */
+async function wave(k: number, calls: number, issues: number, run: (db: Db) => Promise<unknown>, classified = false): Promise<BudgetUnit> {
   const w = await (await world()).repo(), bus: LocalBus = new Map();
   await w.db.run(w.db.k.insertInto("items").values(Array.from({ length: issues }, (_, i) => ({
     repo: "app", number: i + 1, kind: "issue", state: "OPEN", title: `crash ${i + 1}`, body: `when ${i + 1} is empty`, author: "someone", created_at: T0, updated_at: T0,
   }))));
+  if (classified) await w.db.run(w.db.k.insertInto("classifications").values(Array.from({ length: issues }, (_, i) => ({ repo: "app", number: i + 1, classifier: "jev", run_id: "r1", at: T0, type_label: "bugfix", flags: "[]", probs: '{"top":0.97}' }))));
   await fillEmbedHashes(w.db);
   await fillClassHashes(w.db);
   await setClassifyRun(w.db, "r1", "t");
   const runner = await waveRunner(w.file, calls, bus);
+  let ended = false;
   return {
-    db: withLocalNotify(w.db, bus), file: w.file, warm, run: async (on) => await asJob(on, () => run(on)),
+    db: withLocalNotify(w.db, bus), file: w.file, warm, run: async (on) => { await asJob(on, () => run(on)); ended = true; },
     close: async () => {
       await runner.stop();
+      // A run that failed throws its own error.
+      if (!ended) return;
       const made = await queuedCalls(w.db);
       assert.equal(made.length, calls, `${k} items: one call per batch`);
       assert.ok(made.every((c) => c.state === "done" && c.consumed_at !== null), "every reply was read");
@@ -76,7 +80,7 @@ test("a prioritize job asks Haiku about all its items in one wave", async () => 
   within("prioritize", 20, await expectBudget("prioritize job", async (k) => await wave(k, batches("priority.haiku", k), k, async (on) => {
     const r = await runPrioritize(on, { limit: 500 });
     assert.deepEqual([r.sent, r.haiku, r.saved], [k, k, k], "Haiku rates every item");
-  }), BUDGET));
+  }, true), BUDGET));
 });
 
 test("the duplicate check asks Haiku about all its pairs in one wave", async () => {

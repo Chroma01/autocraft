@@ -155,6 +155,13 @@ export async function loadQueueReads(db: Db, calls: readonly Pick<NewCall, "job"
   };
 }
 
+/** The items of each call of prompt `promptId` that job `jobId` may still adopt (adoptableCall), oldest first. */
+export async function loadUnreadCallItems(db: Db, jobId: number, promptId: string): Promise<ItemRef[][]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.remote_calls").select("items").where("job_id", "=", jobId).where("prompt_id", "=", promptId).where((eb) => adoptableCall(eb)).orderBy("id"));
+  return rows.map((r) => JSON.parse(r.items) as ItemRef[]);
+}
+
 /**
  * Queues calls: one read wave (loadQueueReads, or `reads` the caller made), then one write that inserts their `remote_calls` and
  * `remote_call_items` rows: one statement in one round trip on Postgres, one transaction on SQLite. A resumed job adopts an equal

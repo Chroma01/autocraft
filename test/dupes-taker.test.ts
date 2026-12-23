@@ -209,7 +209,7 @@ test("a batch that fails on a lock timeout is not written again entry by entry",
     now: () => new Date(T0),
   };
   await assert.rejects(checkPairs(w.db, keys, check), /database is locked/);
-  assert.ok(failed < width, "the batch is tried again whole, not once more for each of its entries");
+  assert.equal(failed, 3, "the batch is tried three times whole, not once more for each of its entries");
   w.db.write = write;
   const stored = await w.db.all(w.db.k.selectFrom("duplicate_pairs").select("a").where("checked_at", "is not", null));
   assert.equal(stored.length, 0, "none of its saves is stored");

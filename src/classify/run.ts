@@ -6,7 +6,7 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import { loadLiveConfig } from "../data/control/index.ts";
 import { askJevCloudflare, jevCloudflareConfig } from "../agents/jev-cloudflare.ts";
 import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, jevRateLimitedUntil, jevRateLimitLine, jevRetryAfterMs, markJevRateLimited, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
-import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, stepOf, isHalt } from "../agents/call.ts";
+import { allocation, itemRepos, NoTakerError, poolRoom, resumedBatches, runAsUnit, type PoolRoom, type PoolUnit, stepOf, isHalt } from "../agents/call.ts";
 import { finishRun, inRound, recordRun, takeRound, type RunEnd, type RunRecord } from "../agents/runs.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProblem } from "../replylint.ts";
 import { scrubError } from "../agents/text.ts";
@@ -704,7 +704,7 @@ const HAIKU = CLAUDE_PROMPTS["classify.haiku"];
  * `runId`. `answered` holds the refs whose verdict is stored. The usage rows are named `haiku-NN` by batch; an earlier pass's under those names are kept.
  */
 export async function haikuVerdicts(db: Db, runId: string, items: readonly Item[], batchSize = HAIKU.limits.perCall, model = HAIKU.models[0]!): Promise<{ group: WaveGroup<Item[], Verdict[]>; answered: Set<string> }> {
-  const batches = await repoBatches(db, items, batchSize, (i) => i.repo, (i) => [i]);
+  const batches = await resumedBatches(db, CLASSIFY_HAIKU.id, items, batchSize, (i) => i.repo, (i) => [i]);
   const answered = new Set<string>();
   const rows = (a: WaveAnswer<Item[], Verdict[]>): VerdictInput[] => verdictRows("haiku", runId, (a.value ?? []).map((v) => ({ v })));
   return {

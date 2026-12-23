@@ -70,6 +70,8 @@ export type PollRow = {
   stop: string | null;
   /** A done call: the model id its Task Runner reported (agent_runs.reported_model). */
   reportedModel: string | null;
+  /** When it ended (ms); null while it is open. */
+  endedAt: number | null;
 };
 /**
  * The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall; `roomSeenAt`: when a

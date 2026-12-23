@@ -10,8 +10,8 @@ import { hasConnectionLost, isConflict, isConnectionLost, isLockTimeout, isState
 import { isFenced } from "../db/fence.ts";
 import type { Db } from "../db/index.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
-import { awaitCalls } from "../remote/await-calls.ts";
-import { enqueueCalls, REFUSED_PREFIX, type CallEnd } from "../remote/calls.ts";
+import { awaitCalls, type WaveEnd } from "../remote/await-calls.ts";
+import { enqueueCalls, REFUSED_PREFIX } from "../remote/calls.ts";
 import { JobEndedError } from "../runner/job-scope.ts";
 import { NO_TAKER_SKIP, skipItem, unitRan } from "../runner/leases.ts";
 import { itemRepos, namedBy, queueRoomPass, RepoDisabledError, stepOf } from "./call.ts";
@@ -41,12 +41,12 @@ export type WaveGroup<I, V, C = void> = {
   ask?: (input: I) => Promise<string | null>;
 };
 
-/** What a group's inputs came to, by index: those asked, those left for want of a taker or because their item went, and what no call answered of each (an input not asked: all of it). */
-export type WaveResult<I> = { ran: Set<number>; skipped: Set<number>; left: Map<number, I> };
+/** What a group's inputs came to, by index: those asked, those left for want of a taker or because their item went, what no call answered of each (an input not asked: all of it), and those of `ran` whose rest is still to be asked: the wave stopped before its next round, or the rest's item went. */
+export type WaveResult<I> = { ran: Set<number>; skipped: Set<number>; left: Map<number, I>; open: Set<number> };
 
 type AnyGroup = WaveGroup<any, any, any>;
 type Ask = { group: AnyGroup; result: WaveResult<any>; n: number; todo: unknown; usage: Usage; start: string; answered: boolean; usageKept: boolean };
-type Ended = { ask: Ask; callId: number | null; end: CallEnd };
+type Ended = { ask: Ask; callId: number | null; end: WaveEnd };
 
 /**
  * Whether a failed store failed for the whole write rather than for one of its rows: a lock, statement or answer that timed out,
@@ -70,7 +70,7 @@ const NO_USAGE: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost
  */
 export async function askWave(db: Db, groups: readonly AnyGroup[], o: { cancelled?: () => Promise<boolean>; log?: (line: string) => void } = {}): Promise<WaveResult<any>[]> {
   const log = o.log ?? console.log;
-  const results = groups.map((): WaveResult<any> => ({ ran: new Set(), skipped: new Set(), left: new Map() }));
+  const results = groups.map((): WaveResult<any> => ({ ran: new Set(), skipped: new Set(), left: new Map(), open: new Set() }));
   let failed: { e: unknown } | null = null, halt: { e: unknown } | null = null, off: RepoDisabledError | null = null;
   let asks: Ask[] = [];
   const pass = await queueRoomPass(db, groups[0]?.step.id);
@@ -101,13 +101,16 @@ export async function askWave(db: Db, groups: readonly AnyGroup[], o: { cancelle
           const refs = group.refs(n);
           if (end.state === "no-taker") skipItem(`${NO_TAKER_SKIP}${itemRepos(refs).join(",")}`, log, end.error, namedBy(refs, []) || `call ${callId}`);
           else log(`  call ${callId} ${end.error}`);
-          // Answers of an earlier round count: the rest is then unanswered, not skipped.
-          if (ask.answered) unitRan();
+          // Answers of an earlier round count: the rest is then unanswered, not skipped, and stays to be asked when its item went.
+          if (ask.answered) {
+            unitRan();
+            if (end.state === "withdrawn") result.open.add(n);
+          }
           else {
             result.ran.delete(n);
             result.skipped.add(n);
           }
-          entries.push({ ask, callId, run: null, usage: null, answer: ask.answered ? { n, asked, value: null, rest: asked, final: true } : null });
+          entries.push({ ask, callId, run: null, usage: null, answer: ask.answered && end.state === "no-taker" ? { n, asked, value: null, rest: asked, final: true } : null });
           continue;
         }
         // A wave's call goes on with no session, so it is never `unclaimed`.
@@ -130,9 +133,10 @@ export async function askWave(db: Db, groups: readonly AnyGroup[], o: { cancelle
         else again.push(ask);
         const u = reply && group.usage?.(n);
         const size = (x: unknown): number => (x === undefined ? 0 : group.step.size ? group.step.size(x) : Array.isArray(x) ? x.length : 1);
+        const endedAt = new Date(end.endedAt ?? Date.now()).toISOString();
         entries.push({
-          ask, callId, run: run && "runId" in end && end.runId !== null ? { ...run, id: end.runId } : null,
-          usage: u ? { runId: u.run, agent: u.agent, stage: u.stage, model: u.model ?? model, items: size(group.inputs[n]) - size(ask.todo), u: ask.usage, start: ask.start, end: new Date().toISOString() } : null,
+          ask, callId, run: run && "runId" in end && end.runId !== null ? { ...run, id: end.runId, endedAt } : null,
+          usage: u ? { runId: u.run, agent: u.agent, stage: u.stage, model: u.model ?? model, items: size(group.inputs[n]) - size(ask.todo), u: ask.usage, start: ask.start, end: endedAt } : null,
           answer: { n, asked, value, rest: ask.todo, final },
         });
       }
@@ -185,7 +189,7 @@ export async function askWave(db: Db, groups: readonly AnyGroup[], o: { cancelle
     for (const a of direct) a.result.ran.add(a.n);
     const said = await Promise.all(direct.map(async (ask): Promise<Ended> => {
       const text = await ask.group.ask!(ask.todo);
-      return { ask, callId: null, end: text === null ? { state: "failed", error: "no answer", tokens: null, runId: null } : { state: "done", text, usage: NO_USAGE, byModel: null, costUsd: null, turns: null, sessionId: null, runId: null } };
+      return { ask, callId: null, end: text === null ? { state: "failed", error: "no answer", tokens: null, runId: null, endedAt: null } : { state: "done", text, usage: NO_USAGE, byModel: null, costUsd: null, turns: null, sessionId: null, runId: null, endedAt: null } };
     }));
     if (said.length) await settle(said);
     if (queue.length) {
@@ -206,6 +210,7 @@ export async function askWave(db: Db, groups: readonly AnyGroup[], o: { cancelle
     }
     asks = again;
   }
+  for (const a of asks) if (a.result.ran.has(a.n)) a.result.open.add(a.n);
   const thrown = failed as { e: unknown } | null ?? halt as { e: unknown } | null;
   if (thrown) throw thrown.e;
   if (off) throw off;

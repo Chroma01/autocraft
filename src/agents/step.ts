@@ -2,7 +2,7 @@
 // where Jev is unsure or unavailable; not where Jev rate-limits, src/agents/jev.ts). A step is declared once
 // (src/agents/steps.ts) with its parser, retries, lint and fallbacks; the runner does the calls, retries, lint and
 // fix turn (askClaude), the Jev reply parse, the usage rows and the error result.
-import { ItemWithdrawnError, NoTakerError, repoBatches } from "./call.ts";
+import { ItemWithdrawnError, NoTakerError, resumedBatches } from "./call.ts";
 import { jevAvailable, jevRateLimitedUntil, jevStatus } from "./jev.ts";
 import { add, askClaude, askJev, pool, promptVersion, saveUsages, type AskOptions, type UsageRow, type LintedReply, type Usage } from "../classify/run.ts";
 import { inRound, takeRound, type RunRecord } from "./runs.ts";
@@ -269,7 +269,7 @@ export type TieredResult<JV, HV> = {
   kept: Set<string>;
   /** Items without a Jev answer because Jev's rate-limit wait held them: they are neither rated nor sent to Haiku, and a later pass asks Jev again. */
   held: Set<string>;
-  /** Items Haiku was to answer whose batch did not start because the job was cancelled; their Jev answers stay kept. */
+  /** Items Haiku was to answer that it was not asked, or not again after a reply without them, because the job was cancelled or the item went; their Jev answers stay kept. */
   unasked: Set<string>;
 };
 
@@ -359,7 +359,7 @@ export const tieredResult = <JV, HV>(): TieredResult<JV, HV> => ({ jev: new Map(
  * `close` records in `out` what became of the batches once the wave has ended.
  */
 export async function haikuGroup<It, JV, HV, C = void, B = It[]>(db: Db, tier: TieredStep<It, JV, HV, C, B>, ask: It[], out: TieredResult<JV, HV>, kept: { has(ref: string): boolean; delete(ref: string): unknown }, opts: Pick<TieredOpts<It, C, JV, HV>, "ctx" | "perCall" | "haikuUsage" | "save"> = {}): Promise<{ group: WaveGroup<B, [string, HV][], C>; close: (r: WaveResult<B>) => void }> {
-  const batches = await repoBatches(db, ask, opts.perCall ?? CLAUDE_PROMPTS[tier.haiku.id].limits.perCall, tier.repo, (x) => [tier.item(x)]);
+  const batches = await resumedBatches(db, tier.haiku.id, ask, opts.perCall ?? CLAUDE_PROMPTS[tier.haiku.id].limits.perCall, tier.repo, (x) => [tier.item(x)]);
   /** The items a call settled: those it answered, and after the last call of a batch those still without an answer. */
   const settledBy = (answers: readonly WaveAnswer<B, [string, HV][]>[]): It[] => answers.flatMap((a) => {
     const got = new Set((a.value ?? []).map(([ref]) => ref));
@@ -380,8 +380,10 @@ export async function haikuGroup<It, JV, HV, C = void, B = It[]>(db: Db, tier: T
     close: (r) => batches.forEach((batch, n) => {
       const to = r.skipped.has(n) ? out.skipped : r.ran.has(n) ? out.asked : out.unasked;
       for (const x of batch) {
-        to.add(tier.ref(x));
-        if (to !== out.asked) out.alone.delete(tier.ref(x));
+        // An item of a batch the wave stopped on, still without an answer, keeps its Jev answer for a later pass.
+        const into = r.open.has(n) && !out.haiku.has(tier.ref(x)) ? out.unasked : to;
+        into.add(tier.ref(x));
+        if (into !== out.asked) out.alone.delete(tier.ref(x));
       }
     }),
   };

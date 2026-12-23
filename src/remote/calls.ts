@@ -1572,7 +1572,7 @@ export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): 
   const end = callEnd(r);
   if (!end) return { state: "waiting" };
   if (r) await runners.takeReplies(db, [id], nowMs);
-  return end.state === "no-taker" || end.state === "withdrawn" ? { state: "failed", error: end.error, tokens: null, runId: r?.runId ?? null } : end;
+  return end.state === "no-taker" || end.state === "withdrawn" ? { state: "failed", error: end.error, tokens: r?.usage ? storedTokens(parseJson(r.usage)) : null, runId: r?.runId ?? null } : end;
 }
 
 async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceServer | null, poller: CallPoller): Promise<Outcome> {
