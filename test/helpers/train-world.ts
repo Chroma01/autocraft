@@ -18,9 +18,11 @@ import { queuedSetup } from "./queue-world.ts";
 import { T0, tmpdir, type World } from "../world-db.ts";
 
 export const MAIN = "e".repeat(40);
-/** The tip of the car the world starts with, and that of the car a rebuild builds. */
+/** The tip and the branch of the car the world starts with. */
 export const TIP = "c".repeat(40);
-export const REBUILT_TIP = "d".repeat(40);
+const FIRST_BRANCH = `integration-app-${T0.slice(0, 10).replace(/-/g, "")}-1`;
+/** The tip of the car a rebuild builds of PR `first` and those after it. */
+const tipOn = (first: number): string => `${first}`.padEnd(40, "d");
 const JOB = 4000;
 /** The clock of the pass: a while after the PRs were approved and their car started. */
 export const PASS_AT = new Date(Date.parse(T0) + 30 * 60_000);
@@ -54,8 +56,9 @@ export type Calls = { writes: string[] };
 function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
-  /** The branch whose PR was looked for last: PR 9000 is on it. */
-  let branch = "";
+  /** The open integration PR of each branch: the started car's, and those the pass opens. */
+  const prs = new Map<string, number>([[FIRST_BRANCH, 9000]]);
+  const urlOf = (n: number): string => `https://github.com/o/app/pull/${n}\n`;
   const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null };
   const exec: TrainDeps["exec"] = async (cmd, args) => {
     if (cmd !== "gh") {
@@ -64,10 +67,12 @@ function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querie
     }
     const path = args[1] ?? "";
     if (args[0] === "pr") {
-      if (args[1] === "list") branch = args[args.indexOf("--head") + 1]!;
-      if (args[1] === "list") return ok("https://github.com/o/app/pull/9000\n");
+      const branch = args[args.indexOf("--head") + 1]!.split(":").pop()!;
+      if (args[1] === "list") return ok(prs.has(branch) ? urlOf(prs.get(branch)!) : "");
       calls.writes.push(`pr ${args[1]}`);
-      return ok("https://github.com/o/app/pull/9000\n");
+      if (args[1] !== "create") return ok(urlOf(Number(args[2])));
+      prs.set(branch, 9000 + prs.size);
+      return ok(urlOf(prs.get(branch)!));
     }
     if (path === "user") return ok({ login: "box", id: 7, node_id: "U_box" });
     if (/actions\/runs\?head_sha=/.test(path)) {
@@ -78,7 +83,8 @@ function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querie
     if (/commits\/\w+\/status/.test(path)) return ok({ statuses: [] });
     if (/actions\/runs\/\d+\/jobs/.test(path)) return ok({ jobs: [] });
     if (path.includes("/rules/branches/")) return ok([]);
-    if (/\/pulls\/9000$/.test(path)) return ok({ state: "open", user: { login: "box" }, head: { ref: branch, repo: { full_name: "box/app" } } });
+    const pr = Number(/\/pulls\/(\d+)$/.exec(path)?.[1]);
+    if (pr) return ok({ state: "open", user: { login: "box" }, head: { ref: [...prs].find(([, n]) => n === pr)?.[0], repo: { full_name: "box/app" } } });
     if (/\/check-runs/.test(args.join(" "))) { calls.writes.push("check-run"); return ok({ id: 77 }); }
     if (args.includes("--jq") && args.includes(".parent.full_name")) return ok(slugOf("app"));
     return missing;
@@ -104,7 +110,11 @@ export async function onePass(db: Db, o: { green: boolean; log?: (l: string) => 
   };
   const rebuild: RebuildOptions = {
     who: { name: "bot", email: "bot@example.test" },
-    build: async (_git, i) => ({ tip: REBUILT_TIP, merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [] }),
+    // Each PR's resolution and car fix are looked up, as a build does.
+    build: async (_git, i) => {
+      for (const p of i.prs) { await i.resolution(p.number, p.head, i.base); await i.fix?.(p.number, p.head, i.base); }
+      return { tip: tipOn(i.prs[0]!.number), merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [] };
+    },
   };
   const told = new Map<string, number>();
   await new JobScope(JOB, () => {}).run(async () => {

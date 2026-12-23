@@ -170,7 +170,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
   }
   // Cleanup only: a failure here never ends the pass.
   try {
-    await reopenUnlanded(ctx, mainHead, top < 0 ? ctx.early?.openChecks : undefined);
+    await reopenUnlanded(ctx, mainHead, top < 0 ? ctx.reads?.openChecks : undefined);
   } catch (e) {
     ctx.log(`merge ${ctx.repo}: the "${MERGE_CHECK_NAME}" checks left as success were not all put back in progress: ${String((e as Error).message ?? e).slice(0, 160)}; tried again next pass`);
   }

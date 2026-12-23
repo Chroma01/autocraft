@@ -35,10 +35,9 @@
 //
 // `rebuildUnder` is the rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
-import { handOverCarBranch, loadCars, loadEndedCarPrs, loadOutsideState, retireCarPrs, replaceCars, saveMainMark, saveOutsideState, updateCars } from "../../data/merge/index.ts";
-import { liveOwnSideResolutions, loadTask } from "../../data/task/index.ts";
+import { handOverCarBranch, loadCars, loadOutsideState, retireCarPrs, replaceCars, saveMainMark, updateCars } from "../../data/merge/index.ts";
+import { loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
-import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
 import { OUTSIDE_HISTORY_MAX, OUTSIDE_HISTORY_MS, OUTSIDE_HOLD_CI_FACTOR, OUTSIDE_HOLD_MAX_MS, OUTSIDE_HOLD_MIN_GAPS, OUTSIDE_QUIET_GAPS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
@@ -48,10 +47,11 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
+import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
-import type { OutsidePush, OutsideSeen, OutsideState } from "../../data/merge/index.ts";
+import type { EndedCarPr, MainAccepted, OutsidePush, OutsideSeen, OutsideState } from "../../data/merge/index.ts";
 import type { Car, CarMember, CarStart, MainMark, NewCar, PassCtx, StartAllOptions, Train } from "./types.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -148,11 +148,12 @@ export function outsideCap(state: OutsideState, since: string, ciMs: number, now
 }
 
 /**
- * Invalidates and rebuilds the train on `mainHead`, then records the head as accepted (by `outside`) and the rebuild's time for the
- * cap (`state`: the repo's stored outside rebuilds, read when absent): a stop or failure before the rebuild leaves the old mark, so
- * the next pass sees the outside push again. Returns the train after (unchanged when the head could not be fetched).
+ * Invalidates and rebuilds the train on `mainHead`. The write that puts the rebuilt cars in place of the old ones also records the head
+ * as accepted (by `outside`), the rebuild's time for the cap and, when given, the outside pushes seen (`history`): a stop or failure
+ * before it leaves the old mark, so the next pass sees the outside push again. Returns the train after (unchanged when the head could
+ * not be fetched).
  */
-export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string, o: RebuildOptions = {}, state?: OutsideState): Promise<Train> {
+export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string, o: RebuildOptions = {}, history?: readonly OutsidePush[]): Promise<Train> {
   const reason = `the default branch moved to ${short(mainHead)} outside the merge queue; rebuilt on it`;
   ctx.log(`merge ${ctx.repo}: ${reason}`);
   if (ctx.dryRun) {
@@ -163,20 +164,21 @@ export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string
   }
   const at = ctx.now.toISOString();
   const mark: MainMark = { sha: mainHead, by: "outside", at };
+  const accepted: MainAccepted = { mark, ...(history ? { history } : {}) };
   if (stackOf(train).length) {
     // The new head must be in the cache before cars are built on it.
     try {
-      if (!o.build) await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await branchOf(ctx.db, ctx.repo));
+      if (!o.build) await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await defaultBranch(ctx));
     } catch (e) {
       ctx.log(`merge ${ctx.repo}: the default branch could not be fetched: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass rebuilds`);
       return train;
     }
-    train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, o);
-    const before = state ?? await loadOutsideState(ctx.db, ctx.repo);
-    const recent = before.rebuilds.filter((t) => ctx.now.getTime() - Date.parse(t) < OUTSIDE_REBUILD_WINDOW_MS);
-    await saveOutsideState(ctx.db, ctx.repo, { rebuilds: [...recent, at] }, at);
+    const { rebuilds } = ctx.reads?.outside ?? await loadOutsideState(ctx.db, ctx.repo);
+    accepted.outside = { rebuilds: [...rebuilds.filter((t) => ctx.now.getTime() - Date.parse(t) < OUTSIDE_REBUILD_WINDOW_MS), at] };
+    train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, { ...o, accepted });
+  } else {
+    await replaceCars(ctx.db, ctx.repo, [], [], at, "", accepted);
   }
-  await saveMainMark(ctx.db, ctx.repo, mark);
   return { ...train, main: mark };
 }
 
@@ -208,7 +210,7 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
 /**
  * An outside push in a repo that does not require up-to-date branches: the cars keep their runs while every car still merges onto
  * `mainHead` (conflictFrom); a train with a car that does not is rebuilt on it from the bottom car (rebuildUnder, cause `outside`),
- * with no settle and no cap. Then the head is recorded as accepted (by `outside`). A head that cannot be fetched or checked, or a
+ * with no settle and no cap. The head is recorded as accepted (by `outside`), with the rebuild when there is one. A head that cannot be fetched or checked, or a
  * rebuild that did not replace the car, leaves the old mark, so the next pass checks again; the landing checks its own merge
  * meanwhile. Returns the train after.
  */
@@ -219,7 +221,7 @@ export async function acceptOutside(ctx: PassCtx, train: Train, mainHead: string
   if (stack.length) {
     let from: number;
     try {
-      if (!o.build) await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await branchOf(ctx.db, ctx.repo));
+      if (!o.build) await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await defaultBranch(ctx));
       from = await conflictFrom(ctx, train, mainHead);
     } catch (e) {
       ctx.log(`merge ${ctx.repo}: the default branch moved to ${short(mainHead)} outside the merge queue and the cars could not be checked against it: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass checks again`);
@@ -229,9 +231,10 @@ export async function acceptOutside(ctx: PassCtx, train: Train, mainHead: string
       const reason = `the default branch moved to ${short(mainHead)} outside the merge queue and ${stack[from]!.branch} no longer merges onto it; rebuilt on it`;
       ctx.log(`merge ${ctx.repo}: ${reason}`);
       const accepted = train.main;
-      train = await rebuildUnder(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, o);
+      train = await rebuildUnder(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, { ...o, accepted: { mark } });
       // A rebuild that did not replace the car (stopped or failed before its write) leaves the old mark: the next pass checks again.
       if (stackOf(train).some((c) => c.id === stack[from]!.id)) return { ...train, main: accepted };
+      return { ...train, main: mark };
     } else {
       ctx.log(`merge ${ctx.repo}: the default branch moved to ${short(mainHead)} outside the merge queue; every car still merges onto it and keeps its CI`);
     }
@@ -270,6 +273,8 @@ export type RebuildOptions = {
    * queued, and send no `left-car` or `car-fix-ended` (either ends the car's triage), unless a repin below holds them out.
    */
   onTop?: { members: CarMember[]; car: CarCarry; source?: number };
+  /** The default branch head the cars are rebuilt on, recorded as accepted in the write that replaces them. */
+  accepted?: MainAccepted;
 };
 
 /** What a car built on top by a rebuild carries over from the red car it moved (RebuildOptions.onTop). */
@@ -398,7 +403,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const superseded = old.map((c) => ({ id: c.id, at, set: { state: "superseded" as const, summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH }));
   // The silent car's PR is the one thing a silent rebuild does not reuse: the PR itself may be why no check ran.
   const silentCar = o.silent ? old[0]!.id : null;
-  const slots = (await prSlots(ctx.db, repo, old, train.cars)).filter((s) => s.car !== silentCar);
+  const slots = prSlots(await endedCarPrs(ctx, train), old, train.cars).filter((s) => s.car !== silentCar);
   // The old cars whose PR a rebuilt car reuses (reusePrs: true when at the same tip). The others' PRs are spare: their runs are
   // cancelled and the next car to start takes them, or the sweep closes them. Ended once their rows are superseded, before the
   // rebuilt cars start, or when the rebuild fails after that.
@@ -471,17 +476,17 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     }
     if (top && o.pack) layers.push(top);
     if (!layers.length) {
-      await updateCars(ctx.db, repo, superseded);
+      await replaceCars(ctx.db, repo, superseded, [], at, "", o.accepted);
       committed = true;
       return { ...train, cars: [...kept, ...others] };
     }
 
     const build = o.build ?? buildCar;
     const who = o.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
-    const resolution = resolutionLookup(ctx.db, repo, ctx.git);
-    const fix = carFixLookup(ctx.db, repo, ctx.git);
-    const authors = await queueAuthors(ctx.db, ctx.queue);
-    const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo, ctx.now.toISOString()), ctx.queue);
+    const resolution = resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions);
+    const fix = carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes);
+    const authors = await queueAuthors(ctx.db, ctx.queue, ctx.reads?.access);
+    const asks = resolutionAsks(repo, ctx.git, () => resolvingNow(ctx), ctx.queue);
     const below = kept.length ? kept[kept.length - 1]! : null;
     const root = kept.length ? kept[0]!.root : base;
     const repin = o.build ? undefined : repinHook(await repinEnvFor(ctx, root, who));
@@ -523,7 +528,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const waits = (c: Pick<Car, "tip" | "members">): boolean => heldTips.has(c.tip) || notQueued(c);
     // A car that waits takes a PR too: its start (pass.ts startPending) finds the PR open on its branch.
     for (const [id, same] of reusePrs(slots, cars.filter((c) => c.parentId !== silentCar))) taken.set(id, same);
-    const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`);
+    const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`, o.accepted);
     committed = true;
     const live = await liveCars(ctx.db, [...kept, ...opened]);
     for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
@@ -547,10 +552,9 @@ export type PrSlot = { car: number | null; branch: string; pr: number; tip: stri
 /**
  * The integration PRs new cars can run on, oldest first: those of the old cars `old` they replace (a car that took a PR and has not
  * started yet has it on the ended car it took it from), and the spare PRs ended cars left on branches no car of `active` or `old`
- * uses. Read-only.
+ * uses (`ended`: loadEndedCarPrs). Pure.
  */
-export async function prSlots(db: PassCtx["db"], repo: string, old: readonly Car[], active: readonly Car[]): Promise<PrSlot[]> {
-  const ended = await loadEndedCarPrs(db, repo);
+export function prSlots(ended: readonly EndedCarPr[], old: readonly Car[], active: readonly Car[]): PrSlot[] {
   const slots: PrSlot[] = [];
   for (const c of old) {
     if (c.branchGone) continue;

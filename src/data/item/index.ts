@@ -1090,13 +1090,16 @@ export async function saidByOf(db: Db, item: ItemKey, eventKey: string): Promise
 /**
  * Each person's latest command or answer on the items (item_events) that `counts` accepts, by item id and then lower-case login, at
  * the time the person sent it: the instructions a changes-requested review they gave before no longer holds against
- * (src/merge/changes-requested.ts).
+ * (src/merge/changes-requested.ts). `o.reviewed`: only of the items whose stored reviews hold a changes-requested one.
  */
-export async function latestInstructions(db: Db, items: readonly ItemKey[], counts: (kind: string, data: Record<string, unknown> | null) => boolean): Promise<Map<string, Map<string, string>>> {
+export async function latestInstructions(db: Db, items: readonly ItemKey[], counts: (kind: string, data: Record<string, unknown> | null) => boolean, o: { reviewed?: boolean } = {}): Promise<Map<string, Map<string, string>>> {
   const out = new Map<string, Map<string, string>>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) instructionsFrom(await q.all(instructionsQuery(db, part)), counts, out);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    instructionsFrom(await q.all(instructionsQuery(db, part).$if(!!o.reviewed, (s) => s.where((eb) => eb.exists(eb.selectFrom("review_gates as g").select(eb.lit(1).as("one"))
+      .whereRef("g.repo", "=", "item_events.repo").whereRef("g.number", "=", "item_events.number").where("g.reviews", "like", '%"CHANGES_REQUESTED"%'))))), counts, out);
+  }
   return out;
 }
 

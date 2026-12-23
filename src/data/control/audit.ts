@@ -275,7 +275,7 @@ export type AlongWrite = { statements: readonly Compilable<unknown>[]; locks: re
 /**
  * The `started` rows of a group of writes and the caller's rows (`also`), in one write: each write's row id, or null for a paced write
  * left out because its key has no room now for all the group's writes. One round trip; one more for a group with paced writes, whose keys' budgets
- * are read first under their domains. Call it outside a transaction, as beginWrite.
+ * are read first, in the message that takes their domains. Call it outside a transaction, as beginWrite.
  */
 export async function beginGrouped(db: Db, rows: readonly { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null }[], now: number, also?: AlongWrite): Promise<(number | null)[]> {
   const q = queryDb(db);
@@ -304,7 +304,7 @@ export async function beginGrouped(db: Db, rows: readonly { at: string; login: s
     const open = new Set([...paces.keys()].filter(fits));
     const some = rows.filter((r) => !r.pace || open.has(`${r.pace.identity}\t${r.pace.owner}`));
     return settle(some, await q.batch([...insert(some), ...statements], { commit: true }));
-  });
+  }, { pipeline: true });
 }
 
 /**

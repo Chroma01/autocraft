@@ -3,21 +3,22 @@
 // changes conflict with each other are asked one at a time (resolutionAsks).
 import type { Db } from "../../db/index.ts";
 import { carFixesOf, resolutionsAt, type CarFix } from "../../data/landing/index.ts";
-import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { MergeEvent } from "./events.ts";
 import type { BuildPr, LaterPr } from "./build.ts";
+import type { PassReads } from "./reads.ts";
 import type { BuiltCar, CarFixLookup, CarMember, QueueWait, ResolutionLookup } from "./types.ts";
 
 /**
  * AutoCraft's stored resolutions of the repo (resolutions, keyed by number, head and base), as the car builder reads them: the
  * newest made onto `base` itself, else the newest made onto an ancestor of `base` (a car built on more PRs than when it was
  * resolved merges the same resolution on top of them). A resolution commit the cache lost is fetched from AutoCraft's branch that
- * holds it; one that is gone from there, or could not be fetched, is passed over.
+ * holds it; one that is gone from there, or could not be fetched, is passed over. `known`: the resolutions of the queued heads as
+ * the pass read them (reads.ts); those of another head are read here.
  */
-export function resolutionLookup(db: Db, repo: string, git: BatchGit): ResolutionLookup {
+export function resolutionLookup(db: Db, repo: string, git: BatchGit, known?: PassReads["resolutions"]): ResolutionLookup {
   return async (number, head, base) => {
-    const all = await resolutionsAt(db, { repo, number }, head);
+    const all = known?.get(`${number}@${head}`) ?? await resolutionsAt(db, { repo, number }, head);
     const onto = all.filter((r) => r.base === base);
     for (const r of all) if (r.base !== base && (await git.git(["merge-base", "--is-ancestor", r.base, base])).code === 0) onto.push(r);
     for (const r of onto) if (await git.keptCommit(r.commit, r.remote, r.branch) === "kept") return r.commit;
@@ -31,8 +32,8 @@ export function resolutionLookup(db: Db, repo: string, git: BatchGit): Resolutio
  * fix was made with, and maybe more). The repo's fixes are read once per lookup; a fix commit the cache lost is fetched from
  * AutoCraft's branch that holds it, and one that is gone from there is passed over.
  */
-export function carFixLookup(db: Db, repo: string, git: BatchGit): CarFixLookup {
-  let all: Promise<CarFix[]> | null = null;
+export function carFixLookup(db: Db, repo: string, git: BatchGit, known?: PassReads["fixes"]): CarFixLookup {
+  let all: Promise<readonly CarFix[]> | null = known ? Promise.resolve(known) : null;
   return async (number, head, base) => {
     const mine = (await (all ??= carFixesOf(db, repo))).filter((f) => f.number === number && f.head === head);
     if (!mine.length) return null;
@@ -140,6 +141,9 @@ export function resolutionAsks(repo: string, git: BatchGit, resolving: () => Pro
   };
 }
 
+/** Whether a PR of `queue` waits for another's resolution (resolutionAsks), so its place depends on the resolutions being made. */
+export const anyWaitsBehind = (repo: string, queue: readonly { item: { number: number }; head: string }[]): boolean => waitingBehind(repo, queue).length > 0;
+
 /** The PRs of `queue` whose resolution waited for another's at their head now, each with the PR it waits for; drops the others' marks. */
 function waitingBehind(repo: string, queue: readonly { item: { number: number }; head: string }[]): [number, number][] {
   const heads = new Map(queue.map((w) => [w.item.number, w.head]));
@@ -155,14 +159,13 @@ function waitingBehind(repo: string, queue: readonly { item: { number: number };
 
 /**
  * The queue places of the PRs in `queue` whose resolution waits for another's (resolutionAsks), while it still does: that PR's
- * conflict task still counts (liveOwnSideResolutions), or it is in a car with its resolution. Reads the live resolutions only when
- * such a PR waits.
+ * conflict task still counts (`resolving`, liveOwnSideResolutions read after the pass's builds), or it is in a car with its resolution.
  */
-export async function resolutionWaitsOf(db: Db, repo: string, queue: readonly { item: { number: number }; head: string }[], cars: readonly { members: readonly CarMember[] }[], now: string): Promise<Map<number, QueueWait>> {
+export function resolutionWaitsOf(repo: string, queue: readonly { item: { number: number }; head: string }[], cars: readonly { members: readonly CarMember[] }[], resolving: readonly { number: number }[]): Map<number, QueueWait> {
   const out = new Map<number, QueueWait>();
   const waiting = waitingBehind(repo, queue);
   if (!waiting.length) return out;
-  const first = new Set([...(await liveOwnSideResolutions(db, repo, now)).map((r) => r.number), ...cars.flatMap((c) => c.members.filter((m) => m.resolved).map((m) => m.number))]);
+  const first = new Set([...resolving.map((r) => r.number), ...cars.flatMap((c) => c.members.filter((m) => m.resolved).map((m) => m.number))]);
   for (const [n, behind] of waiting) {
     if (first.has(behind)) out.set(n, { kind: "resolution", behind });
     else behindOf.delete(`${repo}#${n}`);
@@ -175,10 +178,10 @@ export async function resolutionWaitsOf(db: Db, repo: string, queue: readonly { 
  * now would leave them out (resolutionAsks), so the close rule hands its slots to the others. One whose wait is for a resolution
  * already in a car is not among them: built on that car, it is asked for its own.
  */
-export async function behindLiveResolutions(db: Db, repo: string, queue: readonly { item: { number: number }; head: string }[], now: string): Promise<Set<number>> {
+export async function behindLiveResolutions(repo: string, queue: readonly { item: { number: number }; head: string }[], resolving: () => Promise<readonly { number: number }[]>): Promise<Set<number>> {
   const waiting = waitingBehind(repo, queue);
   if (!waiting.length) return new Set();
-  const live = new Set((await liveOwnSideResolutions(db, repo, now)).map((r) => r.number));
+  const live = new Set((await resolving()).map((r) => r.number));
   return new Set(waiting.filter(([, behind]) => live.has(behind)).map(([n]) => n));
 }
 

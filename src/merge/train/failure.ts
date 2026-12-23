@@ -34,7 +34,8 @@
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
 import { addCarFix, carFixesAt, carFixesByIds, retireCarFixes } from "../../data/landing/index.ts";
-import { carTriagesDone, liveOwnSideResolutions, loadTask, tasksOf } from "../../data/task/index.ts";
+import { loadTask, tasksOf } from "../../data/task/index.ts";
+import { endedCarPrs, resolvingNow, TRIAGE_VERDICT_MS, triagesDone, triagesSince } from "./reads.ts";
 import { CAR_FIX_WAIT_MIN_MS, RED_HOLD_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, replaceCars, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
@@ -307,14 +308,13 @@ function triageNamed(said: CarTriage, car: Car): CarMember[] | null {
 }
 
 /** How long after a car triage ended its culprits verdict is looked for (carryOutTriages). */
-const TRIAGE_VERDICT_MS = 24 * 3_600_000;
 
 /** A car triage that ended with culprits that count, with the car it triaged and the PRs it names there. */
 type TriageCulprits = { task: Task; car: Car; named: CarMember[] };
 
 /** The repo's car triages that ended with culprits that count (triageNamed) at or after `since`, oldest first. */
 async function triagesWithCulprits(ctx: PassCtx, since: string): Promise<TriageCulprits[]> {
-  const tasks = (await carTriagesDone(ctx.db, ctx.repo, since)).filter((t) => t.outcome !== "pushed" && t.result?.carTriage?.verdict === "culprits");
+  const tasks = (await triagesDone(ctx, since)).filter((t) => t.outcome !== "pushed" && t.result?.carTriage?.verdict === "culprits");
   if (!tasks.length) return [];
   const cars = await loadCars(ctx.db, [...new Set(tasks.map((t) => t.trigger.carFix!.car))]);
   const out: TriageCulprits[] = [];
@@ -359,7 +359,7 @@ export async function carryOutTriages(ctx: PassCtx, train: Train, readings: Read
   // With no car in the train nothing is read (a pass of a quiet queue costs no statement for it): a PR a verdict names is ejected
   // from the car the close rule puts it in.
   if (ctx.dryRun || !stackOf(train).length) return train;
-  const triages = await triagesWithCulprits(ctx, new Date(ctx.now.getTime() - TRIAGE_VERDICT_MS).toISOString());
+  const triages = await triagesWithCulprits(ctx, triagesSince(ctx.now));
   if (!triages.length) return train;
   const done = await loadEjections(ctx.db, ctx.repo, { since: triages.reduce((a, t) => (t.task.createdAt < a ? t.task.createdAt : a), triages[0]!.task.createdAt) });
   const stack = stackOf(train);
@@ -428,6 +428,7 @@ async function retireFailedFixes(ctx: PassCtx, car: Car, failing: readonly Faili
   const ids = (await carFixesByIds(ctx.db, car.carFixes)).filter((f) => f.retiredAt === null && f.jobs.some((j) => jobs.has(j))).map((f) => f.id);
   if (!ids.length) return;
   await retireCarFixes(ctx.db, ids, ctx.now.toISOString());
+  delete ctx.reads?.fixes;
   ctx.log(`  ${car.branch}: the car built with AutoCraft's CI fix fails the same job again; the fix is retired`);
 }
 
@@ -546,11 +547,11 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const at = ctx.now.toISOString();
   const build = input.rebuild?.build ?? buildCar;
   const actor = input.rebuild?.who ?? await pipelineActor(ctx.db, ctx.repo, ctx.deps.exec, ctx.deps.bot);
-  const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git);
+  const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git, ctx.reads?.resolutions);
   const repin = input.rebuild?.build ? undefined : repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
-  const fix = carFixLookup(ctx.db, ctx.repo, ctx.git);
-  const authors = await queueAuthors(ctx.db, ctx.queue);
-  const asks = resolutionAsks(ctx.repo, ctx.git, () => liveOwnSideResolutions(ctx.db, ctx.repo, ctx.now.toISOString()), ctx.queue);
+  const fix = carFixLookup(ctx.db, ctx.repo, ctx.git, ctx.reads?.fixes);
+  const authors = await queueAuthors(ctx.db, ctx.queue, ctx.reads?.access);
+  const asks = resolutionAsks(ctx.repo, ctx.git, () => resolvingNow(ctx), ctx.queue);
   const news: NewCar[] = [];
   const held = new Set<number>();
   let cur = input.base;
@@ -574,7 +575,8 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     }
   }
   const ended = input.ends.map((e) => e.car);
-  const taken = reusePrs(await prSlots(ctx.db, ctx.repo, ended, (await loadTrain(ctx.db, ctx.repo)).cars), news);
+  const active = await loadTrain(ctx.db, ctx.repo);
+  const taken = reusePrs(prSlots(await endedCarPrs(ctx, active), ended, active.cars), news);
   const cars = await replaceCars(ctx.db, ctx.repo, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
   const live = await liveCars(ctx.db, (await loadTrain(ctx.db, ctx.repo)).cars);
   for (const c of cars) await ctx.git.keepCar(c.id, c.tip, live);
@@ -817,6 +819,7 @@ async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string 
   if (!base) return `the car's tip ${car.tip.slice(0, 7)} is not in the cache`;
   if (fix.base === base) return null;
   await addCarFix(ctx.db, ctx.repo, { number: fix.number, head: fix.head, base, tip: car.tip, commit: fix.commit, jobs: fix.jobs, remote: fix.remote, branch: fix.branch, car: car.id, at: ctx.now.toISOString(), taskId: null });
+  delete ctx.reads?.fixes;
   return null;
 }
 
@@ -834,13 +837,7 @@ async function pauseAbove(ctx: PassCtx, train: Train, car: Car): Promise<void> {
   if (!above.length) return;
   const at = ctx.now.toISOString();
   const summary = `${PAUSED_NOTE} (${car.branch})`;
-  for (const c of above) {
-    try {
-      await ctx.ci.cancel(c);
-    } catch (e) {
-      ctx.log(`  ${c.branch}: its CI could not be cancelled: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`);
-    }
-  }
+  await startCars(ctx, [], { cancel: above, refused: () => null });
   await updateCars(ctx.db, ctx.repo, above.map((c) => ({ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH })));
   ctx.log(`  ${car.branch}: the CI of ${above.length} car${above.length === 1 ? "" : "s"} above it is cancelled while it is red`);
 }

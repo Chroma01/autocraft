@@ -18,7 +18,7 @@ import { latestReviewsAt } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
 import { isFork } from "../../github/pushable.ts";
 import { checksOfAll } from "../../github/pr-checks.ts";
-import { headFailingAtAll, mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
+import { headFailingAtAll, mainFailingIn, MainView, newAgainst } from "../../mainci/no-new.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { ridesAlone } from "./order.ts";
@@ -43,7 +43,7 @@ export function failedInCar(history: CarHistory | undefined, head: string): Alon
 /**
  * The queue `entries` (rank order kept) with each PR's reasons to ride alone read from stored rows: car failures, its CI at the head,
  * its fork and the reviews at its head, and for red CI the stored failing sets of the PR heads and of the default branch's head. A
- * red-main PR gets none (it rides alone at the bottom anyway). 8 statements or so, a few more (batched) when some PR is red.
+ * red-main PR gets none (it rides alone at the bottom anyway). One wave inside `together`, and a second one when some PR is red.
  */
 export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[]): Promise<Waiting[]> {
   const open = entries.filter((e) => e.redMain === null);
@@ -96,9 +96,9 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
  */
 async function newRedFailures(db: Db, repo: string, reds: readonly { head: string; failing: readonly string[] }[]): Promise<(head: string) => boolean> {
   if (!reds.length) return () => true;
-  const [mains, prs, optional] = await Promise.all([loadLatestMainHeads(db, [repo]), headFailingAtAll(db, repo, reds.map((r) => r.head)), optionalChecks(db, repo)]);
+  const [mains, prs, optional, view] = await Promise.all([loadLatestMainHeads(db, [repo]), headFailingAtAll(db, repo, reds.map((r) => r.head)), optionalChecks(db, repo), MainView.load(db, repo)]);
   const main = mains.get(repo);
-  const mainFailing = main ? await mainFailingAt(db, repo, main.head_sha) : [];
+  const mainFailing = main ? mainFailingIn(view, main.head_sha) : [];
   const isOptional = optionalMatcher(optional);
   const redNow = new Map(reds.map((r) => [r.head, r.failing.filter((n) => !isOptional(n))]));
   return (head) => {

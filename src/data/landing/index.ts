@@ -164,5 +164,19 @@ export async function resolutionsAt(db: Db, item: Key, head: string, base?: stri
     .where("repo", "=", item.repo).where("number", "=", item.number).where("head", "=", head).where("commit_sha", "is not", null);
   if (base !== undefined) sel = sel.where("base", "=", base);
   const rows = await q.all(sel.orderBy("id", "desc"), { label: "landing.resolutions-at" });
-  return rows.map((r) => ({ commit: r.commit_sha!, base: r.base, ...(r.remote ? { remote: r.remote } : {}), ...(r.branch ? { branch: r.branch } : {}), at: r.at }));
+  return rows.map(madeOf);
+}
+
+const madeOf = (r: { commit_sha: string | null; base: string; remote: string | null; branch: string | null; at: string }): Resolution & { commit: string } =>
+  ({ commit: r.commit_sha!, base: r.base, ...(r.remote ? { remote: r.remote } : {}), ...(r.branch ? { branch: r.branch } : {}), at: r.at });
+
+/** resolutionsAt for many PRs of `repo` at their heads, by `<number>@<head>`; a PR with none has an empty list. 1 statement. */
+export async function resolutionsOfHeads(db: Db, repo: string, at: readonly { number: number; head: string }[]): Promise<Map<string, (Resolution & { commit: string })[]>> {
+  const out = new Map(at.map((p) => [`${p.number}@${p.head}`, [] as (Resolution & { commit: string })[]]));
+  if (!at.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("resolutions").selectAll().where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head")], at.map((p) => [repo, p.number, p.head]), ["text", "bigint", "text"]))
+    .where("commit_sha", "is not", null).orderBy("id", "desc"), { label: "landing.resolutions-of-heads" });
+  for (const r of rows) out.get(`${Number(r.number)}@${r.head}`)?.push(madeOf(r));
+  return out;
 }

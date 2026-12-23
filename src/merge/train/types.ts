@@ -23,7 +23,8 @@
 //   `batch:<car id>`. Both reach the core as `car-place` events (events.ts).
 // - Steps of a pass take a `PassCtx` and the train as it stands and return the train after the step; they emit item events through
 //   `ctx.emit` and write their own rows. Pure deciders (closeRule, orderLayers, decideFailure, planLanding) take plain values.
-import type { EndedCarBranch, LaneHolder, MergeCheckRow, TrainMarks } from "../../data/merge/index.ts";
+import type { AlongWrite } from "../../data/control/index.ts";
+import type { LaneHolder, TrainMarks } from "../../data/merge/index.ts";
 import type { BatchState } from "../../data/merge/types.ts";
 import type { Resolution } from "../../data/landing/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -37,6 +38,7 @@ import type { PermissionFn } from "../../remote/permission.ts";
 import type { Instructions } from "../changes-requested.ts";
 import type { QueueRank } from "../rank.ts";
 import type { MergeEvent } from "./events.ts";
+import type { PassReads } from "./reads.ts";
 
 /** Thrown by the stubs of the modules whose track has not landed yet. */
 export const notBuilt = (what: string): never => {
@@ -388,6 +390,11 @@ export interface CarCi {
   cancel(car: Car): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */
   close(car: Car, reason: string): Promise<void>;
+  /**
+   * `close` of several cars of one repo, one write before the GitHub calls and one after for all of them; `along` commits with the
+   * first. Absent (a stand-in): the sweep closes them one by one.
+   */
+  closeAll?(cars: readonly { car: Car; reason: string }[], along?: AlongWrite): Promise<void>;
   /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
   tipGreen(repo: string, sha: string): Promise<TipGreen>;
   /**
@@ -516,10 +523,6 @@ export type PassCtx = {
   lane?: LaneHolder;
   /** The repo's train marks (src/data/merge/train.ts TrainMarks), changed and stored by the pass's steps. Absent: none are kept. */
   marks?: TrainMarks;
-  /**
-   * Reads of the pass's first wave that later steps use while the pass has not changed what they show: the merge checks left as
-   * success (land.ts landedAlready, unless it recorded a landing) and the ended cars' branches (sweep.ts, unless a car of `cars`,
-   * the train's cars at the read, ended in the pass). Absent: each step reads its own.
-   */
-  early?: { openChecks: MergeCheckRow[]; ended: EndedCarBranch[]; cars: ReadonlySet<number> };
+  /** What the pass read before its first step (reads.ts). Absent: each step reads its own. */
+  reads?: PassReads;
 };

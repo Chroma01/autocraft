@@ -29,7 +29,7 @@ import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../ma
 import { optionalChecks } from "../../optional-checks.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
 import { repoDisabledText } from "../../core/scope.ts";
-import { loadCoreOn, loadRepoGuards, trainBreak } from "../../data/control/index.ts";
+import { loadCoreOn, loadRepoGuards, trainBreak, type AlongWrite } from "../../data/control/index.ts";
 import { slugOf } from "../../owners.ts";
 import { JobEndedError } from "../../runner/job-scope.ts";
 import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts";
@@ -38,6 +38,7 @@ import { BatchGit } from "../batch-git.ts";
 import { MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
 import { approveBatchRuns, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
+import { takeStoredCi, type FirstReads } from "./reads.ts";
 import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
@@ -79,6 +80,7 @@ export const TIP_BUILD_JOB = "AutoCraft tip build";
 
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
 const oneLine = (s: string, n = 300): string => s.replace(/\s+/g, " ").trim().slice(0, n);
+const textOf = (e: unknown): string => oneLine(String((e as Error).message ?? e));
 
 /** A GitHub login as it may be named in a PR text; anything else (not a login) is not named. */
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
@@ -286,8 +288,8 @@ type JobJson = { name?: string; status?: string; conclusion?: string | null; com
 /** The jobs of a run are read while it goes on (to find a failed job before it ends) and when it did not pass. */
 const readsJobs = (r: TipRun): boolean => !awaitsApproval(r) && (r.status !== "completed" || !PASSED.has(r.conclusion ?? ""));
 
-/** `readHead`: reads a head's failed logs for its failing set (tests replace it). */
-export type CarCiOptions = { log?: (line: string) => void; readHead?: HeadRead };
+/** `readHead`: reads a head's failed logs for its failing set (tests replace it). `reads`: what the pass this CarCi serves read first. */
+export type CarCiOptions = { log?: (line: string) => void; readHead?: HeadRead; reads?: FirstReads };
 
 /** The GitHub CarCi. Every read and write goes through `deps.exec`; writes go through src/github/write.ts. Reads throw when GitHub cannot be read. */
 export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarCi {
@@ -314,7 +316,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
     if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo;
-    const branch = await branchOf(db, repo);
+    const branch = o.reads?.branch ?? await branchOf(db, repo);
     let names: Set<string> | null = null;
     // Each side: true or false once read, null when it could not be read.
     let ruleStrict: boolean | null = null;
@@ -533,6 +535,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     if ("off" in c) { log(`  ${car.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`); return false; }
     if (!c.cancelled.length) return true;
     log(`  ${car.branch}: cancelled ${c.cancelled.length} CI run${c.cancelled.length === 1 ? "" : "s"} still going`);
+    o.reads?.ciUsed.add(car.id);
     const known = (await loadCarRuns(db, car.repo, car.createdAt)).filter((r) => r.car === car.id && c.cancelled.includes(r.runId));
     await recordCars(db, car.repo, [{ car: car.id, runs: known.map(({ car: _car, ...r }) => ({ ...r, cancelled: true })) }]);
     return true;
@@ -558,7 +561,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const rules = await tipRules(repo);
     const all = read.map((r) => ({ ...r, judged: judgeTip(r.facts, rules, at()) }));
     const silent = all.filter((r) => r.judged.state === "none");
-    const noCi = silent.length > 0 && await repoHasNoCi(db, repo);
+    const noCi = silent.length > 0 && (o.reads?.noCi ?? await repoHasNoCi(db, repo));
     if (noCi) {
       const stored = await tipBuildRows(repo, silent.map((r) => r.car));
       for (const { car } of silent) {
@@ -591,7 +594,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     });
     // A failed car's AutoCraft CI run, in a repo whose CI AutoCraft runs (ownCiRun), is read in the wave that reads what is stored.
     const own = rules.expected?.length ? judged.flatMap(({ car, judged: j }) => (j.state === "failed" && car.pr ? [{ repo, number: car.pr.number, head: car.tip }] : [])) : [];
-    const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records)]));
+    const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
     for (const [i, { car, judged: j }] of judged.entries()) {
       const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
       out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(mine ? { ownCi: mine } : {}) });
@@ -619,6 +622,52 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return out;
   }
 
+  /** Cancels the runs openRunsOf found of one ended car, in a write group; those that were cancelled. */
+  async function cancelRuns(g: GuardedRepo, c: { car: Car; runs: number[] }, run: string): Promise<{ car: number; runId: number }[]> {
+    try {
+      const r = await ghCancelRuns(w, g, deps.exec, { repo: c.car.repo, head: c.car.tip }, c.runs, { run, batch: c.car.branch });
+      if ("off" in r) { log(`  ${c.car.branch}: could not cancel its CI runs: ${oneLine(r.off.stderr || r.off.stdout)}`); return []; }
+      if (r.cancelled.length) log(`  ${c.car.branch}: cancelled ${r.cancelled.length} CI run${r.cancelled.length === 1 ? "" : "s"} still going`);
+      return r.cancelled.map((id) => ({ car: c.car.id, runId: id }));
+    } catch (e) {
+      if (e instanceof JobEndedError) throw e;
+      log(`  ${c.car.branch}: could not cancel its CI runs: ${textOf(e)}`);
+      return [];
+    }
+  }
+
+  /** CarCi.closeAll. A car whose PR cannot be closed does not hold the others back. */
+  async function closeAll(ends: readonly { car: Car; reason: string }[], along?: AlongWrite): Promise<void> {
+    const repo = ends[0]?.car.repo;
+    if (repo === undefined) return;
+    const run = runId(repo);
+    const g = await closeOwnGrant(repo);
+    const cancels = await openRunsOf(ends.map((e) => e.car));
+    const planned = g ? await Promise.all([
+      ...ends.flatMap(({ car, reason }) => (car.pr ? [plannedWrite.closePr(w, g, { repo, number: car.pr.number }, { by: "fixed" }, `Closing: ${reason}`, { run, batch: car.branch })] : [])),
+      ...cancels.flatMap((c) => c.runs.map((id) => plannedWrite.cancel(w, g, { repo, head: c.car.tip }, id, { run, batch: c.car.branch }))),
+    ]) : [];
+    const group = await beginGroup(w, planned, along);
+    const cancelled: { car: number; runId: number }[] = [];
+    try {
+      if (g) await inGroup(group, async () => {
+        for (const { car, reason } of ends) {
+          if (!car.pr) continue;
+          try {
+            const r = await ghClosePr(w, g, deps.exec, { repo, number: car.pr.number }, { by: "fixed" }, `Closing: ${reason}`, { run, batch: car.branch });
+            if (r.code !== 0) log(`  ${car.branch}: could not close the car's PR: ${oneLine(r.stderr)}`);
+          } catch (e) {
+            if (e instanceof JobEndedError) throw e;
+            log(`  ${car.branch}: could not close the car's PR: ${textOf(e)}`);
+          }
+        }
+        for (const c of cancels) cancelled.push(...await cancelRuns(g, c, run));
+      });
+    } finally {
+      await endGroup(w, group, cancelled.length ? carStartsEnded(db, repo, { opened: [], refused: [], cancelled }, () => {}) : undefined);
+    }
+  }
+
   /** The text of a car's integration PR. `below`: the car it is built on, as far as it is known. */
   function prText(car: Car, rows: ReadonlyMap<string, ItemRow>, below: Pick<Car, "branch" | "pr"> | null): string {
     const repo = car.repo;
@@ -633,6 +682,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
    * stores the start of every GitHub write to come and checks the lane; the writes are made, the cancels first, then each car's bottom
    * first; one write stores what came of them. A car whose start fails does not hold the others back.
    */
+  const reads = o.reads;
   async function startAll(cars: readonly Car[], o: StartAllOptions = {}): Promise<Map<number, CarStart>> {
     const out = new Map<number, CarStart>();
     const repo = (cars[0] ?? o.cancel?.[0])?.repo;
@@ -644,7 +694,6 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       const summary = waits ? null : o.refused?.(car, error) ?? null;
       if (summary !== null) refused.push({ car: car.id, summary, at: at() });
     };
-    const textOf = (e: unknown): string => oneLine(String((e as Error).message ?? e));
     const cancels = await openRunsOf(o.cancel ?? []);
 
     // The push runs git in the cache: a cache that lost the tip (or was removed) can never push it, so nothing reaches GitHub.
@@ -687,7 +736,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     let fork: string | null = null;
     if (ready.length) {
       try {
-        [base, own] = await db.together(() => Promise.all([branchOf(db, repo), ownLogins(db, repo)]));
+        [base, own] = reads ? [reads.branch, reads.own] : await db.together(() => Promise.all([branchOf(db, repo), ownLogins(db, repo)]));
         login = (await pipelineActor(db, repo, deps.exec, deps.bot)).login;
         fork = await findFork(db, deps.exec, login, repo);
         const sel = fork ? await ownPrSelect(db, repo, [fork.split("/")[0]!], base, { own }) : null;
@@ -780,17 +829,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const opened: { car: Car; pr: { number: number; url: string }; at: string }[] = [];
     const cancelled: { car: number; runId: number }[] = [];
     await inGroup(group, async () => {
-      for (const c of ends) {
-        try {
-          const r = await ghCancelRuns(w, closing!, deps.exec, { repo, head: c.car.tip }, c.runs, { run, batch: c.car.branch });
-          if ("off" in r) { log(`  ${c.car.branch}: could not cancel its CI runs: ${oneLine(r.off.stderr || r.off.stdout)}`); continue; }
-          cancelled.push(...r.cancelled.map((id) => ({ car: c.car.id, runId: id })));
-          if (r.cancelled.length) log(`  ${c.car.branch}: cancelled ${r.cancelled.length} CI run${r.cancelled.length === 1 ? "" : "s"} still going`);
-        } catch (e) {
-          if (e instanceof JobEndedError) throw e;
-          log(`  ${c.car.branch}: could not cancel its CI runs: ${textOf(e)}`);
-        }
-      }
+      for (const c of ends) cancelled.push(...await cancelRuns(closing!, c, run));
       for (const car of may) {
         try {
           const pr = await startOne(car);
@@ -938,16 +977,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
     cancel,
 
-    async close(car, reason) {
-      if (car.pr) {
-        const g = await closeOwnGrant(car.repo);
-        if (g) {
-          const r = await ghClosePr(w, g, deps.exec, { repo: car.repo, number: car.pr.number }, { by: "fixed" }, `Closing: ${reason}`, { run: runId(car.repo), batch: car.branch });
-          if (r.code !== 0) log(`  ${car.branch}: could not close the car's PR: ${oneLine(r.stderr)}`);
-        }
-      }
-      await cancel(car);
-    },
+    close: (car, reason) => closeAll([{ car, reason }]),
+
+    closeAll,
 
     async upToDate(repo) {
       return (await rulesOf(repo)).strict ?? true;

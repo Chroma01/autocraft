@@ -1755,8 +1755,8 @@ export async function ghCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: s
 }
 
 /**
- * The writes of a car's start and of an ended car's cancels as beginGroup takes them, each the row its own write takes in the group
- * (ghCancelRuns, ghEditBatchPr, pushOwnBranch, ghOpenPr). A text not known yet is left out: the final row has it.
+ * The writes of cars' starts and ends as beginGroup takes them, each the row its own write takes in the group (ghCancelRuns,
+ * ghEditBatchPr, pushOwnBranch, ghOpenPr, ghClosePr, ghDeleteOwnBranch). A text not known yet is left out: the final row has it.
  */
 export const plannedWrite = {
   cancel: async (w: Writer, g: Grant, o: { repo: string; head: string }, run: number, details: Details = {}): Promise<PlannedWrite> =>
@@ -1767,6 +1767,10 @@ export const plannedWrite = {
     ({ action, target: `${o.repo}:${o.branch}`, details: { ...details, branch: o.branch, remote: o.remote, commit: o.sha, identity: await idOf(w, g), writeKey: pushKey(o) } }),
   openPr: async (w: Writer, g: Grant, action: string, o: { repo: string; target: string; base: string; head: string; once?: string }, details: Details = {}): Promise<PlannedWrite> =>
     ({ action, target: o.target, details: { ...details, identity: await idOf(w, g), writeKey: openPrKey(o) } }),
+  closePr: async (w: Writer, g: Grant, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action: "batch-pr-close", target: refOf(o.repo, o.number), details: { ...details, text: posted(note, text), identity: await idOf(w, g, "close"), writeKey: onceKey(posted(note, text)) } }),
+  deleteBranch: async (w: Writer, g: Grant, action: string, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action, target: `${o.repo}:${o.branch}`, details: { ...details, branch: o.branch, remote: o.remote, identity: await idOf(w, g) } }),
 };
 
 /**

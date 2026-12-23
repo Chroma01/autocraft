@@ -9,7 +9,6 @@ import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
 import { latestInstructions, mergePausedRows, mergeQueueRows } from "../data/item/index.ts";
 import { getBatch, loadBatches } from "../data/merge/index.ts";
-import { loadGates } from "../data/mirror/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
 import { queueLease, release, take } from "../runner/leases.ts";
 import { compareQueueRank } from "./rank.ts";
@@ -17,6 +16,7 @@ import { instructionsOf, instructs, type Instructions } from "./changes-requeste
 import { mergeDryRun } from "./dry-run.ts";
 import { githubReadOnly } from "../github/read-only.ts";
 import { trainPass, type PassOptions } from "./train/pass.ts";
+import { firstReads, queueReads } from "./train/reads.ts";
 import { queueRisk } from "./train/risk.ts";
 import type { CarChange, MergeCall, MergeEvent, MergeJob, TrainPassResult } from "./train/events.ts";
 import type { TrainDeps, Waiting } from "./train/types.ts";
@@ -123,8 +123,9 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
         // merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused). Item steps take
         // no queue lease, so both are read in one snapshot: a PR whose pause starts or lifts meanwhile is in one of them.
-        // One wave reads one snapshot (Db.together).
-        const [queued, paused, dryRun, off, tracked] = await db.together(() => Promise.all([mergeQueueRows(db, repo), mergePausedRows(db, repo), mergeDryRun(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db)]));
+        // One wave reads one snapshot (Db.together). The train's own first reads go with it.
+        const now = deps.train?.now() ?? new Date();
+        const [queued, paused, dryRun, off, tracked, first] = await db.together(() => Promise.all([mergeQueueRows(db, repo), mergePausedRows(db, repo), mergeDryRun(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db), firstReads(db, repo, now)]));
         seen = new Set(queued.map(markOf));
         const why = tracked.get(repo)?.enabled === false ? repoDisabledText(repo) : off ? trainOffText(repo, off) : null;
         if (why !== null) {
@@ -132,9 +133,11 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           stopped = true;
         } else {
           rows = queued;
-          const queue = await rankedQueue(db, repo, rows);
+          const [queue, more] = await db.together(() => Promise.all([
+            rankedQueue(db, repo, rows), rows.length ? queueReads(db, repo, rows.map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), first.train, now) : {},
+          ]));
           // The read-only mode (src/github/read-only.ts) writes nothing to GitHub: the pass is a dry run, which pushes, opens and merges nothing.
-          const o: PassOptions = { emit: apply, log, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
+          const o: PassOptions = { emit: apply, log, reads: { ...first, ...more }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
           const pass = await trainPass(db, repo, queue.entries, o, deps.train);
           batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
           if (pass.left) left = true;
@@ -209,17 +212,14 @@ export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
  */
 async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Promise<MergeQueue> {
   if (!rows.length) return { repo, entries: [] };
-  // The resolutions, the stored reviews and the risk reads go out in one wave; the risk needs only each entry's item, head and red main.
-  const [landing, gates, risked] = await db.together(() => Promise.all([
+  // The resolutions, the instructions and the risk reads go out in one wave; the risk needs only each entry's item, head and red main.
+  // Only a PR whose stored reviews hold a changes-requested opinion needs its instructions (src/item/facts.ts does the same).
+  const [landing, instructions, risked] = await db.together(() => Promise.all([
     loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head }))),
-    loadGates(db, rows.map((r) => r.item)),
+    latestInstructions(db, rows.map((r) => r.item), instructs, { reviewed: true }),
     queueRisk(db, repo, rankQueue(repo, rows, new Map(), new Map()).entries),
   ]));
-  // Only a PR whose stored reviews hold a changes-requested opinion needs its events read (src/item/facts.ts does the same).
-  const crItems = rows.map((r) => r.item).filter((i) => {
-    try { return (JSON.parse(gates.get(refOf(repo, i.number))?.reviews ?? "[]") as { state?: string }[]).some((r) => r.state === "CHANGES_REQUESTED"); } catch { return false; }
-  });
-  const queue = rankQueue(repo, rows, landing, crItems.length ? await latestInstructions(db, crItems, instructs) : new Map());
+  const queue = rankQueue(repo, rows, landing, instructions);
   const alone = new Map(risked.map((e) => [e.item.number, e.alone]));
   return { repo, entries: queue.entries.map((e) => { const a = alone.get(e.item.number); return a ? { ...e, alone: a } : e; }) };
 }
