@@ -881,8 +881,8 @@ export const MERGE_WAKE_KINDS: readonly EffectKind[] = ["request-merge", "leave-
  * Works the merge lanes (src/data/merge/lanes.ts): wakes the lanes of repos with a due `request-merge` or `leave-merge` effect
  * (MERGE_WAKE_KINDS), reads the CI of PRs with a goal that is due (src/item/ci-poll.ts) through `querier`, and runs, through `merge`,
  * a merge pass for each due lane it claims, up to MERGE_PASSES_AT_ONCE at a time, claiming the next as each ends. Other merge jobs
- * claim other lanes beside it, so no repo waits for another's pass. What the merge mechanics did comes back as item events and
- * batch re-checks; the status step brings their status comments and merge checks up to date. A repo whose CI read or merge pass
+ * claim other lanes beside it, so no repo waits for another's pass. What a pass did to its PRs is told to their items together
+ * (src/item/merge-tell.ts), with the re-checks of who waits on its cars; the status step brings their status comments and merge checks up to date. A repo whose CI read or merge pass
  * fails is logged and listed on health until that pass succeeds there (src/runner/core-pass-faults.ts); the other repos go on.
  * Once `o.timeUp` is true no further lane is claimed, a pass already running starts no further round and, once it has built its
  * car, tells no further place after its first (src/merge/train/pass.ts), and the CI read sends no further query batch: a pass cut

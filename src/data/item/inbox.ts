@@ -17,8 +17,8 @@ export type InboxRow = { id: number; event: Event; tries: number; nextAt: string
  * Stores events, one row per event (its key, inboxKey): an event that has a row already, a failed one waiting for its retry or a
  * copy sent again, keeps that row, so its retries count on it. Such a row is due again at `nextAt`, also one that had failed for
  * good, so the drain applies the event when the emitter dies after its commit. Returns each event's row id, in the order of
- * `events`. Call inside the emitter's write transaction, or for events whose emitter has written already. Inside a pipelined write the insert is deferred: the ids are filled once it
- * was sent, which for an insert that travels with the COMMIT is after the commit (read them in afterCommit).
+ * `events`. Call inside the emitter's write transaction, or for events whose emitter has written already. Inside a pipelined write the
+ * insert is deferred: the ids are filled once it was sent, which for an insert that travels with the COMMIT is after the commit (read them in afterCommit).
  */
 export async function addInbox(db: Db, events: readonly Event[], at: string, nextAt: string): Promise<number[]> {
   if (!events.length) return [];

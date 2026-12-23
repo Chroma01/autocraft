@@ -41,8 +41,7 @@ const SENSITIVE_AT_ONCE = 8;
 
 /**
  * The kinds of item event a page of events applies together (reduceBatch): those a mirror page carries, the merge train's
- * and its outside readings. An
- * item with an event of another kind (a person's message, a run's end) takes a step per event (src/item/events.ts).
+ * and its outside readings. An item with an event of another kind (a person's message, a run's end) takes a step per event (src/item/events.ts).
  */
 export const FOLDS: readonly EventKind[] = ["opened", "reopened", "head-moved", "base-changed", "draft-changed", "mergeable-changed", "checks-changed",
   "files-read", "review-submitted", "comment", "merged", "closed", "links-changed", "merge-event", "outside-read"];

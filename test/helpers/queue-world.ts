@@ -75,7 +75,7 @@ export function trainMerge(): MergeAdapter & { told: Map<number, number> } {
     if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
     await apply(e);
   };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
 }
 
 /** The clock of the rebuild world's pass: a while after its PRs were approved and its car started. */
@@ -118,7 +118,7 @@ export function rebuildMerge(): MergeAdapter & { told: Map<string, number> } {
     told.set(e.kind, (told.get(e.kind) ?? 0) + 1);
     await apply(e);
   };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, failure: { rebuild }, log: (l) => { if (process.env.LOG) console.log(l); }, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.held ? { held: true } : {}) }) };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, failure: { rebuild }, log: (l) => { if (process.env.LOG) console.log(l); }, ...(apply ? { apply: counted(apply) } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.held ? { held: true } : {}) }) };
 }
 
 /** The merge job of a landSetup world, which runs: a landing asks for its lane before the push. */

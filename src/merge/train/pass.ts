@@ -38,7 +38,7 @@ import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, InFlight, NewC
 export type PassOptions = {
   /** The merge job that holds the repo's merge lane for this pass (PassCtx.lane). */
   lane?: LaneHolder;
-  /** Applies each event as it happens and is awaited before the pass goes on; the events also come back in the result. */
+  /** PassCtx.emit: takes each event as it happens, awaited before the pass goes on; the events also come back in the result. */
   emit?: (e: MergeEvent) => Promise<void>;
   /** PassCtx.applied and PassCtx.kept, of an `emit` that holds events back. */
   applied?: PassCtx["applied"];
