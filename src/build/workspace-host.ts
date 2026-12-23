@@ -8,12 +8,14 @@
 // call bound to the workspace is queued or leased and nothing runs for IDLE_RELEASE_MS. With the setting `job` no host takes a
 // new lease; leases held go on until idle, and a job's own WorkspaceServer serves nothing of a workspace a host holds.
 import { allocation } from "../agents/call.ts";
+import { apart } from "../apart.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import {
   claimHostedCalls, loadHostedCalls, loadHostWork, loadWorkspaces, loadRunningHosted, loadServeLease, releaseServeLeases, renewServeLeases, takeServeLease, type ServeLease, type WorkspaceCallRow,
 } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { assertFence } from "../db/fence.ts";
+import { metered, noteUnits } from "../db/path-meter.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 import { holderGone, holderId, mayTakeOver } from "./holder.ts";
@@ -205,8 +207,7 @@ export class WorkspaceHost {
   }
 
   #session(id: number): ToolSession {
-    if (this.#o.sessionOf) return this.#o.sessionOf(this.db, id);
-    return hostSessionOf(this.db, id);
+    return meteredSession(this.db, (this.#o.sessionOf ?? hostSessionOf)(this.db, id));
   }
 
   async #passOnce(id: number, h: Hosted, nowMs: number): Promise<void> {
@@ -271,6 +272,19 @@ export class WorkspaceHost {
   }
 }
 
+/** One round and unit of a host's database use (the `tool-host` path, src/db/path-meter.ts): a pass, a wake or a tool call run. */
+const hostRound = <T>(db: Db, fn: () => Promise<T>): Promise<T> => metered(db, "tool-host", () => { noteUnits(1); return fn(); });
+
+/** `s` with each call, and each kill of shells, a round of its own, apart from the pass that starts it: it may outlive that pass. */
+function meteredSession(db: Db, s: ToolSession): ToolSession {
+  return {
+    ...(s.settlesRows !== undefined && { settlesRows: s.settlesRows }),
+    ...(s.stopShells && { stopShells: (rows) => apart(() => hostRound(db, () => s.stopShells!(rows))) }),
+    ...(s.adoptSeedFetch && { adoptSeedFetch: () => s.adoptSeedFetch!() }),
+    call: (...a) => apart(() => hostRound(db, () => s.call(...a))),
+  };
+}
+
 /** The session a host runs a workspace's calls on: one per held workspace, through the cluster API behind the fence. */
 function hostSessionOf(db: Db, id: number): ToolSession {
   const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
@@ -289,13 +303,13 @@ export function startWorkspaceHost(db: Db, signal: AbortSignal, o: HostOptions):
     let wake: (() => void) | null = null;
     const sub = db.listen(CALL_CHANNEL, (p) => {
       if (p === null) wake?.();
-      else void host.wake(Number(p)).catch((e: unknown) => log(`workspace host: workspace ${p}: ${(e as Error).message}`));
+      else void hostRound(db, () => host.wake(Number(p))).catch((e: unknown) => log(`workspace host: workspace ${p}: ${(e as Error).message}`));
     });
     signal.addEventListener("abort", () => wake?.(), { once: true });
     void (async () => {
       while (!signal.aborted) {
         try {
-          await host.tick();
+          await hostRound(db, () => host.tick());
         } catch (e) {
           log(`workspace host: ${(e as Error).stack ?? e}`);
         }

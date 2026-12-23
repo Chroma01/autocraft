@@ -76,24 +76,29 @@ export async function loadLastCallOf(db: Db, workspaceId: number, callId: number
 /**
  * Batched insert returning ids, in row order: one statement per batch, after the insert locks of the workspaces' call streams,
  * so a workspace's calls commit in id order and the dashboard's live refresh (loadWorkspaceCalls `after`) skips none. On
- * Postgres the locks and the inserts go out in one round trip with their BEGIN and COMMIT.
+ * Postgres the locks and the inserts go out in one round trip with their BEGIN and COMMIT. `wake`: the channel notified with each
+ * workspace's id once the rows are stored, in the same write.
  */
-export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promise<number[]> {
+export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[], o: { wake?: string } = {}): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
   const parts = kx.batches(rows.map((r) => (r.state === "queued" ? { ...stored(r), args: r.args } : stored(r))));
-  const streams = [...new Set(rows.map((r) => streamDomain("workspace_calls", r.workspace_id)))];
+  const workspaces = [...new Set(rows.map((r) => r.workspace_id))];
+  const streams = workspaces.map((id) => streamDomain("workspace_calls", id));
   if (db.dialect === "postgres") {
     const k = q.k as any;
     const locks = domainLocks(streams).map((l) => k.selectNoFrom(kx.advisoryXactLock(l).as("locked")));
-    const out = await retryRows(db, () => q.batch([...locks, ...parts.map((part) => q.k.insertInto("main.workspace_calls").values(part).returning("id"))], { rows: true }));
-    return out.slice(locks.length).flatMap((r) => r.rows.map((x) => Number((x as { id: unknown }).id)));
+    const wakes = o.wake === undefined ? [] : [k.selectNoFrom(kx.pgNotifies(o.wake, workspaces.map(String)))];
+    const out = await retryRows(db, () => q.batch([...locks, ...parts.map((part) => q.k.insertInto("main.workspace_calls").values(part).returning("id")), ...wakes], { rows: true }));
+    return out.slice(locks.length, locks.length + parts.length).flatMap((r) => r.rows.map((x) => Number((x as { id: unknown }).id)));
   }
-  return await atomically(db, parts.length, async () => {
+  const added = await atomically(db, parts.length, async () => {
     const ids: number[] = [];
     for (const part of parts) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
     return ids;
   });
+  if (o.wake !== undefined) for (const id of workspaces) await db.notify(o.wake, String(id));
+  return added;
 }
 
 /** A harness call's row as startWorkspaceCall adds it: running, with no result yet. */
