@@ -1016,7 +1016,7 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
  * `stale-lock` block that names the default head its lint ran on (`defaultHead`) records that one, not the head at the run's end.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "stale-lock" || block.rule === "patch-unbuildable") && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "stale-lock" || block.rule === "patch-unbuildable") && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.rule === "patch-unbuildable" && block.base && { base: block.base }), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**

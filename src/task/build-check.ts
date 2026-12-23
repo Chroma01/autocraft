@@ -68,12 +68,16 @@ const notRun = (layer: InfraLayer, reason: string, source: SourceRefusal | null 
  * A task that ran no step because the pod refused the change or cannot apply it to its base (patchRefusedOf): the same patch on
  * the same base fails the same way on every try, so the gate ends with GateCannot rule `patch-unbuildable` for a person, naming
  * the task, the base and the pod's reason. A merge's base is the default-branch head the run fetched (defaultHead); a merge train
- * car's conflict merges the car's base, which is not the default branch's head, so it records none and the question holds until
- * the PR's head moves.
+ * car's conflict merges the car's base, which is not the default branch's head, so it records that base (`base`) instead, and the
+ * question holds while the train still refuses the head onto it. A CI fix merges the commit its CI named, so it records none and
+ * the question holds until the PR's head moves. An issue's implementation has no parents: its base is the default-branch head the session was seeded at,
+ * which may be newer than the head the task was queued at (the question's head), so that seed is the `defaultHead` it records.
  */
 const patchUnbuildable = (input: GateInput, what: string, reason: string): GateCannot => {
-  const car = input.task.trigger.batchResolve === true && input.task.trigger.base !== undefined;
-  return new GateCannot({ rule: "patch-unbuildable", detail: `${what}: the pod refused the change at ${podBaseOf(input).slice(0, 8)}; ${reason}`.slice(0, 1000), ...(!car && input.parents?.[0] && { defaultHead: input.parents[0] }) });
+  const car = input.task.trigger.batchResolve === true ? input.task.trigger.base : undefined;
+  // A CI fix merges the commit its CI named (ci-fix.ts mergedSeed), which a default-branch move does not change.
+  const defaultHead = car || input.task.kind === "ci-fix" ? undefined : input.parents?.[0] ?? (input.task.kind === "implement" ? input.base : undefined);
+  return new GateCannot({ rule: "patch-unbuildable", detail: `${what}: the pod refused the change at ${podBaseOf(input).slice(0, 8)}; ${reason}`.slice(0, 1000), ...(defaultHead && { defaultHead }), ...(car && { base: car }) });
 };
 
 /** The error a lint task that ran no step ends the gate with: a refused patch is GateCannot `patch-unbuildable`, else the lint layer's failure. */

@@ -1193,7 +1193,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && !triggerGone(f, c.task);
     }
     case "cannot":
-      if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock" || c.rule === "patch-unbuildable") && f.github.defaultHead === c.head)
+      if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock") && f.github.defaultHead === c.head)
+        || (c.rule === "patch-unbuildable" && f.github.defaultHead === (c.defaultHead ?? c.head))
         || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
         || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f));
       switch (c.rule) {
@@ -1215,9 +1216,12 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until the head or the default branch's head moves: a person updates Cargo.lock at either.
         case "stale-lock": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // Until the head moves, or, for a merge (which records the default branch's head it merged), until that head moves too: the
-        // same patch on the same base is refused the same way. A merge train car's conflict records none (its base is the car's).
-        // An issue's implementation is held above, while the default branch's head is the one it was seeded at.
-        case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // same patch on the same base is refused the same way. A merge train car's conflict records the car base (`base`) instead:
+        // it holds while the train still refuses the head onto it, so a train rebuilt on another base lets the PR in again. A CI fix
+        // records neither (the CI names its base). An issue's implementation is held above, while the default branch's head is the seed the pod built on (`defaultHead`; the
+        // head the task was queued at for a question stored before it was recorded).
+        case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead)
+          && (c.base === undefined || f.merge.refused?.conflict?.main === c.base);
         // While the train still refuses the head onto that base, until the head or the default branch's head moves.
         case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base
           && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);

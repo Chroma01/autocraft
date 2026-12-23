@@ -461,7 +461,14 @@ test("a change the pod refuses or cannot apply to its base asks a person once, n
     assert.ok(r.thrown instanceof GateCannot && r.thrown.cannot.rule === "patch-unbuildable", `${summary}: ${String(r.thrown)}`);
     const detail = (r.thrown as GateCannot).cannot.detail;
     for (const want of [BASE.slice(0, 8), String(r.id), summary]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+    assert.equal((r.thrown as GateCannot).cannot.defaultHead, undefined, "a fix's patch base is the PR's head: no default head is recorded");
   }
+  // An issue's implementation records the default-branch head it was seeded at (its base), which the question holds on.
+  const seeded = await runLintRefused(await freshLintDb(), input(taskOf("implement"), [lintFile]), "patch refused: patch has binary content");
+  assert.ok(seeded.thrown instanceof GateCannot && seeded.thrown.cannot.defaultHead === BASE, String(seeded.thrown));
+  // A CI fix merges the commit its CI named, so a default-branch move changes nothing for it: none is recorded.
+  const ciFix = await runLintRefused(await freshLintDb(), { ...input(taskOf("ci-fix"), [lintFile]), parents: ["b".repeat(40)] }, "patch refused: patch has binary content");
+  assert.ok(ciFix.thrown instanceof GateCannot && ciFix.thrown.cannot.defaultHead === undefined, String(ciFix.thrown));
 });
 
 test("a build task that ran no step because the pod refused its patch reads as lost with the patch flag; a source download cut short does not", async () => {

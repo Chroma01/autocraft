@@ -363,18 +363,29 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, facts), false, "the default branch already moved past the base the lint ran on");
   });
 
-  test("a patch-unbuildable question holds until the head moves; a merge's default head and an issue's seed also end it, a car's does not", () => {
+  test("a patch-unbuildable question holds until the head moves; a merge's default head, an issue's seed and a car's base also end it", () => {
     const q = (cause: Record<string, unknown>) => ({ id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, cause: { kind: "cannot", rule: "patch-unbuildable", detail: "d", taskId: 41, ...cause } }) as unknown as Question;
     const at = (defaultHead: string, head = pr().github.head) => pr({ row: approved(), github: { ...pr().github, defaultHead, head } });
     const head = pr().github.head;
     // A merge records the default head it merged: a new one ends the question.
     assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m1")), true);
     assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m2")), false);
-    // A car's conflict (or a fix) records none: only a new head ends it, whatever the default branch did.
+    // A CI fix records neither (its CI names the base): only a new head ends it, whatever the default branch did.
     assert.equal(causeHolds(q({ head }), at("m2")), true);
     assert.equal(causeHolds(q({ head }), at("m2", "f".repeat(40))), false);
-    // An issue's implementation: held while the default branch's head is the one it was seeded at, released when it moves.
+    // A car's conflict records the car base: it holds while the train still refuses the head onto it, whatever the default branch did.
+    const onCar = (main: string, defaultHead = "m1") => pr({
+      row: approved(), github: { ...pr().github, defaultHead },
+      merge: { ...pr().merge, refused: { reason: `does not merge onto ${main}`, canClear: true, at: "2026-11-29T09:40:00.000Z", conflict: { main, commit: null } } },
+    });
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666")), true);
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666", "m2")), true);
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("ddd4444")), false, "the train refuses the head onto another base now");
+    // An issue's implementation: held while the default branch's head is the seed the pod built on (`defaultHead`, else the
+    // head the task was queued at), released when it moves.
     const issueAt = (defaultHead: string) => issue({ github: { ...issue().github, defaultHead } });
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m1")), true, "queued at m0, seeded at m1");
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m0")), false);
     assert.equal(causeHolds(q({ head: "m1" }), issueAt("m1")), true);
     assert.equal(causeHolds(q({ head: "m1" }), issueAt("m2")), false);
   });

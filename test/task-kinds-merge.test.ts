@@ -1054,8 +1054,9 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
     const refused = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith("patch refused: patch touches a symlink or special file"), onGitHub: async () => true });
     assert.ok(refused.end === "outcome" && refused.outcome === "failed" && refused.cannot?.rule === "patch-unbuildable", JSON.stringify(refused));
     assert.ok(!JSON.stringify(refused).includes("carBase"), JSON.stringify(refused));
-    // The question records no default head: the car's base is not the default branch's head, so it holds until the PR's head moves.
+    // The question records the car's base, not a default head (the car's base is not the default branch's head).
     assert.equal(refused.cannot.defaultHead, undefined, JSON.stringify(refused));
+    assert.equal(refused.cannot.base, car, JSON.stringify(refused));
     // A download cut short is the layer's failure as before: the try is retried, and the base is not given up.
     const cut = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(sourceFailure(new TarError("source download failed: HTTP 502"))), onGitHub: async () => true });
     assert.equal(cut.end, "infra", JSON.stringify(cut));
