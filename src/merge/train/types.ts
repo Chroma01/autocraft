@@ -484,7 +484,7 @@ export type TrainDeps = {
   mainHead: (repo: string, branch: string) => Promise<string | null>;
   /** Replaces how the landing reads an approver's permission on the repo (tests); default: the GitHub App (src/remote/permission.ts). */
   permission?: PermissionFn;
-  /** Tells items of the outside readings a landing stored; default: the item core at once (src/item/events.ts emit). */
+  /** Tells items of the outside readings a landing stored; default: the item core at once (src/item/events.ts emitTogether). */
   tell?: (events: readonly ItemEvent[]) => Promise<void>;
   /** Replaces how the app's bot is read (tests). */
   bot?: BotDeps;

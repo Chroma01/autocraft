@@ -1304,7 +1304,7 @@ export type MergeFacts = {
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
   /**
    * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
-   * stored, since every landing reads it live (src/merge/train/land.ts approverBlocks).
+   * stored, since every landing reads it live (src/merge/train/land.ts landBlocks).
    */
   approverCanWrite: boolean;
   /**

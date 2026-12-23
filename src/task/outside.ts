@@ -77,7 +77,7 @@ type OutsideTask = Parameters<typeof outsideCounts>[0][number];
 
 /**
  * Why the fresh outside findings at `head` start no fix-up (OutsideWhy); undefined when one starts for them, or there are none. The
- * planner (src/item/facts.ts outsideOf) and the landing (src/merge/train/land.ts reviewBlocks) both go by it. `fixes-off`: a switch
+ * planner (src/item/facts.ts outsideOf) and the landing (src/merge/train/land.ts landBlocks) both go by it. `fixes-off`: a switch
  * pauses fix-ups (outsideFixesPaused). `cannot-push`: pushDenied. `failed`: a fix-up for outside findings alone, queued since each
  * one's newest comment was posted, ended failed or with a question; a newer finding or comment starts another, unless one is stuck at
  * this head (TaskResult.stuck). `used-up`: OUTSIDE_SESSIONS_MAX
