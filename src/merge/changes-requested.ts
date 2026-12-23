@@ -97,7 +97,7 @@ export const heldReason = (by: readonly string[]): string => `changes requested 
 const SMALL_QUERY = `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${FORMAL_REVIEWS} } } }`;
 
 /** A small live read of one PR's writer reviews; undefined when it fails. With `limits`, an error that reads as a rate limit is thrown instead. */
-async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
+export async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
   try {
     const res = await q.query(SMALL_QUERY, { ...ghRepo(repo), number });
     const pr = res?.repository?.pullRequest;
@@ -134,18 +134,6 @@ export async function readReviewIds(db: Db, repo: string, number: number): Promi
   const { Client } = await import("../mirror.ts");
   const reviews = await readReviews(reviewIdsClient ??= new Client(1000, undefined, { waits: false }), repo, number, (line) => console.warn(line));
   if (reviews) await saveGates(db, [gateRow(repo, number, reviews, new Date().toISOString())]);
-}
-
-/**
- * Just before a merge lands: a live read of the PR's writer reviews (readGate). `blocked`: why a writer's review holds the PR
- * (heldBy with `instructed`); the caller must not land it. `failures`: on a failed read, the failed reads in a row so far; the
- * caller skips the PR instead of merging blind.
- */
-export async function liveGateChecked(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, o: { instructed?: Instructions; at?: string } = {}): Promise<{ blocked: string | null } | { failures: number }> {
-  const r = await readGate(db, q, repo, number, log, o.at ?? new Date().toISOString());
-  if ("failures" in r) return r;
-  const by = heldBy(r.reviews, o.instructed ?? new Map());
-  return { blocked: by.length ? heldReason(by) : null };
 }
 
 /**

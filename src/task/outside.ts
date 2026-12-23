@@ -33,7 +33,7 @@ import { insertListedOutside, loadListedOutside, maxOutsideN, saveOutsideRead, u
 import { REVIEW_LENSES } from "../prompts/tasks.ts";
 import { findingClassOf } from "./review/blocking-ask.ts";
 import { OUTSIDE_QUERY, openFindings, type LivePr } from "./review/discussion.ts";
-import { countedParts, leftOut, outsideAccess, stillCounted, type CheckWrite } from "./review/outside-access.ts";
+import { countedParts, leftOut, outsideAccess, outsidePeople, stillCounted, type CheckWrite } from "./review/outside-access.ts";
 import { OUTSIDE_OUTCOMES, outsideTitle, severityOf, type OutsideOutcome, type OutsidePart, type InfraLayer, type OutsideRef, type SessionReport, type Task } from "./contract.ts";
 import type { InputDeps } from "./session.ts";
 
@@ -125,6 +125,16 @@ export const outsideCapped = (counts: { rounds: number }): boolean => counts.rou
  * says (src/github/unsent.ts isRateLimited), and counts no failure; with `limits`, so is one in which it held back an author's access check.
  */
 export async function readOutside(db: Db, q: Querier, item: ItemKey, head: string, at: string, limits?: (e: unknown) => boolean, check: CheckWrite = freshWrite): Promise<{ ok: true; open: OutsideRef[] } | { ok: false; failures: number; error: string; moved?: true }> {
+  const r = await fetchOutside(q, item, head, limits);
+  if (!r.ok) return { ...r, failures: r.moved ? 0 : await saveOutsideRead(db, item, head, null, at) };
+  const [open] = await outsideOpen(db, item.repo, [r.pr], await ownLoginTest(db, item.repo), check);
+  if (limits && open!.held) throw new Error(open!.held);
+  await saveOutsideRead(db, item, head, open!.open, at);
+  return { ok: true, open: open!.open };
+}
+
+/** readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. */
+export async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
   let pr: LivePr | null | undefined;
   try {
     const res = (await q.query(OUTSIDE_QUERY, { ...ghRepo(item.repo), number: item.number })) as { repository?: { pullRequest?: LivePr | null } | null } | null;
@@ -132,21 +142,28 @@ export async function readOutside(db: Db, q: Querier, item: ItemKey, head: strin
     if (!pr) throw new Error("the pull request was not returned");
   } catch (e) {
     if (limits?.(e)) throw e;
-    const error = String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200);
-    return { ok: false, failures: await saveOutsideRead(db, item, head, null, at), error };
+    return { ok: false, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200) };
   }
-  if (pr.headRefOid && pr.headRefOid !== head) return { ok: false, failures: 0, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
-  const own = await ownLoginTest(db, item.repo);
-  const held: string[] = [];
-  const access = await outsideAccess(db, item.repo, pr, own, async (...of) => {
+  if (pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
+  return { ok: true, pr };
+}
+
+/**
+ * The open outside findings of each of `prs` (fetchOutside), of one repo, with one access check per author of them all. `held`: GitHub's
+ * rate limit held back the check of one of that PR's authors, so its findings may lack theirs.
+ */
+export async function outsideOpen(db: Db, repo: string, prs: readonly LivePr[], own: (login: string | null) => boolean, check: CheckWrite = freshWrite): Promise<{ open: OutsideRef[]; held?: string }[]> {
+  if (!prs.length) return [];
+  const held = new Map<string, string>();
+  const access = await db.together(() => outsideAccess(db, repo, prs, own, async (...of) => {
     const w = await check(...of);
-    if ((w.kind === "unknown" || w.kind === "unread") && w.limited) held.push(w.why);
+    if ((w.kind === "unknown" || w.kind === "unread") && w.limited) held.set(of[1].toLowerCase(), w.why);
     return w;
+  }));
+  return prs.map((pr) => {
+    const why = outsidePeople(pr, own).map((l) => held.get(l.toLowerCase())).find((x) => x !== undefined);
+    return { open: openFindings(pr, own, access).map(refOnly), ...(why !== undefined && { held: `GitHub's rate limit held back a write access check: ${why}` }) };
   });
-  if (limits && held.length) throw new Error(`GitHub's rate limit held back a write access check: ${held[0]}`);
-  const open = openFindings(pr, own, access).map(refOnly);
-  await saveOutsideRead(db, item, head, open, at);
-  return { ok: true, open };
 }
 
 /** An outside finding without its text. */

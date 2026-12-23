@@ -1756,7 +1756,8 @@ export async function ghCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: s
 
 /**
  * The writes of cars' starts and ends as beginGroup takes them, each the row its own write takes in the group (ghCancelRuns,
- * ghEditBatchPr, pushOwnBranch, ghOpenPr, ghClosePr, ghDeleteOwnBranch). A text not known yet is left out: the final row has it.
+ * ghEditBatchPr, pushOwnBranch, ghOpenPr, ghClosePr, ghDeleteOwnBranch), and those of a landing: its check (ghCheckRun) and its
+ * push (ghFastForward, or ghMergeLanding of the commit `merge`). A text not known yet is left out: the final row has it.
  */
 export const plannedWrite = {
   cancel: async (w: Writer, g: Grant, o: { repo: string; head: string }, run: number, details: Details = {}): Promise<PlannedWrite> =>
@@ -1771,6 +1772,12 @@ export const plannedWrite = {
     ({ action: "batch-pr-close", target: refOf(o.repo, o.number), details: { ...details, text: posted(note, text), identity: await idOf(w, g, "close"), writeKey: onceKey(posted(note, text)) } }),
   deleteBranch: async (w: Writer, g: Grant, action: string, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<PlannedWrite> =>
     ({ action, target: `${o.repo}:${o.branch}`, details: { ...details, branch: o.branch, remote: o.remote, identity: await idOf(w, g) } }),
+  checkRun: (g: Guarded<"merge"> | GuardedRepo, action: string, o: CheckRunWrite, details: Details = {}): PlannedWrite =>
+    ({ action, target: refOf(o.repo, o.number), details: { ...checkRunDetails(o, details), identity: identityFor(g) } }),
+  land: async (w: Writer, g: GuardedLand, o: { repo: string; branch: string; expected: string; tip: string; merge?: string }, details: Details = {}): Promise<PlannedWrite> => {
+    const p = landPush(g, o, details);
+    return { action: p.action, target: p.target, details: { ...p.details, branch: p.to.branch, remote: p.to.remote, commit: p.to.sha, identity: await idOf(w, g), writeKey: pushKey(p.to) } };
+  },
 };
 
 /**
@@ -1834,6 +1841,11 @@ export type CheckRunWrite = {
 /** One annotation of a check run's output: a line of a file at the checked commit. */
 export type CheckAnnotation = { path: string; line: number; level: "failure" | "warning" | "notice"; message: string; title?: string };
 
+/** Whether the write updates a run (`checkRunId`) or creates one. */
+const updatesRun = (o: CheckRunWrite): boolean => !!o.checkRunId && /^\d+$/.test(o.checkRunId);
+const checkRunDetails = (o: CheckRunWrite, details: Details): Details =>
+  ({ ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(updatesRun(o) ? { checkRun: o.checkRunId } : {}) });
+
 const checkRunIdOf = (r: ExecResult): string | null => {
   try { const id = (JSON.parse(r.stdout) as { id?: unknown }).id; return typeof id === "number" || typeof id === "string" ? String(id) : null; } catch { return null; }
 };
@@ -1846,7 +1858,7 @@ export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, e
   // In progress is the one check write of a close-own grant: it takes back a success of AutoCraft's own.
   covers(g, o.repo, g.scope === "pr" ? o.number : undefined, o.status === "in_progress" ? { closeOwn: true } : {});
   if (!/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("a check run needs a full commit id");
-  const update = !!o.checkRunId && /^\d+$/.test(o.checkRunId);
+  const update = updatesRun(o);
   const body = {
     ...(update ? {} : { name: o.name, head_sha: o.head }), status: o.status, ...(o.status === "completed" ? { conclusion: o.conclusion ?? "neutral" } : {}),
     ...(o.detailsUrl ? { details_url: o.detailsUrl } : {}), external_id: refOf(o.repo, o.number),
@@ -1856,7 +1868,7 @@ export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, e
   // The grant's identity for a write that is not a person's merge or close: the app, also while other writes use the box account,
   // since a ruleset requires the check from the app.
   const identity = identityFor(g);
-  const auditDetails = { ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(update ? { checkRun: o.checkRunId } : {}) };
+  const auditDetails = checkRunDetails(o, details);
   const send = async (): Promise<ExecResult> => {
     let env: Record<string, string>;
     try { env = await appEnv(w, g); } catch (e) { return failedResult(e); }
@@ -1934,6 +1946,14 @@ async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, acti
 
 const SHA_TEXT = /^[0-9a-f]{40,64}$/;
 
+/** The push of a landing: `tip` as a fast-forward, or the merge commit `merge` of `expected` and `tip`, onto the default branch while it is at `expected`. */
+function landPush(g: GuardedLand, o: { repo: string; branch: string; expected: string; tip: string; merge?: string }, details: Details) {
+  return {
+    action: o.merge ? "main-merge" : "main-fast-forward", target: `${o.repo}:${o.branch}`, to: { remote: slugOf(o.repo), branch: o.branch, sha: o.merge ?? o.tip },
+    lease: `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, details: { ...details, expected: o.expected, ...(o.merge ? { tip: o.tip } : {}), prs: g.land.map((m) => m.number) },
+  };
+}
+
 /**
  * Moves the default branch `branch` of `repo` from `expected` to `tip` by fast-forward, from the bare cache: refused here unless
  * `expected` is an ancestor of `tip`, and refused by GitHub (the lease) when the branch is no longer at `expected`. That is a
@@ -1950,8 +1970,8 @@ export async function ghFastForward(w: Writer, g: GuardedLand, git: Pick<Git, "g
   // Exit 1: not an ancestor; anything else: git could not tell (a commit missing from the cache).
   const anc = await git.git(["merge-base", "--is-ancestor", o.expected, o.tip]);
   if (anc.code !== 0) return refused(anc.code === 1 ? `${o.tip.slice(0, 8)} does not descend from ${o.expected.slice(0, 8)}: not a fast-forward` : `the ancestry of ${o.tip.slice(0, 8)} could not be read: ${oneLine(anc.stderr) || `exit code ${anc.code}`}`);
-  return pushed(w, g, git, "main-fast-forward", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.tip },
-    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
+  const p = landPush(g, { repo: o.repo, branch: o.branch, expected: o.expected, tip: o.tip }, details);
+  return pushed(w, g, git, p.action, p.target, p.to, p.lease, p.details, { repo: o.repo, number: null });
 }
 
 /**
@@ -1971,8 +1991,8 @@ export async function ghMergeLanding(w: Writer, g: GuardedLand, git: Pick<Git, "
   if (read.code !== 0) return refused(`the parents of ${o.merge.slice(0, 8)} could not be read: ${oneLine(read.stderr) || `exit code ${read.code}`}`);
   const parents = read.stdout.trim().split(/\s+/).slice(1);
   if (parents.length !== 2 || parents[0] !== o.expected || parents[1] !== o.tip) return refused(`${o.merge.slice(0, 8)} is not a merge of ${o.expected.slice(0, 8)} and ${o.tip.slice(0, 8)}`);
-  return pushed(w, g, git, "main-merge", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.merge },
-    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, tip: o.tip, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
+  const p = landPush(g, o, details);
+  return pushed(w, g, git, p.action, p.target, p.to, p.lease, p.details, { repo: o.repo, number: null });
 }
 
 /** The HTTP status in gh's error text, or null. */

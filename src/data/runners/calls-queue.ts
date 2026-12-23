@@ -404,10 +404,20 @@ export async function withdrawUnownedItemCalls(db: Db, a: { ref: string; steps: 
  */
 export async function withdrawGoneItemCalls(db: Db, refs: readonly { repo: string; number: number }[], now: number = Date.now()): Promise<number[]> {
   if (!refs.length) return [];
-  const named = (eb: Eb) => eb.exists(schemaEb(eb).selectFrom("main.remote_call_items as ni").select(eb.lit(1).as("one")).where("ni.call_id", "=", ref<number>("remote_calls.id"))
-    .where(tupleIn(db, ["ni.repo", "ni.number"], refs.map((r) => [r.repo, r.number] as const), ["text", "bigint"])));
-  return await withdrawGone(db, now, named);
+  return await withdrawGone(db, now, naming(db, refs));
 }
+
+/** The calls withdrawGoneItemCalls withdraws for `refs` (not empty), as a statement for a write that ends the items in the same message: with no row there is nothing to withdraw. */
+export const goneItemCalls = (db: Db, refs: readonly { repo: string; number: number }[]) => queryDb(db).k.selectFrom("main.remote_calls").select("id").where((eb) => goneExpr(eb, naming(db, refs)));
+
+/** A call that names one of `refs`. */
+const naming = (db: Db, refs: readonly { repo: string; number: number }[]) => (eb: Eb) =>
+  eb.exists(schemaEb(eb).selectFrom("main.remote_call_items as ni").select(eb.lit(1).as("one")).where("ni.call_id", "=", ref<number>("remote_calls.id"))
+    .where(tupleIn(db, ["ni.repo", "ni.number"], refs.map((r) => [r.repo, r.number] as const), ["text", "bigint"])));
+
+/** A queued call whose items all merged or closed (itemsGoneExpr), within `more`. */
+const goneExpr = (eb: Eb, more: (eb: Eb) => Expression<SqlBool> | null): Expression<SqlBool> => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
+  itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]);
 
 /** Withdraws every queued call whose items all merged or closed (itemsGoneExpr), however they got there: the maintenance sweep's backstop for sync. Returns the ids withdrawn. */
 export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promise<number[]> {
@@ -415,8 +425,7 @@ export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promi
 }
 
 const withdrawGone = async (db: Db, now: number, more: (eb: Eb) => Expression<SqlBool> | null): Promise<number[]> =>
-  await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
-    itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]), { declare: true });
+  await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => goneExpr(eb, more), { declare: true });
 
 /** Sets the claim level of the queued calls of each item (the highest level named when a call has several items). */
 export async function setCallLevels(db: Db, rows: { ref: string; level: number }[]): Promise<number> {

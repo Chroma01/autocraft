@@ -149,24 +149,30 @@ export async function loadOutsideReads(db: Db, keys: readonly ItemKey[]): Promis
  * `open` from a read that worked replaces the reading, whatever head it was at, and ends the failures, unless the stored reading was
  * taken later (`at`): two reads can end in the other order than they were taken. A failed read (null) leaves
  * the reading as it is, at any head, and counts the failures in a row at `head`. Returns the failures in a row at `head` now.
- * 2 statements.
+ * 1 statement.
  */
 export async function saveOutsideRead(db: Db, item: ItemKey, head: string, open: readonly OutsideRef[] | null, at: string): Promise<number> {
-  const q = queryDb(db);
-  const key = { repo: item.repo, number: item.number };
-  if (open) {
-    const kept = open.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, access: f.access, url: f.url, ...(f.posted && { posted: f.posted }), ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) }));
-    const row = { head, read_at: at, open: JSON.stringify(kept), failed_head: null, failures: 0, failed_at: null };
-    await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.insertInto("main.outside_reads").values({ ...key, ...row })
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failed_head", "failures", "failed_at"]))
-        .where((eb) => { const was = eb.ref("outside_reads.read_at" as never); return eb.or([eb(was, "is", null as never), eb(was, "<=", at as never)]); })))));
-    return 0;
-  }
-  return await retryRows(db, () => atomically(db, 2, async () => {
-    const was = await q.get(q.k.selectFrom("main.outside_reads").select(["failed_head", "failures"]).where("repo", "=", item.repo).where("number", "=", item.number));
-    const failures = (was?.failed_head === head ? Number(was.failures) : 0) + 1;
-    await q.run(q.k.insertInto("main.outside_reads").values({ ...key, head, read_at: null, open: null, failed_head: head, failures, failed_at: at })
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["failed_head", "failures", "failed_at"]))));
-    return failures;
-  }));
+  const [r] = await retryRows(db, () => queryDb(db).batch([open ? outsideReadRows(db, [{ item, head, open, at }]) : outsideFailureRows(db, [{ item, head, at }])], { rows: true }));
+  return open ? 0 : Number(r!.rows[0]!.failures);
 }
+
+/** The findings of a reading as `outside_reads.open` holds them. */
+export const openText = (open: readonly OutsideRef[]): string =>
+  JSON.stringify(open.map((f) => ({ id: f.id, at: f.at, kind: f.kind, login: f.login, access: f.access, url: f.url, ...(f.posted && { posted: f.posted }), ...(f.file && { file: f.file }), ...(f.line && { line: f.line }) })));
+
+/** saveOutsideRead's statement for readings of distinct PRs that worked. */
+export const outsideReadRows = (db: Db, reads: readonly { item: ItemKey; head: string; open: readonly OutsideRef[]; at: string }[]) => queryDb(db).k.insertInto("main.outside_reads").values(reads.map((r) => ({
+  repo: r.item.repo, number: r.item.number, head: r.head, read_at: r.at,
+  open: openText(r.open),
+  failed_head: null, failures: 0, failed_at: null,
+}))).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "read_at", "open", "failed_head", "failures", "failed_at"]))
+  .where((eb) => { const was = eb.ref("outside_reads.read_at" as never); return eb.or([eb(was, "is", null as never), eb(was, "<=", eb.ref("excluded.read_at" as never) as never)]); }));
+
+/** saveOutsideRead's statement for failed reads of distinct PRs, returning each PR's failures in a row at its head. */
+export const outsideFailureRows = (db: Db, reads: readonly { item: ItemKey; head: string; at: string }[]) => queryDb(db).k.insertInto("main.outside_reads")
+  .values(reads.map((r) => ({ repo: r.item.repo, number: r.item.number, head: r.head, read_at: null, open: null, failed_head: r.head, failures: 1, failed_at: r.at })))
+  .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => {
+    const was = (c: string) => eb.ref(`outside_reads.${c}` as never) as never;
+    return { ...kx.excluded(["failed_head", "failed_at"])(eb), failures: eb.case().when(was("failed_head"), "=", eb.ref("excluded.failed_head" as never)).then(eb(was("failures"), "+", 1 as never)).else(1).end() } as never;
+  }))
+  .returning(["number", "failures"]);

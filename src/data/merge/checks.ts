@@ -5,6 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
 import type { ItemKey } from "../../item/contract.ts";
+import type { LaneHolder } from "./lanes.ts";
 
 export type MergeCheckStatus = "in_progress" | "success" | "neutral";
 export type MergeCheckRow = { repo: string; number: number; head: string; checkId: string | null; status: MergeCheckStatus; text: string; final: boolean; updatedAt: string };
@@ -41,16 +42,47 @@ export async function saveMergeCheck(db: Db, row: MergeCheckRow): Promise<void> 
   const q = queryDb(db);
   // Row writes: the check's row and the mark's. In a pipelined write both are deferred (an upsert and a delete have no outcome to predict).
   await retryRows(db, () => db.write(async () => {
-    const values = { repo: row.repo, number: row.number, head: row.head, check_id: row.checkId, status: row.status, text: row.text, final: row.final ? 1 : 0, updated_at: row.updatedAt };
-    const upsert = q.k.insertInto("merge_checks").values(values).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet({
-      head: values.head, check_id: values.check_id, status: values.status, text: values.text, final: values.final, updated_at: values.updated_at,
-    }));
-    const clear = q.k.deleteFrom("lane_state").where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).where("repo", "=", DENIED.repo);
-    for (const w of [upsert, clear]) {
+    for (const w of mergeCheckRows(db, row)) {
       if (q.defers()) await q.defer(w);
       else await q.run(w);
     }
   }, { rows: true }));
+}
+
+const valuesOf = (row: MergeCheckRow) => ({ repo: row.repo, number: row.number, head: row.head, check_id: row.checkId, status: row.status, text: row.text, final: row.final ? 1 : 0, updated_at: row.updatedAt });
+const CHECK_SET = ["head", "check_id", "status", "text", "final", "updated_at"] as const;
+
+/** saveMergeCheck's statements. */
+export const mergeCheckRows = (db: Db, row: MergeCheckRow) => [
+  queryDb(db).k.insertInto("merge_checks").values(valuesOf(row)).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(CHECK_SET))),
+  queryDb(db).k.deleteFrom("lane_state").where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).where("repo", "=", DENIED.repo),
+];
+
+/**
+ * The statement that stores a success before it is posted, so a stop between the post and the push leaves a row that has it put back in
+ * progress (openSuccessMergeChecks). `lane`: only while its holder has the lane with the lease the same write just gave it (keepLaneRow).
+ */
+export function mergeCheckIntent(db: Db, row: MergeCheckRow, lane?: { holder: LaneHolder; until: string }) {
+  const k = queryDb(db).k;
+  const upsert = lane
+    ? k.insertInto("merge_checks").columns(["repo", "number", ...CHECK_SET]).expression((eb) => {
+      const v = valuesOf(row);
+      return eb.selectFrom("merge_lanes as ml").select([eb.val(v.repo).as("repo"), eb.cast<number>(eb.val(v.number), "bigint").as("number"), eb.val(v.head).as("head"), eb.val(v.check_id).as("check_id"), eb.val(v.status).as("status"),
+        eb.val(v.text).as("text"), eb.cast<number>(eb.val(v.final), "integer").as("final"), eb.val(v.updated_at).as("updated_at")])
+        .where("ml.repo", "=", row.repo).where("ml.lease_until", "=", lane.until).where("ml.holder_job", "=", lane.holder.job)
+        .where((e) => (lane.holder.epoch === null ? e("ml.holder_epoch", "is", null) : e("ml.holder_epoch", "=", lane.holder.epoch)));
+    })
+    : k.insertInto("merge_checks").values(valuesOf(row));
+  return upsert.onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(CHECK_SET)));
+}
+
+/** The statement that takes mergeCheckIntent's `intent` back when the success was not posted: the row as it was (`prev`), or none. Only while the row is still that intent. */
+export function mergeCheckNotPosted(db: Db, intent: MergeCheckRow, prev: MergeCheckRow | null) {
+  const k = queryDb(db).k;
+  const mine = (eb: any) => eb.and([eb("repo", "=", intent.repo), eb("number", "=", intent.number), eb("head", "=", intent.head), eb("status", "=", intent.status), eb("check_id", "is", null), eb("updated_at", "=", intent.updatedAt)]);
+  if (!prev) return k.deleteFrom("merge_checks").where(mine);
+  const { repo: _r, number: _n, ...was } = valuesOf(prev);
+  return k.updateTable("merge_checks").set(was).where(mine);
 }
 
 /** Records what AutoCraft decided about a posted check without writing to GitHub: whether it is final, and when it was last looked at. */
@@ -61,9 +93,11 @@ export async function touchMergeCheck(db: Db, repo: string, number: number, o: {
 
 /** Marks, once, when GitHub first refused a write of the check for the app's missing Checks permission (`at`). */
 export async function saveMergeCheckDenied(db: Db, at: string): Promise<void> {
-  const q = queryDb(db);
-  await q.run(q.k.insertInto("lane_state").values({ ...DENIED, value: at, job_id: null, at }).onConflict((oc) => oc.columns(["kind", "step", "repo"]).doNothing()));
+  await queryDb(db).run(mergeCheckDeniedRow(db, at));
 }
+
+/** saveMergeCheckDenied's statement. */
+export const mergeCheckDeniedRow = (db: Db, at: string) => queryDb(db).k.insertInto("lane_state").values({ ...DENIED, value: at, job_id: null, at }).onConflict((oc) => oc.columns(["kind", "step", "repo"]).doNothing());
 
 /** Since when GitHub refuses the check's writes for the app's missing Checks permission; null when the last write went through. 1 statement. */
 export async function mergeCheckDeniedSince(db: Db): Promise<string | null> {

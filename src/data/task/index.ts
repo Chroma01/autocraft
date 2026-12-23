@@ -207,6 +207,14 @@ export async function tasksOfMany(db: Db, items: readonly ItemKey[], o: { limit:
   return out;
 }
 
+/** Every task of each item, oldest first, by `<repo>#<n>` (tasksOf over a set); an item with none is absent. 1 statement per chunk of 10,000 items. */
+export async function allTasksOf(db: Db, items: readonly ItemKey[]): Promise<Map<string, Task[]>> {
+  const out = new Map<string, Task[]>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) tasksFrom(await q.all(tasksAllQuery(db, part), { label: "task.allTasksOf" }), out);
+  return out;
+}
+
 /** Every task of `pairs`, oldest first (tasksOf's statement over a set, without a limit). */
 export const tasksAllQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).orderBy("id");
