@@ -152,8 +152,8 @@ export type ReviewText = {
   threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[]; hidden?: number }[];
 };
 
-/** Who counts in a reading of the reviews: a login's checked write access to the repo (src/remote/permission.ts freshWrite), and AutoCraft's own logins. */
-export type ReviewAccess = { access: (login: string) => Promise<WriteCheck>; own: (login: string) => boolean };
+/** Who counts in a reading of the reviews: logins' checked write access to the repo, by lower-cased login (src/remote/permission.ts freshWrites), and AutoCraft's own logins. */
+export type ReviewAccess = { access: (logins: readonly string[]) => Promise<Map<string, WriteCheck>>; own: (login: string) => boolean };
 
 /** The fields of a page of a thread's comments. */
 export const THREAD_COMMENTS = "pageInfo { hasNextPage endCursor } nodes { author { login __typename } body pullRequestReview { id } }";
@@ -211,28 +211,33 @@ export async function readReviewTexts(q: Querier, repo: string, number: number, 
     const comments = await allNodes(t.comments, async (after) => ((await q.query(THREAD_COMMENTS_QUERY, { id: t.id, after })) as { node?: { comments?: Page<ThreadComment> } | null } | null)?.node?.comments);
     threads.push({ t, comments });
   }
-  const checks = new Map<string, Promise<WriteCheck>>();
-  const canWrite = async (login: string, reviewer = false): Promise<boolean> => {
-    const key = lower(login);
-    const w = await (checks.get(key) ?? checks.set(key, who.access(login)).get(key)!);
+  // Everyone whose access may decide below, asked for together.
+  const people = new Set((res?.nodes ?? []).flatMap((n) => (n?.author?.login ? [lower(n.author.login)] : [])));
+  for (const { t: th, comments } of threads) {
+    if (th.isResolved && th.resolvedBy?.login && !who.own(th.resolvedBy.login)) people.add(lower(th.resolvedBy.login));
+    for (const c of comments) if (c.author?.login && c.author.__typename !== "Bot") people.add(lower(c.author.login));
+  }
+  const checks = people.size ? await who.access([...people]) : new Map<string, WriteCheck>();
+  const canWrite = (login: string, reviewer = false): boolean => {
+    const w = checks.get(lower(login))!;
     if (w.kind === "unknown" || (w.kind === "unread" && (reviewer || !w.stranger))) throw new Error(`the write access of ${login} could not be checked: ${w.why}`);
     return w.kind === "yes";
   };
-  const resolved = async (t: ThreadJson): Promise<boolean> => {
+  const resolved = (t: ThreadJson): boolean => {
     const by = t.isResolved ? t.resolvedBy?.login : undefined;
-    return !!by && (who.own(by) || (await canWrite(by)));
+    return !!by && (who.own(by) || canWrite(by));
   };
   const out: ReviewText[] = [];
   for (const n of res?.nodes ?? []) {
-    if (!n?.id || !n.author?.login || !n.state || !(await canWrite(n.author.login, true))) continue;
+    if (!n?.id || !n.author?.login || !n.state || !canWrite(n.author.login, true)) continue;
     const login = lower(n.author.login);
     const standing: ReviewText["threads"] = [];
     for (const { t: th, comments } of threads) {
-      if (!comments.some((c) => c.pullRequestReview?.id === n.id || (c.author?.login && lower(c.author.login) === login)) || (await resolved(th))) continue;
+      if (!comments.some((c) => c.pullRequestReview?.id === n.id || (c.author?.login && lower(c.author.login) === login)) || resolved(th)) continue;
       const said: { author: string; body: string }[] = [];
       for (const c of comments) {
         // GitHub gives an app's login without its `[bot]`, which a person may have as their name.
-        if (c.author?.login && c.author.__typename !== "Bot" && (await canWrite(c.author.login))) said.push({ author: c.author.login, body: c.body ?? "" });
+        if (c.author?.login && c.author.__typename !== "Bot" && canWrite(c.author.login)) said.push({ author: c.author.login, body: c.body ?? "" });
       }
       // The reviewer's first comment says what they ask for, so it stays whatever came after it.
       const first = said.findIndex((c) => lower(c.author) === login);

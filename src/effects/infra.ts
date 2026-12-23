@@ -121,8 +121,8 @@ async function workspaceExecs(db: Db): Promise<boolean> {
  */
 const probes = new Map<InfraLayer, LayerProbe>([
   ["database", async (db) => {
-    const { freshConfig, SETTINGS } = await import("../data/control/index.ts");
-    await freshConfig(db, [SETTINGS.coreV2.name]);
+    const { settingFresh, SETTINGS } = await import("../data/control/index.ts");
+    await settingFresh(db, SETTINGS.coreV2.name);
     return true;
   }],
   ["cluster", async (db) => {

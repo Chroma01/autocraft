@@ -2,9 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { queryDb } from "../../src/db/query-db.ts";
 import {
-  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markResumed, noteJobItem, openJobPulse, OTHER_SITE, parseDbSites, pulseJob, recordResult, TOP_SITES,
+  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markResumed, noteJobItem, openJobPulse, OTHER_SITE, parseDbSites, pulseTimes, recordResult, TOP_SITES,
 } from "../../src/data/jobs/index.ts";
 import { both, seedJobs } from "./jobs-fixture.ts";
+
+const EVERY_MS = pulseTimes.everyMs;
 
 both("markResumed requeues running jobs that may resume and reports only those", async (db) => {
   const [ok, cancelled, cli, deadline, tooMany, crashMax] = await seedJobs(db, [
@@ -100,19 +102,18 @@ test("a job pulse merges writes and answers cancel and deadline questions withou
   const { withDb } = await import("./jobs-fixture.ts");
   await withDb("sqlite", async (db) => {
     const [id] = await seedJobs(db, [{ state: "running", items: 4 }]);
-    const pulse = await openJobPulse(db, { id: id!, items: 4, resumes: 1 }, { minMs: 60_000 });
+    const pulse = openJobPulse(db, { id: id!, items: 4, resumes: 1 });
     assert.equal(await pulse.cancelled(), false);
     const { stats } = await db.meter(async () => {
       for (let i = 0; i < 20; i++) { await pulse.cancelled(); await pulse.timeUp(1e12); pulse.handled(i); pulse.progress(`p${i}`); }
     });
-    assert.equal(stats.statements, 0, "inside minMs nothing is written or read");
+    assert.equal(stats.statements, 0, "between two pulses nothing is written or read");
     const q = queryDb(db);
     await q.run(q.k.updateTable("jobs").set({ cancel_requested_at: "2026-01-01T00:00:00.000Z" }).where("id", "=", id!));
     assert.equal(await pulse.cancelled(), false, "the flag is the cached one");
     await recordResult(db, id!, { patch: await pulse.end() });
     const r = (await loadJobs(db, [id!])).get(id!)!;
     assert.deepEqual([r.items, r.progress], [4 + 19, "p19"], "a resumed job's count adds to its earlier runs");
-    assert.equal((await pulseJob(db, id!, {})).cancel_requested_at !== null, true);
   });
 });
 
@@ -120,7 +121,9 @@ test("counts and items noted last are stored a little later without another note
   const { withDb } = await import("./jobs-fixture.ts");
   await withDb("sqlite", async (db) => {
     const [id] = await seedJobs(db, [{ state: "running" }]);
-    const pulse = await openJobPulse(db, { id: id!, items: 0, resumes: 0 }, { minMs: 50 });
+    pulseTimes.everyMs = 50;
+    const pulse = openJobPulse(db, { id: id!, items: 0, resumes: 0 });
+    pulseTimes.everyMs = EVERY_MS;
     await pulse.cancelled();
     await db.write(async () => {
       pulse.handled(5);

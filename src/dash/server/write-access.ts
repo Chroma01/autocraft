@@ -20,7 +20,7 @@ import { accessToken, PERM_READ_TTL, type Session } from "./sessions.ts";
  * What GitHub says of the token's write access to the tracked repos: `write` on at least one (with the permissions read), `none` on
  * every one, `unknown` when it grants none of those it answered for but some went unread, `failed` when it did not answer at all.
  */
-type Grant = { kind: "write" | "none" | "unknown"; perms: Map<string, Permission> } | { kind: "failed" | "unauthorized" };
+type Grant = { kind: "write" | "none" | "unknown"; perms: Map<string, Permission>; /** When the listing was asked for. */ at: string } | { kind: "failed" | "unauthorized" };
 
 /**
  * `app`: the token is a GitHub App user token, which sees private repos, so a private repo its listing leaves out is read on its
@@ -28,7 +28,8 @@ type Grant = { kind: "write" | "none" | "unknown"; perms: Map<string, Permission
  */
 async function readGrant(db: Db, provider: Provider, token: string, who: string, app: boolean): Promise<Grant> {
   const tracked = [...(await loadTrackedRepos(db)).keys()];
-  if (!tracked.length) return { kind: "none", perms: new Map() };
+  const at = new Date().toISOString();
+  if (!tracked.length) return { kind: "none", perms: new Map(), at };
   let perms: Map<string, Permission> | "unauthorized";
   try {
     const repos = await loadRepos(db, { names: tracked });
@@ -39,13 +40,12 @@ async function readGrant(db: Db, provider: Provider, token: string, who: string,
     return { kind: "failed" };
   }
   if (perms === "unauthorized") return { kind: "unauthorized" };
-  if ([...perms.values()].some((p) => levelOfGithub(p) === "write")) return { kind: "write", perms };
-  return { kind: tracked.some((r) => knownOwner(r) && !perms.has(r)) ? "unknown" : "none", perms };
+  if ([...perms.values()].some((p) => levelOfGithub(p) === "write")) return { kind: "write", perms, at };
+  return { kind: tracked.some((r) => knownOwner(r) && !perms.has(r)) ? "unknown" : "none", perms, at };
 }
 
 /** Caches the permissions read for the login (as repo_permissions, like every permission check) and answers the repos it may write. */
-async function saveWrites(db: Db, login: string, perms: Map<string, Permission>): Promise<string[]> {
-  const checkedAt = new Date().toISOString();
+async function saveWrites(db: Db, login: string, { perms, at: checkedAt }: { perms: Map<string, Permission>; at: string }): Promise<string[]> {
   await access.savePermissions(db, [...perms].map(([repo, permission]) => ({ login, repo, permission, checkedAt })));
   return [...perms].filter(([, p]) => levelOfGithub(p) === "write").map(([r]) => r).sort();
 }
@@ -69,7 +69,7 @@ export async function signInAccess(db: Db, provider: Provider, token: string, wh
   const grant = await readGrant(db, provider, token, who.login, await app());
   if (row) {
     if (grant.kind === "write") {
-      await saveWrites(db, row.login, grant.perms);
+      await saveWrites(db, row.login, grant);
       await access.confirmLoginByWrite(db, row.login);
       return { ok: true, row };
     }
@@ -85,7 +85,7 @@ export async function signInAccess(db: Db, provider: Provider, token: string, wh
   if (added === "blocked" || added === "renamed") return { ok: false, why: added };
   const now = await getAccess(db, who.login);
   if (!now) return { ok: false, why: "not-listed" };
-  await saveWrites(db, now.login, grant.perms);
+  await saveWrites(db, now.login, grant);
   return { ok: true, row: now };
 }
 
@@ -142,7 +142,7 @@ async function recheck(db: Db, box: TokenBox, provider: Provider, s: Session, mi
     grant = await readGrant(db, provider, token, s.login, app);
   }
   if (grant.kind === "write") {
-    await saveWrites(db, s.login, grant.perms);
+    await saveWrites(db, s.login, grant);
     await access.confirmLoginByWrite(db, s.login);
     return "holds";
   }

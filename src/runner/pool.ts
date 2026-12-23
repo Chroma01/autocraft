@@ -75,8 +75,8 @@ export const WORKER_STOP_MS = 2 * HOST_CLOSE_MS + 2_000;
 /** Worker crashes a job may be in before it runs in a process of its own. */
 export const QUARANTINE_CRASHES = 2;
 
-/** How a pooled job ended, in endJob's terms. `graceful`: its worker went away under it, so it resumes as after a stop. */
-export type PoolEnd = { code: number | null; signal: NodeJS.Signals | null; spawnError: string | null; graceful: boolean };
+/** How a pooled job ended, in endJob's terms. `graceful`: its worker went away under it, so it resumes as after a stop. `recorded`: the job's own last write ended it, and endJob has nothing to record. */
+export type PoolEnd = { code: number | null; signal: NodeJS.Signals | null; spawnError: string | null; graceful: boolean; recorded?: boolean };
 
 /** What the runner's capacity reading takes from the pool (src/runner/capacity.ts). */
 export type PoolReading = { workers: number; jobs: number; rssMb: number; lagMs: number; room: number };
@@ -369,7 +369,7 @@ export class WorkerPool {
       w.jobs.delete(m.id);
       this.#crashes.delete(m.id);
       // A sibling stopped by its worker's restart resumes as after a stop.
-      e.onEnd({ code: m.code, signal: null, spawnError: null, graceful: w.killAt !== null && !e.killed });
+      e.onEnd({ code: m.code, signal: null, spawnError: null, graceful: w.killAt !== null && !e.killed, ...(m.recorded && { recorded: true }) });
       if (w.killAt !== null && !w.jobs.size) this.#stopIdle(w, Date.now());
     } else if (m.op === "stuck") {
       if (!w.retiring) this.#o.log(`runner: worker ${w.n} (pid ${w.child.pid}) takes no new jobs: the work of ended job ${m.id} still runs; it is replaced once its jobs ended`);

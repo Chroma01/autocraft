@@ -1203,7 +1203,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         // In a pipelined transaction the batch goes by itself, after what the pipe holds (drainPipe): as one gathered part its
         // several results would be read as one statement's.
         const exec = pipes.has(tx) ? rawRuns.get(conn) ?? conn.executeQuery.bind(conn) : conn.executeQuery.bind(conn);
-        const unbound = boundAnswer(text, answerFor(parts.length, tx));
+        const unbound = boundAnswer(text, tx.answerMs ?? answerFor(parts.length, tx));
         try {
           return (await exec(raw(text))).rows as unknown as Pg.QueryResult[];
         } catch (e) {
