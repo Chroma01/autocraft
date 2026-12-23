@@ -351,6 +351,16 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, at("m1", "f".repeat(40))), false, "a new head ends it");
   });
 
+  test("a build-scope question ends when the repository's automatic work is back on", () => {
+    const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
+    const cannot = { rule: "build-scope" as const, detail: "no build environment may take build task 5" };
+    const it = applyIntent(approved(), ended, { facts: pr({ row: approved() }), task: task("ci-fix", { state: "running", headAtStart: pr().github.head }), end: { end: "outcome", outcome: "failed", why: cannot.detail, cannot }, startAccepted: true });
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...it.asks[0] } as unknown as Question;
+    assert.equal(causeHolds(q, pr({ row: row({ goal: "merge", started: null, approved: null }) })), true, "it holds while automatic work is off and nobody started the item");
+    assert.equal(causeHolds(q, pr({ row: row({ goal: "merge", started: null, approved: null }), repoOn: true })), false);
+    assert.equal(causeHolds(q, pr({ row: approved() })), false, "a person starting the item ends it, also when that came before the question was asked");
+  });
+
   test("a stale-lock question records the default head its lint ran on, not the one at the run's end", () => {
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
     const cannot = { rule: "stale-lock" as const, detail: "Cargo.lock at aaaaaaaa is missing or does not match its manifests under --locked", defaultHead: "m0" };
@@ -1489,6 +1499,9 @@ describe("next() on a pull request", () => {
     await readAt(app11, SQ, false, 0, { number: 7, commit: MERGE });
     const squashed = await decideAt(app11);
     assert.ok(squashed.type === "start-task" && squashed.task.trigger.preset === "autorepin" && squashed.task.trigger.upstream?.repo === "lib" && squashed.task.trigger.upstream.number === 7, JSON.stringify(squashed));
+    const refused = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
+    await moveTask(db, refused.id, ["queued"], { state: "done", outcome: "failed", result: { summary: "no build", cannot: { rule: "build-scope", detail: "no build" } }, at: NOW });
+    assert.equal((await decideAt(app11)).type, "start-task", "a repin whose build no environment might take did not run: it starts again");
     const sqRepin = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
     await moveTask(db, sqRepin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
     const sqAsked = await decideAt(app11);

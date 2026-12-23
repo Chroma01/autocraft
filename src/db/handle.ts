@@ -570,18 +570,23 @@ export class Handle implements QueryDb {
     const c = q.compile();
     this.#refuseInRead(!WRITE_NODE.test(c.query.kind));
     const shared = this.#sharedReads();
-    if (!shared || this.#current()) return [...(await this.#query(q, c, this.k, o))] as O[];
-    if (c.query.kind !== "SelectQueryNode") return [...(await this.#forgetting(() => this.#query(q, c, this.k, o)))] as O[];
-    const key = readKey(c);
-    let read = shared.get(key);
-    // A request that reads this many different statements reads the rest uncached.
-    if (!read && shared.size >= SHARED_READS_MAX) return [...(await this.#query(q, c, this.k, o))] as O[];
-    if (!read) {
-      read = this.#query(q, c, this.#engine.kysely, o);
-      shared.set(key, read);
-      void read.catch(() => shared.get(key) === read && shared.delete(key));
-    }
-    return copies(await read) as O[];
+    const go = async (): Promise<O[]> => {
+      if (!shared || this.#current()) return [...(await this.#query(q, c, this.k, o))] as O[];
+      if (c.query.kind !== "SelectQueryNode") return [...(await this.#forgetting(() => this.#query(q, c, this.k, o)))] as O[];
+      const key = readKey(c);
+      let read = shared.get(key);
+      // A request that reads this many different statements reads the rest uncached.
+      if (!read && shared.size >= SHARED_READS_MAX) return [...(await this.#query(q, c, this.k, o))] as O[];
+      if (!read) {
+        read = this.#query(q, c, this.#engine.kysely, o);
+        shared.set(key, read);
+        void read.catch(() => shared.get(key) === read && shared.delete(key));
+      }
+      return copies(await read) as O[];
+    };
+    // A write that returns rows (UPDATE ... RETURNING) comes through here: it tells the control hook like `run` does, so a held reading of
+    // the settings or tracked repos is dropped before and after it, not only when its NOTIFY arrives.
+    return c.query.kind === "SelectQueryNode" ? await go() : await this.#controlWrite([c.sql], go);
   }
 
   /**
