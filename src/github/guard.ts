@@ -66,7 +66,8 @@ export type GuardedRepo = { readonly [guarded]: true; readonly scope: "repo"; re
 export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly ghName: string; readonly as: "app" };
 /** What an item or repo write accepts. A PR grant is left out, so a merge or CI grant must not type-check there. */
 export type Grant = GuardedItem | GuardedRepo;
-export type Refused = { refused: string; code?: string };
+/** `mergedHead`: a live read found the PR merged on GitHub, at this head. */
+export type Refused = { refused: string; code?: string; mergedHead?: string };
 export type Ref = { repo: string; number: number };
 
 export type LiveRead = { state: "OPEN" | "MERGED" | "CLOSED"; head: string; draft: boolean; mergeable: string };
@@ -158,7 +159,7 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
     return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };
-  if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})` };
+  if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})`, ...(read.state === "MERGED" ? { mergedHead: read.head } : {}) };
   return read.head === head ? null : { refused: `${name}: ${what} moved from ${short(head)} to ${short(read.head)}` };
 }
 
