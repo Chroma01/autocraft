@@ -14,7 +14,7 @@ import { hasConnectionLost, isDataError } from "../../db/errors.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { confirmHeld, heldMarksQuery, type HeldMarks } from "../control/held.ts";
-import { addJobItems, isUnsure, maybeStored, notStored } from "./items.ts";
+import { addJobItems, isStored, maybeStored } from "./items.ts";
 import { JOB_HOLD_MS, type JobHold, type Unrenewed } from "./leases.ts";
 import type { JobFlags, JobPatch, NewJobItem } from "./types.ts";
 
@@ -72,9 +72,9 @@ async function send(db: Db, entries: readonly Entry[]): Promise<{ answers: Answe
   const k = q.k as any;
   const values = kx.valuesTable(db, entries.map((e, idx) => ({
     idx, id: e.id, holder: e.lease?.holder ?? null, epoch: e.lease?.epoch ?? null, renew: e.renew ? 1 : 0, writes: writes(e) ? 1 : 0,
-    noted: e.patch.progress !== undefined ? 1 : 0, progress: e.patch.progress ?? null, items: e.patch.items ?? null, acted: e.patch.acted ?? null,
-  })), { idx: "bigint", id: "bigint", holder: "text", epoch: "bigint", renew: "bigint", writes: "bigint", noted: "bigint", progress: "text", items: "bigint", acted: "bigint" }, "v");
-  const cols = ["v.idx", "v.id", "v.holder", "v.epoch", "v.renew", "v.writes", "v.noted", "v.progress", "v.items", "v.acted"];
+    carries: e.rows.length ? 1 : 0, noted: e.patch.progress !== undefined ? 1 : 0, progress: e.patch.progress ?? null, items: e.patch.items ?? null, acted: e.patch.acted ?? null,
+  })), { idx: "bigint", id: "bigint", holder: "text", epoch: "bigint", renew: "bigint", writes: "bigint", carries: "bigint", noted: "bigint", progress: "text", items: "bigint", acted: "bigint" }, "v");
+  const cols = ["v.idx", "v.id", "v.holder", "v.epoch", "v.renew", "v.writes", "v.carries", "v.noted", "v.progress", "v.items", "v.acted"];
   const mine = (eb: kx.AnyEb) => eb.and([eb("j.state", "=", "running"), eb("v.writes", "=", 1), eb.or([eb("v.holder", "is", null), eb.and([eb("j.held_by", "=", eb.ref("v.holder")), eb("j.hold_epoch", "=", eb.ref("v.epoch"))])])]);
   const set = (eb: kx.AnyEb) => ({
     progress: eb.case().when("v.noted", "=", 1).then(eb.ref("v.progress")).else(eb.ref("j.progress")).end(),
@@ -93,20 +93,23 @@ async function send(db: Db, entries: readonly Entry[]): Promise<{ answers: Answe
       return { answers: entries.map((e) => answer(rows.get(e.id), wrote(e))), marks: null };
     });
   }
-  const items = entries.flatMap((e, idx) => e.rows.map((r) => ({ idx, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at, unsure: isUnsure(r) ? 1 : 0 }))).map((r, n) => ({ n, ...r }));
+  const items = entries.flatMap((e, idx) => e.rows.map((r) => ({ idx, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at }))).map((r, n) => ({ n, ...r }));
   const writing = entries.some(writes);
   let head = k.with("v", (c: any) => c.selectFrom(values).select(cols));
   if (writing) {
     head = head
-      // The rows this pulse may write, locked: what another transaction holds is passed over.
-      .with("mine", (c: any) => c.selectFrom("jobs as j").innerJoin("v", "v.id", "j.id").where(mine).select(["v.idx", "j.id"]).forNoKeyUpdate("j").skipLocked())
+      // The rows this pulse may write, locked: what another transaction holds is passed over. So is a job with item rows whose row
+      // changed since this statement's snapshot: a pulse given up on may have just stored those items, which the snapshot does not show.
+      .with("mine", (c: any) => c.selectFrom("jobs as j").innerJoin("v", "v.id", "j.id").where(mine)
+        .where((eb: kx.AnyEb) => eb.or([eb("v.carries", "=", 0), eb("j.xmin", "=", eb.selectFrom("jobs as seen").select("seen.xmin").whereRef("seen.id", "=", "j.id"))])).select(["v.idx", "j.id"]).forNoKeyUpdate("j").skipLocked())
       .with("wrote", (c: any) => c.updateTable("jobs as j").from("mine as m").innerJoin("v", "v.idx", "m.idx").whereRef("j.id", "=", "m.id").set(set)
         .returning(["m.idx as widx", ...ROW.map((n) => `j.${n} as w_${n}`)]));
   }
   if (items.length) {
-    const list = kx.valuesTable(db, items, { n: "bigint", idx: "bigint", repo: "text", number: "bigint", outcome: "text", at: "text", unsure: "bigint" }, "i");
+    const list = kx.valuesTable(db, items, { n: "bigint", idx: "bigint", repo: "text", number: "bigint", outcome: "text", at: "text" }, "i");
+    // A statement given up on may run after the one that sent its rows again, so each writes only the rows not stored.
     head = head.with("added", (c: any) => c.insertInto("job_items").columns(["job_id", "repo", "number", "outcome", "at"])
-      .expression((eb: any) => eb.selectFrom(list).innerJoin("wrote", "wrote.widx", "i.idx").innerJoin("v", "v.idx", "i.idx").select(["v.id", "i.repo", "i.number", "i.outcome", "i.at"]).where((w: any) => notStored(w, "v.id")).orderBy("i.n")).returning("job_id"));
+      .expression((eb: any) => eb.selectFrom(list).innerJoin("wrote", "wrote.widx", "i.idx").innerJoin("v", "v.idx", "i.idx").select(["v.id", "i.repo", "i.number", "i.outcome", "i.at"]).where((w: any) => w.not(isStored(w, "v.id"))).orderBy("i.n")).returning("job_id"));
   }
   const stmt = head.selectFrom("v").leftJoin("jobs as j", "j.id", "v.id").$if(writing, (b: any) => b.leftJoin("wrote as w", "w.widx", "v.idx"))
     .innerJoin(heldMarksQuery(db).as("marks"), (j: any) => j.onTrue())
