@@ -70,7 +70,7 @@ export type HealthFacts = {
   jobWorkers: jobs.JobWorkerFacts & { host: "runner" | "workers" };
   /**
    * The per-path minutes (db_stats, src/db/path-meter.ts) of the last PATHS_WINDOW_MS, failure counts left out, oldest first; a path
-   * whose latest run over its target or budget reaches the start of that window has its minutes of the last PATHS_LONG_WINDOW_MS.
+   * whose latest run over its queue-age target reaches the start of that window has its minutes of the last PATHS_LONG_WINDOW_MS.
    */
   paths: PathStatRow[];
   /** The job types with a job over JOB_TRIPS_LIMIT among those that ended in the last JOB_TRIPS_WINDOW_MS, the worst job first. */
@@ -87,7 +87,7 @@ export type HealthFacts = {
 /** The span of HealthFacts.paths: long enough for a queue age over its target for the fail threshold, with room. */
 export const PATHS_WINDOW_MS = 20 * 60_000;
 /**
- * How far back the minutes of a path whose run over its target (or its round-trip budget) reaches the start of that window are
+ * How far back the minutes of a path whose run over its queue-age target reaches the start of that window are
  * read, so the run's start and length show beyond PATHS_WINDOW_MS. A run longer than this is shown as starting here.
  */
 export const PATHS_LONG_WINDOW_MS = 24 * 3600_000;
@@ -142,7 +142,7 @@ function failureOf(value: string | undefined): HealthFacts["tickFailure"] {
 
 /**
  * `rows` (the last PATHS_WINDOW_MS) with the minutes of the last PATHS_LONG_WINDOW_MS for each path whose first minute is at the
- * window's start and over its target or its round-trip budget: its run may reach back further than the rows show.
+ * window's start and over its queue-age target: its run may reach back further than the rows show.
  * (The checks in src/health-checks.ts decide the same over-ness.) Reads nothing more when no path is over at the start.
  */
 async function longRuns(db: Db, nowMs: number, rows: readonly PathStatRow[]): Promise<PathStatRow[]> {
@@ -152,7 +152,7 @@ async function longRuns(db: Db, nowMs: number, rows: readonly PathStatRow[]): Pr
   const longer = [...first.values()].filter((r) => {
     const d = pathDef(r.scope);
     if (!d || Date.parse(`${r.minute}:00Z`) > edge) return false;
-    return (d.targetMs !== null && Math.max(r.queue_p95_ms, r.queue_oldest_ms) > d.targetMs) || (r.units > 0 && r.round_trips / r.units > d.budget);
+    return (d.targetMs !== null && Math.max(r.queue_p95_ms, r.queue_oldest_ms) > d.targetMs);
   }).map((r) => r.scope);
   if (!longer.length) return [...rows];
   const since = minuteOf(nowMs - PATHS_LONG_WINDOW_MS);

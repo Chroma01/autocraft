@@ -24,7 +24,7 @@ import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAI
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { freshWorker, JOB_WORKER_FRESH_MS, parseDbSites, RUNNER_CRASH_LIMIT, topSitesText } from "./data/jobs/index.ts";
-import { loadHealthFacts, loadTakerRows, PATHS_LONG_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { loadHealthFacts, loadTakerRows, PATHS_LONG_WINDOW_MS, PATHS_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
@@ -957,9 +957,9 @@ export function overSince(rows: readonly PathStatRow[], over: (r: PathStatRow) =
  * back from the latest are read PATHS_LONG_WINDOW_MS back (loadHealthFacts), so a run that starts at their start is longer than it
  * shows: "at least".
  */
-function runFor(since: string, nowMs: number): string {
+function runFor(since: string, nowMs: number, windowMs: number = PATHS_LONG_WINDOW_MS): string {
   const start = Date.parse(`${since}:00Z`);
-  return `${start - (nowMs - PATHS_LONG_WINDOW_MS) <= 60_000 ? "at least " : ""}${minutes(nowMs - start)}`;
+  return `${start - (nowMs - windowMs) <= 60_000 ? "at least " : ""}${minutes(nowMs - start)}`;
 }
 
 /** A path minute's queue age: the larger of its p95 and the oldest unit it left waiting. */
@@ -997,7 +997,7 @@ async function pathQueueChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   });
 }
 
-/** Each path whose minutes with units have used over its round-trip budget per unit for THRESHOLDS.pathTripsMs (warn), one line each. */
+/** Each path whose minutes with units have used over its round-trip budget per unit for THRESHOLDS.pathTripsMs (warn), one line each. A run is shown no longer than PATHS_WINDOW_MS. */
 async function pathTripsChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const out: Check[] = [];
   for (const [path, mine] of pathRows(f)) {
@@ -1009,7 +1009,7 @@ async function pathTripsChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const trips = run.reduce((n, r) => n + r.round_trips, 0), units = run.reduce((n, r) => n + r.units, 0);
     out.push({
       id: `path-trips:${path}`, group: "paths", state: "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
-      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit for ${runFor(since, nowMs)}, budget ${d.budget}`,
+      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit for ${runFor(since, nowMs, PATHS_WINDOW_MS)}, budget ${d.budget}`,
       brief: "A path costs more database round trips than it should",
     });
   }
@@ -1022,7 +1022,7 @@ async function jobTripsChecks({ f }: CheckCtx): Promise<Check[]> {
   return f.jobTrips.map((r): Check => {
     const top = topSitesText(parseDbSites(r.sites));
     return {
-      id: `job-trips:${r.step}`, group: "job-trips", state: "fail", since: null, count: r.over, to: `/pipeline/${r.worstJob}`,
+      id: `job-trips:${r.step}`, group: "job-trips", state: "fail", since: r.since, count: r.over, to: `/pipeline/${r.worstJob}`,
       text: `${stepTitle(r.step)}: ${r.over} of ${r.jobs} job${r.jobs === 1 ? "" : "s"} of the last hour cost over ${JOB_TRIPS_LIMIT} database round trips (median ${r.median}, worst ${r.worst} in job ${r.worstJob}${top && `: ${top}`})`,
       brief: `${stepTitle(r.step)} jobs cost more database round trips than allowed`,
     };

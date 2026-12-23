@@ -183,25 +183,23 @@ test("a path whose round trips per unit stay over its budget warns once that has
   });
 });
 
-test("a job type with a job over the round-trip limit in the last hour fails health with its median, its worst job and that job's top sites; jobs within it, or ended earlier, do not", async () => {
+both("a job type with a job over the round-trip limit in the last hour fails health with its median, its worst job and that job's top sites; jobs within it, or ended earlier, do not", async (db) => {
   const { computeChecks, publicChecks } = await import("../src/health-checks.ts");
   const { JOB_TRIPS_LIMIT } = await import("../src/db/path-meter.ts");
-  await withDb("sqlite", async (db) => {
-    const nowMs = Date.now(), q = queryDb(db), ago = (min: number): string => new Date(nowMs - min * 60_000).toISOString();
-    const sites = JSON.stringify([["src/a.ts:1", 40], ["src/b.ts:2", 30], ["src/c.ts:3", 20], ["src/d.ts:4", 10], ["other", 90]].map(([site, roundTrips]) => ({ site, statements: roundTrips, roundTrips, rows: 0, ms: 1 })));
-    const job = async (step: string, trips: number, min: number) => Number((await q.get(q.k.insertInto("jobs").values({
-      step, params: "{}", requested_by: "pipeline", requested_at: ago(min + 1), state: "done", started_at: ago(min + 1), ended_at: ago(min), db_statements: trips, db_round_trips: trips, db_sites: sites,
-    }).returning("id")))!.id);
-    for (const trips of [3, JOB_TRIPS_LIMIT, JOB_TRIPS_LIMIT + 1]) await job("merge", trips, 10);
-    const worst = await job("merge", 190, 30);
-    await job("rank", JOB_TRIPS_LIMIT, 5);
-    await job("groom", 500, 61);
-    const checks = await computeChecks(db, nowMs);
-    const mine = checks.filter((c) => c.id.startsWith("job-trips"));
-    assert.deepEqual(mine.map((c) => [c.id, c.state, c.count, c.to]), [["job-trips:merge", "fail", 2, `/pipeline/${worst}`]]);
-    assert.match(mine[0]!.text, new RegExp(`2 of 4 jobs .*median ${JOB_TRIPS_LIMIT}, worst 190 in job ${worst}: src/a\\.ts:1 40, src/b\\.ts:2 30, src/c\\.ts:3 20\\)`));
-    assert.equal(publicChecks(checks).checks.find((c) => c.id === "job-trips")?.state, "fail");
-  });
+  const nowMs = Date.now(), q = queryDb(db), ago = (min: number): string => new Date(nowMs - min * 60_000).toISOString();
+  const sites = JSON.stringify([["src/a.ts:1", 40], ["src/b.ts:2", 30], ["src/c.ts:3", 20], ["src/d.ts:4", 10], ["other", 90]].map(([site, roundTrips]) => ({ site, statements: roundTrips, roundTrips, rows: 0, ms: 1 })));
+  const job = async (step: string, trips: number, min: number) => Number((await q.get(q.k.insertInto("jobs").values({
+    step, params: "{}", requested_by: "pipeline", requested_at: ago(min + 1), state: "done", started_at: ago(min + 1), ended_at: ago(min), db_statements: trips, db_round_trips: trips, db_sites: sites,
+  }).returning("id")))!.id);
+  for (const trips of [JOB_TRIPS_LIMIT, JOB_TRIPS_LIMIT + 1]) await job("merge", trips, 10);
+  const worst = await job("merge", 190, 30);
+  await job("rank", JOB_TRIPS_LIMIT, 5);
+  await job("groom", 500, 61);
+  const checks = await computeChecks(db, nowMs);
+  const mine = checks.filter((c) => c.id.startsWith("job-trips"));
+  assert.deepEqual(mine.map((c) => [c.id, c.state, c.count, c.to]), [["job-trips:merge", "fail", 2, `/pipeline/${worst}`]]);
+  assert.match(mine[0]!.text, new RegExp(`2 of 3 jobs .*median ${JOB_TRIPS_LIMIT + 1}, worst 190 in job ${worst}: src/a\\.ts:1 40, src/b\\.ts:2 30, src/c\\.ts:3 20\\)`));
+  assert.equal(publicChecks(checks).checks.find((c) => c.id === "job-trips")?.state, "fail");
 });
 
 test("the new-item latency check reports the p99 from GitHub's creation to the core's opened event, and warns once it passes the new-items target", async () => {

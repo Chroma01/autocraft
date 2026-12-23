@@ -17,7 +17,8 @@ import { addStats, timeRoundTrip } from "../data/jobs/stats.ts";
 import type { StatRow } from "../data/jobs/types.ts";
 
 /**
- * The most database round trips one job may cost over all its runs, whatever the number of items it handles; 1 to 5 is typical.
+ * The most database round trips one job may cost, whatever the number of items it handles; 1 to 5 is typical.
+ * jobs.db_round_trips adds up the job's runs that returned; a run that was stopped or killed records none.
  * A job over it is a bug to fix: it is never stopped for it, but its log says so, the `job-trips` health check fails, and
  * test/budgets/job-trips.test.ts holds every job type to it. No path's budget per unit is above it either.
  */

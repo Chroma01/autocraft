@@ -18,7 +18,7 @@ import { OPERATOR, T0, T1, tmpdir, world, type World } from "../world-db.ts";
 import { runDupeCompare, type CompareDeps } from "../../src/dupes/compare.ts";
 import type { CompareIssues, ComparePrs } from "../../src/dupes/group.ts";
 import { runDupes } from "../../src/dupes/index.ts";
-import type { DupeAsk } from "../../src/dupes/pair.ts";
+import { defaultCheckDeps } from "../../src/dupes/check.ts";
 import { embedItems, toBlob } from "../../src/embed/store.ts";
 import type { VectorIndex } from "../../src/embed/vectors.ts";
 import { setEvalRepo } from "../../src/eval/schedule.ts";
@@ -71,6 +71,10 @@ export const steps: StepDef[] = STEPS.map((s) => ({ ...s, run: (ctx) => (current
 
 /** Claims made: a process answers a repeated request id with its first lease, also on another database. */
 let claims = 0;
+/** The worlds of the main-ci job made so far. */
+let worlds = 0;
+/** GitHub's answer for the checks of a red head: one failed check, with no log to read. */
+const redChecks = async (): Promise<string> => JSON.stringify({ check_runs: [{ id: 1, name: "gate / test", status: "completed", conclusion: "failure", started_at: T1 }] });
 const AT = new Date(T1).toISOString();
 const ns = (k: number): number[] => Array.from({ length: k }, (_, i) => i + 1);
 const headOf = (i: number): string => `${i}`.padEnd(40, "a");
@@ -227,8 +231,10 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
     };
   },
 
+  // k repos whose default branch just turned red, each with its failures to read. The poll remembers what it sent per repo in the
+  // process, so every world names its repos anew.
   "main-ci": async (k) => {
-    const w = await world(), repos = ns(k).map((i) => `repo${i}`);
+    const w = await world(), n = ++worlds, repos = ns(k).map((i) => `red${n}-${i}`);
     await putRepos(w.db, repos.map((name) => ({ name, visibility: "public", default_branch: "main", synced_at: T0 })));
     await w.db.run(w.db.k.insertInto("tracked_repos").values(repos.map((name) => ({ name, added_by: "t", added_at: T0, pipeline: 1 }))));
     await writeSetting(w.db, "core_v2", "1");
@@ -237,14 +243,14 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
       query: async (q: string, vars: Record<string, string>) => (q.includes("defaultBranchRef")
         ? Object.fromEntries(Object.keys(vars).map((key) => [`r${key.slice(1)}`, { defaultBranchRef: { name: "main", target: {
           oid: key.slice(1).padEnd(40, "b"), committedDate: T1, messageHeadline: "Change",
-          statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "gate / test", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: null, checkSuite: null }] } },
+          statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "gate / test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: null, checkSuite: null }] } },
         } } }]))
         : {}),
     } as unknown as Querier;
     return {
       w, params: {},
-      run: async (ctx) => `read ${(await pollMainCi(ctx.db, client, undefined, ctx.log)).repos} repos`,
-      did: async () => assert.equal(await count(w, "SELECT count(DISTINCT repo) AS n FROM main_ci WHERE state = 'green'"), k),
+      run: async (ctx) => `read ${(await pollMainCi(ctx.db, client, undefined, ctx.log, redChecks)).repos} repos`,
+      did: async () => assert.equal(await count(w, "SELECT count(*) AS n FROM main_ci_failures"), k, "every red head's failures are read"),
     };
   },
 
@@ -273,11 +279,13 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
       embedder: { id: "m" }, ready: async () => {}, vectorOf: async (_db: Db, _repo: string, n: number) => new Float32Array([n]),
       nearest: async (_db: Db, v: Float32Array) => [{ repo: "app", number: v[0]! % 2 ? v[0]! + 1 : v[0]! - 1, score: 0.95 }],
     } as unknown as VectorIndex;
-    const check = { jev: async (a: DupeAsk) => Object.fromEntries(a.candidates.map((c) => [c.ref, 0.01])), haiku: async () => null, now: () => new Date(AT) };
+    // Jev is sure no pair is a duplicate.
+    const off = jev(Object.fromEntries(ns(200).map((i) => [`same_${i}`, { noul: 0.01 }])));
     return {
       w, params: {},
-      run: async (ctx) => { const r = await runDupes(ctx.db, { limit: 2000, onHandled: ctx.handled, cancelled: ctx.cancelled, by: "pipeline" }, ctx.log, { index, check }); return `scanned ${r.scanned}, checked ${r.checked}`; },
+      run: async (ctx) => { const r = await runDupes(ctx.db, { limit: 2000, onHandled: ctx.handled, cancelled: ctx.cancelled, by: "pipeline" }, ctx.log, { index, check: defaultCheckDeps(ctx.db) }); return `scanned ${r.scanned}, checked ${r.checked}`; },
       did: async () => assert.equal(await count(w, "SELECT count(*) AS n FROM duplicate_pairs WHERE checked_at IS NOT NULL"), k, "every pair is checked"),
+      close: async () => off(),
     };
   },
 
@@ -360,7 +368,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
         })).checked;
         return `${checked} checked`;
       },
-      did: async () => assert.ok(checked > 0, "issues were checked"),
+      did: async () => assert.ok(checked >= Math.min(k, 10), `${checked} issues were checked`),
     };
   },
 
@@ -526,7 +534,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
     return { w, params: {}, did: async () => assert.equal(await count(w, `SELECT count(*) AS n FROM item_state WHERE updated_at <> '${T0}'`), k, `every PR's step ran: ${JSON.stringify((await w.rows("SELECT state, wait_kind, updated_at FROM item_state LIMIT 2")))}`) };
   },
 
-  // k tasks that ended in the last week.
+  // k tasks that ended in the last week, each with its job.
   estimates: async (k) => {
     const w = await (await world()).repo();
     const now = Date.now(), ago = (min: number): string => new Date(now - min * 60_000).toISOString();
@@ -536,7 +544,8 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
       const r = await insertRun(w.db, { taskId: t.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: ago(80) });
       await endRun(w.db, r.id, { end: "outcome", outcome: "replied", result: { summary: "Looked." } }, { at: ago(60) });
       assert.ok(await moveTask(w.db, t.id, ["queued"], { state: "done", at: ago(60), outcome: "replied", result: { summary: "Looked." } }));
+      await w.db.run(w.db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ repo: "app", number: i, task: t.id }), repo: "app", requested_by: "core", requested_at: ago(81), state: "done", started_at: ago(80), ended_at: ago(60) }));
     }
-    return { w, params: {}, did: async () => {} };
+    return { w, params: {}, did: async () => assert.ok(await count(w, "SELECT count(*) AS n FROM resource_estimates") > 0, "the tasks were measured") };
   },
 };

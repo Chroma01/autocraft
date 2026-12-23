@@ -84,21 +84,22 @@ export async function loadStepQueryStats(db: Db, sinceDays: number): Promise<Ste
 
 /**
  * The steps with a job over `limit` round trips among the jobs that ended at or after `since`, the worst job first. One read of the
- * window through jobs_user_ended; only the worst job's sites are read, and each step returns its worst and its median row.
+ * window (on Postgres 18 through jobs_user_ended, on SQLite over the table); only the worst job's sites are read, and each step returns its worst and its median row.
  */
 export async function loadJobTrips(db: Db, since: string, limit: number): Promise<JobTripsRow[]> {
   const q = queryDb(db);
   const ranked = q.k.selectFrom("jobs as j").select((eb) => ["j.id", "j.step", "j.db_round_trips as trips", "j.db_sites",
     eb.fn.agg<number>("row_number").over((o) => o.partitionBy("j.step").orderBy("j.db_round_trips", "desc").orderBy("j.id", "desc")).as("rn"),
     eb.fn.countAll<number>().over((o) => o.partitionBy("j.step")).as("n"),
-    eb.fn.sum<number>(eb.case().when("j.db_round_trips", ">", limit).then(1).else(0).end()).over((o) => o.partitionBy("j.step")).as("over_n")])
+    eb.fn.sum<number>(eb.case().when("j.db_round_trips", ">", limit).then(1).else(0).end()).over((o) => o.partitionBy("j.step")).as("over_n"),
+    eb.fn.min<string | null>(eb.case().when("j.db_round_trips", ">", limit).then(eb.ref("j.ended_at")).end()).over((o) => o.partitionBy("j.step")).as("over_since")])
     .where("j.ended_at", ">=", since).where("j.db_round_trips", "is not", null);
-  // The median is the lower middle job: rn counts down from the worst.
-  const rows = await q.all(q.k.selectFrom(ranked.as("r")).select((eb) => ["r.id", "r.step", "r.trips", "r.rn", "r.n", "r.over_n", eb.case().when("r.rn", "=", 1).then(eb.ref("r.db_sites")).end().as("sites")])
-    .where("r.over_n", ">", 0).where((eb) => eb.or([eb("r.rn", "=", 1), eb("r.rn", "=", eb(eb("r.n", "/", 2), "+", 1))])));
+  // The median is the lower middle job: rn counts down from the worst. The 2 is a literal: SQLite binds a parameter as REAL, which divides without rounding down.
+  const rows = await q.all(q.k.selectFrom(ranked.as("r")).select((eb) => ["r.id", "r.step", "r.trips", "r.rn", "r.n", "r.over_n", "r.over_since", eb.case().when("r.rn", "=", 1).then(eb.ref("r.db_sites")).end().as("sites")])
+    .where("r.over_n", ">", 0).where((eb) => eb.or([eb("r.rn", "=", 1), eb("r.rn", "=", eb(eb("r.n", "/", eb.lit(2)), "+", eb.lit(1)))])));
   const median = new Map(rows.filter((r) => Number(r.rn) === Math.floor(Number(r.n) / 2) + 1).map((r) => [r.step, Number(r.trips)]));
   return rows.filter((r) => Number(r.rn) === 1)
-    .map((r) => ({ step: r.step, jobs: Number(r.n), over: Number(r.over_n), median: median.get(r.step)!, worst: Number(r.trips), worstJob: Number(r.id), sites: r.sites }))
+    .map((r) => ({ step: r.step, jobs: Number(r.n), over: Number(r.over_n), median: median.get(r.step)!, worst: Number(r.trips), worstJob: Number(r.id), since: r.over_since!, sites: r.sites }))
     .sort((a, b) => b.worst - a.worst || a.step.localeCompare(b.step));
 }
 

@@ -90,6 +90,6 @@ export type StatRow = {
 };
 /** A db_stats row as read back, every column present. */
 export type PathStatRow = Required<StatRow>;
-/** One step's jobs of a window by database round trips: how many ended, how many cost over the limit, the median and the worst, with the worst job's record of sites (jobs.db_sites). */
-export type JobTripsRow = { step: string; jobs: number; over: number; median: number; worst: number; worstJob: number; sites: string | null };
+/** One step's jobs of a window by database round trips: how many ended, how many cost over the limit, the median and the worst, when the first over it ended (`since`), and the worst job's record of sites (jobs.db_sites). */
+export type JobTripsRow = { step: string; jobs: number; over: number; median: number; worst: number; worstJob: number; since: string; sites: string | null };
 export type StepQueryStat = { step: string; items: number; effects: number; statements: number; round_trips: number; ms: number; started_at: string };
