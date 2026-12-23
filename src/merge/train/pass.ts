@@ -27,7 +27,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { acceptOutside, handleOutside, isOutsidePush, liveCars, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { acceptOutside, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { behindLiveResolutions, carFixLookup, liveResolutions, resolutionsAsked, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -170,10 +170,12 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     if (seen) await saveOutsideSeen(db, repo, null, now.toISOString());
     if (!train.main) train = { ...train, main: { sha: mainHead, by: "outside", at: now.toISOString() } };
     // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push. Any other
-    // repo lands them with a merge, which checks that they still merge (land.ts).
+    // repo lands them with a merge, so they stay while they merge onto that head.
     if (upToDate && stranded(train, mainHead)) {
       log(`merge ${repo}: the train's bottom car is not built on the default branch head ${short(mainHead)}`);
       train = await handleOutside(ctx, train, mainHead, rebuild);
+    } else if (!upToDate && mergeUnchecked(ctx, train, mainHead)) {
+      train = await acceptOutside(ctx, train, mainHead, rebuild);
     }
   }
   if (!dryRun && upToDate && stranded(train, mainHead)) {
