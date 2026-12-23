@@ -6,6 +6,8 @@ import type { Api } from "../client";
 import type {
   AccessBlock,
   AccessEntry,
+  PersonLevels,
+  RepoAccess,
   AccessOverview,
   AccessToken,
   AuditEntry,
@@ -126,14 +128,14 @@ function buildRepos(role: string): TrackedRepo[] {
   return [...tracked, ...rest];
 }
 
-const ACCESS: Omit<AccessEntry, "sessions">[] = [
-  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
-  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2, viaGithub: false },
-  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
-  { login: "lumen-tide", role: "maintainer", addedBy: "github-write", addedAt: iso(3 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: true },
-  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null, viaGithub: false },
-  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
-  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+const ACCESS: Omit<AccessEntry, "sessions" | "repos">[] = [
+  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2 },
+  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "lumen-tide", role: "maintainer", addedBy: "github-write", addedAt: iso(3 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null },
+  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null },
 ];
 
 /** The instance settings agent_workspaces_per_login and agent_build_slots_per_login. */
@@ -273,8 +275,27 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     return c;
   };
 
+  /** What GitHub grants in the mock: maintainers write to a few repos and read the rest. */
+  const lowered = new Map<string, "none" | "read">([["mosswood\nartcraft", "read"]]);
+  const levels = (login: string): PersonLevels => {
+    const e = entry(login);
+    return {
+      login: e.login, role: e.role,
+      repos: repos.filter((r) => r.tracked).map((r, i): RepoAccess => {
+        const source = e.role === "operator" ? "write" : e.role === "viewer" ? "read" : (i + e.login.length) % (e.login === "lumen-tide" ? 16 : 3) === 0 ? "write" : "read";
+        const cap = e.role === "operator" ? null : lowered.get(`${e.login}\n${r.name}`) ?? null;
+        return { repo: r.name, level: cap ?? source, source, lowered: cap };
+      }),
+    };
+  };
+  const summary = (login: string) => {
+    const all = levels(login).repos;
+    const at = (l: string | null) => all.filter((r) => r.level === l).length;
+    return { write: at("write"), read: at("read"), none: at("none"), unread: at(null), lowered: all.filter((r) => r.lowered).map((r) => r.repo) };
+  };
+
   const overview = (): AccessOverview => ({
-    entries: access.map((e) => ({ ...e, sessions: sessions.filter((s) => s.login === e.login).length })).sort((a, b) => a.role.localeCompare(b.role) || a.login.localeCompare(b.login)),
+    entries: access.map((e) => ({ ...e, repos: summary(e.login), sessions: sessions.filter((s) => s.login === e.login).length })).sort((a, b) => a.role.localeCompare(b.role) || a.login.localeCompare(b.login)),
     blocks,
     sessions: sessions.map((s, i) => ({ ...s, current: s.login === me.login && i === sessions.findIndex((x) => x.login === me.login) })),
     tokens: structuredClone(agentTokens),
@@ -496,7 +517,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         requireOperator("manage access");
         if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login)) throw new Error(`not a GitHub login: "${login}"`);
         if (access.some((x) => x.login.toLowerCase() === login.toLowerCase())) throw new Error(`${login} is already on the access list`);
-        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null, viaGithub: false });
+        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null });
         blocks = blocks.filter((b) => b.login.toLowerCase() !== login.toLowerCase());
         log("access-add", login, { role });
         return write(overview());
@@ -515,9 +536,8 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       async setRole(login, role) {
         requireOperator("manage access");
         const e = entry(login);
-        if (e.role === role && !e.viaGithub) throw new Error(`${login} already has that role`);
+        if (e.role === role) throw new Error(`${login} already has that role`);
         keepOperator(e);
-        e.viaGithub = false;
         const n = sessions.filter((s) => s.login === e.login).length;
         log("access-role", e.login, { from: e.role, to: role, sessions: n });
         e.role = role;
@@ -540,6 +560,17 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         agentTokens = agentTokens.filter((x) => x !== t);
         log("mcp-token-revoke", t.login, { id });
         return write(overview());
+      },
+      levels: (login) => wait(levels(login)),
+      lower(login, repo, level) {
+        requireOperator("manage access");
+        lowered.set(`${entry(login).login}\n${repo}`, level);
+        return write(levels(login));
+      },
+      restore(login, repo) {
+        requireOperator("manage access");
+        lowered.delete(`${entry(login).login}\n${repo}`);
+        return write(levels(login));
       },
       async setLimits(login, limits) {
         requireOperator("manage access");

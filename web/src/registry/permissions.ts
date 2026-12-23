@@ -3,13 +3,13 @@ import type { Permission } from "./types";
 
 export function can(user: User, p: Permission): boolean {
   if (p === "viewer") return true;
-  if (p === "staff") return user.role !== "viewer";
+  if (p === "staff") return holdsCredentials(user);
   if (p === "operator") return user.role === "operator";
   return user.writeRepos.includes(p.slice("write:".length));
 }
 
-/** Operators, and maintainers an operator added (server: isAddedStaff): agent tokens, Task Runners and the agent build share. */
-export const addedStaff = (user: User): boolean => user.role === "operator" || (user.role === "maintainer" && !user.auto);
+/** Write on at least one tracked repo (server: holdsCredentials): agent tokens, Task Runners, and what names no single repo. */
+export const holdsCredentials = (user: User): boolean => user.credentials.held;
 
 /** Whether the user runs the repo (server rule: operator, or maintainer with write). */
 export const canRun = (user: User, repo: string): boolean => user.runRepos.includes(repo);

@@ -257,9 +257,11 @@ test("the monitor lists the merge pass of a repo the reader may not read to an o
   const { get } = await import("../src/dash/api/v2/monitor.ts");
   await withDb("sqlite", async (db) => {
     const nowMs = Date.now();
+    await queryDb(db).run(queryDb(db).k.insertInto("main.tracked_repos").values({ name: "app" }));
     await minutes(db, "merge:acme/hidden", 3, 0, nowMs);
     await minutes(db, "dashboard", 3, 0, nowMs);
-    const names = async (role: "operator" | "maintainer") => ((await get(db, req(role))).paths ?? []).map((p) => p.path);
+    const writer = (role: "operator" | "maintainer"): Req => ({ ...req(role), user: { ...req(role).user, canRead: async (r) => r === "app", canWrite: async (r) => r === "app" } });
+    const names = async (role: "operator" | "maintainer") => ((await get(db, writer(role))).paths ?? []).map((p) => p.path);
     assert.ok((await names("operator")).includes("merge:acme/hidden"), "an operator reads every repo");
     const maintainer = await names("maintainer");
     assert.ok(!maintainer.includes("merge:acme/hidden"), "a maintainer who cannot read the repo does not see its name");

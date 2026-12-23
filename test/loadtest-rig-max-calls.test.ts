@@ -21,6 +21,8 @@ test("the rig's limit reaches the claim for a runner with and without a status r
   const db = await dbFor(sync);
   const at = "2026-01-01T00:00:00Z";
   sync.prepare("INSERT INTO main.access (login, role, added_by, added_at) VALUES ('rig-user', 'maintainer', 'rig', ?)").run(at);
+  sync.prepare("INSERT OR IGNORE INTO main.tracked_repos (name) VALUES ('app')").run();
+  sync.prepare("INSERT INTO main.repo_permissions (login, repo, permission, checked_at) VALUES ('rig-user', 'app', 'write', ?)").run(new Date().toISOString());
   const token = (hash: string): number => Number(sync.prepare("INSERT INTO main.mcp_tokens (login, token_hash, created_at, expires_at, kind) VALUES ('rig-user', ?, ?, ?, 'runner') RETURNING id")
     .get(hash, at, new Date(Date.now() + 86_400_000).toISOString())!.id);
   const a = token("a"), b = token("b");

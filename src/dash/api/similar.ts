@@ -11,7 +11,6 @@ import { classifyRun, loadSettled } from "../../data/triage/index.ts";
 import { loadItems } from "../../data/mirror/index.ts";
 import type { Req } from "../types.ts";
 import { itemState } from "./shown.ts";
-import { isAddedStaff } from "./staff.ts";
 import { needVisible, quietHidden, visibleRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 
@@ -27,11 +26,11 @@ function limitOf(req: Req, def: number): number {
 const OVERFETCH = 4;
 
 /**
- * The nearest items in `repo` (one the requester sees) or in every repo the requester sees. Operators and the maintainers they added
- * see every quiet PR; anyone else gets none that quietHidden keeps from them.
+ * The nearest items in `repo` (one the requester sees) or in every repo the requester sees. Operators see every
+ * quiet PR; anyone else gets none that quietHidden keeps from them.
  */
 async function visibleHits(db: Db, req: Req, index: VectorIndex, q: Float32Array, limit: number, o: { skip?: string; repo?: string } = {}): Promise<Hit[]> {
-  const seesQuiet = isAddedStaff(req.user);
+  const seesQuiet = req.user.role === "operator";
   const where = o.repo ?? new Set(await visibleRepos(db, req));
   const hits = await index.nearest(db, q, seesQuiet && o.repo !== undefined ? limit : Math.min(limit * OVERFETCH, 200), o.skip, where);
   if (seesQuiet) return hits.slice(0, limit);

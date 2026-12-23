@@ -8,7 +8,6 @@ import { HttpError } from "../../server/util.ts";
 import { allVisibleRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
-import { isAddedStaff } from "../staff.ts";
 import { capacity, service } from "./overview.ts";
 import type { MonitorCapacity, MonitorCommands, MonitorPath, MonitorProcess, MonitorResponse, MonitorUnread, MonitorWork, MonitorYou } from "./shapes.ts";
 import { loadPathStats } from "../../../data/jobs/index.ts";
@@ -44,14 +43,13 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const repo = req.query.get("repo") || null;
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
-  // Records tied to no repo (health, rate drops, Task Runner waits, the capacity line, the command latency) are for operators and the
-  // maintainers they added, not for a maintainer by GitHub write access.
-  const added = isAddedStaff(req.user);
+  // Records tied to no repo (health, rate drops, Task Runner waits, the capacity line, the command latency) are for writers.
+  const added = r.staff;
   const [found, capacity, commands, work, paths] = await Promise.all([
-    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: added, quiet: r.quiet }, console.log),
+    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: added, inside: r.inside, quiet: r.quiet }, console.log),
     added ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
     added ? commandLatency(db, sinceMs ?? nowMs - COMMANDS_SPAN_MS) : Promise.resolve(null),
-    yourWork(db, req.user.login, { repos: readable, repo, quiet: r.quiet, staff: r.staff, nowMs }),
+    yourWork(db, req.user.login, { repos: readable, repo, quiet: r.quiet, staff: r.staff, inside: r.inside, nowMs }),
     r.staff ? pathLines(db, pathsSince(sinceMs, nowMs), nowMs, req.user.role === "operator" ? null : new Set(readable)) : Promise.resolve(null),
   ]);
   const { unread, ...you } = work;
@@ -77,7 +75,7 @@ const YOUR_READ = 200;
  * its state sentence (the public one for a reader without internals). A read that fails is named in `unread` and leaves its part
  * empty (the items) or `room` null; the other parts are kept.
  */
-export async function yourWork(db: Db, login: string, o: { repos: readonly string[]; repo?: string | null; quiet: ReadonlySet<string>; staff: boolean; nowMs: number }): Promise<MonitorYou & { unread: MonitorUnread[] }> {
+export async function yourWork(db: Db, login: string, o: { repos: readonly string[]; repo?: string | null; quiet: ReadonlySet<string>; staff: boolean; inside?: (repo: string) => boolean; nowMs: number }): Promise<MonitorYou & { unread: MonitorUnread[] }> {
   const unread = new Set<MonitorUnread>();
   const left = <T,>(what: MonitorUnread, name: string, instead: T) => (e: unknown): T => {
     unread.add(what);
@@ -101,7 +99,7 @@ export async function yourWork(db: Db, login: string, o: { repos: readonly strin
     if (!v || !row) return [];
     const since = row.state === "waiting" ? row.wait?.since ?? null : row.state === "asking" ? v.question?.askedAt ?? null
       : row.state === "working" ? v.task?.since ?? null : null;
-    return [{ item: itemId(k), state: v.label, since, now: v.wait?.text ?? (o.staff ? v.line : v.public) }];
+    return [{ item: itemId(k), state: v.label, since, now: v.wait?.text ?? (o.staff && (o.inside?.(k.repo) ?? true) ? v.line : v.public) }];
   });
   // Items with no view or row are not counted: they are not open items to show.
   const total = got ? mine.length - (shown.length - items.length) : mine.length;

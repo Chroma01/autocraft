@@ -30,22 +30,24 @@ const stored = async () => (await db.all(db.k.selectFrom("prompt_revisions").sel
 const code = codeBody("task.fix");
 const edited = code.replace("⟦locked:output⟧", "Read the tests the change touches first.\n\n⟦locked:output⟧");
 
-test("prompt edits need write access on a tracked repo with the pipeline on; guidance needs write on its repo", async () => {
+test("base prompt edits are the operator's; guidance needs write on its repo", async () => {
   const nora = maintainer("nora", []);
   await assert.rejects(api.save(db, req(nora, { method: "POST", params: { id: "task.fix" }, json: { body: edited, note: "tests first", baseRev: null } })), (e) => status(e) === 403);
   assert.equal((await call(nora, "edit_prompt", { id: "task.fix", body: edited, note: "tests first" })).isError, true);
   assert.equal(await stored(), 0);
 
   const mia = maintainer("mia", ["appa"]);
-  const saved = await call(mia, "edit_prompt", { id: "task.fix", body: edited, note: "tests first" });
+  await assert.rejects(api.save(db, req(mia, { method: "POST", params: { id: "task.fix" }, json: { body: edited, note: "tests first", baseRev: null } })), (e) => status(e) === 403);
+  const boss: User = { ...maintainer("boss", []), role: "operator" };
+  const saved = await call(boss, "edit_prompt", { id: "task.fix", body: edited, note: "tests first" });
   assert.equal(saved.isError, undefined, saved.content[0]!.text);
-  assert.ok(await db.get(db.k.selectFrom("audit").select("action").where("action", "=", "prompt-edit").where("login", "=", "mia")));
-  const p = (await api.prompts(db, req(mia))).prompts.find((x) => x.id === "task.fix")!;
+  assert.ok(await db.get(db.k.selectFrom("audit").select("action").where("action", "=", "prompt-edit").where("login", "=", "boss")));
+  const p = (await api.prompts(db, req(boss))).prompts.find((x) => x.id === "task.fix")!;
   assert.equal(p.edit.following, false);
   assert.ok(p.edit.rev !== null && p.edit.rev > 1, "the edit is a new revision after the release's");
   assert.equal(p.edit.mayEdit, true);
   assert.ok(p.template.includes("Read the tests the change touches first."), "the page shows the text that runs");
-  assert.equal((await api.prompts(db, req(nora))).prompts.find((x) => x.id === "task.fix")!.edit.mayEdit, false);
+  assert.equal((await api.prompts(db, req(mia))).prompts.find((x) => x.id === "task.fix")!.edit.mayEdit, false);
 
   const guidance = { body: "A missing migration is blocking.", note: "migrations", baseRev: null };
   await assert.rejects(api.saveGuidance(db, req(mia, { method: "POST", params: { repo: "appb" }, json: guidance })), (e) => status(e) === 403);

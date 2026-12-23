@@ -13,7 +13,7 @@
 // app write. A repo's trusted users (src/data/access/trusted.ts), matched by GitHub id, may send only a bare `review`,
 // `investigate` or `fix-up` with no AutoCraft login (carryOutTrusted); anything more from them is answered with those forms, at
 // most once an hour. Answers go through write.ts.
-import { actorOf, trustedUser, type AccessRow, type TrustedUser } from "../data/access/index.ts";
+import { actorOf, loadLowered, permKey, trustedUser, type AccessRow, type TrustedUser } from "../data/access/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -21,13 +21,13 @@ import { addAudit, repoDisabled, setting, SETTINGS, withSettingsSnapshot } from 
 import { sendRequest } from "./commands-request.ts";
 import { loadCommandWork, loadNudges, oldestQueuedCommandAt, pruneCommands as pruneCommandRows, queueCommands, recordNudges, refusalAnsweredSince, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
-import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "./git.ts";
 import { SYNC_RESERVE, backgroundWritesApplied, type Querier } from "../mirror.ts";
 import { readItemNow, type ItemReadNow } from "./item-read.ts";
 import { LOGIN } from "../access.ts";
 import { ghRepo, ownerOf, slugOf, writtenRepo } from "../owners.ts";
-import { appPermission, type AppPermission } from "../remote/permission.ts";
+import { appWrite, type AppPermission } from "../remote/permission.ts";
+import { loweredBelow, type LoweredLevel } from "../permissions/model.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { actRefusal, appSlug, githubIdentity, isOwnLogin, ownLogins } from "./identity.ts";
 import { pipelineLogin } from "./pipeline-account.ts";
@@ -133,10 +133,13 @@ type OpenPrsClosing = (db: Db, repo: string, issue: number) => Promise<number[]>
 /** One drain: where each settled row went (its state, result and whether an answer is to post), and the closing-PR reader. */
 type Drain = { settled: Map<number, Row>; closing: OpenPrsClosing };
 
-/** Write access from the app's answer; "transient" when GitHub could not answer or the app cannot ask (the command is tried again until it expires). */
-async function liveWrite(db: Db, r: Row, deps: CommandDeps): Promise<"ok" | "no" | "transient"> {
-  const p = await (deps.permission ?? ((d, login, repo) => appPermission(d, login, repo)))(db, r.login, r.repo).catch(() => ({ kind: "error" as const }));
-  return p.kind === "ok" ? (WRITE_PERMISSIONS.has(p.permission) ? "ok" : "no") : "transient";
+/**
+ * Write access from the app's answer and what an operator lowered (`lowered`, when the caller has read it); "transient" when GitHub
+ * could not answer or the app cannot ask (the command is tried again until it expires).
+ */
+async function liveWrite(db: Db, r: Row, deps: CommandDeps, lowered?: LoweredLevel | null): Promise<"ok" | "no" | "transient"> {
+  const w = await appWrite(db, r.login, r.repo, deps.permission, lowered);
+  return w.kind === "yes" ? "ok" : w.kind === "no" ? "no" : "transient";
 }
 
 async function restComment(repo: string, id: number): Promise<CommentNow> {
@@ -203,15 +206,15 @@ const quietFor = async (db: Db, d: Drain, r: Row): Promise<boolean> => {
 };
 
 /** The access row of `login` while it is bound to the GitHub id `github_id`; a login never bound counts as unknown. */
-export async function boundAccess(db: Db, r: { login: string; github_id: number }): Promise<AccessRow | null> {
-  return await actorOf(db, r.login, Number(r.github_id));
+export async function boundAccess(db: Db, r: { login: string; github_id: number; repo: string }): ReturnType<typeof actorOf> {
+  return await actorOf(db, r.login, Number(r.github_id), r.repo);
 }
 
 /**
  * The commenter's access row, read now, or null after settling the command without an answer: no AutoCraft login, a login never
  * bound to a GitHub account or bound to another one (`ignored`), a viewer, or anyone but an operator on a quiet pull request (`refused`).
  */
-async function knownCommenter(db: Db, d: Drain, r: Row, now: Date): Promise<AccessRow | null> {
+async function knownCommenter(db: Db, d: Drain, r: Row, now: Date): ReturnType<typeof boundAccess> {
   const access = await boundAccess(db, r);
   if (!access) { await settle(db, d, r, "ignored", null, now); return null; }
   if (access.role !== "operator" && access.role !== "maintainer") { await settle(db, d, r, "refused", "viewers cannot queue items", now); return null; }
@@ -330,7 +333,7 @@ const isStaff = (a: AccessRow | null): boolean => a?.role === "operator" || a?.r
  * this settles what a comment adds: who the commenter is, that the comment still says the same, the head it was written at for
  * an answer that may run work on a PR, and that it acts on its own item. "retry" when GitHub could not be read, "wait" while the
  * PR needs a read since the comment. A commenter the act rule would refuse for want of an AutoCraft role or of write access, who is
- * on the repo's trusted list, is carried out as a trusted user (carryOutTrusted); anyone else goes the way they did without it.
+ * on the repo's trusted list and not lowered there, is carried out as a trusted user (carryOutTrusted); anyone else goes the way they did without it.
  */
 async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: Date): Promise<Outcome> {
   const clock = deps.now ?? (() => new Date());
@@ -343,7 +346,11 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   }
   const bound = await boundAccess(db, r);
   // The trusted list is read only for a commenter the act rule refuses, so a maintainer's command costs nothing more.
-  const trusted = () => trustedUser(db, r.repo, Number(r.github_id));
+  // What an operator lowered on the repo wins over the list.
+  const trusted = async (): Promise<TrustedUser | null> => {
+    const listed = await trustedUser(db, r.repo, Number(r.github_id));
+    return listed && !await loweredOnRepo(db, r) ? listed : null;
+  };
   const entry = isStaff(bound) ? null : await trusted();
   if (entry) return await carryOutTrusted(db, d, r, deps, now, entry);
   if (!bound) return await nudge(db, d, r, deps, now);
@@ -353,7 +360,7 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   const read = await readAgain(db, d, r, deps, parsed);
   if (typeof read === "string") return read;
   const { again, text, names, head } = read;
-  const perm = await liveWrite(db, r, deps);
+  let perm = await liveWrite(db, r, deps, bound.lowered);
   if (perm === "transient") return "retry";
   const withoutWrite = perm === "no" ? await trusted() : null;
   if (withoutWrite) return await carryOutTrusted(db, d, r, deps, now, withoutWrite, read);
@@ -361,6 +368,8 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) { await expire(db, d, r, now); return "settled"; }
   const access = await knownCommenter(db, d, r, now);
   if (!access) return "settled";
+  // Lowered while GitHub was asked.
+  if (loweredBelow(access.lowered, "act")) perm = "no";
   if (head !== undefined && await waitsForRead(db, r, now)) return "wait";
   const actor = { login: r.login, canWrite: async (repo: string) => repo === r.repo && perm === "ok", githubId: Number(r.github_id) };
   // An answer from someone the act rule refuses is answered under the repo's comment approval, as the queue rule's refusals are.
@@ -385,6 +394,9 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   }
   return "settled";
 }
+
+/** Whether an operator lowered the commenter on the repo below acting, read now. */
+const loweredOnRepo = async (db: Db, r: Row): Promise<boolean> => loweredBelow((await loadLowered(db, [{ login: r.login, repo: r.repo }])).get(permKey(r.login, r.repo)), "act");
 
 const changedLine = (r: Row): string => t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` });
 
@@ -432,6 +444,8 @@ async function carryOutTrusted(db: Db, d: Drain, r: Row, deps: CommandDeps, now:
   if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) { await expire(db, d, r, now); await record("expired", null); return "settled"; }
   if (got.head !== undefined && await waitsForRead(db, r, now)) return "wait";
   if (got.head === null) return await refuse(changedLine(r));
+  // Lowered while the comment was read again: the list does not stand against it (carryOutAnswer checks the same after its reads).
+  if (await loweredOnRepo(db, r)) return await refuse(NOT_RUN);
   try {
     const out = await sendRequest(db, {
       repo: r.repo, number: r.number, login: trustedActor(r.login), githubId: Number(r.github_id), commentId: Number(r.comment_id), text: cmd.word, names: got.names, canWrite: false,

@@ -6,11 +6,17 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { createToken, listTokens } from "../src/dash/mcp/tokens.ts";
+import { addLogin } from "../src/access.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-tokens-")), "t.db"));
+for (const login of ["mia", "zed"]) {
+  await addLogin(db, "cli", login, "maintainer", null);
+  await grantWrite(db, login);
+}
 
 const env = (canAnswer: boolean, credential: McpEnv["credential"] = "connector"): McpEnv => ({
   db, baseUrl: null, credential, canAnswer, expensive: () => 0, commandItems: () => 0,

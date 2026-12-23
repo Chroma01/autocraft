@@ -6,7 +6,9 @@ import { freshConfig } from "../control/settings.ts";
 import type { Config } from "../control/types.ts";
 import { addAudit } from "../control/audit.ts";
 import type { AccessRow, Login, RemovedSummary, Role } from "./types.ts";
-import { roleLive } from "./permissions.ts";
+import { copyRepoLimits, limitCounts, moveRepoLimits } from "./limits.ts";
+import type { LoweredLevel } from "../../permissions/model.ts";
+import { holdsCredentialsExpr } from "./fragments.ts";
 
 /** Why a change to the access list was refused; `message` is the text the dashboard and the CLI show. */
 export class AccessRefused extends Error {
@@ -46,6 +48,12 @@ export async function loginsWithRole(db: Db, roles: readonly Role[]): Promise<Lo
   return (await q.all(q.k.selectFrom("main.access").select("login").where("role", "in", [...roles]).where("source", "is", null))).map((r) => r.login);
 }
 
+/** Whether the login holds `credentials` as last confirmed (holdsCredentialsExpr). */
+export async function writesSomewhere(db: Db, login: Login, nowMs: number = Date.now()): Promise<boolean> {
+  const q = queryDb(db);
+  return !!await q.get(q.k.selectFrom("main.access as a").select("a.login").where((eb) => kx.ciEq(db, "a.login", eb.val(login))).where((eb) => holdsCredentialsExpr(db, eb, "a.login", nowMs)));
+}
+
 /** Number of operators. */
 export async function countOperators(db: Db): Promise<number> {
   const q = queryDb(db);
@@ -76,7 +84,8 @@ export type LapseReason = "no-write" | "renamed";
  * granted it; one `db.write`. "blocked" when an operator removed the login or the GitHub account under any login; "exists" when
  * the login is on the list already; "renamed" when an operator's row is bound to the same GitHub account under another login, so a
  * renamed account does not get past what an operator set for it. Every `github` row of the account under an earlier login is removed
- * in the same transaction (`moved`, whose workspaces the caller closes), also when the insert then finds the login added meanwhile.
+ * in the same transaction, its repo limits copied to the new one (`moved`, whose workspaces the caller closes), also when the insert then finds the login added meanwhile.
+ * The limits an earlier login of the account kept after its row was removed (limits.ts moveRepoLimits) move to the new login as well.
  */
 export async function addLoginByWrite(db: Db, row: { login: Login; githubId: number; repos: readonly string[] }): Promise<{ result: "added" | "blocked" | "exists" | "renamed"; moved: Login[] }> {
   const q = queryDb(db);
@@ -88,7 +97,12 @@ export async function addLoginByWrite(db: Db, row: { login: Login; githubId: num
       .where((eb) => eb.not(kx.ciEq(db, "login", eb.val(row.login)))));
     if (others.some((o) => o.source !== "github")) return refused("renamed");
     const moved: Login[] = [];
-    for (const o of others) if (await removeLogin(db, GITHUB_WRITE, o.login, { lapsed: "renamed" })) moved.push(o.login);
+    for (const o of others) {
+      await copyRepoLimits(db, o.login, row.login);
+      if (await removeLogin(db, GITHUB_WRITE, o.login, { lapsed: "renamed" })) moved.push(o.login);
+    }
+    // Limits left under logins whose rows lapsed (GitHub answered no write access) move to the new login too.
+    await moveRepoLimits(db, row.githubId, row.login);
     const at = new Date().toISOString();
     const r = await q.run(q.k.insertInto("main.access").values({
       login: row.login, role: "maintainer", added_by: GITHUB_WRITE, added_at: at, note: null, github_id: row.githubId, source: "github", source_checked_at: at,
@@ -111,15 +125,6 @@ export async function listAccessBlocks(db: Db): Promise<{ login: string; by: str
   return await q.all(q.k.selectFrom("main.access_blocks").select(["login", "by", "at"]).orderBy(kx.nocase(db, "login")));
 }
 
-/**
- * Access rows by lower-cased login, for the checks that read the role alone (Discord, alerts, notes): a `github` row GitHub has not
- * confirmed within HOLD_MAX is left out, as if the login were not on the list, until a confirmed sign-in.
- */
-export async function loadLiveAccess(db: Db, logins: readonly Login[]): Promise<Map<string, AccessRow>> {
-  const now = Date.now();
-  return new Map([...(await loadAccess(db, logins))].filter(([, r]) => roleLive(r, now)));
-}
-
 /** `github` rows GitHub last confirmed before `beforeIso` (or never), each with whether it still has a session. */
 export async function unconfirmedLogins(db: Db, beforeIso: string): Promise<{ login: Login; sessions: boolean }[]> {
   const q = queryDb(db);
@@ -130,16 +135,16 @@ export async function unconfirmedLogins(db: Db, beforeIso: string): Promise<{ lo
 }
 
 /**
- * Ends the sessions (and cached permissions) of a `github` row whose write access GitHub has not confirmed for too long (since
- * `staleBefore` when given, read inside the transaction); the row stays, so a sign-in that GitHub confirms goes on with it. Audited
- * when a session ended; one `db.write`.
+ * Ends the sessions of a `github` row whose write access GitHub has not confirmed for too long (since `staleBefore` when given,
+ * read inside the transaction); the row stays, so a sign-in that GitHub confirms goes on with it, and so do the cached permissions,
+ * which age on their own and which the login's Task Runners count on. Audited when a session ended; one `db.write`.
  */
 export async function endUnconfirmedSessions(db: Db, login: Login, staleBefore?: string): Promise<number> {
   return await db.write(async () => {
     const q = queryDb(db);
     const row = await q.get(q.k.selectFrom("main.access").select("source_checked_at").where((eb) => kx.ciEq(db, "login", eb.val(login))).where("source", "=", "github"));
     if (!row || (staleBefore && row.source_checked_at !== null && row.source_checked_at >= staleBefore)) return 0;
-    const sessions = await endLoginSessions(db, login);
+    const sessions = Number((await q.run(q.k.deleteFrom("main.sessions").where((eb) => kx.ciEq(db, "login", eb.val(login))))).changes);
     if (sessions) await addAudit(db, [{ login: GITHUB_WRITE, action: "session-revoke", target: login, details: { reason: "unconfirmed", sessions } }]);
     return sessions;
   });
@@ -194,6 +199,9 @@ export async function removeLogin(db: Db, by: string, login: Login, o?: { keepOp
     const row = await rowOf(db, login).catch((e: unknown) => { if (o?.lapsed && e instanceof AccessRefused) return null; throw e; });
     if (!row || (o?.lapsed && row.source !== "github")) return null;
     if (o?.keepOperator) await keepAnOperator(db, row);
+    // The login's limits keep the GitHub account, so they follow it to another login (addLoginByWrite). One already marked is another
+    // account's, left under the login before this one took it: it keeps its mark.
+    if (row.github_id !== null) await q.run(q.k.updateTable("main.repo_level_limits").set({ github_id: row.github_id }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))).where("github_id", "is", null));
     await q.run(q.k.deleteFrom("main.access").where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     const sessions = await endLoginSessions(db, row.login);
     // Re-adding the login later must not bring its old agent tokens back.
@@ -310,11 +318,14 @@ export async function bindGithubId(db: Db, login: Login, id: number): Promise<"o
   return row && row.github_id !== null && Number(row.github_id) === id ? "ok" : "mismatch";
 }
 
-/** The access row, only while it is bound to that GitHub id. */
-export async function actorOf(db: Db, login: Login, githubId: number): Promise<AccessRow | null> {
+/** The access row, only while it is bound to that GitHub id, with what an operator lowered the login to on `repo`, in one read. */
+export async function actorOf(db: Db, login: Login, githubId: number, repo: string): Promise<(AccessRow & { lowered: LoweredLevel | null }) | null> {
   const q = queryDb(db);
-  const row = await q.get(q.k.selectFrom("main.access").select(kx.cols("access")).$narrowType<{ role: Role }>().where((eb) => kx.ciEq(db, "login", eb.val(login))));
-  return row && row.github_id !== null && Number(row.github_id) === githubId ? row : null;
+  const row = await q.get(q.k.selectFrom("main.access").select(kx.cols("access")).$narrowType<{ role: Role }>()
+    .select((eb) => eb.selectFrom("main.repo_level_limits as l").select("l.level").where(kx.ciEq(db, "l.login", "main.access.login")).where("l.repo", "=", repo)
+      .where((inner) => limitCounts(db, inner, "l.login")).as("lowered"))
+    .where((eb) => kx.ciEq(db, "login", eb.val(login))));
+  return row && row.github_id !== null && Number(row.github_id) === githubId ? { ...row, lowered: row.lowered as LoweredLevel | null } : null;
 }
 
 /** The app bot logins (bare slug and `<slug>[bot]` of the registered app and every slug seen) plus the box login, lower case. */

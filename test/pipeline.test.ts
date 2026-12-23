@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import type { Job, JobDetail, JobList, PipelineOverview } from "../web/src/api/types.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
 
@@ -27,7 +28,7 @@ mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "pipeline-test-"));
 const dbFile = join(dir, "dash.db");
 const permsFile = join(dir, "perms.json");
-writeFileSync(permsFile, "{}");
+writeFileSync(permsFile, JSON.stringify({ maint: { photocraft: "write" } }));
 
 const db = await connectDb(dbFile);
 let base = "";
@@ -37,6 +38,7 @@ before(async () => {
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
+  await grantWrite(db, "maint");
   await trackRepo(db, "cli", "home-org/photocraft");
   await scopeToTracked(db);
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });

@@ -492,6 +492,14 @@ test("the approver's write access is read right before the landing: one who lost
   await kept.pass();
   assert.equal(await kept.w.remoteMain(), kept.c2, "both cars landed");
   await kept.w.db.close();
+
+  // An operator's lowering refuses the approver as a lost GitHub permission does.
+  const lowered = await approvedCars(() => ({ kind: "ok", permission: "write" }));
+  await lowered.w.db.prepare("INSERT INTO repo_level_limits (login, repo, level, set_by, set_at) VALUES ('mira', 'app', 'read', 'boss', ?)").run(T0);
+  await lowered.pass();
+  assert.equal(await lowered.w.remoteMain(), lowered.m0);
+  assert.deepEqual(lowered.left().map((e) => e.number), [1]);
+  await lowered.w.db.close();
 });
 
 test("an outage that hides several approvers' access merges nothing and asks nobody, counts once however often the lane passes, and the PRs go on once a read works", async () => {

@@ -15,7 +15,7 @@ import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
 import { shownRef, shownRepo } from "../../owners.ts";
 import { historyFor } from "../api/v2/common.ts";
-import { quietHidden, visibleTo } from "../api/visible.ts";
+import { quietHidden, seesInternals, visibleTo } from "../api/visible.ts";
 import { itemRunnerReasons } from "../api/v2/runners.ts";
 import type { User } from "../types.ts";
 
@@ -52,9 +52,9 @@ async function triesOf(db: Db, taskId: number, link: (path: string) => string): 
 }
 
 /**
- * `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a reader who may not see it (quietHidden) its state only. Operators and
- * maintainers, who may read transcripts, also get the shown task's tries with their transcript links (`link` makes a dashboard
- * path a URL), and the running try's link in the header. Staff also get `runners`: for each queued model task, whether each Task
+ * `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a reader who may not see it (quietHidden) its state only. A reader who sees
+ * the repo's internals, and so its transcripts, also gets the shown task's tries with their transcript links (`link` makes a dashboard
+ * path a URL), and the running try's link in the header. and `runners`: for each queued model task, whether each Task
  * Runner login its route considers takes it now and why not. `head`: a pull request's head in the mirror (null for an issue), which
  * `command` and `run_skill` take back as the head the user saw.
  */
@@ -62,7 +62,7 @@ export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (p
   const v = await view(db, item, { waits: true });
   const ref = refOf(item);
   if (!v) return null;
-  const staff = user.role === "operator" || user.role === "maintainer";
+  const staff = await seesInternals(db, { user }, item.repo);
   if ((await quietHidden(db, { user }, [itemId(item)])).has(itemId(item))) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
   const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
   const runners = staff ? await itemRunnerReasons(db, item) : [];

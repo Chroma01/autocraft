@@ -16,10 +16,10 @@ import { CORE_LIMITS, DEFAULT_PER_DAY, LIMIT_STEPS } from "../../runner/autopilo
 import { loadSteps } from "../../runner/steps.ts";
 import type { Req } from "../types.ts";
 import { pipelineSwitch, type PipelineSwitch } from "./limits.ts";
-import { canSeeInternals } from "./staff.ts";
 import { stepTitle } from "./step-title.ts";
 import { hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
+import { hiddenInternals, isWriter } from "./visible.ts";
 
 /**
  * Where a tripped breaker's row goes for staff: the items its evidence names (`photocraft#12`, `photocraft#12@1a2b3c4d`,
@@ -43,11 +43,12 @@ const areaOf = (id: string): HealthProblem["area"] =>
   id === "runner" ? "runner" : id.startsWith("deadline:") ? "deadline" : id === "core" ? "liveness" : id.startsWith("worker:") || id === "build-queue" ? "workers" : id === "user-tokens" ? "account" : "sync";
 
 /** Facts several problem lists read, so the Jev outage and the red main branches are read once per request. */
-export type ProblemFacts = { hidden: HiddenRepos; staff: boolean; nowMs: number; facts: Pick<AttentionFacts, "health" | "failedJobs">; ci: MainCiRepoRow[] };
+/** `hidden`: the repos the reader may not see, whose problems are left out; `inside`: those whose internals (raw text) the reader may not see, a superset of `hidden`. */
+export type ProblemFacts = { hidden: HiddenRepos; inside: HiddenRepos; staff: boolean; nowMs: number; facts: Pick<AttentionFacts, "health" | "failedJobs">; ci: MainCiRepoRow[] };
 
 /** The pipeline switch, the health checks that are not ok, the Jev outage, red main branches of repos whose pipeline is on and the last hour's failed jobs. */
 export async function healthProblems(db: Db, o: ProblemFacts): Promise<{ state: PipelineSwitch; problems: HealthProblem[] }> {
-  const { hidden, staff, facts, ci } = o;
+  const { hidden, inside, staff, facts, ci } = o;
   // Repos with the pipeline off are off by design; their red mains stay on the Main CI page.
   const on = new Set([...facts.health.tracked.values()].filter((r) => r.on).map((r) => r.name));
   const [state, outage, checks] = await Promise.all([
@@ -59,7 +60,7 @@ export async function healthProblems(db: Db, o: ProblemFacts): Promise<{ state: 
   if (!state.enabled) out.push({ id: "pipeline", area: "pipeline", tone: "warn", text: `Pipeline is ${state.draining ? "draining" : "off"}${state.changedBy ? `, switched ${state.draining ? "to drain" : "off"} by ${state.changedBy}` : ""}`, to: "/pipeline", since: state.changedAt });
   for (const c of checks) {
     if (c.state === "ok" || (c.repo !== undefined && isHiddenRepo(hidden, c.repo))) continue;
-    out.push({ id: c.id, area: areaOf(c.id), tone: c.state === "fail" ? "bad" : "warn", text: staff ? c.text : c.brief, to: c.to, since: c.since, ...(c.ackStep ? { ackStep: c.ackStep } : {}), ...(c.ack ? { ack: c.ack } : {}) });
+    out.push({ id: c.id, area: areaOf(c.id), tone: c.state === "fail" ? "bad" : "warn", text: staff && (c.repo === undefined || !isHiddenRepo(inside, c.repo)) ? c.text : c.brief, to: c.to, since: c.since, ...(c.ackStep ? { ackStep: c.ackStep } : {}), ...(c.ack ? { ack: c.ack } : {}) });
   }
   if (outage) out.push({ id: "jev", area: "jev", tone: "warn", text: `Jev is unavailable: ${clip(outage.reason, 100)}`, to: "/admin/inference", since: outage.since });
   for (const r of ci.filter((x) => x.state === "red" && on.has(x.repo))) {
@@ -81,17 +82,19 @@ export async function healthProblems(db: Db, o: ProblemFacts): Promise<{ state: 
 }
 
 export async function health(db: Db, req: Req): Promise<Health> {
+  // Everyone reads the problems of the repos they see; the raw text of a repo's problem only a reader who sees that repo's internals.
+  const staff = await isWriter(db, req);
   const hidden = await hiddenRepos(db, req);
-  const staff = canSeeInternals(req);
+  const inside = staff ? await hiddenInternals(db, req) : hidden;
   const nowMs = Date.now();
   const [facts, ci, steps] = await Promise.all([
     loadAttention(db, { hidden }, { nowMs, health: healthOptions(), limits: { steps: LIMIT_STEPS, defaults: DEFAULT_PER_DAY } }),
     mainCiRepos(db, hidden, nowMs), loadSteps(),
   ]);
-  const { state, problems } = await healthProblems(db, { hidden, staff, nowMs, facts, ci });
+  const { state, problems } = await healthProblems(db, { hidden, inside, staff, nowMs, facts, ci });
   for (const trip of facts.stops.trips) {
-    const why = blankIfHidden(trip.reason, hidden);
-    problems.push({ id: `breaker:${trip.stage}`, area: "breaker", tone: "bad", text: trip.stage.startsWith("merge:") ? clip(trainOffText(trip.stage.slice("merge:".length), { ...trip, reason: why }), 160) : `${stepTitle(trip.stage)} is stopped by its breaker${why ? `: ${clip(why, 120)}` : ""}`, to: tripTarget(trip, hidden, staff), since: trip.trippedAt });
+    const why = blankIfHidden(trip.reason, inside);
+    problems.push({ id: `breaker:${trip.stage}`, area: "breaker", tone: "bad", text: trip.stage.startsWith("merge:") ? clip(trainOffText(trip.stage.slice("merge:".length), { ...trip, reason: why }), 160) : `${stepTitle(trip.stage)} is stopped by its breaker${why ? `: ${clip(why, 120)}` : ""}`, to: tripTarget(trip, inside, staff), since: trip.trippedAt });
   }
   for (const l of facts.stops.zeroLimits) problems.push({ id: `limit:${l.step}`, area: "limit", tone: "warn", text: `${CORE_LIMITS.find((c) => c.step === l.step)?.label ?? steps.get(l.step)?.title ?? l.step} is paused (limit 0 a day)`, to: "/pipeline", since: null });
   // The signed-in person's own stored token can no longer be refreshed, so merges and closes they approve cannot run as them.

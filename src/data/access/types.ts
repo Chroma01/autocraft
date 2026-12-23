@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
+import type { RepoLevel } from "../../permissions/model.ts";
 
 export type Role = "operator" | "maintainer" | "viewer";
 /** Compared without letter case; keyed maps use the lower-cased login. */
@@ -11,11 +12,9 @@ export type PermKey = string;
 export type Sealed = string & { readonly __sealed: true };
 
 export type AccessRow = Omit<Selectable<DB["access"]>, "role"> & { role: Role };
-export type PermRow = Selectable<DB["repo_permissions"]>;
-export type PermEntry = { permission: string; checkedAt: string };
 export type RemovedSummary = { login: string; role: string | null; sessions: number; tokens: number; userTokens: number; links: number };
 
-export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: PermEntry | null };
+export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: RepoLevel | null };
 export type ActRefusal = "no-login" | "no-role" | "no-write" | "box-identity";
 export type ActVerdict =
   | { ok: true; role: "operator" | "maintainer"; basis: "live" | "cached" }
@@ -40,7 +39,7 @@ export type TokenScopes = { canAnswer?: boolean; canAgent?: boolean; canRun?: bo
 /** `taskRunner`: a runner credential approved from a Task Runner's login (mcp_tokens.task_runner). */
 export type NewToken = { login: string; hash: string; label: string | null; kind: string; scopes: TokenScopes; expiresAt: string; parentId?: number | null; taskRunner?: boolean; cfTokenId?: string | null };
 export type RunnerTokenRow = Pick<McpTokenRow, "id" | "label" | "created_at" | "expires_at" | "can_agent" | "can_answer">;
-export type McpCaller = McpTokenRow & { role: Role | null; source: string | null; source_checked_at: string | null; workspaces: number; workspaces_off: number; task_runner: number; cf_token_id: string | null; reported_at: number | string | null };
+export type McpCaller = McpTokenRow & { role: Role | null; workspaces: number; workspaces_off: number; task_runner: number; cf_token_id: string | null; reported_at: number | string | null };
 export type RunnerLoginRow = Selectable<DB["runner_logins"]>;
 export type NewRunnerLogin = Pick<RunnerLoginRow, "user_code" | "secret_hash" | "label" | "machine" | "ip" | "helper_version" | "created_at" | "expires_at" | "want_agent" | "want_answer"> & Partial<Pick<RunnerLoginRow, "want_runner">>;
 export type LoginState = { state: string; token?: string };

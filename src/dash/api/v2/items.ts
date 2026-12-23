@@ -82,15 +82,19 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
   const text = q.get("q") ?? "";
   if (text.length > Q_MAX) throw new HttpError(400, `q is longer than ${Q_MAX} characters`);
   const r = await reader(db, req);
-  const { query, search, unknown } = readSearch(text, repos, repo, r.staff);
-  const who = { login: req.user.login ?? null, staff: r.staff };
+  // The staff qualifiers say something about quiet pull requests: they apply where the reader sees every searched repo's internals.
+  const staff = repo ? r.inside(repo) : repos.every((x) => r.inside(x));
+  const { query, search, unknown } = readSearch(text, repos, repo, staff);
+  const who = { login: req.user.login ?? null, staff };
   const page = await loadCoreList(db, {
     repos, label: labelParam(q.get("label")), kind: (kind as ItemKind | null) ?? undefined, mine: q.get("mine") === "1" ? req.user.login : undefined, cursor: q.get("cursor") ?? undefined, limit,
     query, reader: who, ...search,
   });
-  const presetQueries = PRESETS.map((p) => ({ id: p.id, query: forReader(parseItemQuery(p.query), r.staff) }));
+  // The preset counts are over every visible repo, so they follow the reader's view of all of them, not of the selected one.
+  const staffAll = all.every((x) => r.inside(x));
+  const presetQueries = PRESETS.map((p) => ({ id: p.id, query: forReader(parseItemQuery(p.query), staffAll) }));
   const [vs, cards, counts, presets, facts] = await Promise.all([
-    views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, who, presetQueries), loadRowFacts(db, page.items, who),
+    views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, { ...who, staff: staffAll }, presetQueries), loadRowFacts(db, page.items, who),
   ]);
   const probes = query.terms.some((t) => !VEIL_SAFE.includes(t.key));
   const rows: ItemsRow[] = [];

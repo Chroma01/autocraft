@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useApi, useQuery } from "../../api/client";
 import type { AccessBlock, AccessEntry, AccessToken, Role, SessionInfo } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
@@ -19,6 +20,7 @@ import { Page } from "../../ui/organisms/Page";
 import { Select } from "../../ui/atoms/Select";
 import { Th } from "../../ui/atoms/Th";
 import { ROLE_LABEL, ROLES } from "./parts";
+import { PersonRepos, RepoSummary } from "./accessLevels";
 import { useWrite } from "../../lib/hooks";
 import { useNow } from "../../lib/useNow";
 import { t } from "../../../../src/i18n/index.ts";
@@ -50,6 +52,10 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
   const [login, setLogin] = useState("");
   const [role, setRole] = useState<Role>("viewer");
   const [note, setNote] = useState("");
+  // The person whose repos are open is in the URL (`?person=login`).
+  const [sp, setSp] = useSearchParams();
+  const open = sp.get("person");
+  const toggle = (l: string) => setSp((p) => { if (open === l) p.delete("person"); else p.set("person", l); return p; }, { replace: true });
   const counts = ROLES.map((r) => plural(entries.filter((e) => e.role === r).length, r)).join(", ");
   const add = () =>
     void write.run("add", () => api.access.add({ login: login.trim(), role, note: note.trim() || undefined })).then((ok) => {
@@ -91,53 +97,66 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
                 <span className="ml-auto" />
                 <RolePicker e={e} write={write} />
               </div>
+              <RepoSummary e={e} open={open === e.login} onToggle={() => toggle(e.login)} />
               <div className="mt-1 text-xs text-ink/55">
-                Added {day(e.addedAt)} <AddedBy e={e} /> · {plural(e.sessions, "session")}
+                Added {day(e.addedAt)} by {e.addedBy ?? "–"} · {plural(e.sessions, "session")}
               </div>
               {e.note && <div className="mt-0.5 text-xs text-ink/65">{e.note}</div>}
-              <div className="mt-1 flex justify-end gap-2">
-                {e.viaGithub && <Keep e={e} write={write} />}
+              <div className="mt-1 flex justify-end">
                 <Remove e={e} write={write} />
               </div>
+              {open === e.login && <PersonRepos login={e.login} />}
             </li>
           ))}
         </ul>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[820px] border-collapse text-sm">
+          <table className="w-full min-w-[900px] border-collapse text-sm">
             <thead className="bg-ink/[0.03] text-xs">
               <tr className="border-b border-line">
                 <Th>Login</Th>
                 <Th className="w-[150px]">Role</Th>
-                <Th className="w-[230px]">Added</Th>
+                <Th className="w-[200px]">{t("Repos")}</Th>
+                <Th className="w-[180px]">Added</Th>
                 <Th>Note</Th>
                 <Th right className="w-[80px]">Sessions</Th>
-                <th className="w-[170px]" aria-label="Actions" />
+                <th className="w-[120px]" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
               {entries.map((e) => (
-                <tr key={e.login} className="h-10 border-b border-line last:border-0 hover:bg-ink/[0.03]">
+                <Fragment key={e.login}>
+                <tr className="h-10 border-b border-line last:border-0 hover:bg-ink/[0.03]">
                   <td className="px-3">
                     <Who login={e.login} me={me} />
                   </td>
                   <td className="px-3">
                     <RolePicker e={e} write={write} />
                   </td>
-                  <td className="num whitespace-nowrap px-3 text-ink/65">
-                    {day(e.addedAt)} <AddedBy e={e} />
+                  <td className="px-3">
+                    <RepoSummary e={e} open={open === e.login} onToggle={() => toggle(e.login)} />
                   </td>
-                  <td className="max-w-[280px] truncate px-3 text-ink/70" title={e.note ?? undefined}>
+                  <td className="num whitespace-nowrap px-3 text-ink/65">
+                    {day(e.addedAt)} by {e.addedBy ?? "–"}
+                  </td>
+                  <td className="max-w-[160px] truncate px-3 text-ink/70" title={e.note ?? undefined}>
                     {e.note ?? ""}
                   </td>
                   <td className="num px-3 text-right">{e.sessions || <span className="text-ink/30">–</span>}</td>
                   <td className="px-3">
-                    <div className="flex items-center justify-end gap-1">
-                      {e.viaGithub && <Keep e={e} write={write} />}
+                    <div className="flex items-center justify-end">
                       <Remove e={e} write={write} />
                     </div>
                   </td>
                 </tr>
+                {open === e.login && (
+                  <tr className="border-b border-line last:border-0">
+                    <td colSpan={7} className="px-3 pb-3">
+                      <PersonRepos login={e.login} />
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -175,21 +194,6 @@ function RolePicker({ e, write }: { e: AccessEntry; write: Write }) {
         </option>
       ))}
     </Select>
-  );
-}
-
-function AddedBy({ e }: { e: AccessEntry }) {
-  return e.viaGithub ? <Badge>via GitHub write</Badge> : <>by {e.addedBy ?? "–"}</>;
-}
-
-/** Makes a row GitHub write access added the operator's: it stays whatever GitHub grants later. */
-function Keep({ e, write }: { e: AccessEntry; write: Write }) {
-  const api = useApi();
-  return (
-    <Button size="sm" aria-label={`Keep ${e.login} as ${ROLE_LABEL[e.role].toLowerCase()}`} loading={write.busy === `role:${e.login}`}
-      onClick={() => void write.run(`role:${e.login}`, () => api.access.setRole(e.login, e.role))} className="max-md:h-11">
-      Keep
-    </Button>
   );
 }
 

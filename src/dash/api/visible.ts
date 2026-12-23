@@ -4,12 +4,11 @@ import { HttpError } from "../server/util.ts";
 import type { RepoNames } from "../../../web/src/api/types.ts";
 import type { Req, User } from "../types.ts";
 import { securityRepo } from "../../security/rules.ts";
-import { canSeeInternals, isAddedStaff } from "./staff.ts";
+import { reposWith } from "../repo-access.ts";
 import { listQuietPrs, loadQuiet } from "../../data/security/index.ts";
 import type { Db } from "../../db/index.ts";
 import { knownNames, loadVisibilityInputs } from "../../data/views/visibility.ts";
 import type { VisibilityInputs } from "../../data/views/types.ts";
-import { HOLD_MAX, isWrite, loadPermissionsForRepos } from "../../data/access/index.ts";
 
 export { excludeHiddenExpr } from "../../data/views/visibility.ts";
 
@@ -89,30 +88,50 @@ export async function hiddenRepos(db: Db, req: Req): Promise<HiddenRepos> {
 
 const repoOfRef = (ref: string): string => ref.slice(0, ref.lastIndexOf("#"));
 
-/**
- * Quiet pull requests (`repo#number`) the requester may not see: none for operators and the maintainers an operator added, every one
- * for a viewer, and for a maintainer by GitHub write access those of the repos outside scanRepos. `refs`: only these are looked up.
- */
-export async function quietHidden(db: Db, req: Pick<Req, "user">, refs?: readonly string[]): Promise<Set<string>> {
-  if (isAddedStaff(req.user)) return new Set();
-  const all = refs ? await loadQuiet(db, [...refs]) : await listQuietPrs(db);
-  if (!canSeeInternals(req) || !all.size) return all;
-  const seen = new Set(await scanRepos(db, req, [...new Set([...all].map(repoOfRef))]));
-  return new Set([...all].filter((ref) => !seen.has(repoOfRef(ref))));
+const insideMemo = new WeakMap<Req["user"], Promise<Set<string>>>();
+
+/** The visible repos whose internals the requester sees (`internals`, src/permissions/model.ts); read once per request. */
+export function internalRepos(db: Db, req: Pick<Req, "user">): Promise<Set<string>> {
+  let p = insideMemo.get(req.user);
+  if (!p) insideMemo.set(req.user, (p = visibleTo(db, req.user).then((repos) => reposWith(db, req.user, "internals", repos))));
+  return p;
 }
 
-/**
- * Of the repos the requester sees, those whose security scans and quiet fixes it sees too: every one for operators and the
- * maintainers an operator added, none for a viewer, and for a maintainer by GitHub write access the ones its cached permission
- * says it may write. That cache is the session's own grant check (src/dash/server/write-access.ts), read again every
- * PERM_READ_TTL while the session is used; one GitHub failed to confirm within HOLD_MAX counts for nothing.
- */
+/** Whether the requester sees the internals of some repo, and with them the aggregates that name none (`aggregates`). */
+export const isWriter = async (db: Db, req: Pick<Req, "user">): Promise<boolean> => req.user.role === "operator" || (await internalRepos(db, req)).size > 0;
+
+/** Whether the requester sees the internals of `repo`; of a row that names no repo, only one who sees every tracked repo's. */
+export async function seesInternals(db: Db, req: Pick<Req, "user">, repo: string | null): Promise<boolean> {
+  if (req.user.role === "operator") return true;
+  const inside = await internalRepos(db, req);
+  if (repo !== null) return inside.has(repo);
+  return inside.size > 0 && [...(await loadVisibilityInputs(db)).tracked.keys()].every((r) => inside.has(r));
+}
+
+/** hiddenRepos for stored internals: every known repo whose internals the requester does not see; `within` narrows it to those too. */
+export async function hiddenInternals(db: Db, req: Req): Promise<HiddenRepos> {
+  if (req.user.role === "operator") return hiddenRepos(db, req);
+  const inside = await internalRepos(db, req);
+  const list = (await visibleRepos(db, req)).filter((r) => inside.has(r));
+  const known = knownNames(await inputsOf(db, req));
+  const held = new Set(list);
+  return Object.assign([...known.filter((r) => !held.has(r)), ...known.filter((r) => !held.has(r)).map(securityRepo)], { visible: [...list, ...list.map(securityRepo)] });
+}
+
+/** Quiet pull requests (`repo#number`) the requester may not see: those of the repos whose internals it does not. `refs`: only these are looked up. */
+export async function quietHidden(db: Db, req: Pick<Req, "user">, refs?: readonly string[]): Promise<Set<string>> {
+  if (req.user.role === "operator") return new Set();
+  const all = refs ? await loadQuiet(db, [...refs]) : await listQuietPrs(db);
+  if (!all.size) return all;
+  const inside = await internalRepos(db, req);
+  return new Set([...all].filter((ref) => !inside.has(repoOfRef(ref))));
+}
+
+/** Of the repos the requester sees, those whose security scans and quiet fixes it sees too. */
 export async function scanRepos(db: Db, req: Pick<Req, "user">, visible: readonly string[]): Promise<string[]> {
-  if (!canSeeInternals(req)) return [];
-  if (!req.user.auto) return [...visible];
-  const perms = await loadPermissionsForRepos(db, req.user.login, [...visible]);
-  const now = Date.now();
-  return visible.filter((r) => { const p = perms.get(r); return !!p && isWrite(p.permission) && now - Date.parse(p.checkedAt) < HOLD_MAX; });
+  if (req.user.role === "operator") return [...visible];
+  const inside = await internalRepos(db, req);
+  return visible.filter((r) => inside.has(r));
 }
 
 /**

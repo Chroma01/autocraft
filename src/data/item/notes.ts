@@ -4,8 +4,9 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemEvent, ItemKey } from "../../item/contract.ts";
-import { isWrite, loadPermissions, permKey } from "../access/permissions.ts";
-import { loadLiveAccess } from "../access/roles.ts";
+import { answerOf, lastAnswer, type RepoLevel, type RepoPermission } from "../../permissions/model.ts";
+import { HOLD_MAX, loadPermissions, permKey } from "../access/permissions.ts";
+import { loadAccess } from "../access/roles.ts";
 import { loadVisibilityInputs } from "../views/visibility.ts";
 
 export type NoteRow = { id: number; item: ItemKey; from: string; to: string; text: string; at: string; readAt: string | null };
@@ -42,20 +43,29 @@ export async function markNotesRead(db: Db, item: ItemKey, login: string, at: st
 }
 
 /**
+ * Whether the person holds the permission on a repo by the level last read: a row an operator added keeps it by the last answer, however
+ * old; one GitHub write access added (`source` github) only while GitHub confirmed it within HOLD_MAX, as its credentials and workspaces
+ * do, so someone who lost write and never signed in again drops out.
+ */
+function holds(user: { source: string | null }, level: RepoLevel | undefined, p: RepoPermission): boolean {
+  return user.source === "github" ? answerOf(level, p, { yesMs: HOLD_MAX, noMs: HOLD_MAX, now: Date.now() }) === "yes" : lastAnswer(level, p) === "yes";
+}
+
+/**
  * Whom a note on an item of `repo` may reach: AutoCraft users who can see the repo (operators, a public repo, or a cached read
- * permission or better), and only operators and maintainers when the item is quiet (a maintainer by GitHub write access only
- * with a cached write permission on the repo). `to` holds each login as AutoCraft knows it.
+ * permission or better), and only those who see the repo's internals when the item is quiet (operators, or a cached
+ * write permission; for someone GitHub write access added, one confirmed within HOLD_MAX). `to` holds each login as AutoCraft knows it.
  */
 export async function noteAudience(db: Db, repo: string, logins: readonly string[], quiet: boolean): Promise<{ to: string[]; refused: string[] }> {
-  const [users, perms, inputs] = await Promise.all([loadLiveAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo }))), loadVisibilityInputs(db)]);
+  const [users, perms, inputs] = await Promise.all([loadAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo }))), loadVisibilityInputs(db)]);
   const isPublic = inputs.repos.get(repo)?.visibility?.toLowerCase() === "public";
   const to: string[] = [];
   const refused: string[] = [];
   for (const login of logins) {
     const user = users.get(login.toLowerCase());
-    const perm = perms.get(permKey(login, repo))?.permission;
-    const sees = !!user && (user.role === "operator" || isPublic || (!!perm && perm !== "none"));
-    if (sees && (!quiet || (user.role !== "viewer" && (user.source !== "github" || isWrite(perm))))) to.push(user.login);
+    const level = perms.get(permKey(login, repo));
+    const sees = !!user && (user.role === "operator" || isPublic || lastAnswer(level, "see") === "yes");
+    if (sees && (!quiet || user.role === "operator" || (user.role !== "viewer" && holds(user, level, "internals")))) to.push(user.login);
     else refused.push(login);
   }
   return { to, refused };
@@ -68,14 +78,14 @@ export async function noteParticipants(db: Db, item: ItemKey): Promise<string[]>
   return await withWriteAccess(db, item.repo, rows.flatMap((r) => [r.from_login, r.to_login]));
 }
 
-/** Of `logins`, those of dashboard users above viewer with write access to `repo` (as stored), by their own spelling. 2 statements. */
+/** Of `logins`, those of dashboard users above viewer with write access to `repo` (as stored, holds), by their own spelling. 2 statements. */
 export async function withWriteAccess(db: Db, repo: string, logins: readonly string[]): Promise<string[]> {
   const lower = [...new Set(logins.map((l) => l.toLowerCase()))];
   if (!lower.length) return [];
-  const [users, perms] = await Promise.all([loadLiveAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
+  const [users, perms] = await Promise.all([loadAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
   return lower.flatMap((l) => {
     const user = users.get(l);
-    return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, repo))?.permission) ? [user.login] : [];
+    return user && user.role !== "viewer" && holds(user, perms.get(permKey(l, repo)), "act") ? [user.login] : [];
   });
 }
 

@@ -19,7 +19,7 @@ export async function get(db: Db, req: Req): Promise<AgentsResponse> {
   const [runs, cards, costs] = await Promise.all([loadLatestRuns(db, all.map((t) => t.id)), loadCards(db, all.map((t) => t.item)), loadRunnerCosts(db, new Date(Date.now() - DAY_MS).toISOString())]);
   const shape = (t: Task, run: TaskRun | undefined): AgentTask => ({
     id: t.id, item: t.item, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, title: veiled(r, t.item) ? null : cards.get(refOf(t.item))?.title ?? null,
-    requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt, notBefore: t.notBefore, runner: r.staff ? run?.runner?.login ?? null : null,
+    requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt, notBefore: t.notBefore, runner: r.inside(t.item.repo) ? run?.runner?.login ?? null : null,
     claimedAt: run?.claimedAt ?? null, turns: run?.turns ?? 0, cost: run?.cost ?? 0, ...(run?.costUnreported && { costUnreported: run.costUnreported }),
     outcome: t.outcome, layer: run?.end?.end === "infra" ? run.end.layer : null, endedAt: t.endedAt,
   });

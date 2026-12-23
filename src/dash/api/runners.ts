@@ -1,11 +1,11 @@
 // The signed-in user's runner credentials (session routes): Task Runners and CLI logins (`taskRunner`), their list, adding a Task
 // Runner (its credential shown once, for `autocraft login --stdin`), approving or denying a device login (src/remote/device-login.ts), setting a credential's scopes and a runner's Max calls at once, renaming
-// and removing one. Maintainers and
-// operators add, approve and deny; anyone lists, sets the scopes and Max calls at once of, renames and removes their own, and operators
+// and removing one. Who holds `credentials`
+// adds, approves and denies; anyone lists, sets the scopes and Max calls at once of, renames and removes their own, and operators
 // rename anyone's. Sending commands is granted on the rule of command connector tokens
 // (mcp.ts): by an operator or a maintainer.
 // Removing deletes the credential: a lease it holds goes back to the queue at its next heartbeat (liveLease).
-import { isAddedStaff } from "./staff.ts";
+import { holdsCredentials } from "../repo-access.ts";
 import { audit } from "../audit.ts";
 import { createToken, revokeToken, setRunnerScopes, type Scopes } from "../mcp/tokens.ts";
 import { HttpError, RateLimiter, share } from "../server/util.ts";
@@ -27,9 +27,9 @@ const body = (req: Req): Record<string, unknown> => {
   return b as Record<string, unknown>;
 };
 
-const staffOnly = (req: Req): void => {
+const writersOnly = async (db: Db, req: Req): Promise<void> => {
   if (req.user.role === "viewer") throw new HttpError(403, "viewers cannot add Task Runners");
-  if (!isAddedStaff(req.user)) throw new HttpError(403, "only operators and maintainers an operator added add Task Runners");
+  if (!await holdsCredentials(db, req.user)) throw new HttpError(403, "Task Runners need write access to a tracked repo");
 };
 
 /** Runs `find` on a user code; a code that finds nothing counts against the login's lookups. */
@@ -50,13 +50,13 @@ async function byCode<T>(req: Req, raw: unknown, find: (code: string) => Promise
 }
 
 /** Whether the signed-in user may let a runner answer. */
-const mayGrantAnswer = (req: Req): boolean => isAddedStaff(req.user);
+const mayGrantAnswer = (db: Db, req: Req): Promise<boolean> => holdsCredentials(db, req.user);
 
 /** The `agent` and `answer` ticks of a request body, checked; `hadAnswer`: the runner answers already, so keeping it grants nothing. */
 async function scopesOf(db: Db, req: Req, b: Record<string, unknown>, hadAnswer = false): Promise<Scopes> {
   if (typeof b.agent !== "boolean" || typeof b.answer !== "boolean") throw new HttpError(400, "agent and answer must be true or false");
   if (b.agent && req.user.role === "viewer") throw new HttpError(403, "viewers cannot give a Task Runner agent access");
-  if (b.answer && !hadAnswer && !mayGrantAnswer(req)) {
+  if (b.answer && !hadAnswer && !await mayGrantAnswer(db, req)) {
     throw new HttpError(403, "only operators and maintainers let a Task Runner or CLI login send commands");
   }
   return { agent: b.agent, answer: b.answer };
@@ -64,7 +64,7 @@ async function scopesOf(db: Db, req: Req, b: Record<string, unknown>, hadAnswer 
 
 export async function list(db: Db, req: Req): Promise<RunnersReply> {
   const now = Date.now();
-  const [helpers, answering] = await db.together(() => Promise.all([loadHelpers(db, [req.user.login], now), Promise.resolve(mayGrantAnswer(req))]));
+  const [helpers, answering] = await db.together(() => Promise.all([loadHelpers(db, [req.user.login], now), mayGrantAnswer(db, req)]));
   return {
     runners: (helpers.get(req.user.login.toLowerCase()) ?? []).map(({ canAgent, canAnswer, cooledUntil, cooledReason, ...h }) => ({
       ...h, harness: h.harness as HelperInfo["harness"], usage: h.usage as HelperInfo["usage"], ...(cooledUntil ? { readiness: "cooled-off" as const, until: cooledUntil, reason: cooledReason } : {}), agent: canAgent, answer: canAnswer,
@@ -74,12 +74,12 @@ export async function list(db: Db, req: Req): Promise<RunnersReply> {
 }
 
 export async function pending(db: Db, req: Req): Promise<PendingRunnerLogin> {
-  staffOnly(req);
+  await writersOnly(db, req);
   return await byCode(req, req.query.get("code"), async (code) => await pendingLogin(db, code, req.ip ?? ""));
 }
 
 export async function approve(db: Db, req: Req): Promise<RunnersReply> {
-  staffOnly(req);
+  await writersOnly(db, req);
   const b = body(req);
   if (b.otherMachine !== undefined && typeof b.otherMachine !== "boolean") throw new HttpError(400, "otherMachine must be true or false");
   const scopes = await scopesOf(db, req, b);
@@ -90,7 +90,7 @@ export async function approve(db: Db, req: Req): Promise<RunnersReply> {
 
 /** Adds a Task Runner: its credential, shown this once (`token`, what `autocraft login --stdin` reads; `service` behind Access). */
 export async function add(db: Db, req: Req): Promise<RunnerAdded> {
-  staffOnly(req);
+  await writersOnly(db, req);
   const b = body(req);
   const scopes = await scopesOf(db, req, b);
   const made = await createToken(db, req.user.login, b.label, { kind: "runner", canAgent: scopes.agent, canAnswer: scopes.answer });
@@ -144,7 +144,7 @@ export async function rename(db: Db, req: Req): Promise<RunnersReply> {
 }
 
 export async function deny(db: Db, req: Req): Promise<{ ok: true }> {
-  staffOnly(req);
+  await writersOnly(db, req);
   const out = await byCode(req, body(req).code, async (code) => await denyLogin(db, req.user.login, code));
   await audit(db, req.user.login, "runner-deny", req.user.login, { label: out.label ?? undefined, machine: out.machine ?? undefined, ip: out.ip ?? undefined });
   return { ok: true };

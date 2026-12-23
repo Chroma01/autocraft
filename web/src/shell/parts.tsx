@@ -170,7 +170,7 @@ export function ShortcutSheet({ open, onOpenChange }: { open: boolean; onOpenCha
 export function NoRoute({ hidden }: { hidden: { path: string; permission: Permission }[] }) {
   const { pathname } = useLocation();
   const found = hidden.find((h) => matchPath({ path: `/${h.path}`, end: false }, pathname));
-  const text = !found ? "Nothing here." : found.permission === "staff" ? "Operators and maintainers only." : "Operators only.";
+  const text = !found ? "Nothing here." : found.permission === "staff" ? "Needs write access to a tracked repo." : "Operators only.";
   return <div className="p-8 text-ink/60">{text}</div>;
 }
 

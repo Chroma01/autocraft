@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { listAudit } from "../src/data/control/index.ts";
-import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, openDecisions, openQuestionsFor, unreadNotes } from "../src/data/item/index.ts";
+import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, openDecisions, openQuestionsFor, unreadNotes, withWriteAccess } from "../src/data/item/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { reassignCandidates, reassignDecision, type Reassigner } from "../src/item/reassign.ts";
@@ -134,4 +134,17 @@ test("the MCP tool moves the item's open decision through the same handler and s
   const again = await call({ item: "app#1", to: "mia" });
   assert.equal(again.isError, true, "the second move finds the decision already with mia");
   assert.match(again.text, /already with mia/);
+});
+
+test("a maintainer GitHub write access added counts as a writer only while GitHub confirmed it within an hour; one an operator added, by the last answer", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  const q = queryDb(w.db);
+  await q.run(q.k.insertInto("main.access").values({ login: "gus", role: "maintainer", source: "github", github_id: 77, source_checked_at: AT }));
+  const row = (checkedAt: string) => q.run(q.k.insertInto("main.repo_permissions").values({ login: "gus", repo: "app", permission: "write", checked_at: checkedAt })
+    .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ checked_at: checkedAt })));
+  await row(AT);
+  assert.deepEqual(await withWriteAccess(w.db, "app", ["ann", "gus"]), ["ann"], "ann's row is as old, and an operator added her");
+  await row(new Date().toISOString());
+  assert.deepEqual((await withWriteAccess(w.db, "app", ["ann", "gus"])).sort(), ["ann", "gus"]);
 });

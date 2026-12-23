@@ -15,6 +15,7 @@ import { ROUTES } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "../src/db/open.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-busy-"));
@@ -25,6 +26,7 @@ test("a helper route answers 503 with Retry-After while the database is locked, 
   writeFileSync(perms, "{}");
   const db = await connectDb(file), remoteDb = await connectDb(file, { busyTimeoutMs: 100 }), other = await connectDb(file);
   await addLogin(db, "cli", "bob", "maintainer", null);
+  await grantWrite(db, "bob");
   const { token } = await createToken(db, "bob", "helper", { kind: "runner" });
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: file, AUTOCRAFT_DEV_PERMS: perms });
   const limiter = new RateLimiter(60, 3600_000);

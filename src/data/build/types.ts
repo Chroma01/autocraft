@@ -13,7 +13,7 @@ import type { RefKey } from "../mirror/types.ts";
 export type Ref = RefKey;
 export type HiddenRepos = string[] & { visible?: string[] };
 /** Which rows a viewer may see: hidden repos are filtered out, and only staff read logs and patches. */
-export type ViewScope = { hiddenRepos: HiddenRepos; staff: boolean };
+export type ViewScope = { hiddenRepos: HiddenRepos; /** Repos whose private steps a reader without `staff` sees too. */ privateIn?: string[]; staff: boolean };
 /** A list of ids, or an id subquery from a module's `fragments.ts`. */
 export type IdSource = number[] | SelectQueryBuilder<any, any, { id: number }>;
 export type RefSource = KeySource;

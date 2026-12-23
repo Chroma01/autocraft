@@ -404,9 +404,9 @@ export async function listWorkspaces(db: Db, f: { repos: string[]; all: boolean;
   return out;
 }
 
-/** Closes every live workspace of `login` (an operator took the workspaces permission back): their pods end, their queued calls are refused and their running builds stop. */
-export async function closeLoginWorkspaces(db: Db, login: string): Promise<number[]> {
-  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(login), live: true });
+/** Closes every live workspace of `login`, or those on `repo` (they may no longer use them): their pods end, their queued calls are refused and their running builds stop. */
+export async function closeLoginWorkspaces(db: Db, login: string, repo?: string): Promise<number[]> {
+  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(login), live: true, ...(repo !== undefined && { repos: [repo] }) });
   for (const id of ids) await closeWorkspace(db, id);
   return ids;
 }

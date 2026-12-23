@@ -55,7 +55,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const v = await view(db, item, { waits: true });
   if (!v) throw new HttpError(404, `no item ${shownRef(item.repo, item.number)} on the core`);
   const [r, cards, canAct, duplicates, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item), loadHoldStatus(db, [item])]);
-  const [talk, runners, reassign] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : null, r.staff ? itemRunnerReasons(db, item) : undefined, reassignOf(db, req, item, canAct)]);
+  const [talk, runners, reassign] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : null, r.inside(item.repo) ? itemRunnerReasons(db, item) : undefined, reassignOf(db, req, item, canAct)]);
   return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null, runners, reassign });
 }
 

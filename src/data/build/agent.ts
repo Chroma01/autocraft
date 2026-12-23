@@ -17,12 +17,19 @@ export async function loadOwnedWorkspaceIds(db: Db, f: { ownerPrefix: string; ow
   return rows.map((r) => Number(r.id));
 }
 
-/** The owners of live workspaces whose owner starts with `ownerPrefix`. 1 statement. */
-export async function loadLiveOwners(db: Db, ownerPrefix: string): Promise<Set<string>> {
+/** The repos each owner under `ownerPrefix` has live workspaces of. */
+export async function loadLiveOwnerRepos(db: Db, ownerPrefix: string): Promise<Map<string, string[]>> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.workspaces").select("owner").distinct().where((eb) => kx.like(db, "owner", eb.val(`${kx.likeEscape(ownerPrefix)}%`), "\\"))
+  const rows = await q.all(q.k.selectFrom("main.workspaces").select(["owner", "repo"]).distinct().where((eb) => kx.like(db, "owner", eb.val(`${kx.likeEscape(ownerPrefix)}%`), "\\"))
     .where("state", "in", LIVE_STATES));
-  return new Set(rows.map((r) => r.owner).filter((o): o is string => o !== null));
+  const out = new Map<string, string[]>();
+  for (const r of rows) {
+    if (r.owner === null || r.repo === null) continue;
+    const list = out.get(r.owner);
+    if (list) list.push(r.repo);
+    else out.set(r.owner, [r.repo]);
+  }
+  return out;
 }
 
 /** The workspace's newest `limit` agent calls, newest first, without the rows a build runs for its lines. 1 statement. */

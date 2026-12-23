@@ -1,8 +1,8 @@
 // Dashboard access by GitHub write access: a login that is not on the access list and that GitHub grants write, maintain or
 // admin on a tracked repo signs in as a maintainer (access.source `github`). The grant lapses once GitHub grants write on no
 // tracked repo: read again at each sign-in and, while a session is used, once its last confirmation is PERM_READ_TTL old. A grant
-// GitHub has not confirmed for HOLD_MAX ends its sessions (here, or by the periodic sweep, src/access.ts sweepUnconfirmed) and its
-// role counts for nothing (access.loadLiveAccess); the row stays until GitHub answers that it grants no write.
+// GitHub has not confirmed for HOLD_MAX ends its sessions (here, or by the periodic sweep, src/access.ts sweepUnconfirmed); the row
+// stays until GitHub answers that it grants no write. What a person may do follows their level on each repo, not the row.
 // Rows an operator set always win: a role change makes the row theirs, and a login or GitHub account an operator removed is blocked.
 import type { Db } from "../../db/index.ts";
 import * as access from "../../data/access/index.ts";
@@ -12,7 +12,8 @@ import { loadRepos } from "../../data/mirror/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { addLoginByWrite, getAccess, removeLapsed } from "../../access.ts";
 import type { TokenBox } from "./crypto.ts";
-import { WRITE_PERMISSIONS, type GithubUser, type Permission, type Provider } from "./provider.ts";
+import { levelOfGithub } from "../../permissions/github-words.ts";
+import type { GithubUser, Permission, Provider } from "./provider.ts";
 import { accessToken, PERM_READ_TTL, type Session } from "./sessions.ts";
 
 /**
@@ -38,7 +39,7 @@ async function readGrant(db: Db, provider: Provider, token: string, who: string,
     return { kind: "failed" };
   }
   if (perms === "unauthorized") return { kind: "unauthorized" };
-  if ([...perms.values()].some((p) => WRITE_PERMISSIONS.has(p))) return { kind: "write", perms };
+  if ([...perms.values()].some((p) => levelOfGithub(p) === "write")) return { kind: "write", perms };
   return { kind: tracked.some((r) => knownOwner(r) && !perms.has(r)) ? "unknown" : "none", perms };
 }
 
@@ -46,7 +47,7 @@ async function readGrant(db: Db, provider: Provider, token: string, who: string,
 async function saveWrites(db: Db, login: string, perms: Map<string, Permission>): Promise<string[]> {
   const checkedAt = new Date().toISOString();
   await access.savePermissions(db, [...perms].map(([repo, permission]) => ({ login, repo, permission, checkedAt })));
-  return [...perms].filter(([, p]) => WRITE_PERMISSIONS.has(p)).map(([r]) => r).sort();
+  return [...perms].filter(([, p]) => levelOfGithub(p) === "write").map(([r]) => r).sort();
 }
 
 /** Whether GitHub confirmed the grant within HOLD_MAX of `nowMs`. */
@@ -79,7 +80,7 @@ export async function signInAccess(db: Db, provider: Provider, token: string, wh
     return confirmedWithin(row.source_checked_at, Date.now()) ? { ok: true, row } : { ok: false, why: "github" };
   }
   if (grant.kind !== "write") return { ok: false, why: grant.kind === "failed" || grant.kind === "unauthorized" ? "github" : "not-listed" };
-  const repos = [...grant.perms].filter(([, p]) => WRITE_PERMISSIONS.has(p)).map(([r]) => r).sort();
+  const repos = [...grant.perms].filter(([, p]) => levelOfGithub(p) === "write").map(([r]) => r).sort();
   const added = await addLoginByWrite(db, { login: who.login, githubId: who.id, repos });
   if (added === "blocked" || added === "renamed") return { ok: false, why: added };
   const now = await getAccess(db, who.login);
@@ -105,8 +106,9 @@ const failedAt = new Map<string, number>();
  * `mirror` (whether sessions hold GitHub App tokens) is read only for a re-check.
  */
 export async function grantHolds(db: Db, box: TokenBox, provider: Provider, s: Session, mirror: () => Promise<boolean>, nowMs: number = Date.now()): Promise<boolean> {
-  if (!s.auto) return true;
-  if (s.checkedAt && nowMs - Date.parse(s.checkedAt) < PERM_READ_TTL) return true;
+  if (!s.added) return true;
+  const checkedAt = s.added.checkedAt;
+  if (checkedAt && nowMs - Date.parse(checkedAt) < PERM_READ_TTL) return true;
   const key = s.login.toLowerCase();
   const failed = failedAt.get(key);
   let outcome: Recheck = "unknown";
@@ -121,7 +123,7 @@ export async function grantHolds(db: Db, box: TokenBox, provider: Provider, s: S
     else failedAt.delete(key);
   }
   if (outcome !== "unknown") return outcome === "holds";
-  if (confirmedWithin(s.checkedAt, nowMs)) return true;
+  if (confirmedWithin(checkedAt, nowMs)) return true;
   await access.endUnconfirmedSessions(db, s.login);
   return false;
 }

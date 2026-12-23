@@ -283,6 +283,7 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
       table: "repo_permissions", class: "global", why: "Maintainers' write permission per repo: who may answer there.",
       fullUpdate: permission.sqlite, pg: { fullUpdate: permission.pg },
     },
+    { table: "repo_level_limits", class: "global", why: "Levels an operator lowered: whose approvals and answers count on a repo." },
     { table: "author_ids", class: "global", why: "Author logins bound to account ids: tiers of every PR of the author." },
     { table: "whitelist_overrides", class: "global", why: "Operator tier overrides of an author." },
     { table: "stage_trips", class: "global", why: "Tripped breakers, per stage and repo (a fact of every item of the repo, like main_ci); trips are rare, so a full pass costs little." },

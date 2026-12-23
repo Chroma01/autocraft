@@ -597,7 +597,8 @@ export class Handle implements QueryDb {
       rows = node?.kind === "SelectQueryNode" ? await this.#join(t, k, node as SelectQueryNode, c, o, key) : await this.#direct(c, k, o, key);
     } else {
       if (t && c.query.kind !== "SelectQueryNode") await this.#flush(k);
-      rows = await this.#direct(c, k, o, key);
+      // A write that returns rows comes this way too.
+      rows = await this.#controlWrite(c.query.kind === "SelectQueryNode" ? [] : [c.sql], () => this.#direct(c, k, o, key));
     }
     count(m, key, 0, rows.length);
     return rows;

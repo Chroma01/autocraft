@@ -75,9 +75,9 @@ export function PendingLogin() {
 }
 
 /** The user's Task Runners (credentials that run model calls), each with its status and quota, and the setup steps. */
-export function TaskRunners() {
+/** `canAdd`: the user holds credentials, so they may add a Task Runner; without it the page lists and revokes the ones they have. */
+export function TaskRunners({ canAdd }: { canAdd: boolean }) {
   const { data, error } = useQuery("runners", (a) => a.runners.list());
-  const { role } = useUser();
   const [adding, setAdding] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const runners = data?.runners.filter((r) => r.taskRunner) ?? [];
@@ -86,7 +86,7 @@ export function TaskRunners() {
       {t("Task Runners")} <span className="font-normal text-ink/55">{t("optional")}</span>
     </SectionTitle>
   );
-  const aside = role !== "viewer" && data && !adding && (
+  const aside = canAdd && data && !adding && (
     <Button ref={addButton} size="sm" icon={PlusIcon} onClick={() => setAdding(true)} className={touch}>
       {t("Add Task Runner")}
     </Button>
@@ -107,15 +107,18 @@ export function TaskRunners() {
         <>
           <ul>
             {runners.map((r) => (
-              <RunnerRow key={r.tokenId} r={r} answering={!!data?.answering} />
+              <RunnerRow key={r.tokenId} r={r} answering={!!data?.answering} canAdd={canAdd} />
             ))}
           </ul>
-          <Fold className="border-t border-line px-3 py-1" title={t("Set up another Task Runner")}>
-            <RunnerSetup className="px-0" />
-          </Fold>
+          {canAdd && (
+            <Fold className="border-t border-line px-3 py-1" title={t("Set up another Task Runner")}>
+              <RunnerSetup className="px-0" />
+            </Fold>
+          )}
         </>
       ) : (
-        data && (
+        data &&
+        canAdd && (
           <>
             <h3 className="px-3 pt-3 text-sm font-medium">{t("Set up a Task Runner")}</h3>
             <RunnerSetup />
@@ -300,7 +303,8 @@ function RenameForm({ r, name, onDone }: { r: RunnerInfo; name: string; onDone: 
   );
 }
 
-function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
+/** `canAdd`: the user holds credentials; without it a scope can be turned off but not on. */
+function RunnerRow({ r, answering, canAdd }: { r: RunnerInfo; answering: boolean; canAdd: boolean }) {
   const api = useApi();
   const write = useWrite();
   const { login } = useUser();
@@ -355,12 +359,12 @@ function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
       {/* Outside the button, so they stay in view with the row closed. */}
       <div className="flex flex-col gap-y-2 px-3 pb-3 text-sm text-ink/80 sm:flex-row sm:flex-wrap sm:gap-x-6">
         <span className="flex items-center gap-2">
-          <Switch on={r.agent} onChange={(on) => setScopes(withAgent(r, on))} label={`${t(AGENT)}: ${name}`} busy={write.busy === "scopes"} />
+          <Switch on={r.agent} onChange={(on) => setScopes(withAgent(r, on))} label={`${t(AGENT)}: ${name}`} busy={write.busy === "scopes"} disabled={!canAdd && !r.agent} />
           {t(AGENT)}
         </span>
         {(answering || r.answer) && (
           <span className="flex items-center gap-2">
-            <Switch on={r.answer} onChange={(on) => setScopes(withAnswer(r, on))} label={`${t(ANSWER)}: ${name}`} busy={write.busy === "scopes"} />
+            <Switch on={r.answer} onChange={(on) => setScopes(withAnswer(r, on))} label={`${t(ANSWER)}: ${name}`} busy={write.busy === "scopes"} disabled={!canAdd && !r.answer} />
             {t(ANSWER)}
           </span>
         )}

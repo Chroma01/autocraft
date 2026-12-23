@@ -564,7 +564,7 @@ async function approverBlocks(ctx: PassCtx, members: readonly CarMember[], b: La
     ctx.log(`  ${repo}#${m.number}: the write access of its approver ${login} could not be read (${w.why.replace(/\s+/g, " ").slice(0, 200)})`);
     let failures = 0;
     if (!w.limited) {
-      const checkedAt = (await loadPermissions(db, [{ login, repo }])).get(permKey(login, repo))?.checkedAt;
+      const checkedAt = (await loadPermissions(db, [{ login, repo }])).get(permKey(login, repo))?.source?.checkedAt;
       const since = checkedAt && Date.parse(checkedAt) > Date.parse(row.approved.at) ? checkedAt : row.approved.at;
       failures = await markApproverFailure(db, repo, m.number, ctx.now.toISOString(), since, APPROVER_READ_WINDOW_MS);
     }

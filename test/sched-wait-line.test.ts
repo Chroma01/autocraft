@@ -193,7 +193,7 @@ test("only work that waits on a queue gets a record: not an author, CI or a paus
   assert.deepEqual(needOf({ row: { state: "working", wait: null }, call: null, workspace: null }), { kind: "runner" }, "a working item's queued task waits in the routing pass");
 });
 
-test("the order key is a staff reader's; the next unit's time is said only once it is known", () => {
+test("the order key is for a reader with the repo's internals; the next unit's time is said only once it is known", () => {
   const rec: WaitRecord = { resource: "build", place: 7, of: 31, room: { busy: 80, total: 80 }, freesAt: null, since: NOW - 40 * 60_000, order: { kind: "build", priority: -5 } };
   const line = waitLineText(rec, NOW);
   assert.ok(!line.text.includes(line.order));
@@ -201,8 +201,8 @@ test("the order key is a staff reader's; the next unit's time is said only once 
   assert.ok(known.text.length > line.text.length, "a known time adds to the line");
   const v = { resource: "build" as const, ...line };
   const sees = () => true;
-  assert.equal(waitFor(v, { staff: false, sees })?.order, null);
-  assert.equal(waitFor(v, { staff: true, sees })?.order, line.order);
-  assert.equal(waitFor(v, { staff: true, sees: () => false }), null, "text the reader may not read is left out");
-  assert.equal(waitFor(null, { staff: true, sees }), null);
+  assert.equal(waitFor(v, { inside: () => false, sees }, "app")?.order, null);
+  assert.equal(waitFor(v, { inside: () => true, sees }, "app")?.order, line.order);
+  assert.equal(waitFor(v, { inside: () => true, sees: () => false }, "app"), null, "text the reader may not read is left out");
+  assert.equal(waitFor(null, { inside: () => true, sees }, "app"), null);
 });

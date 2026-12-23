@@ -72,7 +72,7 @@ before(async () => {
   ]));
   const items: [string, number, string][] = [["photocraft", 4, "Olli"], ["photocraft", 5, "olli"], ["photocraft", 6, "someone"], ["hidden", 3, "olli"], ["photocraft", 8, "olli"], ["photocraft", 9, "nora"]];
   for (let n = 20; n < 23; n++) items.push(["photocraft", n, "pia"]);
-  items.push(["photocraft", 10, "olli"], ["photocraft", 40, "vera"]);
+  items.push(["photocraft", 10, "olli"], ["photocraft", 40, "vera"], ["photocraft", 41, "gina"], ["photocraft", 42, "someone"]);
   for (let n = 30; n < 34; n++) items.push(["photocraft", n, "quin"]);
   for (const [repo, number, author] of items) {
     await db.run(db.k.insertInto("items").values({ repo, number, kind: "pr", state: "OPEN", title: `Fix ${number}`, body: "", author, head_oid: `sha${number}`, url: url(repo, number) }));
@@ -88,6 +88,10 @@ before(async () => {
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
   const { code } = await createLinkCode(db, keys, "nora");
   assert.equal(await redeemLinkCode(db, keys, code, "u70"), "nora");
+  // A maintainer admitted by GitHub write access: a dashboard code link and a `github` access row.
+  await db.run(db.k.insertInto("main.access").values({ login: "gina", role: "maintainer", source: "github", github_id: 4242, source_checked_at: new Date().toISOString() }).onConflict((oc) => oc.doNothing()));
+  await db.run(db.k.insertInto("main.repo_permissions").values({ login: "gina", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  assert.equal(await redeemLinkCode(db, keys, (await createLinkCode(db, keys, "gina")).code, "u72"), "gina");
   // A viewer with a dashboard code link: the access row is no operator's or maintainer's, so the commands are refused and the post is a review post.
   await db.run(db.k.insertInto("main.access").values({ login: "vera", role: "viewer" }).onConflict((oc) => oc.doNothing()));
   assert.equal(await redeemLinkCode(db, keys, (await createLinkCode(db, keys, "vera")).code, "u71"), "vera");
@@ -156,6 +160,13 @@ test("another author's item, a private repo's item and an unverified poster get 
 test("a maintainer's @-command in the review channel runs as in any watched channel", async () => {
   await say("u70", "<@100> review photocraft#6");
   assert.equal(await reviews("photocraft", 6), 1);
+});
+
+test("a maintainer admitted by GitHub write access has their own bare link reviewed, and their @-command runs as a command", async () => {
+  await say("u72", "photocraft#41");
+  assert.equal(await reviews("photocraft", 41), 1);
+  await say("u72", "<@100> review photocraft#42");
+  assert.equal(await reviews("photocraft", 42), 1, "the addressed message is a command, which reviews another's item as a maintainer may");
 });
 
 test("a poster's reviews stop at the daily limit and the reply says when the next is possible", async () => {

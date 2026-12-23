@@ -31,7 +31,7 @@ import { ejectionsFrom, ejectionsQuery } from "../merge/train.ts";
 import type { BatchMembership, BatchView, RunApproval } from "../merge/types.ts";
 import type { Ejection } from "../../merge/train/types.ts";
 import { permissionsFrom, permissionsOfQuery } from "../access/permissions.ts";
-import type { PermEntry } from "../access/types.ts";
+import type { RepoLevel } from "../../permissions/model.ts";
 import { quietFrom, quietQuery } from "../security/quiet.ts";
 import { settledFrom, settledQuery } from "../triage/classify.ts";
 import { landingFrom, landingQueries } from "../landing/index.ts";
@@ -68,7 +68,7 @@ export type FactsRows = {
   prDeps: Map<string, PrDeps>;
   released: Map<string, string>;
   /** The permission of each key's approver on the key's repo, by permKey. */
-  perms: Map<string, PermEntry>;
+  perms: Map<string, RepoLevel>;
   questions: Map<string, Question>;
   tasks: Map<string, Task[]>;
   effects: Map<string, EffectRow[]>;

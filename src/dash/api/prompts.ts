@@ -1,6 +1,6 @@
 // The prompt registry (src/prompts) and its stored revisions (src/data/prompts) over JSON: everyone signed in reads the
-// prompts, their history and diffs; operators and maintainers with write access on a tracked repo with the pipeline on
-// change the instance-wide prompts; a repo's guidance and review instructions are read by everyone who may see the repo and changed
+// prompts, their history and diffs; operators change the instance-wide
+// prompts; a repo's guidance and review instructions are read by everyone who may see the repo and changed
 // by its maintainers with write access (and operators). Every write is one revision with its audit row (src/data/prompts/ops.ts).
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -33,7 +33,7 @@ const COMMIT = ((): string | null => {
   }
 })();
 
-const BASE_EDITORS = "only operators, and maintainers with write access on a tracked repo with the pipeline on, change prompts";
+const BASE_EDITORS = "only operators change the instance-wide prompts";
 
 async function viewed<T>(f: () => Promise<T>): Promise<T> {
   try {
@@ -68,7 +68,7 @@ async function scopeOf(db: Db, req: Req): Promise<{ id: string; scope: string }>
 }
 
 async function needBaseEditor(db: Db, req: Req): Promise<void> {
-  if (!(await mayEditBasePrompts(db, req.user))) throw new HttpError(403, BASE_EDITORS);
+  if (!mayEditBasePrompts(req.user)) throw new HttpError(403, BASE_EDITORS);
 }
 
 /** The repo of a guidance route, visible to the caller; with `write`, one they may run (an operator, or a maintainer with write). */
@@ -109,13 +109,13 @@ function replyOf(r: SaveResult): PromptSaveReply {
 /** GET /api/prompts: every prompt with its edit state for the caller. */
 export async function prompts(db: Db, req: Req): Promise<PromptsReport> {
   await ensurePrompts(db);
-  return promptsReport(COMMIT, await editStates(db, await mayEditBasePrompts(db, req.user)));
+  return promptsReport(COMMIT, await editStates(db, mayEditBasePrompts(req.user)));
 }
 
 /** GET /api/prompts/:id */
 export async function prompt(db: Db, req: Req): Promise<PromptInfo> {
   await ensurePrompts(db);
-  const p = promptInfo(req.params.id!, await editStates(db, await mayEditBasePrompts(db, req.user)));
+  const p = promptInfo(req.params.id!, await editStates(db, mayEditBasePrompts(req.user)));
   if (!p) throw new HttpError(404, `${req.params.id} is not a prompt of the Prompts page`);
   return p;
 }

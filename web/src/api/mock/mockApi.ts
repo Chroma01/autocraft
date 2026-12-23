@@ -22,7 +22,7 @@ const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(stru
 const nowIso = () => new Date(NOW).toISOString();
 const ROLE_KEY = "autocraft:mock-as";
 
-/** Mock role: `?as=operator|maintainer|viewer`, else the last one picked, else operator. */
+/** Mock role: `?as=operator|maintainer|writer|reader|viewer`, else the last one picked, else operator. */
 export function mockRole(): MockRole {
   const q = new URLSearchParams(location.search).get("as");
   let v: string | null = q;

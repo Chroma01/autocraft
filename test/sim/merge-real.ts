@@ -449,7 +449,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     bot: { slug: () => "autocraft-sim", botId: async () => 99 },
     ci: carCi(state.db, repo),
     // GitHub's answer is the permission the world gave the login.
-    permission: async (db, login, r) => ({ kind: "ok", permission: (await loadPermissions(db, [{ login, repo: r }])).get(permKey(login, r))?.permission ?? "none" }),
+    permission: async (db, login, r) => ({ kind: "ok", permission: (await loadPermissions(db, [{ login, repo: r }])).get(permKey(login, r))?.source?.level ?? "none" }),
   });
 
   const pass = o.pass ?? runTrainPass;

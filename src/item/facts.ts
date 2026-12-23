@@ -31,6 +31,7 @@ import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEje
 import type { CarPlace } from "../merge/train/events.ts";
 import type { EjectSource } from "../merge/train/types.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
+import { lastAnswer, type RepoLevel } from "../permissions/model.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -1382,7 +1383,6 @@ export function liveOf(tasks: readonly Task[]): LiveTasks {
 // ---- resources: pauses, pods -----------------------------------------------------------------------------------------------
 
 const MODEL_KINDS = TASK_KINDS.filter((k) => !HARNESS_KINDS.includes(k));
-const WRITE = new Set(["write", "maintain", "admin"]);
 
 export { automatic };
 
@@ -2385,11 +2385,11 @@ function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<t
 }
 
 /** MergeFacts.approverUnread from the PR's gate row and the approver's newest stored check. */
-function approverUnreadOf(gate: Gate | undefined, row: ItemRow, perm: { checkedAt: string } | undefined): MergeFacts["approverUnread"] {
+function approverUnreadOf(gate: Gate | undefined, row: ItemRow, perm: RepoLevel | undefined): MergeFacts["approverUnread"] {
   const login = runsAs(row);
   if (login === null || !row.approved || !gate?.approver_failed_at || Number(gate.approver_failures) < APPROVER_READ_FAILURES) return null;
   const at = Date.parse(gate.approver_failed_at);
-  if (at < Date.parse(row.approved.at) || (perm && Date.parse(perm.checkedAt) > at)) return null;
+  if (at < Date.parse(row.approved.at) || (perm?.source && Date.parse(perm.source.checkedAt) > at)) return null;
   return { login, failures: Number(gate.approver_failures), at: gate.approver_failed_at };
 }
 
@@ -2671,7 +2671,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       inFlight,
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
       // A permission not yet read counts as kept: the landing reads it live before its push (src/merge/train/land.ts approverBlocks).
-      approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
+      approverCanWrite: as === null || lastAnswer(perm, "act") !== "no",
       approverUnread: approverUnreadOf(gates.get(key), row, perm),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,

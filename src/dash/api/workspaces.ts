@@ -18,7 +18,7 @@ import { mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
 import { hiddenRepos } from "./visible.ts";
-import { canSeeInternals, isAddedStaff } from "./staff.ts";
+import { isWriter } from "./visible.ts";
 
 const PAGE = 30;
 const CALL_PAGE = 60;
@@ -78,10 +78,10 @@ async function summaries(db: Db, req: Req, rows: Row[]): Promise<WorkspaceSummar
 
 /**
  * The agent build share (src/build/agent-build-slots.ts): who has agent workspaces and builds, the slots in use of the total and
- * the line. Operators and maintainers only; other users' workspace ids only for operators, as in workspace_queue.
+ * the line. Writers only; other users' workspace ids only for operators, as in workspace_queue.
  */
 export async function agentBuilds(db: Db, req: Req): Promise<AgentBuildQueue> {
-  if (!isAddedStaff(req.user)) throw new HttpError(403, "only operators and maintainers an operator added see the agent build share");
+  if (!await isWriter(db, req)) throw new HttpError(403, "the agent build share needs write access to a tracked repo");
   return await agentBuildQueue(db, { login: req.user.login, operator: req.user.role === "operator" });
 }
 
@@ -92,7 +92,7 @@ export async function list(db: Db, req: Req): Promise<WorkspacePage> {
   const cursor = req.query.get("cursor");
   if (cursor && !/^\d{1,15}$/.test(cursor)) throw new HttpError(400, "bad cursor");
   const limit = limitOf(req, PAGE, 100);
-  const page = await loadWorkspacePage(db, { state, cursor: cursor || undefined, limit }, { hiddenRepos: await hiddenRepos(db, req), staff: canSeeInternals(req) });
+  const page = await loadWorkspacePage(db, { state, cursor: cursor || undefined, limit }, { hiddenRepos: await hiddenRepos(db, req), staff: await isWriter(db, req) });
   // An agent workspace (opened over MCP) is its starter's; operators see all.
   const rows = page.rows.filter((r) => mayOpenAgent(req, r));
   return { workspaces: await summaries(db, req, rows), next: page.next };

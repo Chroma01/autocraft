@@ -1,5 +1,6 @@
 export * from "./roles.ts";
 export * from "./permissions.ts";
+export { clearRepoLimit, listRepoLimits, loadLowered, loadLoweredOf, setRepoLimit, type RepoLimit } from "./limits.ts";
 export * from "./identity.ts";
 export * from "./discord.ts";
 export * from "./whitelist.ts";

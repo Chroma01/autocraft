@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
+import { setRepoLimit } from "../src/data/access/limits.ts";
 import { addLogin } from "../src/data/access/roles.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { createLinkCode, redeemLinkCode } from "../src/discord/links.ts";
@@ -21,6 +22,7 @@ import { queryDb } from "../src/db/query-db.ts";
 import { loadOwners } from "../src/owners.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-command-panel-"));
@@ -182,6 +184,29 @@ test("a refused pick is acknowledged and then answered ephemerally with its reas
   for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(replies, [{ type: 5, ephemeral: true }]);
   assert.deepEqual(edits, [NOT_LINKED]);
+});
+
+test("a repo's view opens only for someone who may see the repo: by their level, unless an operator lowered it, or because it is public", async () => {
+  for (const name of ["hidden", "open"]) await track(name);
+  await putRepos(db, [{ name: "hidden", visibility: "private" }, { name: "open", visibility: "public" }]);
+  await linked("ma-see", "sam", "maintainer");
+  const rest: CommandRest = { createMessage: async () => ({ id: "m1" }), editMessage: async () => {}, deleteMessage: async () => {}, pinMessage: async () => {} };
+  const find = async (repo: string, permission: PermissionFn): Promise<string> => {
+    const edits: string[] = [];
+    const fake = { ...rest, interactionCallback: async () => {}, editInteractionResponse: async (_a: string, _t: string, b: { content?: string }) => { edits.push(b.content ?? ""); } };
+    const ix = new Interactions(fake as never, (l) => assert.fail(l));
+    installCommandPanel(ix, { db, keys, rest, log: () => {}, permission });
+    ix.dispatch("INTERACTION_CREATE", { id: `see-${repo}`, token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
+      member: { user: { id: "ma-see" }, roles: [] }, data: { custom_id: "cpanel:pick", values: [repo] } as Interaction["data"] });
+    for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+    return edits[0] ?? "";
+  };
+  const none: PermissionFn = async () => ({ kind: "ok", permission: "none" });
+  assert.match(await find("hidden", none), /not a tracked repo you can see/);
+  assert.match(await find("open", none), /AutoCraft: on/);
+  assert.match(await find("hidden", READ_ONLY), /AutoCraft: on/);
+  await setRepoLimit(db, "root", { login: "sam", repo: "hidden", level: "none" });
+  assert.match(await find("hidden", WRITE), /not a tracked repo you can see/);
 });
 
 test("a Merge train press checks write access after acknowledging and changes nothing without it", async () => {
