@@ -93,7 +93,13 @@ export async function awaitCalls(db: Db, ids: readonly number[], hand: (ended: R
       if (!left.size) break;
       if (look) {
         lookAt = nextLook(WAVE_LOOKS_MS[Math.min(++looks, WAVE_LOOKS_MS.length - 1)]!, Date.now(), callDeadline());
-        await runners.markCallersSeen(db, [...left], lookAt);
+        try {
+          await runners.markCallersSeen(db, [...left], lookAt);
+        } catch (e) {
+          // The stamp before this one runs out now: it is written again before the calls count as stale (CALLER_STALE_MS).
+          lookAt = Math.min(lookAt, Date.now() + SEEN_EVERY_MS);
+          console.error(`the liveness of ${left.size} model calls is not stored: ${(e as Error).message}`);
+        }
         log(`waiting for ${left.size} of ${ids.length} model calls (${queued.length} in the queue)`);
       }
       if (!listening) {

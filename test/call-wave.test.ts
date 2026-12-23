@@ -163,4 +163,9 @@ test("a pipeline switched off while a wave waits withdraws its queued calls and 
   assert.ok(await s.end instanceof StoppedError);
   await s.runner.stop();
   assert.deepEqual([await s.stored(), (await queuedCalls(s.db)).map((c) => c.state).sort()], [25, ["done", "failed"]]);
+
+  const later = await twoCalls({ slow: Promise.resolve(), switchedOff: () => true });
+  assert.ok(await later.end instanceof StoppedError);
+  await later.runner.stop();
+  assert.equal((await queuedCalls(later.db)).length, 0, "a wave that starts after the switch queues nothing");
 });

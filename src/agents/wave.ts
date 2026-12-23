@@ -14,7 +14,7 @@ import { awaitCalls, type WaveEnd } from "../remote/await-calls.ts";
 import { enqueueCalls, REFUSED_PREFIX } from "../remote/calls.ts";
 import { JobEndedError } from "../runner/job-scope.ts";
 import { NO_TAKER_SKIP, skipItem, unitRan } from "../runner/leases.ts";
-import { itemRepos, namedBy, queueRoomPass, RepoDisabledError, stepOf } from "./call.ts";
+import { itemRepos, namedBy, queueRoomPass, RepoDisabledError, stepOf, throwIfSwitchedOff } from "./call.ts";
 import { finishRunsWith, type RunEnd } from "./runs.ts";
 import type { ClaudeStep, UsageSave } from "./step.ts";
 
@@ -195,6 +195,7 @@ export async function askWave(db: Db, groups: readonly AnyGroup[], o: { cancelle
     }));
     if (said.length) await settle(said);
     if (queue.length) {
+      try { await throwIfSwitchedOff(); } catch (e) { halt = { e }; break; }
       const calls = await Promise.all(queue.map(async ({ group, todo }) => await plainCall(db, group.step.id, group.model ?? group.step.model ?? CLAUDE_PROMPTS[group.step.id].models[0]!, (group.step.toPrompt ? group.step.toPrompt(todo) : todo) as never)));
       const byId = new Map<number, Ask>();
       for (const [i, id] of (await enqueueCalls(db, calls)).entries()) {
