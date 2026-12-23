@@ -1142,8 +1142,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A takeover works in the words of people with write access only: an earlier task's conversation may hold anyone's comments.
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1 || task.trigger.preset === "takeover", workspace: w });
     await bindTaskSession(db, task.id, session.id);
-    // What the wake read of the session's workspace and of what one is made from.
-    const basis = rows.basis(), woken = session.workspaceId === null ? undefined : rows.lastWorkspace(Number(session.workspaceId));
+    // What the wake read of the session's workspace and of what one is made from; nothing once the run waited since (dropSlow).
+    const basis = rows.basis(), woken = basis && session.workspaceId !== null ? rows.lastWorkspace(Number(session.workspaceId)) : undefined;
     const kept: WokenRows = { ...(basis && { basis }), ...(woken && { workspace: woken }) };
     const seed = await pinnedSeed(db, task, run, kind, session, kept) ?? await seedOf(db, task, kind, d);
     // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.

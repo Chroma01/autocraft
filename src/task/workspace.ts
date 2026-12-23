@@ -315,7 +315,7 @@ async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean; made?:
   });
   try {
     for (;;) {
-      if (unchanged) await parkNow();
+      if (unchanged && now() <= until) await parkNow();
       const { row: w, seedFetch } = await look(id);
       if (!w) return { lost: `workspace ${id} is gone` };
       if (w.state !== seen) {
