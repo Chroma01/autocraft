@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { freeMergeRoom, holdMergeRoom } from "../src/merge/day-limit.ts";
-import { noteUnknown, requestUnknown, READS_BEFORE_REQUEST } from "../src/merge/mergeable.ts";
+import { loadLaneState } from "../src/data/jobs/index.ts";
+import { countUnknown, requestUnknown, saveUnknown, READS_BEFORE_REQUEST } from "../src/merge/mergeable.ts";
 import type { PrChecks } from "../src/github/pr-checks.ts";
 import { next } from "../src/item/next.ts";
 import { AUTO_RULE, type ItemRow, type PrFacts } from "../src/item/contract.ts";
@@ -61,20 +62,28 @@ test("a car's timed landing refusal shows on its members' wait until its time, t
 test("an unknown mergeable state is requested once after a run of reads, and the PR stays in the merge queue", async () => {
   const w = (current = await (await world()).repo());
   const read = (mergeable: string | null, head = "sha9"): PrChecks[] => [{ repo: "app", number: 9, head_oid: head, state: "OPEN", is_draft: false, overall: "success", checks: [], mergeable, maintainer_can_modify: true }];
-  let due: number[] = [];
-  for (let i = 0; i < READS_BEFORE_REQUEST; i++) due = await noteUnknown(w.db, "app", read("UNKNOWN"), T1);
-  assert.deepEqual(due, [9], "requested after the run of unknown reads");
+  const noted = async (prs: PrChecks[]) => {
+    const m = countUnknown(await loadLaneState(w.db, ["mark"]), prs, T1);
+    await saveUnknown(w.db, m);
+    return m;
+  };
+  let marks = await noted(read("UNKNOWN"));
   let asked = 0;
-  const r = await requestUnknown(w.db, "app", due, async () => { asked++; return null; });
-  assert.deepEqual(r.stuck.map((s) => s.number), [9]);
-  assert.deepEqual(await noteUnknown(w.db, "app", read("UNKNOWN"), T1), [], "once per head");
+  const rest = async () => { asked++; return null; };
+  for (let i = 1; i < READS_BEFORE_REQUEST; i++) {
+    assert.deepEqual((await requestUnknown(marks, rest)).stuck, [], "not requested before the run of unknown reads");
+    marks = await noted(read("UNKNOWN"));
+  }
+  assert.deepEqual((await requestUnknown(marks, rest)).stuck.map((s) => s.number), [9]);
+  await saveUnknown(w.db, marks);
+  assert.deepEqual((await requestUnknown(await noted(read("UNKNOWN")), rest)).stuck, [], "once per head");
   assert.equal(asked, 1);
 
   // The train builds its cars with git: GitHub's unknown state holds no PR out of the merge queue.
   const unknown = next(facts({ merge: { ...MERGE, mergeable: "unknown" } }));
   assert.equal(unknown.type, "merge", unknown.why);
 
-  await noteUnknown(w.db, "app", read("MERGEABLE"), T1);
+  assert.deepEqual((await noted(read("MERGEABLE"))).drop, [{ repo: "app", number: 9 }], "a known state ends the count");
 });
 
 // ---- next() facts -------------------------------------------------------------------------------------------------------------

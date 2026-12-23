@@ -7,6 +7,7 @@ import { runQueue, type ApplyMergeEvent, type MergeAdapter } from "../../src/mer
 import { setRepoSwitches } from "../../src/data/control/index.ts";
 import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
 import type { RebuildOptions } from "../../src/merge/train/outside.ts";
+import { quietText } from "../../src/merge/train/quiet.ts";
 import type { CarCi, TrainDeps } from "../../src/merge/train/types.ts";
 import type { Querier } from "../../src/mirror.ts";
 import { T0, tmpdir, world, type World } from "../world-db.ts";
@@ -75,7 +76,7 @@ export function trainMerge(): MergeAdapter & { told: Map<number, number> } {
     if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
     await apply(e);
   };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
+  return { told, quiet: (db, repo) => quietText(db, repo, train.querier), run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
 }
 
 /** The clock of the rebuild world's pass: a while after its PRs were approved and its car started. */
