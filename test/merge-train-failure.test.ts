@@ -806,7 +806,7 @@ test("once the car below ended green, a known flake of the red car only reruns i
   const db = await migrated();
   try {
     const t = await belowRunningWorld(db);
-    await recordFlakes(db, REPO, "elsewhere", [{ entry: FLAKY.id, check: FLAKY.check }], AT, "2026-01-01T00:00:00.000Z");
+    await recordFlakes(db, [{ repo: REPO, head: "elsewhere", seen: [{ entry: FLAKY.id, check: FLAKY.check }] }], AT, "2026-01-01T00:00:00.000Z");
     t.w.failing.set(t.red.tip, [FLAKY]);
     const greenReading: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
     const readings = new Map([[t.below.id, greenReading], [t.red.id, failed()], [t.above.id, pendingReading()]]);

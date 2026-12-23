@@ -24,8 +24,11 @@ function seedList(): number[] {
   return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
 }
 
-/** Columns set from the wall clock as well as the simulator's (src/effects/outbox.ts runOutbox `clock`): left out. */
-const WALL: Record<string, readonly string[]> = { effects: ["next_at", "leased_until"] };
+/**
+ * Columns left out: those set from the wall clock as well as the simulator's (src/effects/outbox.ts runOutbox `clock`), and the item
+ * row's count of its writes, as a round writes the row once for several events of a merge pass.
+ */
+const LEFT_OUT: Record<string, readonly string[]> = { effects: ["next_at", "leased_until"], item_state: ["version"] };
 
 /** The tables the reducer writes, each row without its id, in a stable order. */
 const TABLES: Record<string, string> = {
@@ -40,7 +43,7 @@ async function dump(db: Db): Promise<Record<string, unknown[]>> {
   const out: Record<string, unknown[]> = {};
   for (const [name, text] of Object.entries(TABLES)) {
     const rows = (await db.prepare(text).all()) as Record<string, unknown>[];
-    out[name] = rows.map(({ id: _id, ...rest }) => Object.fromEntries(Object.entries(rest).filter(([k]) => !WALL[name]?.includes(k)).map(([k, v]) => [k, typeof v === "bigint" ? Number(v) : v])));
+    out[name] = rows.map(({ id: _id, ...rest }) => Object.fromEntries(Object.entries(rest).filter(([k]) => !LEFT_OUT[name]?.includes(k)).map(([k, v]) => [k, typeof v === "bigint" ? Number(v) : v])));
   }
   return out;
 }

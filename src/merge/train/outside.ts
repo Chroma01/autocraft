@@ -484,6 +484,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     if (!layers.length) {
       await replaceCars(ctx.db, repo, superseded, [], at, "", o.accepted);
       committed = true;
+      await ctx.kept?.();
       return { ...train, cars: [...kept, ...others] };
     }
 
@@ -536,15 +537,16 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     for (const [id, same] of reusePrs(slots, cars.filter((c) => c.parentId !== silentCar))) taken.set(id, same);
     const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`, o.accepted);
     committed = true;
+    // Bottom first: the cars that start now, then those that wait.
+    for (const [i, c] of [...opened.filter((x) => !waits(x)), ...opened.filter(waits)].entries()) {
+      for (const m of c.members) {
+        await ctx.emit({ kind: "joined-car", item: { repo, number: m.number }, head: m.head, car: c.id, place: { in: "car", car: c.id, index: kept.length + i + 1, of: kept.length + opened.length, minutesLeft: null } });
+      }
+    }
+    await ctx.kept?.();
     const live = await liveCars(ctx.db, [...kept, ...opened]);
     for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
     const all = [...kept, ...await endOldAndStart(opened.filter((c) => !waits(c))), ...opened.filter(waits)];
-    for (const [i, c] of all.entries()) {
-      if (i < kept.length) continue;
-      for (const m of c.members) {
-        await ctx.emit({ kind: "joined-car", item: { repo, number: m.number }, head: m.head, car: c.id, place: { in: "car", car: c.id, index: i + 1, of: all.length, minutesLeft: null } });
-      }
-    }
     ctx.log(`merge ${repo}: rebuilt ${opened.length} car${opened.length === 1 ? "" : "s"} on ${short(base)}`);
     return { ...train, cars: [...all, ...others] };
   } finally {

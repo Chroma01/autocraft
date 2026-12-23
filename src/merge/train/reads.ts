@@ -88,7 +88,7 @@ export async function queueReads(db: Db, repo: string, queued: readonly { number
 const publishFailures = (db: Db, repo: string, now: Date): Promise<PublishFailures> => loadPublishFailures(db, repo, new Date(now.getTime() - PUBLISH_WINDOW_MS).toISOString(), PUBLISH_FAILED_NOTE);
 export const triagesSince = (now: Date): string => new Date(now.getTime() - TRIAGE_VERDICT_MS).toISOString();
 
-type Ctx = Pick<PassCtx, "db" | "repo" | "now" | "reads">;
+type Ctx = Pick<PassCtx, "db" | "repo" | "now" | "reads" | "applied">;
 
 /** Whether every car of the train as first read is still in `train`: no car ended in the pass, so what the reads show of ended cars stands. */
 const noneEnded = (reads: PassReads, train: Pick<Train, "cars">): boolean => {
@@ -118,8 +118,15 @@ export async function publishReads(ctx: Ctx, train: Train): Promise<{ failures: 
 export const triagesDone = async (ctx: Ctx, since: string): Promise<Task[]> =>
   ctx.reads && since === triagesSince(ctx.now) ? ctx.reads.triages : await carTriagesDone(ctx.db, ctx.repo, since);
 
+/** Writes the pass's `needs-resolution` events before the resolutions being made are read: each may have started one. */
+const resolutionsAsked = async (ctx: Ctx): Promise<void> => { await ctx.applied?.("needs-resolution"); };
+
 /** The conflict resolutions being made now (liveOwnSideResolutions), read again once the pass asked for one. */
-export const resolvingNow = async (ctx: Ctx): Promise<readonly { number: number; head: string; at: string }[]> => ctx.reads?.resolving ?? await liveOwnSideResolutions(ctx.db, ctx.repo, ctx.now.toISOString());
+export async function resolvingNow(ctx: Ctx): Promise<readonly { number: number; head: string; at: string }[]> {
+  if (ctx.reads?.resolving) return ctx.reads.resolving;
+  await resolutionsAsked(ctx);
+  return await liveOwnSideResolutions(ctx.db, ctx.repo, ctx.now.toISOString());
+}
 
 /** Those of the car tips `tips` that have a repin. A tip the pass built is read. */
 export async function repinnedTips(ctx: Ctx, tips: readonly string[]): Promise<ReadonlySet<string>> {
@@ -140,6 +147,7 @@ export function takeStoredCi(reads: Pick<FirstReads, "carCi" | "ciUsed"> | undef
 /** What the pass's end needs: the train now, the cars of the first read as they are now, the ended cars' branches and, with `waiting`, the resolutions being made. One wave. */
 export async function lastReads(ctx: Ctx, before: readonly Car[], waiting: boolean): Promise<{ train: Train; cars: Map<number, Car>; endedBranches: EndedCarBranch[]; resolving: readonly { number: number }[] }> {
   const { db, repo } = ctx;
+  if (waiting) await resolutionsAsked(ctx);
   const [train, cars, endedBranches, resolving] = await db.together(() => Promise.all([
     loadTrain(db, repo), loadCars(db, before.map((c) => c.id)), loadEndedCarBranches(db, repo, ENDED_BRANCHES), waiting ? liveOwnSideResolutions(db, repo, ctx.now.toISOString()) : [],
   ]));

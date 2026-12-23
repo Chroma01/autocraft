@@ -69,7 +69,7 @@ for (const changes of [false, true]) {
       await trainOf(w.db, k);
       const state = { done: 0 };
       const train: TrainDeps = { exec: gh(state), querier: {} as Querier, now: () => new Date(T1), root: tmpdir("merge-cars-git"), mainHead: async () => MAIN };
-      const merge: MergeAdapter = { run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.held ? { held: true } : {}) }) };
+      const merge: MergeAdapter = { run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}), ...(o?.held ? { held: true } : {}) }) };
       const pass = (db: Db, at: string) => asJob(db, () => mergeStep(db, at, { querier: null, merge, send: noWrites }));
       return {
         db: w.db, file: w.file,

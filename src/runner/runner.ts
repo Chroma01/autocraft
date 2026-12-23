@@ -815,7 +815,7 @@ export class Runner {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         // Woken right after it parked: its earlier process has not been reaped, or its end not recorded, yet.
         if (this.host.mine(q.id)) continue;
-        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id) };
+        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id), ...(q.step === "merge" ? { mergeBeside: running.filter((j) => j.step === "task" || j.step === "merge").length } : {}) };
         // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
         // readings, commands and the core's other short jobs.
         const verdict = admit(adm, procs(), job);

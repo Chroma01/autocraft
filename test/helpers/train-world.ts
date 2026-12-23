@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { setCallContext } from "../../src/agents/call.ts";
 import { savePermissions } from "../../src/data/access/index.ts";
-import { claimMergeLanes, MERGE_LANE_LEASE_MS, wakeMergeLane } from "../../src/data/merge/lanes.ts";
+import { claimMergeLane, MERGE_LANE_LEASE_MS, wakeMergeLane } from "../../src/data/merge/lanes.ts";
 import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
 import type { Db } from "../../src/db/index.ts";
 import type { ExecResult } from "../../src/github/exec.ts";
@@ -39,8 +39,8 @@ export async function carWorld(n: number): Promise<World> {
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'box') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
   await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, state, requested_at, started_at) VALUES (?, 'merge', '{}', 'pipeline', 'running', ?, ?)").run(JOB, T0, T0);
   await wakeMergeLane(w.db, "app", at);
-  const lanes = await claimMergeLanes(w.db, { holder: { job: JOB, epoch: null }, at: PASS_AT.toISOString(), leaseUntil: new Date(PASS_AT.getTime() + MERGE_LANE_LEASE_MS).toISOString(), limit: 1 });
-  assert.equal(lanes.length, 1, "the job holds the repo's lane");
+  const lane = await claimMergeLane(w.db, { holder: { job: JOB, epoch: null }, at: PASS_AT.toISOString(), leaseUntil: new Date(PASS_AT.getTime() + MERGE_LANE_LEASE_MS).toISOString(), kinds: [], faultStep: "merge" });
+  assert.ok(lane, "the job holds the repo's lane");
   return w;
 }
 

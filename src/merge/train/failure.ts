@@ -59,6 +59,7 @@ import { liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, r
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
+import type { MergeEvent } from "./events.ts";
 
 /** A PR of a layer to build, at its head. */
 export type LayerPr = { number: number; head: string };
@@ -81,6 +82,8 @@ export type StartInput = {
    * reusePrs); the PRs no part takes are spare after its commit.
    */
   ends: CarEnd[];
+  /** What the PRs no part takes are told, once the cars ended. */
+  left?: readonly MergeEvent[];
   /** The car builder and merge identity (FailureOptions.rebuild); with a builder of its own, no repin is checked. */
   rebuild?: Pick<RebuildOptions, "build" | "who">;
 };
@@ -404,6 +407,7 @@ export async function carryOutTriages(ctx: PassCtx, train: Train, readings: Read
   for (const { culprit: c, failing } of culprits) {
     await ctx.emit({ kind: "ejected", item: { repo: ctx.repo, number: c.number }, head: c.head, car: c.car, source: c.source, reason: c.reason, failing });
   }
+  await ctx.kept?.();
   ctx.log(`merge ${ctx.repo}: ejected ${culprits.map(({ culprit: c }) => `#${c.number} (${c.reason})`).join("; ")}`);
   const names = culprits.map(({ culprit: c }) => c.number);
   const from = stack.findIndex((c) => culprits.some(({ culprit: x }) => x.car === c.id));
@@ -584,16 +588,18 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const active = await loadTrain(ctx.db, ctx.repo);
   const taken = reusePrs(prSlots(await endedCarPrs(ctx, active), ended, active.cars), news);
   const cars = await replaceCars(ctx.db, ctx.repo, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
-  const live = await liveCars(ctx.db, (await loadTrain(ctx.db, ctx.repo)).cars);
-  for (const c of cars) await ctx.git.keepCar(c.id, c.tip, live);
-  // A car held for its repin is started by the pass's start step once the repin commit is written.
-  await startCars(ctx, cars.filter((_, i) => !held.has(i)), { cancel: endedCars(input.ends, taken), refused: (_, error) => `${input.why}; its CI did not start: ${error.replace(/\s+/g, " ").slice(0, 200)}` });
   const of = input.belowCount + cars.length;
   for (const [i, car] of cars.entries()) {
     for (const m of car.members) {
       await ctx.emit({ kind: "joined-car", item: { repo: ctx.repo, number: m.number }, head: m.head, car: car.id, place: { in: "car", car: car.id, index: input.belowCount + i + 1, of, minutesLeft: null } });
     }
   }
+  for (const e of input.left ?? []) await ctx.emit(e);
+  await ctx.kept?.();
+  const live = await liveCars(ctx.db, (await loadTrain(ctx.db, ctx.repo)).cars);
+  for (const c of cars) await ctx.git.keepCar(c.id, c.tip, live);
+  // A car held for its repin is started by the pass's start step once the repin commit is written.
+  await startCars(ctx, cars.filter((_, i) => !held.has(i)), { cancel: endedCars(input.ends, taken), refused: (_, error) => `${input.why}; its CI did not start: ${error.replace(/\s+/g, " ").slice(0, 200)}` });
   return cars;
 }
 
@@ -610,6 +616,7 @@ async function requeue(ctx: PassCtx, wrong: readonly Ejection[]): Promise<void> 
   for (const e of wrong) {
     await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: e.number }, car: e.car ?? 0, reason: "its ejection did not remove the failure: the car rebuilt without it failed the same way, so it goes back to the queue" });
   }
+  await ctx.kept?.();
   ctx.log(`  ejections of ${list(wrong.map((e) => e.number))} did not remove the failure; back to the queue`);
 }
 
@@ -959,6 +966,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     for (const c of verdict.culprits) {
       await ctx.emit({ kind: "ejected", item: { repo: ctx.repo, number: c.number }, head: c.head, car: c.car, source: c.source, reason: c.reason, failing: failingOf(c.car) });
     }
+    await ctx.kept?.();
     ctx.log(`  ${car.branch}: ejected ${verdict.culprits.map((c) => `#${c.number} (${c.source}: ${c.reason})`).join("; ")}`);
     // The rebuild ends the red car and every car above it and rebuilds their other PRs at once (outside.ts). The culprits leave
     // through their `ejected` event, not as PRs back in the queue.
@@ -982,14 +990,18 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head;
   // The cars end with the parts opened in their place (startLayers), so a split stopped before that write is decided again.
   const layers = parts.map((p) => p.filter(still).map((m) => ({ number: m.number, head: m.head }))).filter((l) => l.length);
-  if (layers.length) await start(ctx, { below, belowCount: idx, base: car.base, root: car.root, layers, splitOf: car.id, why: `a part of ${car.branch}, which failed with no PR named`, ends, ...(o.rebuild ? { rebuild: o.rebuild } : {}) });
+  const left: MergeEvent[] = [
+    ...car.members.filter((m) => !still(m)).map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: "it left the queue or has a new head" })),
+    // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left.
+    ...above.flatMap((c) => c.members.map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: `the car below it (${car.branch}) failed and was split` }))),
+  ];
+  if (layers.length) await start(ctx, { below, belowCount: idx, base: car.base, root: car.root, layers, splitOf: car.id, why: `a part of ${car.branch}, which failed with no PR named`, ends, left, ...(o.rebuild ? { rebuild: o.rebuild } : {}) });
   else {
     await updateCars(ctx.db, ctx.repo, endRows(ends, ctx.now.toISOString()));
+    for (const e of left) await ctx.emit(e);
+    await ctx.kept?.();
     await startCars(ctx, [], { cancel: endedCars(ends), refused: () => null });
   }
-  for (const m of car.members) if (!still(m)) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: "it left the queue or has a new head" });
-  // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left.
-  for (const c of above) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: `the car below it (${car.branch}) failed and was split` });
   return await loadTrain(ctx.db, ctx.repo);
 }
 
@@ -1039,7 +1051,7 @@ async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<num
       const stored = await loadPrHeadFailures(ctx.db, ctx.repo, car.tip);
       if (stored?.state !== "read" || !car.ciRerunAt || stored.readAt > car.ciRerunAt) continue;
       const failing = storedFailing(stored.keys);
-      await learnFlakes(ctx.db, ctx.repo, car.tip, passedSince(failing, new Set(failing.flatMap((t) => (t.check ? [t.check] : [])))), ctx.now);
+      await learnFlakes(ctx.db, [{ repo: ctx.repo, head: car.tip, seen: passedSince(failing, new Set(failing.flatMap((t) => (t.check ? [t.check] : [])))) }], ctx.now);
     }
   }
 }

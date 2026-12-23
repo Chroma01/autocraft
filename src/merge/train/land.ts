@@ -36,7 +36,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { allTasksOf } from "../../data/task/index.ts";
 import { loadTrackedRepos, readConfig, repoGates, SETTINGS, type AlongWrite } from "../../data/control/index.ts";
 import { isFork, ownHeadRepo } from "../../github/pushable.ts";
-import { emit } from "../../item/events.ts";
+import { emitTogether } from "../../item/events.ts";
 import type { OutsideRef } from "../../task/contract.ts";
 import { fetchOutside, freshOutside, outsideFixesPaused, outsideLeft, outsideOpen, pushDenied } from "../../task/outside.ts";
 import type { LivePr } from "../../task/review/discussion.ts";
@@ -179,6 +179,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
       const at = ctx.now.toISOString();
       await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH })));
       for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
+      await ctx.kept?.();
       after = { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
     }
   }
@@ -420,6 +421,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         const why = out[0]![1];
         await updateCars(ctx.db, ctx.repo, [unlanded(`not landed: ${why}`)]);
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
+        await ctx.kept?.();
         return train;
       }
       const from = Math.min(...[...blocks.unread.keys(), ...blocks.out.keys()].map((n) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
@@ -500,6 +502,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
+      // Written before the push they name (I2), and with them all that was told of these PRs before.
+      await ctx.applied?.();
       r = await inGroup(group, () => mergeSha ? ghMergeLanding(w, g, ctx.git, { ...to, merge: mergeSha }, details) : ghFastForward(w, g, ctx.git, to, details));
     } catch (e) {
       await endGroup(w, group, landingFailed(ctx.db, repo, check?.rows() ?? [])).catch((x: unknown) => ctx.log(`  ${topCar.branch}: its GitHub writes were not recorded: ${String((x as Error).message ?? x).slice(0, 160)}`));
@@ -612,7 +616,7 @@ async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (logi
   }
   const stored = await saveLandingReads(db, reads);
   const news = reads.outside.filter((o) => stored.news.has(o.item.number)).map((o) => ({ item: o.item, at: o.at, kind: "outside-read" as const, head: o.head, readAt: o.at }));
-  if (news.length) await (ctx.deps.tell ?? ((events) => emit(db, ...events)))(news).catch((e: unknown) => ctx.log(`  ${repo}: the outside readings were not told to the items: ${e instanceof Error ? e.message : String(e)}`));
+  if (news.length) await (ctx.deps.tell ?? ((events) => emitTogether(db, events)))(news).catch((e: unknown) => ctx.log(`  ${repo}: the outside readings were not told to the items: ${e instanceof Error ? e.message : String(e)}`));
   if (limit) throw limit.error;
   for (const [number, n] of stored.gates) out.set(number, n >= REVIEW_READ_FAILURES ? { out: `its reviews could not be read from GitHub ${n} times in a row` } : { unread: "its reviews could not be read" });
   for (const [number, f] of failed) {
@@ -767,6 +771,7 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
       }
     }
   }
+  await ctx.kept?.({ write: true });
   await cancelRuns(ctx, landing.slice(0, -1));
   const gone = new Set(landing.map((c) => c.id));
   return { ...train, main: mark, cars: train.cars.filter((c) => !gone.has(c.id)) };

@@ -219,6 +219,12 @@ export async function allTasksOf(db: Db, items: readonly ItemKey[]): Promise<Map
 export const tasksAllQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).orderBy("id");
 
+/** Every task of each item, oldest first, by `<repo>#<n>` (tasksOf over a set); an item with none is absent. 1 statement. */
+export async function tasksOfAll(db: Db, items: readonly ItemKey[]): Promise<Map<string, Task[]>> {
+  if (!items.length) return new Map();
+  return tasksFrom(await queryDb(db).all(tasksAllQuery(db, items.map((i): [string, number] => [i.repo, i.number])), { label: "task.tasksOfAll" }));
+}
+
 /** The latest `limit` tasks of each of `pairs`, oldest first (tasksOfMany's statement). */
 export const tasksWindowQuery = (db: Db, pairs: readonly (readonly [string, number])[], limit: number) =>
   queryDb(db).k.selectFrom((eb) => eb.selectFrom("tasks as t").select([...kx.cols("tasks", "t"), (e) => e.fn.agg<number>("row_number").over((w) => w.partitionBy(["t.repo", "t.number"]).orderBy("t.id", "desc")).as("rn")])

@@ -634,7 +634,7 @@ test("a fresh outside finding at the landing takes its PR out only while a fix-u
   }, found);
   assert.deepEqual(once, { left: [], moved: true }, "a fix-up for the finding failed: it lands with it");
   const denied = await pass(async (w) => {
-    await w.db.prepare("INSERT INTO items (repo, number, kind, state, title, author, head_oid, head_repo, maintainer_can_modify, created_at, updated_at) VALUES ('app', 1, 'pr', 'OPEN', 'PR 1', 'lee', 'h1', 'lee/app', 0, ?, ?)").run(T0, T0);
+    await w.db.prepare("INSERT INTO items (repo, number, kind, state, title, author, head_oid, head_repo, base_ref, maintainer_can_modify, created_at, updated_at) VALUES ('app', 1, 'pr', 'OPEN', 'PR 1', 'lee', 'h1', 'lee/app', 'main', 0, ?, ?)").run(T0, T0);
   }, found);
   assert.deepEqual(denied, { left: [], moved: true }, "the author's fork takes no push from AutoCraft: it lands with the finding");
   const failed = await pass(async () => {}, new Map([[1, "fail"]]));

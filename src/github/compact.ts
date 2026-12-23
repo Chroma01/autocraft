@@ -233,7 +233,7 @@ export async function compactClones(log: (line: string) => void, root = fixupDir
   };
   const fault = async (repo: string, failures: number, error: string): Promise<void> => {
     log(`git compact: ${repo}: ${failures} compactions in a row failed; listed on health until one succeeds`);
-    if (faults && db) await stored(repo, () => faults.recordPassFault(db, { pass: "compact", repo, at: new Date((o.now ?? Date.now)()).toISOString(), error: `${failures} compactions in a row failed: ${error}` }));
+    if (faults && db) await stored(repo, () => faults.recordPassFaults(db, [{ pass: "compact", repo, at: new Date((o.now ?? Date.now)()).toISOString(), error: `${failures} compactions in a row failed: ${error}` }]));
   };
   let n = 0;
   for (const repo of repos) {

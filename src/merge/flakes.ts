@@ -63,9 +63,10 @@ export function passedSince(before: readonly FailingTest[], passed: ReadonlySet<
   return before.filter((t) => named(t) && !!t.check && passed.has(t.check)).map((t) => ({ entry: t.id, check: t.check ?? null }));
 }
 
-/** Records `seen` as flakes of `repo` at commit `head` (one commit counts once per entry). */
-export async function learnFlakes(db: Db, repo: string, head: string, seen: readonly FlakeSeen[], now: Date): Promise<void> {
-  if (!seen.length) return;
+/** Records what flaked at each of `heads` (one commit counts once per entry). */
+export async function learnFlakes(db: Db, heads: readonly { repo: string; head: string; seen: readonly FlakeSeen[] }[], now: Date): Promise<void> {
+  const flaked = heads.filter((h) => h.seen.length);
+  if (!flaked.length) return;
   const cfg = await flakeConfig(db, now.getTime());
-  await recordFlakes(db, repo, head, seen, now.toISOString(), cfg.since);
+  await recordFlakes(db, flaked, now.toISOString(), cfg.since);
 }

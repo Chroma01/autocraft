@@ -55,7 +55,7 @@ export type DayMetrics = {
   emit: Timing;
   /** One request(): a person's command read and applied. */
   request: Timing;
-  /** The item step (time-due re-check), the merge step (merge wakes, CI reads and merge passes), the effects step (the outbox), the status step, the sweep. */
+  /** The item step (time-due re-check), the merge step (one repo's merge pass), the effects step (the outbox), the status step, the sweep. */
   itemStep: Timing;
   mergeStep: Timing;
   effectsStep: Timing;
@@ -265,7 +265,13 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
         if (round >= maxRounds) { unsettled.push(`${clock.now()}: ${maxRounds} rounds`); return; }
         const before = w.state.emitted + w.state.writes.length + taskDid;
         const item = await timed(steps.item, () => itemStep(db, clock.now(), deps));
-        const merge = await timed(steps.merge, () => mergeStep(db, clock.now(), deps));
+        // The schedule's merge jobs, one pass each, until no lane is due.
+        const merge = { did: 0 };
+        for (;;) {
+          const r = await timed(steps.merge, () => mergeStep(db, clock.now(), deps));
+          merge.did += r.did;
+          if (r.note !== undefined) break;
+        }
         const effects = await timed(steps.effects, () => effectsStep(db, clock.now(), deps));
         const status = await timed(steps.status, () => statusStep(db, clock.now(), deps));
         await startTasks();

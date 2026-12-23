@@ -17,8 +17,8 @@ export type InboxRow = { id: number; event: Event; tries: number; nextAt: string
  * Stores events, one row per event (its key, inboxKey): an event that has a row already, a failed one waiting for its retry or a
  * copy sent again, keeps that row, so its retries count on it. Such a row is due again at `nextAt`, also one that had failed for
  * good, so the drain applies the event when the emitter dies after its commit. Returns each event's row id, in the order of
- * `events`. Call inside the emitter's write transaction. Inside a pipelined write the insert is deferred: the ids are filled once it
- * was sent, which for an insert that travels with the COMMIT is after the commit (read them in afterCommit).
+ * `events`. Call inside the emitter's write transaction, or for events whose emitter has written already. Inside a pipelined write the
+ * insert is deferred: the ids are filled once it was sent, which for an insert that travels with the COMMIT is after the commit (read them in afterCommit).
  */
 export async function addInbox(db: Db, events: readonly Event[], at: string, nextAt: string): Promise<number[]> {
   if (!events.length) return [];
@@ -48,13 +48,15 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
     }
     return ids;
   }
-  await db.write(async () => {
+  const parts = kx.batches(rows);
+  const all = async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
     byKey.clear();
-    for (const part of kx.batches(rows)) {
-      for (const r of await q.all(insert(part))) byKey.set(String(r.event_key), Number(r.id));
-    }
-  });
+    for (const part of parts) for (const r of await q.all(insert(part))) byKey.set(String(r.event_key), Number(r.id));
+  };
+  // Outside a write, one statement is a write of its own, which costs one round trip.
+  if (parts.length === 1 && !db.inTransaction()) await retryRows(db, () => atomically(db, 1, all));
+  else await db.write(all);
   fill();
   return ids;
 }
@@ -64,6 +66,24 @@ export async function inboxTries(db: Db, id: number): Promise<number> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.item_event_inbox").select("tries").where("id", "=", id));
   return Number(r?.tries ?? 0);
+}
+
+/** The merge events of `repo` stored and not tried yet, oldest first, each with when it is due. 1 statement. */
+export async function mergeEventsKept(db: Db, repo: string): Promise<InboxRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "event", "tries", "next_at", "created_at"]).where("failed_at", "is", null).where("tries", "=", 0)
+    .where("event_key", "like", `${repo.replace(/[%_\\]/g, "_")}#%|merge-event|%`).orderBy("id"));
+  return rows.map((r) => ({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: r.next_at, createdAt: r.created_at }))
+    .filter((r) => "item" in r.event && r.event.item.repo === repo);
+}
+
+/** Claims rows as read (mergeEventsKept) until `until`: gives the ids of those no drain claimed since. 1 statement. */
+export async function claimKept(db: Db, rows: readonly InboxRow[], until: string): Promise<number[]> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const got = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.item_event_inbox").set({ next_at: until }).where("failed_at", "is", null)
+    .where((eb) => eb.or([...Map.groupBy(rows, (r) => r.nextAt)].map(([due, rs]) => eb.and([eb("next_at", "=", due), kx.inList(db, "id", rs.map((r) => r.id), "bigint")])))).returning("id"))));
+  return got.map((r) => Number(r.id));
 }
 
 /** The row of an event sent without its row id; null when it has none. */
@@ -88,11 +108,12 @@ export async function removeInbox(db: Db, id: number): Promise<void> {
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where("id", "=", id))));
 }
 
-/** removeInbox for the rows of a page the reducer applied together, in one statement. */
+/** removeInbox for the rows of a page the reducer applied together, in one statement, deferred in a pipelined write. */
 export async function removeInboxMany(db: Db, ids: readonly number[]): Promise<void> {
   if (!ids.length) return;
-  if (ids.length === 1) return await removeInbox(db, ids[0]!);
   const q = queryDb(db);
+  if (q.defers()) return await q.defer(q.k.deleteFrom("main.item_event_inbox").where(kx.inList(db, "id", [...ids], "bigint")));
+  if (ids.length === 1) return await removeInbox(db, ids[0]!);
   // Rows by id: a row write, as removeInbox.
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where(kx.inList(db, "id", [...ids], "bigint")))));
 }
