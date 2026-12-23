@@ -48,6 +48,7 @@ import { optionalChecks } from "../../optional-checks.ts";
 import { readFailure, type CiFailure } from "../../task/ci-logs.ts";
 import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.ts";
 import { queueAuthors } from "./authors.ts";
+import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
@@ -455,6 +456,10 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   for (const c of aboveCars) { const f = await newOf(ctx, train, c, o); above.push({ car: c, failing: f === "unread" ? [] : f }); }
   const facts: RedFacts = { failing, knownFlake: false, culprits: "none", belowRunning, wrong: [], above };
   if (failing === "unread" || !failing.length) return facts;
+  // Rebuilt without them (withoutByHand): no model or log is read for this car.
+  if (car.members.some((m) => mergedByHand(ctx, m))) return facts;
+  // A PR merged by hand in a car above is no culprit: nothing takes it out of the default branch.
+  const open = (cs: Culprit[]): Culprit[] => cs.filter((c) => !mergedByHand(ctx, c));
   const lineage = await lineageOf(ctx, car);
   if (lineage.length) {
     const before = await ejectedFailures(ctx, lineage);
@@ -488,7 +493,7 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   if (own.length) {
     const more: Culprit[] = [];
     for (const a of above) if (a.failing.length) more.push(...await traced(a.car));
-    return { ...facts, culprits: [...own, ...more] };
+    return { ...facts, culprits: open([...own, ...more]) };
   }
   // The log names no PR: the triage session reads the failure first, once no car below still runs (the car is rebuilt if that one
   // fails). Its verdict stands in for the culprit call, which is asked only when the session gave none.
@@ -509,7 +514,8 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
     const asked = (await calls.asked?.(ctx.db, car.culpritCall)) ?? cars.flatMap((c) => c.members.map((m) => m.number));
     const read = await calls.read(ctx.db, car.culpritCall, asked);
     if (read.state === "waiting") return { ...facts, culprits: "asking" };
-    return { ...facts, culprits: culpritsOf(read, asked, cars, ctx.log) };
+    const said = culpritsOf(read, asked, cars, ctx.log);
+    return { ...facts, culprits: Array.isArray(said) ? open(said) : said };
   }
   if (!calls || belowRunning || ctx.dryRun) return facts;
   for (const c of aboveCars) await logOf(c);
@@ -1185,13 +1191,29 @@ const movesOn = (verdict: FailureVerdict, facts: FailureFacts): boolean =>
   verdict.kind === "wait" && MOVE_WAITS.has(verdict.why)
   && (verdict.why !== "below-running" || (facts.failing !== "unread" && facts.failing.length > 0));
 
+/**
+ * Red car `car` with new failures and members merged by hand (by-hand.ts): it and the cars above it are rebuilt without them, so no
+ * merged PR is ejected, triaged or asked for a fix. Null when it has none, or while a rerun of its failed jobs goes on.
+ */
+async function withoutByHand(ctx: PassCtx, train: Train, car: Car, reading: CarCiReading, facts: RedFacts, o: FailureOptions): Promise<Train | null> {
+  const merged = car.members.filter((m) => mergedByHand(ctx, m)).map((m) => m.number);
+  if (!merged.length || ctx.dryRun || facts.failing === "unread") return null;
+  const verdict = decideFailure(car, reading, facts, ctx.params);
+  if (verdict.kind === "wait" && verdict.why === "rerun-running") return null;
+  const text = `its CI failed, and ${list(merged)} merged on GitHub outside the merge queue; rebuilt without ${merged.length === 1 ? "it" : "them"}`;
+  ctx.log(`  ${car.branch}: ${text}`);
+  return await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text, cause: "left" }, { ...o.rebuild, drop: new Set(merged), pack: true });
+}
+
 /** The lowest red car's turn in handleFailures. Returns the train after. */
 async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions): Promise<FailureOutcome> {
   const idx = train.cars.findIndex((c) => c.burstId !== null && readings.get(c.id)?.state === "failed");
   if (idx < 0) return { train, red: null };
   let car = train.cars[idx]!;
   const reading = readings.get(car.id)!;
-  if (car.fixAt !== null) {
+  // The triage works on the car's last PR: one merged by hand never comes back to the queue for its fix.
+  const last = car.members[car.members.length - 1];
+  if (car.fixAt !== null && !(last && mergedByHand(ctx, last))) {
     const fixing = await carFixed(ctx, train, car, o);
     if (fixing) return { train: fixing, red: fixing.cars.find((c) => c.id === car.id) ?? null };
   }
@@ -1205,6 +1227,8 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     return { train, red: null };
   }
   if (facts.failing !== "unread" && !ctx.dryRun) await retireFailedFixes(ctx, car, facts.failing);
+  const without = await withoutByHand(ctx, train, car, reading, facts, o);
+  if (without) return { train: without, red: null };
   let verdict = await verdictOf(ctx, train, car, reading, facts, idx);
   if (verdict.kind === "car-fix") {
     const asked = await askCarFix(ctx, train, car, facts, o);

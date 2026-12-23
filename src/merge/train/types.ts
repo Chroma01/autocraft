@@ -474,6 +474,11 @@ export type PassCtx = {
    * unstarted; one whose CI had started keeps running. Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
+  /**
+   * Car members merged by hand on GitHub at their car heads, by number with that head (by-hand.ts): a car whose CI started keeps
+   * them, and its landing leaves them out. The landing adds one its live read finds. Absent: none, or the repo requires up-to-date branches.
+   */
+  byHand?: Map<number, string>;
   now: Date;
   /**
    * Tells an item event. It may be held and written with the pass's others (src/item/merge-tell.ts, which says when each kind is): a

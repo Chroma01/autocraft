@@ -2,17 +2,20 @@
 // where Jev is unsure or unavailable; not where Jev rate-limits, src/agents/jev.ts). A step is declared once
 // (src/agents/steps.ts) with its parser, retries, lint and fallbacks; the runner does the calls, retries, lint and
 // fix turn (askClaude), the Jev reply parse, the usage rows and the error result.
-import { ItemWithdrawnError, NoTakerError, poolRoom, repoBatches } from "./call.ts";
+import { ItemWithdrawnError, NoTakerError, resumedBatches } from "./call.ts";
 import { jevAvailable, jevRateLimitedUntil, jevStatus } from "./jev.ts";
 import { add, askClaude, askJev, pool, promptVersion, saveUsages, type AskOptions, type UsageRow, type LintedReply, type Usage } from "../classify/run.ts";
-import { inRound } from "./runs.ts";
+import { inRound, takeRound, type RunRecord } from "./runs.ts";
+import { askWave, failsWhole, type WaveAnswer, type WaveGroup, type WaveResult } from "./wave.ts";
 import { CLAUDE_PROMPTS, JEV_PROMPTS, JEV_USD_PER_INPUT_TOKEN, renderJev, type ClaudePromptId, type JevPromptId } from "../prompts/index.ts";
 import type { DupeAsk, DupePair } from "../dupes/pair.ts";
 import type { Item } from "../classify/parse.ts";
 import type { Lint, LintProblem } from "../replylint.ts";
 import type { Db } from "../db/index.ts";
 import { loadLiveConfig, loadTrackedRepos } from "../data/control/index.ts";
-import { keepEarlierUsage, loadUnsure, pruneUnsure, saveUnsure } from "../data/inference/index.ts";
+import { keepEarlierUsage, loadUnsure, pruneUnsure, saveUnsure, unsureWrites, type RowWrites, type UnsureChange } from "../data/inference/index.ts";
+import { saveJevChunk } from "../data/triage/index.ts";
+import { scrub } from "../runner/scrub.ts";
 import { lostCallError } from "../data/jobs/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
@@ -234,7 +237,7 @@ export type TieredStep<It, JV, HV, C = void, B = It[]> = {
   onJevFailure: "haiku" | "haiku-when-unavailable";
 };
 
-export type TieredOpts<It, C, JV = unknown> = {
+export type TieredOpts<It, C, JV = unknown, HV = unknown> = {
   ctx?: C;
   /** Jev call width (default: the Jev parallelism setting). */
   jevWidth?: number | (() => Promise<number>);
@@ -242,11 +245,14 @@ export type TieredOpts<It, C, JV = unknown> = {
   /** Haiku batch size; default: the prompt's `perCall`. */
   perCall?: number;
   haikuUsage?: (batch: It[], n: number) => UsageSave;
-  /** Start the first Haiku batch alone (a failure that stops all calls then shows early). */
-  first?: boolean;
   cancelled?: () => Promise<boolean>;
   /** Jev answers already given by ref (asked in another request: src/classify/run.ts runJev); these items are not sent to Jev. */
   given?: ReadonlyMap<string, JV>;
+  /**
+   * The rows that store the final answers of `items` (Jev's when sure; else Haiku's in `out`, or none: Haiku was asked and did not answer). They go in
+   * the write of the stage that gave the answers, which drops the items' kept Jev answers.
+   */
+  save?: (items: It[], out: TieredResult<JV, HV>) => RowWrites;
 };
 
 export type TieredResult<JV, HV> = {
@@ -263,45 +269,64 @@ export type TieredResult<JV, HV> = {
   kept: Set<string>;
   /** Items without a Jev answer because Jev's rate-limit wait held them: they are neither rated nor sent to Haiku, and a later pass asks Jev again. */
   held: Set<string>;
+  /** Items Haiku was to answer that it was not asked, or not again after a reply without them, because the job was cancelled or the item went; their Jev answers stay kept. */
+  unasked: Set<string>;
 };
 
-export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], opts: TieredOpts<It, C, JV> = {}): Promise<TieredResult<JV, HV>> {
-  const out: TieredResult<JV, HV> = { jev: new Map(), haiku: new Map(), alone: new Set(), asked: new Set(), skipped: new Set(), kept: new Set(), held: new Set() };
+/**
+ * Jev on the items without a given or kept answer, then one wave of Haiku batches (src/agents/wave.ts) for those it leaves. Each stage
+ * ends in one write: the runs, the rows of the items it settled (TieredOpts.save) and Jev's answers to the others, which stay kept while
+ * Haiku is asked. A job stopped during the first asks Jev again; one stopped later asks nothing again.
+ */
+export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], opts: TieredOpts<It, C, JV, HV> = {}): Promise<TieredResult<JV, HV>> {
+  const out = tieredResult<JV, HV>();
   for (const x of items) if (opts.given?.has(tier.ref(x))) out.jev.set(tier.ref(x), opts.given.get(tier.ref(x))!);
   const kept = await keptUnsure(db, tier, items, opts.ctx as C);
   for (const x of items) { const k = kept.rows.get(tier.ref(x)); if (k !== undefined && !out.jev.has(tier.ref(x)) && k.hash === kept.hashOf(x)) { out.jev.set(tier.ref(x), k.answer); out.kept.add(tier.ref(x)); } }
-  // Jev's answers are kept as soon as they are known, so a job interrupted before its Haiku stage ends (a restart while it waits
-  // for a Task Runner) reads them when it resumes instead of asking Jev again; keepUnsure drops those of the items this pass settles.
-  await keepAnswers(db, tier, items.filter((x) => opts.given?.has(tier.ref(x))), out.jev, kept);
   const toJev = items.filter((x) => !out.jev.has(tier.ref(x)));
   // Jev's rate-limit wait (src/agents/jev.ts): no call starts while it runs, and a call it stopped leaves its item unanswered.
   const limited = async (): Promise<boolean> => await jevRateLimitedUntil(db) !== null;
   // The items the wait held, recorded as they are held: the wait may have ended by the time the pool finishes.
   const held = out.held;
+  let runs: RunRecord[] = [], failed: { e: unknown } | null = null;
   if (toJev.length && await jevAvailable(db) && !await limited()) {
-    // The pass's Jev calls are one round (src/agents/runs.ts inRound): their runs, and the answers they gave, are written together
-    // when it ends. A job stopped before then asks Jev again for the answers it had not written.
-    const answered: It[] = [];
-    try {
-      await inRound(db, async () => await pool(toJev.map((x) => async () => {
-        const ref = tier.ref(x);
-        if (!await jevAvailable(db)) return;
-        if (await limited()) { held.add(ref); return; }
-        const r = await runModelStep(db, tier.jev, x, {
-          ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled, available: async () => await jevAvailable(db) && !await limited(),
-          onJevProc: (p) => { if (jevStatus(p.stderr) === "429") held.add(ref); },
-        });
-        if (!r.ok && (held.has(ref) || await limited())) { held.add(ref); return; }
-        out.jev.set(ref, r.ok ? r.value : null);
-        answered.push(x);
-      }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel)));
-    } finally {
-      await keepAnswers(db, tier, answered, out.jev, kept);
-    }
+    // The pass's Jev calls are one round (src/agents/runs.ts inRound), whose runs go in the write of its answers.
+    await inRound(db, async () => {
+      try {
+        await pool(toJev.map((x) => async () => {
+          const ref = tier.ref(x);
+          if (!await jevAvailable(db)) return;
+          if (await limited()) { held.add(ref); return; }
+          const r = await runModelStep(db, tier.jev, x, {
+            ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled, available: async () => await jevAvailable(db) && !await limited(),
+            onJevProc: (p) => { if (jevStatus(p.stderr) === "429") held.add(ref); },
+          });
+          if (!r.ok && (held.has(ref) || await limited())) { held.add(ref); return; }
+          out.jev.set(ref, r.ok ? r.value : null);
+        }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel));
+      } catch (e) { failed = { e }; }
+      runs = await takeRound(db);
+    }, { flushAt: TIER_ROUND });
   } else if (toJev.length && await jevAvailable(db)) for (const x of toJev) held.add(tier.ref(x));
   const down = !await jevAvailable(db);
   // Jev went down meanwhile: Haiku decides alone, nothing is held for the wait. A held item that did get an answer is not held.
   for (const ref of [...held]) if (down || out.jev.get(ref) != null) held.delete(ref);
+  const settled = opts.save && !failed ? items.filter((x) => { const jv = out.jev.get(tier.ref(x)) ?? null; return jv !== null && tier.sure(jv); }) : [];
+  const store = async (done: It[]): Promise<void> => {
+    const unsure = unsureChange(tier, items, done, out.jev, kept);
+    const { error } = await saveJevChunk(db, { runs, scrub, verdicts: [], failed: [], also: [...(done.length ? opts.save!(done, out) : []), ...unsureWrites(db, unsure)] });
+    if (error !== undefined) throw error;
+    for (const ref of unsure.drop) kept.rows.delete(ref);
+    for (const k of unsure.keep) kept.rows.set(k.ref, { hash: k.hash, answer: out.jev.get(k.ref) ?? null });
+  };
+  try {
+    await store(settled);
+  } catch (e) {
+    // The settled items' rows cannot be stored: Jev's answers and runs are, so nothing it answered is asked again.
+    if (settled.length && !failsWhole(e)) await store([]);
+    throw e;
+  }
+  if (failed) throw (failed as { e: unknown }).e;
   // Items Jev did not answer while it rate-limits wait for Jev: neither mode sends them to Haiku.
   const ask: It[] = [];
   for (const x of items) {
@@ -311,20 +336,57 @@ export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: Ti
     if (jv === null && down) out.alone.add(tier.ref(x));
     ask.push(x);
   }
-  if (!ask.length) { await keepUnsure(db, tier, items, out, kept, down); return out; }
-  if (await opts.cancelled?.()) return out;
-  const per = opts.perCall ?? CLAUDE_PROMPTS[tier.haiku.id].limits.perCall;
-  const batches = await repoBatches(db, ask, per, tier.repo, (x) => [tier.item(x)]);
-  await pool(batches.map((batch, n) => async () => {
-    for (const x of batch) out.asked.add(tier.ref(x));
-    const r = await runModelStep(db, tier.haiku, tier.batch ? tier.batch(batch, opts.ctx as C) : (batch as unknown as B), {
-      ctx: opts.ctx, usage: opts.haikuUsage?.(batch, n), cancelled: opts.cancelled });
-    if (r.ok) for (const v of r.values) for (const [ref, a] of v) out.haiku.set(ref, a);
-  }), poolRoom(db, (i) => [...new Set(batches[i]!.map(tier.repo))], (i) => batches[i]!.map(tier.item), { promptId: tier.haiku.id }), { first: opts.first, skipped: (i) => {
-    for (const x of batches[i]!) { out.skipped.add(tier.ref(x)); out.alone.delete(tier.ref(x)); }
-  } });
+  if (ask.length) {
+    if (await opts.cancelled?.()) {
+      for (const x of ask) { out.unasked.add(tier.ref(x)); out.alone.delete(tier.ref(x)); }
+      return out;
+    }
+    const h = await haikuGroup(db, tier, ask, out, kept.rows, opts);
+    h.close((await askWave(db, [h.group], { cancelled: opts.cancelled }))[0]!);
+  }
   await keepUnsure(db, tier, items, out, kept, down);
   return out;
+}
+
+/** Jev runs a tiered pass writes together: those of one job's items. */
+const TIER_ROUND = 500;
+
+export const tieredResult = <JV, HV>(): TieredResult<JV, HV> => ({ jev: new Map(), haiku: new Map(), alone: new Set(), asked: new Set(), skipped: new Set(), kept: new Set(), held: new Set(), unasked: new Set() });
+
+/**
+ * The wave group that asks Haiku about `ask`, in batches of one repo's items. Its answers go to `out.haiku`; with `save` their rows are
+ * stored in the hand-over's write, with those of the items a last call left unanswered, and the items' kept Jev answers (`kept`, by ref) dropped.
+ * `close` records in `out` what became of the batches once the wave has ended.
+ */
+export async function haikuGroup<It, JV, HV, C = void, B = It[]>(db: Db, tier: TieredStep<It, JV, HV, C, B>, ask: It[], out: TieredResult<JV, HV>, kept: { has(ref: string): boolean; delete(ref: string): unknown }, opts: Pick<TieredOpts<It, C, JV, HV>, "ctx" | "perCall" | "haikuUsage" | "save"> = {}): Promise<{ group: WaveGroup<B, [string, HV][], C>; close: (r: WaveResult<B>) => void }> {
+  const batches = await resumedBatches(db, tier.haiku.id, ask, opts.perCall ?? CLAUDE_PROMPTS[tier.haiku.id].limits.perCall, tier.repo, (x) => [tier.item(x)]);
+  /** The items a call settled: those it answered, and after the last call of a batch those still without an answer. */
+  const settledBy = (answers: readonly WaveAnswer<B, [string, HV][]>[]): It[] => answers.flatMap((a) => {
+    const got = new Set((a.value ?? []).map(([ref]) => ref));
+    return batches[a.n]!.filter((x) => got.has(tier.ref(x)) || (a.final && !out.haiku.has(tier.ref(x))));
+  });
+  const group: WaveGroup<B, [string, HV][], C> = {
+    step: tier.haiku, inputs: batches.map((b) => (tier.batch ? tier.batch(b, opts.ctx as C) : (b as unknown as B))), ...(opts.ctx !== undefined && { ctx: opts.ctx }),
+    refs: (n) => batches[n]!.map(tier.item), ...(opts.haikuUsage && { usage: (n: number) => opts.haikuUsage!(batches[n]!, n) }),
+    store: (answers) => {
+      const items = settledBy(answers);
+      for (const a of answers) for (const [ref, v] of a.value ?? []) out.haiku.set(ref, v);
+      return opts.save ? [...opts.save(items, out), ...unsureWrites(db, { promptId: tier.jev.id, keep: [], drop: items.map(tier.ref).filter((ref) => kept.has(ref)) })] : [];
+    },
+    stored: (answers) => { if (opts.save) for (const x of settledBy(answers)) kept.delete(tier.ref(x)); },
+  };
+  return {
+    group,
+    close: (r) => batches.forEach((batch, n) => {
+      const to = r.skipped.has(n) ? out.skipped : r.ran.has(n) ? out.asked : out.unasked;
+      for (const x of batch) {
+        // An item of a batch the wave stopped on, still without an answer, keeps its Jev answer for a later pass.
+        const into = r.open.has(n) && !out.haiku.has(tier.ref(x)) ? out.unasked : to;
+        into.add(tier.ref(x));
+        if (into !== out.asked) out.alone.delete(tier.ref(x));
+      }
+    }),
+  };
 }
 
 /** The hash a kept Jev answer (jev_unsure) is valid for: the request's body, with the prompt's version and the parser that made the value. */
@@ -363,30 +425,36 @@ export async function keptWaitsForHaiku<It, JV, HV, C, B>(db: Db, tier: TieredSt
   return answer === null || !tier.sure(answer);
 }
 
-/** Keeps the Jev answers of `items` that are not kept yet at their current request (an item without a valid answer keeps nothing here), and records them in `kept`. */
-async function keepAnswers<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], answers: ReadonlyMap<string, JV | null>, kept: Kept<It, JV>): Promise<void> {
-  const at = new Date().toISOString();
-  const keep = items.flatMap((x) => {
-    const ref = tier.ref(x), answer = answers.get(ref) ?? null, hash = kept.hashOf(x);
-    return answer === null || kept.rows.get(ref)?.hash === hash ? [] : [{ ref, hash, answer, at }];
-  });
-  if (!keep.length) return;
-  await saveUnsure(db, { promptId: tier.jev.id, keep: keep.map((k) => ({ ...k, answer: JSON.stringify(k.answer) })), drop: [] });
-  for (const k of keep) kept.rows.set(k.ref, { hash: k.hash, answer: k.answer });
+/** The change of the kept answers once Jev was asked about `items`: the answers of those not `settled` are kept at their current request (an item without a valid answer keeps nothing), those of the settled ones dropped. */
+function unsureChange<It, JV, HV, C, B>(tier: TieredStep<It, JV, HV, C, B>, items: readonly It[], settled: readonly It[], answers: ReadonlyMap<string, JV | null>, kept: Kept<It, JV>): UnsureChange {
+  const at = new Date().toISOString(), done = new Set(settled.map(tier.ref));
+  return {
+    promptId: tier.jev.id, drop: [...done].filter((ref) => kept.rows.has(ref)),
+    keep: items.flatMap((x) => {
+      const ref = tier.ref(x), answer = answers.get(ref) ?? null;
+      if (answer === null || done.has(ref)) return [];
+      const hash = kept.hashOf(x);
+      return kept.rows.get(ref)?.hash === hash ? [] : [{ ref, hash, answer: JSON.stringify(answer), at }];
+    }),
+  };
 }
 
 /**
- * Keeps Jev answers to the step's requests that came in another request (src/runner/classify.ts asks the impact with the type), as
- * runTiered keeps its own, so they outlast a restart before the step's pass takes them as `given`.
+ * The rows that settle Jev's sure answers to the step's requests that came in another request (src/runner/classify.ts asks the impact with
+ * the type), by `save`, and keep the unsure ones for the Haiku stage, for the write of that request's own answers. After ensurePrompts.
  */
-export async function keepJevAnswers<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], answers: ReadonlyMap<string, JV>, ctx: C): Promise<void> {
-  const todo = items.filter((x) => answers.has(tier.ref(x)));
-  if (todo.length) await keepAnswers(db, tier, todo, answers, await keptUnsure(db, tier, todo, ctx));
+export function jevAnswerWrites<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], answers: ReadonlyMap<string, JV>, ctx: C, save: (items: It[], out: TieredResult<JV, HV>) => RowWrites): RowWrites {
+  const asked = items.filter((x) => answers.has(tier.ref(x)));
+  if (!asked.length) return [];
+  const sure = asked.filter((x) => tier.sure(answers.get(tier.ref(x))!));
+  // Whether an earlier answer is kept is not read: the sure items' are dropped and the others' replaced, whatever they are.
+  const { keep } = unsureChange(tier, asked, sure, answers, { rows: new Map(), hashOf: (x) => jevRequestHash(tier.jev, x, ctx) });
+  return [...(sure.length ? save(sure, { ...tieredResult<JV, HV>(), jev: new Map(answers) }) : []), ...unsureWrites(db, { promptId: tier.jev.id, keep, drop: sure.map(tier.ref) })];
 }
 
 /**
  * Keeps the unsure Jev answer (or that Jev, while up, gave none) of each item whose Haiku batch no Task Runner could take, so the next pass
- * asks only Haiku while the Jev request is unchanged; drops the kept answers of the other items (settled, or sent to Haiku).
+ * asks only Haiku while the Jev request is unchanged; drops the kept answers still there of the other items (settled, or sent to Haiku).
  */
 async function keepUnsure<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], out: TieredResult<JV, HV>, kept: Kept<It, JV>, down: boolean): Promise<void> {
   const at = new Date().toISOString();
@@ -396,7 +464,7 @@ async function keepUnsure<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV,
     const hash = kept.hashOf(x);
     return kept.rows.get(ref)?.hash === hash ? [] : [{ ref, hash, answer: JSON.stringify(jv), at }];
   });
-  const drop = [...kept.rows.keys()].filter((ref) => !out.skipped.has(ref));
+  const drop = [...kept.rows.keys()].filter((ref) => !out.skipped.has(ref) && !out.unasked.has(ref));
   await saveUnsure(db, { promptId: tier.jev.id, keep, drop });
 }
 

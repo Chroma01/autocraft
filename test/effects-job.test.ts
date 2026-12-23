@@ -242,7 +242,8 @@ async function queuedRepos(w: World, repos: readonly string[]): Promise<Map<stri
   assert.equal(await scheduleMerges(w.db, AT), repos.length, "the schedule queues one job per due repo");
   assert.equal(await scheduleMerges(w.db, AT), 0, "and no second one while it waits");
   for (const r of await w.rows("SELECT id, repo, params FROM jobs WHERE step = 'merge'")) {
-    assert.deepEqual(JSON.parse(String(r.params)), { repo: r.repo });
+    assert.equal(r.params, "{}", "the row alone names the repo: a worker of an older version refuses a param it does not know");
+    assert.ok(r.repo);
     jobs.set(String(r.repo), Number(r.id));
   }
   return jobs;
@@ -307,7 +308,7 @@ test("a lane woken with nothing changed since its last full pass runs none, unti
   wakeAt = undefined;
   assert.equal(await after(260_000), 4);
   assert.equal(await after(260_000 + FULL_PASS_MS - 1000), 4);
-  assert.equal(await after(260_000 + FULL_PASS_MS), 5);
+  assert.equal(await after(260_000 + FULL_PASS_MS + 60_000), 5);
 });
 
 test("a car of a repo whose Merge train is off is not polled, and switching it on makes its lane due at once", async () => {

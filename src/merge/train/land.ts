@@ -8,9 +8,10 @@
 // branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
 // train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR does
 // not land when a writer's changes-requested review holds it or its approver has no write access to the repo, both read live right
-// before the push.
+// before the push. A member merged by hand at its car head (by-hand.ts, repos of the second kind) is on the default branch already: the
+// car lands without a write, event or record for it.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { keepMergeLane, landingTime, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
+import { keepMergeLane, landingByHand, landingTime, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
@@ -33,6 +34,7 @@ import { freshOutside, outsideFixesPaused, outsideLeft, pushDenied, readOutside 
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
+import { landingTree, mayStay, mergedByHand, mergedInMirror, movedOffHead } from "./by-hand.ts";
 import { heldForTriage } from "./ci.ts";
 import { pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
@@ -158,7 +160,8 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
   let after = train;
   if (top >= 0) {
     ctx.log(`merge ${ctx.repo}: ${stack[top]!.branch} is on the default branch; recorded as landed`);
-    after = await record(ctx, train, stack.slice(0, top + 1), mainHead);
+    // GitHub shows the PRs of that landing merged too: only the landing itself knows which it left out as merged by hand.
+    after = await record(ctx, train, stack.slice(0, top + 1), mainHead, undefined, await landingByHand(ctx.db, ctx.repo, stack[top]!.tip));
   } else {
     const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
     if (stale.length) {
@@ -191,10 +194,11 @@ async function mergedInto(ctx: PassCtx, stack: readonly Car[], mainHead: string)
  * How `tip` lands on `expected` in a repo that does not require up-to-date branches, read after the default branch is fetched when
  * `expected` is not in the cache: `landed` when `expected` holds `tip` already; `rewound` when the landing's bottom base (`base`) is
  * not on the default branch any more (it was rewound); `ff` when `tip` descends from `expected`; `merge` with the merged tree when
- * `tip` merges cleanly onto `expected`; `conflict` when not; `unknown` when git cannot tell (a fetch failed, a commit missing).
+ * `tip` merges cleanly onto `expected`; `conflict` when not, or when the merge would undo a later change to a PR of `byHand` (by-hand.ts
+ * landingTree); `unknown` when git cannot tell (a fetch failed, a commit missing).
  */
 type LandingKind = { kind: "landed" | "rewound" | "ff" | "conflict" | "unknown" } | { kind: "merge"; tree: string };
-async function landingKind(ctx: PassCtx, base: string, tip: string, expected: string): Promise<LandingKind> {
+async function landingKind(ctx: PassCtx, base: string, tip: string, expected: string, byHand: readonly CarMember[] = []): Promise<LandingKind> {
   try {
     if (!(await ctx.git.hasCommit(expected))) await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await branchOf(ctx.db, ctx.repo));
     const holds = async (a: string, b: string): Promise<boolean> => {
@@ -205,8 +209,10 @@ async function landingKind(ctx: PassCtx, base: string, tip: string, expected: st
     };
     if (await holds(tip, expected)) return { kind: "landed" };
     if (!(await holds(base, expected))) return { kind: "rewound" };
-    if (await holds(expected, tip)) return { kind: "ff" };
-    const tree = await ctx.git.mergeTree(expected, tip);
+    const ff = await holds(expected, tip);
+    if (ff && !byHand.length) return { kind: "ff" };
+    const tree = await landingTree(ctx.git, expected, tip, byHand);
+    if (ff && tree !== null) return { kind: "ff" };
     return tree === null ? { kind: "conflict" } : { kind: "merge", tree };
   } catch {
     return { kind: "unknown" };
@@ -254,8 +260,13 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   const top = plan.kind === "car" ? stack.findIndex((c) => c.id === plan.car) : -1;
   if (plan.kind === "car" && top < 0) return train;
   const cars = plan.kind === "car" ? stack.slice(0, top + 1) : [];
-  const members: CarMember[] = plan.kind === "car" ? cars.flatMap((c) => c.members) : [{ number: plan.item.number, head: plan.head, resolved: false }];
+  const byHand = cars.flatMap((c) => c.members.filter((m) => mergedByHand(ctx, m)));
+  const members: CarMember[] = plan.kind === "car" ? cars.flatMap((c) => c.members.filter((m) => !mergedByHand(ctx, m))) : [{ number: plan.item.number, head: plan.head, resolved: false }];
   const tip = plan.kind === "car" ? plan.tip : plan.head;
+  if (!members.length) {
+    ctx.log(`  ${cars[top]!.branch}: every PR up to it was merged on GitHub outside the merge queue; nothing to land`);
+    return train;
+  }
   // The lowest car above the landing that waits for its triage, or is paused for one. A car below it whose member the landing refuses
   // is left in its car until the triage ends, as pass.ts leftQueue leaves it: rebuilding it would close the triage car. Not under an
   // unstarted moved car whose triage still runs (outside.ts triageMoved), which rebuildUnder rebuilds on top with its triage kept.
@@ -284,6 +295,25 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
+    // Merged by hand since the pass read its queue, at its car head: the car lands without it, now or once a pass read the default
+    // branch's new head. When the merge onto that head would not keep its change as it is there, it leaves its car.
+    // The guard's live read says so, or the mirror when the item core took the PR out of the queue during the pass.
+    const refused = strictOf(ctx) ? undefined : cars[from]!.members.find((m) => m.number === g.number && mayStay(cars[from]!, m));
+    const merged = !refused || g.mergedHead === refused.head ? refused : (await mergedInMirror(ctx, [refused], await branchOf(ctx.db, repo)))[0];
+    if (merged) {
+      const what = `  ${cars[from]!.branch}: #${merged.number} was merged on GitHub outside the merge queue`;
+      if (await movedOffHead(ctx, plan.expected)) {
+        ctx.log(`${what} after the pass read the default branch; the car lands in the next pass`);
+        return train;
+      }
+      const topCar = cars[top]!;
+      const here = await ctx.git.haveCar({ id: topCar.id, commit_sha: tip, branch: topCar.branch, fork: topCar.fork });
+      if (!here || (await landingKind(ctx, cars[0]!.base, tip, plan.expected, [...byHand, merged])).kind !== "conflict") {
+        ctx.log(`${what}; the car lands without it`);
+        ctx.byHand = new Map([...(ctx.byHand ?? []), [merged.number, merged.head]]);
+        return await land(ctx, train, plan, green);
+      }
+    }
     if ((await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
       const lower = green ? lowerGreen(cars, from, green) : -1;
       if (lower >= 0) {
@@ -306,7 +336,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       ctx.log(`  ${cars[top]!.branch}: its tip ${short(tip)} is not in the cache and could not be fetched; waits`);
       return train;
     }
-    const k = await landingKind(ctx, plan.kind === "car" ? cars[0]!.base : plan.expected, tip, plan.expected);
+    const k = await landingKind(ctx, plan.kind === "car" ? cars[0]!.base : plan.expected, tip, plan.expected, byHand);
     const what = plan.kind === "car" ? cars[top]!.branch : `${repo}#${plan.item.number}`;
     if (k.kind === "unknown") {
       ctx.log(`  ${what}: ${short(tip)} could not be checked against the default branch at ${short(plan.expected)}; waits`);
@@ -316,7 +346,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       ctx.log(`  ${what}: the default branch at ${short(plan.expected)} holds ${short(tip)} already; recorded as landed`);
       const at = ctx.now.toISOString();
       const done = plan.kind === "car" ? cars : await openBurst(ctx.db, [{ repo, base: plan.expected, tip, below: null, root: plan.expected, members, state: "checking", summary: SINGLE_NOTE }], at, `train:${repo}:${at}`);
-      return await record(ctx, train, done, plan.expected);
+      return await record(ctx, train, done, plan.expected, undefined, await landingByHand(ctx.db, repo, tip));
     }
     if (plan.kind === "single" && k.kind !== "ff" && k.kind !== "merge") {
       ctx.log(`  ${what}: does not merge onto the default branch at ${short(plan.expected)}; not landed`);
@@ -326,6 +356,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       const text = `the default branch at ${short(plan.expected)} no longer holds the base of ${cars[0]!.branch}; rebuilt on it`;
       ctx.log(`  ${text}`);
       return await rebuildUnder(ctx, train, 0, plan.expected, { text, cause: "outside" });
+    }
+    if (k.kind === "conflict" && byHand.length && await movedOffHead(ctx, plan.expected)) {
+      ctx.log(`  ${what}: the default branch moved past ${short(plan.expected)} during the pass; the landing is planned again on its new head`);
+      return train;
     }
     if (k.kind === "conflict") return await landBelowConflict(ctx, train, cars, top, plan.expected, green);
     if (k.kind === "merge") merge = { tree: k.tree };
@@ -392,11 +426,13 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // first built (landingTime) or by its newest parent if that is later, so a retry builds the same commit and a new head or tip
     // gets a new time.
     let mergeSha: string | null = null;
+    // Stored before a fast-forward too: a landing recorded by a later pass (landedAlready) leaves them out by it.
+    if (!merge && byHand.length) await landingTime(ctx.db, repo, plan.expected, tip, ctx.now.toISOString(), byHand.map((m) => m.number));
     if (merge) {
       const who = await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
       const text = `Merge ${members.map((m) => `#${m.number}`).join(", ")} into ${branch}`;
       // Read before the try: a database error is not a failed build of the commit and propagates like any other on this path.
-      const landedAt = await landingTime(ctx.db, repo, plan.expected, tip, ctx.now.toISOString());
+      const landedAt = await landingTime(ctx.db, repo, plan.expected, tip, ctx.now.toISOString(), byHand.map((m) => m.number));
       try {
         // Never earlier than a parent: a parent's committer date may be ahead of this clock, and the default branch's status takes
         // the commit with the latest committer date as its head. The same pair gives the same date, so a retry builds the same commit.
@@ -464,7 +500,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     ctx.log(mergeSha
       ? `merge ${repo}: ${short(tip)} merged onto the default branch at ${short(plan.expected)} as ${short(mergeSha)} (${landing.map((c) => c.branch).join(", ")})`
       : `merge ${repo}: the default branch fast-forwarded to ${short(tip)} (${landing.map((c) => c.branch).join(", ")})`);
-    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members));
+    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members), new Set(byHand.map((m) => m.number)));
   } finally {
     await release();
   }
@@ -483,7 +519,7 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
     const c = cars[i]!;
     if (c.state !== "open" || !green.has(c.id) || c.tip === c.base) continue;
     if (!(await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork }))) continue;
-    const k = await landingKind(ctx, cars[0]!.base, c.tip, expected);
+    const k = await landingKind(ctx, cars[0]!.base, c.tip, expected, cars.slice(0, i + 1).flatMap((x) => x.members.filter((m) => mergedByHand(ctx, m))));
     if (k.kind !== "ff" && k.kind !== "merge") continue;
     ctx.log(`  ${why}; ${c.branch} below it lands first`);
     const after = await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected, carried: cars.slice(0, i).map((x) => x.id) }, green);
@@ -628,9 +664,9 @@ async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Ma
  * Records `landing` (bottom first) as landed at `sha`: the train's mark (written first, so a stop after it leaves the cars for
  * `landedAlready`), the cars below the top cancelled, each car merged with its members, and a `merged` event per member. A member in
  * `moved` (its PR moved to a newer head while it landed) is not recorded merged: it leaves the car and the item core takes up its
- * new head.
+ * new head. A member in `byHand` landed on its own before: it gets no record or event, and a car with no other member ends without one.
  */
-async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string, moved: ReadonlyMap<number, string> = new Map()): Promise<Train> {
+async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string, moved: ReadonlyMap<number, string> = new Map(), byHand: ReadonlySet<number> = new Set()): Promise<Train> {
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
   const mark: MainMark = { sha, by: "train", at };
@@ -640,13 +676,19 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
   }
   const runId = `train:${repo}:${at}`;
   for (const c of landing) {
+    const left = c.members.filter((m) => byHand.has(m.number)).map((m) => m.number);
+    if (left.length === c.members.length) {
+      await updateCars(ctx.db, repo, [{ id: c.id, at, set: { state: "superseded", summary: "its pull requests were merged on GitHub outside the merge queue" }, onlyIf: ACTIVE_BATCH }]);
+      continue;
+    }
     await recordCarLanded(ctx.db, {
       repo, car: c.id, at, mainSha: sha, runId, by: ACTOR,
-      members: c.members.filter((m) => !moved.has(m.number)).map((m) => ({ number: m.number, head: m.head })),
+      members: c.members.filter((m) => !moved.has(m.number) && !byHand.has(m.number)).map((m) => ({ number: m.number, head: m.head })), byHand: left,
     });
   }
   for (const c of landing) {
     for (const m of c.members) {
+      if (byHand.has(m.number)) continue;
       const now = moved.get(m.number);
       if (now === undefined) await ctx.emit({ kind: "merged", item: { repo, number: m.number }, head: m.head, sha, by: null });
       else {

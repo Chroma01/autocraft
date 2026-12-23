@@ -221,7 +221,7 @@ function runEnds(db: Db, ends: readonly RunEnd[], scrub?: Scrub) {
   const at = now();
   const byId = new Map(ends.map((e) => [e.id, e]));
   const rows = [...byId.values()].map((e) => ({
-    id: e.id, state: e.state, ended_at: at, input_tokens: e.tokens?.input ?? null, output_tokens: e.tokens?.output ?? null,
+    id: e.id, state: e.state, ended_at: e.endedAt ?? at, input_tokens: e.tokens?.input ?? null, output_tokens: e.tokens?.output ?? null,
     cache_read_tokens: e.tokens?.cacheRead ?? null, cache_write_tokens: e.tokens?.cacheWrite ?? null, cost_usd: e.costUsd ?? null,
     summary: e.summary ?? null, error: e.error ? e.error.slice(0, ERROR_MAX) : null, refusal: e.refusal ?? null,
   }));

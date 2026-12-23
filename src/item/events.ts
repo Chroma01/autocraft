@@ -4,13 +4,14 @@
 // is left. T1.3.
 import type { Db } from "../db/index.ts";
 import { metered, noteUnits } from "../db/path-meter.ts";
+import { limiter } from "../async-seq.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { addInbox, claimDueInbox, findInbox, inboxTries, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
 import { REVIEWS_READ } from "../merge/writer-reviews.ts";
-import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type Reduced, type State, type Wait } from "./contract.ts";
+import { INBOX_LEASE_MS, itemId, type Event, type EventKind, type ItemEvent, type RecheckEvent, type Reduced, type State, type Wait } from "./contract.ts";
 import type { RecheckPart, ReduceDeps } from "./reduce.ts";
 import type { RunnerChange } from "./runner-wake.ts";
 
@@ -27,12 +28,13 @@ export async function emit(db: Db, ...events: Event[]): Promise<void> {
 
 /**
  * emit() for a caller that read the core's switch itself and found it on: one that reads it before its write, so the setting's
- * row stays out of what the write reads.
+ * row stays out of what the write reads. `inOrder`, for a sync page's write in the background: its events wait for
+ * those of earlier such pages on the same items (applyInOrder).
  */
-export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
+export async function emitOn(db: Db, events: readonly Event[], o: { inOrder?: boolean } = {}): Promise<void> {
   if (!events.length) return;
   noteEmit(events);
-  if (db.inTransaction("write")) return await storeEvents(db, events, (held) => applyPage(db, held));
+  if (db.inTransaction("write")) return await storeEvents(db, events, (held) => (o.inOrder ? applyInOrder(db, held) : applyPage(db, held)));
   await applyPage(db, events.map((event) => ({ event, row: null, tries: 0, after: null })));
 }
 
@@ -119,6 +121,34 @@ async function applyPage(db: Db, held: readonly Held[]): Promise<void> {
   } catch (e) {
     console.error(`core: ${left.length} events not applied and not kept: ${e instanceof Error ? e.message : String(e)}`);
   }
+}
+
+/**
+ * Pages of a handle applied at once: past it a page waits here for an earlier one to end. Its events are stored meanwhile, and the
+ * item step applies them once their INBOX_LEASE_MS is over.
+ */
+const PAGES_AT_ONCE = 8;
+/** Per handle: the turns of its pages, and each item's latest page not applied yet. */
+const pages = new WeakMap<Db, { turn: ReturnType<typeof limiter>; latest: Map<string, Promise<void>> }>();
+
+/**
+ * applyPage for the background pages of the sync, which no longer wait for each other once one is held up (src/mirror.ts
+ * APPLY_WAIT_MS): the events of an item an earlier page still holds are applied after that page, the others at once, so an older push
+ * never lands on a newer one.
+ */
+async function applyInOrder(db: Db, held: readonly Held[]): Promise<void> {
+  const p = pages.get(db) ?? { turn: limiter(PAGES_AT_ONCE), latest: new Map<string, Promise<void>>() };
+  pages.set(db, p);
+  const parts = Map.groupBy(held, (h) => (isItemEvent(h.event) ? p.latest.get(itemId(h.event.item)) : undefined));
+  await Promise.all([...parts].map(([before, mine]) => {
+    // A part's failure never keeps the next one back.
+    const run = Promise.resolve(before).then(() => p.turn(() => applyPage(db, mine)));
+    const ended = run.catch(() => {});
+    const items = new Set(mine.flatMap((h) => (isItemEvent(h.event) ? [itemId(h.event.item)] : [])));
+    for (const id of items) p.latest.set(id, ended);
+    void ended.then(() => { for (const id of items) if (p.latest.get(id) === ended) p.latest.delete(id); });
+    return run;
+  }));
 }
 
 /**

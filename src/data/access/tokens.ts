@@ -189,64 +189,60 @@ async function retireBearer(db: Db, by: string, id: number, tokenHash: string, c
   await q.run(q.k.updateTable("mcp_tokens").set({ token_hash: cfClientHash }).where("id", "=", id).where("cf_client_hash", "=", cfClientHash));
 }
 
+/** A restricted runner's credential as the caller check reads it. */
+export type RestrictedRow = { id: number; login: string; discordUser: string; expiresAt: string };
+/** What a credential's hash stands for: a restricted Task Runner (src/remote/restricted.ts), or a person's connector or runner. */
+export type Credential = { restricted: RestrictedRow } | { caller: McpCaller };
+
 /**
- * Joins `access` for the role and the workspaces permission (granted, or turned off); never a restricted runner's credential
- * (loadRestrictedCaller). Null while the login does not hold `credentials` (holdsCredentialsExpr), and then nothing moves. `refresh`
- * reads the login's levels again: awaited when nothing else would let the credential through, else started once the confirmation is
- * REFRESH_AFTER old. Otherwise moves `last_used_at`, and a runner's expiry, forward at most once a minute.
+ * The live credential of `hash`, or null; one statement, and a write when something moves. Its use moves `last_used_at`, and a
+ * runner's expiry, forward at most once a minute.
+ *
+ * A restricted runner's (looked for unless `restricted` is false) counts while the Discord account that connected it is still linked
+ * to its login: a removed link ends it. Any other comes with its login's role and workspaces permission (granted, or turned off) and
+ * counts while the login holds `credentials` (holdsCredentialsExpr). `refresh` reads the login's levels again: awaited, with the
+ * credential read once more, when nothing else would let it through, else started once the confirmation is REFRESH_AFTER old.
  */
-export async function loadCaller(db: Db, hash: string, by: "token_hash" | "cf_client_hash" = "token_hash", refresh?: (login: string) => Promise<void>): Promise<McpCaller | null> {
+export async function loadCredential(db: Db, hash: string, by: "token_hash" | "cf_client_hash" = "token_hash",
+  o: { refresh?: (login: string) => Promise<void>; restricted?: boolean } = {}): Promise<Credential | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   // The status row's report time (runners.remote_helpers) tells a Task Runner from a CLI login (taskRunnerOf).
-  const read = () => q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "t.cf_token_id", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"])
+  const read = () => q.get(q.k.selectFrom("mcp_tokens as t").leftJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
+    .leftJoin("main.discord_links as l", "l.user_hash", "t.discord_user")
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "t.cf_token_id", "t.discord_user", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off", "l.login as linked"])
     .select((eb) => [
-      eb.case().when(holdsCredentialsExpr(db, eb, "a.login", nowMs)).then(1).else(0).end().as("holds"),
-      eb.case().when(holdsCredentialsExpr(db, eb, "a.login", nowMs, nowMs - REFRESH_AFTER)).then(1).else(0).end().as("recent"),
-    ]).where(`t.${by}`, "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
-  let row = await read();
-  if (!row || row.role === "viewer") return null;
-  if (refresh && Number(row.holds) !== 1) {
-    await refresh(row.login);
-    row = await read();
-  } else if (refresh && Number(row.recent) !== 1) void refresh(row.login).catch((e: unknown) => console.error(`levels of ${row!.login}: ${(e as Error).message}`));
-  if (!row || Number(row.holds) !== 1) return null;
-  await retireBearer(db, by, row.id, row.token_hash, row.cf_client_hash);
-  if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
+      eb.case().when(holdsCredentialsExpr(db, eb, "t.login", nowMs)).then(1).else(0).end().as("holds"),
+      eb.case().when(holdsCredentialsExpr(db, eb, "t.login", nowMs, nowMs - REFRESH_AFTER)).then(1).else(0).end().as("recent"),
+    ]).where(`t.${by}`, "=", hash).where("t.expires_at", ">", iso(nowMs)));
+  const used = async (r: { id: number; kind: string; last_used_at: string | null; token_hash: string; cf_client_hash: string | null }): Promise<void> => {
+    await retireBearer(db, by, r.id, r.token_hash, r.cf_client_hash);
+    if (r.last_used_at && nowMs - Date.parse(r.last_used_at) <= TOUCH_EVERY) return;
     await q.run(q.k.updateTable("mcp_tokens")
-      .set(row.kind === "runner" ? { last_used_at: iso(nowMs), expires_at: iso(nowMs + RUNNER_TOKEN_TTL) } : { last_used_at: iso(nowMs) })
-      .where("id", "=", row.id));
+      .set(r.kind === "runner" ? { last_used_at: iso(nowMs), expires_at: iso(nowMs + RUNNER_TOKEN_TTL) } : { last_used_at: iso(nowMs) })
+      .where("id", "=", r.id));
+  };
+  let row = await read();
+  if (!row) return null;
+  if (Number(row.restricted) !== 0) {
+    if (o.restricted === false || row.kind !== "runner" || row.discord_user === null || row.linked?.toLowerCase() !== row.login.toLowerCase()) return null;
+    await used(row);
+    return { restricted: { id: Number(row.id), login: row.login, discordUser: row.discord_user, expiresAt: row.expires_at } };
   }
-  return { ...row, role: row.role as Role };
-}
-
-// ---- restricted Task Runners (src/remote/restricted.ts) ------------------------------------------------------------------------
-
-/** A restricted runner's credential as the caller check reads it. */
-export type RestrictedRow = { id: number; login: string; discordUser: string; expiresAt: string };
-
-/**
- * The live restricted runner credential of `hash`, while the Discord account that connected it is still linked to its login (a
- * removed link ends it); its use moves `last_used_at` and its expiry forward at most once a minute, as loadCaller does.
- */
-export async function loadRestrictedCaller(db: Db, hash: string, by: "token_hash" | "cf_client_hash" = "token_hash"): Promise<RestrictedRow | null> {
-  const q = queryDb(db);
-  const nowMs = Date.now();
-  const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("main.discord_links as l", "l.user_hash", "t.discord_user")
-    .select(["t.id", "t.login", "t.discord_user", "t.expires_at", "t.last_used_at", "t.token_hash", "t.cf_client_hash", "l.login as linked"])
-    .where(`t.${by}`, "=", hash).where("t.kind", "=", "runner").where("t.restricted", "=", 1).where("t.expires_at", ">", iso(nowMs)));
-  if (!row || row.discord_user === null || row.linked.toLowerCase() !== row.login.toLowerCase()) return null;
-  await retireBearer(db, by, row.id, row.token_hash, row.cf_client_hash);
-  if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
-    await q.run(q.k.updateTable("mcp_tokens").set({ last_used_at: iso(nowMs), expires_at: iso(nowMs + RUNNER_TOKEN_TTL) }).where("id", "=", row.id));
-  }
-  return { id: Number(row.id), login: row.login, discordUser: row.discord_user, expiresAt: row.expires_at };
+  if (row.role === null || row.role === "viewer") return null;
+  if (o.refresh && Number(row.holds) !== 1) {
+    await o.refresh(row.login);
+    row = await read();
+  } else if (o.refresh && Number(row.recent) !== 1) void o.refresh(row.login).catch((e: unknown) => console.error(`levels of ${row!.login}: ${(e as Error).message}`));
+  if (!row || row.role === null || Number(row.holds) !== 1) return null;
+  await used(row);
+  const { discord_user: _user, linked: _linked, holds: _holds, recent: _recent, ...caller } = row;
+  return { caller: { ...caller, role: row.role as Role, workspaces: Number(row.workspaces), workspaces_off: Number(row.workspaces_off) } };
 }
 
 /**
  * The live restricted runner credential of a login while the Discord account that connected it is still linked to the login (as
- * loadRestrictedCaller reads it), or null. One per login (approveRunnerLoginRestricted).
+ * loadCredential reads it), or null. One per login (approveRunnerLoginRestricted).
  */
 export async function loadRestrictedOf(db: Db, login: Login): Promise<{ id: number; discordUser: string | null } | null> {
   const q = queryDb(db);

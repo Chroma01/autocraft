@@ -148,6 +148,13 @@ export async function claimDueInbox(db: Db, now: string, leaseUntil: string, lim
     .sort((a, b) => a.id - b.id);
 }
 
+/** Whether an event of the item is stored and was not tried yet: the core is about to hear it. */
+export async function hasStoredEvents(db: Db, item: { repo: string; number: number }): Promise<boolean> {
+  const q = queryDb(db), prefix = `${item.repo}#${item.number}|`;
+  return !!await q.get(q.k.selectFrom("main.item_event_inbox").select("id").where((eb) => eb(eb.fn<string>("substr", ["event_key", eb.lit(1), eb.lit(prefix.length)]), "=", prefix))
+    .where("tries", "=", 0).where("failed_at", "is", null).limit(1));
+}
+
 /** Re-checks applied in part: each row keeps where the next part goes on (`after`) and is due again at `nextAt`. */
 export async function resumeInbox(db: Db, rows: readonly { id: number; after: string | null }[], nextAt: string): Promise<void> {
   if (!rows.length) return;
