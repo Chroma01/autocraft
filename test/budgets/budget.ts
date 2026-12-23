@@ -57,6 +57,8 @@ export interface BudgetUnit {
   warm?(db: Db): Promise<unknown>;
   /** The path, on the handle it is measured on. */
   run(db: Db): Promise<unknown>;
+  /** Asserts what the run did, after it and outside what is measured. */
+  check?(): Promise<void>;
   close?(): Promise<void>;
 }
 
@@ -151,7 +153,9 @@ async function sized(unit: (k: number) => Promise<BudgetUnit>, k: number): Promi
       mock.timers.enable({ apis: ["Date"], now: Date.now() });
       try {
         await u.warm?.(h.db);
-        return { ...(await measure(h.db, () => u.run(h.db))), delayed: h.delayed };
+        const measured = await measure(h.db, () => u.run(h.db));
+        await u.check?.();
+        return { ...measured, delayed: h.delayed };
       } finally {
         mock.timers.reset();
       }

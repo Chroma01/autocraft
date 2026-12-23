@@ -11,6 +11,7 @@ import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createTask } from "../src/build/tasks.ts";
 import { getWorkspace } from "../src/build/workspaces.ts";
 import { loadTasks } from "../src/data/build/index.ts";
+import { openRun } from "../src/data/inference/index.ts";
 import { ensureItemRow } from "../src/data/item/index.ts";
 import { bindTaskSession, insertRun, insertSession, insertTask, liveSession, moveTask, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import { podsOf } from "../src/item/facts.ts";
@@ -19,7 +20,7 @@ import { awaitBuildTask, LINT_STEP } from "../src/task/build-check.ts";
 import { PUSH_CHECK_ID } from "../src/task/push-check.ts";
 import { endSession, sweepSessions } from "../src/task/session.ts";
 import type { WorkspaceDeps } from "../src/task/workspace.ts";
-import { endItemSessions, endSessionWork, stopTasks } from "../src/task/stop.ts";
+import { endItemSessions, endSessionWork, stopTasks, stopWork } from "../src/task/stop.ts";
 
 const HEAD = "a".repeat(40);
 const item = { repo: "open-app", number: 7 };
@@ -32,19 +33,20 @@ async function setup() {
   await db.run(db.k.insertInto("items").values({ repo: "open-app", number: 7, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
   const workspace = async (): Promise<number> => Number((await db.get(db.k.insertInto("workspaces")
     .values({ repo: "open-app", base_sha: HEAD, env_id: "pods", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
-  const call = async (ws: number, promptId = "workspace.try"): Promise<number> => await queueWorkspaceCall(db, {
-    workspaceId: ws, promptId, promptVersion: "1", model: "opus", tier: "top", effort: "medium", stdin: "x", timeoutSeconds: 600, maxTurns: 50, items: [item],
+  const call = async (ws: number, promptId = "workspace.try", on = item): Promise<number> => await queueWorkspaceCall(db, {
+    workspaceId: ws, promptId, promptVersion: "1", model: "opus", tier: "top", effort: "medium", stdin: "x", timeoutSeconds: 600, maxTurns: 50, items: [on],
   });
   const state = async (id: number): Promise<string> => (await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", id)))!.state;
   /** A running task with its session, a workspace and the call bound to it; `leased` as a Task Runner holds it. */
-  const running = async (o: { pushes: boolean; kind: "fix" | "review" | "do"; leased?: boolean }) => {
-    const task = await insertTask(db, { item, kind: o.kind, scope: o.kind === "review" ? "final" : o.kind === "do" ? "read-only" : null, pushes: o.pushes, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
+  const running = async (o: { pushes: boolean; kind: "fix" | "review" | "do"; leased?: boolean; on?: typeof item }) => {
+    const on = o.on ?? item;
+    const task = await insertTask(db, { item: on, kind: o.kind, scope: o.kind === "review" ? "final" : o.kind === "do" ? "read-only" : null, pushes: o.pushes, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
     assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: now }));
     const ws = await workspace();
-    const session = await insertSession(db, { item, form: o.pushes ? "push" : "read-only", workspaceId: String(ws), head: HEAD, lastCallId: null, startedAt: now });
+    const session = await insertSession(db, { item: on, form: o.pushes ? "push" : "read-only", workspaceId: String(ws), head: HEAD, lastCallId: null, startedAt: now });
     await bindTaskSession(db, task.id, session.id);
     await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
-    const c = await call(ws);
+    const c = await call(ws, undefined, on);
     if (o.leased) await db.run(db.k.updateTable("remote_calls").set({ state: "leased" }).where("id", "=", c));
     return { task, ws, session, call: c };
   };
@@ -78,6 +80,44 @@ test("a cancelled task's calls, read-only session and gate build task end at onc
   assert.equal(await db.write(async () => await endItemSessions(db, item, now, "held")), 1);
   assert.equal((await getWorkspace(db, fix.ws))!.state, "ended");
   assert.equal(new Map((await sessionsOf(db, item)).map((s) => [s.id, s.state])).get(chat.session.id), "live");
+  await db.close();
+});
+
+test("the work of several items ends in one call, each with its own reason; a session a live task runs in stays", async () => {
+  const { db, now, state, running } = await setup();
+  const other = { repo: "open-app", number: 8 };
+  const fix = await running({ pushes: true, kind: "fix", leased: true });
+  const review = await running({ pushes: false, kind: "review", on: other });
+  const chat = await running({ pushes: false, kind: "do", on: other });
+  // The fix's turn has a run, as a leased call does.
+  const run = await openRun(db, { jobId: null, step: "task", stage: 1, promptId: "workspace.try", promptVersion: "1", provider: "claude", model: "opus", items: [], prompt: new Uint8Array() });
+  await db.run(db.k.updateTable("remote_calls").set({ run_id: run }).where("id", "=", fix.call));
+  const lint = await createTask(db, { step: LINT_STEP, repo: item.repo, number: item.number, headSha: HEAD, baseSha: HEAD, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
+
+  const freed: string[] = [];
+  await db.write(async () => {
+    for (const t of [fix.task, review.task]) assert.ok(await moveTask(db, t.id, ["running"], { state: "cancelled", at: now }));
+    const ended = await stopWork(db, {
+      tasks: [{ ids: [fix.task.id], at: now }, { ids: [review.task.id], at: now }],
+      items: [{ item, at: now, why: "open-app#7 is closed" }, { item: other, at: now, why: "open-app#8 is parked" }],
+    }, (e) => void freed.push(e.kind));
+    assert.equal(ended, 1, "of the two items' own sessions, the fix's");
+  }, { pipeline: true });
+
+  const errors = new Map((await db.all(db.k.selectFrom("remote_calls").select(["id", "error"]))).map((r) => [Number(r.id), r.error]));
+  assert.equal(errors.get(fix.call), `withdrawn: task ${fix.task.id} (fix) was cancelled`);
+  assert.equal(errors.get(review.call), `withdrawn: task ${review.task.id} (review) was cancelled`);
+  assert.notEqual(await state(chat.call), "failed");
+  const ended = await db.get(db.k.selectFrom("agent_runs").select(["state", "summary"]).where("id", "=", run));
+  assert.deepEqual([ended!.state, ended!.summary], ["failed", "withdrawn"], "the withdrawn turn's run ends with it");
+  const sessions = new Map([...await sessionsOf(db, item), ...await sessionsOf(db, other)].map((s) => [s.id, s.state]));
+  assert.deepEqual([fix, review, chat].map((t) => sessions.get(t.session.id)), ["ended", "ended", "live"]);
+  assert.deepEqual(await Promise.all([fix, review, chat].map(async (t) => (await getWorkspace(db, t.ws))!.state)), ["ended", "ended", "ready"]);
+  assert.deepEqual(freed, ["capacity-freed"], "the freed slots are told once");
+  const build = (await loadTasks(db, [lint])).get(lint)!;
+  assert.deepEqual([build.state, build.summary], ["cancelled", "Cancelled: the AutoCraft task it checked ended."]);
+  const audit = await db.all(db.k.selectFrom("audit").select(["login", "details"]).where("action", "=", "task-cancel").where("target", "=", `task:${lint}`));
+  assert.deepEqual(audit.map((a) => [a.login, JSON.parse(a.details!)]), [["AutoCraft", { repo: "open-app", was: "queued" }]]);
   await db.close();
 });
 

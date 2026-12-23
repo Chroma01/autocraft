@@ -14,7 +14,7 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { pruneCarFixes } from "../data/landing/index.ts";
 import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from "./ended-reads.ts";
-import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
+import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
@@ -29,7 +29,7 @@ import { onMainCi } from "./red-main.ts";
 import { dismissMessage, reviewersOf, TAKEOVER_READING } from "../task/takeover-text.ts";
 import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
-import { endItemSessions, stopTasks } from "../task/stop.ts";
+import { endItemSessions, stopTasks, stopWork } from "../task/stop.ts";
 import { queueSteers } from "../task/review/steer.ts";
 import { countedParts } from "../task/review/outside-access.ts";
 import { noteStep } from "./step-stats.ts";
@@ -55,6 +55,8 @@ export type ReduceDeps = {
   guardItemRows: typeof itemData.guardItemRows;
   ensureItemRow: typeof itemData.ensureItemRow;
   writeItemRow: typeof itemData.writeItemRow;
+  /** The rows of the items a re-check's keys woke, read for all of them at once (recheckSome). */
+  loadItemRows: typeof itemData.loadItemRows;
   itemsWaitingOn: typeof itemData.itemsWaitingOn;
   /** Items in the given states, of one repo: a default-branch move re-checks the repo's open questions. */
   itemsInStates: typeof itemData.itemsInStates;
@@ -117,6 +119,8 @@ export type ReduceDeps = {
   stopTasks: typeof stopTasks;
   /** Ends the sessions and workspaces of an item that stopped (parked, merged, closed). */
   endItemSessions: typeof endItemSessions;
+  /** Both of these for the steps of one write, in one call (src/item/batch.ts gathered). No step calls it. */
+  stopWork: typeof stopWork;
   /** For someone else's push that kept running reviews (Intent.steer): steers their live calls to the new head; called after the commit. */
   steerReviews: typeof queueSteers;
   /** An item's autorepin pins from GitHub, for the registered poll; called outside the transaction. */
@@ -139,7 +143,7 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 }
 
 export const REDUCE_DEPS: ReduceDeps = {
-  lockItemRow: itemData.lockItemRow, lockItemRowApplied: itemData.lockItemRowApplied, lockItemRowsApplied: itemData.lockItemRowsApplied, guardItemRows: itemData.guardItemRows, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
+  lockItemRow: itemData.lockItemRow, lockItemRowApplied: itemData.lockItemRowApplied, lockItemRowsApplied: itemData.lockItemRowsApplied, guardItemRows: itemData.guardItemRows, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow, loadItemRows: itemData.loadItemRows,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
   insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, removeItemRows: itemData.removeItemRows, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
@@ -152,7 +156,8 @@ export const REDUCE_DEPS: ReduceDeps = {
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at, known) => stopTasks(db, ids, at, known),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
-  steerReviews: (db, item, taskIds, head) => queueSteers(db, item, taskIds, head),
+  stopWork: (db, work, send) => stopWork(db, work, send),
+  steerReviews: (db, steers) => queueSteers(db, steers),
 };
 
 export const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
@@ -171,7 +176,7 @@ export async function reduce(db: Db, event: Event, o?: { after?: string; dueBy?:
   if (event.kind === "runner-changed") {
     // Loaded here: the runner change's module steps items through this one.
     const { applyRunnerChange } = await import("./runner-wake.ts");
-    return await applyRunnerChange(db, event);
+    return await applyRunnerChange(db, [event]);
   }
   return await recheck(db, event, d, o?.after, o?.rounds, o?.dueBy);
 }
@@ -198,127 +203,223 @@ export function stepFailureIsOwn(e: unknown, inRow: number): boolean {
   return !(isConnectionLost(e) || hasConnectionLost(e) || neverSent(e) || isConflict(e));
 }
 
+/**
+ * One re-check event of those applied together (recheckAll). `after`: the last item an earlier part of it tried, or the last one
+ * this run tried so far (`inParts`); null: none. `reduced`: gets what the steps of the items it chose gave.
+ */
+export type RecheckPart = { event: RecheckEvent; after: string | null; reduced?: Reduced[] };
+
+/**
+ * How re-checks run. `inParts`: in the order of the items' ids, as RecheckRounds says, `stop` asked before each round of items;
+ * else every item is tried and an item that fails fails the events that chose it. `after`, `dueBy`: reduce()'s, of a time-due event.
+ */
+type RecheckOptions = { inParts?: boolean; stop?: () => Promise<boolean>; after?: string; dueBy?: string };
+
+/** An item re-checks chose: the events that did (`by`), the first of which names its step, and the key that woke it, null when it takes the full step. */
+type Chosen = { item: ItemKey; at: string; by: RecheckPart[]; on: RecheckKey | null };
+
 async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string, rounds?: RecheckRounds, dueBy?: string): Promise<Reduced[]> {
-  const redMainPr = event.kind === "main-ci" ? await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at)) : null;
-  const keyed = event.kind !== "time-due" && event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
-  const items: ItemKey[] = event.kind === "time-due" ? await d.waitsDue(db, dueBy ?? event.at, { after }) : keyed.map((x) => x.item);
-  // The key that woke each item found through the event's keys: its step may end on what that key names alone (stepNow).
-  const woken = new Map(keyed.map((x) => [itemId(x.item), x.on]));
+  const part: RecheckPart = { event, after: rounds?.after ?? null };
+  try {
+    const r = await recheckAll(db, [part], { ...(rounds && { inParts: true }), ...(rounds?.stop && { stop: rounds.stop }), ...(after !== undefined && { after }), ...(dueBy !== undefined && { dueBy }) }, d);
+    if (r.failed.has(part)) throw r.failed.get(part);
+    if (r.left.has(part)) throw new Error(`a ${event.kind} re-check left items: too many writes failed`);
+    if (rounds) rounds.done = r.done;
+    return r.reduced;
+  } finally {
+    if (rounds) rounds.after = part.after;
+  }
+}
+
+/**
+ * Applies re-check events of any kinds but `runner-changed` as one: one read finds the items of all of them, and each item is
+ * re-checked once, at the time of the newest event that chose it. `failed`: the events not applied, with what failed: with `inParts`
+ * those that chose PART_FAILURES_MAX failing items in a row, whose `after` stays before the last of them, while the others go on.
+ * `done`: false when the run ended before an item that was not tried; without `inParts` the events that chose such an item are `left`.
+ * Throws a failure that is no event's own (the read of the items; with `inParts` also one that stepFailureIsOwn gives to no item):
+ * each part's `after` then says how far it got.
+ */
+export async function recheckAll(db: Db, parts: readonly RecheckPart[], o: RecheckOptions = {}, deps?: Partial<ReduceDeps>): Promise<{ reduced: Reduced[]; failed: Map<RecheckPart, unknown>; left: Set<RecheckPart>; done: boolean }> {
+  const d = depsOf(deps);
+  const failed = new Map<RecheckPart, unknown>(), left = new Set<RecheckPart>();
+  const reduced: Reduced[] = [];
+  const mains = await mainCiChanges(db, parts, d, failed);
+  const todo = await chooseItems(db, parts.filter((p) => !failed.has(p)), mains, o, d);
+  if (o.inParts) todo.sort((a, b) => (itemId(a.item) < itemId(b.item) ? -1 : itemId(a.item) > itemId(b.item) ? 1 : 0));
+  // The failed items in a row of each event.
+  const inRow = new Map<RecheckPart, number>();
+  const size = roundSize();
+  for (let i = 0; i < todo.length; i += size) {
+    const page = todo.slice(i, i + size).filter((c) => !o.inParts || c.by.some((p) => !failed.has(p)));
+    if (!page.length) continue;
+    if (o.stop && (await o.stop())) return { reduced, failed, left, done: false };
+    const done = await recheckSome(db, page, d, o.stop);
+    for (const c of page) {
+      const id = itemId(c.item), r = done.get(id);
+      // An item not tried (the deadline, or too many failed writes): the part ends before it.
+      if (!r) {
+        if (o.inParts) return { reduced, failed, left, done: false };
+        for (const p of c.by) left.add(p);
+        continue;
+      }
+      if (r.ok) {
+        reduced.push(r.reduced);
+        for (const p of c.by) { p.reduced?.push(r.reduced); inRow.delete(p); }
+      } else {
+        const error = r.error;
+        if (!o.inParts) for (const p of c.by) { if (!failed.has(p)) failed.set(p, error); }
+        else if (!stepFailureIsOwn(error, 1)) throw error;
+        else {
+          for (const p of c.by) {
+            const n = (inRow.get(p) ?? 0) + 1;
+            inRow.set(p, n);
+            if (n >= PART_FAILURES_MAX && !failed.has(p)) failed.set(p, error);
+          }
+          console.error(`core: ${c.by[0]!.event.kind} re-check of ${id} not applied; the sweep re-runs it: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (o.inParts) for (const p of parts) { if (!failed.has(p) && (p.after === null || id > p.after)) p.after = id; }
+    }
+  }
+  return { reduced, failed, left, done: true };
+}
+
+/**
+ * Applies the default branches' new CI states (onMainCi), the newest event of each repo, in one write; gives each repo's red-main PR
+ * to re-check. When the write fails for a reason of its own, each repo's goes alone, and the events of one that fails are `failed`.
+ */
+async function mainCiChanges(db: Db, parts: readonly RecheckPart[], d: ReduceDeps, failed: Map<RecheckPart, unknown>): Promise<Map<RecheckPart, ItemKey>> {
+  type MainCi = RecheckPart & { event: Extract<RecheckEvent, { kind: "main-ci" }> };
+  const newest = new Map<string, MainCi>();
+  for (const p of parts) {
+    const e = p.event;
+    if (e.kind === "main-ci" && !(newest.has(e.repo) && newest.get(e.repo)!.event.at > e.at)) newest.set(e.repo, p as MainCi);
+  }
+  const out = new Map<RecheckPart, ItemKey>();
+  if (!newest.size) return out;
+  const apply = async (ps: readonly MainCi[]): Promise<void> => {
+    const one = async (p: MainCi) => [p, await d.onMainCi(db, p.event.repo, p.event.head, p.event.red, p.event.failing, p.event.at)] as const;
+    const got = await db.write(async () => {
+      if (db.defers()) return await Promise.all(ps.map(one));
+      const each: Awaited<ReturnType<typeof one>>[] = [];
+      for (const p of ps) each.push(await one(p));
+      return each;
+    }, { pipeline: true });
+    for (const [p, pr] of got) if (pr) out.set(p, pr);
+  };
+  const all = [...newest.values()];
+  const fail = (p: MainCi, e: unknown): void => { for (const x of parts) if (x.event.kind === "main-ci" && x.event.repo === p.event.repo) failed.set(x, e); };
+  try {
+    await apply(all);
+  } catch (e) {
+    if (all.length === 1 || !stepFailureIsOwn(e, 1)) { for (const p of all) fail(p, e); return out; }
+    for (const p of all) await apply([p]).catch((own: unknown) => fail(p, own));
+  }
+  return out;
+}
+
+/** The items `parts` re-check, each once, all read in one wave; those an earlier part of each event did are left out. */
+async function chooseItems(db: Db, parts: readonly RecheckPart[], mains: ReadonlyMap<RecheckPart, ItemKey>, o: RecheckOptions, d: ReduceDeps): Promise<Chosen[]> {
+  if (!parts.length) return [];
+  const of = (want: (e: RecheckEvent) => boolean): RecheckPart[] => parts.filter((p) => want(p.event));
+  const timed = of((e) => e.kind === "time-due"), keyed = of((e) => e.kind !== "time-due");
   // A question's cause can read the default branch: the failed-twice question of an ejection's CI fix on the car's base gives way
   // once the branch moves past that base (the ejection's `onMain`), and failures can be the default branch's. Questions carry no
   // re-check key, so each default-branch head re-runs the repo's.
-  if (event.kind === "main-ci" || event.kind === "main-moved") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
   // A repo's automatic work back on ends its build-scope questions.
-  if (event.kind === "switch-changed" && event.repo !== null) items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
-  if (redMainPr) items.push(redMainPr);
+  const askingOf = (e: RecheckEvent): string | null => (e.kind === "main-ci" || e.kind === "main-moved" || e.kind === "switch-changed" ? e.repo : null);
+  const repos = [...new Set(keyed.flatMap((p) => askingOf(p.event) ?? []))];
   // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
   // layer, so every infra wait is re-checked (queuedHold tries again at once), a failed-twice question whose tries were
   // own faults loses its cause, so the step is tried again under the new code, and a cannot question is read by the new
   // code's rules (a rule it no longer asks withdraws it).
-  if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
-    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))).map((x) => x.item));
-    items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
-    items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
-  }
+  const released = of((e) => e.kind === "health-changed" && e.layer === "harness" && e.healthy);
   // A layer whose check passes again ends the infra-repeats questions on it, except one marked `retried`: the task gets one more try.
-  if (event.kind === "health-changed" && event.recovered) items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
-  // An item also re-checked for another reason (a question's cause, new code, the red-main PR) takes the full step.
-  for (const other of items.slice(keyed.length)) woken.delete(itemId(other));
-  // Each item once; a part (`rounds`) takes them in the order of their ids from where the earlier part got to, and `after` moves
-  // past each item as its round's outcomes are read. The deadline (`stop`) is asked before each round of roundSize() items: a part
-  // ends at most one round (a few round trips) past it.
-  const seen = new Set<string>();
-  const todo = items.filter((item) => { const id = itemId(item); if (seen.has(id)) return false; seen.add(id); return true; });
-  if (!rounds) {
-    const done = await recheckSome(db, event, todo, woken, d);
-    const out: Reduced[] = [];
-    let failed: unknown;
-    for (const item of todo) {
-      const r = done.get(itemId(item));
-      if (r?.ok) out.push(r.reduced);
-      else if (r && failed === undefined) failed = r.error;
-    }
-    if (failed !== undefined) throw failed;
-    return out;
+  const cannotOf = of((e) => e.kind === "health-changed" && ((e.layer === "harness" && e.healthy) || !!e.recovered));
+  const keys = [...keyed.flatMap((p) => p.event.keys), ...(released.length ? INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })) : [])];
+  const [waiting, asking, failedTwice, cannot, due] = await db.together(() => Promise.all([
+    keys.length ? d.itemsWaitingOn(db, keys) : [],
+    repos.length ? d.itemsInStates(db, ["asking"], { repos }) : [],
+    released.length ? d.itemsWithOpenQuestion(db, "failed-twice") : [],
+    cannotOf.length ? d.itemsWithOpenQuestion(db, "cannot") : [],
+    Promise.all(timed.map(async (p) => ({ p, items: await d.waitsDue(db, o.dueBy ?? p.event.at, { ...(o.after !== undefined && { after: o.after }) }) }))),
+  ]));
+  const out = new Map<string, Chosen>();
+  // An item re-checked for another reason than its wait's key (a question's cause, new code, the red-main PR) takes the full step.
+  const add = (item: ItemKey, p: RecheckPart, on: RecheckKey | null): void => {
+    const id = itemId(item);
+    if (p.after !== null && id <= p.after) return;
+    const c = out.get(id);
+    if (!c) { out.set(id, { item, at: p.event.at, by: [p], on }); return; }
+    if (!c.by.includes(p)) c.by.push(p);
+    if (p.event.at > c.at) c.at = p.event.at;
+    if (on === null) c.on = null;
+  };
+  const nameOf = (k: RecheckKey): string => `${k.kind}\u0000${k.ref}`;
+  const byKey = new Map<string, RecheckPart[]>();
+  for (const p of keyed) for (const k of p.event.keys) (byKey.get(nameOf(k)) ?? byKey.set(nameOf(k), []).get(nameOf(k))!).push(p);
+  for (const { p, items } of due) for (const item of items) add(item, p, null);
+  for (const { item, on } of waiting) {
+    for (const p of byKey.get(nameOf(on)) ?? []) add(item, p, on);
+    if (on.kind === "infra") for (const p of released) add(item, p, null);
   }
-  const from = rounds.after;
-  const order = todo.filter((item) => from === null || itemId(item) > from).sort((a, b) => (itemId(a) < itemId(b) ? -1 : itemId(a) > itemId(b) ? 1 : 0));
-  const out: Reduced[] = [];
-  let failures = 0;
-  const size = roundSize();
-  for (let i = 0; i < order.length; i += size) {
-    if (rounds.stop && (await rounds.stop())) return out;
-    const part = order.slice(i, i + size);
-    const done = await recheckSome(db, event, part, woken, d, rounds.stop);
-    for (const item of part) {
-      const id = itemId(item);
-      const r = done.get(id);
-      // An item the deadline left: the part ends before it.
-      if (!r) return out;
-      if (r.ok) {
-        out.push(r.reduced);
-        failures = 0;
-      } else {
-        if (!stepFailureIsOwn(r.error, ++failures)) throw r.error;
-        console.error(`core: ${event.kind} re-check of ${id} not applied; the sweep re-runs it: ${r.error instanceof Error ? r.error.message : String(r.error)}`);
-      }
-      rounds.after = id;
-    }
-  }
-  rounds.done = true;
-  return out;
+  for (const item of asking) for (const p of keyed) if (askingOf(p.event) === item.repo) add(item, p, null);
+  for (const [p, item] of mains) add(item, p, null);
+  for (const item of failedTwice) for (const p of released) add(item, p, null);
+  for (const item of cannot) for (const p of cannotOf) add(item, p, null);
+  return [...out.values()];
 }
 
 /**
- * Re-checks `items` (each once) and gives each one's outcome by its id. An autorepin's item takes its own step with the pins read
- * for it; an item woken by its wait's own key ends on what that key names while its wait holds; the others go through rounds
- * (reduceRound), whose own steps after the rounds ask `stop` first: an item it left has no outcome.
+ * Re-checks `chosen` and gives each one's outcome by its id: an item woken by its wait's own key ends on what that key names while
+ * its wait holds; the others go through rounds (reduceRound), which ask `stop` before a further joint write: an item it left has no
+ * outcome.
  */
-async function recheckSome(db: Db, event: RecheckEvent, items: readonly ItemKey[], woken: ReadonlyMap<string, RecheckKey>, d: ReduceDeps, stop?: () => Promise<boolean>): Promise<Map<string, RoundOutcome>> {
+async function recheckSome(db: Db, chosen: readonly Chosen[], d: ReduceDeps, stop?: () => Promise<boolean>): Promise<Map<string, RoundOutcome>> {
   const out = new Map<string, RoundOutcome>();
-  const round: ItemKey[] = [];
-  const keyed: { item: ItemKey; on: RecheckKey }[] = [];
-  // The registered poll of an autorepin's upstream: GitHub is read here, before the steps' write transactions; an item with a
-  // reading takes its own step with it.
-  let pinned: Map<string, Map<string, string | null>>;
-  try {
-    pinned = event.kind === "time-due" ? await d.readPins(db, items) : new Map();
-  } catch (error) {
-    for (const item of items) out.set(itemId(item), { ok: false, error });
-    return out;
-  }
-  for (const item of items) {
-    const id = itemId(item);
-    const key = woken.get(id);
-    const pins = pinned.get(id);
-    if (pins) {
-      try {
-        out.set(id, { ok: true, reduced: await step(db, item, event.at, [], event.kind, d, { pins, ...(key ? { woken: key } : {}) }) });
-      } catch (error) {
-        out.set(id, { ok: false, error });
-      }
-      continue;
-    }
-    if (key) keyed.push({ item, on: key });
-    else round.push(item);
-  }
+  const unitOf = (c: Chosen): RoundUnit => ({ item: c.item, events: [], at: c.at, kind: c.by[0]!.event.kind });
+  const now = chosen.reduce((m, c) => (c.at > m ? c.at : m), chosen[0]!.at);
   // An item woken by its wait's own key ends on what that key names while its wait holds (src/item/wait-check.ts waitHolds): the
   // rows and what the keys name are read for all of them in one wave, what they share (the pool, the settings) once for all of them
-  // (waitReads). Any doubt, or a failed read, goes on to the round.
-  if (keyed.length) {
-    const reads = waitReads(db, keyed, event.at);
-    const quick = await db.read(() => db.together(() => Promise.all(keyed.map((x) => Promise.all([d.lockItemRow(db, x.item), d.readWaitState(db, x.item, x.on, event.at, reads)])))))
-      .catch(() => null);
-    for (const [i, x] of keyed.entries()) {
-      const [seenRow, state] = quick?.[i] ?? [null, null];
-      if (seenRow && waitHolds(seenRow, x.on, state, event.at)) {
-        noteStep(event.kind, "dry", false);
-        out.set(itemId(x.item), { ok: true, reduced: { item: x.item, before: seenRow.state, after: seenRow.state, next: nextOfRow(seenRow, `the wait on ${x.on.kind} ${x.on.ref} holds`), changed: false, line: null } });
-      } else round.push(x.item);
-    }
+  // (waitReads). Any doubt, or a failed read, goes on to the round. Without a snapshot: what a key names, read before or after a row,
+  // is as new as the event that woke it, and a change since sends an event of its own.
+  const woken = chosen.flatMap((c) => (c.on ? [{ ...c, on: c.on }] : []));
+  const reads = waitReads(db, woken, now, d.loadItemRows);
+  const readWoken = async () => await Promise.all([reads.rows(), Promise.all(woken.map((x) => d.readWaitState(db, x.item, x.on, x.at, reads)))]).catch(() => null);
+  // The registered poll of an autorepin's upstream: GitHub is read here, before the steps' write transactions. An item that came due
+  // by time takes the full step, so none of them is among the woken.
+  const timed = chosen.filter((c) => c.by.some((p) => p.event.kind === "time-due"));
+  let pinned: Map<string, Map<string, string | null>>, quick: Awaited<ReturnType<typeof readWoken>>;
+  try {
+    [pinned, quick] = await db.together(() => Promise.all([
+      timed.length ? d.readPins(db, timed.map((c) => c.item)) : new Map<string, Map<string, string | null>>(),
+      woken.length ? readWoken() : null,
+    ]));
+  } catch (error) {
+    for (const c of chosen) out.set(itemId(c.item), { ok: false, error });
+    return out;
   }
-  if (round.length) {
-    for (const [id, v] of await reduceRound(db, round.map((item) => ({ item, events: [], at: event.at, kind: event.kind })), d, { ownIfLoadFails: true, ...(stop ? { stop } : {}) })) out.set(id, v);
+  const round: RoundUnit[] = [];
+  // The items with readings, in rounds on them: two items whose readings of one upstream differ go in different rounds.
+  const pins: { units: RoundUnit[]; pins: Map<string, string | null> }[] = [];
+  for (const c of chosen) {
+    const mine = pinned.get(itemId(c.item));
+    if (mine) {
+      const fits = pins.find((g) => [...mine].every(([k, v]) => !g.pins.has(k) || g.pins.get(k) === v));
+      const g = fits ?? pins[pins.push({ units: [], pins: new Map() }) - 1]!;
+      g.units.push(unitOf(c));
+      for (const [k, v] of mine) g.pins.set(k, v);
+    } else if (!c.on) round.push(unitOf(c));
+  }
+  for (const [i, x] of woken.entries()) {
+    const id = itemId(x.item), seenRow = quick?.[0].get(id), state = quick?.[1][i] ?? null, kind = x.by[0]!.event.kind;
+    if (seenRow && waitHolds(seenRow, x.on, state, x.at)) {
+      noteStep(kind, "dry", false);
+      out.set(id, { ok: true, reduced: { item: x.item, before: seenRow.state, after: seenRow.state, next: nextOfRow(seenRow, `the wait on ${x.on.kind} ${x.on.ref} holds`), changed: false, line: null } });
+    } else round.push(unitOf(x));
+  }
+  for (const g of [...(round.length ? [{ units: round, pins: null }] : []), ...pins]) {
+    for (const [id, v] of await reduceRound(db, g.units, d, { ownIfLoadFails: true, ...(stop ? { stop } : {}), ...(g.pins ? { pins: g.pins } : {}) })) out.set(id, v);
   }
   return out;
 }
@@ -369,21 +470,11 @@ export async function recheckItems(db: Db, items: readonly ItemKey[], at: string
   return await reduceRound(db, todo.map((item) => ({ item, events: [], at, kind: event })), depsOf(deps), { ownIfLoadFails: true });
 }
 
-/**
- * The sweep's re-run of one item on what its page read (src/item/sweep.ts): the row, the item's facts (null: loadFacts gives
- * none) and the page's facts load. The step's body runs in memory, with no transaction and no statement: every seam that
- * reads or writes refuses, the row and the facts are the ones given. The step's result when it changes nothing; null when it
- * would read or write, or fails: the item then takes the full step (recheckItem).
- */
-export async function sweepDry(db: Db, item: ItemKey, at: string, loaded: { row: ItemRow; facts: Facts | null; pre: Preload }, deps?: Partial<ReduceDeps>): Promise<Reduced | null> {
-  return await step(db, item, at, [], "sweep", depsOf(deps), { given: loaded.pre, loaded: { row: loaded.row, facts: loaded.facts } }).catch(() => null);
-}
-
 /** The key of the reads a facts load leaves for after the step (a stored review without its id, an approver's unread access: FactsDeps.readLater), then the item's id. */
 export const REVIEW_IDS = "review-ids:";
 
-export { FOLDS, reduceBatch, reduceRound } from "./batch.ts";
-import { reduceRound, roundSize, type RoundOutcome } from "./batch.ts";
+export { FOLDS, headEvents, reduceBatch, reduceEvents, reduceRound } from "./batch.ts";
+import { reduceRound, roundSize, type RoundOutcome, type RoundUnit } from "./batch.ts";
 
 // ---- the pure part --------------------------------------------------------------------------------------------------------
 
@@ -2230,23 +2321,25 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
   return { ...d, ...Object.fromEntries(WRITES.map((k) => [k, refuse])) } as ReduceDeps;
 }
 
-/** Thrown by a seam in the sweep's dry run (`sweepDeps`): the step reads or writes, so the item takes the full step. */
-const WOULD_READ = new Error("core: the sweep's dry run reads or writes");
+/** Thrown by a seam of a plan run (`sweepDeps`): the step reads or writes, so the item goes to the joint write, which logs the seam. */
+class WouldRead extends Error {
+  constructor(seam: string) { super(`it reads or writes through ${seam}`); }
+}
 
 /** The seams that neither read nor write: the only ones the sweep's dry run keeps. */
 const PURE = ["next", "applyCommands", "retryRule"] as const satisfies readonly (keyof ReduceDeps)[];
 
-/** The seams of the sweep's dry run: the pure ones, the loaded row and facts; every other one throws WOULD_READ. */
+/** The seams of the sweep's dry run: the pure ones, the loaded row and facts; every other one throws WouldRead. */
 function sweepDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>): ReduceDeps {
-  const refuse = () => Promise.reject(WOULD_READ);
-  const refused = Object.fromEntries(Object.keys(d).map((k) => [k, (PURE as readonly string[]).includes(k) ? d[k as keyof ReduceDeps] : refuse])) as ReduceDeps;
+  const refuse = (seam: string) => () => Promise.reject(new WouldRead(seam));
+  const refused = Object.fromEntries(Object.keys(d).map((k) => [k, (PURE as readonly string[]).includes(k) ? d[k as keyof ReduceDeps] : refuse(k)])) as ReduceDeps;
   return { ...refused, lockItemRowApplied: async () => ({ row: loaded.row, applied: new Set<string>() }), loadFacts: async () => loaded.facts };
 }
 
 /**
  * The write seams a round's plan run (StepOptions.probe) predicts instead of refusing: each is a compare-and-set, a move guarded
  * by its from-state or an append, which the round's write repeats on the rows its lock read found as the plan read them
- * (src/item/batch.ts). Every other seam that reads or writes refuses, and the item takes its own step.
+ * (src/item/batch.ts). Every other seam that reads or writes refuses, and the item goes to the joint write (src/item/joint.ts).
  */
 const PREDICTED = ["writeItemRow", "moveTask", "insertTask", "insertRun", "insertEventLine", "insertEventLines", "enqueue", "emit", "withdraw", "pruneCarFixes"] as const satisfies readonly (keyof ReduceDeps)[];
 
@@ -2316,18 +2409,18 @@ function planDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>, pro
     },
     insertRun: async (_db, run) => { probe.writes++; return { ...run, id: 0, endedAt: null, end: null } as unknown as Awaited<ReturnType<ReduceDeps["insertRun"]>>; },
   };
-  // The facts after its writes follow in memory (applyPlan); a step that would load them again takes its own step.
+  // The facts after its writes follow in memory (applyPlan); a step that would load them again goes to the joint write.
   let loads = 0;
-  return { ...base, ...predicted, ...(asked ? askedDeps(d, asked, true) : {}), loadFacts: async () => { if (loads++ > 0) throw WOULD_READ; return loaded.facts; } };
+  return { ...base, ...predicted, ...(asked ? askedDeps(d, asked, true) : {}), loadFacts: async () => { if (loads++ > 0) throw new WouldRead("a second facts load"); return loaded.facts; } };
 }
 
-/** A seam a round's write reached that its plan run did not predict: the round's write fails, and its items take their own steps. */
+/** A seam a round's write reached that its plan run did not predict: the round's write fails, and the item goes to the joint write. */
 const UNPLANNED = new Error("core: a round's write reached a seam its plan run did not predict");
 
 /**
  * The seams of a step in a round's write (src/item/batch.ts): the PREDICTED writes and the reads its plan run made (its lock read
  * and the facts), the others refused. The write holds only its items' row locks, so a step that reaches anything else must not
- * run there: it throws UNPLANNED, which ends the round's write, and its items take their own steps.
+ * run there: it throws UNPLANNED, which ends the round's write, and the item goes to the joint write.
  */
 function roundDeps(d: ReduceDeps, locked: itemData.LockedRow, asked?: Asked): ReduceDeps {
   const refuse = () => Promise.reject(UNPLANNED);
@@ -2358,7 +2451,7 @@ export type StepOptions = {
   given?: Preload;
   /** False: no run on a read snapshot first; the step takes the write lock at once. */
   readFirst?: boolean;
-  /** The sweep's dry run (sweepDry): the row and facts its page read, run in memory with `sweepDeps`, which refuse any read or write. */
+  /** A round's plan run: the row and facts its load read, run in memory with seams that refuse any read or write but those `probe` counts. */
   loaded?: { row: ItemRow; facts: Facts | null };
   /**
    * The locked step of a page of events (reduceBatch): the item's facts the page loaded (`given` is that load; null: it has none),
@@ -2366,7 +2459,7 @@ export type StepOptions = {
    * reads the load left for after the step, which run after its commit as the step's own. `made`: the page made the item's row
    * (createItemRows): the step tells it as one it made itself, while the row is as the page read it.
    */
-  page?: { facts: Facts | null; later: readonly (readonly [string, () => Promise<unknown>])[]; made?: boolean };
+  page?: { facts: Facts | null; later: readonly (readonly [string, LateRead])[]; made?: boolean };
   /** With `loaded`: the round's plan run, which predicts the PREDICTED writes and counts them here instead of refusing them. */
   probe?: Probe;
   /**
@@ -2376,6 +2469,14 @@ export type StepOptions = {
   round?: itemData.LockedRow;
   /** With `probe` or `round`: the reads the round makes for the step (Asked). */
   asked?: Asked;
+  /**
+   * A joint write (src/item/joint.ts): the step runs in the caller's open write transaction with every seam, under its item's domain
+   * and on the row the caller locked. `kept`: for each push of someone else's, the start heads of the running reviews it holds,
+   * read before the transaction (reviewStartsUnder).
+   */
+  joint?: { locked: itemData.LockedRow; kept: ReadonlyMap<string, Set<string>> };
+  /** With `round` or `joint`: takes the reads the step leaves for after its commit, once it committed, in place of the step making them. */
+  late?: (key: string, read: LateRead) => void;
 };
 
 /**
@@ -2439,12 +2540,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
   const headRead = loaded ? (pre?.headRead ?? new Map<string, never>()) : await d.prefetchReads(db, item, pre ? { pre } : { share });
   // And, for someone else's push, which start heads of the running reviews the new head holds (git): a review goes on when it
   // holds its own, and a failed read counts as a rewrite. One read per pushed head.
-  const keptAt = new Map<string, Set<string>>();
+  const keptAt = new Map<string, Set<string>>(o.joint?.kept);
   for (const e of events) {
     if (e.kind === "head-moved" && !e.own && !keptAt.has(e.head)) keptAt.set(e.head, await d.reviewStartsUnder(db, item, e.head).catch(() => new Set<string>()));
   }
   // The reads the page's load left for after the step run after the step's commit, as its own loads' do.
-  const later = new Map<string, () => Promise<unknown>>(o.page?.later ?? []);
+  const later = new Map<string, LateRead>(o.page?.later ?? []);
   // The routing view, environments and pool are read once per step, before its transaction (a sweep's step may be handed those of
   // its page's load, which the sweep hands over only while they are at most AHEAD_KEEP_MS old). None is under the item's lock: the
   // step's write holds the item's domain, and these rows (Task Runners, calls, environments, workspaces) belong to none it
@@ -2456,7 +2557,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
   // slot, reads them again under the slots' lock (workspaceSlotFree).
   const factsDeps = {
     ...(pins?.size ? { pins } : {}), headRead, ...(pre?.kept ? { kept: pre.kept } : {}),
-    readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
+    readLater: (k: string, read: LateRead) => { if (!later.has(k)) later.set(k, read); },
   };
   // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
   const after = async () => {
@@ -2479,8 +2580,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const pageFacts = loaded ? null : o.page?.facts ?? null;
     const ahead = db.defers() && !pageFacts && !!pre?.g?.present.some((k) => itemId(k) === itemId(item));
     const lockRead = d.lockItemRowApplied(db, item, keys, pageFacts ? { live: true } : {});
-    const laterAhead = new Map<string, () => Promise<unknown>>();
-    const factsAhead = ahead ? d.loadFacts(db, item, at, { ...factsDeps, readLater: (k: string, read: () => Promise<unknown>) => { if (!laterAhead.has(k)) laterAhead.set(k, read); } }) : null;
+    const laterAhead = new Map<string, LateRead>();
+    const factsAhead = ahead ? d.loadFacts(db, item, at, { ...factsDeps, readLater: (k: string, read: LateRead) => { if (!laterAhead.has(k)) laterAhead.set(k, read); } }) : null;
     const runsAhead = ahead && runEvent ? d.loadTaskRuns(db, runEvent.taskId) : null;
     const settled = async (): Promise<void> => { await Promise.allSettled([factsAhead, runsAhead]); };
     void factsAhead?.catch(() => undefined);
@@ -2520,7 +2621,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const g = pre?.g;
     // Nor while the sensitive-content check of a rule-approved head is due: prefetchSensitive read it after the page's load, so
     // the page's facts hold it as unread. A round read the check for its items itself (src/item/batch.ts).
-    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version && (!!o.round || !sensitiveDue(pageFacts, at))
+    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version && (!!o.round || !!o.joint || !sensitiveDue(pageFacts, at))
       && locked.live === itemData.liveSignature(g.live.get(itemId(item)) ?? []) && locked.question === (g.openQuestions.get(itemId(item))?.id ?? null);
     const facts0 = pageHolds ? pageFacts : factsAhead && !created ? await factsAhead : await d.loadFacts(db, item, at, factsDeps);
     if (factsAhead && !created) for (const [k, read] of laterAhead) factsDeps.readLater(k, read);
@@ -2633,7 +2734,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const steer = it.steer;
     if (steer && db.inTransaction("write")) {
       db.afterCommit(async () => {
-        await d.steerReviews(db, item, steer.taskIds, steer.head).catch((e: unknown) => console.error(`reviews of ${itemId(item)} not steered to ${short(steer.head)}: ${e instanceof Error ? e.message : String(e)}`));
+        await d.steerReviews(db, [{ item, taskIds: steer.taskIds, head: steer.head }]).catch((e: unknown) => console.error(`reviews of ${itemId(item)} not steered to ${short(steer.head)}: ${e instanceof Error ? e.message : String(e)}`));
       });
     }
     if (event?.kind === "withdraw") {
@@ -2862,9 +2963,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         started = true;
       }
     }
-    // The task whose run ended, when this step ended it done, is as read but for its state.
-    const doneTask = task && endedDone.includes(task.id) && !cancelled.includes(task.id) ? new Map([[task.id, { ...task, state: "done" as const }]]) : undefined;
-    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at, doneTask);
+    // The tasks this step cancelled, and the one whose run ended when it ended it done, are as read but for their state.
+    const known = new Map(liveList(facts0).filter((t) => cancelled.includes(t.id)).map((t) => [t.id, { ...t, state: "cancelled" as const }] as [number, Task]));
+    if (task && endedDone.includes(task.id) && !cancelled.includes(task.id)) known.set(task.id, { ...task, state: "done" });
+    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at, known);
     // In a round, a merged item's idle session is the session sweep's to end (src/task/session.ts sweepSessions).
     if (entering("parked") || (entering("merged") && !o.round && !o.probe) || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
@@ -2959,10 +3061,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (!o.probe || o.probe.writes === 0) noteStep(lineKind, "dry", dry.changed);
     return dry;
   }
-  if (o.round) {
-    const locked = o.round;
-    db.afterCommit(after);
-    const out = await apply(roundDeps(d, locked, o.asked));
+  if (o.round || o.joint) {
+    const locked = o.round ?? o.joint!.locked, late = o.late;
+    db.afterCommit(late ? () => { for (const [key, read] of later) late(key, read); } : after);
+    // A joint step's row is locked already; one it makes itself is read again.
+    let first = true;
+    const out = await apply(o.round ? roundDeps(d, locked, o.asked) : { ...d, lockItemRowApplied: async (...args) => { if (!first) return await d.lockItemRowApplied(...args); first = false; return locked; } });
     noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
     return out;
   }

@@ -596,7 +596,10 @@ export async function hasSetting(db: Db, key: string): Promise<boolean> {
 
 export async function writeSetting(db: Db, key: string, value: string): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.settings").values({ key, value }).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value"]))));
+  const upsert = q.k.insertInto("main.settings").values({ key, value }).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value"])));
+  // In a pipelined write it goes with the COMMIT.
+  if (q.defers()) await q.defer(upsert);
+  else await q.run(upsert);
   noteWritten(db, [[key, value]]);
 }
 

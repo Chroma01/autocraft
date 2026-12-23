@@ -11,7 +11,7 @@
 import type { Querier } from "../mirror.ts";
 import { ghRepo } from "../owners.ts";
 import { isRateLimited } from "../github/unsent.ts";
-import { markGateFailures, saveGates } from "../data/mirror/index.ts";
+import { markGateFailures, saveGates, type GateRead } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, type ItemRow, type StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
@@ -129,11 +129,13 @@ let reviewIdsClient: Querier | undefined;
  * the step that found it): a success is stored like any reading, so the takeover's time follows from it; a failure counts no failed
  * read, since nothing waits on this one. The client does not wait out a rate limit inside the reducer's late reads.
  */
-export async function readReviewIds(db: Db, repo: string, number: number): Promise<void> {
+export async function readReviewIds(db: Db, repo: string, number: number, save?: (reading: GateRead) => void): Promise<void> {
   // Loaded here: the mirror module sits above the item core, which calls this.
   const { Client } = await import("../mirror.ts");
   const reviews = await readReviews(reviewIdsClient ??= new Client(1000, undefined, { waits: false }), repo, number, (line) => console.warn(line));
-  if (reviews) await saveGates(db, [gateRow(repo, number, reviews, new Date().toISOString())]);
+  if (!reviews) return;
+  const reading = gateRow(repo, number, reviews, new Date().toISOString());
+  if (save) save(reading); else await saveGates(db, [reading]);
 }
 
 /**
