@@ -1,7 +1,8 @@
 // Duplicate pairs, scans, comparisons, drops and groups (M09 triage-b).
-import type { Selectable } from "kysely";
+import type { Compilable, Selectable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { retryRows } from "../../db/rows.ts";
+import type { RowWrites } from "../inference/index.ts";
 import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
 import { domainLocks, streamDomain } from "../../db/domains.ts";
@@ -111,19 +112,22 @@ export async function loadCanonicalInfo(db: Db, refs: Ref[]): Promise<Map<RefKey
   return new Map([...items].map(([key, i]) => [key, { state: i.state, created_at: i.created_at, comments_count: i.comments_count, fixedBy: closures.get(key) ?? null }]));
 }
 
-/** One `updateFrom` on `(repo, a, b, a_hash, b_hash)` per 500 pairs. Returns the rows changed. */
-export async function savePairVerdicts(db: Db, rows: PairVerdictPut[]): Promise<number> {
-  if (!rows.length) return 0;
+/** Stores pair verdicts (pairVerdictWrites) and `also`, the caller's row writes that go with them, in one row write: one round trip on Postgres. Returns the pairs changed. */
+export async function savePairVerdicts(db: Db, rows: readonly PairVerdictPut[], also: RowWrites = []): Promise<number> {
+  const own = pairVerdictWrites(db, rows), stmts = [...own, ...also];
+  if (!stmts.length) return 0;
+  return (await retryRows(db, () => queryDb(db).batch(stmts, { rows: true }))).slice(0, own.length).reduce((n, r) => n + r.changes, 0);
+}
+
+/**
+ * The statements that store pair verdicts, for a write that sends them with its own: one update from a rows table on
+ * `(repo, a, b, a_hash, b_hash)` per 10,000 pairs. Of two verdicts of one pair the last counts.
+ */
+export function pairVerdictWrites(db: Db, rows: readonly PairVerdictPut[]): Compilable<unknown>[] {
   const last = new Map(rows.map((r) => [pairKey(r), r]));
-  return await db.write(async () => {
-    let n = 0;
-    for (const chunk of kx.batches([...last.values()])) {
-      n += await kx.updateFrom(db, "duplicate_pairs", ["repo", "a", "b", "a_hash", "b_hash"], chunk.map((r) => ({
-        repo: r.repo, a: r.a, b: r.b, a_hash: r.a_hash, b_hash: r.b_hash, jev_p: r.jev_p, haiku: r.haiku, verdict: r.verdict, canonical: r.canonical, checked_at: r.checked_at,
-      })), ["jev_p", "haiku", "verdict", "canonical", "checked_at"]);
-    }
-    return n;
-  });
+  return kx.updateFromStatements(db, "duplicate_pairs", ["repo", "a", "b", "a_hash", "b_hash"], [...last.values()].map((r) => ({
+    repo: r.repo, a: r.a, b: r.b, a_hash: r.a_hash, b_hash: r.b_hash, jev_p: r.jev_p, haiku: r.haiku, verdict: r.verdict, canonical: r.canonical, checked_at: r.checked_at,
+  })), ["jev_p", "haiku", "verdict", "canonical", "checked_at"]);
 }
 
 // ---- comparison sets --------------------------------------------------------------------------------------------------

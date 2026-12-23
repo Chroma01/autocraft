@@ -1,22 +1,21 @@
 // The pair check: Jev for every pair, accepted at 0.9 either way; Haiku for the
 // pairs Jev is not sure about, and for every pair while Jev is unavailable.
 import { loadLiveConfig } from "../data/control/index.ts";
-import { poolRoom, repoBatches } from "../agents/call.ts";
+import { resumedBatches } from "../agents/call.ts";
+import { askWave, failsWhole, type WaveAnswer, type WaveGroup } from "../agents/wave.ts";
 import { inRound } from "../agents/runs.ts";
 import { jevAvailable } from "../agents/jev.ts";
-import { askClaude, pool } from "../classify/run.ts";
+import { pool } from "../classify/run.ts";
 import { jevRequestHash, runModelStep } from "../agents/step.ts";
 import { DUPES_HAIKU, DUPES_JEV } from "../agents/steps.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { canonInfoAll, compareCanonical } from "./canonical.ts";
-import { groupPairs, pairRef, settlePair, type DupeAsk, type DupePair, type PairVerdict } from "./pair.ts";
-import { loadUnsure, saveUnsure } from "../data/inference/index.ts";
+import { groupPairs, pairRef, settlePair, type DupeAsk, type DupePair, type PairAnswer, type PairVerdict } from "./pair.ts";
+import { loadUnsure, unsureWrites, type UnsureChange } from "../data/inference/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
-import { savePairVerdicts, type PairKey, type PairVerdictPut } from "../data/triage/index.ts";
+import { pairVerdictWrites, savePairVerdicts, type PairKey, type PairVerdictPut } from "../data/triage/index.ts";
 import type { Db } from "../db/index.ts";
-import { hasConnectionLost, isConflict, isConnectionLost, isLockTimeout, isStatementTimeout } from "../db/errors.ts";
-import { isFenced } from "../db/fence.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** The two items of a pair, as its call names them. */
@@ -42,8 +41,8 @@ export async function pairInputs(db: Db, keys: readonly PairKey[]): Promise<Dupe
 export type CheckDeps = {
   /** Jev's yes-probability, by pair ref, that each candidate of the item is the same bug or request; a candidate without a valid answer is left out. `stop`: no further attempt starts once it is true. */
   jev(ask: DupeAsk, stop?: Stop): Promise<Record<string, number>>;
-  /** Haiku's reply text for a batch of pairs; null when there was none. */
-  haiku(pairs: DupePair[]): Promise<string | null>;
+  /** Haiku's reply text for a batch of pairs, null when there was none, in place of the model queue (tests). */
+  haiku?(pairs: DupePair[]): Promise<string | null>;
   /** False while Jev is unavailable: Haiku then decides the pairs alone. Absent means available. */
   jevUsable?(): Promise<boolean>;
   now(): Date;
@@ -57,9 +56,6 @@ export function defaultCheckDeps(db: Db): CheckDeps {
       const r = await runModelStep(db, DUPES_JEV, ask, { ...(stop && { cancelled: stop }) });
       return r.ok ? Object.assign({}, ...r.values) : {};
     },
-    async haiku(pairs) {
-      return (await askClaude("dupes.haiku", HAIKU.models[0]!, pairs, db))?.text ?? null;
-    },
     jevUsable: async () => await jevAvailable(db),
     now: () => new Date(),
   };
@@ -67,7 +63,7 @@ export function defaultCheckDeps(db: Db): CheckDeps {
 
 export type CheckOptions = {
   /**
-   * The running count of pairs sent to a model. Pairs of a Haiku batch the pool skipped (no Task Runner took it) are taken off
+   * The running count of pairs sent to a model. Pairs of a Haiku batch the wave skipped (no Task Runner took it) are taken off
    * again, so a job whose only work was skipped counts as idle.
    */
   onHandled?: (n: number) => void;
@@ -78,20 +74,8 @@ export type CheckCounts = { checked: number; jev: number; haiku: number; haikuAl
 
 type Verdicted = { key: PairKey; jev: number | null; haiku: PairVerdict | null; verdict: PairVerdict };
 
-/**
- * Whether a failed store failed for the whole write rather than for one of its rows: a lock, statement or answer that timed out,
- * a conflict, a lost connection or a fenced writer. Writing each entry again on its own would fail each the same way, after
- * the same wait.
- */
-const failsWhole = (e: unknown): boolean =>
-  isLockTimeout(e) || isConflict(e) || hasConnectionLost(e) || isConnectionLost(e) || isStatementTimeout(e) || isFenced(e);
-
-/**
- * Stores the verdicts and the kept-answer changes in one write; the canonical item of each duplicate comes from one load of its
- * items, read before the write.
- */
-async function store(db: Db, rows: Verdicted[], at: string, unsure: { keep: { ref: string; hash: string; answer: string; at: string }[]; drop: string[] }): Promise<void> {
-  if (!rows.length && !unsure.keep.length && !unsure.drop.length) return;
+/** The stored form of the verdicts; the canonical item of each duplicate comes from one load of its items. */
+async function pairPuts(db: Db, rows: readonly Verdicted[], at: string): Promise<PairVerdictPut[]> {
   const dups = rows.filter((r) => r.verdict === "duplicate");
   const info = dups.length ? await canonInfoAll(db, dups.flatMap((r) => [{ repo: r.key.repo, number: r.key.a }, { repo: r.key.repo, number: r.key.b }])) : new Map();
   const canonical = (r: Verdicted): number => {
@@ -102,14 +86,15 @@ async function store(db: Db, rows: Verdicted[], at: string, unsure: { keep: { re
     }).sort(compareCanonical);
     return both[0]!.number;
   };
-  const puts = rows.map((r): PairVerdictPut => ({
+  return rows.map((r): PairVerdictPut => ({
     repo: r.key.repo, a: r.key.a, b: r.key.b, a_hash: r.key.a_hash, b_hash: r.key.b_hash, jev_p: r.jev, haiku: r.haiku, verdict: r.verdict,
     canonical: r.verdict === "duplicate" ? canonical(r) : null, checked_at: at,
   }));
-  await db.write(async () => {
-    await savePairVerdicts(db, puts);
-    await saveUnsure(db, { promptId: DUPES_JEV.id, ...unsure });
-  });
+}
+
+/** Stores the verdicts and the kept-answer changes in one write. */
+async function store(db: Db, rows: Verdicted[], at: string, unsure: Omit<UnsureChange, "promptId">): Promise<void> {
+  await savePairVerdicts(db, await pairPuts(db, rows, at), unsureWrites(db, { promptId: DUPES_JEV.id, ...unsure }));
 }
 
 /** Jev's kept answers (jev_unsure) to the pairs' current requests, by pair ref, and the hash of the request each pair is in. */
@@ -148,6 +133,12 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
   const sent = new Set<string>();
   const at = deps.now().toISOString();
   const keep = new Set(kept.answers.keys());
+  const count = (rows: readonly Verdicted[]): void => {
+    for (const r of rows) {
+      c.checked++;
+      c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1;
+    }
+  };
   /** Saves not written yet, each with the settling of the promise its caller awaits. */
   const queued: { rows: Verdicted[]; unsettled: string[]; resolve: () => void; reject: (e: unknown) => void }[] = [];
   /** The loop writing `queued`, while one runs. */
@@ -176,10 +167,7 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
       }
       for (const ref of drop) keep.delete(ref);
       for (const ref of unsettled) keep.add(ref);
-      for (const r of rows) {
-        c.checked++;
-        c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1;
-      }
+      count(rows);
       for (const b of group) b.resolve();
       return true;
     };
@@ -252,32 +240,34 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
   await settle([...kept.answers.keys()]);
   // In pair order, so a resumed job makes the same Haiku batches and adopts their calls.
   const second = [...pairs.keys()].filter((ref) => jevP.has(ref) && !jevVerdict(ref));
-  const batches = await repoBatches(db, second, HAIKU.limits.perCall, (r) => pairs.get(r)!.pair.repo, (r) => pairRefs(pairs.get(r)!.pair));
-  await pool(batches.map((batch) => async () => {
-    // One entry per batch pair; a pair without a valid answer stays in `rest` and is asked again.
-    const input = batch.map((r) => pairs.get(r)!.pair);
-    if (await stop()) return void (c.unanswered += input.length);
-    for (const ref of batch) sent.add(ref);
-    o.onHandled?.(sent.size);
-    const r = await runModelStep(db, DUPES_HAIKU, input, { cancelled: stop, ask: async (ps) => {
-      const text = await deps.haiku(ps);
-      return text === null ? null : { text, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: null } };
-    } });
-    const out: Verdicted[] = [];
-    if (r.ok) for (const answers of r.values) {
-      c.haiku += answers.length;
-      for (const a of answers) {
-        if (alone.has(a.ref)) c.haikuAlone++;
-        out.push(row(a.ref, a.verdict, settlePair(jevP.get(a.ref) ?? null, a.verdict, alone.has(a.ref)) ?? "unsure"));
+  const batches = await resumedBatches(db, DUPES_HAIKU.id, second, HAIKU.limits.perCall, (r) => pairs.get(r)!.pair.repo, (r) => pairRefs(pairs.get(r)!.pair));
+  const haikuRows = (answers: readonly WaveAnswer<DupePair[], PairAnswer[]>[]): Verdicted[] =>
+    answers.flatMap((x) => (x.value ?? []).map((a) => row(a.ref, a.verdict, settlePair(jevP.get(a.ref) ?? null, a.verdict, alone.has(a.ref)) ?? "unsure")));
+  const group: WaveGroup<DupePair[], PairAnswer[]> = {
+    step: DUPES_HAIKU, inputs: batches.map((b) => b.map((r) => pairs.get(r)!.pair)), refs: (n) => batches[n]!.flatMap((r) => pairRefs(pairs.get(r)!.pair)),
+    ...(deps.haiku && { ask: (ps: DupePair[]) => deps.haiku!(ps) }),
+    store: async (answers) => {
+      const rows = haikuRows(answers);
+      const drop = rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)).filter((ref) => keep.has(ref));
+      return [...pairVerdictWrites(db, await pairPuts(db, rows, at)), ...unsureWrites(db, { promptId: DUPES_JEV.id, keep: [], drop })];
+    },
+    stored: (answers) => {
+      const rows = haikuRows(answers);
+      count(rows);
+      c.haiku += rows.length;
+      for (const r of rows) {
+        const ref = pairRef(r.key.repo, r.key.a, r.key.b);
+        keep.delete(ref);
+        if (alone.has(ref)) c.haikuAlone++;
       }
-    }
-    await save(out);
-    const todo = r.ok ? (r.rest ?? []) : input;
-    c.unanswered += todo.length;
-  }), poolRoom(db, (i) => [...new Set(batches[i]!.map((r) => pairs.get(r)!.pair.repo))], (i) => batches[i]!.flatMap((r) => pairRefs(pairs.get(r)!.pair)), { promptId: HAIKU.id }), { first: true, skipped: (i) => {
-    c.unanswered += batches[i]!.length;
-    for (const ref of batches[i]!) sent.delete(ref);
+    },
+  };
+  if (batches.length) {
+    const r = (await askWave(db, [group], { cancelled: stop }))[0]!;
+    for (const i of r.ran) for (const ref of batches[i]!) sent.add(ref);
+    for (const i of r.skipped) for (const ref of batches[i]!) sent.delete(ref);
+    for (const left of r.left.values()) c.unanswered += left.length;
     o.onHandled?.(sent.size);
-  } });
+  }
   return c;
 }

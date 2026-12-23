@@ -276,6 +276,14 @@ export function sensitiveDue(facts: Facts, now: string): boolean {
   return !Array.isArray(s) && s.failures < DIFF_UNREAD_MAX && now >= s.retryAt;
 }
 
+/**
+ * Brings facts of a page's load up to the sensitive-content cache after a prefetchSensitive of their item: the check's state is the
+ * one part of the facts that prefetch fills. In place, as the load knows the facts by their object (itemInputs).
+ */
+export function readSensitiveAgain(facts: Facts): void {
+  if (facts.kind === "pr" && facts.sensitive !== undefined) facts.sensitive = sensitiveOf(facts.row.item, facts.github.head, facts.row.triesSince);
+}
+
 /** The sensitive-content check's state of a rule-approved head: its reasons, a diff it could not read, or unread. */
 function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): NonNullable<PrFacts["sensitive"]> {
   const key = sensitiveKey(item, head);
