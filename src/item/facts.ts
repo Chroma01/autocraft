@@ -402,9 +402,10 @@ export async function preloadFactsMany(db: Db, items: ItemKey[], now: string, o:
     headRead.set(headReadKey(repo, h), r);
     return r;
   };
-  // Not through the shadow check: its read snapshot holds no GitHub read, which stores what it read. The step's own loads, which
-  // read the same rows in its transaction, are checked.
   const got = await gather(db, items, now, { ...deps, readHead });
+  // The shadow check's snapshot holds no GitHub read, which stores what it read: it loads the items again after this load, and leaves
+  // the reads it would make for later. `with` is read by the facts statement alone.
+  if (shadow) await shadowLoad(db, items, now, { ...deps, with: undefined, headRead, readLater: () => undefined }, shadow);
   const g = got?.g ?? null;
   return { facts: got?.facts ?? new Map(), pre: { g, kept: g ? { ahead: g.ahead, envs: g.envs, pool: g.pool } : null, headRead } };
 }

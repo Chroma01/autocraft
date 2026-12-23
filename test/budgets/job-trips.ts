@@ -23,6 +23,8 @@ import { world } from "../world-db.ts";
 import { K, warmHandle, warmPrompts } from "./budget.ts";
 import { current, WORLDS, type JobWorld } from "./job-worlds.ts";
 
+// The jobs load facts as production does, in one statement.
+process.env.AUTOCRAFT_FACTS_ONE_QUERY = "1";
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./job-worlds.ts", import.meta.url));
 export const { STEPS } = await import("../../src/runner/steps.ts");
 const { runJobScoped } = await import("../../src/runner/exec.ts");

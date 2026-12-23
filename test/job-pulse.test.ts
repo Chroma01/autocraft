@@ -2,6 +2,7 @@
 // and, when a server is configured, Postgres: a job whose lease went to another holder writes nothing more, a cancel reaches a
 // running job, what a failed pulse carried is stored by a later one, and one job's bad data or locked row holds up no other job.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mock, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { queryDb } from "../src/db/query-db.ts";
@@ -166,18 +167,20 @@ test("a pulse that gets no answer fails in time: its rows are stored once, and a
     try {
       await renewLeases(db);
       let look!: Promise<boolean>;
+      // The job's own code, outside the transaction that holds the table: inside it, noteJobItem waits for the commit.
+      const outside = AsyncLocalStorage.snapshot();
       await db.write(async () => {
         await q.run({ compile: () => sql`LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE`.compile(q.k) });
         await q.run(q.k.updateTable("jobs").set({ cancel_requested_at: "2026-01-01T00:00:00.000Z" }).where("id", "=", id!));
         pulse.progress("half");
-        await noteJobItem(db, id!, "app", 1, "done", quiet);
+        await outside(() => noteJobItem(db, id!, "app", 1, "done", quiet));
         look = pulse.cancelled();
-        look.catch(quiet);
+        void look.catch(quiet);
         for (let i = 0; i < 2; i++) await assert.rejects(renewLeases(db), /no answer/);
       }, { rows: true });
       assert.equal(await look, true);
       // The statements given up on run on their old connections once the table is free: while one holds the row, a pulse passes it over.
-      for (let i = 0; i < 50 && (await rowOf(db, id!)).progress !== "half"; i++) await sleep(20);
+      for (let i = 0; i < 50 && !((await rowOf(db, id!)).progress === "half" && (await itemsOf(db, id!)).length); i++) await sleep(20);
       await pulse.end();
       assert.deepEqual([(await rowOf(db, id!)).progress, await itemsOf(db, id!)], ["half", [1]]);
     } finally {

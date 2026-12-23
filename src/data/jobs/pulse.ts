@@ -205,7 +205,7 @@ class Pulser {
     const p = apart(() => this.#run());
     this.#running = p;
     void p.catch(() => {}).finally(() => { if (this.#running === p) this.#running = null; });
-    p.then(() => { for (const w of waiters) w.resolve(); }, (e: unknown) => {
+    void p.then(() => { for (const w of waiters) w.resolve(); }, (e: unknown) => {
       for (const w of waiters) {
         if (!this.#timer || !this.#jobs.has(w.job)) w.resolve();
         else if (performance.now() - w.since >= pulseTimes.waitMs) w.reject(e);
