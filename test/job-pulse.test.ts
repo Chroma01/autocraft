@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { queryDb } from "../src/db/query-db.ts";
+import { sql } from "../src/db/sql.ts";
 import type { Db } from "../src/db/index.ts";
 import { keepLeases, leaseSafeUntil, loadJobItems, loadJobs, noteJobItem, openJobPulse, pulseTimes, recordResult, renewLeases, takeLeases, takenFrom, type JobRow } from "../src/data/jobs/index.ts";
 import { both, renewHolds, seedJobs, withDb } from "./data/jobs-fixture.ts";
@@ -68,8 +69,7 @@ both("what failed pulses carried is stored by the next one, under what the job n
   pulse.acted(1);
   await noteJobItem(db, id!, "app", 1, "first", quiet);
   const away = async (): Promise<never> => { throw new Error("the database is away"); };
-  // The pulse's write, and the read it falls back to for the flags alone.
-  const down = db.dialect === "postgres" ? [mock.method(queryDb(db), "batch", away), mock.method(queryDb(db), "all", away)] : [mock.method(db, "write", away)];
+  const down = db.dialect === "postgres" ? [mock.method(queryDb(db), "batch", away)] : [mock.method(db, "write", away)];
   try {
     await assert.rejects(renewLeases(db), /away/);
     pulse.handled(2);
@@ -85,14 +85,15 @@ both("what failed pulses carried is stored by the next one, under what the job n
   return null;
 });
 
-test("one job's text the database refuses, or its row another transaction holds, keeps no other job's lease and progress waiting", { skip: needsPg }, async () => {
+test("one job's data the database refuses, or its row another transaction holds, keeps no other job's lease and progress waiting", { skip: needsPg }, async () => {
   await withDb("postgres", async (db) => {
     const [bad, held, good] = await running(db, 3);
     const pulses = await Promise.all([bad!, held!, good!].map((id) => open(db, id)));
     await renewLeases(db);
     const q = queryDb(db);
     await q.run(q.k.updateTable("jobs").set({ held_until: "2000-01-01T00:00:00.000Z" }).where("id", "in", [bad!, held!, good!]));
-    pulses[0]!.progress("a\0b");
+    pulses[0]!.progress("bad");
+    pulses[0]!.handled(2 ** 70);
     pulses[1]!.progress("held");
     pulses[2]!.progress("good");
     const errors = mock.method(console, "error", quiet);
@@ -110,9 +111,62 @@ test("one job's text the database refuses, or its row another transaction holds,
     assert.deepEqual(await at(good!), ["good", true]);
     assert.deepEqual(await at(held!), [null, false], "the locked row waits");
     pulses[0]!.progress("fine");
+    pulses[0]!.handled(1);
     await renewHolds(db, LEASE.holder, holds);
     assert.deepEqual([await at(bad!), await at(held!)], [["fine", true], ["held", true]]);
     for (const p of pulses) await p.end();
+  });
+});
+
+both("text cut inside an emoji, or with a NUL, is stored by the pulse", async (db) => {
+  const [id] = await running(db);
+  const pulse = await open(db, id!);
+  await renewLeases(db);
+  pulse.progress("cut \ud83d");
+  await noteJobItem(db, id!, "app", 1, "a\0b \ud83d", quiet);
+  await renewLeases(db);
+  const r = await rowOf(db, id!);
+  assert.deepEqual([r.progress, (await loadJobItems(db, [id!])).get(id!)!.map((i) => i.outcome)], ["cut \ufffd", ["a\ufffdb \ufffd"]]);
+  await pulse.end();
+  return null;
+});
+
+test("a pulse that gets no answer fails in time, and the next one goes out on another connection", { skip: needsPg }, async () => {
+  await withDb("postgres", async (db) => {
+    const [id] = await running(db);
+    const pulse = await open(db, id!);
+    await renewLeases(db);
+    const { answerMs } = pulseTimes;
+    pulseTimes.answerMs = 200;
+    const q = queryDb(db);
+    pulse.progress("half");
+    try {
+      await db.write(async () => {
+        await q.run({ compile: () => sql`LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE`.compile(q.k) });
+        await assert.rejects(renewLeases(db), /no answer/);
+      }, { rows: true });
+    } finally {
+      pulseTimes.answerMs = answerMs;
+    }
+    await renewLeases(db);
+    assert.equal((await rowOf(db, id!)).progress, "half");
+    await pulse.end();
+  });
+});
+
+test("a run that cannot take the job queue's locks stores its result and leaves the end to its host", { skip: needsPg }, async () => {
+  await withDb("postgres", async (db) => {
+    const [id] = await running(db);
+    const busy = mock.method(queryDb(db), "batch", async (): Promise<never> => { throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" }); });
+    const errors = mock.method(console, "error", quiet);
+    try {
+      assert.equal(await recordResult(db, id!, { summary: "it's done" }, { end: LEASE }), false);
+    } finally {
+      busy.mock.restore();
+      errors.mock.restore();
+    }
+    const r = await rowOf(db, id!);
+    assert.deepEqual([r.state, r.summary], ["running", "it's done"]);
   });
 });
 
@@ -151,9 +205,9 @@ both("leaseSafeUntil is known from the claim or a renewal, and not for a lease t
     const q = queryDb(db);
     await q.run(q.k.updateTable("jobs").set({ hold_epoch: 2 }).where("id", "=", id!));
     await renewLeases(db);
+    assert.equal(leaseSafeUntil(db, lease), null);
   } finally {
     off();
   }
-  assert.equal(leaseSafeUntil(db, lease), null);
   return null;
 });

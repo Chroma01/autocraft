@@ -12,15 +12,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { hasConnectionLost, isDataError } from "../../db/errors.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { retryRows } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { confirmHeld, heldMarksQuery, type HeldMarks } from "../control/held.ts";
 import { addJobItems } from "./items.ts";
 import { JOB_HOLD_MS, type JobHold, type Unrenewed } from "./leases.ts";
 import type { JobFlags, JobPatch, NewJobItem } from "./types.ts";
 
-/** `everyMs`: the time between pulses; `staleMs`: past this age of the last one that succeeded, a look at a job's flags waits for the next. Tests set shorter ones. */
-export const pulseTimes = { everyMs: 2000, staleMs: 5000 };
+/** `everyMs`: the time between pulses; `staleMs`: past this age of the last one that succeeded, a look at a job's flags waits for the next; `answerMs`: how long a pulse waits for its answer, so a connection gone silent leaves time to renew the leases on another. Tests set shorter ones. */
+export const pulseTimes = { everyMs: 2000, staleMs: 5000, answerMs: 8000 };
 /** Longest wait for a lock the statement's triggers take (the change counters'): a lease must be renewed well within JOB_HOLD_MS. */
 const LOCK_WAIT_MS = 3000;
 
@@ -113,9 +112,8 @@ async function send(db: Db, entries: readonly Entry[]): Promise<{ answers: Answe
     .innerJoin(heldMarksQuery(db).as("marks"), (j: any) => j.onTrue())
     .select([...ROW.map((n) => `j.${n}`), ...(writing ? ["w.widx", ...ROW.map((n) => `w.w_${n}`)] : [])]).selectAll("marks").orderBy("v.idx");
   type Sent = Row & HeldMarks & { widx?: unknown } & Record<string, unknown>;
-  const rows: Sent[] = writing
-    ? (await retryRows(db, () => q.batch([stmt], { rows: true, lockTimeoutMs: LOCK_WAIT_MS }), 2))[0]!.rows as Sent[]
-    : await q.all(stmt as import("kysely").Compilable<Sent>);
+  const [sent] = await q.batch([stmt], { rows: true, lockTimeoutMs: LOCK_WAIT_MS, answerMs: pulseTimes.answerMs });
+  const rows = sent!.rows as Sent[];
   // A row it wrote is read as written, any other as the statement's snapshot had it.
   const answers = rows.map((r) => r.widx == null ? answer(r, false) : answer(Object.fromEntries(ROW.map((n) => [n, r[`w_${n}`]])) as Row, true));
   return { answers, marks: rows[0]! };
@@ -130,7 +128,8 @@ class Pulser {
   readonly #sources = new Set<LeaseSource>();
   /**
    * Each lease's last renewal, by leaseText (performance.now, before its statement was sent): `at` its claim, or the pulse that first
-   * saw it where its holder does not say (within a pulse of it), until it is renewed; `sure` when it is no later than the row says.
+   * saw it where its holder does not say (within a pulse of it), until it is renewed; `sure` when it is no later than the row says,
+   * which it never is once the lease was found gone.
    */
   #renewed = new Map<string, { at: number; sure: boolean }>();
   #timer: NodeJS.Timeout | null = null;
@@ -322,7 +321,7 @@ class Pulser {
       }
       if (e.keeper && e.lease) {
         if (e.renew && a.wrote) this.#renewed.set(leaseText(e.id, e.lease), { at, sure: true });
-        else if (!ours) this.#renewed.delete(leaseText(e.id, e.lease));
+        else if (!ours) this.#renewed.set(leaseText(e.id, e.lease), { at, sure: false });
         if (!ours) e.keeper.unrenewed({ id: e.id, epoch: e.lease.epoch }, { id: e.id, state: a.state, held_by: a.held_by, hold_epoch: a.hold_epoch, started_at: a.started_at });
       }
     }

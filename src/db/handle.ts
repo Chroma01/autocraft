@@ -21,6 +21,8 @@ export interface Tx {
   mode: "read" | "write";
   state: "opening" | "open" | "closed";
   lockTimeoutMs?: number;
+  /** The answer limit of its batch (WriteOptions.answerMs). */
+  answerMs?: number;
   /** The named lock the transaction takes in place of the writer lock (WriteOptions.lock). */
   lock?: string;
   /** The transaction takes no writer lock (WriteOptions.rows). */
@@ -1295,7 +1297,7 @@ export class Handle implements QueryDb {
     if (locks) domainLocks(locks);
     const site = siteError();
     for (let attempt = 1; ; attempt++) {
-      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
+      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, answerMs: opts.answerMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
       try {
         const out = await whileBusy(this, () => this.#als.run(tx, () => this.#underSite(key, () => send(compiled, tx, { commit: true }))));
         this.#noteLock(tx, site, tx.lockWaitMs ?? 0, tx.holdMs ?? 0);

@@ -1,7 +1,8 @@
 // State writers; the cross-table orchestration is feature code `src/runner/lifecycle.ts` (M07 jobs).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { atomically } from "../../db/rows.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
+import { isConflict, isLockTimeout } from "../../db/errors.ts";
 import type { Expression, SqlBool } from "kysely";
 import * as kx from "../../db/kx.ts";
 import { JOBS_DOMAIN } from "../../db/domains.ts";
@@ -260,7 +261,8 @@ export type OwnEnd = { holder: string; epoch: number };
  * With `end` (a run that succeeded) the same statement also ends the job as endJob would (src/runner/lifecycle.ts): `done`, its pid,
  * lease and progress cleared and its work leases released, but only while the row still runs under that lease with no cancel asked,
  * no stop error and nothing left behind (jobLeftovers). It then goes under the job queue's domain, as endJob's write does: the
- * release locks work leases other jobs may be taking. True when it ended the job; else only the result is stored, and the end is the host's.
+ * release locks work leases other jobs may be taking. When it cannot get those locks, the result is stored without the end, so a busy
+ * queue costs no job its result. True when it ended the job; else only the result is stored, and the end is the host's.
  */
 export async function recordResult(db: Db, id: number, r: JobResult, o: { end?: OwnEnd } = {}): Promise<boolean> {
   const q = queryDb(db);
@@ -269,7 +271,15 @@ export async function recordResult(db: Db, id: number, r: JobResult, o: { end?: 
   const parts = kx.batches(items);
   const last = parts.pop() ?? [];
   if (parts.length) await addJobItems(db, parts.flat());
-  if (o.end) return await recordEnd(db, id, set, last, o.end);
+  if (o.end) {
+    const end = o.end;
+    try {
+      return await retryRows(db, () => recordEnd(db, id, set, last, end), 2);
+    } catch (e) {
+      if (db.transaction() || !(isLockTimeout(e) || isConflict(e))) throw e;
+      console.error(`job ${id}: its end waits for the runner: ${(e as Error)?.message ?? String(e)}`);
+    }
+  }
   if (!Object.keys(set).length) {
     if (last.length) await addJobItems(db, last);
     return false;
@@ -277,6 +287,9 @@ export async function recordResult(db: Db, id: number, r: JobResult, o: { end?: 
   await writeWithItems(db, last, (k) => q.run(k.updateTable("jobs").set(set as never).where("id", "=", id)));
   return false;
 }
+
+/** How long a run's last write waits for the job queue's locks before it leaves the end to its host. */
+const END_LOCK_WAIT_MS = 5000;
 
 /** recordResult's statement with `end`; `items`: at most one batch of the job's item rows, written with it. */
 async function recordEnd(db: Db, id: number, set: Record<string, unknown>, items: readonly NewJobItem[], end: OwnEnd): Promise<boolean> {
@@ -305,9 +318,12 @@ async function recordEnd(db: Db, id: number, set: Record<string, unknown>, items
   const stmt = k.with("ended", () => update(q.k))
     .with("released", () => releaseJobLeases(db, [id]).where((eb) => eb.exists((eb as kx.AnyEb).selectFrom("ended").select(eb.lit(1).as("one")).where("ended.state", "=", "done"))).returning("key"))
     .selectFrom("ended").select("ended.state");
-  const [done] = await q.batch([stmt], { locks: [JOBS_DOMAIN] });
+  const [done] = await q.batch([stmt], { locks: [JOBS_DOMAIN], lockTimeoutMs: END_LOCK_WAIT_MS });
   return done!.rows[0]?.state === "done";
 }
+
+/** `text` as Postgres stores it from JSON, which the pulse's rows travel as: a NUL or half a surrogate pair (a cut emoji) fails the statement. */
+const storable = (text: string): string => text.toWellFormed().replaceAll("\0", "\ufffd");
 
 /**
  * A running job's share of the process's pulse (pulse.ts): what it says of its progress, counts and items goes with the next one, and
@@ -332,7 +348,7 @@ export function openJobPulse(db: Db, row: PulseRow, lease: PulseJob["lease"] = n
   };
   // The job's item rows (src/runner/job-items.ts) go with the next pulse; a full batch is written at once.
   const unsink = sinkJobItems(row.id, (r) => {
-    job.rows.push(r);
+    job.rows.push({ ...r, outcome: storable(r.outcome) });
     if (job.rows.length % kx.BATCH_ROWS === 0) void pulser.pulse().catch(() => {});
   });
   pulser.add(job);
@@ -342,7 +358,7 @@ export function openJobPulse(db: Db, row: PulseRow, lease: PulseJob["lease"] = n
     await pulser.remove(job);
   };
   return {
-    progress(text) { job.pending.progress = text; },
+    progress(text) { job.pending.progress = storable(text); },
     handled(n) { job.pending.items = itemsBefore + n; },
     acted(n) { job.pending.acted = actedBefore + n; },
     cancelled: async () => { const f = await fresh(); return !!f.cancel_requested_at || DEADLINE_ERROR.test(f.error ?? ""); },

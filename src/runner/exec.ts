@@ -64,7 +64,7 @@ export type ScopedJob = {
  */
 export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineMin: number | null; row?: JobRow; ends?: boolean }): ScopedJob {
   const { db, scope } = o;
-  const ran: { code: number | null; ending: Promise<void> | null; stop: Promise<number> | null } = { code: null, ending: null, stop: null };
+  const ran: { code: number | null; ending: Promise<void> | null; /** The stop's write of what the job has so far. */ counting: Promise<void> | null; stop: Promise<number> | null } = { code: null, ending: null, counting: null, stop: null };
   let opened: { pulse: JobPulse; usageJson: () => Promise<string | undefined> } | null = null;
   let ready = (): void => {};
   const isReady = new Promise<void>((r) => { ready = r; });
@@ -107,6 +107,8 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       // The outcome, the last progress and counts, what the job cost the database and, for a success, the job's end, in one write;
       // then a parked run's park, or the version a handed-over job's saved state has, so a build older than it does not claim the job again.
       ran.ending = (async () => {
+        // It holds the last patch, and must not land in the row after its end.
+        await ran.counting?.catch(() => undefined);
         const patch = await pulse.end();
         const end = o.ends && scope.lease && code === 0 && !park && newer === undefined ? scope.lease : undefined;
         recorded = await recordResult(db, id, { ...result, patch, stats: {
@@ -141,8 +143,11 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       if (left) console.log(`${left} GitHub writes still running at the stop; their outcome is unknown`);
       try {
         if (!ran.ending) {
-          const patch = await p.pulse.end();
-          await recordResult(db, id, { patch, usage: await p.usageJson() });
+          ran.counting = (async () => {
+            const patch = await p.pulse.end();
+            await recordResult(db, id, { patch, usage: await p.usageJson() });
+          })();
+          await ran.counting;
           if (!ran.ending) console.log("stopped");
         }
       } catch (e) { console.error(`the stopped job's counts are not stored: ${(e as Error).message}`); }

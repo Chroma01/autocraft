@@ -77,14 +77,16 @@ export type Unrenewed = { id: number; state: string | null; held_by: string | nu
 
 /**
  * Whether another process has taken job `row` from `holder`, whose lease `hold` the pulse found gone: a later claim (another
- * claim number), another holder, or a row someone else ended (done, failed or cancelled: this process records its own jobs' ends only
+ * claim number), another holder, or a row someone else ended (failed or cancelled: this process records those ends of its own jobs only
  * after they stopped renewing) or resumed (queued with no start: recovery's resume clears it). A row the job parked itself (waiting,
  * or queued when its wait had ended as it parked: no holder, the same claim number, its start kept) is not taken: its process is
- * about to exit. Neither is a row that is gone.
+ * about to exit. Neither is a row that is `done` under this claim, which only the run's own last write sets (recordResult's `end`)
+ * while its process still renews, nor a row that is gone.
  */
 export function takenFrom(holder: string, hold: JobHold, row: Unrenewed): boolean {
   if (row.state === null) return false;
   if (row.hold_epoch !== hold.epoch || (row.held_by !== null && row.held_by !== holder)) return true;
+  if (row.state === "done") return false;
   return !((row.state === "waiting" || row.state === "queued") && row.held_by === null && row.started_at !== null);
 }
 
