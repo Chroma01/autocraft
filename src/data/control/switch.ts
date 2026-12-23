@@ -137,6 +137,12 @@ export async function loadRepoGuards(db: Db, repos: RepoKeys): Promise<Map<strin
   return out;
 }
 
+/** Whether the item core is on (setting core_v2), read from the table now, never from a settings snapshot or a held reading. 1 statement. */
+export async function loadCoreOn(db: Db): Promise<boolean> {
+  const q = queryDb(db);
+  return SETTINGS.coreV2.read((await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", SETTINGS.coreV2.name)))?.value ?? undefined);
+}
+
 /**
  * Why Act cannot run for each repo, null when it can: the pipeline is off or draining, the repo is out of scope for cards (off, with no
  * live workflow and no close a person asked for), or the Act limit is 0. `defaults` are the step defaults of the daily limits, for an Act

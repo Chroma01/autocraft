@@ -114,11 +114,13 @@ const querier = (heads: Map<number, string | ((read: number) => string)>, review
         if (threads === "fail") throw new Error("GitHub did not answer");
         return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: threads } } } };
       }
-      const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)![1]);
-      const n = (reads.get(number) ?? 0) + 1;
-      reads.set(number, n);
-      const h = heads.get(number);
-      return { repository: { [`pr${number}`]: { number, state: "OPEN", isDraft: false, headRefOid: typeof h === "function" ? h(n) : h, mergeable: "MERGEABLE", maintainerCanModify: false } } };
+      const answer = (number: number) => {
+        const n = (reads.get(number) ?? 0) + 1;
+        reads.set(number, n);
+        const h = heads.get(number);
+        return { number, state: "OPEN", isDraft: false, headRefOid: typeof h === "function" ? h(n) : h, mergeable: "MERGEABLE", maintainerCanModify: false };
+      };
+      return { repository: Object.fromEntries([...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => [`pr${m[1]}`, answer(Number(m[1]))])) };
     },
     spent: 0, remaining: 5000,
   };
