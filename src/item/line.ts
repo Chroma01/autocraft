@@ -546,6 +546,7 @@ function cannotWhy(rule: string | null): string {
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");
     case "lint-timeout": return t("Its lint keeps hitting its time limit");
     case "stale-lock": return t("Its Cargo.lock is missing or does not match its manifests");
+    case "patch-unbuildable": return t("Its change does not apply to the base AutoCraft builds it on");
     default: return t("Only a person can do the next step");
   }
 }

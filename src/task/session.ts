@@ -787,7 +787,7 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
   const s = kind.seed(task);
   const ref = s.ref ?? (s.at === "default-head" ? await d.defaultHead(db, task.item.repo) : task.headAtStart);
   if (!ref) throw new Error(`task ${task.id} (${task.kind}): the seed ${s.at} names no commit`);
-  return { at: s.at, ref, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
+  return { at: s.at, ref, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
 
 /**
@@ -803,7 +803,7 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
 function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref: string }) | null {
   const s = kind.seed(task);
   if (s.at !== "merge-commit") return { at: s.at, ref: head };
-  return s.ref === head ? { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}) } : null;
+  return s.ref === head ? { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }) } : null;
 }
 
 /**
@@ -819,7 +819,7 @@ async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, se
   if (s.at !== "default-head" || s.ref != null) return null;
   const base = await requestedBase(db, session, run.requestedWorkspaceId);
   if (!base) return null;
-  return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
+  return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
 
 /**
@@ -1834,7 +1834,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const data: GateStageData = {
       call: at.callId, turn: n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, report, ...(at.model !== undefined && { model: at.model }),
       input: {
-        repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
+        repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), ...(c.seed.followsDefault && { followsDefault: c.seed.followsDefault }), commit: change.commit, diff: change.diff,
         scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }), ...(c.given && { given: c.given }),
         ...(task.kind === "implement" && { issueTitle: c.input.item.title }),
       },

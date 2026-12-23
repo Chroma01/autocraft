@@ -566,7 +566,16 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * update the lock file (it may change Cargo.lock), but the gate sends the case to a person instead of retrying it as a network
  * failure. `detail` names the base and cargo's refusal. A new head or a new default-branch head tries again (next.ts causeHolds).
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock";
+/**
+ * `patch-unbuildable`: the pod refused the change, or cannot apply it to the pod's base, so the gate's build, lint or licence task
+ * ran no step (src/task/build-check.ts patchUnbuildable). The same patch on the same base fails the same way on every try, so a
+ * person is asked once. `detail` names the task, the base and the pod's reason. A new head tries again, and so does a new
+ * default-branch head for a merge, for an issue's implementation and for a CI fix that merged the default branch's tip (which
+ * record the one the pod built on, `defaultHead`), and, for a merge train car's conflict, the train no longer refusing the head
+ * onto the car base (`base`); a fix's patch base is the PR's head and a CI fix that merged a commit its CI named builds on that
+ * commit, so only a new head ends theirs.
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock" | "patch-unbuildable";
 /** The phrase of a repin-failed reason whose upstream's lockfile rebuild failed the same way for more than one target commit. */
 export const REPIN_MANY_TARGETS = "fails the same way for more than one target commit";
 
@@ -613,8 +622,10 @@ export type Cause =
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found, except `base-unbuildable`,
    * which names the conflict task that found the base. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
-   * `defaultHead`: on a PR's `package-sources`, `stale-lock` and `base-unbuildable`, the default branch's head when it was asked.
-   * `base`: on `base-unbuildable`, the merge train car base that takes no resolution. `carry`: on a `fork-workflows` or
+   * `defaultHead`: on a PR's `package-sources`, `stale-lock` and `base-unbuildable`, the default branch's head when it was asked;
+   * on `patch-unbuildable` of a merge (not a merge train car's, or a CI fix's of a commit its CI named) or an issue's implementation, the default branch's
+   * head the pod built on.
+   * `base`: on `base-unbuildable`, the merge train car base that takes no resolution; on `patch-unbuildable`, the one the pod refused the change on. `carry`: on a `fork-workflows` or
    * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
    * accepts the refused head, which carrying needs; the question recommends it. `onHead`: on a `fork-workflows` refusal of a
    * ci-fix whose change could not go onto the fork's own head (CannotBlock `onHead`): no AutoCraft change waits to be pushed.

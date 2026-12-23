@@ -15,8 +15,8 @@ import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { changeContext, dependencies, gate, lease, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
-import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, errorLines, GateCannot, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
+import { cancelTasks, failQueuedTasks, loadTasks, type TaskRecord } from "../src/data/build/index.ts";
+import { awaitBuildTask, errorLines, GateCannot, licencesOnPod, LINT_STEP, lintOnPod, newErrors, readBuildTest } from "../src/task/build-check.ts";
 import { taskEnded } from "../src/data/build/ended.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
@@ -393,6 +393,17 @@ const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, on
 };
 const isInfra = (e: unknown): boolean => e instanceof InfraError && e.layer === "lint";
 const isLintTimeout = (e: unknown): boolean => e instanceof GateCannot && e.cannot.rule === "lint-timeout";
+/** Runs the lint on `i`, ends its task as failed before any step with `summary` (the pod's refusal), and returns it and what the lint threw. */
+const runLintRefused = async (db: Db, i: GateInput, summary: string): Promise<{ id: number; thrown: unknown }> => {
+  const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
+  let id: number | undefined;
+  for (let n = 0; n < 1000 && id === undefined; n++) {
+    await new Promise((r) => setImmediate(r));
+    id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
+  }
+  await failQueuedTasks(db, [{ id: id!, summary }], new Date().toISOString());
+  return { id: id!, thrown: await linted };
+};
 
 test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 20_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
@@ -440,6 +451,36 @@ test("a fetch cargo refused for a lock file stale at the pod base asks a person 
 
   const down = await runLint(await freshLintDb(), i, {}, failed, "error: failed to download from `https://index.crates.io/config.json`\n");
   assert.ok(down.thrown instanceof InfraError && down.thrown.layer === "network", String(down.thrown));
+});
+
+test("a change the pod refuses or cannot apply to its base asks a person once, not a retry as infra", { timeout: 20_000 }, async () => {
+  const i = input(taskOf("fix"), [lintFile]);
+  // The pod's summary for a refused or unapplied patch: the task ends with no step run, so the lint reads it from the summary.
+  for (const summary of ["patch does not apply: error: patch failed: src/lib.rs:1", "patch refused: patch has binary content"]) {
+    const r = await runLintRefused(await freshLintDb(), i, summary);
+    assert.ok(r.thrown instanceof GateCannot && r.thrown.cannot.rule === "patch-unbuildable", `${summary}: ${String(r.thrown)}`);
+    const detail = (r.thrown as GateCannot).cannot.detail;
+    for (const want of [BASE.slice(0, 8), String(r.id), summary]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+    assert.equal((r.thrown as GateCannot).cannot.defaultHead, undefined, "a fix's patch base is the PR's head: no default head is recorded");
+  }
+  // An issue's implementation records the default-branch head it was seeded at (its base), which the question holds on.
+  const seeded = await runLintRefused(await freshLintDb(), input(taskOf("implement"), [lintFile]), "patch refused: patch has binary content");
+  assert.ok(seeded.thrown instanceof GateCannot && seeded.thrown.cannot.defaultHead === BASE, String(seeded.thrown));
+  // A CI fix merges the commit its CI named, so a default-branch move changes nothing for it: none is recorded.
+  const ciFix = await runLintRefused(await freshLintDb(), { ...input(taskOf("ci-fix"), [lintFile]), parents: ["b".repeat(40)] }, "patch refused: patch has binary content");
+  assert.ok(ciFix.thrown instanceof GateCannot && ciFix.thrown.cannot.defaultHead === undefined, String(ciFix.thrown));
+  // One that merged the default branch's tip (the CI named no commit the branch holds) records it: the next try merges the new tip.
+  const tip = await runLintRefused(await freshLintDb(), { ...input(taskOf("ci-fix"), [lintFile]), parents: ["b".repeat(40)], followsDefault: true }, "patch refused: patch has binary content");
+  assert.ok(tip.thrown instanceof GateCannot && tip.thrown.cannot.defaultHead === "b".repeat(40), String(tip.thrown));
+});
+
+test("a build task that ran no step because the pod refused its patch reads as lost with the patch flag; a source download cut short does not", async () => {
+  const db = await freshLintDb();
+  const read = (summary: string) => readBuildTest(db, { id: 9, headSha: BASE, state: "failed", results: [], summary } as unknown as TaskRecord);
+  const refused = await read("patch refused: patch touches a symlink or special file");
+  assert.ok(refused.kind === "lost" && refused.patch === true, JSON.stringify(refused));
+  const cut = await read("source download failed: HTTP 502");
+  assert.ok(cut.kind === "lost" && cut.patch === undefined, JSON.stringify(cut));
 });
 
 test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 30_000 }, async () => {

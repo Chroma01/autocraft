@@ -1016,7 +1016,7 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
  * `stale-lock` block that names the default head its lint ran on (`defaultHead`) records that one, not the head at the run's end.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "stale-lock" && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "stale-lock" || block.rule === "patch-unbuildable") && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.rule === "patch-unbuildable" && block.base && { base: block.base }), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**
@@ -1271,6 +1271,7 @@ function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
   if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
   if (c.rule === "stale-lock") return t("AutoCraft cannot fetch this repository's crates: {detail}. A person updates or adds Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
+  if (c.rule === "patch-unbuildable") return t("AutoCraft cannot build this change: {detail}. A person changes the change or its base, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
   // A rule with no template asks its detail as the whole question.
   if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;

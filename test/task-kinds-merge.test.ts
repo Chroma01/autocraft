@@ -26,9 +26,8 @@ import { loadItemRow, openQuestion, questionsOf } from "../src/data/item/index.t
 import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, tasksOf, triesAt, updateSession } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, SourceRefusedError } from "../src/task/build-check.ts";
+import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, lintNotRun } from "../src/task/build-check.ts";
 import { readLint } from "../src/task/lint/index.ts";
-import { InfraError } from "../src/effects/infra.ts";
 import { downloadAndExtract, SourceRefused, sourceFailure, TarError } from "../src/worker/tarball.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
@@ -1023,7 +1022,7 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
         await awaitBuildTask(d, id);
         const read = await readLint(d, id);
         assert.ok(read.kind === "infra-failed");
-        throw read.source ? new SourceRefusedError("lint", read.reason, read.source) : new InfraError("lint", read.reason);
+        throw lintNotRun(input, id, read);
       },
     });
     const deps = { session, resolutionPush, identity: async () => who, source: async () => r.side(r.conflicting) };
@@ -1050,12 +1049,17 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
     const goneSince = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(notFound), onGitHub: async () => asks++ === 0 });
     assert.ok(goneSince.end === "outcome" && goneSince.outcome === "nothing-to-do" && goneSince.result.carBase?.why === "gone", JSON.stringify(goneSince));
 
-    // The PR's own change refused by the build (its symlink is in the patch, not the source), or a download cut short, is the
-    // layer's failure as before: the try is retried, and the base is not given up.
-    for (const summary of ["patch refused: patch touches a symlink or special file", sourceFailure(new TarError("source download failed: HTTP 502"))]) {
-      const own = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(summary), onGitHub: async () => true });
-      assert.equal(own.end, "infra", `${summary}: ${JSON.stringify(own)}`);
-    }
+    // The PR's own change the pods refuse (its symlink is in the patch, not the source) is the same on every try: a person is
+    // asked once (patch-unbuildable), and the car base is not given up.
+    const refused = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith("patch refused: patch touches a symlink or special file"), onGitHub: async () => true });
+    assert.ok(refused.end === "outcome" && refused.outcome === "failed" && refused.cannot?.rule === "patch-unbuildable", JSON.stringify(refused));
+    assert.ok(!JSON.stringify(refused).includes("carBase"), JSON.stringify(refused));
+    // The question records the car's base, not a default head (the car's base is not the default branch's head).
+    assert.equal(refused.cannot.defaultHead, undefined, JSON.stringify(refused));
+    assert.equal(refused.cannot.base, car, JSON.stringify(refused));
+    // A download cut short is the layer's failure as before: the try is retried, and the base is not given up.
+    const cut = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(sourceFailure(new TarError("source download failed: HTTP 502"))), onGitHub: async () => true });
+    assert.equal(cut.end, "infra", JSON.stringify(cut));
     // An earlier conflict task of the item found that base cannot be built: a new one onto it ends with that finding before the
     // session, though its gate would now pass.
     const found = { summary: "base unbuildable", carBase: { base: car, why: "unbuildable" as const, detail: "symlink to an absolute path: /srv/app/node_modules" } };

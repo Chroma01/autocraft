@@ -1194,6 +1194,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock") && f.github.defaultHead === c.head)
+        // The seed the pod built on (`defaultHead`) is a live read, newer than the mirror may be: the head the task was queued at
+        // (`head`) still stands for the seed until the mirror reports another.
+        || (c.rule === "patch-unbuildable" && (f.github.defaultHead === c.head || f.github.defaultHead === c.defaultHead))
         || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
         || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f));
       switch (c.rule) {
@@ -1214,6 +1217,13 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // Until the head or the default branch's head moves: a person updates Cargo.lock at either.
         case "stale-lock": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // Until the head moves, or, for a merge (which records the default branch's head it merged), until that head moves too: the
+        // same patch on the same base is refused the same way. A merge train car's conflict records the car base (`base`) instead:
+        // it holds while the train still refuses the head onto it, so a train rebuilt on another base lets the PR in again. A CI fix
+        // records neither when the CI named its base (a CI fix that merged the default branch's tip records `defaultHead`). An issue's implementation is held above, while the default branch's head is the seed the pod built on
+        // (`defaultHead`) or the head the task was queued at (`head`, which the mirror may still report).
+        case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead)
+          && (c.base === undefined || f.merge.refused?.conflict?.main === c.base);
         // While the train still refuses the head onto that base, until the head or the default branch's head moves.
         case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base
           && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);

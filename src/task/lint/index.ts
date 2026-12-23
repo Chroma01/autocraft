@@ -60,8 +60,13 @@ export type LintTimeout = { step: string; timeoutSec: number };
  * network failure): another try on the same tree may stop the same way. `staleLock`: cargo refused the dependency fetch under
  * `--locked` because the lock file is missing or does not match its manifests, and the change touches neither, so the lock is
  * stale at the pod's base: another try on the same base is refused the same way, so the gate asks a person instead of retrying.
+ * `patch`: no step ran because the pod refused the change or cannot apply it to its base (patchRefusedOf): the same patch on the
+ * same base is refused the same way on every try, so the gate asks a person instead of retrying.
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; packages?: PackagesMissing; timedOut?: LintTimeout; staleLock?: true } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; packages?: PackagesMissing; timedOut?: LintTimeout; staleLock?: true; patch?: true } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+
+/** A task summary the pod gives when it refuses a patch or the patch does not apply to its base (src/worker/patch.ts applyPatch). */
+export const patchRefusedOf = (summary: string | null | undefined): boolean => /^patch (?:refused|does not apply):/.test(summary ?? "");
 
 /**
  * The step a lint task was stopped on for time, with the cap its plan gave that step; null when none was. Not counted: a step
@@ -195,7 +200,7 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
     const source = sourceRefusalOf(t);
     const packages = parsePackagesMissing(t.summary);
     // A refused source keeps its whole summary, which ends with the setting that raises the limit; so do missing packages.
-    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source || packages ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }), ...(packages && { packages }) };
+    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source || packages ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }), ...(packages && { packages }), ...(patchRefusedOf(t.summary) && { patch: true as const }) };
   }
   const oom = t.results.find((r) => r.oomKilled);
   if (oom) return { kind: "infra-failed", reason: `the lint task's ${oom.step} step ran out of memory` };

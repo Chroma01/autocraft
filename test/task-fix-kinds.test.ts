@@ -776,6 +776,18 @@ test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merg
       identity: async () => ({ name: "AutoCraft", email: "autocraft@example.invalid" }),
     });
     assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the red default-branch head");
+
+    // A commit the CI named and the branch holds is the base of every later try; one the branch lacks gives way to its tip, which a
+    // later try merges again at the then-current tip (followsDefault).
+    assert.equal(seed?.followsDefault, undefined, "the batch's base is pinned by the CI");
+    const lost: Task = { ...redMain, trigger: { ...redMain.trigger, ciAt: "9".repeat(40) } };
+    const onTip = await mergedSeed(db, lost, {
+      source: async () => ({ git, head: HEAD, defaultBranch: "main", defaultHead: MAIN }),
+      tested: async () => { throw new Error("a default-branch failure reads no pull_request run"); },
+      identity: async () => ({ name: "AutoCraft", email: "autocraft@example.invalid" }),
+    });
+    assert.equal(onTip?.followsDefault, true, "the default branch's tip is merged when it does not hold the named commit");
+    assert.equal(onTip?.sha, MAIN);
   } finally {
     await t.close();
   }
