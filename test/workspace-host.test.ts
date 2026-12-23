@@ -13,13 +13,14 @@ import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { adoptSeedFetches } from "../src/build/workspace-fetch.ts";
 import { IDLE_RELEASE_MS, startWorkspaceHost, WorkspaceHost } from "../src/build/workspace-host.ts";
-import { relayWorkspaceCall, type ToolSession } from "../src/build/workspace-relay.ts";
+import { CALL_CHANNEL, relayWorkspaceCall, type ToolSession } from "../src/build/workspace-relay.ts";
 import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { saveSettings } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { withLocalNotify } from "./helpers/local-notify.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { grantWrite } from "./helpers/writers.ts";
@@ -137,6 +138,37 @@ describe("workspace tool host", async () => {
       assert.deepEqual([count(a), count(b)], [2, 2], "the four workspaces spread over both hosts");
     } finally {
       ac.abort();
+    }
+  });
+
+  test("a session goes on at another host as soon as its holder gives the workspace up", { timeout: 30_000 }, async () => {
+    const s = await session();
+    const bus = withLocalNotify(db);
+    const ran: { row: number; tool: string; by: string }[] = [];
+    const first = new WorkspaceHost(bus, { holder: `${hostname()}:${process.pid}-ga`, sessionOf: () => recording(ran, "first"), accepting: () => true });
+    const add = async () => { await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() })); };
+    const served = async (n: number) => { for (let i = 0; i < 300 && ran.length < n; i++) await new Promise((r) => setTimeout(r, 10)); };
+    await add();
+    await first.wake(s.ws);
+    await served(1);
+    const ac = new AbortController();
+    const was = allocation.pollMs;
+    allocation.pollMs = 5_000;
+    try {
+      startWorkspaceHost(bus, ac.signal, { holder: `${hostname()}:${process.pid}-gb`, sessionOf: () => recording(ran, "second"), accepting: () => true });
+      // Its first pass finds the workspace held; the next call's wake is then left to the holder, which stops before it serves it.
+      await new Promise((r) => setTimeout(r, 200));
+      await add();
+      await bus.notify(CALL_CHANNEL, String(s.ws));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(ran.map((r) => r.by), ["first"], "a workspace held elsewhere is left alone");
+      await first.close();
+      await served(2);
+      assert.deepEqual(ran.map((r) => r.by), ["first", "second"]);
+    } finally {
+      allocation.pollMs = was;
+      ac.abort();
+      await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
     }
   });
 

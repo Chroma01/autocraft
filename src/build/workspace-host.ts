@@ -4,13 +4,15 @@
 // and renewed by compare-and-set; its holder claims and runs every tool call of the workspace whichever job made the model call,
 // one WorkspaceSession per workspace as a job keeps one (src/build/workspace-relay.ts WorkspaceRows). A lease that ran out, or
 // whose holder process on this machine has exited, is taken over: the new holder re-attaches the shells the old one started
-// and fails its other running calls, as a job's restart does. A holder renews every RENEW_MS and gives a lease up once no model
+// and fails its other running calls, as a job's restart does. A tool call's NOTIFY brings its workspace to a host; behind it one
+// statement per host every HOST_POLL_MS (hostPass), however many workspaces it holds, renews the leases and finds what no
+// NOTIFY tells: calls whose wake was lost, model calls that ended, leases that ran out. A lease is given up once no model
 // call bound to the workspace is queued or leased and nothing runs for IDLE_RELEASE_MS. With the setting `job` no host takes a
 // new lease; leases held go on until idle, and a job's own WorkspaceServer serves nothing of a workspace a host holds.
 import { allocation } from "../agents/call.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  claimHostedCalls, loadHostedCalls, loadHostWork, loadWorkspaces, loadRunningHosted, loadServeLease, releaseServeLeases, renewServeLeases, takeServeLease, type ServeLease, type WorkspaceCallRow,
+  claimHostedCalls, hostPass, loadHostedCalls, loadWorkspaces, loadRunningHosted, loadServeLease, releaseServeLeases, takeServeLease, type ServeLease, type WorkspaceCallRow,
 } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { assertFence } from "../db/fence.ts";
@@ -24,12 +26,14 @@ import { WorkspaceSession, type WorkspaceToolResult } from "./workspace-tools.ts
 
 /** How long a serve lease lasts past its last renewal: a dead holder on another machine is taken over after this. */
 export const SERVE_TTL_MS = scaled(30_000);
-/** How often a holder renews its leases. */
-export const RENEW_MS = Math.floor(SERVE_TTL_MS / 3);
+/** How often a host passes behind the wakes on Postgres, which renews its leases; while not listening it passes at the model queue's interval. */
+const HOST_POLL_MS = Math.floor(SERVE_TTL_MS / 3);
+/** The wait after a pass that failed: a lease outlasts several. */
+const HOST_RETRY_MS = Math.floor(HOST_POLL_MS / 2);
+/** Host to hosts: a workspace's serve lease was given up. Payload: the workspace id. */
+export const FREE_CHANNEL = "workspace_free";
 /** How long a workspace with no queued or leased model call and nothing running stays held, so a session's next turn finds it. */
 export const IDLE_RELEASE_MS = scaled(60_000);
-/** The pass behind the wake on Postgres; while not listening the host passes at the model queue's interval. */
-const HOST_POLL_MS = scaled(5_000);
 const MODE_TTL_MS = 2000;
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -71,11 +75,14 @@ export class WorkspaceHost {
   readonly holder: string;
   readonly #o: HostOptions;
   readonly #held = new Map<number, Hosted>();
-  /** Workspaces another live holder has, and until when (ms): no take is tried before then. */
-  readonly #elsewhere = new Map<number, number>();
+  /** Workspaces another holder has, by whom and until when (ms), as last read; `woken`: it had work then, or a wake came since. */
+  readonly #elsewhere = new Map<number, { by: string; until: number; woken: boolean }>();
+  /** Leases being given up: a take waits, so the release cannot clear the lease it takes. */
+  readonly #releasing = new Map<number, Promise<void>>();
   /** Takes in flight, so a wake and a pass never take one workspace twice. */
   readonly #taking = new Map<number, Promise<void>>();
-  #renewedAt = 0;
+  /** When another holder's lease over work runs out (ms), as the last pass read it; Infinity for none. */
+  #expiryAt = Infinity;
 
   constructor(db: Db, o: HostOptions) {
     this.db = db;
@@ -88,20 +95,74 @@ export class WorkspaceHost {
     return [...this.#held.keys()].sort((a, b) => a - b);
   }
 
+  /** How long after `nowMs` the next pass is due: when another holder's lease over work runs out, at most `ms`. */
+  nextPassMs(ms: number, nowMs: number = Date.now()): number {
+    return Math.min(ms, Math.max(0, this.#expiryAt - nowMs) + 1);
+  }
+
   /**
-   * One pass: renews the leases when due, takes the workspaces that need a host, serves every one held, gives idle ones up. The
-   * takes and the workspaces' passes run side by side, so one workspace whose pass waits (a takeover, a slow database read) never
-   * holds the others' calls back; each one's failure is logged.
+   * One pass: renews the leases, serves the workspaces held that have a queued call or whose model call ended, gives idle ones
+   * up, and takes the workspaces that need a host. The takes and the workspaces' passes run side by side, so one workspace whose
+   * pass waits (a takeover, a slow database read) never holds the others' calls back; each one's failure is logged.
    */
   async tick(nowMs: number = Date.now()): Promise<void> {
-    await this.#renew(nowMs);
-    const work: Promise<void>[] = [...this.#held.keys()].map(async (id) => await this.pass(id, nowMs).catch((e: unknown) => this.#failed(`workspace ${id}`, e)));
-    if (await this.#o.accepting()) {
-      const found = await loadHostWork(this.db, this.holder);
-      const waited = found.length ? await this.#yield() : 0;
+    const sent = [...this.#held].map(([id, h]) => ({ id, h, calls: [...h.calls] }));
+    const p = await hostPass(this.db, this.holder, sent.map((x) => x.id), sent.flatMap((x) => x.calls), iso(nowMs + SERVE_TTL_MS));
+    const idle: number[] = [];
+    const work: Promise<void>[] = [];
+    for (const { id, h, calls } of sent) {
+      // Given up, or lost and taken again, while the statement ran.
+      if (this.#held.get(id) !== h) continue;
+      if (!p.kept.has(id)) {
+        // Taken over (this process stalled past its lease) or the workspace ended: calls running here settle their rows; nothing new is claimed.
+        this.#held.delete(id);
+        this.#o.log?.(`workspace host: lost workspace ${id}'s serve lease`);
+        continue;
+      }
+      const due = p.queued.has(id) || h.left.size > 0 || calls.some((c) => !p.knownOpen.has(c));
+      for (const c of p.open.get(id) ?? []) h.calls.add(c);
+      if (due) work.push(this.pass(id).then(() => { this.#idle(h, nowMs); }).catch((e: unknown) => this.#failed(`workspace ${id}`, e)));
+      else if (this.#idle(h, nowMs)) idle.push(id);
+    }
+    this.#elsewhere.clear();
+    this.#expiryAt = Infinity;
+    for (const o of p.others) {
+      if (o.servedBy === null || o.servedUntil === null) continue;
+      const until = Date.parse(o.servedUntil);
+      this.#elsewhere.set(o.workspaceId, { by: o.servedBy, until, woken: o.work });
+      if (o.work && until > nowMs) this.#expiryAt = Math.min(this.#expiryAt, until);
+    }
+    if (idle.length) work.push(this.#giveUp(idle).catch((e: unknown) => this.#failed("giving idle workspaces up", e)));
+    const found = p.others.filter((o) => o.work);
+    if (found.length && await this.#o.accepting()) {
+      const waited = await this.#yield();
       for (const w of found) work.push(this.#take(w, nowMs + waited).catch((e: unknown) => this.#failed(`workspace ${w.workspaceId}`, e)));
     }
     await Promise.allSettled(work);
+  }
+
+  /** Whether held workspace `h` has had no open model call and nothing running for IDLE_RELEASE_MS. */
+  #idle(h: Hosted, nowMs: number): boolean {
+    if (h.calls.size || h.rows.running || h.left.size || h.passing) {
+      h.idleSince = null;
+      return false;
+    }
+    h.idleSince ??= nowMs;
+    return nowMs - h.idleSince >= IDLE_RELEASE_MS;
+  }
+
+  /** Gives up the leases of the idle workspaces `ids`. */
+  async #giveUp(ids: number[]): Promise<void> {
+    for (const id of ids) this.#held.delete(id);
+    const done = releaseServeLeases(this.db, ids, this.holder, FREE_CHANNEL);
+    const settled = done.catch(() => { /* it runs out */ });
+    for (const id of ids) this.#releasing.set(id, settled);
+    try {
+      await done;
+    } finally {
+      for (const id of ids) if (this.#releasing.get(id) === settled) this.#releasing.delete(id);
+    }
+    for (const id of ids) this.#o.log?.(`workspace host: gave workspace ${id} up (idle)`);
   }
 
   #failed(what: string, e: unknown): void {
@@ -111,14 +172,30 @@ export class WorkspaceHost {
   /** A tool call was queued in workspace `id`: serves it when held, else tries to take it. */
   async wake(id: number): Promise<void> {
     if (this.#held.has(id)) return await this.pass(id);
-    if ((this.#elsewhere.get(id) ?? 0) > Date.now() || !(await this.#o.accepting())) return;
+    if (this.#isElsewhere(id) || !(await this.#o.accepting())) return;
     await this.#yield();
-    if (this.#held.has(id) || (this.#elsewhere.get(id) ?? 0) > Date.now()) return;
+    if (this.#held.has(id)) return await this.pass(id);
+    if (this.#isElsewhere(id)) return;
     await this.#take({ workspaceId: id, servedBy: null, servedUntil: null }, Date.now());
   }
 
+  /** Another host gave workspace `id` up: takes it when a call's wake was left to that host, which may not have served it. */
+  async freed(id: number): Promise<void> {
+    const e = this.#elsewhere.get(id);
+    this.#elsewhere.delete(id);
+    if (e?.woken) await this.wake(id);
+  }
+
+  /** Whether another live holder has workspace `id`, which then serves its calls. Notes the wake that asks. */
+  #isElsewhere(id: number): boolean {
+    const e = this.#elsewhere.get(id);
+    if (!e || e.until <= Date.now() || holderGone(e.by)) return false;
+    e.woken = true;
+    return true;
+  }
+
   /** Serves held workspace `id`: passes never overlap; a pass asked for during one runs after it. */
-  async pass(id: number, nowMs?: number): Promise<void> {
+  async pass(id: number): Promise<void> {
     const h = this.#held.get(id);
     if (!h) return;
     if (h.passing) {
@@ -129,8 +206,7 @@ export class WorkspaceHost {
       try {
         do {
           h.again = false;
-          await this.#passOnce(id, h, nowMs ?? Date.now());
-          nowMs = undefined;
+          await this.#passOnce(id, h);
         } while (h.again && this.#held.get(id) === h);
       } finally {
         h.passing = null;
@@ -147,7 +223,7 @@ export class WorkspaceHost {
   async close(): Promise<void> {
     const idle = [...this.#held].filter(([, h]) => !h.rows.running && !h.left.size).map(([id]) => id);
     this.#held.clear();
-    await releaseServeLeases(this.db, idle, this.holder);
+    await releaseServeLeases(this.db, idle, this.holder, FREE_CHANNEL);
   }
 
   /** Waits the yieldMs option's time; returns the ms waited. */
@@ -169,10 +245,11 @@ export class WorkspaceHost {
 
   async #takeOnce(w: ServeLease, nowMs: number): Promise<void> {
     const id = w.workspaceId;
+    await this.#releasing.get(id);
     let from: string | undefined;
     if (w.servedBy !== null && w.servedBy !== this.holder && w.servedUntil !== null && w.servedUntil >= iso(nowMs)) {
       if (!holderGone(w.servedBy)) {
-        this.#elsewhere.set(id, Date.parse(w.servedUntil));
+        this.#elsewhere.set(id, { by: w.servedBy, until: Date.parse(w.servedUntil), woken: true });
         return;
       }
       from = w.servedBy;
@@ -181,7 +258,7 @@ export class WorkspaceHost {
     if (!taken) {
       const now = await loadServeLease(this.db, id);
       if (now?.servedBy && now.servedBy !== this.holder && holderGone(now.servedBy)) taken = await takeServeLease(this.db, id, this.holder, iso(nowMs), iso(nowMs + SERVE_TTL_MS), now.servedBy);
-      else if (now?.servedUntil) this.#elsewhere.set(id, Date.parse(now.servedUntil));
+      else if (now?.servedBy && now.servedUntil) this.#elsewhere.set(id, { by: now.servedBy, until: Date.parse(now.servedUntil), woken: true });
       if (!taken) return;
     }
     this.#elsewhere.delete(id);
@@ -197,11 +274,11 @@ export class WorkspaceHost {
       for (const r of running) if (!mayTakeOver(r.held_by, { self: this.holder, gone: lost })) h.left.set(r.id, r.held_by!);
       await h.rows.takeOver(running.filter((r) => !h.left.has(r.id)));
     } catch (e) {
-      await releaseServeLeases(this.db, [id], this.holder).catch(() => { /* it runs out */ });
+      await releaseServeLeases(this.db, [id], this.holder, FREE_CHANNEL).catch(() => { /* it runs out */ });
       throw e;
     }
     this.#held.set(id, h);
-    await this.pass(id, nowMs);
+    await this.pass(id);
   }
 
   #session(id: number): ToolSession {
@@ -209,7 +286,7 @@ export class WorkspaceHost {
     return hostSessionOf(this.db, id);
   }
 
-  async #passOnce(id: number, h: Hosted, nowMs: number): Promise<void> {
+  async #passOnce(id: number, h: Hosted): Promise<void> {
     // The model calls bound to the workspace now, and the end of each one served before: its queued calls are refused and a
     // failed one's shells killed, as a job does when its wait ends (WorkspaceRows.endCall).
     // With them, the workspace's own call (workspaces.remote_call_id): a call the workspace does not name as its own is a read-only
@@ -229,15 +306,6 @@ export class WorkspaceHost {
     const callOfRun = new Map([...calls].flatMap(([c, v]) => (v.runId === null ? [] : [[v.runId, c] as const])));
     await h.rows.serve(async (deadlineAt) => await claimHostedCalls(this.db, id, this.holder, deadlineAt), (run) => callOfRun.get(run),
       (call) => own === null || own === undefined || Number(own) !== call);
-    if (h.calls.size || h.rows.running || h.left.size) {
-      h.idleSince = null;
-      return;
-    }
-    h.idleSince ??= nowMs;
-    if (nowMs - h.idleSince < IDLE_RELEASE_MS) return;
-    this.#held.delete(id);
-    await releaseServeLeases(this.db, [id], this.holder);
-    this.#o.log?.(`workspace host: gave workspace ${id} up (idle)`);
   }
 
   /** Takes over the rows left to a live process (Hosted.left) once that process has exited; rows that settled meanwhile are dropped. */
@@ -255,19 +323,6 @@ export class WorkspaceHost {
       }
     }
     if (take.length) await h.rows.takeOver(take);
-  }
-
-  async #renew(nowMs: number): Promise<void> {
-    if (nowMs - this.#renewedAt < RENEW_MS || !this.#held.size) return;
-    const ids = [...this.#held.keys()];
-    const kept = await renewServeLeases(this.db, ids, this.holder, iso(nowMs + SERVE_TTL_MS));
-    this.#renewedAt = nowMs;
-    for (const id of ids) {
-      if (kept.has(id)) continue;
-      // Taken over (this process stalled past its lease) or the workspace ended: calls running here settle their rows; nothing new is claimed.
-      this.#held.delete(id);
-      this.#o.log?.(`workspace host: lost workspace ${id}'s serve lease`);
-    }
   }
 }
 
@@ -287,19 +342,32 @@ export function startWorkspaceHost(db: Db, signal: AbortSignal, o: HostOptions):
   const log = o.log ?? ((l: string) => console.error(l));
   outsideJob(() => {
     let wake: (() => void) | null = null;
+    // The listening changed: wakes may have been lost, so another pass is due, also after the one under way.
+    let again = false;
     const sub = db.listen(CALL_CHANNEL, (p) => {
-      if (p === null) wake?.();
+      if (p === null) {
+        again = true;
+        wake?.();
+      }
       else void host.wake(Number(p)).catch((e: unknown) => log(`workspace host: workspace ${p}: ${(e as Error).message}`));
+    });
+    const free = db.listen(FREE_CHANNEL, (p) => {
+      if (p !== null) void host.freed(Number(p)).catch((e: unknown) => log(`workspace host: workspace ${p}: ${(e as Error).message}`));
     });
     signal.addEventListener("abort", () => wake?.(), { once: true });
     void (async () => {
       while (!signal.aborted) {
+        again = false;
+        let ms = HOST_POLL_MS;
         try {
           await host.tick();
+          ms = host.nextPassMs(HOST_POLL_MS);
         } catch (e) {
           log(`workspace host: ${(e as Error).stack ?? e}`);
+          ms = HOST_RETRY_MS;
         }
-        const ms = sub?.listening() ? HOST_POLL_MS : allocation.pollMs;
+        if (!sub?.listening()) ms = Math.min(ms, allocation.pollMs);
+        if (again) continue;
         await new Promise<void>((resolve) => {
           const t = setTimeout(done, ms);
           function done(): void { clearTimeout(t); wake = null; resolve(); }
@@ -307,6 +375,7 @@ export function startWorkspaceHost(db: Db, signal: AbortSignal, o: HostOptions):
         });
       }
       sub?.off();
+      free?.off();
       await host.close().catch(() => { /* the database is closing: the leases run out */ });
     })();
   });
