@@ -56,11 +56,17 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
   await db.prepare("UPDATE item_state SET state = 'idle', goal = NULL, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = ?").run(n);
 }
 
+/**
+ * `green`: the cars' CI is green, else it runs. `during`: run while the pass works, once a rebuild builds its cars and once a landing
+ * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec.
+ */
+export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean };
+
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
@@ -69,6 +75,7 @@ function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querie
   const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null };
   const exec: TrainDeps["exec"] = async (cmd, args) => {
     if (cmd !== "gh") {
+      if (args.includes("push") && o.pushFails?.(args[args.length - 1]!)) return { code: 1, stdout: "", stderr: "the remote end hung up unexpectedly" };
       if (args.includes("push")) calls.writes.push(`push ${args[args.length - 1]}`);
       return ok("");
     }
@@ -100,6 +107,7 @@ function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querie
     spent: 0, remaining: 5000,
     async query(q: string) {
       if (q.includes("reviewThreads")) return { repository: { pullRequest: { author: null, comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      if (q.includes("latestOpinionatedReviews")) await o.during?.();
       if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
       const nums = [...q.matchAll(/pr(\d+): pullRequest\(number: \d+\)/g)].map((m) => Number(m[1]));
       return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
@@ -109,12 +117,12 @@ function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querie
 }
 
 /** One pass of the held lane in job JOB; what it told, by kind, and what it wrote to GitHub. */
-export async function onePass(db: Db, o: { green: boolean; log?: (l: string) => void }): Promise<{ told: Map<string, number>; calls: Calls }> {
+export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<string, number>; calls: Calls }> {
   const calls: Calls = { writes: [] };
   const told = new Map<string, number>();
   const tell = (kind: string, n = 1): void => { told.set(kind, (told.get(kind) ?? 0) + n); };
   const train: TrainDeps = {
-    ...outside(o.green, calls), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => MAIN,
+    ...outside(o.green, calls, o), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => MAIN,
     writer: { mint: async () => "installation-token" }, permission: async () => ({ kind: "ok", permission: "write" }),
     tell: async (events) => tell("outside-read", events.length),
   };
@@ -122,6 +130,7 @@ export async function onePass(db: Db, o: { green: boolean; log?: (l: string) => 
     who: { name: "bot", email: "bot@example.test" },
     // Each PR's resolution and car fix are looked up, as a build does.
     build: async (_git, i) => {
+      await o.during?.();
       for (const p of i.prs) { await i.resolution(p.number, p.head, i.base); await i.fix?.(p.number, p.head, i.base); }
       return { tip: tipOn(i.prs[0]!.number), merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [] };
     },

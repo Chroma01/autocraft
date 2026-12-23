@@ -782,7 +782,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     }
 
     // Only the tip of one of our own cars, as its row has it now: never the runs of another commit.
-    const closing = cancels.length ? await closeOwnGrant(repo) : null;
+    // With AutoCraft off for the repo not even those are cancelled.
+    const closing = cancels.length && !guard?.disabled ? await closeOwnGrant(repo) : null;
     const ends = closing ? cancels.filter((c) => { const row = stored.get(c.car.id); return row?.repo === repo && row.tip === c.car.tip; }) : [];
     const title = (car: Car): string => `Integration batch ${car.branch}`;
     const pushOf = (car: Car) => ({ repo, remote: fork!, branch: car.branch, sha: car.tip });

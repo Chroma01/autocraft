@@ -59,4 +59,8 @@ both("a landed car records a person's merge only for a member a person approved;
   await recordCarLanded(db, { repo: "app", car: car!.id, at: AT, mainSha: "t1", runId: "train:app", by: "train", members: [1, 2, 3].map((n) => ({ number: n, head: `h${n}` })) });
   const rows = await q.all(q.k.selectFrom("main.merges").select(["number", "path", "outcome"]).orderBy("number"));
   assert.deepEqual(rows.map((r) => [Number(r.number), r.path, r.outcome]), [[1, "maintainer", "merged"], [2, "rule", "merged"], [3, "rule", "merged"]]);
+  const audit = async () => (await q.all(q.k.selectFrom("main.audit").select("action"))).length;
+  const before = await audit();
+  assert.deepEqual(await recordCarLanded(db, { repo: "app", car: car!.id, at: AT, mainSha: "t1", runId: "train:app", by: "train", members: [{ number: 1, head: "h1" }] }), { was: "merged" });
+  assert.deepEqual([(await q.all(q.k.selectFrom("main.merges").select("number"))).length, await audit()], [3, before], "a landing recorded again adds nothing");
 });
