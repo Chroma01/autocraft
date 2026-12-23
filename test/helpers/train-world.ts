@@ -1,0 +1,115 @@
+// The merge train's own part of one pass over repo "app" (src/merge/adapter.ts runQueue, the train and the real car CI, over a fake
+// GitHub and git): a pass that rebuilds a car after one of its PRs left, and a pass that lands a car. Its events are counted and go
+// nowhere, so what is measured is what the train itself reads and writes. For test/budgets/merge-train.test.ts.
+import assert from "node:assert/strict";
+import { setCallContext } from "../../src/agents/call.ts";
+import { savePermissions } from "../../src/data/access/index.ts";
+import { claimMergeLanes, MERGE_LANE_LEASE_MS, wakeMergeLane } from "../../src/data/merge/lanes.ts";
+import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
+import type { Db } from "../../src/db/index.ts";
+import type { ExecResult } from "../../src/github/exec.ts";
+import { runQueue } from "../../src/merge/adapter.ts";
+import type { RebuildOptions } from "../../src/merge/train/outside.ts";
+import type { TrainDeps } from "../../src/merge/train/types.ts";
+import type { Querier } from "../../src/mirror.ts";
+import { JobScope } from "../../src/runner/job-scope.ts";
+import { slugOf } from "../../src/owners.ts";
+import { queuedSetup } from "./queue-world.ts";
+import { T0, tmpdir, type World } from "../world-db.ts";
+
+export const MAIN = "e".repeat(40);
+/** The tip of the car the world starts with, and that of the car a rebuild builds. */
+export const TIP = "c".repeat(40);
+export const REBUILT_TIP = "d".repeat(40);
+const JOB = 4000;
+/** The clock of the pass: a while after the PRs were approved and their car started. */
+export const PASS_AT = new Date(Date.parse(T0) + 30 * 60_000);
+const headOf = (n: number): string => `${n}`.padEnd(40, "a");
+
+/** PRs 1..n queued, all in one car whose CI runs on its open integration PR; the merge lane is held by the running job JOB. */
+export async function carWorld(n: number): Promise<World> {
+  const w = await queuedSetup(n);
+  const at = new Date(T0).toISOString();
+  const [car] = await openBurst(w.db, [{ repo: "app", base: MAIN, tip: TIP, below: null, root: MAIN, state: "open", members: Array.from({ length: n }, (_, i) => ({ number: i + 1, head: headOf(i + 1), resolved: false })) }], at, "test");
+  await updateCars(w.db, "app", [{ id: car!.id, at, set: { pr: { number: 9000, url: "https://github.com/o/app/pull/9000" }, fork: "box/app", prAt: at } }]);
+  await saveMainMark(w.db, "app", { sha: MAIN, by: "train", at });
+  await savePermissions(w.db, [{ login: "maint", repo: "app", permission: "write", checkedAt: PASS_AT.toISOString() }] as never);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'box') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+  await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, state, requested_at, started_at) VALUES (?, 'merge', '{}', 'pipeline', 'running', ?, ?)").run(JOB, T0, T0);
+  await wakeMergeLane(w.db, "app", at);
+  const lanes = await claimMergeLanes(w.db, { holder: { job: JOB, epoch: null }, at: PASS_AT.toISOString(), leaseUntil: new Date(PASS_AT.getTime() + MERGE_LANE_LEASE_MS).toISOString(), limit: 1 });
+  assert.equal(lanes.length, 1, "the job holds the repo's lane");
+  return w;
+}
+
+/** PR `n` leaves the merge queue. */
+export async function leaveQueue(db: World["db"], n: number): Promise<void> {
+  await db.prepare("UPDATE item_state SET state = 'idle', goal = NULL, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = ?").run(n);
+}
+
+/** What the fake GitHub was asked to change, in order. */
+export type Calls = { writes: string[] };
+
+/** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
+function outside(green: boolean, calls: Calls): Pick<TrainDeps, "exec" | "querier"> {
+  const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
+  const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
+  /** The branch whose PR was looked for last: PR 9000 is on it. */
+  let branch = "";
+  const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null };
+  const exec: TrainDeps["exec"] = async (cmd, args) => {
+    if (cmd !== "gh") {
+      if (args.includes("push")) calls.writes.push(`push ${args[args.length - 1]}`);
+      return ok("");
+    }
+    const path = args[1] ?? "";
+    if (args[0] === "pr") {
+      if (args[1] === "list") branch = args[args.indexOf("--head") + 1]!;
+      if (args[1] === "list") return ok("https://github.com/o/app/pull/9000\n");
+      calls.writes.push(`pr ${args[1]}`);
+      return ok("https://github.com/o/app/pull/9000\n");
+    }
+    if (path === "user") return ok({ login: "box", id: 7, node_id: "U_box" });
+    if (/actions\/runs\?head_sha=/.test(path)) {
+      const sha = /head_sha=(\w+)/.exec(path)![1];
+      return ok({ workflow_runs: [{ id: 5, name: "CI", workflow_id: 1, event: "pull_request", ...run, head_sha: sha, created_at: T0, run_started_at: T0, updated_at: T0 }] });
+    }
+    if (/commits\/\w+\/check-runs/.test(path)) return ok({ check_runs: [{ name: "test", ...run, started_at: T0, completed_at: green ? T0 : null, details_url: "https://github.com/o/app/actions/runs/5/job/1" }] });
+    if (/commits\/\w+\/status/.test(path)) return ok({ statuses: [] });
+    if (/actions\/runs\/\d+\/jobs/.test(path)) return ok({ jobs: [] });
+    if (path.includes("/rules/branches/")) return ok([]);
+    if (/\/pulls\/9000$/.test(path)) return ok({ state: "open", user: { login: "box" }, head: { ref: branch, repo: { full_name: "box/app" } } });
+    if (/\/check-runs/.test(args.join(" "))) { calls.writes.push("check-run"); return ok({ id: 77 }); }
+    if (args.includes("--jq") && args.includes(".parent.full_name")) return ok(slugOf("app"));
+    return missing;
+  };
+  const querier: Querier = {
+    spent: 0, remaining: 5000,
+    async query(q: string) {
+      if (q.includes("reviewThreads")) return { repository: { pullRequest: { author: null, comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
+      const nums = [...q.matchAll(/pr(\d+): pullRequest\(number: \d+\)/g)].map((m) => Number(m[1]));
+      return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
+    },
+  } as unknown as Querier;
+  return { exec, querier };
+}
+
+/** One pass of the held lane in job JOB; what it told, by kind, and what it wrote to GitHub. */
+export async function onePass(db: Db, o: { green: boolean; log?: (l: string) => void }): Promise<{ told: Map<string, number>; calls: Calls }> {
+  const calls: Calls = { writes: [] };
+  const train: TrainDeps = {
+    ...outside(o.green, calls), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => MAIN,
+    writer: { mint: async () => "installation-token" }, permission: async () => ({ kind: "ok", permission: "write" }),
+  };
+  const rebuild: RebuildOptions = {
+    who: { name: "bot", email: "bot@example.test" },
+    build: async (_git, i) => ({ tip: REBUILT_TIP, merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [] }),
+  };
+  const told = new Map<string, number>();
+  await new JobScope(JOB, () => {}).run(async () => {
+    setCallContext({ jobId: JOB, step: "merge", stage: 6, cancelled: async () => false });
+    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild }, apply: async (e) => { told.set(e.kind, (told.get(e.kind) ?? 0) + 1); } });
+  });
+  return { told, calls };
+}
