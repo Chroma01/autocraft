@@ -13,7 +13,7 @@ import { cfAccessConfig, deleteServiceToken, listServiceTokens, mintServiceToken
 import type { Db } from "../../db/index.ts";
 import * as access from "../../data/access/index.ts";
 import * as runners from "../../data/runners/index.ts";
-import { refreshLevels } from "../../remote/permission.ts";
+import { refreshLeaseLevels } from "../../remote/permission.ts";
 import * as jobs from "../../data/jobs/index.ts";
 
 const DAY = 86_400_000;
@@ -206,7 +206,7 @@ async function callerOfHash(db: Db, hash: string, prefix: TokenKind | null): Pro
     const restricted = await access.loadRestrictedCaller(db, hash, by);
     if (restricted) return { kind: "restricted", tokenId: restricted.id, login: restricted.login, discordUser: restricted.discordUser, expiresAt: restricted.expiresAt };
   }
-  const row = await access.loadCaller(db, hash, by, (login) => refreshLevels(db, login));
+  const row = await access.loadCaller(db, hash, by, (login) => refreshLeaseLevels(db, login));
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;

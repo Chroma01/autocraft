@@ -178,8 +178,8 @@ export async function refreshLevels(db: Db, login: string, permission: Permissio
 }
 
 /**
- * refreshLevels for a lease under way, whose heartbeats and tool calls all ask while GitHub cannot confirm its user: one read per
- * login every APP_PERMISSION_TTL, shared by everything that asks meanwhile. A failed read is logged: the stored levels decide.
+ * refreshLevels for a lease under way or a credential, whose heartbeats, tool calls and requests all ask while GitHub cannot
+ * confirm the user: one read per login every APP_PERMISSION_TTL, shared by everything that asks meanwhile. A failed read is logged: the stored levels decide.
  */
 export function refreshLeaseLevels(db: Db, login: string): Promise<void> {
   const key = login.toLowerCase();
