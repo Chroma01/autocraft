@@ -139,6 +139,8 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         if (why !== null) {
           log(`merge ${repo}: ${why}; its queue waits`);
           stopped = true;
+          // A pause of the Merge train with an end is passed again then.
+          if (off?.expiresAt && tracked.get(repo)?.enabled !== false) wakeAt = off.expiresAt;
         } else {
           rows = queued;
           const queue = await rankedQueue(db, repo, rows);
@@ -157,7 +159,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           if (!held) await release(db, queueLease(repo), job.id);
         }
       }
-      if (stopped) return { events, batches, off: true };
+      if (stopped) return { events, batches, off: true, ...(wakeAt ? { wakeAt } : {}) };
       if (held) return { events, batches, ...(left ? { left: true as const } : {}), queued: rows.map(markOf), ...(wakeAt ? { wakeAt } : {}), ...(idle ? { idle: true as const } : {}) };
       if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
       if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }

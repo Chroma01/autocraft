@@ -7,7 +7,7 @@ import { Transient, type Querier } from "../mirror.ts";
 import { isRateLimited } from "./unsent.ts";
 import { overallsFrom, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
-import { loadPrHeadFailures, loadRunApprovals, recordRuns } from "../data/merge/index.ts";
+import { loadPrHeadFailuresMany, loadRunApprovals, loadRunsBefore, recordRuns } from "../data/merge/index.ts";
 import { learnFlakes, passedChecks, passedSince, testsOf } from "../merge/flakes.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
@@ -240,14 +240,15 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   const recheckDenied = await githubIdentity(db) === "box";
   let before = new Map<string, Reading>();
   await db.write(async () => {
-    before = await readingsOf(db, keys);
+    const [was, runs] = await db.together(() => Promise.all([readingsOf(db, keys), loadRunsBefore(db, rows)]));
+    before = was;
     await saveCheckRows(db, rows.map((r) => ({
       repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
       mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
       ci_started_at: ciStartedAt(r, before.get(`${r.repo}#${r.number}`), at),
     })), at);
     // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
-    await recordRuns(db, rows, at, { recheckDenied });
+    await recordRuns(db, rows, at, { recheckDenied, before: runs });
     const after = await readingsOf(db, keys);
     // A rerun marked after the read before this one (markChecksRerun) is settled by this read, even when the reading repeats.
     const reran = (k: string): boolean => { const b = before.get(k); return !!b?.rerunAt && !!b.fetchedAt && b.rerunAt >= b.fetchedAt; };
@@ -263,16 +264,22 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
  * (src/merge/flakes.ts). Only checks that turn passed in this reading count, so a repeated reading learns nothing.
  */
 async function learnFlakesAfterRerun(db: Db, rows: PrChecks[], before: ReadonlyMap<string, Reading>, at: string): Promise<void> {
+  const reran: { repo: string; head: string; rerunAt: string; turned: Set<string> }[] = [];
   for (const r of rows) {
     const b = before.get(`${r.repo}#${r.number}`);
     if (!b?.rerunAt || b.head !== r.head_oid) continue;
     const was = passedChecks(b.checks);
     const turned = new Set([...passedChecks(r.checks)].filter((n) => !was.has(n)));
-    if (!turned.size) continue;
-    const read = await loadPrHeadFailures(db, r.repo, r.head_oid);
-    if (read?.state !== "read" || read.readAt > b.rerunAt) continue;
-    await learnFlakes(db, r.repo, r.head_oid, passedSince(testsOf(read.keys, [...turned]), turned), new Date(at));
+    if (turned.size) reran.push({ repo: r.repo, head: r.head_oid, rerunAt: b.rerunAt, turned });
   }
+  if (!reran.length) return;
+  const repos = [...new Set(reran.map((x) => x.repo))];
+  const failures = new Map(await db.together(() => Promise.all(repos.map(async (repo) => [repo, await loadPrHeadFailuresMany(db, repo, reran.filter((x) => x.repo === repo).map((x) => x.head))] as const))));
+  await learnFlakes(db, reran.flatMap(({ repo, head, rerunAt, turned }) => {
+    const read = failures.get(repo)?.get(head);
+    if (read?.state !== "read" || read.readAt > rerunAt) return [];
+    return [{ repo, head, seen: passedSince(testsOf(read.keys, [...turned]), turned) }];
+  }), new Date(at));
 }
 
 /**

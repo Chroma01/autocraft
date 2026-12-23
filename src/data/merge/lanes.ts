@@ -187,15 +187,15 @@ export class MergeLaneLost extends Error {
  * Ends `holder`'s pass of `repo`'s lane: free again; due when a wake came during the pass (at the wake's time), at `again` when
  * the pass left work (its time was up), at `pollAt` when it failed; else at `at` when a row joined the queue after the pass read
  * it (`queued`: the rows it read, as src/merge/adapter.ts queueMark writes them), at `pollAt` when the repo still has a merge
- * queue or a car in flight, asleep otherwise. `repasses`: the claim's count, stored one higher when a row queued meanwhile
- * made the lane due at `at`, and cleared otherwise. `quiet`: the
+ * queue or a car in flight, asleep otherwise. `repasses`: the claim's count, stored one higher when the
+ * lane is due again at once, and cleared otherwise. `quiet`: the
  * repo's new QuietMark, null to drop it, absent to leave it. Returns when the lane is due (null: asleep, or not `holder`'s). One round trip.
  */
 export async function finishMergeLane(db: Db, o: { repo: string; holder: LaneHolder; at: string; passMs: number; again: string | null; failed: boolean; pollAt: string; queued?: readonly string[]; repasses?: number; quiet?: QuietMark | null }): Promise<string | null> {
   const q = queryDb(db);
   const before = o.repasses ?? 0;
-  // Only a row queued meanwhile makes the lane due at exactly `at`; the lane is free by now, so the count follows what it reads.
-  const repassed = (k: typeof q.k) => k.selectFrom("merge_lanes").where("repo", "=", o.repo).where("due_at", "=", o.at).where("passed_at", "=", o.at);
+  // Due again already: a row queued meanwhile (at `at`), or its wake that a schedule tick took during the pass (before it).
+  const repassed = (k: typeof q.k) => k.selectFrom("merge_lanes").where("repo", "=", o.repo).where("due_at", "<=", o.at).where("passed_at", "=", o.at);
   const [r] = await retryRows(db, () => q.batch([q.k.updateTable("merge_lanes").set((eb) => {
     // A wake during the pass made the lane due (claimMergeLanes left it asleep).
     const woken = eb.case().when("due_at", "is not", null).then(eb.ref("due_at"));

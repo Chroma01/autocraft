@@ -14,6 +14,8 @@ import { asJob, expectBudget } from "./budget.ts";
 
 /** Round trips a job may need, whatever it reads. */
 const JOB_TRIPS = 20;
+/** Statements each further PR adds: its step's writes (row, history line, task, effect), which go in one message. */
+const PER_PR = 4;
 const REPOS = ["app", "app2", "app3", "app4"];
 const headOf = (n: number): string => `${n}`.padEnd(40, "a");
 
@@ -58,12 +60,12 @@ test("a CI read job stays within a job's round trips, whatever the number of PRs
       assert.equal(r.did, k, "every PR is read");
       assert.deepEqual(await w.rows("SELECT id FROM item_event_inbox"), [], "every reading was applied");
     } };
-  }, { perUnit: 1, tripsPerUnit: 0 });
+  }, { perUnit: PER_PR, tripsPerUnit: 0 });
   assert.ok(many.roundTrips <= JOB_TRIPS, `${many.roundTrips} round trips`);
 });
 
-test("a CI read that asks GitHub for the unknown mergeable states of many PRs asks for all before it writes", async () => {
-  await expectBudget("ci read, unknown mergeable states", async (k) => {
+test("a CI read that asks GitHub for the mergeable states of many PRs stores the answers with its readings", async () => {
+  const { many } = await expectBudget("ci read, unknown mergeable states", async (k) => {
     const w = await waiting(k);
     for (let i = 1; i <= k; i++) await w.db.prepare("INSERT INTO lane_state (kind, step, repo, value, at) VALUES ('mark', ?, ?, ?, ?)")
       .run(`mergeable-unknown:${i}`, REPOS[i % REPOS.length]!, JSON.stringify({ head: headOf(i), since: new Date().toISOString(), reads: READS_BEFORE_REQUEST - 1, requested: false, stuck: false }), T0);
@@ -72,7 +74,8 @@ test("a CI read that asks GitHub for the unknown mergeable states of many PRs as
       const gh = github(() => state);
       await asJob(on, () => readCi(on, () => gh, new Date().toISOString(), () => {}, async () => { asked++; state = "MERGEABLE"; return state; }));
       assert.equal(asked, k, "each PR is requested once");
-      assert.deepEqual(await w.rows("SELECT step FROM lane_state WHERE step LIKE 'mergeable-unknown:%'"), [], "each answer was read back");
+      assert.deepEqual(await w.rows("SELECT step FROM lane_state WHERE step LIKE 'mergeable-unknown:%'"), [], "an answered PR's count is dropped");
     } };
-  }, { perUnit: 2, tripsPerUnit: 0 });
+  }, { perUnit: PER_PR, tripsPerUnit: 0 });
+  assert.ok(many.roundTrips <= JOB_TRIPS, `${many.roundTrips} round trips`);
 });

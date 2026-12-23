@@ -7,6 +7,7 @@
 import { createHash } from "node:crypto";
 import type { Db } from "../../db/index.ts";
 import { loadQuietState } from "../../data/merge/index.ts";
+import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import { perAlias, type Field } from "../../github/aliased.ts";
 import { branchOf } from "../../github/fork.ts";
 import type { Querier } from "../../mirror.ts";
@@ -42,12 +43,13 @@ const SHA = /^[0-9a-f]{40}$/;
 
 /** What a pass of `repo` acts on, as a hash of the text; null when the pass is to run in full. One round trip and one GitHub query. */
 export async function quietText(db: Db, repo: string, querier: Querier): Promise<string | null> {
-  const [s, branch] = await db.together(() => Promise.all([loadQuietState(db, repo), branchOf(db, repo)]));
+  // A queued PR can wait for the conflict resolution of one that is out of the queue.
+  const [s, branch, resolutions] = await db.together(() => Promise.all([loadQuietState(db, repo), branchOf(db, repo), liveOwnSideResolutions(db, repo)]));
   if (!s.quiet || s.tips.some((t) => !SHA.test(t))) return null;
   const [a] = await perAlias(querier, [fieldOf(repo, branch, s.tips)]);
   if (!a || "error" in a || !a.node) return null;
   const main = (a.node.main as { target?: { oid?: string } } | null)?.target?.oid;
   const cars = s.tips.map((_, i) => countsOf(a.node![`c${i}`] as Tip));
   if (!main || cars.some((c) => c === null)) return null;
-  return createHash("sha256").update([codeVersion(), s.text, main, ...cars].join("\n")).digest("hex");
+  return createHash("sha256").update([codeVersion(), s.text, JSON.stringify(resolutions), main, ...cars].join("\n")).digest("hex");
 }

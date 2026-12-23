@@ -69,4 +69,7 @@ test("task admission: task calls leave other jobs their room under inflight, sta
   assert.equal(admit(a, a.activeCap, { ...task, resumed: true }), "wait");
   assert.equal(admit(a, a.activeCap, { task: false, resumed: false, serving: false }), "start");
   assert.equal(admit(a, a.processes, { task: false, resumed: false, serving: false }), "full");
+  const merge = { task: false, resumed: false, serving: false, merge: true };
+  assert.equal(admit(a, a.activeCap, merge), "start", "merge jobs go past the task jobs' share");
+  assert.equal(admit(a, a.processes - 1, merge), "wait", "but leave processes to the other steps");
 });

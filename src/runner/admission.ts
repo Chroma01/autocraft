@@ -18,7 +18,7 @@ import type { LiveJob, QueuedJob } from "../data/jobs/index.ts";
 import type { QueuedCall } from "../data/runners/index.ts";
 import { jobRoom, type JobRoom, type RoomState } from "../remote/room.ts";
 import { scaled } from "../remote/time-scale.ts";
-import { JOBS_OTHER } from "./capacity.ts";
+import { JOBS_NOT_MERGE, JOBS_OTHER } from "./capacity.ts";
 
 export type AdmissionMode = "jobs" | "inflight";
 
@@ -71,11 +71,12 @@ export function admission(mode: AdmissionMode, limit: number, capacity: number, 
 /**
  * One queued job's verdict, `running` being the runner's job processes now: `full` ends the pass (no process left), `wait` leaves
  * this job queued, `start` lets it start. `serving`: a resumed task job that serves its leased call's workspace tools, which starts
- * past every cap. `resumed`: a task job queued again after a park or a restart, already in flight.
+ * past every cap. `merge`: a merge job, one per repo, which leaves JOBS_NOT_MERGE processes to the other steps. `resumed`: a task job queued again after a park or a restart, already in flight.
  */
-export function admit(a: Admission, running: number, job: { task: boolean; resumed: boolean; serving: boolean }): "start" | "full" | "wait" {
+export function admit(a: Admission, running: number, job: { task: boolean; resumed: boolean; serving: boolean; merge?: boolean }): "start" | "full" | "wait" {
   if (job.serving) return "start";
   if (running >= a.processes) return "full";
+  if (job.merge && running >= Math.max(1, a.processes - JOBS_NOT_MERGE)) return "wait";
   if (!job.task) return "start";
   if (running >= a.activeCap) return "wait";
   if (a.limit !== null && !job.resumed && (a.inFlight >= a.limit || a.all >= a.limit * CEILING_FACTOR)) return "wait";

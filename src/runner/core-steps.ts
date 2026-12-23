@@ -55,7 +55,7 @@ import { queueSyncRequests } from "../data/mirror/index.ts";
 import { readCi } from "../item/ci-poll.ts";
 import { FULL_PASS_MS } from "../merge/train/quiet.ts";
 import { withSharedReads } from "../item/pass-reads.ts";
-import { clearPassFaults, loadPassFaults, PASS_STEPS, recordPassFaults } from "./core-pass-faults.ts";
+import { clearPassFaults, PASS_STEPS, recordPassFaults, settlePassFaults } from "./core-pass-faults.ts";
 import { itemDomain, WORKSPACE_SLOTS } from "../db/domains.ts";
 
 /** Who the core's jobs are requested by: not the autopilot, so they run while the pipeline switch is off. */
@@ -896,7 +896,8 @@ export const NO_LANE_DUE = "no merge lane is due";
  * on health until one succeeds in that repo (src/runner/core-pass-faults.ts), and the lane waits for the poll.
  * Once `o.timeUp` is true the pass starts no further round and, once it has built its car, tells no further place after its first
  * (src/merge/train/pass.ts): a pass cut short leaves its lane due at once, and keeps its repo's stored fault until one reaches
- * the end. A job stopped during its pass queues nothing: it resumes, and takes its lane back.
+ * the end. A job stopped during its pass queues nothing: its lane is due and free, for the schedule's next job. One whose process
+ * ended resumes, and takes its lane back.
  */
 export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -1005,7 +1006,8 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
       // The poll, or the end of the train's wait when that comes first: never at once, so a wait read on another clock (the
       // simulator's) cannot make the lane due again and again.
       const wake = wakeAt === undefined ? NaN : Date.parse(wakeAt);
-      const pollAt = new Date(off ? end + OFF_POLL_MS : wake < end + QUEUE_POLL_MS ? Math.max(wake, end + 1000) : end + QUEUE_POLL_MS).toISOString();
+      const poll = end + (off ? OFF_POLL_MS : QUEUE_POLL_MS);
+      const pollAt = new Date(wake < poll ? Math.max(wake, end + 1000) : poll).toISOString();
       // A queue that changes during every pass leaves the repo's next pass to the poll once MERGE_REPASSES_MAX passed in a row.
       const again = lane.repasses + 1 >= MERGE_REPASSES_MAX ? undefined : queued;
       if (queued && !again) log(`merge pass: ${repo}: passed ${lane.repasses + 1} times in a row; what was queued meanwhile waits for the poll`);
@@ -1058,10 +1060,8 @@ export async function ciReadStep(db: Db, now: string, deps?: Partial<CoreDeps>, 
  * nothing left to read. A repo it did not finish (its time was up) keeps its fault.
  */
 async function noteCiRead(db: Db, read: readonly { repo: string; error?: string; left?: unknown }[], at: string): Promise<void> {
-  const kept = new Set(read.filter((r) => r.error !== undefined || r.left).map((r) => r.repo));
-  const known = await loadPassFaults(db);
-  await recordPassFaults(db, read.flatMap((r) => (r.error !== undefined ? [{ pass: "ci" as const, repo: r.repo, at, error: r.error }] : [])));
-  await clearPassFaults(db, known.filter((f) => f.pass === "ci" && !kept.has(f.repo)));
+  await settlePassFaults(db, "ci", read.flatMap((r) => (r.error !== undefined ? [{ repo: r.repo, at, error: r.error }] : [])),
+    read.filter((r) => r.error !== undefined || r.left).map((r) => r.repo));
 }
 
 /** How soon a lane whose repo still has a merge queue or a car in flight is due again: CI and the default branch move outside AutoCraft. */
