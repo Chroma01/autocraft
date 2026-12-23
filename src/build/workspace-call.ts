@@ -17,7 +17,7 @@ import { AGENTS_PATH } from "../sandbox/command.ts";
 import { BuildError } from "./envs.ts";
 import type { WorkspaceToolName } from "./workspace-tool-specs.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
-import { diffStat, LIVE_STATES } from "./workspaces.ts";
+import { diffStat, LIVE_STATES, unpackCheckpoint } from "./workspaces.ts";
 
 /** Servers a workspace session may have beside `workspace`. A function: these modules import each other, so a constant could be read before its module ran. */
 const extraServer = (name: string): boolean => name === ITEM_SERVER || name === REFERENCE_SERVER || name === CONSUMERS_SERVER;
@@ -211,6 +211,8 @@ export async function resumePrompt(db: Db, callId: number, base: string, review 
     : r === "patch" ? "The workspace was put back to its base commit plus AutoCraft's stored patch: changes the earlier session made after that patch were lost, and the commands it started were stopped."
     : r.startsWith("checkpoint ") ? `The workspace was rebuilt from the base commit and a checkpoint of its changes taken at ${hhmm(r.slice(11))}: changes made after that were lost, and the commands it started were stopped.`
     : "The workspace was rebuilt from the base commit with no checkpoint: the earlier session's changes were lost.";
-  const stat = w.checkpoint?.length && w.checkpoint_at ? `Its changes against the base commit as of ${hhmm(w.checkpoint_at)} (the last checkpoint):\n${diffStat(w.checkpoint)}\n` : "";
+  // The list of changes is a help: a checkpoint that cannot be read leaves it out.
+  const diff = w.checkpoint && await unpackCheckpoint(w.checkpoint).catch(() => null);
+  const stat = diff?.length && w.checkpoint_at ? `Its changes against the base commit as of ${hhmm(w.checkpoint_at)} (the last checkpoint):\n${diffStat(diff)}\n` : "";
   return `${base}\n\n---\nNote from AutoCraft: an earlier session on this task was cut off before it finished. ${kept}\n${stat}${review ? "Read again what you need of the change and the code around it before you continue; your tools only read." : "Check the current state with \`git status\` and \`git diff --stat\` in /work/src before you continue."}\n`;
 }
