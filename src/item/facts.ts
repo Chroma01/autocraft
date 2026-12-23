@@ -20,14 +20,14 @@ import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
 import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
-import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate } from "../data/mirror/index.ts";
+import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate, type GateRead } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, readConfig, repoGates, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, loadMainCiViews, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import type { EjectSource } from "../merge/train/types.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
@@ -87,6 +87,12 @@ import type { StoredCheck } from "../github/pr-checks.ts";
 // ---- seams ------------------------------------------------------------------------------------------------------------------
 
 /**
+ * A read a facts load leaves for after the step (FactsDeps.readLater). A caller that makes many at once stores together what they hand
+ * to `save`, and says by `mayStore` whether a read that stores its result itself may still go; without them, all are made and stored.
+ */
+export type LateRead = (o?: { save?: (reading: GateRead) => void; mayStore?: () => boolean }) => Promise<unknown>;
+
+/**
  * What the loader reads outside the database: git, GitHub and the layers' health checks. Absent ones are the real ones; the
  * simulator and tests pass fakes.
  */
@@ -110,8 +116,8 @@ export type FactsDeps = {
   sensitive: SensitiveRead;
   /** Whether a PR head in a repo with no CI has the build AutoCraft runs, from GitHub (outside any transaction). */
   knownBuild: KnownBuildRead;
-  /** A live read of a PR's writer reviews, stored for the planner (src/merge/changes-requested.ts readReviewIds); handed to `readLater`. */
-  reviewIds: (db: Db, repo: string, number: number) => Promise<void>;
+  /** A live read of a PR's writer reviews, stored for the planner (src/merge/changes-requested.ts readReviewIds); handed to `readLater`. `save` takes the reading in place of storing it. */
+  reviewIds: (db: Db, repo: string, number: number, save?: (reading: GateRead) => void) => Promise<void>;
   /** A live read of a login's write access to a repo, stored for the planner (src/remote/permission.ts freshWrite); handed to `readLater`. */
   approverAccess: (db: Db, login: string, repo: string) => Promise<unknown>;
   /** The PR head logs the reducer read before this step's transaction (`prefetchReads`), by `headReadKey`. */
@@ -127,7 +133,7 @@ export type FactsDeps = {
    * commits) it does not hold already. It answers as for a read not yet made and hands the read here, by key, to run after
    * the commit; the item is then reduced again. Unset, the loader reads in place.
    */
-  readLater?: (key: string, read: () => Promise<unknown>) => void;
+  readLater?: (key: string, read: LateRead) => void;
   /**
    * Reads the per-item rows in one statement per 500 items (src/data/item/facts-query.ts) in place of a statement per loader.
    * Off unless AUTOCRAFT_FACTS_ONE_QUERY is 1.
@@ -266,8 +272,8 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
 
 /**
  * Whether a step on these facts would read a rule-approved head's sensitive content from GitHub first (prefetchSensitive): the
- * head is unread, or its failed read is due again. Pure; the sweep sends such an item to the full step, which makes that read for
- * an open PR (prefetchSensitive reads nothing for one that is not open, so such an item takes the full step and gets no read).
+ * head is unread, or its failed read is due again. Pure; a round makes that read for its items before it plans their steps
+ * (prefetchSensitive reads nothing for a PR that is not open).
  */
 export function sensitiveDue(facts: Facts, now: string): boolean {
   if (facts.kind !== "pr" || facts.sensitive === undefined) return false;
@@ -1184,6 +1190,8 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
 type RepoReads = {
   heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState>; round: RoundRows | null;
   view: (repo: string) => Promise<MainView>;
+  /** Reads the views of `repos` not read yet together, before `view` asks for them one by one. */
+  primeViews: (repos: readonly string[]) => Promise<void>;
   /** A repo's known flakes (loadFlakes), read once per load: the first read's `since` serves its other items. */
   flakes: typeof loadFlakes;
 };
@@ -1208,6 +1216,11 @@ function loadCache(db: Db): RepoReads {
     red: (repo) => red.get(repo) ?? red.set(repo, redMainState(db, repo)).get(repo)!,
     round: null,
     view: (repo) => once(views, repo, () => MainView.load(db, repo)),
+    primeViews: async (repos) => {
+      const missing = [...new Set(repos)].filter((r) => !views.has(r));
+      if (missing.length < 2) return;
+      for (const [repo, v] of await loadMainCiViews(db, missing)) if (!views.has(repo)) views.set(repo, Promise.resolve(MainView.of(v)));
+    },
   };
   return reads;
 }
@@ -1802,8 +1815,8 @@ async function shadowLoad(db: Db, items: ItemKey[], now: string, deps: FactsDeps
     // as from one load. The check compares the two loads' keys; it cannot compare the reads themselves, which are closures.
     const sink = deps.readLater;
     const load = async (oneQuery: boolean, ahead?: AheadView) => {
-      const reads = new Map<string, () => Promise<unknown>>();
-      const d = { ...deps, oneQuery, ...(sink ? { readLater: (k: string, read: () => Promise<unknown>) => { if (!reads.has(k)) reads.set(k, read); } } : {}) };
+      const reads = new Map<string, LateRead>();
+      const d = { ...deps, oneQuery, ...(sink ? { readLater: (k: string, read: LateRead) => { if (!reads.has(k)) reads.set(k, read); } } : {}) };
       const got = await gather(db, items, now, d, ahead);
       const loaded: FactsLoad = { gathered: got?.g ?? null, facts: got?.facts ?? new Map(), later: [...reads.keys()].sort() };
       return { loaded, reads };
@@ -1913,9 +1926,9 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
       const unread = as === null ? null : approverUnreadOf(g.gates.get(keyOf(k)), row, g.perms.get(permKey(as, k.repo)));
       const access = unread && Date.now() - (approverReads.get(keyOf(k)) ?? -Infinity) >= APPROVER_READ_WINDOW_MS ? unread.login : null;
       if (ids || access !== null) {
-        deps.readLater(`review-ids:${keyOf(k)}`, async () => {
-          if (ids) { reviewIdsRead(keyOf(k)); await deps.reviewIds(db, k.repo, k.number); }
-          if (access !== null) { keepRead(approverReads, keyOf(k)); await deps.approverAccess(db, access, k.repo); }
+        deps.readLater(`review-ids:${keyOf(k)}`, async (o) => {
+          if (ids) { reviewIdsRead(keyOf(k)); await deps.reviewIds(db, k.repo, k.number, o?.save); }
+          if (access !== null && (o?.mayStore?.() ?? true)) { keepRead(approverReads, keyOf(k)); await deps.approverAccess(db, access, k.repo); }
         });
       }
     }
@@ -2339,6 +2352,11 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
     // did: an outside call inside a wave is a fault, and a failed read stops the ones not started.
     const live = (n: Need): boolean => !deferred && (n.kind === "workflows" || n.kind === "from-default" || n.kind === "no-new" || n.kind === "known-build");
     const rest = needs.filter((n) => n.kind !== "ci-run" && n.kind !== "task" && !live(n));
+    // The repos whose default branch a comparison reads (src/mainci/no-new.ts), and the toolchains a known build is looked up by, are
+    // read for all of them at once: the comparisons themselves go one after another.
+    await repoReads.primeViews(needs.flatMap((n) => ((n.kind === "no-new" && n.failing.length > 0 && !(n.redMain && !n.redMain.length)) || n.kind === "from-default" ? [n.item.repo] : [])));
+    const builds = [...new Set(needs.flatMap((n) => (n.kind === "known-build" ? [n.repo] : [])))];
+    if (builds.length > 1) await db.together(() => Promise.all(builds.map((r) => manifestOf(r).catch(() => manifests.delete(r)))));
     await db.together(() => Promise.all([
       runs.length ? loadCiRunsAt(db, runs.map((r) => r.at)).then((m) => { for (const r of runs) g.later.set(needKey(r.n), m.get(ciRunKey(r.at)) ?? null); }) : null,
       ids.length ? loadTasks(db, ids).then((m) => { for (const id of ids) g.later.set(needKey({ kind: "task", id }), m.get(id) ?? null); }) : null,

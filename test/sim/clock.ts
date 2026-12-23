@@ -15,8 +15,18 @@ export type Clock = SimClock & {
 
 type Timer = { at: number; seq: number; fn: () => void | Promise<void> };
 
+const TURNS = 4;
+let turns = TURNS;
+/**
+ * Turns of the event loop settle() lets pass (null: TURNS). A run compared with another takes enough that the task step in flight gets
+ * to where it waits for the clock: with few, what it did by a given time follows how many turns the steps beside it took.
+ */
+export function useSettleTurns(n: number | null): void {
+  turns = n ?? TURNS;
+}
+
 /** Lets continuations of resolved timers (a turn that slept, a step awaiting it) run before time moves on. */
-export async function settle(rounds = 4): Promise<void> {
+export async function settle(rounds = turns): Promise<void> {
   for (let i = 0; i < rounds; i++) await new Promise<void>((r) => setImmediate(r));
 }
 

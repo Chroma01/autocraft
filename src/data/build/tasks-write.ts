@@ -7,7 +7,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import { endedTaskJob } from "../jobs/fragments.ts";
 import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
-import { wakeJobs, wakeKey } from "../jobs/index.ts";
+import { deferWakeJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { ENDED_CHANNEL, endedByWrite, taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
 import { loadCancelIds, loadCloneSources, loadTasks } from "./tasks-load.ts";
@@ -148,6 +148,40 @@ export async function cancelTasks(db: Db, sel: { ids: number[]; queued?: true } 
   });
   await taskEnded(db, out.filter((o) => o.result === "cancelled").map((o) => o.id));
   return out;
+}
+
+/**
+ * cancelTasks for open tasks `ids` that all get `summary`, from a caller that needs only how many it cancelled. On Postgres one round
+ * trip: the update with its audit rows, the notifications and the job wakes go out with the COMMIT.
+ */
+export async function cancelOpenTasks(db: Db, ids: readonly number[], by: string, summary: string): Promise<number> {
+  if (!ids.length) return 0;
+  if (db.dialect !== "postgres") return (await cancelTasks(db, { ids: [...ids] }, by, () => summary)).filter((o) => o.result === "cancelled").length;
+  const q = queryDb(db);
+  const ended: Parameters<typeof endedByWrite>[1][number][] = [];
+  await db.write(async () => {
+    ended.length = 0;
+    const k = q.k as any, at = new Date().toISOString();
+    const text = (eb: kx.Eb, col: string) => eb.fn("to_json", [eb.ref(col)]);
+    const cancel = k.with("o", () => k.selectFrom("build_tasks").select(["id", "state"]).where(kx.inList(db, "id", [...ids], "bigint")).where("state", "not in", [...TERMINAL]).orderBy("id").forUpdate())
+      .with("u", () => k.updateTable("build_tasks").from("o").set({ state: "cancelled", ended_at: at, cancel_requested_at: at, summary }).whereRef("build_tasks.id", "=", "o.id")
+        .returning((eb: kx.Eb) => ["build_tasks.id as id", "build_tasks.repo as repo", "build_tasks.number as number", "build_tasks.head_sha as head_sha", "build_tasks.step as step",
+          eb.case().when("build_tasks.patch", "is", null).then(null).else("").end().as("patch"), "o.state as was"]))
+      .with("a", () => k.insertInto("main.audit").columns(["at", "login", "action", "target", "details"]).expression((eb: kx.Eb) => eb.selectFrom("u").select((e: kx.Eb) => [
+        e.val(at).as("at"), e.val(by).as("login"), e.val("task-cancel").as("action"), kx.concat(e.val("task:"), e.cast("u.id", "text")).as("target"),
+        kx.jsonObject(db, { repo: text(e, "u.repo"), was: text(e, "u.was") }).as("details")]).orderBy("u.id")))
+      .selectFrom("u").select((eb: kx.Eb) => ["u.id", "u.repo", "u.number", "u.head_sha", "u.step", "u.patch", kx.pgNotifyOf(ENDED_CHANNEL, "u.id").as("told")]).orderBy("u.id");
+    const took = (rows: readonly unknown[]): void => void ended.push(...(rows as typeof ended).map((r) => ({ ...r, id: Number(r.id) })));
+    if (q.defers()) {
+      await q.defer(cancel, { onRows: took });
+      await deferWakeJobs(db, ids.map((id) => wakeKey.build(id)));
+    } else {
+      took(await q.all(cancel));
+      await wakeJobs(db, ended.map((r) => wakeKey.build(r.id)));
+    }
+    db.afterCommit(() => endedByWrite(db, ended));
+  }, { pipeline: true });
+  return ended.length;
 }
 
 /**

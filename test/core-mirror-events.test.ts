@@ -3,7 +3,7 @@
 // a write GitHub's budget holds back counts no try; the pipeline's account follows whether AutoCraft works the item.
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import type { Db } from "../src/db/index.ts";
 import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
@@ -13,7 +13,8 @@ import { addInbox } from "../src/data/item/inbox.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { invariants, STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { CURSOR_EVERY, invariants, STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { useRoundSize, type RoundOutcome } from "../src/item/batch.ts";
 import { sweepStep } from "../src/runner/core-steps.ts";
 import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
@@ -58,6 +59,8 @@ async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<n
 
 const key = (number: number): ItemKey => ({ repo: "app", number });
 const by = { login: "maint", at: START, via: "github" as const };
+
+afterEach(() => useRoundSize(null));
 
 test("an event stored with its write is applied after the commit, and one whose application was lost is applied by the item step", async () => {
   const t = await testDatabase("", "sqlite");
@@ -216,9 +219,14 @@ test("a sweep stops at its time slice after the item it is on, and the next one 
     const run = async (after: ItemKey | null, slice: number) => {
       const rechecked: number[] = [];
       const r = await sweep(db, at(10), {
-        recheckItem: async (_db, item) => {
-          rechecked.push(item.number);
-          return { item, before: "working", after: "working", next: { type: "done", state: "working", why: "test" }, changed: false, line: null };
+        recheckRound: async (_db, items, _at, { stop }) => {
+          const out = new Map<string, RoundOutcome>();
+          for (const [i, item] of items.entries()) {
+            if (i > 0 && stop && (await stop())) break;
+            rechecked.push(item.number);
+            out.set(`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "working", after: "working", next: { type: "done", state: "working", why: "test" }, changed: false, line: null } });
+          }
+          return out;
         },
       }, { after, timeUp: async () => rechecked.length >= slice });
       return { r, rechecked };
@@ -250,6 +258,8 @@ test("a sweep stops at its time slice after the item it is on, and the next one 
 
 test("the sweep step saves where its re-runs stopped and runs its later passes; the next sweep step goes on from there", async () => {
   const t = await testDatabase("", "sqlite");
+  // The slice ends between two pages of re-runs: pages of one item here.
+  useRoundSize(1);
   try {
     const db = await world(t, {
       1: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
@@ -279,6 +289,7 @@ test("the sweep step saves where its re-runs stopped and runs its later passes; 
 test("the sweep record keeps the faults an earlier part found until the part covering their item checks it again, or the item leaves the swept states", async () => {
   const t = await testDatabase("", "sqlite");
   const t2 = await testDatabase("", "sqlite");
+  useRoundSize(1);
   try {
     const working = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
     /**
@@ -560,21 +571,23 @@ test("a head move the mirror sees that AutoCraft did not make names no pusher, a
 });
 
 test("a sweep a restart interrupted goes on after the last item it saved, and its report counts the earlier run", async () => {
-  const items = Array.from({ length: 60 }, (_, i) => key(i + 1));
+  const items = Array.from({ length: CURSOR_EVERY + 60 }, (_, i) => key(i + 1));
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
   const rerun: number[] = [];
-  let stopAt = 40;
+  let stopAt = CURSOR_EVERY + 40;
   const deps: Partial<SweepDeps> = {
     liftPostMergeTrips: async () => [], expireTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
-    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    preloadFactsMany: async () => null, openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    itemsInStates: async () => items,
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
-    recheckItem: async (_db, item) => {
-      if (item.number === stopAt) throw new JobEndedError(1);
-      rerun.push(item.number);
-      const missed = item.number === 3;
-      return { after: missed ? "idle" : "asking", next: missed ? { type: "done", state: "idle" } : { type: "ask" } } as never;
+    recheckRound: async (_db, page) => {
+      if (page.some((k) => k.number === stopAt)) throw new JobEndedError(1);
+      rerun.push(...page.map((k) => k.number));
+      return new Map(page.map((item) => {
+        const missed = item.number === 3;
+        return [`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "asking", after: missed ? "idle" : "asking", next: missed ? { type: "done", state: "idle" } : { type: "ask" }, changed: missed } as never }];
+      }));
     },
   };
   const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
@@ -597,19 +610,17 @@ test("the job's time slice ends a page's round: the items it gave no step are ne
   let late = false;
   const deps: Partial<SweepDeps> = {
     liftPostMergeTrips: async () => [], expireTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
-    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    preloadFactsMany: async () => null, openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    itemsInStates: async () => items,
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
-    preloadFactsMany: async () => ({ facts: new Map(), pre: {} }) as never,
-    // Items 2, 4 and 6 would write; the slice ends after the round stepped 2.
-    dryRecheck: async (_db, item) => (item.number % 2 ? ({ after: "asking", before: "asking", next: { type: "ask" }, changed: false }) as never : null),
-    recheckRound: async (_db, todo, _at, stop) => {
+    // Items 1, 3 and 5 are done in memory; the slice ends after the round stepped 2.
+    recheckRound: async (_db, todo, _at, { stop }) => {
       const out = new Map();
-      for (const item of todo) {
-        if (item.number > 2 && stop && (await stop())) break;
+      for (const item of [...todo.filter((k) => k.number % 2), ...todo.filter((k) => k.number % 2 === 0)]) {
+        if (item.number % 2 === 0 && late && stop && (await stop())) break;
         out.set(`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "asking", after: "asking", next: { type: "ask" }, changed: false } });
-        late = true;
+        late = item.number % 2 === 0;
       }
       return out;
     },
@@ -627,21 +638,22 @@ test("an item whose step throws is reported and skipped: the sweep applies the o
   const rerun: number[] = [], ended: number[] = [];
   const deps: Partial<SweepDeps> = {
     liftPostMergeTrips: async () => [], expireTrips: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    preloadFactsMany: async () => null, openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     rowsOffMirror: async () => [10, 11].map((n) => ({ item: key(n), state: "idle", github: "MERGED", mergedBy: null, updatedAt: null })) as never,
-    reduceItem: async (_db, event) => {
-      if (event.item.number === 10) throw new TypeError("Cannot read properties of undefined (reading 'length')");
-      ended.push(event.item.number);
-      return { after: "merged" } as never;
-    },
-    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    reduceEvents: async (_db, events) => new Map(events.map((e) => {
+      if (e.item.number === 10) return [e, new TypeError("Cannot read properties of undefined (reading 'length')")];
+      ended.push(e.item.number);
+      return [e, null];
+    })),
+    itemsInStates: async () => items,
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
-    recheckItem: async (_db, item) => {
-      if (item.number === 1) throw new Error("facts unreadable");
+    recheckRound: async (_db, page) => new Map(page.map((item): [string, RoundOutcome] => {
+      const id = `${item.repo}#${item.number}`;
+      if (item.number === 1) return [id, { ok: false, error: new Error("facts unreadable") }];
       rerun.push(item.number);
-      return { after: "asking", next: { type: "ask" } } as never;
-    },
+      return [id, { ok: true, reduced: { item, before: "asking", after: "asking", next: { type: "ask" }, changed: false } as never }];
+    })),
   };
   const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
   const r = await sweep(db, at(10), deps);

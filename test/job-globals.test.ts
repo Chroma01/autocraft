@@ -187,6 +187,7 @@ const ALLOWED: Record<string, string> = {
   "item/facts.ts:loads": KEYED,
   "item/batch.ts:sizeForTests": TEST,
   "item/batch.ts:roundsOn": TEST,
+  "item/joint.ts:lockWaitForTests": TEST,
   "item/reduce.ts:planShadow": TEST,
   "item/step-stats.ts:origins": KEYED,
   "item/step-stats.ts:counts": PROCESS,

@@ -74,6 +74,16 @@ export async function endSessionRow(db: Db, id: number, at: string): Promise<{ w
   return r ? { workspaceId: str(r.workspace_id) } : null;
 }
 
+/** Ends live sessions whose rows the caller's write has locked, each at its own time: 1 statement, deferred in a pipelined write. */
+export async function endHeldSessions(db: Db, rows: readonly { id: number; at: string }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  const update = (q.k.updateTable("main.item_sessions") as any).from(kx.valuesTable(db, rows, { id: "bigint", at: "text" }, "v"))
+    .set((eb: kx.Eb) => ({ state: "ended", ended_at: eb.ref("v.at") }))
+    .where((eb: kx.Eb) => eb.and([eb("item_sessions.id", "=", eb.ref("v.id")), eb("item_sessions.state", "=", "live")]));
+  if (q.defers()) await q.defer(update); else await q.run(update);
+}
+
 /** The item's sessions, oldest first. 1 statement. */
 export async function sessionsOf(db: Db, item: ItemKey): Promise<ItemSession[]> {
   return sessionRowsOf(await queryDb(db).all(sessionsQuery(db, item)));

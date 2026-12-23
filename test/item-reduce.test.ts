@@ -21,7 +21,7 @@ import type { EnvRecord } from "../src/data/build/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
-import { ensureItemRow, itemsWaitingOn, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, itemsWaitingOn, liveSignature, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadTask, loadTaskRuns, moveTask, runsOf, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
@@ -71,6 +71,14 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
   const deps: Partial<ReduceDeps> = {
     lockItemRow: async (_db, item) => structuredClone(s.rows.get(itemId(item)) ?? null),
     lockItemRowApplied: async (_db, item, keys) => ({ row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: new Set(keys.filter((k) => s.lines.some((l) => l.item === itemId(item) && l.key === k))) }),
+    lockItemRowsApplied: async (_db, items) => new Map(items.map(({ item, keys }) => [itemId(item), { row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: new Set(keys.filter((k) => s.lines.some((l) => l.item === itemId(item) && l.key === k))), live: liveSignature(liveOf(item)), question: null }])),
+    loadItemRows: async (_db, items) => new Map(items.flatMap((item) => { const r = s.rows.get(itemId(item)); return r ? [[itemId(item), structuredClone(r)] as const] : []; })),
+    eventsApplied: async (_db, keyed) => new Set(keyed.filter(({ item, key: k }) => s.lines.some((l) => l.item === itemId(item) && l.key === k)).map(({ item, key: k }) => `${itemId(item)}:${k}`)),
+    preloadFactsMany: async (db, items, now) => {
+      const facts = new Map((await Promise.all(items.map(async (item) => [itemId(item), await deps.loadFacts!(db, item, now)] as const))).flatMap(([id, f]) => (f ? [[id, f] as const] : [])));
+      const rows = new Map(items.flatMap((item) => { const r = s.rows.get(itemId(item)); return r ? [[itemId(item), structuredClone(r)] as const] : []; }));
+      return { facts, pre: { g: { rows, live: new Map(items.map((item) => [itemId(item), structuredClone(liveOf(item))])), openQuestions: new Map() }, kept: null, headRead: new Map() } } as never;
+    },
     ensureItemRow: async (_db, item, kind) => { const r = rowOf(item.number, { item, kind }); s.rows.set(itemId(item), r); return r; },
     writeItemRow: async (_db, row, version) => {
       const cur = s.rows.get(itemId(row.item));
@@ -146,6 +154,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     preloadFacts: async () => null,
     trackedRepos: async () => [],
     endItemSessions: async () => 0,
+    stopWork: async () => 0,
   };
   return { s, deps };
 }
@@ -234,7 +243,7 @@ test("someone else's push on top of a running review steers it once the step com
       s.head = head;
       return reduceItem(db, { item: key(1), at: at(1), key: `head:${head}`, kind: "head-moved", head, own: false, pusher: "lee" }, {
         ...deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(starts), stopTasks: async () => {},
-        steerReviews: async (d, _item, ids, h) => { steered.push({ ids: [...ids], head: h, outside: !d.inTransaction() }); },
+        steerReviews: async (d, steers) => { for (const x of steers) steered.push({ ids: [...x.taskIds], head: x.head, outside: !d.inTransaction() }); },
       });
     };
     await run("h2", ["h1"]);

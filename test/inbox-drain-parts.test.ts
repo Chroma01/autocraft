@@ -36,14 +36,12 @@ test("a drain past its deadline keeps its place in a re-check, and the next drai
   let asked = 0;
   assert.equal(await drainInbox(w.db, T1, undefined, { timeUp: async () => ++asked > 3 }), 0, "the re-check is not done yet");
   assert.deepEqual(await held(), [5, 6], "the first two rounds were stepped");
-  const [kept] = await w.rows("SELECT resume_after, next_at FROM item_event_inbox");
+  const [kept] = await w.rows("SELECT resume_after, next_at FROM item_event_inbox WHERE event LIKE '%switch-changed%'");
   assert.equal(kept?.resume_after, "app#4", "the row keeps where the part got to: the end of its last round");
   assert.ok(String(kept?.next_at) <= T1, "and is due again at once");
 
-  // The next drain steps only the items left: its deadline is asked once for the row and once before their one round.
-  let again = 0;
-  assert.equal(await drainInbox(w.db, T1, undefined, { timeUp: async () => (again++, false) }), 1);
-  assert.equal(again, 1 + 1, "one round of the items left");
+  // The next drain steps only the items left, and applies what the four stepped before told those who wait on them.
+  assert.equal(await drainInbox(w.db, T1), 1 + 4);
   assert.deepEqual(await held(), []);
   assert.deepEqual(await lines(), [1, 2, 3, 4, 5, 6].map((n) => [n, 1]), "each item was stepped once: none again, none left out");
   assert.deepEqual(await w.rows("SELECT id FROM item_event_inbox"), [], "the applied re-check's row is deleted");
@@ -74,10 +72,10 @@ test("a time-due re-check past its deadline goes on in the next item step from w
   assert.match(String(await setting("core_due_part")), / app#2 /, "the part keeps the end of its last round");
 
   // The next item step finishes that window first, and only its items left; the window's end becomes the mark.
-  let again = 0;
-  await step(at(20), async () => (again++, false));
+  const steps = async () => (await w.rows("SELECT number, count(*) AS n FROM item_events WHERE kind = 'time-due' GROUP BY number ORDER BY number")).map((r) => [Number(r.number), Number(r.n)]);
+  await step(at(20), async () => false);
   assert.deepEqual(await held(), []);
-  assert.equal(again, 2 + 1, "asked before each round of the items left, then before the drain: no item stepped again");
+  assert.deepEqual(await steps(), [1, 2, 3, 4, 5].map((n) => [n, 1]), "each item was stepped once");
   assert.equal(await setting("core_due_at"), at(10));
   assert.ok(!(await setting("core_due_part")), "no part is left");
   w.close();

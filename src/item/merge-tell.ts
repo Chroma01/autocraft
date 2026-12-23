@@ -102,7 +102,8 @@ export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) 
       for (const u of failedUnits) {
         const r = done.get(itemId(u.item));
         for (const h of u.held) {
-          await keepFailed(db, h.event, h.row, r && !r.ok ? r.error : new Error("not reduced"));
+          // An item that was not tried is the item job's, due now, with no try counted.
+          if (r && !r.ok) await keepFailed(db, h.event, h.row, r.error); else await store([h], false);
           rest = rest.filter((x) => x !== h);
         }
       }

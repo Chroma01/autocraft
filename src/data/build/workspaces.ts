@@ -174,6 +174,19 @@ export async function moveWorkspaces(db: Db, moves: WorkspaceMove[], now: string
   })), NUMERIC, leaving.size ? async (moved) => await wakeJobs(db, [...moved].filter((id) => leaving.has(id)).map((id) => wakeKey.workspace(id))) : undefined);
 }
 
+/**
+ * Ends live workspaces whose rows the caller's write has locked, each at its own time: 1 statement, deferred in a pipelined write. The
+ * caller wakes the jobs parked on them (wakeKey.workspace), which moveWorkspaces does itself.
+ */
+export async function endHeldWorkspaces(db: Db, rows: readonly { id: number; at: string }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  const update = (q.k.updateTable("main.workspaces") as any).from(kx.valuesTable(db, rows, { id: "bigint", at: "text" }, "v"))
+    .set((eb: kx.Eb) => ({ state: "ended", state_at: eb.ref("v.at"), updated_at: eb.ref("v.at"), ended_at: eb.ref("v.at") }))
+    .where((eb: kx.Eb) => eb.and([eb("workspaces.id", "=", eb.ref("v.id")), eb("workspaces.state", "in", LIVE_STATES)]));
+  if (q.defers()) await q.defer(update); else await q.run(update);
+}
+
 /** The states a workspace starts in: a ready wait goes on while it is in one. */
 export const STARTING: readonly WorkspaceStateName[] = ["requested", "starting", "seeding"];
 

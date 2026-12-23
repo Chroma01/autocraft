@@ -43,7 +43,7 @@ async function assertUpgraded(db: Db, before: Row[]): Promise<void> {
   assert.deepEqual(ids, [before[0]!.id, before[4]!.id]);
   assert.deepEqual((await rows(db)).map((r) => r.id), after.map((r) => r.id));
   // A row failed for good that is stored again is due, so the drain applies it if its emitter dies after the commit.
-  await retryInbox(db, before[0]!.id, { tries: 4, nextAt: null, at: AT, error: "refused" });
+  await retryInbox(db, [{ id: before[0]!.id, tries: 4, nextAt: null, at: AT, error: "refused" }]);
   await db.write(() => addInbox(db, [ended], AT, AT));
   assert.ok((await claimDueInbox(db, AT, AT, 10)).some((r) => r.id === before[0]!.id));
 }

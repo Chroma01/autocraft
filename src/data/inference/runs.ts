@@ -180,6 +180,44 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub, also: Ro
     return 0;
   }
   const q = queryDb(db);
+  const { parts, outputs, update, pgStatement } = runEnds(db, ends, scrub);
+  if (db.dialect === "postgres" && also.length) {
+    // One batch: the runs' statements, then the caller's.
+    const out = await retryRows(db, () => q.batch([...parts.map(pgStatement), ...also], { rows: true }));
+    return out.slice(0, parts.length).reduce((n, r) => n + r.rows.length, 0);
+  }
+  if (db.dialect === "postgres") {
+    return await retryRows(db, () => atomically(db, parts.length, async () => {
+      let n = 0;
+      for (const chunk of parts) n += (await q.all(pgStatement(chunk))).length;
+      return n;
+    }));
+  }
+  // A compare-and-set on the runs' own rows and an upsert of their texts: a row write, run again after a deadlock.
+  return await retryRows(db, () => atomically(db, 2, async () => {
+    let n = 0;
+    for (const chunk of parts) {
+      const done = await q.all(update(q.k, chunk)) as { id: number }[];
+      n += done.length;
+      const live = done.filter((d) => outputs.has(Number(d.id)));
+      if (live.length) await recordTexts(db, live.map((d) => ({ runId: Number(d.id), output: outputs.get(Number(d.id))! })));
+    }
+    for (const x of also) await q.run(x);
+    return n;
+  }));
+}
+
+/** finishRuns for a caller that needs no count: deferred in a pipelined write (QueryDb.defer). */
+export async function deferFinishRuns(db: Db, ends: RunEnd[]): Promise<void> {
+  if (!ends.length) return;
+  if (!db.defers()) return void await finishRuns(db, ends);
+  const { parts, pgStatement } = runEnds(db, ends);
+  for (const chunk of parts) await queryDb(db).defer(pgStatement(chunk));
+}
+
+/** The statements of finishRuns: `update` ends a part's runs, `pgStatement` also stores the outputs of those it ended. */
+function runEnds(db: Db, ends: readonly RunEnd[], scrub?: Scrub) {
+  const q = queryDb(db);
   const at = now();
   const byId = new Map(ends.map((e) => [e.id, e]));
   const rows = [...byId.values()].map((e) => ({
@@ -209,30 +247,7 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub, also: Ro
     }
     return stmt.selectFrom("done").select("id") as Compilable<{ id: number }>;
   };
-  if (db.dialect === "postgres" && also.length) {
-    // One batch: the runs' statements, then the caller's.
-    const out = await retryRows(db, () => q.batch([...parts.map(pgStatement), ...also], { rows: true }));
-    return out.slice(0, parts.length).reduce((n, r) => n + r.rows.length, 0);
-  }
-  if (db.dialect === "postgres") {
-    return await retryRows(db, () => atomically(db, parts.length, async () => {
-      let n = 0;
-      for (const chunk of parts) n += (await q.all(pgStatement(chunk))).length;
-      return n;
-    }));
-  }
-  // A compare-and-set on the runs' own rows and an upsert of their texts: a row write, run again after a deadlock.
-  return await retryRows(db, () => atomically(db, 2, async () => {
-    let n = 0;
-    for (const chunk of parts) {
-      const done = await q.all(update(q.k, chunk)) as { id: number }[];
-      n += done.length;
-      const live = done.filter((d) => outputs.has(Number(d.id)));
-      if (live.length) await recordTexts(db, live.map((d) => ({ runId: Number(d.id), output: outputs.get(Number(d.id))! })));
-    }
-    for (const x of also) await q.run(x);
-    return n;
-  }));
+  return { parts, outputs, update, pgStatement };
 }
 
 /** One-line wrapper over `finishRuns`. */

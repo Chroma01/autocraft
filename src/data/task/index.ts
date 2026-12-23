@@ -1444,13 +1444,14 @@ export async function liveRuns(db: Db, o?: { runner?: string; taskId?: number })
   return liveRunsOf(await queryDb(db).all(liveRunsQuery(db, o)));
 }
 
-const liveRunsQuery = (db: Db, o?: { runner?: string; taskId?: number }) => {
+/** liveRuns' query, for a statement that carries it (FactsDeps.with), and the runs of its rows, or of the column that statement gave (JSON text). */
+export const liveRunsQuery = (db: Db, o?: { runner?: string; taskId?: number }) => {
   let sel = queryDb(db).k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
   if (o?.runner !== undefined) sel = sel.where("runner_login", "=", o.runner);
   if (o?.taskId !== undefined) sel = sel.where("task_id", "=", o.taskId);
   return sel.orderBy("id");
 };
-const liveRunsOf = (rows: readonly Record<string, unknown>[]): TaskRun[] => rows.map((r) => runOf(r as unknown as RunDbRow));
+export const liveRunsOf = (rows: unknown): TaskRun[] => (kx.columnRows(rows) ?? []).map((r) => runOf(r as unknown as RunDbRow));
 
 /** What the session environment's slot use reads (src/item/facts.ts workspacePool). */
 export type SlotUse = { workspaces: Map<number, WorkspaceRow>; runs: TaskRun[]; sessions: ItemSession[]; runTasks: Map<number, Task> };
@@ -1694,5 +1695,6 @@ export async function strandedTasks(db: Db, endedBefore: string): Promise<{ stra
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";
+export * from "./stop-work.ts";
 export * from "./stages.ts";
 export * from "./outside.ts";
