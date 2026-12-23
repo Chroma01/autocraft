@@ -19,6 +19,6 @@ without `VITE_BRANDING` is branded and needs no step.
 A normal build talks to the dashboard server's JSON API (`src/api/http.ts`), and
 the server serves `dist/` behind sign-in. The dev server and the mockup build run
 against `createMockApi()` (`src/api/mock/`); pick the signed-in role with
-`?as=operator|maintainer|viewer` or the user menu.
+`?as=operator|maintainer|writer|reader|viewer` or the user menu.
 
 A feature is a module in `src/modules/<name>/` listed in `src/registry/index.ts`.

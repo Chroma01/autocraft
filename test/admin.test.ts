@@ -15,6 +15,7 @@ import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 const NOTE = "OVERRIDE-NOTE-m4x";
 mkdirSync(SCRATCH, { recursive: true });
@@ -46,6 +47,7 @@ before(async () => {
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
+  await grantWrite(db, "maint");
   await scopeToTracked(db);
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });
   const provider = new FakeProvider(permsFile);
@@ -139,20 +141,25 @@ describe("admin api", () => {
 
   test("a maintainer with write access switches that repo on and off; one without, and a viewer, cannot; the global switch stays with operators", async () => {
     await addLogin(db, "cli", "maint-w", "maintainer", null);
+    await grantWrite(db, "maint-w");
     writeFileSync(permsFile, JSON.stringify({ "maint-w": { photocraft: "write" }, maint: { photocraft: "read" } }));
     const writer = await signedIn("maint-w");
     const listed = await writer.get<TrackedRepo[]>("/api/repos/all");
     assert.equal(listed.find((r) => r.name === "photocraft")?.canSwitch, true);
     const on = await writer.post<RepoSwitch>("/api/repos/photocraft/switch", { on: true });
     assert.deepEqual([on.on, on.by, on.mayFlip], [true, "maint-w", true]);
+    // Drops the recorded write access from before(), so GitHub's read above counts for maint.
+    await db.run(db.k.deleteFrom("repo_permissions").where("login", "=", "maint"));
     for (const login of ["maint", "viewer1"]) {
       const c = await signedIn(login);
       await c.post("/api/repos/photocraft/switch", { on: false }, 403);
     }
-    assert.equal((await (await signedIn("maint")).get<TrackedRepo[]>("/api/repos/all")).find((r) => r.name === "photocraft")?.canSwitch, false);
+    // With write on no tracked repo, maint does not read the repo settings either.
+    await (await signedIn("maint")).get("/api/repos/all", 403);
     await writer.json("PUT", "/api/pipeline/state", { enabled: true }, 403);
     assert.equal((await writer.post<RepoSwitch>("/api/repos/photocraft/switch", { on: false })).on, false);
     assert.equal((await writer.get<TrackedRepo[]>("/api/repos/all")).find((r) => r.name === "photocraft")?.on, false);
+    await grantWrite(db, "maint");
   });
 
   test("an override changes the effective status and is audited without its note", async () => {

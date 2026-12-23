@@ -1535,6 +1535,7 @@ export interface ItemSessions {
   cost: Generated<number>;
   started_at: string;
   ended_at: string | null;
+  gated_call_id: string | null;
 }
 
 export interface ItemSettled {
@@ -2345,6 +2346,7 @@ export interface OutsideFindings {
   head: string | null;
   settled_at: string | null;
   checked_at: string | null;
+  access: string | null;
 }
 
 export interface OutsideHolds {
@@ -2956,6 +2958,15 @@ export interface RepoDeps {
   read_at: string;
 }
 
+export interface RepoLevelLimits {
+  login: string;
+  repo: string;
+  level: string;
+  set_by: string;
+  set_at: string;
+  github_id: number | null;
+}
+
 export interface RepoPermissions {
   login: string;
   repo: string;
@@ -3070,6 +3081,8 @@ export interface ReviewGates {
   failures: Generated<number>;
   reviews: string | null;
   failed_at: string | null;
+  approver_failures: Generated<number>;
+  approver_failed_at: string | null;
 }
 
 export interface ReviewPosts {
@@ -3921,6 +3934,7 @@ export interface DB {
   remote_runner_cooloffs: RemoteRunnerCooloffs;
   remote_steers: RemoteSteers;
   repo_deps: RepoDeps;
+  repo_level_limits: RepoLevelLimits;
   repo_permissions: RepoPermissions;
   repo_step_approvals: RepoStepApprovals;
   repo_trusted_users: RepoTrustedUsers;
@@ -4202,6 +4216,7 @@ export interface DB {
   "main.remote_runner_cooloffs": RemoteRunnerCooloffs;
   "main.remote_steers": RemoteSteers;
   "main.repo_deps": RepoDeps;
+  "main.repo_level_limits": RepoLevelLimits;
   "main.repo_permissions": RepoPermissions;
   "main.repo_step_approvals": RepoStepApprovals;
   "main.repo_trusted_users": RepoTrustedUsers;
@@ -4386,7 +4401,7 @@ export const COLUMNS = {
   item_rank: ["repo", "number", "score", "breakdown", "computed_at"],
   item_reads: ["repo", "number", "synced_at"],
   item_runners: ["id", "repo", "number", "workflow_id", "login", "at", "released_at"],
-  item_sessions: ["id", "repo", "number", "form", "workspace_id", "head", "last_call_id", "state", "turns", "cost", "started_at", "ended_at"],
+  item_sessions: ["id", "repo", "number", "form", "workspace_id", "head", "last_call_id", "state", "turns", "cost", "started_at", "ended_at", "gated_call_id"],
   item_settled: ["run", "repo", "number", "status", "label", "source", "top", "jev_label", "haiku_label", "flags", "security", "needs_decision", "referee_label", "referee_sure", "referee_reason", "referee_final"],
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
@@ -4438,7 +4453,7 @@ export const COLUMNS = {
   opus_review_history: ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "trigger", "job_id", "decision", "doubts", "lifted_at"],
   opus_reviews: ["repo", "number", "head_oid", "run_id", "at", "model", "mode", "base_head", "verdict", "sure", "reason", "fixes", "risks", "base_ref", "seen_at", "disc_hash", "public_review", "summary", "why", "conflicts", "claims", "blocked_by", "workflow", "size_cap", "decision", "doubts"],
   outside_admitted: ["repo", "number", "at"],
-  outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at"],
+  outside_findings: ["repo", "number", "finding_id", "task_id", "kind", "n", "login", "url", "path", "line", "text", "last_at", "read_at", "outcome", "reason", "lens", "head", "settled_at", "checked_at", "access"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
   outside_listings: ["task_id", "listed", "read_at"],
   outside_reads: ["repo", "number", "head", "read_at", "open", "failed_head", "failures", "failed_at"],
@@ -4487,6 +4502,7 @@ export const COLUMNS = {
   remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"],
   remote_steers: ["call_id", "seq", "lease_secret_hash", "text", "sent_by", "created_at", "delivered_at"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
+  repo_level_limits: ["login", "repo", "level", "set_by", "set_at", "github_id"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],
   repo_trusted_users: ["repo", "github_id", "login", "added_by", "added_at"],
@@ -4498,7 +4514,7 @@ export const COLUMNS = {
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
   review_channel_items: ["repo", "number", "login", "at"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
-  review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures", "reviews", "failed_at"],
+  review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures", "reviews", "failed_at", "approver_failures", "approver_failed_at"],
   review_posts: ["repo", "number", "review_id", "head_oid", "posted_at", "edited_at", "posted_as", "opus_at"],
   review_state: ["repo", "number", "stale_at", "rerun_day", "rerun_count", "fail_head", "fail_count", "fail_at", "lost_count", "lost_at"],
   runner_logins: ["id", "user_code", "secret_hash", "label", "machine", "ip", "helper_version", "created_at", "expires_at", "state", "login", "token_id", "want_agent", "want_answer", "want_runner"],

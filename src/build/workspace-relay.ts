@@ -393,10 +393,11 @@ export class WorkspaceRows {
     // Pipelined, the claim goes out with the transaction's BEGIN.
     const parsed = await retryRows(db, () => db.write(async () => {
       const rows = (await claim(deadlineAt)).filter((r) => !this.#running.has(r.id));
-      // The session gets the whole arguments; the row keeps them cut to its record size.
+      // The session gets the arguments whole and as sent; the row keeps them cut to its record size, with a NUL or lone surrogate
+      // as sent too: a takeover that finds the command not started in the pod runs it from the row's arguments (takeOver).
       const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args), stored: JSON.stringify(capJson(parseArgs(r.args) ?? {})) }));
       const cut = parsed.filter((r) => r.stored !== r.args);
-      if (cut.length) await markCalls(db, cut.map((r) => ({ id: r.id, set: { args: r.stored } })));
+      if (cut.length) await markCalls(db, cut.map((r) => ({ id: r.id, exact: ["args"], set: { args: r.stored } })));
       return parsed;
     }, { rows: true, pipeline: true }));
     // The kills exec in the pod, so they run after the claim's transaction.

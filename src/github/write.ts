@@ -6,7 +6,9 @@
 // injected so tests fake them and assert the rows.
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
 import type { PrReview } from "../task/contract.ts";
-import { auditIdentity, githubIdentity, identityFor, ownLoginTest, type WriteKind } from "./identity.ts";
+import { isBotLogin } from "./bots.ts";
+import { auditIdentity, githubIdentity, identityFor, ownLoginTest, plainLogin, type WriteKind } from "./identity.ts";
+import { pipelineLogin } from "./pipeline-account.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
 export type AskKind = "fixup" | "conflict" | "cifix";
@@ -698,10 +700,10 @@ async function finish(w: Writer, id: number, details: Details, error?: string, o
  * rebuilds the result from the row of the earlier write. `lasting`: the key names one write for good (it holds the id of the card,
  * command or call the write carries out), so an earlier done row of any run is that write; without it only a done row of this job's own
  * earlier run is. `find` looks on GitHub for a write begun at `since` whose outcome was never learned, whichever run began it, leaving out
- * `taken`: what other writes are recorded to have made. Its details complete that row. Without `find` GitHub itself refuses a repeat (one open PR per head, a push over a moved branch) or the repeat does
+ * `taken`: what other writes are recorded to have made; `tried` is the details of that row, error included. Its details complete that row. Without `find` GitHub itself refuses a repeat (one open PR per head, a push over a moved branch) or the repeat does
  * no harm (a rerun).
  */
-type Once<T> = { key: string; also?: string[]; lasting?: boolean; replay: (d: Details) => T; find?: (since: string, taken: ReadonlySet<string>) => Promise<Details | null> };
+type Once<T> = { key: string; also?: string[]; lasting?: boolean; replay: (d: Details) => T; find?: (since: string, taken: ReadonlySet<string>, tried: Details) => Promise<Details | null> };
 
 /** An earlier write's outcome is unknown and could not be settled (`cause`: GitHub could not be read, or what it shows not recorded): the write was not made again. */
 export class UnsettledError extends Error {}
@@ -765,7 +767,7 @@ async function started<T>(w: Writer, identity: string, action: string, target: s
     }
     if (before && once.find) {
       try {
-        const found = await once.find(before.unknown.at, await loadTakenWrites(w.db, { target, action, since: before.unknown.at }));
+        const found = await once.find(before.unknown.at, await loadTakenWrites(w.db, { target, action, since: before.unknown.at }), before.unknown.details);
         if (found) {
           const { error: _, ...was } = before.unknown.details;
           const d = { ...was, ...found, state: "done" };
@@ -875,6 +877,11 @@ const UNASSIGN = `mutation($id: ID!, $user: ID!) {
 }`;
 const TRANSFER_ISSUE = `mutation($id: ID!, $repo: ID!) { transferIssue(input: { issueId: $id, repositoryId: $repo }) { issue { url number } } }`;
 const CREATE_LABEL = `mutation($input: CreateLabelInput!) { createLabel(input: $input) { label { id } } }`;
+/** A review thread as it is now: who opened it and who replied, and its PR's state and head. */
+const REVIEW_THREAD = `query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread {
+  isResolved pullRequest { number state headRefOid repository { nameWithOwner } } comments(first: 100) { totalCount nodes { author { login __typename } } }
+} } }`;
+const RESOLVE_THREAD = `mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }`;
 const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullRequestReview(input: { pullRequestReviewId: $id, message: $message }) { pullRequestReview { state } } }`;
 
 /** One aliased `addLabelsToLabelable` per item, with variables `i<k>` (node id) and `l<k>` (label ids). */
@@ -973,6 +980,75 @@ export async function ghDismissReview(w: Writer, g: Guarded<"dismiss-review">, q
     (x) => ({ state: x.dismissPullRequestReview?.pullRequestReview?.state ?? null }), undefined,
     { key: onceKey(o.reviewId), replay: (d) => ({ dismissPullRequestReview: { pullRequestReview: { state: typeof d.state === "string" ? d.state : "DISMISSED" } } }) });
   return { state: r.dismissPullRequestReview?.pullRequestReview?.state ?? null };
+}
+
+/** GitHub's answer to a mutation the app has no right to make: nothing was made. */
+const NOT_ACCESSIBLE = /resource not accessible by integration/i;
+
+type ThreadNow = {
+  isResolved?: boolean; pullRequest?: { number?: number; state?: string; headRefOid?: string; repository?: { nameWithOwner?: string } } | null;
+  comments?: { totalCount?: number; nodes?: ({ author?: { login?: string; __typename?: string } | null } | null)[] };
+};
+
+/**
+ * Resolves one of AutoCraft's own review threads (GraphQL resolveReviewThread), under a grant for that PR at the head a check
+ * confirmed the fix at. The thread is read live first: `moved`, the PR is at another head; `already`, it is resolved; `refused`, the PR
+ * was closed unmerged, the thread is another account's, or a person replied in it (a reply by a deleted account counts as one, and
+ * so do replies past the first 100 comments, and a reply by a User whose name is an app's bare slug: only the box account counts as ours
+ * among Users, and a Bot's reply never counts as a person's). Only a thread none of these holds for is resolved. Made once per thread and `fix`
+ * over every try of its effect, so one a person reopened between two tries stays open; so is one found resolved already (noted as
+ * done with no request, `already` in its details). A try whose outcome was never learned (the request went out, the answer was lost)
+ * is not made again either: it is noted done (`outcomeUnknown`) and the thread is left as it is, except after a refusal for the app's
+ * rights, which a later try may go through. `still`, when given, is asked right before the mutation: when it answers no (the caller's
+ * decision about the fix changed since the effect was read) the thread is `refused` and left open. Both hold for a later effect for the same fix too: the records of the thread's earlier tries
+ * are read before anything is sent. The reads and the mutation go in the grant's lane, which reaches the PR's repo.
+ * Audited as `core-resolve-thread`.
+ */
+export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string; still?: () => Promise<boolean> }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (g.action.kind !== "resolve-thread") throw new Error(`a grant for ${g.action.kind} does not allow resolving a review thread`);
+  if (g.head !== o.head) throw new Error(`the grant holds ${o.repo}#${o.number} at ${g.head.slice(0, 7)}, not ${o.head.slice(0, 7)}`);
+  // The read has no owner variable to pick an installation by, so it goes in the grant's lane, which reaches this repo.
+  q = await laneQuery(w, g, q);
+  const t = ((await q.query(REVIEW_THREAD, { id: o.threadId })) as { node?: ThreadNow | null } | null)?.node;
+  const pr = t?.pullRequest;
+  if (!t || !pr) return { refused: "the thread is gone" };
+  if (pr.number !== o.number || pr.repository?.nameWithOwner?.toLowerCase() !== slugOf(o.repo).toLowerCase()) return { refused: "the thread is another pull request's" };
+  if (pr.state !== "OPEN" && pr.state !== "MERGED") return { refused: "the pull request was closed" };
+  if (pr.headRefOid !== o.head) return { moved: pr.headRefOid ?? "" };
+  // A try whose outcome was never learned (its request went out and the answer was lost) is not made again: the thread may have been
+  // resolved and reopened by a person since, which nothing on GitHub tells from a thread never resolved, so it is left as it is.
+  // A try GitHub refused for the app's rights is no such try: its repeat may go through once the rights are given.
+  const once = { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async (_since: string, _taken: ReadonlySet<string>, tried: Details): Promise<Details | null> => (NOT_ACCESSIBLE.test(String(tried.error ?? "")) ? null : { outcomeUnknown: true }) };
+  const target = refOf(o.repo, o.number);
+  // A later effect for the same fix (another check of it) is sent for the first time, which looks for no earlier write (started): the
+  // records of the thread's earlier tries, of any effect, are read here, so a thread left as it was stays so.
+  const earlier = await loadWriteTries(w.db, { action: "core-resolve-thread", target, keys: [once.key] });
+  if (earlier.some((r) => r.details.state === "done" || (unclearWrite(r.details) && !NOT_ACCESSIBLE.test(String(r.details.error ?? ""))))) return "already";
+  if (t.isResolved) {
+    // Found resolved: noted as done for this fix, with no request, so that a person who reopens it before a retry of the effect
+    // (another thread of it failed) has the last word, as for a thread resolved here.
+    await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head, already: true }, async () => null, undefined, undefined, once);
+    return "already";
+  }
+  const own = await ownLoginTest(w.db, o.repo);
+  const [first, ...replies] = t.comments?.nodes ?? [];
+  if (!own(first?.author?.login ?? null)) return { refused: "the thread is another account's" };
+  // GitHub gives an app's login without its `[bot]`, which a person may have as their name: a reply by a User under a name that is
+  // an app slug is a person's, and only the box account (also a User) counts as ours among the Users.
+  const box = plainLogin(await pipelineLogin(w.db));
+  const person = (c: (typeof replies)[number]): boolean => {
+    const login = c?.author?.login;
+    if (!login) return true;
+    if (c?.author?.__typename === "User") return !(box !== "" && plainLogin(login) === box);
+    return !(own(login) || c?.author?.__typename === "Bot" || isBotLogin(login));
+  };
+  if (replies.some(person) || (t.comments?.totalCount ?? 0) > replies.length + 1) return { refused: "a person replied in the thread" };
+  // The caller's own decision about the fix (`still`) is asked last: the commit is the same, but AutoCraft may have put the part back on its plan.
+  if (o.still && !await o.still()) return { refused: "the part was planned again" };
+  await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head },
+    () => q.query(RESOLVE_THREAD, { id: o.threadId }), undefined, undefined, once);
+  return "resolved";
 }
 
 export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: string, repoId: string, label: { name: string; color: string; description: string }, retry: Retry = direct, details: Details = {}): Promise<void> {

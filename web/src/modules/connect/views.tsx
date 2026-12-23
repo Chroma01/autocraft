@@ -8,7 +8,7 @@ import { Discord } from "./Discord";
 import { MySettings } from "./MySettings";
 import { PendingLogin, TaskRunners } from "./Runners";
 import { RunnerGuide } from "./Setup";
-import { addedStaff } from "../../registry/permissions";
+import { holdsCredentials } from "../../registry/permissions";
 
 /** The Connect page's views, switched with chips as on the merge queue; the setup guide is a view of its own. */
 const TABS = [
@@ -18,18 +18,18 @@ const TABS = [
 
 /**
  * Connect: a login waiting for approval (`?runner=CODE`), then Agent and CLI access (agent tokens and CLI logins), Task Runners
- * (optional; My settings once there is one) and Discord. A viewer sees Agent and CLI access only; a maintainer by GitHub write access also Discord.
+ * (optional; My settings once there is one) and Discord. Someone without credentials reads why in place of the controls.
  */
 export function ConnectView({ user }: ViewProps) {
   const { tab = "" } = useParams();
   const [sp] = useSearchParams();
-  const staff = addedStaff(user);
-  const runners = useQuery("runners", (a) => a.runners.list(), { enabled: staff });
-  if (!TABS.some(([x]) => x === tab) || (tab && !staff)) return <Navigate to="/connect" replace />;
+  const held = holdsCredentials(user);
+  const runners = useQuery("runners", (a) => a.runners.list());
+  if (!TABS.some(([x]) => x === tab) || (tab && !held)) return <Navigate to="/connect" replace />;
   const any = !!runners.data?.runners.some((r) => r.taskRunner);
   return (
     <Page title={t("Connect")}>
-      {staff && (
+      {held && (
         <div role="tablist" aria-label={t("Connect")} className="mt-4 flex flex-wrap items-center gap-1">
           {TABS.map(([x, label]) => (
             // The device-login link (`?runner=CODE`) stays on the overview, where it is approved.
@@ -43,11 +43,11 @@ export function ConnectView({ user }: ViewProps) {
         <RunnerGuide />
       ) : (
         <>
-          {staff && <PendingLogin />}
+          {held && <PendingLogin />}
           <AgentAccess user={user} />
-          {staff && <TaskRunners />}
-          {staff && any && <MySettings />}
-          {user.role !== "viewer" && <Discord />}
+          {(held || any) && <TaskRunners canAdd={held} />}
+          {held && any && <MySettings />}
+          {held && <Discord />}
         </>
       )}
     </Page>

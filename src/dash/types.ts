@@ -11,11 +11,11 @@ export type User = {
   // A maintainer because GitHub grants write access to a tracked repo (src/dash/server/write-access.ts), not added by an
   // operator: the maintainer's rights on the repos it may write, none of the account-level ones (src/dash/api/staff.ts).
   auto?: boolean;
-  // write, maintain or admin on <owner>/<repo>, checked against GitHub
-  // (cached; re-checked when older than a minute). Handlers call this
-  // before every write a person starts.
+  // The write level on <owner>/<repo>, checked against GitHub (cached;
+  // re-checked when older than a minute) and not lowered by an operator.
+  // Handlers call this before every write a person starts.
   canWrite(repo: string): Promise<boolean>;
-  // Any permission but none on <owner>/<repo>, from the same cached check.
+  // The read level or better on <owner>/<repo>, from the same cached check and lowering.
   canRead(repo: string): Promise<boolean>;
   // Why the permission on <owner>/<repo> could not be told after a check
   // (GitHub error, no token), or null when the last check got an answer.

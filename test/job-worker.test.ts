@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./park-steps.ts", import.meta.url));
 const { insertRun, insertTask, loadRun, moveTask } = await import("../src/data/task/index.ts");
@@ -86,6 +87,7 @@ async function queueIdle(db: Db, repo: string, dispatched = true): Promise<numbe
 /** A running review task whose run a Task Runner of bob's claimed, and its queued task job (resumed: the run was claimed before it). */
 async function taskJob(db: Db) {
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  await grantWrite(db, "bob");
   const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));

@@ -7,6 +7,7 @@ import { get } from "../src/dash/api/v2/overview.ts";
 import type { Req } from "../src/dash/types.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { world, type World } from "./world-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -27,6 +28,7 @@ test("the overview measures capacity, flow, throughput and trains over the repos
 
   // Two connected Task Runners of a maintainer, one per model family, and one whose status went stale.
   await db.prepare("INSERT INTO access (login, role) VALUES ('mira', 'maintainer')").run();
+  await grantWrite(db, "mira");
   for (const [id, harness, slots, busy, reportedMin] of [[1, "claude", 6, 3, 0], [2, "codex", 2, 1, 0], [3, "claude", 9, 9, 600]] as const) {
     await db.prepare("INSERT INTO mcp_tokens (id, login, token_hash, created_at, expires_at, kind, can_run) VALUES (?, 'mira', ?, ?, ?, 'runner', 1)").run(id, `h${id}`, ago(9000), new Date(now + 86_400_000).toISOString());
     await db.prepare("INSERT INTO remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, slots, busy) VALUES (?, 'mira', 'ready', ?, '{}', '{}', ?, ?, ?)")

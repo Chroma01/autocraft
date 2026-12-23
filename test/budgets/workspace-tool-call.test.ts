@@ -20,6 +20,7 @@ import { withLocalNotify, withoutListen } from "../helpers/local-notify.ts";
 import { putRepos } from "../helpers/repos.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget } from "./budget.ts";
+import { grantWrite } from "../helpers/writers.ts";
 
 let claims = 0;
 const PNG = Buffer.from("not really a png").toString("base64");
@@ -47,6 +48,7 @@ test("each tool call of a workspace session costs a fixed number of round trips"
       const raw = await connectDb(file);
       const db = withLocalNotify(raw);
       await addLogin(db, "cli", "bob", "maintainer", null);
+      await grantWrite(db, "bob");
       await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
       const now = new Date().toISOString();
       await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));

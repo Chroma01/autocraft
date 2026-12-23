@@ -1,5 +1,6 @@
 // next(): the PR path and the issue path of design 2.7 and 2.8, the red-main PR rules of 4.4, and totality (I6): every
 // result is one of the five variants, and a wait always names its kind, ref and start.
+import { TAKEOVER_READING } from "../src/task/takeover-text.ts";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
@@ -88,7 +89,7 @@ describe("next() on a pull request", () => {
     const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
     const facts = (outside: PrFacts["review"]["outside"]) => pr({ row: approved(), review: { ...covered, outside } });
     const at = (outside: PrFacts["review"]["outside"]) => decide(facts(outside));
-    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", url: null, at: NOW }));
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", access: "app" as const, url: null, at: NOW }));
     assert.equal(at({ read: true, fresh: [], capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
 
     // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up for them alone, before any merge step.
@@ -97,7 +98,7 @@ describe("next() on a pull request", () => {
     assert.equal(fix.task.trigger.outsideLast, undefined);
     const last = at({ read: true, fresh: ten, capped: true });
     assert.ok(last.type === "start-task" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
-    for (const left of ["fixes-off", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
+    for (const left of ["fixes-off", "cannot-push", "failed", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
 
     // No reading at the head holds nothing: the read is sent beside the merge, once per head.
     assert.equal(at({ read: false, fresh: [], capped: false }).type, "merge", "an unread head merges");
@@ -370,6 +371,34 @@ describe("next() on a pull request", () => {
     assert.ok(ask?.cause.kind === "cannot" && ask.cause.defaultHead === "m0", JSON.stringify(it.asks));
     const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
     assert.equal(causeHolds(q, facts), false, "the default branch already moved past the base the lint ran on");
+  });
+
+  test("a patch-unbuildable question holds until the head moves; a merge's default head, an issue's seed and a car's base also end it", () => {
+    const q = (cause: Record<string, unknown>) => ({ id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, cause: { kind: "cannot", rule: "patch-unbuildable", detail: "d", taskId: 41, ...cause } }) as unknown as Question;
+    const at = (defaultHead: string, head = pr().github.head) => pr({ row: approved(), github: { ...pr().github, defaultHead, head } });
+    const head = pr().github.head;
+    // A merge records the default head it merged: a new one ends the question.
+    assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m1")), true);
+    assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m2")), false);
+    // A CI fix of a commit its CI named records neither: only a new head ends it, whatever the default branch did.
+    assert.equal(causeHolds(q({ head }), at("m2")), true);
+    assert.equal(causeHolds(q({ head }), at("m2", "f".repeat(40))), false);
+    // A car's conflict records the car base: it holds while the train still refuses the head onto it, whatever the default branch did.
+    const onCar = (main: string, defaultHead = "m1") => pr({
+      row: approved(), github: { ...pr().github, defaultHead },
+      merge: { ...pr().merge, refused: { reason: `does not merge onto ${main}`, canClear: true, at: "2026-11-29T09:40:00.000Z", conflict: { main, commit: null } } },
+    });
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666")), true);
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666", "m2")), true);
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("ddd4444")), false, "the train refuses the head onto another base now");
+    // An issue's implementation: held while the default branch's head is the seed the pod built on (`defaultHead`) or the head the
+    // task was queued at (the mirror may lag the seed's live read), released when it moves past both.
+    const issueAt = (defaultHead: string) => issue({ github: { ...issue().github, defaultHead } });
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m1")), true, "queued at m0, seeded at m1");
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m0")), true, "the mirror has not caught up with the seed's live read");
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m2")), false, "the default branch moved past the seed");
+    assert.equal(causeHolds(q({ head: "m1" }), issueAt("m1")), true);
+    assert.equal(causeHolds(q({ head: "m1" }), issueAt("m2")), false);
   });
 
   test("a fork's branch that cannot take the default branch leaves its own red CI to a car, whose failure gets the CI fix", () => {
@@ -1623,13 +1652,13 @@ describe("next() on a pull request", () => {
     // A takeover whose proof a busy runner stopped after its push has not run: the proof alone runs again at that commit after
     // the infra backoff, with no new reading or session.
     const stopped = await insertTask(db, { ...take.task, headAtStart: HEAD }, AFTER);
-    const infraResult = { summary: "pushed", takeover: { reviews: [{ id: "PRR_5", login: "dana", at: REVIEWED }], classification: "changes" as const, points: [{ text: "Guard the row.", proven: false, evidence: [] }], commit: HEAD, infra: { layer: "runner" as const, error: "no room: busy" } } };
+    const infraResult = { summary: "pushed", takeover: { reviews: [{ id: "PRR_5", login: "dana", at: REVIEWED }], classification: "changes" as const, points: [{ text: "Guard the row.", proven: false, evidence: [] }], commit: HEAD, reading: TAKEOVER_READING, infra: { layer: "runner" as const, error: "no room: busy" } } };
     await moveTask(db, stopped.id, ["queued"], { state: "done", at: AFTER, outcome: "pushed", result: infraResult });
     const waiting = held((await decideAt(app5, AFTER)).n);
     assert.ok(waiting?.proof && waiting.takeoverAt && waiting.takeoverAt > AFTER, JSON.stringify(waiting));
     const reprove = (await decideAt(app5, waiting.takeoverAt)).n;
     assert.ok(reprove.type === "start-task" && reprove.task.kind === "do" && reprove.task.trigger.preset === "takeover" && reprove.task.headAtStart === HEAD, JSON.stringify(reprove));
-    assert.deepEqual(reprove.task.trigger.takeover?.proof, { taskId: stopped.id, commit: HEAD, points: ["Guard the row."] });
+    assert.deepEqual(reprove.task.trigger.takeover?.proof, { taskId: stopped.id, commit: HEAD, points: ["Guard the row."], reading: TAKEOVER_READING });
     // AutoCraft's merge or another's push may move the head first, and the repo's hours may be 0 by then: the proof still runs,
     // at the live head.
     const MOVED = "b".repeat(40);
@@ -1724,6 +1753,15 @@ describe("next() on a pull request", () => {
       assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now, `held at ${now}: ${JSON.stringify(held)}`);
     }
     assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge", "a successful read resets the failures and the PR goes on");
+  });
+
+  test("a PR whose approver's write access the landing could not read waits on the backoff and asks nobody, until a read succeeds", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const at = "2026-11-29T09:00:00.000Z";
+    for (const now of ["2026-11-29T09:05:00.000Z", "2026-11-29T09:15:00.000Z", "2026-11-29T11:00:00.000Z"]) {
+      const held = decide(pr({ now, row: approved(), review: covered, merge: { ...pr().merge, approverUnread: { login: "mira", failures: 3, at } } }));
+      assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now && "merge" in held.wait.detail && /mira/.test(held.wait.detail.merge), `held at ${now}: ${JSON.stringify(held)}`);
+    }
   });
 
   test("a dependency in the text counts only right after its words, outside comments, code and quotes", async () => {

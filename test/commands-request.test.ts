@@ -38,7 +38,7 @@ function recommendation(): Question {
 }
 
 const factsOf = (row: ItemRow, question: Question | null, asker: Task | null = null): Facts =>
-  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
+  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null }, merge: {} }) as unknown as Facts;
 
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
 function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task; disabled?: boolean; trainOff?: string } = {}) {
@@ -764,7 +764,7 @@ test("free text answering a plan question changes the plan on every surface, wit
   const github = planned();
   const r = await send(`@autocraftbot ${words}`, github, {}, { readers, slug: "autocraftbot" });
   assert.equal(r.kind, "applied");
-  assert.deepEqual(r.kind === "applied" && r.reading.commands, [{ word: "plan", instructions: words }], "the words as written, without the mention");
+  assert.deepEqual(r.kind === "applied" && r.reading.commands, [{ word: "plan", instructions: words, issueText: "kept" }], "the words as written, without the mention, for the issue's text the plan had");
   const e = github.events[0]!;
   assert.equal(e.kind === "answer" && e.questionId, 8, "the words answer the plan's question");
   assert.deepEqual(github.tasks.map((x) => x.kind), ["plan"]);
@@ -793,7 +793,7 @@ test("free text answering a plan question changes the plan on every surface, wit
   const quoted = planned();
   const said = "> Someone else's idea: rewrite everything.\n<!-- hidden note -->\nKeep the parser where it is.\n```\ncode block\n```";
   const qd = await send(said, quoted, {}, { readers });
-  assert.deepEqual(qd.kind === "applied" && qd.reading.commands, [{ word: "plan", instructions: "Keep the parser where it is." }]);
+  assert.deepEqual(qd.kind === "applied" && qd.reading.commands, [{ word: "plan", instructions: "Keep the parser where it is.", issueText: "kept" }]);
 
   // A plain command and a question read as they always did.
   const yes = planned();

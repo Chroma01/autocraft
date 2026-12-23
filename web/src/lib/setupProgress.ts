@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { useApi, useQuery } from "../api/client";
 import type { MySettings, User } from "../api/types";
+import { holdsCredentials } from "../registry/permissions";
 
 export type SetupCheck = { id: "runner" | "discord"; done: boolean };
 
@@ -19,7 +20,7 @@ export type SetupProgress = {
  * while it may show. Viewers read nothing.
  */
 export function useSetupProgress(user: User, { always = false }: { always?: boolean } = {}): SetupProgress {
-  const staff = user.role !== "viewer";
+  const staff = holdsCredentials(user);
   const settings = useQuery("my-settings", (a) => a.me.settings.get(), { enabled: staff });
   const dismissed = !!settings.data?.setupDismissed;
   const read = staff && (always || (!!settings.data && !dismissed));

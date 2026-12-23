@@ -419,6 +419,10 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
   ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
+  // Why the author of an outside finding counted when a fix task listed it (src/task/review/outside-access.ts).
+  ["outside_findings", "access", "TEXT"],
+  // The last call of a session whose every prompt was gated ('' for none yet); another value than last_call_id, or none, is a session some prompt of which was not.
+  ["item_sessions", "gated_call_id", "TEXT"],
   // The run's first model call (task_runs.call_id holds its latest), for the self-evaluation's start-gap detector.
   ["task_runs", "first_call_id", "TEXT"],
   // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
@@ -720,6 +724,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],
+  // The failed reads in a row of the write access of the PR's approver at its landing, and the last one counted (src/merge/train/land.ts).
+  ["review_gates", "approver_failures", "INTEGER NOT NULL DEFAULT 0"],
+  ["review_gates", "approver_failed_at", "TEXT"],
   // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.
   ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
   // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
@@ -878,6 +885,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["access", "source_checked_at", "TEXT"],
   // The blocked row's GitHub account, so a renamed account stays blocked (src/dash/server/write-access.ts); NULL when it never signed in.
   ["access_blocks", "github_id", "INTEGER"],
+  // The GitHub account of the login a limit was lowered on, set when the login's access row is removed (src/data/access/roles.ts removeLogin), so
+  // the limit follows the account to a new login (addLoginByWrite); NULL while the login has its access row, or when it never had a GitHub id.
+  ["repo_level_limits", "github_id", "INTEGER"],
   // GitHub's repo identity (src/owners.ts keyById, keyOf): its databaseId, and its current name when that is not the key `name`.
   ["repos", "github_id", "INTEGER"],
   ["repos", "gh_name", "TEXT"],

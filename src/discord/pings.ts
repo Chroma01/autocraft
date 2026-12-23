@@ -71,7 +71,7 @@ export class Pings {
       if (this.#d.review && person(m)) {
         let job: (() => Promise<void>) | null = null;
         try {
-          job = await this.#d.review.take(m);
+          job = await this.#d.review.take(m, this.#namesBot(m));
         } catch (e) {
           this.#d.log(`discord: reading a message in a review channel failed: ${(e as Error).message}`);
         }
@@ -103,6 +103,17 @@ export class Pings {
     if (this.#botId && r.tags?.bot_id === this.#botId) this.#roles.add(r.id);
   }
 
+  /** Whether the message's text names the bot (`<@id>`, `<@!id>` or the bot's role). */
+  #mentions(m: PingMessage): boolean {
+    const text = m.content ?? "";
+    return !!this.#botId && (text.includes(`<@${this.#botId}>`) || text.includes(`<@!${this.#botId}>`) || [...this.#roles].some((r) => text.includes(`<@&${r}>`)));
+  }
+
+  /** Whether the message names the bot or replies to one of its messages, in any channel. */
+  #namesBot(m: PingMessage): boolean {
+    return this.#mentions(m) || (!!this.#botId && m.referenced_message?.author?.id === this.#botId);
+  }
+
   /**
    * A person's new message in a watched channel that names the bot in its text (`<@id>`, `<@!id>` or the bot's role), or replies
    * to one of the bot's messages; null for any other. Discord also lists the author of a replied-to message in `mentions`, so that
@@ -112,8 +123,7 @@ export class Pings {
   async #addressed(m: PingMessage): Promise<{ mentioned: boolean; ping: boolean } | null> {
     if (!this.#botId || !person(m)) return null;
     const toBot = m.referenced_message?.author?.id === this.#botId;
-    const text = m.content ?? "";
-    const mentioned = text.includes(`<@${this.#botId}>`) || text.includes(`<@!${this.#botId}>`) || [...this.#roles].some((r) => text.includes(`<@&${r}>`));
+    const mentioned = this.#mentions(m);
     if (!mentioned && !toBot) return null;
     return await isWatched(this.#d.db, m.channel_id) ? { mentioned, ping: mentioned && !toBot } : null;
   }

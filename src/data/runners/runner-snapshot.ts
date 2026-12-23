@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { loadPermissionDenials } from "../access/index.ts";
+import { loadPermissionDenials, type Denial } from "../access/index.ts";
 import { loadTrackedRepos } from "../control/index.ts";
 import { REVIEW_WINDOW_MS, unfinishedReview } from "../discord/reviews.ts";
 import { loadStartedWork } from "../control/started.ts";
@@ -20,8 +20,8 @@ import type { LoginLeases, LowerLogin, RunnerSnapshot, StartedWork, SweepState, 
 /** The reads of other modules the snapshot embeds; tests may pass fixed answers in their place. */
 export type SnapshotDeps = {
   started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; goal: string; startedBy: string; approvedBy: string | null; state: string }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
-  /** Non-write permission checks of every login with a live runner credential, by "login\nrepo", with when each was checked. */
-  denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, { checkedAt: string }>>;
+  /** The pairs of every login with a live runner credential that may not write, by "login\nrepo" (access Denial). */
+  denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, Denial>>;
 };
 const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials };
 
@@ -192,10 +192,13 @@ async function readTakerSignature(db: Db, now: number, deps: SnapshotDeps): Prom
     }
     return `${me}=${[...repos].sort().join(",")}`;
   });
-  // The takers' oldest cached denial: the signature changes when it expires, and not for a login that takes nothing now.
+  // The takers' oldest cached denial and the pairs an operator lowered: the signature changes when the denial expires or a limit is
+  // set or lifted, and not for a login that takes nothing now.
   const taking = new Set(takers.map((t) => t.login.toLowerCase()));
-  const oldest = [...denials].filter(([key]) => taking.has(key.slice(0, key.indexOf("\n")))).map(([, d]) => d.checkedAt).sort()[0];
-  const s = filtered.length ? `${sig.s}|items:${filtered.join(";")}` : sig.s;
+  const theirs = [...denials].filter(([key]) => taking.has(key.slice(0, key.indexOf("\n"))));
+  const oldest = theirs.flatMap(([, d]) => d.checkedAt ?? []).sort()[0];
+  const lowered = theirs.flatMap(([key, d]) => (d.checkedAt === null ? [key.replace("\n", "/")] : [])).sort();
+  const s = `${sig.s}${filtered.length ? `|items:${filtered.join(";")}` : ""}${lowered.length ? `|lowered:${lowered.join(",")}` : ""}`;
   return oldest ? `${s}|${oldest}` : s;
 }
 

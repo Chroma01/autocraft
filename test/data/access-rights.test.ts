@@ -31,8 +31,10 @@ both("bindGithubId binds once and then compares, whatever the letter case of the
   assert.equal(await access.bindGithubId(db, "ALICE", 7), "ok");
   assert.equal(await access.bindGithubId(db, "Alice", 8), "mismatch");
   assert.equal(await access.bindGithubId(db, "nobody", 7), "mismatch");
-  assert.equal((await access.actorOf(db, "alice", 7))?.login, "Alice");
-  assert.equal(await access.actorOf(db, "alice", 8), null);
+  assert.equal((await access.actorOf(db, "alice", 7, "app"))?.login, "Alice");
+  assert.equal(await access.actorOf(db, "alice", 8, "app"), null);
+  await access.setRepoLimit(db, "boss", { login: "ALICE", repo: "app", level: "read" });
+  assert.deepEqual([(await access.actorOf(db, "alice", 7, "app"))?.lowered, (await access.actorOf(db, "alice", 7, "lib"))?.lowered], ["read", null]);
 });
 
 both("loadAccess and loginsWithRole answer for logins in any letter case", async ({ db }) => {
@@ -52,8 +54,8 @@ both("savePermissions upserts in one batch and keeps the last of a repeated pair
   ]);
   await access.savePermissions(db, [{ login: "bob", repo: "app", permission: "none", checkedAt: "2026-02-01T00:00:00.000Z" }]);
   const m = await access.loadPermissions(db, [{ login: "ALICE", repo: "app" }, { login: "Bob", repo: "app" }, { login: "bob", repo: "lib" }]);
-  assert.equal(m.get(access.permKey("alice", "app"))?.permission, "write");
-  assert.equal(m.get(access.permKey("bob", "app"))?.permission, "none");
+  assert.equal(m.get(access.permKey("alice", "app"))?.source?.level, "write");
+  assert.equal(m.get(access.permKey("bob", "app"))?.source?.level, "none");
   assert.equal(m.size, 2);
   assert.equal(await access.endPermissions(db, ["ALICE"]), 1);
 });

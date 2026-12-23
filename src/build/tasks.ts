@@ -457,7 +457,7 @@ export async function finishTask(db: Db, envId: string, id: number, body: unknow
   return await saveFinish(db, envId, id, { results, summary, sandbox, failed: o.failed === true }).catch(mapped);
 }
 
-const scopeOf = (hidden: string[], staff: boolean) => ({ hiddenRepos: hidden, staff });
+const scopeOf = (hidden: string[], staff: boolean, privateIn?: string[]) => ({ hiddenRepos: hidden, staff, ...(privateIn && { privateIn }) });
 
 /** Cancels a task at once. An active one stays listed in its worker's claim and heartbeat responses for two minutes, so the worker kills it. */
 export async function cancelTask(db: Db, id: unknown, by: string): Promise<BuildTask> {
@@ -506,8 +506,8 @@ export async function privateClockStart(db: Db, queuedAt: string): Promise<numbe
 export { privateStepExpr } from "../data/build/index.ts";
 
 /** Newest first, keyset-paged by id. `hidden` repos are left out, and the security fix's tasks unless `staff`. */
-export async function listTasks(db: Db, f: TaskFilter, hidden: string[] = [], staff = true): Promise<TaskPage> {
-  return await loadTaskPage(db, f, scopeOf(hidden, staff)).catch(mapped);
+export async function listTasks(db: Db, f: TaskFilter, hidden: string[] = [], staff = true, privateIn?: string[]): Promise<TaskPage> {
+  return await loadTaskPage(db, f, scopeOf(hidden, staff, privateIn)).catch(mapped);
 }
 
 export type { BuildSummary };

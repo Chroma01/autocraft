@@ -9,10 +9,10 @@ import { putRepos } from "./helpers/repos.ts";
 const T = "2026-11-01T00:00:00.000Z";
 const as = (role: string) => ({
   method: "GET", path: "", params: {}, query: new URLSearchParams(), form: new URLSearchParams(), csrf: "", nonce: "",
-  user: { login: "u1", role, canWrite: async () => false, canRead: async (r: string) => r === "app" },
+  user: { login: "u1", role, canWrite: async (r: string) => r === "app", canRead: async (r: string) => r === "app" },
 }) as never;
 
-test("a maintainer's audit log leaves out rows of repos they cannot see and the abuse protections", async () => {
+test("a writer's audit log leaves out rows of repos they cannot write and the abuse protections", async () => {
   const db = await connectDb(":memory:");
   await putRepos(db, [{ name: "app", visibility: "private" }, { name: "secret", visibility: "private" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "app", added_by: "op", added_at: T, pipeline: 1 }, { name: "secret", added_by: "op", added_at: T, pipeline: 1 }]));

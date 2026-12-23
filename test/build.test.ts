@@ -23,6 +23,7 @@ import { scopeToTracked } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "build-test-"));
@@ -264,9 +265,10 @@ describe("dashboard API", () => {
     await addLogin(db, "cli", "boss", "operator", null);
     await addLogin(db, "cli", "viewer1", "viewer", null);
     await addLogin(db, "cli", "maint1", "maintainer", null);
+    await grantWrite(db, "maint1");
     await scopeToTracked(db);
     const perms = join(dir, "perms.json");
-    writeFileSync(perms, "{}");
+    writeFileSync(perms, JSON.stringify({ maint1: { "open-app": "write", vault: "write" } }));
     const s = await startServer({
       config: loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: join(dir, "build.db"), AUTOCRAFT_DEV_PERMS: perms }),
       db, provider: new FakeProvider(perms), routes: apiRoutes(),

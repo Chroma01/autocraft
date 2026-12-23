@@ -3,10 +3,15 @@ import type { AliasableExpression, Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { appIdentity } from "../control/fragments.ts";
+import { GITHUB_WRITE_WORDS } from "../../permissions/github-words.ts";
+import { limitCounts } from "./limits.ts";
 import { HOLD_MAX } from "./permissions.ts";
 
 const one = (eb: kx.AnyEb) => eb.lit(1).as("one");
-const WRITE = ["write", "maintain", "admin"];
+/** An operator lowered the login in `loginCol` below write on the repo: every limit is (limits.ts). */
+const lowered = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex, repoCol: kx.Ex): Expression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.repo_level_limits as wl").select(one(eb)).where(kx.ciEq(db, "wl.login", kx.exprOf(eb, loginCol))).where("wl.repo", "=", kx.exprOf(eb, repoCol))
+    .where((e: kx.AnyEb) => limitCounts(db, e, "wl.login")));
 
 /** The `access.role` of the login in `loginCol`, or null. */
 export const roleOfLogin = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): Expression<string | null> =>
@@ -20,16 +25,18 @@ export const isOperator = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): AliasableExpr
 export const isStaff = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.access as as_").select(one(eb)).where(kx.ciEq(db, "as_.login", kx.exprOf(eb, loginCol))).where("as_.role", "in", ["operator", "maintainer"]));
 
-/** The login is an operator, or a maintainer an operator added (not by GitHub write access): whose words count as a maintainer's on any repo. */
-export const isAddedStaff = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): AliasableExpression<SqlBool> =>
-  eb.exists(kx.schemaEb(eb).selectFrom("main.access as ad").select(one(eb)).where(kx.ciEq(db, "ad.login", kx.exprOf(eb, loginCol))).where("ad.role", "in", ["operator", "maintainer"]).where("ad.source", "is", null));
-
 /**
- * The `access` row under `alias` grants its role now (roles.ts roleLive): an operator's row, or a `github` row GitHub confirmed within
- * HOLD_MAX of `nowMs`. Every statement that reads a role alone for a credential or a Task Runner adds it.
+ * The login holds `credentials` (src/permissions/model.ts): an operator, or a person above viewer with write on a tracked repo,
+ * confirmed after `afterMs` (HOLD_MAX ago unless given). Every statement that reads a credential or a Task Runner adds it.
  */
-export const roleLiveExpr = (eb: kx.AnyEb, alias: string, nowMs: number): AliasableExpression<SqlBool> =>
-  eb.or([eb(eb.ref(`${alias}.source`), "is", null), eb(eb.ref(`${alias}.source_checked_at`), ">", eb.val(new Date(nowMs - HOLD_MAX).toISOString()))]) as AliasableExpression<SqlBool>;
+export function holdsCredentialsExpr(db: Db, eb: kx.AnyEb, loginCol: kx.Ex, nowMs: number, afterMs: number = nowMs - HOLD_MAX): AliasableExpression<SqlBool> {
+  return eb.exists(kx.schemaEb(eb).selectFrom("main.access as hc").select(one(eb)).where(kx.ciEq(db, "hc.login", kx.exprOf(eb, loginCol)))
+    .where((e: kx.AnyEb) => e.or([
+      e("hc.role", "=", "operator"),
+      e.and([e("hc.role", "=", "maintainer"), e.exists(kx.schemaEb(e).selectFrom("main.tracked_repos as ht_r").select(one(e))
+        .where((x: kx.AnyEb) => writePermission(db, x, "hc.login", "ht_r.name", new Date(afterMs).toISOString())))]),
+    ])));
+}
 
 /** `mcp_tokens` rows of kind `runner` that have not expired, as a table expression named `alias`. */
 export function liveRunnerCredential(eb: kx.AnyEb, alias: string, nowIso: string) {
@@ -40,17 +47,17 @@ export function liveRunnerCredential(eb: kx.AnyEb, alias: string, nowIso: string
 export const credentialLogin = (eb: kx.AnyEb, tokenIdCol: kx.Ex): Expression<string | null> =>
   kx.schemaEb(eb).selectFrom("main.mcp_tokens as ct").select("ct.login").where("ct.id", "=", kx.exprOf(eb, tokenIdCol)) as unknown as Expression<string | null>;
 
-/** A cached write or better permission of the login on the repo exists, optionally checked after a time. */
+/** The login may write to the repo: a cached write or better permission exists, optionally checked after a time, and no operator lowered it. */
 export function writePermission(db: Db, eb: kx.AnyEb, loginCol: kx.Ex, repoCol: kx.Ex, afterIso?: string): AliasableExpression<SqlBool> {
   return eb.exists(kx.schemaEb(eb).selectFrom("main.repo_permissions as wp").select(one(eb))
-    .where(kx.ciEq(db, "wp.login", kx.exprOf(eb, loginCol))).where("wp.repo", "=", kx.exprOf(eb, repoCol)).where("wp.permission", "in", WRITE)
-    .$if(!!afterIso, (b) => b.where("wp.checked_at", ">", afterIso!)));
+    .where(kx.ciEq(db, "wp.login", kx.exprOf(eb, loginCol))).where("wp.repo", "=", kx.exprOf(eb, repoCol)).where("wp.permission", "in", [...GITHUB_WRITE_WORDS])
+    .where((e: kx.AnyEb) => e.not(lowered(db, e, "wp.login", "wp.repo"))).$if(!!afterIso, (b) => b.where("wp.checked_at", ">", afterIso!)));
 }
 
-/** When GitHub last confirmed the login's write permission on the repo, or null. */
+/** When GitHub last confirmed the login's write permission on the repo, or null; null too once an operator lowered it. */
 export const writeCheckedAt = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex, repoCol: kx.Ex): AliasableExpression<string | null> =>
   kx.schemaEb(eb).selectFrom("main.repo_permissions as wc").select((e: kx.AnyEb) => e.fn.max("wc.checked_at").as("at"))
-    .where(kx.ciEq(db, "wc.login", kx.exprOf(eb, loginCol))).where("wc.repo", "=", kx.exprOf(eb, repoCol)).where("wc.permission", "in", WRITE) as unknown as AliasableExpression<string | null>;
+    .where(kx.ciEq(db, "wc.login", kx.exprOf(eb, loginCol))).where("wc.repo", "=", kx.exprOf(eb, repoCol)).where("wc.permission", "in", [...GITHUB_WRITE_WORDS]).where((e: kx.AnyEb) => e.not(lowered(db, e, "wc.login", "wc.repo"))) as unknown as AliasableExpression<string | null>;
 
 /** `discord_links.login` of a user hash. */
 export const linkedLogin = (eb: kx.AnyEb, userHashCol: kx.Ex): Expression<string | null> =>

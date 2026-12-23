@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
+import { grantWrite } from "./helpers/writers.ts";
 
 // Every user-local window, the hold included, at a fifth: a 25 s hold is 5 s, the full retry every second. Read on import.
 process.env.AUTOCRAFT_REMOTE_TIME_SCALE = "0.2";
@@ -34,6 +35,7 @@ describe("long-polling claims", async () => {
   const tokens: Record<string, { token: string; id: number }> = {};
   for (const login of ["bob", "carol", "dave", "erin", "frank"]) {
     await addLogin(db, "cli", login, "maintainer", null);
+    await grantWrite(db, login);
     const t = await createToken(db, login, "runner", { kind: "runner" });
     tokens[login] = { token: t.token, id: t.row.id };
     await db.prepare("INSERT INTO repo_permissions (login, repo, permission, checked_at) VALUES (?, 'photocraft', 'write', ?) ON CONFLICT (login, repo) DO UPDATE SET permission = excluded.permission, checked_at = excluded.checked_at").run(login, new Date().toISOString());
@@ -152,6 +154,7 @@ describe("long-polling claims", async () => {
 
   test("a claim of a login whose permission nothing can read is passed over as a no: no lease and no reason", async () => {
     await addLogin(db, "cli", "gina", "maintainer", null);
+    await grantWrite(db, "gina");
     const t = await createToken(db, "gina", "runner", { kind: "runner" });
     tokens.gina = { token: t.token, id: t.row.id };
     const id = await enqueue();

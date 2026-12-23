@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { isAddedStaff } from "../access/fragments.ts";
+import { isOperator, isStaff, writePermission } from "../access/fragments.ts";
 import { pipelineOn } from "../control/fragments.ts";
 import { followupParentOf } from "../effects/fragments.ts";
 import { startedExpr } from "../control/started.ts";
@@ -13,7 +13,7 @@ type Row = { repo: string; number: number | string; kind: string; state: string;
 
 /**
  * Items created since `dayAgo`, in repos with the pipeline on, with nothing started, whose author (a follow-up issue AutoCraft filed for a PR counts as that PR's author) is outside: not a collaborator by
- * association, not a bot, not an operator or maintainer, not one of `own` (lower case). `bots` are the review bot logins
+ * association, not a bot, not an operator, not a person with write on the repo, not one of `own` (lower case). `bots` are the review bot logins
  * (lower case) that count as bots when the author type is unknown. 1 statement.
  */
 export async function loadCandidates(db: Db, o: { dayAgo: string; own: string[]; bots: string[] }): Promise<Candidate[]> {
@@ -46,7 +46,8 @@ export async function loadCandidates(db: Db, o: { dayAgo: string; own: string[];
           eb.and([eb("b.author_type", "is", null), eb.or([eb(lowered, "=", "github-actions"), kx.inList(db, lowered, o.bots)])]),
         ])),
         kx.inList(db, lowered, o.own, "text", true),
-        eb.not(isAddedStaff(db, eb, "b.author")),
+        eb.not(isOperator(db, eb, "b.author")),
+        eb.not(eb.and([isStaff(db, eb, "b.author"), writePermission(db, eb, "b.author", "b.repo")])),
       ]);
     })) as Row[];
   // In key order, as the groups are visited: an ORDER BY would make SQLite walk every item.

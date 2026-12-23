@@ -9,9 +9,11 @@
 // back no pool: the workspace moves to a new volume, and pods left on the node are deleted.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { computeCapacity, poolRoom, toCapNode, type CapNode } from "../src/build/capacity.ts";
 import { createEnv, envSettings, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
@@ -101,6 +103,7 @@ function breakClone(): void {
 type Pod = Omit<KPod, "spec"> & { spec: Record<string, any> };
 const matches = (labels: Record<string, string> | undefined, selector: string) => selector.split(",").every((kv) => labels?.[kv.split("=")[0]!] === kv.split("=")[1]);
 const DIFF = Buffer.from("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-hello\n+hello, workspace\n");
+const PACKED = gzipSync(DIFF);
 const POD_COMMIT = "c".repeat(40);
 
 class FakeKube implements KubeApi {
@@ -161,6 +164,7 @@ class FakeKube implements KubeApi {
       return ok(`WS ok ${POD_COMMIT}\n`);
     }
     if (argv[0] === WS_POD_PATH && argv[1] === "run" && argv.includes("cat-file")) return ok(`WS exited ${this.kept ? 0 : 128} 15 0\n`);
+    if (argv[0] === WS_POD_PATH && argv[1] === "run" && argv.includes("checkpoint")) return ok(`WS exited 0 15 0\n${DIFF.length} ${PACKED.length} ${createHash("sha256").update(PACKED).digest("hex")}\n`);
     if (argv[0] === WS_POD_PATH && argv[1] === "run") return ok("WS exited 0 15 0\n");
     if (argv[0] === WS_POD_PATH && argv[1] === "put") {
       this.put = Buffer.isBuffer(opts.stdin) ? opts.stdin : null;
@@ -168,7 +172,7 @@ class FakeKube implements KubeApi {
     }
     // The Cargo.lock diff a fetch returns.
     if (argv[0] === "git" && argv.includes("diff")) return ok("");
-    if (argv[0] === "head") return this.checkpointFails ? { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.from("no"), truncated: false } : ok(DIFF);
+    if (argv[0] === "head") return this.checkpointFails ? { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.from("no"), truncated: false } : ok(PACKED);
     return { exitCode: 2, stdout: Buffer.from("WS error usage unknown\n"), stderr: Buffer.alloc(0), truncated: false };
   }
   /** The scheduler cannot place the pod. */
@@ -583,6 +587,7 @@ test("a kept volume is dropped only when its node is gone, and never while it ho
   assert.equal(w.pvc, volume);
   assert.ok(kube.pvcs.has(volume), "never dropped while it holds work no checkpoint has");
 
+  kube.put = null;
   // With a good checkpoint, a node that is gone loses its volume and the workspace rebuilds on a new one.
   await db.run(db.k.updateTable("workspaces").set({ checkpoint: DIFF, checkpoint_at: iso(clock), checkpoint_error: null }).where("id", "=", id));
   kube.nodes.delete("node-a");
@@ -598,6 +603,7 @@ test("a kept volume is dropped only when its node is gone, and never while it ho
   w = (await getWorkspace(db, id))!;
   assert.equal(w.state, "ready");
   assert.equal(w.restored?.split(" ")[0], "checkpoint", "rebuilt from the checkpoint");
+  assert.deepEqual(kube.put, DIFF, "a checkpoint stored uncompressed goes in as it is");
 });
 
 test("the opt-level config names only the workspace's members, and only names a cargo config can hold", () => {
@@ -825,6 +831,23 @@ test("a seed the API server cannot pass to its node's kubelet starts again off t
     delete deps.capacity;
     await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "cut"));
   }
+});
+
+test("an unchanged checkpoint moves its time without being read or stored again", async () => {
+  const id = await readyWorkspace();
+  const pod = (await getWorkspace(db, id))!.pod;
+  const reads = () => kube.execs.filter((a, i) => a[0] === "head" && kube.execPods[i] === pod).length;
+  const before = reads();
+  clock += CHECKPOINT_EVERY_MS + 60_000;
+  await pass();
+  const first = (await getWorkspace(db, id))!.checkpoint_at;
+  clock += CHECKPOINT_EVERY_MS + 60_000;
+  await pass();
+  assert.ok((await getWorkspace(db, id))!.checkpoint_at! > first!);
+  assert.equal(reads(), before + 1);
+  assert.deepEqual(Buffer.from((await getCheckpoint(db, id))!), DIFF);
+  await endWorkspace(db, id, clock);
+  await pass();
 });
 
 test("a failing checkpoint keeps its schedule across another environment's pass", async () => {

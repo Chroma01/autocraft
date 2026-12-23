@@ -12,7 +12,7 @@ import { mayRunRepo } from "../repo-access.ts";
 import type {
   AccessOverview, AuditEntry, TrustedUser, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
-import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setAgentLimits, setRole } from "../../access.ts";
+import { AccessError, addLogin, getAccess, isRole, lowerLevel, LOGIN, listAccess, peopleLevels, personLevels, removeLogin, restoreLevel, ROLES, setAgentLimits, setRole, type PersonLevels } from "../../access.ts";
 import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional-checks.ts";
 import { setWorkspaceExcluded, workspaceExcluded } from "../../sandbox/workspace.ts";
 import { isFeature, repoSwitches, shownFeatures } from "../../build/features.ts";
@@ -28,7 +28,7 @@ import { dropPostingAuthorization } from "../../remote/restricted.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { allVisibleRepos, hiddenRepos, scanRepos, visibleRepos } from "./visible.ts";
-import { canSeeInternals } from "./staff.ts";
+import { may, reposWith } from "../repo-access.ts";
 import type { Db } from "../../db/index.ts";
 import { readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type MergeSettingsPatch } from "../../merge/settings.ts";
@@ -36,6 +36,7 @@ import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
 import { repoKeyOf } from "./item-ref.ts";
+import { hiddenInternals, internalRepos, isWriter, seesInternals } from "./visible.ts";
 
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
@@ -44,7 +45,7 @@ const AUDIT_PAGE = 50;
 export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWith("github-app-") || a.startsWith("github-mention-") || a.startsWith("app-") || a.startsWith("account-") || a.startsWith("mcp-token-") || a.startsWith("runner-") || ["session-revoke", "sign-in", "sign-in-refused", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "transcript-store",
     "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key"].includes(a);
 export const AUDIT_ACTIONS = [
-  "answer", "decision-reassign", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces", "access-agent-limits",
+  "answer", "decision-reassign", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces", "access-agent-limits", "access-lower", "access-restore",
   "session-revoke", "mcp-token-create", "mcp-token-revoke", "mcp-token-replace", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "call-steer", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "repo-renamed", "repo-duplicate", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
   "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "home-owner", "owners-explicit", "review-post", "review-edit", "batch-again", "main-fast-forward", "main-merge", "reopen", "backlog-bulk", "withdraw",
   "single-merge-max", "merge-train-depth", "merge-train-note", "merge-dry-run", "merge-settings", "flake-forget", "merge-train-depth", "merge-train-note", "merge-check", "merge-check-update", "merge-check-setting", "ci-check", "ci-check-update", "ci-check-end", "ci-setting", "ci-rerun", "label-create", "batch-pr-close", "batch-pr-edit", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
@@ -195,8 +196,11 @@ export async function listContributors(db: Db, req: Req): Promise<ContributorLis
   for (const c of rows) byTier[TIER[c.tier]]++;
   if (tier) rows = rows.filter((c) => TIER[c.tier] === tier);
   rows.sort((a, b) => (desc ? -sort(a, b) : sort(a, b)) || a.login.localeCompare(b.login));
-  const operator = canSeeInternals(req);
-  return { rule, total: rows.length, byTier, contributors: rows.slice(offset, offset + limit).map((c) => toContributor(c, rule, operator)) };
+  // The override note is private to the internals of a repo the contributor is seen on; one seen on none of them, only to who sees every repo's.
+  const inside = req.user.role === "operator" ? null : await internalRepos(db, req);
+  const everywhere = inside === null || await seesInternals(db, req, null);
+  const noted = (c: Row): boolean => inside === null || (c.repos ? c.repos.split(",").some((r) => inside.has(r)) : everywhere);
+  return { rule, total: rows.length, byTier, contributors: rows.slice(offset, offset + limit).map((c) => toContributor(c, rule, noted(c))) };
 }
 
 function ruleOf(v: Record<string, unknown>): WhitelistRule {
@@ -275,20 +279,22 @@ export async function override(db: Db, req: Req, lookup: GithubUserLookup): Prom
 
 // ---- tracked repos ---------------------------------------------------------
 
-/** Every known repo's settings; a maintainer by GitHub write access reads only those of the repos it sees. */
+/** The settings of every repo the requester holds `settings` on; an operator's are every known repo's. */
 export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
+  const held = req.user.role === "operator" ? null : await reposWith(db, req.user, "settings", await allVisibleRepos(db, req));
+  if (held && !held.size) throw new HttpError(403, "the repo settings need write access to the repo");
   const rows = await repoRows(db, req);
-  if (!req.user.auto) return rows;
-  const visible = new Set(await allVisibleRepos(db, req));
-  return rows.filter((r) => visible.has(r.name));
+  return held ? rows.filter((r) => held.has(r.name)) : rows;
 }
 
-/** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who read every repo's (allRepos). */
+/** GET /api/repos/settings?name=: one repo's settings (the repo page), for those who hold `settings` on it. */
 export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the repo settings");
+  if (req.user.role === "viewer") throw new HttpError(403, "the repo settings need write access to the repo");
   const name = await repoNamed(req.query.get("name"));
-  if (req.user.auto && !(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
+  if (req.user.role !== "operator") {
+    if (!(await allVisibleRepos(db, req)).includes(name)) throw new HttpError(404, `${shownRepo(name)} is not a known repo`);
+    if (!await may(req.user, "settings", name)) throw new HttpError(403, "the repo settings need write access to the repo");
+  }
   return await oneRepo(db, req, name);
 }
 
@@ -413,11 +419,13 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
   const perLogin = new Map<string, number>();
   for (const s of sessions) perLogin.set(s.login.toLowerCase(), (perLogin.get(s.login.toLowerCase()) ?? 0) + 1);
   const defaults = await readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name, SETTINGS.agentBuildSlots.name]);
+  const rows = await listAccess(db);
+  const levels = new Map((await peopleLevels(db, rows.map((r) => ({ login: r.login, role: r.role })))).map((p) => [p.login, p.repos]));
   return {
-    entries: (await listAccess(db)).map((r) => ({
+    entries: rows.map((r) => ({
       login: r.login, role: r.role, addedBy: r.added_by, addedAt: r.added_at, note: r.note, sessions: perLogin.get(r.login.toLowerCase()) ?? 0,
       agentWorkspaces: r.agent_workspaces_max === null ? null : Number(r.agent_workspaces_max), agentBuilds: r.agent_build_slots_max === null ? null : Number(r.agent_build_slots_max),
-      viaGithub: r.source === "github",
+      repos: repoSummary(levels.get(r.login) ?? []),
     })),
     blocks: await listAccessBlocks(db),
     sessions: sessions.map((s) => ({
@@ -429,6 +437,36 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
     serviceTokens: cfAccessConfig() !== null,
     agentDefaults: { workspaces: defaults.agentWorkspacesPerLogin, builds: Math.min(defaults.agentBuildSlotsPerLogin, defaults.agentBuildSlots) },
   };
+}
+
+/** What the access list shows of a person's repos: how many at each level, and the ones they are lowered on. */
+function repoSummary(repos: PersonLevels["repos"]) {
+  const at = (level: string | null) => repos.filter((r) => r.level === level).length;
+  return { write: at("write"), read: at("read"), none: at("none"), unread: at(null), lowered: repos.filter((r) => r.lowered).map((r) => r.repo) };
+}
+
+/** GET /api/access/levels?login=: an operator reads one person's level on every tracked repo. */
+export async function accessLevels(db: Db, req: Req): Promise<PersonLevels> {
+  requireOperator(req, "manage access");
+  return await refused(async () => await personLevels(db, required(req.query.get("login"), "login")));
+}
+
+/** POST /api/access/lower `{login, repo, level}`: an operator lowers a person on one repo to read or none. */
+export async function accessLower(db: Db, req: Req): Promise<PersonLevels> {
+  requireOperator(req, "manage access");
+  const b = body(req);
+  const login = required(b.login, "login");
+  await refused(async () => await lowerLevel(db, req.user.login, login, required(b.repo, "repo"), b.level));
+  return await accessLevels(db, { ...req, query: new URLSearchParams({ login }) });
+}
+
+/** POST /api/access/restore `{login, repo}`: lifts what an operator lowered. */
+export async function accessRestore(db: Db, req: Req): Promise<PersonLevels> {
+  requireOperator(req, "manage access");
+  const b = body(req);
+  const login = required(b.login, "login");
+  await refused(async () => await restoreLevel(db, req.user.login, login, required(b.repo, "repo")));
+  return await accessLevels(db, { ...req, query: new URLSearchParams({ login }) });
 }
 
 const roleOf = (v: unknown) => {
@@ -517,20 +555,20 @@ export async function revokeAgentToken(db: Db, req: Req): Promise<AccessOverview
 }
 
 export async function auditLog(db: Db, req: Req): Promise<AuditPage> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the audit log");
+  if (!await isWriter(db, req)) throw new HttpError(403, "the audit log needs write access to a tracked repo");
   const q = req.query;
   const login = (q.get("login") ?? "").trim().slice(0, 100);
   const action = q.get("action") ?? "";
   const operator = isOperator(req);
-  // Maintainers see only listed actions that are not operator-only; an action nobody listed stays hidden.
+  // Anyone below operator sees only listed actions that are not operator-only; an action nobody listed stays hidden.
   const actions = operator ? AUDIT_ACTIONS : AUDIT_ACTIONS.filter((a) => !operatorOnly(a));
   if (action && !actions.includes(action)) throw new HttpError(400, "unknown action");
   const limit = int(q.get("limit"), AUDIT_PAGE, 1, 500, "limit");
   const offset = int(q.get("offset"), 0, 0, 1e9, "offset");
-  // Security rows name their repo first in the target (`<repo>:scan:<id>`, `<repo>:finding:<n>`); a maintainer sees those of repos whose
-  // scans it sees (scanRepos). Every other row that names a repo in its target is left out for a maintainer who cannot see the repo.
-  const [visible, hidden] = operator ? [[], []] : await Promise.all([visibleRepos(db, req).then((v) => scanRepos(db, req, v)), hiddenRepos(db, req)]);
-  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible, hidden: [...hidden], actions }) });
+  // Below operator, a row is read only when its target names a repo whose internals the reader sees; security rows name it first
+  // (`<repo>:scan:<id>`, `<repo>:finding:<n>`). Rows that name no repo are the instance's, for operators.
+  const [inside, hidden] = operator ? [new Set<string>(), []] : await Promise.all([internalRepos(db, req), hiddenInternals(db, req)]);
+  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible: [...inside], repos: [...inside], hidden: [...hidden], actions }) });
   const entries: AuditEntry[] = rows.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: r.details }));
   return { entries, total, actions };
 }
@@ -598,10 +636,11 @@ export async function setMergeCheckRoute(db: Db, req: Req): Promise<{ repo: stri
   return { repo: name, on, changed };
 }
 
-/** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report; operators and maintainers who see the repo. */
+/** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report, for those who see its internals. */
 export async function mergeReportRoute(db: Db, req: Req, repo: string): Promise<MergeReport> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the merge report");
+  if (req.user.role === "viewer") throw new HttpError(403, "the merge report needs write access to the repo");
   if (!(await visibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repository you can see`);
+  if (!await seesInternals(db, req, repo)) throw new HttpError(403, "the merge report needs write access to the repo");
   const raw = req.query.get("days");
   const days = raw === null ? 14 : Number(raw);
   if (!Number.isInteger(days) || days < 1 || days > 90) throw new HttpError(400, "days must be a whole number from 1 to 90");

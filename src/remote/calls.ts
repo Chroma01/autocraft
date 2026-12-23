@@ -1,6 +1,7 @@
 // Task Runner calls (the user-local mode): the caller queues a call and waits for its reply, a Task Runner claims it,
 // heartbeats while it runs and submits the reply. The rows and their writers live in the runners module
 // (src/data/runners); this file holds the rules: the claim order, eligibility, the lease routes' checks and the caller's poll.
+import { refreshLeaseLevels } from "./permission.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { allocation, callQueue, GivenBackError, ItemWithdrawnError, NoTakerError, RepoDisabledError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
 import { packPrompt } from "../agents/runs.ts";
@@ -236,13 +237,16 @@ export async function pruneRemote(db: Db, nowMs: number = Date.now()): Promise<v
   await pruneLiveEvents(db, nowMs);
 }
 
+/** Reads a lease's user's levels again before its lease is judged. */
+const levelsOf = (db: Db) => (login: string): Promise<void> => refreshLeaseLevels(db, login);
+
 /**
  * The call a lease secret belongs to while its lease is live (a lost lease is ended first), or null. For the per-lease
  * routes: bundle, heartbeat, submit, the task MCP servers and the tarball. The lease lives only while the Task Runner
- * credential that claimed it lives and its login is still a maintainer or operator.
+ * credential that claimed it lives and its login may run tasks; while GitHub cannot say whether it may, a running lease goes on.
  */
 export async function liveLease(db: Db, secret: string | undefined, nowMs: number = Date.now()): Promise<LiveLease | null> {
-  return secret ? await runners.loadLiveLease(db, secret, nowMs) : null;
+  return secret ? await runners.loadLiveLease(db, secret, nowMs, levelsOf(db)) : null;
 }
 
 /**
@@ -813,10 +817,10 @@ const rootless = (v: unknown, root: string | null): unknown => (root && v !== un
 
 /** The task bundle of a live lease, worded for the harness that claimed it, with the lease's time limit, or null. */
 export async function bundleOf(db: Db, secret: string | undefined): Promise<TaskBundle | null> {
-  const l = secret ? await runners.loadLeaseBundle(db, secret, Date.now()) : null;
+  const l = secret ? await runners.loadLeaseBundle(db, secret, Date.now(), levelsOf(db)) : null;
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
-  const { itemSession: _stored, workspaceTools: _enforced, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
+  const { itemSession: _stored, workspaceTools: _enforced, writersOnly: _gated, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
   const room = l.lease.leaseTimeoutMs === null ? null : Math.floor(l.lease.leaseTimeoutMs / 1000);
   // The cut applies to the limit each helper runs to: the fixed one, and the cap of the progress limits.
   const cut = room === null ? {} : { timeoutSeconds: Math.min(b.timeoutSeconds, room), ...(b.capSeconds !== undefined && { capSeconds: Math.min(b.capSeconds, room) }) };
@@ -838,11 +842,11 @@ export async function leaseHeartbeat(db: Db, secret: string | undefined, raw: un
   // A progress line names paths below the claim's path root: the lease is read first for its root (a heartbeat without one is a single statement).
   let root: string | null = null;
   if (text !== null) {
-    const l = await runners.loadLiveLease(db, secret, nowMs);
+    const l = await runners.loadLiveLease(db, secret, nowMs, levelsOf(db));
     if (!l) return null;
     root = l.root;
   }
-  const beat = await runners.heartbeatLease(db, secret, { progress: progressLine(text === null ? null : unrooted(text, root)), phase: h?.phase ?? null }, nowMs);
+  const beat = await runners.heartbeatLease(db, secret, { progress: progressLine(text === null ? null : unrooted(text, root)), phase: h?.phase ?? null }, nowMs, levelsOf(db));
   if (!beat) return null;
   if (!beat.steer) return { ok: true };
   const ack = h?.steerAck;

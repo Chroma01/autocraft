@@ -7,6 +7,7 @@
 // them among the parts, and the report's outcome for each becomes an outside part when the run ends.
 import { SCOPE_SENTENCES, type KindModule } from "../contract.ts";
 import { listOutside, outsideOutcomes, outsideSummary } from "../outside.ts";
+import { countedParts, leftOut } from "../review/outside-access.ts";
 import { fixText, listOf } from "./prompt-text.ts";
 import { descriptionOf, pushingEnd } from "./report.ts";
 
@@ -16,13 +17,20 @@ export const fixKind: KindModule = {
   // A fix-up the planner started for outside findings alone (TaskTrigger.outsideOnly) that finds none to list has nothing to do:
   // its listing and the reading it stored end what started it. One whose listing failed ends as that infra failure, so the retry
   // rule tries it again and lists then; it ran no session, so it counts as no outside fix-up (outsideCounts).
-  beforeRun: async (db, task, inputs) => {
-    const { parts: outside, failed } = await listOutside(db, task, inputs, new Date().toISOString());
+  beforeRun: async (db, task, inputs, { begun }) => {
+    const at = new Date().toISOString();
+    // A part planned from a finding whose author does not count is not made, by a task queued with it either (countedParts).
+    if (task.trigger.parts?.length) {
+      const left = new Set(countedParts(await inputs.parts(db, task.item), at).flatMap((p) => (leftOut(p) ? [p.n] : [])));
+      const parts = task.trigger.parts.filter((n) => !left.has(n));
+      if (parts.length < task.trigger.parts.length) task = { ...task, trigger: { ...task.trigger, parts, ...(!parts.length && { outsideOnly: true as const }) } };
+    }
+    const { parts: outside, failed, revoked } = await listOutside(db, task, inputs, at, begun);
     if (failed && task.trigger.outsideOnly) return { end: { end: "infra", ...failed } };
     if (!outside.length && task.trigger.outsideOnly) {
-      return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No outside finding is left to check: each is settled or was listed by an earlier fix-up." } } };
+      return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "No finding is left to work on: each is settled, was listed by an earlier fix-up, or is by someone whose write access is not confirmed." } }, ...(revoked && { revoked }) };
     }
-    return { task: outside.length ? { ...task, trigger: { ...task.trigger, outside } } : task };
+    return { task: outside.length ? { ...task, trigger: { ...task.trigger, outside } } : task, ...(revoked && { revoked }) };
   },
   prompt: (input) => fixText(input),
   scopeSentence: (task) => scopeOf(task.trigger.parts ?? [], (task.trigger.outside ?? []).map((p) => p.n), task.trigger.outsideLast === true),
@@ -33,10 +41,13 @@ export const fixKind: KindModule = {
     const description = descriptionOf(report, parts);
     const listed = task.trigger.outside ?? [];
     const outside = outsideOutcomes(report, listed);
-    const also = { ...(description && { description }), ...(outside.length && { outside }), ...(listed.length && { outsideN: Math.max(...listed.map((p) => p.n)) }) };
+    const found = { ...(outside.length && { outside }), ...(listed.length && { outsideN: Math.max(...listed.map((p) => p.n)) }) };
+    const also = { ...(description && { description }), ...found };
     const lines = outsideSummary(listed, outside);
     const r = lines ? { ...report, summary: `${report.summary.trimEnd()}\n\n${lines}` } : report;
-    return pushingEnd(r, task.item.repo, { fixedParts: parts, ...also }, report.outcome === "nothing-to-do" ? { fixedParts: parts, ...also } : {});
+    const end = pushingEnd(r, task.item.repo, { fixedParts: parts, ...also }, report.outcome === "nothing-to-do" ? { fixedParts: parts, ...also } : {});
+    // A failed end or a question keeps what the session found of the outside findings (src/item/reduce.ts outsideBlockers).
+    return end.outcome === "failed" || end.outcome === "needs-decision" ? { ...end, result: { summary: r.summary, ...end.result, ...found } } : end;
   },
 };
 

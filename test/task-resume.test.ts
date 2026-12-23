@@ -29,6 +29,7 @@ import { endJob, recoverJobs, RUNNER_CRASH_LIMIT } from "../src/runner/lifecycle
 import { RUN_TAKEOVERS_MAX, taskStep } from "../src/runner/core-steps.ts";
 import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
 import { NEWER_STATE_EXIT, NewerStateError, OLDEST_READ_VERSION, SAVED_STATE_VERSION } from "../src/runner/saved-state.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 const item = { repo: "demo", number: 9 };
 const HEAD = "1".repeat(40), PUSHED = "3".repeat(40);
@@ -467,6 +468,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   const review: KindModule = { ...base, passes: async (d, c) => await reviewPasses(d, c, base) };
   // The review's own Task Runner is ready and claiming, so its passes go to it (passRouter).
   await db.run(db.k.insertInto("access").values({ login: "maintainer", role: "maintainer" }));
+  await grantWrite(db, "maintainer");
   const tokenId = (await createToken(db, "maintainer", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, tokenId, "maintainer", parseStatus({ readiness: "ready", slots: 4, busy: 0, harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }));
   await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: Date.now() }).where("token_id", "=", tokenId));
@@ -552,6 +554,7 @@ async function reviewAfterInfra(turn: (o: TurnRequest, run: 1 | 2) => Promise<{ 
   };
   const review: KindModule = { ...base, passes: async (d, c) => await reviewPasses(d, c, base), carryPasses: carriedReview };
   await db.run(db.k.insertInto("access").values({ login: "maintainer", role: "maintainer" }));
+  await grantWrite(db, "maintainer");
   const tokenId = (await createToken(db, "maintainer", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, tokenId, "maintainer", parseStatus({ readiness: "ready", slots: 4, busy: 0, harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }));
   await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: Date.now() }).where("token_id", "=", tokenId));
@@ -686,6 +689,7 @@ async function leasedRunCall(job: { resumes: number; crashResumes: number; cance
   allocation.pollMs = 10;
   await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  await grantWrite(db, "bob");
   const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
   const plain: KindModule = {
     kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
@@ -856,6 +860,7 @@ test("a resume its runner could never take starts a fresh session at once, and o
   allocation.pollMs = 10;
   const now = new Date().toISOString();
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  await grantWrite(db, "bob");
   const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
   const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD, env_id: "pods", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
   const task = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
@@ -945,7 +950,11 @@ test("a resume its runner could never take starts a fresh session at once, and o
     const of = await parent("bob", 10 * 60_000);
     const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
     const o: TurnRequest = { db, session, task, run, workspace: ws0, prompt, resume: null, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) };
-    const id = String(await queueWorkspaceCall(db, await turnCallRequest(db, await itemSessionPrompt(db, task), o, of)));
+    const request = await turnCallRequest(db, await itemSessionPrompt(db, task), o, of);
+    assert.equal(request.writersOnly, true, "the item tools of a session that changes code show only writers' reviews");
+    const reads = async (scope: Task["scope"]) => (await turnCallRequest(db, await itemSessionPrompt(db, task), { ...o, task: { ...task, kind: "review", pushes: false, scope }, readOnly: true }, of)).writersOnly;
+    assert.deepEqual([await reads("fix-check"), await reads("full")], [true, undefined], "a fix-up's check too, and no other review");
+    const id = String(await queueWorkspaceCall(db, request));
     await noteRun(db, run.id, { callId: id });
     return { of, run, id, o };
   };

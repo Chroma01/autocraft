@@ -12,6 +12,7 @@ import { ROUTES, type StatusReply } from "../src/remote/protocol.ts";
 import { HELPER_VERSION } from "../worker/autocraft.mjs";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 test("the helper script is served without a token at /mcp/autocraft.mjs and /worker/autocraft.mjs", async () => {
   mkdirSync(SCRATCH, { recursive: true });
@@ -45,6 +46,7 @@ test("a status reply names the runner version the server serves, so a held runne
   writeFileSync(permsFile, "{}");
   const db = await connectDb(join(dir, "dash.db"));
   await addLogin(db, "cli", "bob", "maintainer", null);
+  await grantWrite(db, "bob");
   const { token } = await createToken(db, "bob", "helper", { kind: "runner" });
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: join(dir, "dash.db"), AUTOCRAFT_DEV_PERMS: permsFile });
   const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes: apiRoutes({ githubUserId: async () => null }) });

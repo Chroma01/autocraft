@@ -16,14 +16,14 @@ import type { TripRow } from "../data/control/types.ts";
 import { activeBatchCounts, countMergedSince } from "../data/merge/index.ts";
 import { loadMainCi } from "../data/mirror/index.ts";
 import { mainNowOf } from "../item/red-main.ts";
-import { loadLiveAccess } from "../data/access/index.ts";
+import { loadAccess } from "../data/access/index.ts";
 import { loadQuestion, openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
 import { reassignCandidates, reassignDecision } from "../item/reassign.ts";
 import type { Interactions, Call } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { MessageBody } from "./rest.ts";
-import { commandAccess, NO_ROLE, type Access } from "./command-access.ts";
+import { commandAccess, maySee, NO_ROLE, type Access } from "./command-access.ts";
 import { fitText, repoId, repoOfId } from "./repo-ids.ts";
 import { writeAccess, type PermissionFn } from "../remote/permission.ts";
 import { exclusive } from "../async-seq.ts";
@@ -377,14 +377,15 @@ const WRITTEN_REPO = /^(?:[A-Za-z0-9-]{1,39}\/)?[A-Za-z0-9._-]{1,100}$/;
 export type PanelDeps = { db: Db; keys: DiscordKeys; rest: CommandRest; log: (l: string) => void; permission?: PermissionFn };
 
 /**
- * Shows the view of a tracked repo to a code-linked operator or maintainer after acknowledging the interaction. `written`: the
+ * Shows the view of a tracked repo to a code-linked operator or maintainer who may see it, after acknowledging the interaction. `written`: the
  * repo as the person typed it, for the answer when it names no tracked repo.
  */
 async function openView(call: Call, d: PanelDeps, repo: string, written = shownRepo(repo)): Promise<void> {
   const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
   if (!who.ok) return void await call.edit({ content: who.why });
   const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
-  if (!tracked) return void await call.edit({ content: `${written} is not a tracked repo.` });
+  // One answer for both, so it does not tell that a repo they may not see is tracked.
+  if (!tracked || !await maySee(d.db, who.login, repo, d.permission)) return void await call.edit({ content: t("{repo} is not a tracked repo you can see.", { repo: written }) });
   await call.edit(renderRepoView(await loadBoard(d.db), repo));
 }
 
@@ -435,7 +436,7 @@ async function moveDecision(call: Call, d: PanelDeps, repo: string, qid: number,
   const q = Number.isInteger(qid) ? await loadQuestion(d.db, qid) : null;
   if (!q || q.item.repo !== repo) return void await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, t("That decision is no longer open.")));
   if (!to.trim()) return void await showReassign(call, d, repo, q.id, 0, t("Choose a person to move it to."));
-  const role = (await loadLiveAccess(d.db, [login])).get(login.toLowerCase())?.role;
+  const role = (await loadAccess(d.db, [login])).get(login.toLowerCase())?.role;
   if (!role) return void await call.edit({ content: NO_ROLE });
   const r = await reassignDecision(d.db, {
     item: q.item, questionId: q.id, to: to.trim(), at: new Date().toISOString(),

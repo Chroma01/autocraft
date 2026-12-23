@@ -78,7 +78,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
       .where("workspace_id", "in", ready).orderBy("id")),
     q.all(k.selectFrom("main.workspace_calls as c").innerJoin("main.workspaces as w", "w.id", "c.workspace_id")
       .select((eb) => {
-        const res = eb.case().when(kx.jsonValid(db, "c.result")).then(eb.ref("c.result")).end();
+        const res = kx.jsonReadable(db, "c.result");
         return ["c.workspace_id", "c.id", "c.tool", "c.started_at", "c.finished_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
           kx.jsonNum(db, res, "$.acct.ref").as("ref"), kx.jsonNum(db, res, "$.acct.ended").as("ended"), kx.jsonNum(db, res, "$.acct.later").as("later")] as const;
       })
@@ -204,7 +204,7 @@ export async function loadWorkspacePlacements(db: Db): Promise<{ envId: string; 
  * Patches rows (`whereState` and the values of `where` are the compare-and-set); returns the number of rows changed. A row that sets the
  * checkpoint blob or has a `where` has its own statement.
  */
-export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: WorkspaceStateName[]; where?: Partial<Pick<WorkspaceRow, "pvc" | "pod" | "checkpoint_error" | "base_commit" | "restored_at">>; set: Partial<Omit<WorkspaceRow, "id">> }[]): Promise<number> {
+export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: WorkspaceStateName[]; where?: Partial<Pick<WorkspaceRow, "pvc" | "pod" | "checkpoint_error" | "checkpoint_at" | "base_commit" | "restored_at">>; set: Partial<Omit<WorkspaceRow, "id">> }[]): Promise<number> {
   return (await patchRows(db, "workspaces", rows.map((r) => ({ id: r.id, ...(r.whereState ? { from: r.whereState } : {}), ...(r.where ? { where: r.where } : {}), set: r.set })), NUMERIC)).size;
 }
 
@@ -314,7 +314,7 @@ export async function takeCallNumber(db: Db, id: number): Promise<number> {
   return Number(r.next_call) - 1;
 }
 
-/** The checkpoint blob; `alone`. */
+/** The checkpoint blob as stored (src/build/workspaces.ts unpackCheckpoint reads it); `alone`. */
 export async function loadCheckpoint(db: Db, id: number): Promise<Uint8Array | null> {
   const q = queryDb(db);
   return (await q.get(q.k.selectFrom("main.workspaces").select("checkpoint").where("id", "=", id), { alone: true }))?.checkpoint ?? null;

@@ -15,6 +15,7 @@
 import { WORKSPACE_SLOTS } from "../db/domains.ts";
 import { AGENT_OWNER_PREFIX, agentLoginOf } from "./agent-build-slots.ts";
 import type { Db } from "../db/index.ts";
+import { retryRows } from "../db/rows.ts";
 import { audit } from "../dash/audit.ts";
 import {
   addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadAgentSlots, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
@@ -371,13 +372,16 @@ export function progressText(workspaceId: number, call: number, p: BuildProgress
   return [`Build call ${call} in workspace ${workspaceId}: ${buildSummary(p)}.`, ...p.lines.map(lineText)].join("\n");
 }
 
-/** Queues a build on the workspace; returns its call id. The queued row and its audit row are one write. */
+/**
+ * Queues a build on the workspace; returns its call id. The queued row and its audit row are one write, a row write as both are
+ * appends: a serializable one conflicts at its commit with every other workspace call, as each moves the `workspaces` topic's row.
+ */
 export async function queueBuild(db: Db, w: { id: number; repo: string }, input: BuildInput, login: string): Promise<number> {
-  return await db.write(async () => {
+  return await retryRows(db, () => db.write(async () => {
     const id = await queueCall(db, w.id, BUILD_TOOL, { steps: input.steps, step_minutes: input.stepMinutes, files: input.files, log_lines: input.logLines }, login);
     await audit(db, login, "mcp-workspace-build", w.repo, { workspace: w.id, call: id, steps: input.steps.length, via: "mcp" });
     return id;
-  });
+  }, { rows: true }));
 }
 
 /** A call's progress while it is a running build; null for any other call or once it ended. */
@@ -400,9 +404,9 @@ export async function listWorkspaces(db: Db, f: { repos: string[]; all: boolean;
   return out;
 }
 
-/** Closes every live workspace of `login` (an operator took the workspaces permission back): their pods end, their queued calls are refused and their running builds stop. */
-export async function closeLoginWorkspaces(db: Db, login: string): Promise<number[]> {
-  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(login), live: true });
+/** Closes every live workspace of `login`, or those on `repo` (they may no longer use them): their pods end, their queued calls are refused and their running builds stop. */
+export async function closeLoginWorkspaces(db: Db, login: string, repo?: string): Promise<number[]> {
+  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(login), live: true, ...(repo !== undefined && { repos: [repo] }) });
   for (const id of ids) await closeWorkspace(db, id);
   return ids;
 }
@@ -551,7 +555,8 @@ export class AgentWorkspaceServer {
       // A setup keeps its whole patch (at most 5 MiB, checked at workspace_open) while it runs, so a runner that restarts before
       // git apply starts can apply it (recover); #run cuts it once the setup ends.
       const set = r.tool === SETUP_TOOL ? { state: "running", started_at: iso() } : { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) };
-      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set }]);
+      // The claim's copy of the arguments is stored as sent (exact): recover runs the call from it again.
+      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], exact: ["args"], set }]);
       if (!claimed.has(r.id)) continue;
       this.#run(r);
       started++;
@@ -625,7 +630,8 @@ export class AgentWorkspaceServer {
       startedAt: iso(), phase: "lines",
       lines: input.steps.map((command, i) => ({ line: i + 1, command, state: "waiting", exitCode: null, seconds: null, call: null, log: `${BUILD_LOG_DIR}/${r.id}/line-${i + 1}.log` })),
     };
-    const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, set: { progress: JSON.stringify(p) } }]); };
+    // The progress keeps the command lines as sent (exact): a resume runs them, and a lone surrogate in one must be refused as it is for a build that runs through.
+    const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, exact: ["progress"], set: { progress: JSON.stringify(p) } }]); };
     await save();
     const tails = new Map<number, string>();
     const readTail = async (l: BuildLine): Promise<void> => {

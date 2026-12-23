@@ -25,6 +25,7 @@ import { writeTestSnapshot } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-tools-"));
@@ -57,6 +58,7 @@ describe("per-lease tools of remote calls", async () => {
     writeFileSync(join(ref, "layers.md"), `# Layers\n\n${Array.from({ length: 10 }, (_, i) => `Layer note ${i}. ${"filler ".repeat(100)}`).join("\n\n")}`);
     await buildReferenceIndex("photocraft", { embedder: fake });
     await addLogin(db, "cli", "bob", "maintainer", null);
+    await grantWrite(db, "bob");
     const caller: Caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
     const items = [{ repo: "photocraft", number: 7 }];
     const common = { promptId: "review.opus", promptVersion: "1", tier: "top" as const, effort: "medium", askedModel: "opus", items, level: 2, maxAttempts: 1 };

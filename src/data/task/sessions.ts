@@ -22,7 +22,7 @@ const parse = <T>(v: unknown): T | null => {
 const sessionOf = (r: Raw): ItemSession => ({
   id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, form: r.form === "push" ? "push" : "read-only",
   workspaceId: str(r.workspace_id), head: str(r.head), lastCallId: str(r.last_call_id), state: r.state === "live" ? "live" : "ended",
-  turns: Number(r.turns), cost: Number(r.cost), startedAt: r.started_at, endedAt: str(r.ended_at),
+  turns: Number(r.turns), cost: Number(r.cost), startedAt: r.started_at, endedAt: str(r.ended_at), gated: str(r.gated_call_id) === (str(r.last_call_id) ?? ""),
 });
 
 /** The item's live session of `form`; for the read-only form, the newest. 1 statement. */
@@ -34,10 +34,10 @@ export async function liveSession(db: Db, item: ItemKey, form: SessionForm): Pro
 }
 
 /** Inserts a live session; the unique index refuses a second live pushing session for the item. 1 statement. */
-export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" | "turns" | "cost" | "endedAt">): Promise<ItemSession> {
+export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" | "turns" | "cost" | "endedAt" | "gated">): Promise<ItemSession> {
   const q = queryDb(db);
   const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.insertInto("main.item_sessions").values({
-    repo: s.item.repo, number: s.item.number, form: s.form, workspace_id: s.workspaceId, head: s.head, last_call_id: s.lastCallId,
+    repo: s.item.repo, number: s.item.number, form: s.form, workspace_id: s.workspaceId, head: s.head, last_call_id: s.lastCallId, gated_call_id: s.lastCallId ?? "",
     state: "live", turns: 0, cost: 0, started_at: s.startedAt, ended_at: null,
   }).returningAll())));
   if (!r) throw new Error(`item session of ${s.item.repo}#${s.item.number} not inserted`);
@@ -57,7 +57,8 @@ type SessionPatch = { workspaceId?: string | null; head?: string | null; lastCal
 const sessionUpdate = (db: Db, id: number, patch: SessionPatch) => queryDb(db).k.updateTable("main.item_sessions").set((eb) => ({
   ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
   ...(patch.head !== undefined && { head: patch.head }),
-  ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
+  // Only a gated session goes on (src/task/session.ts), so its next call keeps it one.
+  ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId, gated_call_id: patch.lastCallId ?? "" }),
   turns: eb("turns", "+", patch.addTurns ?? 0),
   cost: eb("cost", "+", patch.addCost ?? 0),
 })).where("id", "=", id).where("state", "=", "live");

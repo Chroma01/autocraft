@@ -1,12 +1,14 @@
-// Cached repo permissions and the act rule (M03 access-a).
-import type { AliasedExpression } from "kysely";
+// People's levels on repos as last read (GitHub's words in repo_permissions, capped by limits.ts) and the act rule (M03 access-a).
+import type { AliasedExpression, Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { GITHUB_WRITE_WORDS, levelOfGithub } from "../../permissions/github-words.ts";
+import { answerOf, loweredBelow, type RepoLevel } from "../../permissions/model.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
-import type { ActFacts, ActIdentity, ActRefusal, ActVerdict, Login, PermEntry, PermKey, PermRow, Role, Standing } from "./types.ts";
+import { limitCounts, limitOn } from "./limits.ts";
+import type { ActFacts, ActIdentity, ActRefusal, ActVerdict, Login, PermKey, Role, Standing } from "./types.ts";
 
-export const WRITE_PERMISSIONS: readonly string[] = ["write", "maintain", "admin"];
 export const PERM_READ_TTL = 10 * 60_000;
 export const PERM_WRITE_TTL = 60_000;
 /** A write permission older than this is read again, so it stays younger than `PERM_READ_TTL` while GitHub answers. */
@@ -14,83 +16,84 @@ export const REFRESH_AFTER = PERM_READ_TTL - 2 * 60_000;
 /** How long after GitHub last confirmed it a write permission still counts for work under way, while it is read again. */
 export const HOLD_MAX = 60 * 60_000;
 
-/**
- * Whether an access row's role counts now: an operator's row always; a `github` row (a maintainer by GitHub write access) while GitHub
- * confirmed that write access within HOLD_MAX of `nowMs`. SQL: fragments.ts roleLiveExpr.
- */
-export const roleLive = (row: { source: string | null; source_checked_at: string | null }, nowMs: number = Date.now()): boolean =>
-  row.source !== "github" || (!!row.source_checked_at && nowMs - Date.parse(row.source_checked_at) < HOLD_MAX);
-
 /** The key of a (login, repo) pair in the maps of this file: the login lower-cased. */
 export const permKey = (login: string, repo: string): PermKey => `${login.toLowerCase()}\n${repo}`;
 
-/** Cached permission per login and repo; one JSON-bound tuple lookup. */
-export async function loadPermissions(db: Db, pairs: readonly { login: Login; repo: string }[]): Promise<Map<PermKey, PermEntry>> {
-  const out = new Map<PermKey, PermEntry>();
-  if (!pairs.length) return out;
-  const q = queryDb(db);
+/** A cached permission with the level an operator lowered the pair to; one of the two is set. */
+type LevelRow = { login: string | null; repo: string | null; permission: string | null; checked_at: string | null; lowered: string | null };
+
+const levelOf = (r: Pick<LevelRow, "permission" | "checked_at" | "lowered">): RepoLevel => ({
+  source: r.permission !== null && r.checked_at !== null ? { level: levelOfGithub(r.permission), checkedAt: r.checked_at } : null, lowered: r.lowered as RepoLevel["lowered"],
+});
+
+/** The level of each login in `logins` (a table named `w` with columns login and repo) on its repo; rows for permissionsFrom. */
+export const permissionsOfQuery = (db: Db, logins: AliasedExpression<{ login: string | null; repo: string | null }, "w">) =>
+  queryDb(db).k.selectFrom(logins).leftJoin("main.repo_permissions as p", (j) => j.onRef("p.repo", "=", "w.repo").on(kx.ciEq(db, "p.login", "w.login")))
+    .leftJoin("main.repo_level_limits as l", limitOn(db, "w.login", "w.repo"))
+    .select(["w.login", "w.repo", "p.permission", "p.checked_at", "l.level as lowered"]).where((eb) => eb.or([eb("p.login", "is not", null), eb("l.login", "is not", null)]))
+    .$castTo<LevelRow>();
+
+/** Adds permissionsOfQuery's rows to `out`, by permKey. */
+export function permissionsFrom(rows: readonly LevelRow[], out = new Map<PermKey, RepoLevel>()): Map<PermKey, RepoLevel> {
+  for (const r of rows) if (r.login !== null && r.repo !== null) out.set(permKey(r.login, r.repo), levelOf(r));
+  return out;
+}
+
+/** What is known of each pair's level: the cached permission and what an operator lowered. A pair with neither has no entry. */
+export async function loadPermissions(db: Db, pairs: readonly { login: Login; repo: string }[]): Promise<Map<PermKey, RepoLevel>> {
+  const out = new Map<PermKey, RepoLevel>();
   for (const part of kx.chunks(pairs)) {
-    const rows = await q.all(q.k.selectFrom("main.repo_permissions").select(["login", "repo", "permission", "checked_at"])
-      .where(kx.tupleIn(db, ["login", "repo"], part.map((p) => [p.login, p.repo]), ["citext", "text"])));
-    permissionsFrom(rows, out);
+    permissionsFrom(await queryDb(db).all(permissionsOfQuery(db, kx.valuesTable(db, part.map((p) => ({ login: p.login, repo: p.repo })), { login: "citext", repo: "text" }, "w"))), out);
   }
   return out;
 }
 
-/** The cached permission of each login in `logins` (a table named `w` with columns login and repo) on its repo; rows as loadPermissions reads them. */
-export const permissionsOfQuery = (db: Db, logins: AliasedExpression<{ login: string | null; repo: string | null }, "w">) =>
-  queryDb(db).k.selectFrom("main.repo_permissions as p").innerJoin(logins, (j) => j.onRef("w.repo", "=", "p.repo").on(() => kx.ciEq(db, "w.login", "p.login")))
-    .select(["p.login", "p.repo", "p.permission", "p.checked_at"]);
-
-/** Adds loadPermissions' rows to `out`, by permKey. */
-export function permissionsFrom(rows: readonly { login: string; repo: string; permission: string; checked_at: string }[], out = new Map<PermKey, PermEntry>()): Map<PermKey, PermEntry> {
-  for (const r of rows) out.set(permKey(r.login, r.repo), { permission: r.permission as PermEntry["permission"], checkedAt: r.checked_at });
-  return out;
+/** The levels of the rows `where` picks in both tables (`t` is the table's alias): the cached permissions, and the limits of pairs that have none. */
+function levelRows(db: Db, where: (eb: kx.AnyEb, t: "p" | "l") => Expression<SqlBool>) {
+  const k = queryDb(db).k;
+  return k.selectFrom("main.repo_permissions as p").leftJoin("main.repo_level_limits as l", limitOn(db, "p.login", "p.repo"))
+    .select(["p.login", "p.repo", "p.permission", "p.checked_at", "l.level as lowered"]).where((eb) => where(eb, "p")).$castTo<LevelRow>()
+    .unionAll(k.selectFrom("main.repo_level_limits as l")
+      .select((eb) => ["l.login", "l.repo", eb.cast<string | null>(eb.lit(null), "text").as("permission"), eb.cast<string | null>(eb.lit(null), "text").as("checked_at"), "l.level as lowered"])
+      .where((eb) => where(eb, "l")).where((eb) => limitCounts(db, eb, "l.login"))
+      .where((eb) => eb.not(eb.exists(eb.selectFrom("main.repo_permissions as lp").select(eb.lit(1).as("one")).where(kx.ciEq(db, "lp.login", "l.login")).whereRef("lp.repo", "=", "l.repo"))))
+      .$castTo<LevelRow>());
 }
 
-/** All cached rows of those logins. */
-export async function loadPermissionsOfLogins(db: Db, logins: readonly Login[]): Promise<Map<string, PermRow[]>> {
-  const out = new Map<string, PermRow[]>();
-  if (!logins.length) return out;
-  const q = queryDb(db);
+/** Every known level of those logins, by lower-cased login. */
+export async function loadPermissionsOfLogins(db: Db, logins: readonly Login[]): Promise<Map<string, (RepoLevel & { repo: string })[]>> {
+  const out = new Map<string, (RepoLevel & { repo: string })[]>();
   for (const part of kx.chunks(logins)) {
-    for (const r of await q.all(q.k.selectFrom("main.repo_permissions").select(kx.cols("repo_permissions")).where(kx.inList(db, "login", part, "citext")))) {
-      const k = r.login.toLowerCase();
+    for (const r of await queryDb(db).all(levelRows(db, (_, t) => kx.inList(db, `${t}.login`, part, "citext")))) {
+      const k = r.login!.toLowerCase();
       const list = out.get(k);
-      if (list) list.push(r);
-      else out.set(k, [r]);
+      const l = { repo: r.repo!, ...levelOf(r) };
+      if (list) list.push(l);
+      else out.set(k, [l]);
     }
   }
   return out;
 }
 
 /** One person, many repos (a session's visible repos). */
-export async function loadPermissionsForRepos(db: Db, login: Login, repos: string[]): Promise<Map<string, PermEntry>> {
-  const out = new Map<string, PermEntry>();
-  if (!repos.length) return out;
-  const q = queryDb(db);
+export async function loadPermissionsForRepos(db: Db, login: Login, repos: string[]): Promise<Map<string, RepoLevel>> {
+  const out = new Map<string, RepoLevel>();
   for (const part of kx.chunks(repos)) {
-    const rows = await q.all(q.k.selectFrom("main.repo_permissions").select(["repo", "permission", "checked_at"])
-      .where((eb) => kx.ciEq(db, "login", eb.val(login))).where(kx.inList(db, "repo", part)));
-    for (const r of rows) out.set(r.repo, { permission: r.permission, checkedAt: r.checked_at });
+    for (const r of await queryDb(db).all(levelRows(db, (eb, t) => eb.and([kx.ciEq(db, `${t}.login`, eb.val(login)), kx.inList(db, `${t}.repo`, part)])))) out.set(r.repo!, levelOf(r));
   }
   return out;
 }
 
-const byRepo = (rows: readonly { repo: string; permission: string; checked_at: string }[]): Map<string, PermEntry> =>
-  new Map(rows.map((r) => [r.repo, { permission: r.permission, checkedAt: r.checked_at }]));
+const byRepo = (rows: readonly LevelRow[]): Map<string, RepoLevel> => new Map(rows.map((r) => [r.repo!, levelOf(r)]));
 
-/** Every cached permission of one login, by repo. */
-export async function loadPermissionsOf(db: Db, login: Login): Promise<Map<string, PermEntry>> {
-  const q = queryDb(db);
-  return byRepo(await q.all(q.k.selectFrom("main.repo_permissions").select(["repo", "permission", "checked_at"]).where((eb) => kx.ciEq(db, "login", eb.val(login)))));
+/** Every known level of one login, by repo. */
+export async function loadPermissionsOf(db: Db, login: Login): Promise<Map<string, RepoLevel>> {
+  return byRepo(await queryDb(db).all(levelRows(db, (eb, t) => kx.ciEq(db, `${t}.login`, eb.val(login)))));
 }
 
-/** Every cached permission of the login a session belongs to, by repo, without knowing the login yet. */
-export async function loadPermissionsOfSession(db: Db, idHash: string): Promise<Map<string, PermEntry>> {
-  const q = queryDb(db);
-  return byRepo(await q.all(q.k.selectFrom("main.repo_permissions").select(["repo", "permission", "checked_at"])
-    .where("login", "in", (eb) => eb.selectFrom("main.sessions").select("login").where("id_hash", "=", idHash))));
+/** Every known level of the login a session belongs to, by repo, without knowing the login yet. */
+export async function loadPermissionsOfSession(db: Db, idHash: string): Promise<Map<string, RepoLevel>> {
+  return byRepo(await queryDb(db).all(levelRows(db, (eb, t) => eb(`${t}.login`, "in", eb.selectFrom("main.sessions").select("login").where("id_hash", "=", idHash)))));
 }
 
 /** Batched upsert, one statement per 500 rows. A pair listed twice (in any letter case of the login) keeps its last row. */
@@ -114,47 +117,53 @@ export async function endPermissions(db: Db, logins: Login[]): Promise<number> {
   return n;
 }
 
+/** A pair that may not write; `checkedAt` is when GitHub said so, null when an operator lowered it, which no clock ends. */
+export type Denial = { checkedAt: string | null };
+
+/** The pairs that may not write, of the logins or repos `where` picks: cached rows below write checked within PERM_READ_TTL, and lowered ones. */
+function denialRows(db: Db, nowMs: number, where: (eb: kx.AnyEb) => Expression<SqlBool>) {
+  const k = queryDb(db).k;
+  return k.selectFrom("main.repo_permissions").select(["login", "repo", "checked_at"]).where("checked_at", ">", new Date(nowMs - PERM_READ_TTL).toISOString())
+    .where("permission", "not in", [...GITHUB_WRITE_WORDS]).where(where).$castTo<{ login: string; repo: string; checked_at: string | null }>()
+    .unionAll(k.selectFrom("main.repo_level_limits").select((eb) => ["login", "repo", eb.cast<string | null>(eb.lit(null), "text").as("checked_at")])
+      .where(where).where((eb) => limitCounts(db, eb, "repo_level_limits.login")));
+}
+
 /**
- * Cached rows below write permission, checked within `PERM_READ_TTL` (Task Runner claim snapshot), with the permission and when it was
- * checked. Given logins, their rows; given `{ runners: true }`, the rows of every login with a live Task Runner credential (one
- * statement, so the snapshot reads it in its own wave); given item keys, the rows of every login on the repos of those items.
+ * The pairs that may not write now (Task Runner claim snapshot). Given logins, theirs; given `{ runners: true }`, those of every login
+ * with a live Task Runner credential (one statement, so the snapshot reads it in its own wave); given item keys, those of every login
+ * on the repos of those items.
  */
-export async function loadPermissionDenials(db: Db, logins: Login[] | { runners: true } | KeySource, nowMs: number): Promise<Map<PermKey, PermEntry>> {
-  const out = new Map<PermKey, PermEntry>();
-  const since = new Date(nowMs - PERM_READ_TTL).toISOString();
+export async function loadPermissionDenials(db: Db, logins: Login[] | { runners: true } | KeySource, nowMs: number): Promise<Map<PermKey, Denial>> {
   const q = queryDb(db);
-  const base = () => q.k.selectFrom("main.repo_permissions").select(["login", "repo", "permission", "checked_at"]).where("checked_at", ">", since)
-    .where("permission", "not in", [...WRITE_PERMISSIONS]);
-  const keep = (rows: { login: string; repo: string; permission: string; checked_at: string }[]): void => {
-    for (const r of rows) out.set(permKey(r.login, r.repo), { permission: r.permission, checkedAt: r.checked_at });
-  };
   if (!Array.isArray(logins) && "runners" in logins) return runnerDenialsOf(await q.all(runnerDenialsQuery(db, nowMs)));
   if (Array.isArray(logins) && logins.every((l) => typeof l === "string")) {
-    for (const part of kx.chunks(logins as Login[])) keep(await q.all(base().where(kx.inList(db, "login", part, "citext"))));
-    return out;
+    const rows = [];
+    for (const part of kx.chunks(logins as Login[])) rows.push(...await q.all(denialRows(db, nowMs, () => kx.inList(db, "login", part, "citext"))));
+    return runnerDenialsOf(rows);
   }
   const keys = logins as KeySource;
-  if (Array.isArray(keys) && !keys.length) return out;
-  keep(await q.all(base().where((eb) => eb("repo", "in", eb.selectFrom(resolveKeys(db, keys, "kr")).select("kr.repo")))));
-  return out;
+  if (Array.isArray(keys) && !keys.length) return new Map();
+  return runnerDenialsOf(await q.all(denialRows(db, nowMs, (eb) => eb("repo", "in", eb.selectFrom(resolveKeys(db, keys, "kr")).select("kr.repo")))));
 }
 
 /** The query of loadPermissionDenials for `{ runners: true }`, for a statement that reads it beside its own; runnerDenialsOf maps its rows. */
 export function runnerDenialsQuery(db: Db, nowMs: number) {
   const nowIso = new Date(nowMs).toISOString();
-  return queryDb(db).k.selectFrom("main.repo_permissions").select(["login", "repo", "permission", "checked_at"]).where("checked_at", ">", new Date(nowMs - PERM_READ_TTL).toISOString())
-    .where("permission", "not in", [...WRITE_PERMISSIONS])
-    .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", nowIso));
+  return denialRows(db, nowMs, (eb) => eb("login", "in", eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", nowIso)));
 }
 
-/** The denials of runnerDenialsQuery's rows, as loadPermissionDenials gives them. Pure. */
-export function runnerDenialsOf(rows: readonly Record<string, unknown>[]): Map<PermKey, PermEntry> {
-  const out = new Map<PermKey, PermEntry>();
-  for (const r of rows) out.set(permKey(r.login as string, r.repo as string), { permission: r.permission as string, checkedAt: r.checked_at as string });
+/** The denials of runnerDenialsQuery's rows, as loadPermissionDenials gives them: a lowered pair's never ends. Pure. */
+export function runnerDenialsOf(rows: readonly Record<string, unknown>[]): Map<PermKey, Denial> {
+  const out = new Map<PermKey, Denial>();
+  for (const r of rows) {
+    const k = permKey(r.login as string, r.repo as string);
+    if (out.get(k)?.checkedAt !== null) out.set(k, { checkedAt: r.checked_at as string | null });
+  }
   return out;
 }
 
-/** One LEFT JOIN of the pairs to `access` and `repo_permissions`; the only database read of the act rule. */
+/** One LEFT JOIN of the pairs to `access`, `repo_permissions` and the limits; the only database read of the act rule. */
 export async function loadActFacts(db: Db, pairs: { login: string | null; repo: string }[]): Promise<Map<PermKey, ActFacts>> {
   const out = new Map<PermKey, ActFacts>();
   const named = new Map<PermKey, { login: string; repo: string }>();
@@ -167,12 +176,13 @@ export async function loadActFacts(db: Db, pairs: { login: string | null; repo: 
     const rows = await q.all(q.k.selectFrom(kx.valuesTable(db, part, { login: "citext", repo: "text" }, "p"))
       .leftJoin("main.access as a", (j) => j.on(kx.ciEq(db, "a.login", "p.login")))
       .leftJoin("main.repo_permissions as rp", (j) => j.on(kx.ciEq(db, "rp.login", "p.login")).onRef("rp.repo", "=", "p.repo"))
-      .select(["p.login as login", "p.repo as repo", "a.role as role", "a.github_id as github_id", "rp.permission as permission", "rp.checked_at as checked_at"]));
+      .leftJoin("main.repo_level_limits as l", limitOn(db, "p.login", "p.repo"))
+      .select(["l.level as lowered", "p.login as login", "p.repo as repo", "a.role as role", "a.github_id as github_id", "rp.permission as permission", "rp.checked_at as checked_at"]));
     for (const r of rows) {
       if (r.login === null || r.repo === null) continue;
       out.set(permKey(r.login, r.repo), {
         login: r.login, role: (r.role as Role | null) ?? null, githubId: r.github_id === null || r.github_id === undefined ? null : Number(r.github_id),
-        perm: r.permission !== null && r.checked_at !== null ? { permission: r.permission, checkedAt: r.checked_at } : null,
+        perm: levelOf(r),
       });
     }
   }
@@ -187,9 +197,8 @@ export async function canActMany(db: Db, pairs: { login: string | null; repo: st
   for (const p of pairs) {
     const key = permKey(p.login ?? "", p.repo);
     const f = facts.get(key) ?? { login: p.login, role: null, githubId: null, perm: null };
-    const write = freshWrite(f.perm, o.maxAgeMs, now) ? "cached"
-      : f.perm && !isWrite(f.perm.permission) && now - Date.parse(f.perm.checkedAt) < o.maxAgeMs ? "no" : "unknown";
-    out.set(key, decideAct(f, write, o.identity));
+    const write = answerOf(f.perm, "act", { yesMs: o.maxAgeMs, noMs: o.maxAgeMs, now });
+    out.set(key, decideAct(f, write === "yes" ? "cached" : write, o.identity));
   }
   return out;
 }
@@ -200,19 +209,9 @@ export async function canAct(db: Db, actor: { login: string | null; canWrite(rep
   // The identity check comes last: with "app" here only the login and the role can refuse.
   const early = decideAct(facts, "yes", "app");
   if (!early.ok) return early.why as ActRefusal;
-  const write = await actor.canWrite(repo).catch(() => false);
+  const write = !loweredBelow(facts.perm?.lowered, "act") && await actor.canWrite(repo).catch(() => false);
   const v = decideAct(facts, write ? "yes" : "no", o.identity);
   return v.ok ? null : v.why as ActRefusal;
-}
-
-/** Whether the permission is write or better. */
-export function isWrite(permission: string | null | undefined): boolean {
-  return !!permission && WRITE_PERMISSIONS.includes(permission);
-}
-
-/** Whether a cached write permission is young enough. */
-export function freshWrite(row: PermEntry | null | undefined, maxAgeMs: number, now: number): boolean {
-  return !!row && isWrite(row.permission) && now - Date.parse(row.checkedAt) < maxAgeMs;
 }
 
 /** The act rule over loaded facts: login, role, write access, then the identity, in that order. */
@@ -230,14 +229,12 @@ export function decideAct(facts: ActFacts, write: "yes" | "no" | "unknown" | "ca
  * role, write access, the app identity) over what GitHub last answered. The write permission is the pipeline's to keep fresh.
  * "unknown" when GitHub has not confirmed it within HOLD_MAX, or never answered: the caller keeps the
  * state, carries nothing out and waits for the read; also while writes go out as the box account, which the act rule lets nobody use. "no"
- * only on the role or on GitHub's own answer within PERM_READ_TTL.
+ * only on the role, on an operator's lowering or on GitHub's own answer within PERM_READ_TTL.
  */
 export function standing(facts: ActFacts | undefined, identity: ActIdentity, now: number = Date.now()): Standing {
-  if (!facts || !decideAct(facts, "yes", "app").ok) return "no";
+  if (!facts || !decideAct(facts, "yes", "app").ok || loweredBelow(facts.perm?.lowered, "act")) return "no";
   if (identity !== "app") return "unknown";
-  const age = facts.perm ? now - Date.parse(facts.perm.checkedAt) : NaN;
-  if (isWrite(facts.perm?.permission)) return age < HOLD_MAX ? "yes" : "unknown";
-  return age < PERM_READ_TTL ? "no" : "unknown";
+  return answerOf(facts.perm, "act", { yesMs: HOLD_MAX, noMs: PERM_READ_TTL, now });
 }
 
 /** `standing` of each pair, with one read. */

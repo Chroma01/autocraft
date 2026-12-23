@@ -29,6 +29,7 @@ import { TextButton } from "../../../ui/atoms/TextButton";
 import { RequestBox } from "./RequestBox";
 import { RowFacts, Who } from "./RowFacts";
 import { labelText } from "./StateLine";
+import { holdsCredentials } from "../../../registry/permissions";
 
 const STATUSES: ViewLabel[] = ["Needs answer", "Working", "Waiting", "Waiting for author", "Not started", "On hold", "Backlog", "Merged", "Closed"];
 const SORT_OPTIONS: [string, string][] = [
@@ -136,7 +137,7 @@ export type ItemsListProps = {
 export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: ItemsListProps) {
   const [params, setParams] = useSearchParams();
   const user = useUser();
-  const staff = user.role !== "viewer";
+  const staff = holdsCredentials(user);
   const home = staff ? DEFAULT_QUERY : VIEWER_QUERY;
   const label = (params.get("label") as ViewLabel | null) ?? undefined;
   const q = params.get("q") ?? home;

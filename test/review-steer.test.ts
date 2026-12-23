@@ -23,6 +23,7 @@ import type { InputFile } from "../src/task/workspace.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "review-steer-"));
@@ -39,6 +40,7 @@ const now = new Date().toISOString();
 await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
 await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "pr", state: "OPEN", title: "Export loses quality", body: "b", author: "alice", created_at: now, updated_at: now }));
 await addLogin(db, "cli", "bob", "maintainer", null);
+await grantWrite(db, "bob");
 const caller: Caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
 
 const bundle: Omit<TaskBundle, "callId"> = { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 600, maxTurns: 10, stdin: "review it", system: null, mounts: [], mcpServers: [], keepSession: false, hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };

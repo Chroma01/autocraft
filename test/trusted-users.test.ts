@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { addTrustedUser } from "../src/data/access/index.ts";
+import { addTrustedUser, setRepoLimit } from "../src/data/access/index.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { drainCommands } from "../src/github/commands.ts";
 import { queueDelivery } from "../src/github/webhooks.ts";
@@ -18,6 +18,7 @@ const SLUG = "autocraft-bot";
 const FRIEND = { login: "friend", id: 9 };
 const STRANGER = { login: "stranger", id: 11 };
 const MAINT = { login: "maint", id: 5 };
+const LOWERED = { login: "lowered", id: 12 };
 
 test("trusted users run only a bare review, investigate or fix-up, as their own actor; the rest is refused, answered once an hour", async () => {
   const db = await connectDb(join(tmpdir("trusted-users"), "t.db"));
@@ -29,6 +30,9 @@ test("trusted users run only a bare review, investigate or fix-up, as their own 
   await acting(db, [MAINT.login], "a");
   await addTrustedUser(db, "maint", { repo: "a", githubId: FRIEND.id, login: FRIEND.login });
   await addTrustedUser(db, "maint", { repo: "a", githubId: MAINT.id, login: MAINT.login });
+  await addTrustedUser(db, "maint", { repo: "a", githubId: LOWERED.id, login: LOWERED.login });
+  await db.run(db.k.insertInto("access").values({ login: LOWERED.login, role: "maintainer", github_id: LOWERED.id }));
+  await setRepoLimit(db, "boss", { login: LOWERED.login, repo: "a", level: "read" });
   const t0 = Date.now();
   // One item per comment, each read from GitHub after its comment arrived.
   const comments: { n: number; issue?: true; user: typeof FRIEND; body: string }[] = [
@@ -42,6 +46,7 @@ test("trusted users run only a bare review, investigate or fix-up, as their own 
     { n: 11, user: FRIEND, body: `@${SLUG} yes` },
     { n: 12, user: FRIEND, body: `@${SLUG} answer: take the first option` },
     { n: 7, user: STRANGER, body: `@${SLUG} fix-up` },
+    { n: 14, user: LOWERED, body: `@${SLUG} fix-up` },
     { n: 13, user: MAINT, body: `@${SLUG} review and merge` },
   ];
   for (const c of comments) {
@@ -75,7 +80,7 @@ test("trusted users run only a bare review, investigate or fix-up, as their own 
   assert.equal(fix?.data.by.githubId, FRIEND.id, "carrying the GitHub id it was matched by");
   const tasks = await db.all(db.k.selectFrom("tasks").select("instruction").where("repo", "=", "a").where("number", "=", 3));
   assert.ok(tasks.length > 0 && tasks.every((x) => x.instruction === null), "its task carries no instructions");
-  assert.deepEqual((await eventsOf(9))[0]?.data.commands, [{ word: "review", investigate: true }], "investigate runs as the investigation");
+  assert.deepEqual((await eventsOf(9))[0]?.data.commands, [{ word: "review", investigate: true, issueText: "kept" }], "investigate runs as the investigation, and does not decide which text of the issue is worked from");
 
   // Refused: everything else, with nothing run; only the first refusal of the hour is answered.
   const refused = [4, 5, 6, 10, 11, 12];
@@ -88,6 +93,8 @@ test("trusted users run only a bare review, investigate or fix-up, as their own 
 
   assert.equal(rows.get(7)?.state, "ignored", "a stranger's command is ignored");
   assert.equal(rows.get(7)?.reply, "none", "and not answered");
+  assert.equal(rows.get(14)?.state, "refused", "an operator's lowering wins over the list");
+  assert.deepEqual(await eventsOf(14), []);
   assert.equal(rows.get(13)?.state, "done", "a maintainer with write access on the list goes the usual way");
   assert.equal((await eventsOf(13))[0]?.actor, MAINT.login, "as themselves");
 

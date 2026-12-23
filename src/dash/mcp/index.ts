@@ -17,11 +17,11 @@ import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
 import { githubUser } from "../../github/users.ts";
 import * as discordApi from "../api/discord.ts";
-import { AccessError, AGENT_LIMIT, listAccess, setAgentLimits } from "../../access.ts";
+import { AccessError, AGENT_LIMIT, listAccess, setAgentLimits, levelsText, lowerLevel, personLevels, restoreLevel } from "../../access.ts";
 import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { itemId, MERGE_CHECK_NAME } from "../../item/contract.ts";
-import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
-import { mayRunRepo } from "../repo-access.ts";
+import { allVisibleRepos, isWriter, needVisible, visibleTo } from "../api/visible.ts";
+import { may, mayRunRepo } from "../repo-access.ts";
 import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, STEPS, tokens, withTerm, type StepValue } from "../../core/item-query.ts";
 import * as v2Items from "../api/v2/items.ts";
 import { EXPORT_PAGE, exportPage } from "../api/v2/export.ts";
@@ -76,7 +76,6 @@ import * as tokenApi from "../api/mcp.ts";
 import * as pipelineApi from "../api/pipeline.ts";
 import * as buildApi from "../api/build.ts";
 import * as runnersApi from "../api/runners.ts";
-import { canSeeInternals } from "../api/staff.ts";
 import { semanticSearch, SEMANTIC_QUERY_MAX } from "../api/similar.ts";
 import type { VectorIndex } from "../../embed/vectors.ts";
 import { BUILD_FEATURES } from "../../build/features.ts";
@@ -725,6 +724,30 @@ export const ACCESS_LIMIT_TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: "get_access_levels",
+    description: "Operators only. One person's level (write, read or none) on every tracked repo, and the repos an operator lowered them on, as the Access page shows.",
+    inputSchema: { type: "object", additionalProperties: false, required: ["login"], properties: { login: { type: "string", description: "The GitHub login." }, format: FORMAT } },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "lower_access",
+    description: "Operators only. Lowers a person on one tracked repo to read or none in AutoCraft, whatever GitHub grants them: their agent workspaces on the repo close. It does not change their access on GitHub. Audited as access-lower.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["login", "repo", "level"],
+      properties: { login: { type: "string", description: "The GitHub login." }, repo: { type: "string", description: "The repository as owner/name." }, level: { type: "string", enum: ["read", "none"] } },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "restore_access",
+    description: "Operators only. Lifts what lower_access set, so the person's level on the repo is GitHub's again. Audited as access-restore.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["login", "repo"],
+      properties: { login: { type: "string", description: "The GitHub login." }, repo: { type: "string", description: "The repository as owner/name." } },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ] as const;
 
 /** Offered to operators only: a Discord channel's switches, as the Discord admin page sets them (src/dash/api/discord.ts putChannel). */
@@ -980,7 +1003,7 @@ export const PROMPT_EDIT_TOOLS = [
   },
   {
     name: "edit_prompt",
-    description: `Saves a new revision of a prompt, which runs from the next call on: the whole text form as get_prompt gives it, with every locked block unchanged, and a note saying why. The same checks as the Prompts page (locked blocks, placeholders, size, no credentials); a refused text stores nothing and the reply lists each problem. Instance-wide prompts: operators and maintainers with write access on a tracked repo with the pipeline on. With id ${GUIDANCE_PROMPT_ID} and repo: that repository's guidance (markdown, at most 4000 characters; empty removes it), for maintainers with write access on it. With id ${REVIEW_INSTRUCTIONS_ID} and repo: that repository's review instructions, added to its review prompts only (markdown, at most 4000 characters; empty removes them). A Jev prompt takes the JSON text form get_prompt gives it, checked as a Jev prompt before it is saved: the same question keys and criteria labels, no type, model or state, no opening sentence, and no empty or oversized text. Send only text your user wrote or approved.`,
+    description: `Saves a new revision of a prompt, which runs from the next call on: the whole text form as get_prompt gives it, with every locked block unchanged, and a note saying why. The same checks as the Prompts page (locked blocks, placeholders, size, no credentials); a refused text stores nothing and the reply lists each problem. Instance-wide prompts: operators only. With id ${GUIDANCE_PROMPT_ID} and repo: that repository's guidance (markdown, at most 4000 characters; empty removes it), for maintainers with write access on it. With id ${REVIEW_INSTRUCTIONS_ID} and repo: that repository's review instructions, added to its review prompts only (markdown, at most 4000 characters; empty removes them). A Jev prompt takes the JSON text form get_prompt gives it, checked as a Jev prompt before it is saved: the same question keys and criteria labels, no type, model or state, no opening sentence, and no empty or oversized text. Send only text your user wrote or approved.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["id", "body", "note"],
       properties: {
@@ -1019,18 +1042,19 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   const sw = await loadRepoSwitches(env.db, repos);
   const on = (repo: string): boolean => sw.get(repo)?.on ?? false;
   const req = reqOf(user);
-  if (!canSeeInternals(req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
-  // Staff read the Repositories page's settings too, with who switched each repo's merge train off.
+  if (!await isWriter(env.db, req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
+  // A writer reads the Repositories page's settings of the repos it holds them on, with who switched each one's merge train off.
   const [settings, trips, merge] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos)]);
   const byName = new Map(settings.map((r) => [r.name, r]));
   const rows = repos.map((repo) => {
     const r = byName.get(repo);
+    if (!r) return { repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) };
     const trip = trips.get(`merge:${repo}`);
     return {
-      repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r?.canManage ?? false,
-      fixRedMain: r?.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
-      optionalChecks: r?.optionalChecks ?? [], seenChecks: r?.seenChecks ?? [],
-      buildFeatures: (r?.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
+      repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r.canManage,
+      fixRedMain: r.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
+      optionalChecks: r.optionalChecks ?? [], seenChecks: r.seenChecks ?? [],
+      buildFeatures: (r.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
       merge: merge.get(repo) ?? null,
       ...(trip && { mergeTrainOff: { by: pulledBy(trip) ?? "AutoCraft", reason: trip.reason, since: trip.trippedAt, until: trip.expiresAt } }),
     };
@@ -1069,10 +1093,10 @@ function requireBuilderRole(user: User): void {
   if (user.role !== "operator" && user.role !== "maintainer") throw NOT_BUILDER(user);
 }
 
-/** The workspace tools act on a repo as the token's user: an operator, or a maintainer with live write access to it (src/dash/repo-access.ts). */
+/** The workspace tools act on a repo as the token's user: an operator, or a person who holds `workspace` on it (src/dash/repo-access.ts). */
 async function requireBuilder(user: User, repo: string): Promise<void> {
   requireBuilderRole(user);
-  if (!(await mayRunRepo(user, repo))) throw NOT_BUILDER(user);
+  if (!(await may(user, "workspace", repo))) throw NOT_BUILDER(user);
 }
 
 const spend = (env: McpEnv): void => {
@@ -1207,8 +1231,8 @@ async function listWorkspacesTool(env: McpEnv, raw: unknown): Promise<ToolResult
   requireBuilderRole(user);
   if (only) await needVisible(env.db, reqOf(user), only);
   const candidates = only ? [only] : await allVisibleRepos(env.db, reqOf(user));
-  const may = await Promise.all(candidates.map((r) => mayRunRepo(user, r)));
-  const repos = candidates.filter((_, i) => may[i]);
+  const held = await Promise.all(candidates.map((r) => may(user, "workspace", r)));
+  const repos = candidates.filter((_, i) => held[i]);
   if (only && !repos.length) throw NOT_BUILDER(user);
   // Each user sees their own workspaces; an operator may ask for everyone's, which is an override and audited.
   if (o.all_users === true && user.role !== "operator") throw new HttpError(403, `only operators see other users' workspaces; ${user.login} is a ${user.role}`);
@@ -2290,6 +2314,7 @@ async function revokeRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
 }
 
 const NOT_OPERATOR = "only operators set agents' per-login limits";
+const NOT_ACCESS_OPERATOR = "only operators read and change people's repo access";
 
 /** The per-login limits of agents: the instance settings and each login with an operator's limit. */
 async function agentLimits(db: Db): Promise<{ defaults: { workspaces: number; builds: number }; logins: { login: string; workspaces: number | null; builds: number | null }[] }> {
@@ -2333,6 +2358,37 @@ async function setAgentLimitsTool(env: McpEnv, raw: unknown): Promise<ToolResult
     throw e;
   }
   return { text: `${r.changed ? "Set" : "Unchanged"}: ${r.login}.\n\n${agentLimitsText(await agentLimits(env.db))}` };
+}
+
+/** get_access_levels: operators only (GET /api/access/levels). */
+async function getAccessLevels(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const o = objectArgs(raw, ["login", "format"]);
+  if (typeof o.login !== "string" || !o.login.trim()) throw new BadArgs(`missing argument "login"`);
+  const format = formatOf(o);
+  if ((await env.user(false)).role !== "operator") throw new HttpError(403, NOT_ACCESS_OPERATOR);
+  const p = await asAccess(() => personLevels(env.db, (o.login as string).trim()));
+  return format === "json" ? asJson(p) : { text: levelsText(p) };
+}
+
+/** lower_access and restore_access: POST /api/access/lower and /restore, audited with via mcp. */
+async function changeAccess(env: McpEnv, raw: unknown, lower: boolean): Promise<ToolResult> {
+  requireCommands(env);
+  const o = objectArgs(raw, lower ? ["login", "repo", "level"] : ["login", "repo"]);
+  if (typeof o.login !== "string" || !o.login.trim()) throw new BadArgs(`missing argument "login"`);
+  const login = o.login.trim();
+  const repo = args({ repo: o.repo }, { repo: "repo" }, ["repo"]).repo as string;
+  const user = await env.user(true);
+  if (user.role !== "operator") throw new HttpError(403, NOT_ACCESS_OPERATOR);
+  const changed = await asAccess(() => lower ? lowerLevel(env.db, user.login, login, repo, o.level, { via: "mcp" }) : restoreLevel(env.db, user.login, login, repo, { via: "mcp" }));
+  return { text: `${changed ? (lower ? "Lowered" : "Restored") : "Unchanged"}.\n\n${levelsText(await asAccess(() => personLevels(env.db, login)))}` };
+}
+
+/** An AccessError as the tool's argument error. */
+async function asAccess<T>(f: () => Promise<T>): Promise<T> {
+  try { return await f(); } catch (e) {
+    if (e instanceof AccessError) throw new BadArgs(e.message);
+    throw e;
+  }
 }
 
 /** set_discord_channel: PUT /api/admin/discord/channel, audited with via mcp. */
@@ -2453,6 +2509,9 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "revoke_runner": return await revokeRunner(env, raw);
       case "list_agent_limits": return await listAgentLimits(env, raw);
       case "set_agent_limits": return await setAgentLimitsTool(env, raw);
+      case "get_access_levels": return await getAccessLevels(env, raw);
+      case "lower_access": return await changeAccess(env, raw, true);
+      case "restore_access": return await changeAccess(env, raw, false);
       case "set_discord_channel": return await setDiscordChannel(env, raw);
       case "set_discord_runner_roles": return await setDiscordRunnerRoles(env, raw);
       default: {
@@ -2522,7 +2581,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "set_discord_channel", "set_discord_runner_roles"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "lower_access", "restore_access", "set_discord_channel", "set_discord_runner_roles"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2584,6 +2643,8 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   set_runner_settings: ["POST /api/runners/settings"],
   revoke_runner: ["POST /api/runners/revoke"],
   set_agent_limits: ["POST /api/access/limits"],
+  lower_access: ["POST /api/access/lower"],
+  restore_access: ["POST /api/access/restore"],
   set_discord_channel: ["PUT /api/admin/discord/channel"],
   set_discord_runner_roles: ["PUT /api/admin/discord/runner-roles"],
   set_my_settings: ["PUT /api/me/settings"],

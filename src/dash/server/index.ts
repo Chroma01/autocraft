@@ -39,15 +39,17 @@ import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
+import { writesSomewhere } from "../../data/access/index.ts";
 import { grantHolds, signInAccess } from "./write-access.ts";
-import { isAddedStaff } from "../api/staff.ts";
-import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
-import { appPermission, unreadWhy } from "../../remote/permission.ts";
-import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
+import { FakeProvider, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
+import { appPermission, setSessionRead, unreadWhy } from "../../remote/permission.ts";
+import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, readThroughSession, refreshSessionLevels, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
+import { levelOfGithub } from "../../permissions/github-words.ts";
+import { loweredBelow } from "../../permissions/model.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
@@ -281,6 +283,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // The org setup link signs in with the OAuth App even when dashboard sign-in uses the GitHub App.
   const setupProvider = config.secrets.oauth ? opts.provider ?? (config.devAuth ? provider : oauthProviderFor(config)) : null;
   const box = new TokenBox(config.secrets.sessionKey);
+  // A credential's levels the GitHub App cannot read are read through the login's live session (src/remote/permission.ts refreshLevels).
+  const sessionRead = (d: Db, login: string, repo: string): Promise<void> => readThroughSession(d, box, provider, login, repo);
+  setSessionRead(sessionRead);
   // The GitHub App's keys live in the database, imported once from the secrets file; `config.secrets.app` reads them.
   const dbAppKeys = await new AppKeys(db, box, config.secretsFile).load();
   if (!config.secrets.oauth && !dbAppKeys.current()) throw new ConfigError(t("GitHub App keys are required for sign-in. Restore the app's keys and session_key."));
@@ -384,6 +389,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const mcpExpensive = new TokenBucket(share(40), shareRate(1));
   const callbackUrl = `${config.baseUrl ?? ""}/auth/callback`;
   let lastPrune = 0;
+  let lastLevels = 0;
   // The previous maintenance pass, for the runners whose status went stale in between; the first pass looks back two periods.
   let staleChecked = Date.now() - scaled(120_000);
 
@@ -426,6 +432,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!isBusy(e)) console.log(`remote maintenance failed: ${(e as Error).message}`);
     }
     await hourly().catch((e: unknown) => { if (!isBusy(e)) console.log(`hourly pruning failed: ${(e as Error).message}`); });
+    // The levels of maintainers with a live session that the GitHub App cannot read, every few minutes: the access sweep of the periodic
+    // process holds no session key and must find them fresh (src/dash/server/sessions.ts refreshSessionLevels).
+    if (Date.now() - lastLevels > scaled(300_000)) {
+      lastLevels = Date.now();
+      await refreshSessionLevels(rdb).catch((e: unknown) => { if (!isBusy(e)) console.log(`session levels failed: ${(e as Error).message}`); });
+    }
   });
   const maintenance = setInterval(() => void maintain.skip(), scaled(60_000));
   maintenance.unref();
@@ -743,10 +755,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return { r: errorPage(nonce, 404, "Not found", "No such page.") };
   }
 
-  /** A request with the session of an operator or of a maintainer an operator added: /healthz/checks gives them its times and counts. */
+  /** A request with the session of a writer: /healthz/checks gives them its times and counts. */
   const staffCaller = async (req: IncomingMessage): Promise<boolean> => {
     const s = await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE));
-    return !!s && isAddedStaff(s);
+    return !!s && (s.role === "operator" || (s.role === "maintainer" && await writesSomewhere(db, s.login)));
   };
 
   /**
@@ -962,7 +974,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       ...(opts.vectors && { vectors: opts.vectors }),
-      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite, { auto: caller.auto }),
+      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
       ...(waiting && { wait: waiting.opts }),
@@ -971,7 +983,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // reads as one, and a read ahead that failed is left to the code that needs it.
     const out = mcpWrites(m) || mcpExternal(m) ? await answer(await hasFreshRunner(db, caller.login)) : await db.shareReads(() => db.together(async () => {
       const [settings, reader, fresh] = await Promise.allSettled([
-        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false, { auto: caller.auto }), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
+        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
       ]);
       const runs = settled(fresh) ?? await hasFreshRunner(db, caller.login), snapshot = settled(settings);
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));
@@ -989,13 +1001,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // past that the call is passed over and `errors` says why.
   // Claims are helper routes: the permission reads and writes use their short busy timeout (rdb).
   async function claimPermission(login: string, role: Role): Promise<{ canWrite: (repo: string) => Promise<boolean>; errors: Map<string, string> }> {
-    const user = await userForLogin(rdb, box, provider, login, role, true);
+    // A held claim outlives this read, so each later try reads what an operator lowered again, at the check.
+    const [user] = await Promise.all([userForLogin(rdb, box, provider, login, role, true), sessions.loadLoweredOf(rdb, login)]);
     const errors = new Map<string, string>();
     return {
       errors,
       canWrite: async (repo) => {
+        if (loweredBelow((await sessions.loadLoweredOf(rdb, login)).get(repo), "takeCalls")) return false;
         const app = await appPermission(rdb, login, repo);
-        if (app.kind === "ok") return WRITE_PERMISSIONS.has(app.permission);
+        if (app.kind === "ok") return levelOfGithub(app.permission) === "write";
         if (app.kind === "error") {
           if (await cachedWrite(rdb, login, repo, PERM_READ_TTL)) return true;
           errors.set(repo, app.why);
@@ -1330,7 +1344,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   }
 
   // Shutting down answers the held claims at once, each with its own short retry, and holds no new ones.
-  return { handle, routes: opts.routes, provider, live, close: () => { clearInterval(maintenance); claimWaits.close(); live.close(); } };
+  return { handle, routes: opts.routes, provider, live, close: () => { clearInterval(maintenance); claimWaits.close(); live.close(); setSessionRead(null, sessionRead); } };
 }
 
 /** What a read request has read along with its session; what is missing was not read ahead, or failed. */

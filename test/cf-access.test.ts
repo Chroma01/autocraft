@@ -13,12 +13,15 @@ import * as access from "../src/data/access/index.ts";
 import { sha256hex } from "../src/dash/server/crypto.ts";
 import { connectRestricted } from "../src/remote/restricted.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "cf-access-"));
 const db = await connectDb(join(dir, "t.db"));
 await addLogin(db, "cli", "mia", "maintainer", null);
+await grantWrite(db, "mia");
+await grantWrite(db, "noor");
 const tokenFile = join(dir, "cf-token");
 writeFileSync(tokenFile, "api-token\n");
 chmodSync(tokenFile, 0o600);

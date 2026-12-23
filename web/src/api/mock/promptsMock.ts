@@ -86,7 +86,7 @@ export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T,
   const prompts = seedPrompts();
   const guidance = seedGuidance();
   const reviews = seedReviewInstructions();
-  const mayEditBase = me.role === "operator" || (me.role === "maintainer" && me.runRepos.length > 0);
+  const mayEditBase = me.role === "operator";
   const mayEditRepo = (repo: string) => me.role === "operator" || (me.role === "maintainer" && me.runRepos.includes(repo));
   const active = (list: Rev[] | undefined) => list?.find((r) => r.active) ?? null;
   const info = (list: Rev[] | undefined): Rev[] => list ?? [];

@@ -12,6 +12,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { watchRepoOwners } from "../src/repos.ts";
 import { rowid } from "../src/db/kx.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
 
@@ -116,6 +117,7 @@ describe("runner", () => {
 
   test("a job stopped by a runner stop resumes under the same id and reads the reply its Task Runner sent meanwhile", async () => {
     await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+    await grantWrite(db, "bob");
     const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
     const opts = { db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} };
     const first = new Runner(opts);

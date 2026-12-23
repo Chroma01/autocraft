@@ -27,6 +27,7 @@ import { loadView } from "../src/remote/view.ts";
 import { leaseSkips } from "../src/runner/leases.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
@@ -34,7 +35,7 @@ test("a call whose only taker went stale is withdrawn, its caller skips it, and 
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
   const t0 = Date.now();
   const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, token, "dave", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), t0);
@@ -72,7 +73,7 @@ test("an unbound call on a tier no ready Task Runner offers is marked and withdr
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-tier-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
   const t0 = Date.now();
   const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
   // Dave's runner is fresh and ready with free slots, but offers only the mid tier.
@@ -102,7 +103,7 @@ test("a top call is not withdrawn for lack of the tier when a ready runner offer
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
   for (const login of ["dave", "erin"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
-    await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    await grantWrite(db, login);
   }
   const t0 = Date.now();
   const tokens = { dave: (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, erin: (await createToken(db, "erin", "helper", { kind: "runner" })).row.id };
@@ -130,7 +131,8 @@ test("a Manual only runner is no taker for an automatic call, which is withdrawn
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-manual-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "deckcraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "deckcraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
+  await grantWrite(db, "dave", ["deckcraft"]);
   const t0 = Date.now();
   const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
   const ready = (at: number) => storeStatus(db, token, "dave", parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
@@ -168,7 +170,7 @@ test("a Manual only runner is no taker for an automatic call, which is withdrawn
 test("an item session's turn bound to a login whose runner reported the end of its login refresh within the turn's queue limit stays queued past the no-taker wait, and is withdrawn once the end has passed and no taker came", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
   const t0 = Date.now(), MIN = 60_000, until = t0 + 25 * MIN;
   const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
   const report = async (at: number) => await storeStatus(db, token, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
@@ -191,7 +193,7 @@ test("an item session's turn bound to a login whose runner reported the end of i
 test("a bound call that is no item session's turn is withdrawn after the no-taker wait, and reaches the stalled hook, although its runner reported the end of its login refresh", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-other-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
   const t0 = Date.now(), MIN = 60_000, until = t0 + 25 * MIN;
   const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
   const report = async (at: number) => await storeStatus(db, token, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
@@ -223,7 +225,7 @@ test("a bound call that is no item session's turn is withdrawn after the no-take
 test("an item session's turn whose runner holds for its reserve until past the turn's queue limit is marked and withdrawn after the no-taker wait", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-late-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
   const t0 = Date.now(), MIN = 60_000, until = t0 + 45 * MIN;
   const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
   const report = async (at: number) => await storeStatus(db, token, "dave", parseStatus({ slots: 1, busy: 0, readiness: "quota-held", until: new Date(until).toISOString(), harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
@@ -245,7 +247,7 @@ test("an item session's turn whose runner holds for its reserve until past the t
 test("the time an item session's turn already waited counts against its queue limit, so a hold end it would otherwise wait for does not keep it", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-waited-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
   const t0 = Date.now(), MIN = 60_000, until = t0 + 25 * MIN;
   const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, token, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), t0);
@@ -276,7 +278,7 @@ test("an item session's turn is kept for a hold's end only when a runner of the 
     const what = other.label;
     const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-other-")), "t.db"));
     await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-    await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    await grantWrite(db, "dave");
     const t0 = Date.now(), until = t0 + 25 * MIN;
     const held = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, refreshing = (await createToken(db, "dave", "second", { kind: "runner" })).row.id;
     // Dave's claude runner holds for its reserve with no known end; his other runner's login refresh ends in 25 minutes.
@@ -305,7 +307,7 @@ test("an item session's turn is kept for a hold's end only when a runner of the 
 test("a ready non-claude runner is no taker for a bound workspace call, so the sweep marks and withdraws it", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-bound-workspace-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
-  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  await grantWrite(db, "dave");
   const t0 = Date.now();
   const codex = (await createToken(db, "dave", "codex", { kind: "runner" })).row.id;
   const ready = (at: number) => storeStatus(db, codex, "dave", parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "codex", models: { top: "gpt-6-astra" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
@@ -362,7 +364,7 @@ test("approved work goes to a shared runner first, to the approver's Manual only
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-approved-")), "t.db"));
   for (const login of ["dave", "erin"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
-    await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    await grantWrite(db, login);
   }
   const t0 = Date.now();
   const tokens = { dave: (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, erin: (await createToken(db, "erin", "helper", { kind: "runner" })).row.id };
@@ -416,7 +418,7 @@ test("a call with a fallback login goes to a shared runner while one has room, a
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-fallback-")), "t.db"));
   for (const login of ["dave", "erin"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
-    await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    await grantWrite(db, login);
   }
   const t0 = Date.now();
   const tokens = { dave: (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, erin: (await createToken(db, "erin", "helper", { kind: "runner" })).row.id };

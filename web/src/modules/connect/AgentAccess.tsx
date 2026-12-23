@@ -18,7 +18,7 @@ import { t } from "../../../../src/i18n/index.ts";
 import { Fold } from "./Fold";
 import { AGENT, ANSWER, platform, withAgent, withAnswer } from "./Runners";
 import { SectionTitle, touch } from "./SectionTitle";
-import { addedStaff } from "../../registry/permissions";
+import { holdsCredentials } from "../../registry/permissions";
 
 type Service = McpTokenCreated["service"];
 /** The headers an agent sends: a Cloudflare Access service token's pair where the server is behind Access, else the bearer token. */
@@ -34,14 +34,15 @@ const facts = "text-xs text-ink/55";
 
 /**
  * Every credential of the reader that runs no model calls: agent tokens (the MCP Connector) and CLI logins (`autocraft login`),
- * each with whether it sends commands. A viewer sees their own tokens and makes none.
+ * each with whether it sends commands. Someone without credentials revokes what they have and reads why they make none.
  */
 export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const api = useApi();
   const write = useWrite();
-  const staff = addedStaff(user);
+  const held = holdsCredentials(user);
   const { data, error } = useQuery("mcp-tokens", (a) => a.mcp.tokens());
-  const runners = useQuery("runners", (a) => a.runners.list(), { enabled: staff });
+  // Read whether or not the user holds credentials now: the logins they still have stay listed, to revoke.
+  const runners = useQuery("runners", (a) => a.runners.list());
   const [form, setForm] = useState(false);
   const [label, setLabel] = useState("");
   const [answer, setAnswer] = useState(false);
@@ -66,7 +67,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   };
   const create = () =>
     void write.run("create", async () => {
-      const r = await api.mcp.create(label, staff && !!data?.answering && answer);
+      const r = await api.mcp.create(label, held && !!data?.answering && answer);
       setMade({ id: r.id, token: r.token, service: r.service });
       close();
     });
@@ -84,7 +85,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
       className="mt-4"
       title={<SectionTitle icon={PlugsConnectedIcon}>{t("Agent and CLI access")}</SectionTitle>}
       aside={
-        staff &&
+        held &&
         data &&
         !form && (
           <Button ref={newButton} size="sm" icon={PlusIcon} disabled={full || !!made || write.busy !== null} title={full ? t("Revoke a token to make another") : made ? t("Copy the value shown, then press Done") : undefined} onClick={() => setForm(true)} className={touch}>
@@ -102,7 +103,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
           }}
         >
           <Input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={t("Label, e.g. laptop")} aria-label={t("Token label")} className="min-w-[12rem] flex-1 sm:max-w-xs" />
-          {staff && data?.answering && (
+          {held && data?.answering && (
             <span className="flex items-center gap-2 text-sm text-ink/80">
               <Switch on={answer} onChange={setAnswer} label={t(ANSWER)} />
               {t(ANSWER)}
@@ -141,22 +142,23 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
       {(tokens.length > 0 || logins.length > 0) && (
         <ul>
           {tokens.map((x) => (
-            <TokenRow key={`t${x.id}`} token={x} fresh={x.id === made?.id} write={write} onReplace={data?.serviceTokens ? () => replace(x.id) : undefined} locked={!!made || write.busy !== null} />
+            <TokenRow key={`t${x.id}`} token={x} fresh={x.id === made?.id} write={write} onReplace={held && data?.serviceTokens ? () => replace(x.id) : undefined} locked={!!made || write.busy !== null} />
           ))}
           {logins.map((r) => (
             <CliLoginRow key={`r${r.tokenId}`} r={r} answering={answering} />
           ))}
         </ul>
       )}
-      {data && tokens.length === 0 && logins.length === 0 && <p className="px-3 py-3 text-sm text-ink/65">{t("No agent token or CLI login yet.")}</p>}
-      {data && !made && (
+      {!held && <p className="px-3 py-3 text-sm text-ink/80">{t(user.credentials.reason ?? "")}</p>}
+      {held && data && tokens.length === 0 && logins.length === 0 && <p className="px-3 py-3 text-sm text-ink/65">{t("No agent token or CLI login yet.")}</p>}
+      {held && data && !made && (
         <div className="border-t border-line px-3 py-1">
           <Fold title={t("Connect an agent (MCP)")}>
             <div className="pb-2 pt-1">
               <Snippets url={url} token="<token>" />
             </div>
           </Fold>
-          {staff && (
+          {held && (
             <Fold title={t("Log in the CLI")}>
               <p className="pb-2 pt-1 text-sm text-ink/70">{t("The CLI logs in with a Task Runner's credential: add one under Task Runners with Agent access on, and run the command it shows on the machine you use the CLI on.")}</p>
             </Fold>
@@ -231,7 +233,7 @@ function CliLoginRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
   const set = (s: { agent: boolean; answer: boolean }) => void write.run("scopes", () => api.runners.setScopes(r.tokenId, s));
   return (
     <li className={row}>
-      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+      <div className="flex min-w-[12rem] flex-1 flex-col gap-0.5">
         <span className="flex flex-wrap items-center gap-2 font-medium">
           {name}
           <Badge>{t("CLI login")}</Badge>

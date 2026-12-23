@@ -28,7 +28,7 @@ test("row facts carry the item's counts, labels, CI, link and flags, and asksYou
   assert.equal(other.get("app#2")!.waitsForRunner, false);
   // A quiet row for a reader without internals says nothing beyond its key, kind and label.
   const v = { item: items[1]!, kind: "pr", label: "Needs answer", line: "Needs answer: Merge?", waitsOn: [{ repo: "lib", number: 3 }] } as unknown as View;
-  const quiet = veilRow({ staff: false, hidden: [], quiet: new Set(["app#2"]), sees: () => true }, { v, card: undefined, facts: eve });
+  const quiet = veilRow({ staff: false, inside: () => false, hidden: [], quiet: new Set(["app#2"]), sees: () => true }, { v, card: undefined, facts: eve });
   assert.deepEqual([quiet.labels, quiet.linked, quiet.comments, quiet.line, quiet.label], [[], null, 0, "Needs answer", "Needs answer"]);
   assert.ok(!("waitsOn" in quiet), "a field the allow-list does not name stays out");
 });

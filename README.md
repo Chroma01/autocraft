@@ -48,7 +48,7 @@ flowchart TD
 - Model calls that use tools run inside a bubblewrap sandbox. They get `Read`, `Grep` and `Glob` on read-only checkouts of the public tracked repos, a Haiku explorer subagent, and read-only item tools (search, item, similar items, PR diff) over a snapshot of the public items. Other calls run without tools.
 - Only `src/github/write.ts` writes to GitHub. Every write is recorded in an audit table, and a test fails if another file writes.
 - A person's command is its own approval of the merge, pushes or close it asks for, for that item alone, in any tracked repo. Automatic work, on items nobody started, needs the repo's switch of its kind to be On. An operator, or a maintainer with write access to the repo, flips the switches on the repo page, with `GET/POST /api/repos/:repo/switch`, `autocraft-server repos switch <name> [enabled|train|review|fix|merge|mainfix] [on|off]` or the MCP tool `set_repo_switch`; the CLI switches Fix red main only off, since its PRs merge as approved by the person who switched it on. Two switches stop all of a repo's work, whoever asked for it: AutoCraft Enabled (`enabled`) off, AutoCraft starts and writes nothing there; Merge train (`train`) off, nothing lands there and merge commands are refused.
-- The dashboard needs GitHub sign-in. A `maintainer` starts, answers, approves and holds any item, and flips the switches, of the repos they have GitHub write access to. An `operator` does so everywhere and keeps the instance's settings: access, the global switch and limits, prompts, build environments and the GitHub identity. A `viewer` reads.
+- The dashboard needs GitHub sign-in. Each person has a level on each repo, `none`, `read` or `write`, taken from their GitHub permission. A `maintainer` starts, answers, approves and holds any item, and flips the switches, of the repos where their level is `write`. An `operator` does so everywhere, may lower a person on a repo (in AutoCraft, not on GitHub) and keeps the instance's settings: access, the global switch and limits, base prompts, build environments and the GitHub identity. A `viewer` reads. See [Repo permissions](docs/operations.md#repo-permissions).
 - Contributors' own agents reach AutoCraft through an MCP server on the dashboard (`POST /mcp`) with a personal token. They act as their user, with that user's role and repo access, and send the same commands the user can send on GitHub or the dashboard.
 - Each repo has four switches for automatic work, all Off when it is first tracked. With all four Off, AutoCraft runs only what people start, approve or command there, with all its GitHub writes.
   - **Review**: triages the items nobody started, and reviews a pull request nobody started once, when it becomes ready for review, if its author is a writer on the repo, a trusted user or a listed contributor. Later pushes are reviewed when someone sends `review`. Off, those items get no triage beyond the sync, and Fix and Merge go Off too.
@@ -170,7 +170,7 @@ Sign in at the base URL. Further users are added on the Access page or with `aut
 
 ### Contributors' agents
 
-Maintainers (and operators) can work from their own agent: from the user menu (top right, **Connect**) they make an MCP Connector token and get the command that adds the AutoCraft MCP server to Claude Code for all their projects (`claude mcp add --scope user --transport http autocraft <base URL>/mcp --header "Authorization: Bearer <token>"`). Then they ask things like "is there anything open in photocraft I can help with?" or "give me 5 PRs that need a fix-up". The agent lists the items waiting for an answer and held fix-ups, works one through with them locally, and sends their command. See [MCP Connector](docs/operations.md#mcp-connector).
+Anyone with write access to a tracked repo, and every operator, can work from their own agent: on the **Connect** page they make an MCP Connector token and get the command that adds the AutoCraft MCP server to Claude Code for all their projects (`claude mcp add --scope user --transport http autocraft <base URL>/mcp --header "Authorization: Bearer <token>"`). Then they ask things like "is there anything open in photocraft I can help with?" or "give me 5 PRs that need a fix-up". The agent lists the items waiting for an answer and held fix-ups, works one through with them locally, and sends their command. See [MCP Connector](docs/operations.md#mcp-connector).
 
 ### Discord mentions (optional)
 
@@ -216,7 +216,7 @@ pnpm -C web dev  # frontend on http://127.0.0.1:5173 with mock data
 VITE_MOCK=1 pnpm -C web build   # static mockup build, no server needed
 ```
 
-The mock API serves fixture data; pick the role with `?as=operator|maintainer|viewer`. See [web/README.md](web/README.md) and [docs/ui-design.md](docs/ui-design.md).
+The mock API serves fixture data; pick the role with `?as=operator|maintainer|writer|reader|viewer`. See [web/README.md](web/README.md) and [docs/ui-design.md](docs/ui-design.md).
 
 | Path | Contents |
 |---|---|

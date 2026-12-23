@@ -2,7 +2,9 @@
 // inbox names it (the starter, the approver and the item's chat participants, src/item/questions.ts) in a repo where it may answer,
 // with the link and the command that answers it. A question of an item only the automatic merge rule started has an empty inbox and
 // sends none. Stored per message: the question's id and when it was asked, nothing else about the content.
-import { loadLiveAccess, loadPermissionsOfLogins, permKey, readsUseApp, isWrite, savePermissions, type PermEntry } from "../data/access/index.ts";
+import { loadAccess, loadLowered, loadPermissionsOfLogins, permKey, readsUseApp, savePermissions } from "../data/access/index.ts";
+import { levelOfGithub } from "../permissions/github-words.ts";
+import { answerOf, type RepoLevel } from "../permissions/model.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { addSentAlerts, loadAlertOptIns, loadAlertState, pruneSentAlerts, removeAlertOptIns, saveAlertOptIn } from "../data/discord/index.ts";
 import { openQuestionsForMany } from "../data/item/index.ts";
@@ -54,7 +56,7 @@ const roleOf = (r: string | undefined): Role | null => (r === "operator" || r ==
 export const RECEIVE_PERMISSION_TTL_MS = 24 * 3600_000;
 
 /** What a receive decision reads: the identity switch and the cached permissions (keyed by `permKey`). */
-export type ReceiveFacts = { app: boolean; perms: ReadonlyMap<string, PermEntry> };
+export type ReceiveFacts = { app: boolean; perms: ReadonlyMap<string, RepoLevel> };
 
 /**
  * Who receives and keeps alerts: an operator, or a maintainer while the app acts for them and their permission on every repo,
@@ -64,21 +66,20 @@ export type ReceiveFacts = { app: boolean; perms: ReadonlyMap<string, PermEntry>
 export function mayReceive(facts: ReceiveFacts, login: string, role: Role, repos: string[], now: number = Date.now(), kept: ReadonlySet<string> = new Set()): boolean {
   if (role === "operator") return true;
   if (role !== "maintainer" || !facts.app || !repos.length) return false;
-  const since = now - RECEIVE_PERMISSION_TTL_MS;
   return repos.every((r) => {
     const k = permKey(login, r);
-    const p = facts.perms.get(k);
-    return !!p && isWrite(p.permission) && (kept.has(k) || Date.parse(p.checkedAt) > since);
+    const ms = kept.has(k) ? Infinity : RECEIVE_PERMISSION_TTL_MS;
+    return answerOf(facts.perms.get(k), "act", { yesMs: ms, noMs: ms, now }) === "yes";
   });
 }
 
 /** Whether the login may receive alerts on any tracked repo. Turning alerts on takes a write permission of any age: the alert pass reads a stale one again before it sends. */
 export async function mayAlert(db: Db, login: string): Promise<boolean> {
-  const [access, tracked, perms, app] = await db.together(() => Promise.all([loadLiveAccess(db, [login]), loadTrackedRepos(db), loadPermissionsOfLogins(db, [login]), readsUseApp(db)]));
+  const [access, tracked, perms, app] = await db.together(() => Promise.all([loadAccess(db, [login]), loadTrackedRepos(db), loadPermissionsOfLogins(db, [login]), readsUseApp(db)]));
   const role = roleOf(access.get(login.toLowerCase())?.role);
   if (role === "operator") return true;
   if (role !== "maintainer") return false;
-  const facts: ReceiveFacts = { app, perms: new Map((perms.get(login.toLowerCase()) ?? []).map((p) => [permKey(login, p.repo), { permission: p.permission, checkedAt: p.checked_at }])) };
+  const facts: ReceiveFacts = { app, perms: new Map((perms.get(login.toLowerCase()) ?? []).map((p) => [permKey(login, p.repo), p])) };
   return [...tracked.keys()].some((r) => mayReceive(facts, login, role, [r], Date.now(), new Set([permKey(login, r)])));
 }
 
@@ -212,7 +213,7 @@ export class Alerts {
     for (const [login, open] of await openQuestionsForMany(db, logins)) asked.set(login, open.filter((q) => q.askedAt > since && tracked.has(q.item.repo)));
     const rows = [...new Map([...asked.values()].flat().map((q) => [q.id, q])).values()];
     const [access, permRows, shown] = await db.together(() => Promise.all([
-      loadLiveAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((q) => q.item)),
+      loadAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((q) => q.item)),
     ]));
     const people: Alerter[] = [];
     for (const a of state.alerters) {
@@ -220,8 +221,8 @@ export class Alerts {
       const channelId = keys.open(a.sealed, aad(a.userHash))?.channelId;
       if (role && channelId) people.push({ userHash: a.userHash, login: a.login, role, channelId, createdAt: a.createdAt });
     }
-    const perms = new Map<string, PermEntry>();
-    for (const list of permRows.values()) for (const p of list) perms.set(permKey(p.login, p.repo), { permission: p.permission, checkedAt: p.checked_at });
+    const perms = new Map<string, RepoLevel>();
+    for (const [login, list] of permRows) for (const p of list) perms.set(permKey(login, p.repo), p);
     await this.#refreshPermissions(people, [...new Set(rows.map((q) => q.item.repo))], perms, now);
     if (rows.length) {
       const facts: ReceiveFacts = { app, perms };
@@ -233,6 +234,10 @@ export class Alerts {
         let room = (this.#d.perHour ?? PER_HOUR) - state.sent.filter((s) => s.userHash === p.userHash && s.sentAt > hourAgo).length;
         for (const q of fresh) {
           if (room <= 0) break;
+          // The pass's levels are older than its sends: what an operator lowered since is read again just before each one.
+          const k = permKey(p.login, q.item.repo), known = perms.get(k);
+          if (known) perms.set(k, { ...known, lowered: (await loadLowered(db, [{ login: p.login, repo: q.item.repo }])).get(k) ?? null });
+          if (!mayReceive(facts, p.login, p.role, [q.item.repo], now, this.#kept)) continue;
           let closed = false;
           const row = { userHash: p.userHash, workflowId: q.id, recAt: q.askedAt, sentAt: new Date(now).toISOString() };
           try {
@@ -257,7 +262,7 @@ export class Alerts {
    * day per (login, repo): the cache is otherwise written only by the maintainer's own dashboard visits. A failed read keeps the older row,
    * so a sent message does not flip on a read error. The refreshed rows are saved in one batch and merged into `perms`.
    */
-  async #refreshPermissions(people: Alerter[], repos: string[], perms: Map<string, PermEntry>, now: number): Promise<void> {
+  async #refreshPermissions(people: Alerter[], repos: string[], perms: Map<string, RepoLevel>, now: number): Promise<void> {
     const { db, log } = this.#d;
     const maintainers = people.filter((p) => p.role === "maintainer");
     if (!maintainers.length || !repos.length) return;
@@ -268,7 +273,7 @@ export class Alerts {
       for (const repo of repos) {
         const k = permKey(login, repo);
         const row = perms.get(k);
-        if (!row || Date.parse(row.checkedAt) > since) { this.#kept.delete(k); continue; }
+        if (!row?.source || Date.parse(row.source.checkedAt) > since) { this.#kept.delete(k); continue; }
         const last = this.#permRead.get(k);
         if (last !== undefined && now - last < RECEIVE_PERMISSION_TTL_MS) continue;
         const p = await read(repo, login).catch(() => null);
@@ -277,7 +282,7 @@ export class Alerts {
         this.#kept.delete(k);
         const checkedAt = new Date(now).toISOString();
         saved.push({ login, repo, permission: p, checkedAt });
-        perms.set(k, { permission: p, checkedAt });
+        perms.set(k, { source: { level: levelOfGithub(p), checkedAt }, lowered: row.lowered });
       }
     }
     if (saved.length) await savePermissions(db, saved);

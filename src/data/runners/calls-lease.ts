@@ -8,7 +8,8 @@ import { openRun } from "../inference/index.ts";
 import { SETTINGS, readConfig } from "../control/index.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { manualOnlyExpr } from "./fragments.ts";
-import { LEASE_PREFIX, onInteractiveSlots, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
+import { loadLoweredOf } from "../access/limits.ts";
+import { callRepos, LEASE_PREFIX, onInteractiveSlots, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
 import { boundTakeAllows, itemsGoneExpr, leasedCountExpr, pickLapsedExpr, startedWorkAllows } from "./cross.ts";
 import type { Lease, LeaseRequest } from "./types.ts";
 
@@ -38,6 +39,13 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
   try {
     return await db.write(async () => {
       if (!req.live()) return "gone";
+      // The claim's write check may be older than an operator's lowering of the login on a repo the call names: read the limit again here,
+      // under the lease lock that returnLeasesOn waits for. A restricted Task Runner's own reviews are no one's to lower.
+      if (req.restricted !== true) {
+        const call = await q.get(q.k.selectFrom("main.remote_calls").select(["repos", "items", "repo"]).where("id", "=", req.id));
+        const lowered = call ? await loadLoweredOf(db, login) : new Map();
+        if (call && lowered.size && callRepos({ repos: call.repos, refs: JSON.parse(call.items) as { repo: string }[], repo: call.repo }).some((r) => lowered.has(r))) return null;
+      }
       const s = req.source;
       const runId = await openRun(db, { jobId: s.jobId, step: s.step, stage: s.stage, promptId: s.promptId, promptVersion: s.promptVersion, provider: "claude", model: s.askedModel,
         items: s.items, prompt: req.prompt, remote: { callId: req.id, userLogin: login, tokenId: caller.tokenId, harness: claim.harness, reportedModel: req.model } });

@@ -8,6 +8,7 @@ import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, out
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
+import { unpushedBlockers } from "../task/outside.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
@@ -16,7 +17,7 @@ import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany,
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
-import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -24,11 +25,12 @@ import { commentPieces } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
-import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
+import { dismissMessage, reviewersOf, TAKEOVER_READING } from "../task/takeover-text.ts";
 import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { queueSteers } from "../task/review/steer.ts";
+import { countedParts } from "../task/review/outside-access.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, headMoveWords, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { JobEndedError } from "../runner/job-scope.ts";
@@ -379,7 +381,7 @@ export async function sweepDry(db: Db, item: ItemKey, at: string, loaded: { row:
   return await step(db, item, at, [], "sweep", depsOf(deps), { given: loaded.pre, loaded: { row: loaded.row, facts: loaded.facts } }).catch(() => null);
 }
 
-/** The key of the read a facts load leaves for a stored review without its id (FactsDeps.readLater), then the item's id. */
+/** The key of the reads a facts load leaves for after the step (a stored review without its id, an approver's unread access: FactsDeps.readLater), then the item's id. */
 export const REVIEW_IDS = "review-ids:";
 
 export { FOLDS, reduceBatch, reduceRound } from "./batch.ts";
@@ -962,7 +964,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
   const applied = fns.applyCommands(row, commands, by, {
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
     linked: linkedOf(f), holds: holdsOf(f), offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
-    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
+    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null, approverUnread: approverUnreadOn(f),
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
     implementationPr: implementationPrOf(f), bug: f?.kind === "issue" && f.bug === true, ...(o.reason !== undefined ? { reason: o.reason } : {}),
   });
@@ -1016,7 +1018,7 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
  * `stale-lock` block that names the default head its lint ran on (`defaultHead`) records that one, not the head at the run's end.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "stale-lock" && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "stale-lock" || block.rule === "patch-unbuildable") && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.rule === "patch-unbuildable" && block.base && { base: block.base }), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**
@@ -1038,7 +1040,10 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: block }, null, { tries: task.tries + 1 });
       // A car's CI fix asks nobody, and neither does a lint-timeout whose PR head moved during the lint: its question would end at once.
       const rule = block.rule;
-      if (task.trigger.carFix || (rule === "lint-timeout" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) return;
+      // A fix-up for outside findings alone asks nobody about the block and carries nothing: its findings are left
+      // (src/task/outside.ts outsideLeft), but for a blocker it confirmed.
+      if (task.trigger.outsideOnly) outsideBlockers(it, task, end.result, at);
+      if (task.trigger.carFix || task.trigger.outsideOnly || (rule === "lint-timeout" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) return;
       const refused = rule === "fork-workflows" || rule === "cannot-push" ? rule : null;
       if (refused && carries(row, task, refused, carry)) {
         carryOut(it, task, block.detail, at, { kind: "cannot", rule: refused, detail: block.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX, ...(block.onHead && { onHead: true as const }) });
@@ -1083,10 +1088,11 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       done("replied", result);
       // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row. A fix-check's
       // findings judge the fix-up it read (fixCheckEnds).
+      let partOf: PartOf | undefined;
       if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
       else if (!(task.kind === "review" && task.scope === "post-merge")) {
         if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at, liveHead);
-        addFindings(row, task, result, result.recommendation);
+        partOf = addFindings(row, task, result, result.recommendation);
       }
       reviewEnds(row, task, result, false);
       steeredOn(row, task, result);
@@ -1102,7 +1108,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
           });
         }
       }
-      if (result.reply) postReply(it, task, result, result.reply);
+      if (result.reply) postReply(it, task, result, result.reply, partOf);
       break;
     }
     case "nothing-to-do": {
@@ -1135,8 +1141,14 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
     }
     case "needs-decision": {
       done("needs-decision", result);
+      // A fix-up for outside findings alone does not ask its question, which stays in its result: only a blocker it confirmed asks
+      // a person, and its other findings are left.
+      if (task.trigger.outsideOnly) {
+        outsideBlockers(it, task, result, at);
+        break;
+      }
       // A full review's recommended fixes are planned before the question; the answer's commands (drop, close, hold) still win.
-      addFindings(row, task, result, result.recommendation);
+      const partOf = addFindings(row, task, result, result.recommendation);
       reviewEnds(row, task, result, true);
       const q = result.question;
       const text = textOr(q?.text, result.summary) ?? noReason(task);
@@ -1146,7 +1158,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
         ? { kind: "author-work" as const, head: task.headAtStart ?? "", from: task.trigger.from ?? row.acceptedHead ?? "", taskId: task.id }
         : { kind: "decision" as const, head: task.headAtStart, taskId: task.id, ...objection };
       it.asks.push({ kind: q?.kind ?? "decision", text, recommendation: q?.recommendation ?? [], options: q?.options, cause });
-      if (result.reply) postReply(it, task, result, result.reply);
+      if (result.reply) postReply(it, task, result, result.reply, partOf);
       break;
     }
   }
@@ -1196,22 +1208,30 @@ function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean
  * with every point proven at `commit`, each review it took over is dismissed with a message that names the points, where they
  * were made and the commit, and mentions the reviewer; the merge approval stays, and the hold ends once GitHub no longer lists the
  * review. Any point unproven dismisses nothing and asks the maintainers (rule `takeover-unproven`), until the reviews no longer hold.
- * A proof a layer's failure stopped (TakeoverResult.infra) dismisses nothing and asks nothing: next() runs the proof again.
+ * So does a takeover whose points were made without a part of the reviews (TakeoverResult.leftOut), proven or not.
+ * A proof a layer's failure stopped (TakeoverResult.infra) dismisses nothing and asks nothing: next() runs the proof again. Neither
+ * do proven points of another version of the reading: the takeover starts afresh (takeoverRan).
  */
 function takeoverEnds(it: Intent, task: Task, result: TaskResult, head: string | null): void {
   const tk = result.takeover;
   if (task.trigger.preset !== "takeover" || !tk || tk.classification !== "changes" || tk.infra) return;
   const item = it.row.item;
   const commit = tk.commit ?? head;
-  if (commit && tk.points.length && tk.points.every((p) => p.proven)) {
+  const leftOut = tk.leftOut ?? [];
+  const proven = commit !== null && tk.points.length > 0 && tk.points.every((p) => p.proven);
+  if (proven && tk.reading !== TAKEOVER_READING) return;
+  if (proven && !leftOut.length) {
     for (const r of tk.reviews) {
-      it.effects.push({ item, as: null, key: `dismiss-review:${itemId(item)}:${r.id}:${commit}`, kind: "dismiss-review", reviewId: r.id, reviewer: r.login, head: commit, body: dismissMessage(r.login, tk.points, commit) });
+      it.effects.push({ item, as: null, key: `dismiss-review:${itemId(item)}:${r.id}:${commit}:${TAKEOVER_READING}`, kind: "dismiss-review", reviewId: r.id, reviewer: r.login, head: commit, body: dismissMessage(r.login, tk.points, commit), reading: TAKEOVER_READING });
     }
     return;
   }
   const unproven = tk.points.map((p, i) => ({ p, n: i + 1 })).filter(({ p }) => !p.proven);
   const list = unproven.map(({ p, n }) => `${n}. ${p.text}${p.why ? ` (${p.why})` : ""}`).join(" ");
-  const why = tk.error ? t("the proof could not run: {error}", { error: tk.error }) : t("these points are not proven: {list}", { list });
+  const why = [
+    ...(tk.error ? [t("the proof could not run: {error}", { error: tk.error })] : unproven.length ? [t("these points are not proven: {list}", { list })] : []),
+    ...(leftOut.length ? [t("it did not read all of the review: {list}", { list: leftOut.join("; ") })] : []),
+  ].join("; ");
   it.asks.push({
     kind: "decision",
     text: t("AutoCraft worked on the changes {reviewers} requested{at}, but {why}. The review was not dismissed: check the changes and dismiss it on GitHub, ask the author, or answer with instructions.", {
@@ -1254,6 +1274,7 @@ function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
   if (c.rule === "stale-lock") return t("AutoCraft cannot fetch this repository's crates: {detail}. A person updates or adds Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
   if (c.rule === "build-scope") return t("AutoCraft stopped this work: {detail}. Start the item or turn automatic work on for the repository, and AutoCraft goes on; it also goes on at a new head.", { detail: c.detail });
+  if (c.rule === "patch-unbuildable") return t("AutoCraft cannot build this change: {detail}. A person changes the change or its base, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
   // A rule with no template asks its detail as the whole question.
   if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
@@ -1395,7 +1416,7 @@ function carryRefused(it: Intent, c: Carry, why: string): void {
     updateRefused(it, c.task, r.model, r.landing, why);
     return;
   }
-  if (!fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
+  if (c.task.trigger.outsideOnly || !fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
   const block: CannotBlock = { rule: r.rule, detail: r.detail, ...(r.onHead && { onHead: true as const }) };
   it.asks.push({ kind: "cannot", text: `${cannotText(block, c.task)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id, ...(r.onHead && { onHead: true as const }) } });
 }
@@ -1447,10 +1468,10 @@ function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; w
  * (`more`: the pieces after the first; commentPieces). The body is scrubbed (src/runner/scrub.ts) before it is split, so a credential
  * is hidden as a whole and no piece grows past its limit when it is posted.
  */
-function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null; prReview?: PrReview }, body: string): void {
+function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null; prReview?: PrReview }, body: string, partOf?: PartOf): void {
   const item = it.row.item;
   const [first, ...more] = commentPieces(scrub(body));
-  const review = result.prReview && prReviewFits(result.prReview);
+  const review = result.prReview && prReviewFits(result.prReview, partOf);
   it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null }, ...(review && { review }) });
   const to = task.trigger.replyTo;
   if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
@@ -1460,12 +1481,16 @@ function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, resu
 
 /**
  * A review's pull request form, scrubbed like the reply, when its body and every inline comment fit in one GitHub comment each;
- * null otherwise, and the reply goes out as split comments.
+ * null otherwise, and the reply goes out as split comments. Each comment names its finding's part (`partOf`), by which the part's
+ * thread is found once its fix is confirmed (threadsFixed).
  */
-function prReviewFits(r: PrReview): PrReview | null {
+function prReviewFits(r: PrReview, partOf?: PartOf): PrReview | null {
   const body = scrub(r.body);
   if (commentPieces(body).length > 1) return null;
-  const comments = r.comments.map((c) => ({ ...c, body: scrub(c.body) }));
+  const comments = r.comments.map(({ finding, ...c }) => {
+    const part = finding === undefined ? undefined : partOf?.get(finding);
+    return { ...c, body: scrub(c.body), ...(part !== undefined && { part }) };
+  });
   return comments.every((c) => commentPieces(c.body).length === 1) ? { ...r, body, comments } : null;
 }
 
@@ -1568,6 +1593,23 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
   const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing") && stops.pending !== null;
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, ...(!keepSession && { sessionId: null }), ...patch } });
   const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
+  // A fix-up for outside findings alone that confirmed a blocker is not tried again: a second try starts a fresh session, which may
+  // miss it. A person is asked about it.
+  if (task.trigger.outsideOnly && end.end === "outcome" && unpushedBlockers(end.result?.outside).length) {
+    it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
+    outsideBlockers(it, task, end.result, at);
+    return;
+  }
+  // What such a fix-up's report said, when the gate could not run on its change.
+  const reported = "outside" in end ? { summary: end.error, outside: end.outside } : undefined;
+  // A fix-up for outside findings alone waits for no layer, deploy, image or limit, which would hold the merge: it ends, its findings
+  // are left but for a blocker it confirmed, and no other starts at a head where this one is stuck.
+  if (task.trigger.outsideOnly && (d.type === "infra" || d.type === "fault" || d.type === "hold")) {
+    const patch = failedTry();
+    it.moves.push({ id: task.id, from: LIVE, patch: { ...patch, result: { ...patch.result, stuck: true } } });
+    outsideBlockers(it, task, reported, at);
+    return;
+  }
   switch (d.type) {
     case "continue":
       // The same try goes on in the stopped run's session and workspace (src/task/session.ts continuation), so the session stays bound.
@@ -1589,8 +1631,10 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "cannot":
       // Neither a work try nor an infra failure: the task ends and a person is asked.
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
-      // A car's CI fix asks nobody, and neither does a task the PR's head has moved past at the infra bound: its question would end at once.
-      if (task.trigger.carFix || (d.block.rule === "infra-repeats" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) break;
+      if (task.trigger.outsideOnly) outsideBlockers(it, task, reported, at);
+      // A car's CI fix asks nobody, and neither does a fix-up for outside findings alone, or a task the PR's head has moved past at the
+      // infra bound: its question would end at once.
+      if (task.trigger.carFix || task.trigger.outsideOnly || (d.block.rule === "infra-repeats" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) break;
       it.asks.push({ kind: "cannot", text: cannotText(d.block, task), recommendation: [], cause: cannotCause(task, d.block, null) });
       break;
     case "infra":
@@ -1608,8 +1652,9 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
-      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
-      if (task.trigger.carFix) break;
+      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix. Nor does a fix-up for outside findings
+      // alone: they are left, and the merge goes on.
+      if (task.trigger.carFix || task.trigger.outsideOnly) break;
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
         if (!fixStops(it.row, task, { kind: "failed-twice", own })) break;
@@ -1658,9 +1703,10 @@ const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, 
  * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The other
  * parts' titles name who raised the finding and where (outsideTitle); the part keeps the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
  * item already has at the same newest comment is not added again. The highest number the run listed is kept (ItemRow.outsideN), so
- * no later part takes the number of a finding the run left unsettled. A fix-up that changed no file for outside findings
- * (TaskTrigger.outsideLast) plans a blocking follow-up instead: a blocking part with its class that counts as found not made twice,
- * so its fix asks a person as checkStops asks, and the question holds while it stays planned (next.ts causeHolds). Pure.
+ * no later part takes the number of a finding the run left unsettled. A fix-up for outside findings alone, or one that changed no file
+ * for them (TaskTrigger.outsideOnly, outsideLast), plans a blocking follow-up instead: a blocking part with its class that counts as
+ * found not made twice, so its fix asks a person as checkStops asks, and the question holds while it stays planned (next.ts
+ * causeHolds). Pure.
  */
 function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | null, at: string): void {
   const row = it.row;
@@ -1669,8 +1715,9 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
   const given = result.outside ?? [];
   if (!given.length) return;
   const taken = new Set(row.parts.map((p) => p.n));
-  const known = new Set(row.parts.flatMap((p) => (p.outside ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
+  const known = new Set(row.parts.flatMap((p) => (p.outside && p.outside.unconfirmed !== "again" ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
   const blocked: number[] = [];
+  const plans = task.trigger.outsideOnly === true || task.trigger.outsideLast === true;
   for (const o of given) {
     if (known.has(`${o.id}\u0000${o.at}`)) continue;
     const n = taken.has(o.n) ? nextFree(row, taken) : o.n;
@@ -1678,16 +1725,26 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
     const title = outsideTitle(o);
     const part: Part = {
       n, title, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
-      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }) }, state: "listed",
+      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }), ...(o.access && { access: o.access }) }, state: "listed",
     };
     const followUp: Part = { ...part, title: o.title ?? title, ...(o.body && { detail: o.body }), ...(o.severity && { severity: o.severity }) };
-    if (o.outcome === "follow-up" && o.blocking && task.trigger.outsideLast) blocked.push(n);
+    if (o.outcome === "follow-up" && o.blocking && plans) blocked.push(n);
     row.parts.push(o.outcome === "fixed" ? { ...part, state: "fixed", ...(head && { fixedAt: head }) }
-      : o.outcome === "follow-up" && o.blocking && task.trigger.outsideLast ? { ...followUp, state: "planned", blocking: true, ...(o.class && { class: o.class }), checkFailed: 2 }
+      : o.outcome === "follow-up" && o.blocking && plans ? { ...followUp, state: "planned", blocking: true, ...(o.class && { class: o.class }), checkFailed: 2 }
         : o.outcome === "follow-up" ? followUp
           : { ...part, state: "dropped", droppedAt: at, droppedWhy: o.reason ?? "" });
   }
-  checkStops(it, task, blocked, task.id, `its last fix-up for outside findings found part${blocked.length > 1 ? "s" : ""} ${blocked.join(", ")} blocking the merge`);
+  checkStops(it, task, blocked, task.id, `its fix-up for outside findings found part${blocked.length > 1 ? "s" : ""} ${blocked.join(", ")} blocking the merge`);
+}
+
+/**
+ * A fix-up for outside findings alone that ended failed, with a question or at a gate that could not run (`result`): each finding it confirmed as blocking the merge,
+ * one it fixed in the change that was not pushed too, becomes a planned blocking part that asks a person, as outsideEnds plans one. What
+ * it said of the others settles nothing. Pure.
+ */
+function outsideBlockers(it: Intent, task: Task, result: TaskResult | undefined, at: string): void {
+  const blocking = unpushedBlockers(result?.outside);
+  if (result && blocking.length) outsideEnds(it, task, { ...result, outside: blocking }, null, at);
 }
 
 /**
@@ -1700,7 +1757,8 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
  * On an item the automatic merge rule approved, a part with a stop (Part.stop) is only listed, whatever blocks or recommends it:
  * nothing is fixed before a person answers the question next() asks about it.
  */
-function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
+function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): PartOf {
+  const partOf = new Map<number, number>();
   const approved = row.goal === "merge" && row.approved !== null;
   const held = (p: Pick<Part, "stop">): boolean => approved && row.approved?.login === AUTO_RULE && p.stop !== undefined;
   // A person's fix-up sent before anything was listed, with no merge approval: the full review's findings are theirs to fix. An
@@ -1713,7 +1771,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const before = new Set(row.parts.map((p) => p.n));
   if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement && !p.outside ? plan(p) : p));
   else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && !p.outside && recommends(p.n) && !held(p) ? plan(p) : p));
-  if (!result.findings?.length) return;
+  if (!result.findings?.length) return partOf;
   const keyOf = (x: { title: string; file?: string; line?: number }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding a part already has (the same title, file and line) is that part, not a new one; a blocking one promotes it (promoted).
   const known = new Map(row.parts.flatMap((p, i) => (p.state !== "dropped" ? [[keyOf(p), i] as const] : [])));
@@ -1722,22 +1780,27 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const taken = new Set(before);
   const free = () => nextFree(row, taken);
   const added: Part[] = [];
-  const addedKeys = new Set<string>();
+  const addedKeys = new Map<string, number>();
   result.findings.forEach((f, i) => {
     const k = keyOf(f);
     const at = known.get(k);
+    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part: it is that part
+    // even when another part has its title, file and line, which then takes nothing from it.
+    if (f.blocking && verifying.some((n) => n === f.part) && (at === undefined || row.parts[at]!.n !== f.part)) { partOf.set(i, f.part!); return; }
     if (at !== undefined) {
+      partOf.set(i, row.parts[at]!.n);
       if (f.blocking) promote.set(at, f);
       return;
     }
-    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
-    if (f.blocking && verifying.some((n) => n === f.part)) return;
-    if (addedKeys.has(k)) return;
-    addedKeys.add(k);
+    // A finding twice in one review is one part: the second names the number the first took.
+    const twin = addedKeys.get(k);
+    if (twin !== undefined) { partOf.set(i, twin); return; }
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
     const said = f.n ?? nextFree(row, before) + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
+    addedKeys.set(k, n);
+    partOf.set(i, n);
     // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
     const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...(f.stop && { stop: f.stop }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
@@ -1751,7 +1814,11 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     return row.approved !== null ? promoted(p, row.approved, task, finding) : escalated(p, finding);
   });
   if (added.length) row.parts = [...row.parts, ...added];
+  return partOf;
 }
+
+/** The part each finding of a review became or names, by the finding's place in TaskResult.findings (addFindings). */
+type PartOf = ReadonlyMap<number, number>;
 
 /**
  * A blocking finding of an item not yet approved that a part the item has already names (the same title, file and line) escalates:
@@ -1874,14 +1941,27 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
       if (p.outside && task.trigger.outsideLast) {
         if (p.state !== "dropped" && p.state !== "fixed") return p;
-        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed" };
+        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed", outside: { ...p.outside, check: true } };
       }
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
       return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
     });
   }
+  threadsFixed(it, task, result, new Set([...targeted].filter((n) => !reasons.has(n))));
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
+}
+
+/**
+ * Resolves the review threads of the parts a fix-check found made (`made`): the only reading that judges a fixed part, as the other
+ * reviews are told not to report a listed part again, so their silence confirms nothing. A part does not record which files its fix
+ * changed, so when the check names any changed file it did not read (`uncovered`), no fix is confirmed whole and every thread stays open.
+ */
+function threadsFixed(it: Intent, task: Task, result: TaskResult, made: ReadonlySet<number>): void {
+  const head = result.steeredTo ?? task.headAtStart;
+  if (it.row.kind !== "pr" || head === null || result.uncovered?.length) return;
+  const parts = it.row.parts.flatMap((p) => (made.has(p.n) && p.state === "fixed" && p.fixedAt !== undefined && p.file !== undefined ? [{ n: p.n, fixedAt: p.fixedAt }] : []));
+  if (parts.length) it.effects.push({ item: it.row.item, as: null, key: `resolve-threads:${itemId(it.row.item)}:${task.id}`, kind: "resolve-threads", head, parts });
 }
 
 /** The fix whose parts failed twice a check of its fix-up (or of its claim that such a part was made already) stops like one that failed twice. */
@@ -2426,7 +2506,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       : (event?.kind === "answer" && q0?.id === event.questionId) || event?.kind === "command" ? (refusedTask !== null ? await d.loadTask(db, refusedTask) : null) : null;
     const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
     // Each event's intent on the row the one before it left, all on the facts before the step; the lines of all but the last.
-    let it = blank(original);
+    // An outside part whose author is not confirmed counts for no event, nor once one lists it (below).
+    let it = blank({ ...original, parts: countedParts(original.parts, at) });
     const earlier: { event: ItemEvent; line: string | null; refused: string | null }[] = [];
     // Each push of a fold sees the live tasks as the facts hold them, so a review goes on only if every push of the fold keeps it:
     // one that a later push does not hold is cancelled, and an earlier push's line must not say it goes on (one by one, the push
@@ -2461,11 +2542,20 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const samePlaces: string[] = [];
     // Listed parts and follow-ups the merge did not file (refused, or an open issue has the title): noted too, so none drops silently.
     const unfiled: string[] = [];
-    let row1 = it.row;
+    const counted = countedParts(it.row.parts, at);
+    let row1 = counted === it.row.parts ? it.row : { ...it.row, parts: counted };
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
       row1 = { ...row1, mergeStarted: null };
       notes.push("the merge call was lost; back in the merge queue");
+    }
+
+    // A fix-up for outside findings alone that nobody claimed does not wait for a switch that pauses fix-ups: it is cancelled, and its
+    // findings are left while the switch is off (src/task/outside.ts outsideLeft).
+    const waiting = facts0.live.pushing;
+    if (waiting && !waiting.claimed && waiting.task.trigger.outsideOnly && facts0.paused.fix?.by === "switch" && !it.moves.some((m) => m.id === waiting.task.id)) {
+      it.moves.push({ id: waiting.task.id, from: ["queued"], patch: { state: "cancelled", at } });
+      notes.push("the fix-up for other reviewers' findings is cancelled: automatic fixes are off");
     }
 
     // 2. Its writes, before next() reads the facts again.
@@ -2556,9 +2646,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // 3. next().
     let n = d.next(facts);
     if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
-    if (task && !task.trigger.carFix && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
+    if (task && !task.trigger.carFix && !task.trigger.outsideOnly && !(n.type === "start-task" && n.task.trigger.outsideOnly) && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
       // The task ended without progress (nothing to do, a reply from a pushing kind, a delta review with no verdict), yet its trigger still holds: that counts as a failed try (design 3.4).
-      // A CI fix that found the failure not the PR's is none: next() updates the branch or reruns the failed jobs after it.
+      // A CI fix that found the failure not the PR's is none: next() updates the branch or reruns the failed jobs after it. A fix-up
+      // for outside findings alone asks nobody, and one that starts after a part's fix-up is not that part's trigger.
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
       if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, task.id, r.why), why: "no progress twice while its trigger holds" };
     }

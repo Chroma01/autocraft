@@ -7,14 +7,17 @@ import { atomically } from "../../db/rows.ts";
 import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
 import { notifyWakes, wakeKey } from "../jobs/index.ts";
-import { NOT_STARTED_STATES } from "../control/index.ts";
+import { loadTrackedRepos, NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { DEFAULT_MAX_CALLS, callRepos, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
 import { maxCallsOf } from "./helpers.ts";
 import { unlease } from "./calls-unlease.ts";
-import { roleLiveExpr } from "../access/fragments.ts";
+import { holdsCredentialsExpr } from "../access/fragments.ts";
+import { HOLD_MAX, loadPermissionsForRepos } from "../access/permissions.ts";
+import { loadAccess } from "../access/roles.ts";
+import { answerOf } from "../../permissions/model.ts";
 
 /**
  * The started-work condition inside the lease update: the call names `login` as its fallback (`fallbackRef`, NewCall.fallbackLogin), or it
@@ -68,11 +71,11 @@ export function itemsGoneExpr(eb: Eb, callIdRef: string, cols: { lane: string; p
  * The Task Runner credential is live (a runner token not expired) and its login may run tasks (maintainer or operator), or it is a
  * restricted Task Runner's (src/remote/restricted.ts), which holds only the leases its own claim checked.
  */
-export function credentialLive(eb: Eb, tokenIdRef: string, nowIso: string): Expression<SqlBool> {
+export function credentialLive(db: Db, eb: Eb, tokenIdRef: string, nowIso: string): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
   return w.exists(schemaEb(w).selectFrom("main.mcp_tokens as lt").leftJoin("main.access as la", "la.login", "lt.login").select(w.lit(1).as("one"))
     .where("lt.id", "=", ref<number>(tokenIdRef)).where("lt.kind", "=", "runner").where("lt.expires_at", ">", nowIso)
-    .where((x: any) => x.or([x("lt.restricted", "=", 1), x.and([x("la.role", "in", ["maintainer", "operator"]), roleLiveExpr(x, "la", Date.parse(nowIso))])])));
+    .where((x: any) => x.or([x("lt.restricted", "=", 1), holdsCredentialsExpr(db, x, "lt.login", Date.parse(nowIso))])));
 }
 
 /** The role of a live Task Runner credential's user and whether its helper marked itself idle; null when the credential is gone or expired. */
@@ -80,7 +83,7 @@ export async function loadRunnerRole(db: Db, tokenId: number, now: number): Prom
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.access as a", "a.login", "t.login").leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
     .select(["a.role", "h.idle_claim_at", "h.max_calls"]).where("t.id", "=", tokenId).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString())
-    .where((eb) => roleLiveExpr(eb, "a", now)));
+    .where((eb) => holdsCredentialsExpr(db, eb, "t.login", now)));
   return r ? { role: r.role, idleClaimAt: r.idle_claim_at, maxCalls: maxCallsOf(r.max_calls) } : null;
 }
 
@@ -88,17 +91,37 @@ const LEASE_COLS = ["c.id", "c.job_id", "c.run_id", "c.user_login", "c.prompt_id
 
 type Found = { lease: LiveLease; bundle: string | null; harness: string | null; harnessVersion: string | null; referenceRepo: string | null; steer: boolean };
 
+/** Reads a login's levels again from their source; it does not throw (src/remote/permission.ts refreshLeaseLevels). */
+export type RefreshLevels = (login: string) => Promise<void>;
+
 /**
- * The lease of `secret` with its credential check and lost flag, in one statement; the slow paths (lost lease, credential gone) run here and
- * answer null. `bundle` reads what the harness runs too (up to megabytes, so the lease checks leave it out).
+ * Whether the login certainly may not run tasks any more: no access row or a viewer's, or on every tracked repo an operator's lowering
+ * or the source's answer of the last HOLD_MAX that it is below write. A level nobody could read, or a yes grown old, is no such answer.
+ * `refresh` runs before the levels are judged.
  */
-async function findLease(db: Db, secret: string, now: number, o: { bundle?: boolean } = {}): Promise<Found | null> {
+async function credentialsDenied(db: Db, login: string, now: number, refresh?: RefreshLevels): Promise<boolean> {
+  const role = (await loadAccess(db, [login])).get(login.toLowerCase())?.role;
+  if (role !== "operator" && role !== "maintainer") return true;
+  if (role === "operator") return false;
+  await refresh?.(login);
+  return await db.fresh(async () => {
+    const repos = [...(await loadTrackedRepos(db)).keys()];
+    const levels = await loadPermissionsForRepos(db, login, repos);
+    return repos.every((r) => answerOf(levels.get(r), "takeCalls", { yesMs: Infinity, noMs: HOLD_MAX, now }) === "no");
+  });
+}
+
+/**
+ * The lease of `secret` with its credential check and lost flag, in one statement; the slow paths run here: a lost lease ends, and one
+ * whose user's write access is not confirmed goes back to the queue only on a definite no (credentialsDenied). `bundle` reads what the harness runs too (up to megabytes, so the lease checks leave it out).
+ */
+async function findLease(db: Db, secret: string, now: number, o: { bundle?: boolean; refresh?: RefreshLevels } = {}): Promise<Found | null> {
   const q = queryDb(db);
   const hash = sha256hex(secret);
   const r = await q.get(q.k.selectFrom("main.remote_calls as c")
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.kind", "=", "runner").on("t.expires_at", ">", new Date(now).toISOString()))
-    .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on("a.role", "in", ["maintainer", "operator"]).on((x) => roleLiveExpr(x, "a", now)))
-    .select([...LEASE_COLS, "a.login as ok", "t.restricted as restricted_token", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost"),
+    .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on((x) => holdsCredentialsExpr(db, x, "t.login", now)))
+    .select([...LEASE_COLS, "a.login as ok", "t.login as token_login", "t.restricted as restricted_token", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost"),
       (eb) => eb.case().when(eb.or([eb("c.workspace_id", "is not", null), eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))])).then(1).else(0).end().as("workspace")])
     .$if(!!o.bundle, (b) => b.select(["c.bundle", "c.harness", "c.harness_version", "c.reference_repo", "c.steer"]))
     .where("c.lease_secret_hash", "=", hash).where("c.state", "=", "leased"));
@@ -108,7 +131,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     return null;
   }
   // A restricted Task Runner's credential holds its lease while it lives (its login has no role to read).
-  if (r.ok === null && Number(r.restricted_token ?? 0) !== 1) {
+  if (r.ok === null && Number(r.restricted_token ?? 0) !== 1 && (r.token_login === null || await credentialsDenied(db, r.token_login, now, o.refresh))) {
     await unlease(db, { id: Number(r.id), runId: r.run_id, hash }, "returned to the queue: the Task Runner that claimed it was removed or may no longer run tasks", now);
     return null;
   }
@@ -136,7 +159,7 @@ export function leaseHeldExpr(db: Db, eb: Eb, secret: string, callId: number, no
   if (!validSecret(secret)) return w.lit(false);
   return w.exists(w.selectFrom("main.remote_calls as hc")
     .leftJoin("main.mcp_tokens as ht", (j: any) => j.onRef("ht.id", "=", "hc.token_id").on("ht.kind", "=", "runner").on("ht.expires_at", ">", new Date(now).toISOString()))
-    .leftJoin("main.access as ha", (j: any) => j.onRef("ha.login", "=", "ht.login").on("ha.role", "in", ["maintainer", "operator"]).on((x: any) => roleLiveExpr(x, "ha", now)))
+    .leftJoin("main.access as ha", (j: any) => j.onRef("ha.login", "=", "ht.login").on((x: any) => holdsCredentialsExpr(db, x, "ht.login", now)))
     .select(w.lit(1).as("one"))
     .where("hc.lease_secret_hash", "=", sha256hex(secret)).where("hc.state", "=", "leased").where("hc.id", "=", callId).where("hc.user_login", "is not", null)
     .where((x: any) => x.not(lostLeaseExpr(db, x, now, "hc")))
@@ -145,14 +168,17 @@ export function leaseHeldExpr(db: Db, eb: Eb, secret: string, callId: number, no
 
 const validSecret = (secret: string | undefined): secret is string => !!secret && secret.length <= 200 && secret.startsWith("aclease_");
 
-/** The call by lease secret joined to the runner credential (`mcp_tokens`, `access`), with a `lost` flag. 1 statement; the slow path runs `expireLeases` or `unlease`. */
-export async function loadLiveLease(db: Db, secret: string, now: number): Promise<LiveLease | null> {
-  return validSecret(secret) ? (await findLease(db, secret, now))?.lease ?? null : null;
+/**
+ * The call by lease secret joined to the runner credential (`mcp_tokens`, `access`), with a `lost` flag. 1 statement; the slow path runs
+ * `expireLeases`, or reads the user's levels again with `refresh` and runs `unlease` on a definite no.
+ */
+export async function loadLiveLease(db: Db, secret: string, now: number, refresh?: RefreshLevels): Promise<LiveLease | null> {
+  return validSecret(secret) ? (await findLease(db, secret, now, { refresh }))?.lease ?? null : null;
 }
 
 /** The live lease with its bundle, harness, reference repo and whether it can be steered, in one statement. */
-export async function loadLeaseBundle(db: Db, secret: string, now: number): Promise<{ lease: LiveLease; bundle: string; harness: string | null; harnessVersion: string | null; referenceRepo: string | null; steer: boolean } | null> {
-  const f = validSecret(secret) ? await findLease(db, secret, now, { bundle: true }) : null;
+export async function loadLeaseBundle(db: Db, secret: string, now: number, refresh?: RefreshLevels): Promise<{ lease: LiveLease; bundle: string; harness: string | null; harnessVersion: string | null; referenceRepo: string | null; steer: boolean } | null> {
+  const f = validSecret(secret) ? await findLease(db, secret, now, { bundle: true, refresh }) : null;
   return f ? { lease: f.lease, bundle: f.bundle!, harness: f.harness, harnessVersion: f.harnessVersion, referenceRepo: f.referenceRepo, steer: f.steer } : null;
 }
 
@@ -160,24 +186,27 @@ export async function loadLeaseBundle(db: Db, secret: string, now: number): Prom
  * Fast path of a heartbeat: one compare-and-set update guarded by the lease, the lost test and a valid credential. It
  * takes only row locks: it writes the leased call's own heartbeat, progress and start time, and its guard reads rows whose
  * change it races with anyway (a lease that ends a moment later is found by the next heartbeat). It returns whether the lease can be
- * steered and its secret hash, which its steer messages are queued under.
+ * steered and its secret hash, which its steer messages are queued under. `refresh`: as loadLiveLease's, on the slow path.
  */
-export async function heartbeatLease(db: Db, secret: string, h: { progress: string | null; phase: string | null }, now: number): Promise<{ id: number; runId: number | null; steer: boolean; hash: string } | null> {
+export async function heartbeatLease(db: Db, secret: string, h: { progress: string | null; phase: string | null }, now: number, refresh?: RefreshLevels): Promise<{ id: number; runId: number | null; steer: boolean; hash: string } | null> {
   if (!validSecret(secret)) return null;
   const q = queryDb(db);
   const hash = sha256hex(secret);
   // The line the call showed before, to wake its waiter only for a new one (a heartbeat repeats its last line).
   const before = h.progress === null ? null : await q.get(q.k.selectFrom("main.remote_calls").select("progress").where("lease_secret_hash", "=", hash).where("state", "=", "leased"));
-  const r = await atomically(db, 1, () => q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
+  const beat = (kept: boolean) => atomically(db, 1, () => q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
     heartbeat_at: now, ...(h.progress !== null && { progress: h.progress }),
     ...(h.phase === "running" && { started_at: eb.case().when("started_at", "is", null).then(now).else(eb.ref("started_at")).end() }),
   })).where("lease_secret_hash", "=", hash).where("state", "=", "leased")
-    .where((eb) => eb.not(lostLeaseExpr(db, eb, now))).where((eb) => credentialLive(eb, "remote_calls.token_id", new Date(now).toISOString()))
+    .where((eb) => eb.not(lostLeaseExpr(db, eb, now))).$if(!kept, (b) => b.where((eb) => credentialLive(db, eb, "remote_calls.token_id", new Date(now).toISOString())))
     .returning(["id", "run_id", "steer"])));
+  let r = await beat(false);
   if (!r) {
-    // No row: the lease is lost, ended or its credential gone; the slow path ends it as needed and the route answers 410.
-    await findLease(db, secret, now);
-    return null;
+    // No row: the lease is lost, ended, its credential gone or its user's write access not confirmed. The slow path ends it as needed,
+    // and the route answers 410; a lease it keeps takes the heartbeat.
+    if (!await findLease(db, secret, now, { refresh })) return null;
+    r = await beat(true);
+    if (!r) return null;
   }
   if (h.progress !== null && r.run_id !== null) await setRunProgress(db, [{ id: r.run_id, line: h.progress }]);
   // A waiting caller reads a call's progress when it reads the call, which on its wakes is at a wake or its fallback: a new line sends

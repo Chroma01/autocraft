@@ -6,7 +6,7 @@ import {
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, OUTSIDE_READ_PREFIX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import { unreadText } from "../task/retry.ts";
@@ -15,7 +15,7 @@ import { partsMatching } from "../commands/parts.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
-import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
+import { APPROVER_READ_RETRY_MS, REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import { takeoverText } from "../task/takeover-text.ts";
 import { namedFailure } from "../merge/flakes.ts";
 import { TRAIN_NAME } from "../core/scope.ts";
@@ -428,8 +428,8 @@ export function nextPr(f: PrFacts): Next {
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
   // Other reviewers' open findings at the head (src/task/outside.ts) start a fix-up before the merge, even when AutoCraft's own
-  // review planned nothing. Nothing waits for them to be read (outsideReadEffect). While automatic fixes are off for the repo, or
-  // once the approval's fix-ups for them are used up (`left`), the merge goes on and the status comment names them.
+  // review planned nothing. Nothing waits for them to be read (outsideReadEffect). Findings no fix-up starts for (`left`,
+  // src/task/outside.ts outsideLeft) never hold the merge: the status comment names them.
   const fresh = f.review.outside && !f.review.outside.left ? f.review.outside.fresh.length : 0;
   if (fresh) return reviewHold(f) ?? start(f, "fix", null, { parts: [], outsideOnly: true, ...outsideLast }, `${fresh} open outside review finding${fresh > 1 ? "s" : ""} at the head wait${fresh > 1 ? "" : "s"} for a fix-up`);
   // The automatic rule merges only a change its review read in full; a person's approval merges whatever the review left
@@ -549,19 +549,17 @@ export function nextPr(f: PrFacts): Next {
   if (held) return held;
   const unread = f.merge.reviewsUnread;
   if (unread) {
-    // Held until a read succeeds (the sync's or the landing's reads reset the failures; the read event re-plans it at once). The
-    // wait's period is the registered backoff: the planner checks again at each one, still held while the reads fail.
-    const k = Math.floor(Math.max(0, Date.parse(f.now) - Date.parse(unread.at)) / REVIEW_READ_RETRY_MS) + 1;
-    const until = iso(Date.parse(unread.at) + k * REVIEW_READ_RETRY_MS);
-    const ref = refs.item(f.item);
-    const reason = `its reviews could not be read from GitHub ${unread.failures} times in a row`;
-    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { merge: reason } }, [], `Not merged: ${reason}; read again at ${until}`);
+    // Held until a read succeeds (the sync's or the landing's reads reset the failures; the read event re-plans it at once).
+    return unreadWait(f, unread.at, REVIEW_READ_RETRY_MS, `its reviews could not be read from GitHub ${unread.failures} times in a row`);
   }
   // A rule only a person can satisfy refuses a car's landing, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
     return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
   }
+  // The landing could not read that access: nobody can say more than GitHub, so the item reads it again on its backoff and asks no one.
+  const access = f.merge.approverUnread;
+  if (access) return unreadWait(f, access.at, APPROVER_READ_RETRY_MS, `the write access of its approver ${access.login} could not be read from GitHub ${access.failures} times in a row; another maintainer's merge command approves it in their name and ends the wait`);
   if (f.merge.humanRule) {
     // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).
     const again: Command[] = f.merge.humanRule === "human-review" || f.merge.humanRule === "repin-failed" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
@@ -1116,6 +1114,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
   const f = facts;
   const c = question.cause;
+  // No end of a fix-up for outside findings alone asks a person: such a question ends. One about a part a check found not made, or a
+  // blocking finding that fix-up confirmed (`checked`), is about a planned part and goes by it below.
+  if (f.asker?.trigger.outsideOnly && question.taskId === f.asker.id && !(c.kind === "failed-twice" && c.checked)) return false;
   // Any cause is gone once someone else pushed past the head it was asked at, or work a person asked for beside the question
   // pushed since it was asked (ReviewFacts.personPush): that push is a new head too, though AutoCraft made it.
   const personPushed = f.kind === "pr" && f.review.personPush !== undefined && f.review.personPush.at > question.askedAt;
@@ -1193,6 +1194,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock") && f.github.defaultHead === c.head)
+        // The seed the pod built on (`defaultHead`) is a live read, newer than the mirror may be: the head the task was queued at
+        // (`head`) still stands for the seed until the mirror reports another.
+        || (c.rule === "patch-unbuildable" && (f.github.defaultHead === c.head || f.github.defaultHead === c.defaultHead))
         || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
         || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f))
         || (c.rule === "build-scope" && !f.repoOn && !startedByPerson(f.row) && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt));
@@ -1214,6 +1218,13 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // Until the head or the default branch's head moves: a person updates Cargo.lock at either.
         case "stale-lock": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // Until the head moves, or, for a merge (which records the default branch's head it merged), until that head moves too: the
+        // same patch on the same base is refused the same way. A merge train car's conflict records the car base (`base`) instead:
+        // it holds while the train still refuses the head onto it, so a train rebuilt on another base lets the PR in again. A CI fix
+        // records neither when the CI named its base (a CI fix that merged the default branch's tip records `defaultHead`). An issue's implementation is held above, while the default branch's head is the seed the pod built on
+        // (`defaultHead`) or the head the task was queued at (`head`, which the mirror may still report).
+        case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead)
+          && (c.base === undefined || f.merge.refused?.conflict?.main === c.base);
         // While the train still refuses the head onto that base, until the head or the default branch's head moves.
         case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base
           && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
@@ -1893,6 +1904,17 @@ function baseUnbuildableAsk(f: PrFacts, u: UnbuildableBase): Next {
   return { type: "ask", ask: { kind: "cannot", text, recommendation: [], cause }, why: `The merge queue's base ${short(u.base)} takes no conflict resolution (conflict task ${u.taskId})` };
 }
 
+/**
+ * The wait of a PR the landing left out because a live read it needs failed, last at `at`: its merge is tried again at each
+ * `period` after it (a registered backoff), and stays held while the reads fail.
+ */
+function unreadWait(f: PrFacts, at: string, period: number, reason: string): Next {
+  const k = Math.floor(Math.max(0, Date.parse(f.now) - Date.parse(at)) / period) + 1;
+  const until = iso(Date.parse(at) + k * period);
+  const ref = refs.item(f.item);
+  return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { merge: reason } }, [], `Not merged: ${reason}; read again at ${until}`);
+}
+
 function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: Command[], detail = f.merge.refused?.reason): Ask {
   return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail } };
 }
@@ -1933,8 +1955,9 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
   const head = headOf(f);
   const key = triesKey({ kind, trigger });
   const t = key ? f.tries[key] : undefined;
-  // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts).
-  if (t && key !== "ci-fix:car" && workTries(t) >= WORK_TRIES_MAX) {
+  // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts). Neither does a fix-up for
+  // outside findings alone: one starts only for findings no failed one was for, at most OUTSIDE_SESSIONS_MAX times (outsideLeft).
+  if (t && key !== "ci-fix:car" && key !== "fix:outside" && workTries(t) >= WORK_TRIES_MAX) {
     const own = (t.own ?? 0) >= workTries(t);
     return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0, undefined, own), why: `${why}; two tries failed at this head` };
   }
@@ -2029,7 +2052,7 @@ function reviewHold(f: PrFacts): Next | null {
     const head = f.github.head;
     const spec: TaskSpec = {
       item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: takeoverText(reviews),
-      trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews, clock, proof: { taskId: proof.taskId, commit: head, points: proof.points } } }, requestedBy: null, headAtStart: head,
+      trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews, clock, proof: { taskId: proof.taskId, commit: head, points: proof.points, reading: proof.reading, ...(proof.leftOut && { leftOut: proof.leftOut }) } } }, requestedBy: null, headAtStart: head,
     };
     return startSpec(f, spec, `the check of the changes ${reviewer ?? "a maintainer"} requested could not run: it runs again at ${head.slice(0, 7)}`);
   }
@@ -2194,16 +2217,19 @@ function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next
 }
 
 /**
- * One read of an approved PR's open outside findings at each new head (src/task/outside.ts): the outside-read effect reads them live
- * and stores the reading, which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge.
- * Sent beside whatever next() decides; nothing waits on it. Null once a reading is stored at the head, a failed one too, and at a
- * head AutoCraft's own update or conflict-merge task pushed (ReviewFacts.outside.updated): the fix-up's listing and the landing
- * read again. Pure.
+ * One read of an approved PR's open outside findings at each new head, and one at the same head for review activity newer than the
+ * stored reading (ReviewFacts.outside `newer`, src/task/outside.ts): the outside-read effect reads them live and stores the reading,
+ * which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge, or take the PR out of its
+ * car. Sent beside whatever next() decides; nothing waits on it. Without newer activity it is null once a reading is stored at the
+ * head, a failed one too, and at a head AutoCraft's own update or conflict-merge task pushed (`updated`): the fix-up's listing and
+ * the landing read again. Pure.
  */
 export function outsideReadEffect(f: Facts): Effect | null {
-  if (f.kind !== "pr" || !f.review?.outside || f.review.outside.read || f.review.outside.updated || f.row.state === "merged" || f.row.state === "closed") return null;
-  const head = f.github.head;
-  return { item: f.item, as: null, key: `outside-read:${itemId(f.item)}:${head}`, kind: "outside-read", head };
+  if (f.kind !== "pr" || !f.review?.outside || f.row.state === "merged" || f.row.state === "closed") return null;
+  const { read, updated, newer } = f.review.outside;
+  const head = f.github.head, key = `${OUTSIDE_READ_PREFIX}${itemId(f.item)}:${head}`;
+  if (!read && !updated) return { item: f.item, as: null, key, kind: "outside-read", head };
+  return newer === undefined ? null : { item: f.item, as: null, key: `${key}:${newer}`, kind: "outside-read", head, after: newer };
 }
 
 /**
