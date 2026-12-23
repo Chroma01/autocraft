@@ -1677,6 +1677,21 @@ test("a person's merge or take of a queued PR the automatic rule approved keeps 
   }
   const again = after([{ word: "merge", fullReview: true }]).next;
   assert.ok(again.type === "start-task" && again.task.scope === "full", `a full review the person asks for runs: ${JSON.stringify(again)}`);
+  // AutoCraft's CI fix pushed h2 after the checks, and no review read it: the PR is not queued there.
+  const fixed: Task = { ...review(4, "final"), kind: "ci-fix", scope: null, pushes: true, outcome: "pushed", pushedHead: "h2", createdAt: at(3), endedAt: at(4) };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "take" }]] as Command[][]) {
+    const { row } = applyCommands({ ...ruled, mergeQueued: null }, commands, mira, { question: null, head: "h2", live: { pushing: null, readOnly: [] } });
+    const all = [...tasks, fixed];
+    const facts = prFactsOf({ row, review: reviewFacts(row, "h2", all, ownEdges([], all)) });
+    const n = next({ ...facts, github: { ...facts.github, head: "h2" }, ci: { ...facts.ci!, head: "h2" } });
+    assert.ok(n.type === "start-task" && n.task.kind === "review", `${commands[0]!.word} on an unchecked push: ${JSON.stringify(n)}`);
+  }
+  // A person's own finished review still counts for their merge, and for another person's.
+  for (const login of ["mira", "ann"]) {
+    const theirs = { login, at: T0, via: "github" as const };
+    const { row, next: n } = after([{ word: "merge", fullReview: false }], { ...ruled, goal: "review", started: theirs, approved: null, mergeQueued: null });
+    assert.deepEqual([row.started?.login, row.started?.at, n.type], [login, T0, "merge"], JSON.stringify(n));
+  }
   // The rule's review alone, not approved for merge: the person's merge has the head checked.
   const reviewed = after([{ word: "merge", fullReview: false }], { ...ruled, goal: "review", approved: null, mergeQueued: null }).next;
   assert.ok(reviewed.type === "start-task" && reviewed.task.scope === "final", `a first approval has its final check: ${JSON.stringify(reviewed)}`);

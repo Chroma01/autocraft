@@ -426,11 +426,16 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (seen) r.seenHead = seen;
   };
   /**
-   * `b` as the start of a PR the automatic rule started and approved for merge: it keeps the rule's start time, since the checks
-   * made since then still cover the head (src/item/facts.ts reviewFacts), so the PR keeps its place in the merge queue and its
-   * car. Read before the start and the approval move to the person, whose approval carries the time of their command.
+   * The start time a person keeps when they take over a PR the automatic rule started and approved for merge, else their own. Only
+   * while the PR is in the merge queue at the head they act on: it is queued once every check the rule's approval asked for covered
+   * that head (src/item/next.ts), so those checks still count and the PR keeps its place and its car. A PR not queued there may owe a
+   * check of AutoCraft's own push that a person's approval no longer asks for: it is reviewed anew. Read before the approval moves.
    */
-  const ruleStart = (b: By): By => (r.kind === "pr" && r.goal === "merge" && r.started?.login === AUTO_RULE && r.approved?.login === AUTO_RULE ? { ...b, at: r.started.at } : b);
+  const ruleStart = (): By | null => {
+    const head = o.seenHead ?? o.head;
+    return r.kind === "pr" && by.login !== AUTO_RULE && r.goal === "merge" && r.started?.login === AUTO_RULE && r.approved?.login === AUTO_RULE
+      && !!head && r.mergeQueued?.head === head ? { ...by, at: r.started.at } : null;
+  };
   let pushingPlaced = false;
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
@@ -543,7 +548,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         }
         r.fullReview = c.fullReview || fixUpBlind;
         // A full review the person asks for is a new one: the rule's reviews do not count for it.
-        if (!r.fullReview && by.login !== AUTO_RULE) r.started = ruleStart(by);
+        if (!r.fullReview) r.started = ruleStart() ?? r.started;
         start("merge");
         r.approved = keepApproval();
         lines.push(r.fullReview
@@ -863,7 +868,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       case "take":
         if (r.started?.login !== AUTO_RULE) break;
-        r.started = ruleStart(by);
+        r.started = ruleStart() ?? by;
         // The taker's work is a person's: an approval the automatic rule gave becomes theirs, so no switch pauses it.
         if (r.approved?.login === AUTO_RULE) r.approved = by;
         lines.push(t("Taken over by {login}.", who));
