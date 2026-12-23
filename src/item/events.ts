@@ -26,13 +26,15 @@ export async function emit(db: Db, ...events: Event[]): Promise<void> {
 
 /**
  * emit() for a caller that read the core's switch itself and found it on: one that reads it before its write, so the setting's
- * row stays out of what the write reads.
+ * row stays out of what the write reads. `leave`, in a write transaction: the events are stored due at once and left to the item step
+ * (drainInbox), which applies them in place of this process.
  */
-export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
+export async function emitOn(db: Db, events: readonly Event[], o: { leave?: boolean } = {}): Promise<void> {
   if (!events.length) return;
   noteEmit(events);
   const at = new Date().toISOString();
   if (db.inTransaction("write")) {
+    if (o.leave) return void await addInbox(db, events, at, at);
     const ids = await addInbox(db, events, at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString());
     db.afterCommit(() => applyPage(db, events, ids));
     return;

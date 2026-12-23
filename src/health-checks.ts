@@ -30,8 +30,9 @@ import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 import { hhmm, nodeTroubleText } from "./build/lost-nodes.ts";
-import { BACKSTOP_MS, pollRunState } from "./mirror.ts";
-import { pathDef, PATHS } from "./db/path-meter.ts";
+import { BACKSTOP_MS, pollRunState, SYNC_RESERVE } from "./mirror.ts";
+import { BULK_RESERVE, lanePath, LANES } from "./sync/lanes.ts";
+import { pathDef, PATHS, PROCESS_PREFIX } from "./db/path-meter.ts";
 import type { PathStatRow } from "./data/jobs/index.ts";
 
 /** Thresholds, in one place. */
@@ -77,6 +78,13 @@ export const THRESHOLDS = {
   /** A path whose queue age has stayed over its target this long warns, and this long fails (src/db/path-meter.ts PATHS). */
   pathQueueWarnMs: 5 * 60_000,
   pathQueueFailMs: 15 * 60_000,
+  /**
+   * A sync lane without a finished round for this long (src/sync/lanes.ts): the re-read lane runs every few seconds; a poll takes up
+   * to 10 minutes and a chore holds its lane up to 15. Under PATHS_WINDOW_MS, so a silent lane's process still shows.
+   */
+  laneSilentMs: { reread: 5 * 60_000, bulk: 18 * 60_000, chores: 18 * 60_000 },
+  /** The oldest request the re-read lane takes first. */
+  rereadOldestMs: 5 * 60_000,
   /** A path whose round trips per unit have stayed over twice its budget this long warns. */
   pathTripsMs: 10 * 60_000,
   /** A path's minutes count only while its latest is at most this old: a process that stopped writing is another check's. */
@@ -997,6 +1005,31 @@ async function pathQueueChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   });
 }
 
+/**
+ * The sync lanes (src/sync/lanes.ts), from the minutes of their paths: fail when one has finished no round for its laneSilentMs, and
+ * when the re-read lane's oldest request is over rereadOldestMs old; warn when a silent lane waits for the GitHub rate limit's
+ * reset. A lane with no round among the minutes read counts from the first minute of the process that runs it.
+ */
+async function laneChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const ms = (r: PathStatRow): number => Date.parse(`${r.minute}:00Z`);
+  const started = f.paths.find((r) => r.scope === `${PROCESS_PREFIX}periodic`);
+  const left = Number(f.syncState.rate_remaining ?? NaN), limited = Date.parse(f.syncState.rate_reset_at ?? "") > nowMs;
+  return LANES.map((lane) => {
+    const id = `sync-lane:${lane}`, last = f.paths.findLast((r) => r.scope === lanePath(lane)), from = last ?? started;
+    if (!from) return ok(id, "/pipeline");
+    const silent = nowMs - ms(from), since = new Date(ms(from)).toISOString();
+    if (silent > THRESHOLDS.laneSilentMs[lane]) {
+      const waits = limited && left < (lane === "reread" ? SYNC_RESERVE : BULK_RESERVE);
+      const text = `The sync's ${lane} lane has finished no round for ${last ? "" : "at least "}${minutes(silent)}${waits ? "; it waits for the GitHub rate limit's reset" : ""}`;
+      return { id, state: waits ? "warn" : "fail", text, brief: "Changes on GitHub are read late", since, to: "/pipeline" } satisfies Check;
+    }
+    if (lane === "reread" && last && last.queue_oldest_ms > THRESHOLDS.rereadOldestMs) {
+      return { id, state: "fail", text: `The oldest change waiting to be read from GitHub is ${minutes(last.queue_oldest_ms)} old`, brief: "Changes on GitHub are read late", since: new Date(ms(last) - last.queue_oldest_ms).toISOString(), to: "/pipeline" } satisfies Check;
+    }
+    return ok(id, "/pipeline");
+  });
+}
+
 /** Each path with a round-trip budget whose minutes with units have used over twice the budget per unit for THRESHOLDS.pathTripsMs (warn). */
 async function pathTripsChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const out: Check[] = [];
@@ -1060,7 +1093,7 @@ async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> 
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

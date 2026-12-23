@@ -141,6 +141,27 @@ test("a path whose queue age stays over its target warns once that has lasted th
   });
 });
 
+test("a sync lane fails health once it is silent past its limit while its process still writes, and the re-read lane also when its oldest request is too old", async () => {
+  const { computeChecks, THRESHOLDS } = await import("../src/health-checks.ts");
+  await withDb("sqlite", async (db) => {
+    const nowMs = Date.now();
+    const states = async () => Object.fromEntries((await computeChecks(db, nowMs)).filter((c) => c.id.startsWith("sync-lane:")).map((c) => [c.id.slice("sync-lane:".length), c.state]));
+    const row = (scope: string, agoMs: number, oldest = 0) => ({ scope, minute: minuteOf(nowMs - agoMs), statements: 1, round_trips: 1, ms: 1, calls: 1, units: 1, queue_oldest_ms: oldest });
+    const past = THRESHOLDS.laneSilentMs.reread + 60_000;
+    // An install whose periodic process runs no lanes, or has not started, has none to check.
+    assert.deepEqual(await states(), { reread: "ok", bulk: "ok", chores: "ok" });
+    // The process has run for longer than the re-read lane may be silent, not than the others may.
+    await addStats(db, [row("process:periodic", past), row("process:periodic", 60_000)]);
+    assert.deepEqual(await states(), { reread: "fail", bulk: "ok", chores: "ok" });
+    await addStats(db, [row("lane:reread", 60_000)]);
+    assert.equal((await states()).reread, "ok");
+    await addStats(db, [row("lane:reread", 60_000, THRESHOLDS.rereadOldestMs + 60_000)]);
+    assert.equal((await states()).reread, "fail");
+    await addStats(db, [row("lane:bulk", THRESHOLDS.laneSilentMs.bulk + 60_000), row("lane:chores", THRESHOLDS.laneSilentMs.chores - 120_000)]);
+    assert.deepEqual(await states(), { reread: "fail", bulk: "fail", chores: "ok" });
+  });
+});
+
 test("a path over its target for longer than the minutes the checks first read shows when the run began; one longer than the longest read says at least", async () => {
   const { computeChecks, THRESHOLDS } = await import("../src/health-checks.ts");
   const { PATHS_WINDOW_MS, PATHS_LONG_WINDOW_MS } = await import("../src/data/views/health.ts");
