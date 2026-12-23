@@ -991,19 +991,30 @@ type ThreadNow = {
  * confirmed the fix at. The thread is read live first: `moved`, the PR is at another head; `already`, it is resolved; `refused`, the PR
  * was closed unmerged, the thread is another account's, or a person replied in it (a reply by a deleted account counts as one, and
  * so do replies past the first 100 comments). Only a thread none of these holds for is resolved. Made once per thread and `fix`
- * over every try of its effect, so one a person reopened between two tries stays open. Audited as `core-resolve-thread`.
+ * over every try of its effect, so one a person reopened between two tries stays open; so is one found resolved already (noted as
+ * done with no request, `already` in its details). The reads and the mutation go in the grant's lane, which reaches the PR's repo.
+ * Audited as `core-resolve-thread`.
  */
 export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
   covers(g, o.repo, o.number);
   if (g.action.kind !== "resolve-thread") throw new Error(`a grant for ${g.action.kind} does not allow resolving a review thread`);
   if (g.head !== o.head) throw new Error(`the grant holds ${o.repo}#${o.number} at ${g.head.slice(0, 7)}, not ${o.head.slice(0, 7)}`);
+  // The read has no owner variable to pick an installation by, so it goes in the grant's lane, which reaches this repo.
+  q = await laneQuery(w, g, q);
   const t = ((await q.query(REVIEW_THREAD, { id: o.threadId })) as { node?: ThreadNow | null } | null)?.node;
   const pr = t?.pullRequest;
   if (!t || !pr) return { refused: "the thread is gone" };
   if (pr.number !== o.number || pr.repository?.nameWithOwner?.toLowerCase() !== slugOf(o.repo).toLowerCase()) return { refused: "the thread is another pull request's" };
   if (pr.state !== "OPEN" && pr.state !== "MERGED") return { refused: "the pull request was closed" };
   if (pr.headRefOid !== o.head) return { moved: pr.headRefOid ?? "" };
-  if (t.isResolved) return "already";
+  const once = { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async () => null };
+  const target = refOf(o.repo, o.number);
+  if (t.isResolved) {
+    // Found resolved: noted as done for this fix, with no request, so that a person who reopens it before a retry of the effect
+    // (another thread of it failed) has the last word, as for a thread resolved here.
+    await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head, already: true }, async () => null, undefined, undefined, once);
+    return "already";
+  }
   const own = await ownLoginTest(w.db, o.repo);
   const [first, ...replies] = t.comments?.nodes ?? [];
   if (!own(first?.author?.login ?? null)) return { refused: "the thread is another account's" };
@@ -1012,10 +1023,8 @@ export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q
     return !login || !(own(login) || c?.author?.__typename === "Bot" || isBotLogin(login));
   };
   if (replies.some(person) || (t.comments?.totalCount ?? 0) > replies.length + 1) return { refused: "a person replied in the thread" };
-  q = await laneQuery(w, g, q);
-  await recorded(w, idOf(w, g), "core-resolve-thread", refOf(o.repo, o.number), { ...details, thread: o.threadId, head: o.head },
-    () => q.query(RESOLVE_THREAD, { id: o.threadId }), undefined, undefined,
-    { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async () => null });
+  await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head },
+    () => q.query(RESOLVE_THREAD, { id: o.threadId }), undefined, undefined, once);
   return "resolved";
 }
 

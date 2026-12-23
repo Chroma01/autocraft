@@ -162,3 +162,39 @@ test("a resolve GitHub refuses waits for its retry and leaves the item and its o
     await w.t.close();
   }
 });
+
+test("a finding a review states twice names one part for both of its comments", () => {
+  const dup = { title: "Off by one", detail: "", blocking: true, file: "src/row.rs", line: 3 };
+  const prReview = { head: FIXED, body: "The review.", comments: [{ path: "src/row.rs", line: 3, body: "a", finding: 0 }, { path: "src/row.rs", line: 3, body: "b", finding: 1 }] };
+  const posted = ended(rowWith([]), review("pre-merge"), { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ ...dup, n: 1 }, { ...dup, n: 2 }], reply: "The review.", prReview } });
+  const comment = posted.effects.find((e) => e.kind === "comment");
+  assert.deepEqual(comment?.kind === "comment" && comment.review?.comments.map((c) => c.part), [1, 1]);
+});
+
+test("a thread found resolved by another account stays open for the fix when a later thread's failure sends the effect again", async () => {
+  const w = await world([1, 2]);
+  try {
+    const { gh } = w;
+    gh.threads.get("T1")!.resolved = true;
+    gh.fail = true;
+    await assert.rejects(w.send("first"), /Resource not accessible/);
+    // A person reopens T1 before the retry: it is not resolved for this fix, and T2 is.
+    gh.threads.get("T1")!.resolved = false;
+    gh.fail = false;
+    await w.send("first");
+    assert.deepEqual(gh.resolved, ["T2"]);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a review post still waiting for its retry holds the resolution until it settles", async () => {
+  const w = await world([1]);
+  try {
+    await insertEffects(w.db, [{ item, as: null, key: "task-reply:demo#7:31", kind: "comment", body: "r", review: { head: REVIEWED, body: "r", comments: [{ path: "src/table.rs", line: 10, body: "f", part: 1 }] } }], AT);
+    await assert.rejects(w.send("early"), /has not settled/);
+    assert.deepEqual(w.gh.resolved, []);
+  } finally {
+    await w.t.close();
+  }
+});

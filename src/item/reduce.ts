@@ -1776,7 +1776,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const taken = new Set(before);
   const free = () => nextFree(row, taken);
   const added: Part[] = [];
-  const addedKeys = new Set<string>();
+  const addedKeys = new Map<string, number>();
   result.findings.forEach((f, i) => {
     const k = keyOf(f);
     const at = known.get(k);
@@ -1787,12 +1787,14 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     }
     // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
     if (f.blocking && verifying.some((n) => n === f.part)) { partOf.set(i, f.part!); return; }
-    if (addedKeys.has(k)) return;
-    addedKeys.add(k);
+    // A finding twice in one review is one part: the second names the number the first took.
+    const twin = addedKeys.get(k);
+    if (twin !== undefined) { partOf.set(i, twin); return; }
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
     const said = f.n ?? nextFree(row, before) + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
+    addedKeys.set(k, n);
     partOf.set(i, n);
     // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
     const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...(f.stop && { stop: f.stop }), taskId: task.id, state: "listed" };

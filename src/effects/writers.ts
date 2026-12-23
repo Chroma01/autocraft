@@ -8,8 +8,8 @@ import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
 import type { PrReview } from "../task/contract.ts";
 import { effectMarker, FOLLOW_UP_CAPPED, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
-import { clearEffectError, sentEffects } from "../data/effects/index.ts";
-import { postedReviews, readThreads, threadFix, threadsOf, type ResolveResult } from "./resolve-threads.ts";
+import { clearEffectError, sentEffects, waitingEffects } from "../data/effects/index.ts";
+import { aboutParts, postedReviews, readThreads, threadFix, threadsOf, type ResolveResult } from "./resolve-threads.ts";
 import { comparedDigest, comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
 import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
@@ -547,13 +547,20 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
  * core's grant at the checked head. A part that is no longer fixed by that fix is left out, and so is a thread an earlier send for the
  * same fix found or made resolved: a person who reopened it has the last word. A thread GitHub no longer has, one a person replied
  * in, and a PR at another head are no failures. Every thread is tried before a failure is thrown, so the outbox sends the rest again.
+ * A review post of AutoCraft's about these parts that is still waiting is a failure too: its threads are found once it settles.
  */
 async function resolveThreads(db: Db, d: WriterDeps, e: Of<"resolve-threads">, row: EffectRow, batch?: OutboxBatch): Promise<ResolveResult | { skipped: string }> {
   const { repo, number } = e.item;
-  const now = (await readsOf(db, batch).itemRow(e.item))?.parts ?? [];
+  // Read now, not from the round's cache: a same-head review since the round began may have planned a part again.
+  const now = (await loadItemRow(db, e.item))?.parts ?? [];
   const parts = e.parts.filter((p) => now.some((x) => x.n === p.n && x.state === "fixed" && x.fixedAt === p.fixedAt));
+  const wanted = new Set(parts.map((p) => p.n));
+  // A review post still waiting (for a retry, say) may have reached GitHub: its thread is known once the post settles, so this is tried again then.
+  if (parts.length && (await waitingEffects(db, e.item, ["comment"])).some((r) => aboutParts(r, wanted))) {
+    throw new Error(`${itemId(e.item)}: a review post about these parts has not settled yet`);
+  }
   const sent = await sentEffects(db, e.item, ["comment", "resolve-threads"]);
-  const reviews = postedReviews(sent, new Set(parts.map((p) => p.n)));
+  const reviews = postedReviews(sent, wanted);
   if (!reviews.length) return { skipped: "no inline comment of AutoCraft's is about these parts" };
   const before = new Set(sent.flatMap((r) => (r.effect.kind === "resolve-threads" ? (r.result as Partial<ResolveResult> | null)?.settled ?? [] : [])));
   const g = await guardCoreResolve(db, e.item, e.head, e.as, batch?.reads);
