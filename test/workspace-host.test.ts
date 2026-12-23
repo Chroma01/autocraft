@@ -17,6 +17,7 @@ import { relayWorkspaceCall, type ToolSession } from "../src/build/workspace-rel
 import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { saveSettings } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
+import { takePaths } from "../src/db/path-meter.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -97,6 +98,8 @@ describe("workspace tool host", async () => {
       for (let i = 1; i < ran.length; i++) if (ran[i - 1]!.by === ran[i]!.by && ran[i - 1]!.row > ran[i]!.row) assert.fail(`row ${ran[i]!.row} started before ${ran[i - 1]!.row}`);
       const holder = (await lease(s.ws)).served_by;
       assert.ok(holder === a.holder || holder === b.holder);
+      const counted = takePaths().find((p) => p.scope === "tool-host");
+      assert.ok((counted?.units ?? 0) > 0 && counted!.statements > 0, "the host's calls and statements count under tool-host");
 
       // A job that waits in pool mode reads the call and runs nothing itself.
       const waiting = awaitCall(db, s.id, { workspace: () => ({ call: async () => assert.fail("the waiting job served a tool call") }) });
