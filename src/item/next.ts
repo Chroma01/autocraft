@@ -1214,6 +1214,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // Until the head or the default branch's head moves: a person updates Cargo.lock at either.
         case "stale-lock": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // Until the head or the default branch's head moves: the same patch on the same base is refused the same way.
+        case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // While the train still refuses the head onto that base, until the head or the default branch's head moves.
         case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base
           && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);

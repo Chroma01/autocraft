@@ -566,7 +566,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * update the lock file (it may change Cargo.lock), but the gate sends the case to a person instead of retrying it as a network
  * failure. `detail` names the base and cargo's refusal. A new head or a new default-branch head tries again (next.ts causeHolds).
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock";
+/**
+ * `patch-unbuildable`: the pod refused the change, or cannot apply it to the pod's base, so the gate's build, lint or licence task
+ * ran no step (src/task/build-check.ts patchUnbuildable). The same patch on the same base fails the same way on every try, so a
+ * person is asked once. `detail` names the task, the base and the pod's reason. A new head or a new default-branch head tries again.
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock" | "patch-unbuildable";
 /** The phrase of a repin-failed reason whose upstream's lockfile rebuild failed the same way for more than one target commit. */
 export const REPIN_MANY_TARGETS = "fails the same way for more than one target commit";
 
