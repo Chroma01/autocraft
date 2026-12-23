@@ -28,14 +28,21 @@ const JOB = 4000;
 export const PASS_AT = new Date(Date.parse(T0) + 30 * 60_000);
 const headOf = (n: number): string => `${n}`.padEnd(40, "a");
 
-/** PRs 1..n queued, all in one car whose CI runs on its open integration PR; the merge lane is held by the running job JOB. */
-export async function carWorld(n: number): Promise<World> {
+/** PRs 1..n queued, in `cars` stacked cars whose CI runs on their open integration PRs; the merge lane is held by the running job JOB. */
+export async function carWorld(n: number, cars = 1): Promise<World> {
   const w = await queuedSetup(n);
   const at = new Date(T0).toISOString();
-  const [car] = await openBurst(w.db, [{ repo: "app", base: MAIN, tip: TIP, below: null, root: MAIN, state: "open", members: Array.from({ length: n }, (_, i) => ({ number: i + 1, head: headOf(i + 1), resolved: false })) }], at, "test");
-  await updateCars(w.db, "app", [{ id: car!.id, at, set: { pr: { number: 9000, url: "https://github.com/o/app/pull/9000" }, fork: "box/app", prAt: at } }]);
+  // The top car's tip is TIP.
+  const tipAt = (i: number): string => (i === cars - 1 ? TIP : `${i}`.padEnd(40, "c"));
+  const size = Math.ceil(n / cars);
+  const opened = await openBurst(w.db, Array.from({ length: cars }, (_, c) => ({
+    repo: "app", base: c ? tipAt(c - 1) : MAIN, tip: tipAt(c), below: null, root: MAIN, state: "open" as const,
+    members: Array.from({ length: Math.min(size, n - c * size) }, (_, i) => ({ number: c * size + i + 1, head: headOf(c * size + i + 1), resolved: false })),
+  })), at, "test");
+  await updateCars(w.db, "app", opened.map((car, i) => ({ id: car.id, at, set: { pr: { number: 9000 + i, url: `https://github.com/o/app/pull/${9000 + i}` }, fork: "box/app", prAt: at } })));
   await saveMainMark(w.db, "app", { sha: MAIN, by: "train", at });
-  await savePermissions(w.db, [{ login: "maint", repo: "app", permission: "write", checkedAt: PASS_AT.toISOString() }] as never);
+  // Read just now: how old a permission is goes by the wall clock.
+  await savePermissions(w.db, [{ login: "maint", repo: "app", permission: "write", checkedAt: new Date().toISOString() }] as never);
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'box') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
   await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, state, requested_at, started_at) VALUES (?, 'merge', '{}', 'pipeline', 'running', ?, ?)").run(JOB, T0, T0);
   await wakeMergeLane(w.db, "app", at);

@@ -4,6 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { OutsideRef } from "../../task/contract.ts";
+import type { AlongWrite } from "../control/index.ts";
 import { gateFailureRows, gateUpserts, type GateRead } from "../mirror/index.ts";
 import { openText, outsideFailureRows, outsideReadRows } from "../task/index.ts";
 
@@ -17,9 +18,10 @@ export type LandingReads = {
 /**
  * Stores the reads as saveGates, markGateFailures and saveOutsideRead store one. Returns the failed reads in a row now, by PR number:
  * of the reviews (`gates`), and of the outside findings at the head (`outside`); and the PRs whose outside reading is not the one
- * stored before (`news`: another head or other findings, or it ends failed reads). One round trip.
+ * stored before (`news`: another head or other findings, or it ends failed reads). `also`: the caller's rows in the same write, under
+ * the default writer lock. One round trip.
  */
-export async function saveLandingReads(db: Db, r: LandingReads): Promise<{ gates: Map<number, number>; outside: Map<number, number>; news: Set<number> }> {
+export async function saveLandingReads(db: Db, r: LandingReads, also: AlongWrite = { statements: [], locks: [] }): Promise<{ gates: Map<number, number>; outside: Map<number, number>; news: Set<number> }> {
   const q = queryDb(db);
   const failures = (x: BatchResult | undefined): Map<number, number> => new Map((x?.rows ?? []).map((row) => [Number(row.number), Number(row.failures)]));
   const gates = r.gatesFailed.length ? [gateFailureRows(db, r.repo, r.gatesFailed, r.at)] : [];
@@ -28,9 +30,10 @@ export async function saveLandingReads(db: Db, r: LandingReads): Promise<{ gates
     q.k.selectFrom("main.outside_reads").select(["number", "head", "open", "failures"]).where("repo", "=", r.repo).where(kx.inList(db, "number", r.outside.map((o) => o.item.number), "bigint")),
     outsideReadRows(db, r.outside),
   ] : [];
-  const statements = [...gates, ...outside, ...reads, ...gateUpserts(db, r.gates)];
+  const statements = [...gates, ...outside, ...reads, ...gateUpserts(db, r.gates), ...also.statements];
   if (!statements.length) return { gates: new Map(), outside: new Map(), news: new Set() };
   const out = await q.batch(statements);
+  also.done?.(out.slice(out.length - also.statements.length));
   const before = new Map((reads.length ? out[gates.length + outside.length]!.rows : []).map((row) => [Number(row.number), row]));
   const news = r.outside.filter((o) => {
     const was = before.get(o.item.number);

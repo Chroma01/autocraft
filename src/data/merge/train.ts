@@ -334,7 +334,8 @@ export function carsLanded(db: Db, r: Landed): { write: AlongWrite; after: () =>
       statements, locks: [...members.map((m) => itemDomain({ repo: r.repo, number: m.number })), mergeDomain(r.repo)],
       done: (results) => {
         for (const c of results[0]!.rows) was.set(Number(c.id), c.state as BatchState);
-        queued = members.length > 0 && results.at(-1)!.rows.length > 0;
+        // The last of these statements; the write may carry more after them.
+        queued = members.length > 0 && results[statements.length - 1]!.rows.length > 0;
       },
     },
     after: async () => {

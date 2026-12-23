@@ -28,7 +28,7 @@ import type { Db } from "../../db/index.ts";
 import { automatic, itemId, runsAs, type ItemKey, type ItemRow } from "../../item/contract.ts";
 import { freshWrite, type PermissionFn, type WriteCheck } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { leaseItems } from "../../runner/leases.ts";
+import { leasesOf, type Leases } from "../../runner/leases.ts";
 import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
 import { APPROVER_READ_FAILURES, heldBy, heldReason, readReviews, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { gateRow } from "../writer-reviews.ts";
@@ -376,12 +376,15 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     if (k.kind === "merge") merge = { tree: k.tree };
   }
 
-  // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
-  const leases: (() => Promise<void>)[] = [];
-  const release = async () => { for (const f of leases.splice(0)) await f(); };
-  const leased = await leaseItems(ctx.db, members.map((m) => `pr:${repo}#${m.number}`), ctx.log);
-  if (!leased) { ctx.log(`  ${repo}: a PR in the landing is being worked; not landed this pass`); return train; }
-  leases.push(leased);
+  // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are taken in the write that
+  // stores its live reads, before anything that lets it go out is read, and held until its record or its end. A push that ended
+  // before the take moved the head: the live read of its findings, or the read after the push (movedOff), shows it.
+  const leases = leasesOf(ctx.db, members.map((m) => `pr:${repo}#${m.number}`), ctx.log);
+  let roomHeld = false;
+  const release = async () => {
+    if (roomHeld) { roomHeld = false; freeMergeRoom(members.length); }
+    await leases.free();
+  };
   try {
     const at = ctx.now.toISOString();
     if (plan.kind === "car" && !(await ctx.git.haveCar({ id: plan.car, commit_sha: tip, branch: cars[top]!.branch, fork: cars[top]!.fork }))) {
@@ -398,12 +401,13 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // stays in its car and nothing lands until the triage ends.
     const checked = plan.kind === "single" ? plan.item.number : cars[top]!.pr?.number ?? cars[top]!.members[cars[top]!.members.length - 1]!.number;
     const who = merge ? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot) : null;
-    const seen = await liveReads(ctx, members, own);
+    const seen = await liveReads(ctx, members, own, leases);
+    if (!leases.held()) { ctx.log(`  ${repo}: a PR in the landing is being worked; not landed this pass`); return train; }
     // Everything else that lets the landing go out is read once GitHub's reads are done, right before the writes begin.
     const readAt = Date.now();
     const [blocks, room, stopped, prev, landed, checkOn] = await ctx.db.together(() => settled([
       landBlocks(ctx, members, seen),
-      holdMergeRoom(ctx.db, members.length, ctx.now).then((held) => { if (held) leases.push(async () => freeMergeRoom(members.length)); return held; }),
+      holdMergeRoom(ctx.db, members.length, ctx.now).then((held) => { roomHeld = held; return held; }),
       landingStopped(ctx.db, g), loadMergeCheck(ctx.db, repo, checked), merge || byHand.length ? storedLanding(ctx.db, repo) : null, mergeCheckOn(ctx.db, repo), readJobRun(ctx.db),
     ]));
     if (stopped) { ctx.log(`  ${repo}: not landed: ${stopped.refused}`); return train; }
@@ -522,7 +526,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     ctx.log(mergeSha
       ? `merge ${repo}: ${short(tip)} merged onto the default branch at ${short(plan.expected)} as ${short(mergeSha)} (${landing.map((c) => c.branch).join(", ")})`
       : `merge ${repo}: the default branch fast-forwarded to ${short(tip)} (${landing.map((c) => c.branch).join(", ")})`);
-    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members), new Set(byHand.map((m) => m.number)), { w, group, rows: check?.rows() ?? [] });
+    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members), new Set(byHand.map((m) => m.number)), { w, group, rows: check?.rows() ?? [], leases });
   } finally {
     await release();
   }
@@ -575,13 +579,13 @@ type LiveReading = { out: string } | { unread: string } | { open: OutsideRef[] }
 /**
  * Each member's live review read (src/merge/changes-requested.ts readReviews), with the reviewer's own later instructions on
  * the item from the queue, then its live read of other reviewers' open findings (src/task/outside.ts fetchOutside). Once every member is
- * read, all of it is stored in one write, and each item is told of an outside reading that is not the one it knows (ItemEvent
+ * read, all of it is stored in one write, which takes the members' leases (`leases`), and each item is told of an outside reading that is not the one it knows (ItemEvent
  * `outside-read`), so the findings it lands with are named. A member leaves when a writer's review holds it or its review
  * reads failed REVIEW_READ_FAILURES times in a row; one whose read failed fewer times, or found the PR at another head, waits. A member
  * whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them. When GitHub's rate limit holds back a read, what was read
  * until then is stored and told, and its error is thrown.
  */
-async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (login: string | null) => boolean): Promise<Map<number, LiveReading>> {
+async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (login: string | null) => boolean, leases: Leases): Promise<Map<number, LiveReading>> {
   const { db, repo } = ctx;
   const q = ctx.deps.querier;
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
@@ -614,7 +618,7 @@ async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (logi
     reads.outside.push({ item: { repo, number: m.number }, head: m.head, open: r.open, at });
     out.set(m.number, { open: r.open });
   }
-  const stored = await saveLandingReads(db, reads);
+  const stored = await saveLandingReads(db, reads, leases.take);
   const news = reads.outside.filter((o) => stored.news.has(o.item.number)).map((o) => ({ item: o.item, at: o.at, kind: "outside-read" as const, head: o.head, readAt: o.at }));
   if (news.length) await (ctx.deps.tell ?? ((events) => emitTogether(db, events)))(news).catch((e: unknown) => ctx.log(`  ${repo}: the outside readings were not told to the items: ${e instanceof Error ? e.message : String(e)}`));
   if (limit) throw limit.error;
@@ -741,11 +745,11 @@ async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Ma
 /**
  * Records `landing` (bottom first) as landed at `sha`: the train's mark and each car merged with its members, in one write (so a stop
  * before it leaves the old mark and the cars for `landedAlready`), with what `end`, the group of the landing's GitHub writes, has to
- * record; then a `merged` event per member, and the runs still going of the cars below the top cancelled. A member in
+ * record and the release of the members' leases; then a `merged` event per member, and the runs still going of the cars below the top cancelled. A member in
  * `moved` (its PR moved to a newer head while it landed) is not recorded merged: it leaves the car and the item core takes up its
  * new head. A member in `byHand` landed on its own before: it gets no record or event, and a car with no other member ends without one.
  */
-async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string, moved: ReadonlyMap<number, string> = new Map(), byHand: ReadonlySet<number> = new Set(), end?: { w: Writer; group: WriteGroup; rows: AlongWrite["statements"] }): Promise<Train> {
+async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string, moved: ReadonlyMap<number, string> = new Map(), byHand: ReadonlySet<number> = new Set(), end?: { w: Writer; group: WriteGroup; rows: AlongWrite["statements"]; leases: Leases }): Promise<Train> {
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
   const mark: MainMark = { sha, by: "train", at };
@@ -757,7 +761,8 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
   };
   if (end) {
     const { write, after } = carsLanded(ctx.db, landed);
-    await endGroup(end.w, end.group, { ...write, statements: [...write.statements, ...end.rows] });
+    await endGroup(end.w, end.group, { ...write, statements: [...write.statements, ...end.rows, ...end.leases.end] });
+    end.leases.released();
     await after();
   } else await recordCarsLanded(ctx.db, landed);
   for (const c of landing) {

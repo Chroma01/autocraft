@@ -213,7 +213,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       if (!allByHand(ctx, c)) break;
       if (green.delete(c.id)) failed.delete(c.id);
     }
-    const paused = green.size ? await pausedCars(ctx, train) : new Set<number>();
+    const paused = pausedCars(ctx, train);
     let plan = planLanding(train, green, mainHead, failed, paused, upToDate);
     if (plan.kind === "none" && !train.cars.length) {
       // PRs ejected or landed in this pass are still in the queue snapshot: none of them lands as a car of one.

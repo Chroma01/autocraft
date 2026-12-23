@@ -362,28 +362,21 @@ export async function rebuildUnder(ctx: PassCtx, train: Train, from: number, bas
   return await rebuildFrom(ctx, train, from, base, why, o);
 }
 
-const isMemberPaused = (ctx: PassCtx, now: ReadonlyMap<number, string>, m: CarMember): boolean =>
-  ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head;
-
 /**
  * The members held out of the queue only by a merge pause or unread pins at their car heads, in the pass's snapshot (PassCtx.paused)
  * or as read now: a pause may start during the pass.
  */
 export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
   const now = await mergePausedRows(ctx.db, ctx.repo);
-  return members.filter((m) => isMemberPaused(ctx, now, m));
+  return members.filter((m) => ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head);
 }
 
 /**
- * The cars of `train` holding a member paused out of the queue only by a merge pause or unread pins at its car head, in the
- * pass's snapshot (PassCtx.paused) or as read now: one read covers the whole stack.
+ * The cars of `train` holding a member paused out of the queue only by a merge pause or unread pins at its car head, in the pass's
+ * snapshot (PassCtx.paused). A pause that started since is found by the landing's guard, which then lands the cars below (land.ts).
  */
-export async function pausedCars(ctx: PassCtx, train: Train): Promise<Set<number>> {
-  const stack = stackOf(train);
-  if (!stack.length) return new Set();
-  const now = await mergePausedRows(ctx.db, ctx.repo);
-  return new Set(stack.filter((c) => c.members.some((m) => isMemberPaused(ctx, now, m))).map((c) => c.id));
-}
+export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
+  new Set(ctx.paused?.size ? stackOf(train).filter((c) => c.members.some((m) => ctx.paused!.get(m.number) === m.head)).map((c) => c.id) : []);
 
 /**
  * Ends the stack's cars from index `from` up (the rows superseded, their runs cancelled, and the integration PRs no rebuilt car

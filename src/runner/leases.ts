@@ -1,8 +1,9 @@
 // Work leases: one job at a time works a PR, issue or finding. Rows are bookkeeping (not a planner input topic).
 // A lease whose job is not running counts as free, so a crash leaves nothing behind.
 import { currentJob } from "../agents/call.ts";
-import type { Db } from "../db/index.ts";
-import { releaseLeases, takeLeases } from "../data/jobs/index.ts";
+import type { AlongWrite } from "../data/control/index.ts";
+import type { BatchResult, Db } from "../db/index.ts";
+import { releaseLeaseRows, releaseLeases, takeLeaseRows, takeLeases } from "../data/jobs/index.ts";
 import { scoped } from "./job-scope.ts";
 
 /** The running job's skips and units (src/runner/job-scope.ts): each job of a worker process counts its own. */
@@ -64,18 +65,43 @@ export async function release(db: Db, key: string, jobId: number): Promise<void>
  * no holder to record, so the item is free. Call it once per item at the outermost site. Takes of one key do not nest: the same job may take a key it holds, but the inner release frees the outer lease too.
  */
 export async function leaseItem(db: Db, key: string, log: (line: string) => void): Promise<(() => Promise<void>) | null> {
-  return await leaseItems(db, [key], log);
-}
-
-/** leaseItem of several items, all or none: one take, and one release of them all. When another running job holds one, what was taken is released. */
-export async function leaseItems(db: Db, keys: readonly string[], log: (line: string) => void): Promise<(() => Promise<void>) | null> {
   const job = currentJob();
   if (!job) return async () => {};
-  const taken = await takeLeases(db, [...keys], { id: job.id, step: job.step });
-  const free = async (): Promise<void> => { await releaseLeases(db, { keys: [...taken], jobId: job.id }); };
-  const held = keys.find((k) => !taken.has(k));
-  if (held === undefined) return free;
-  if (taken.size) await free();
-  skipItem(held, log, "another job is working it");
-  return null;
+  if (!(await takeLeases(db, [key], { id: job.id, step: job.step })).has(key)) { skipItem(key, log, "another job is working it"); return null; }
+  return async () => { await releaseLeases(db, { keys: [key], jobId: job.id }); };
+}
+
+/** The leases of several items as a caller's own writes take and release them (leasesOf). */
+export type Leases = {
+  /** The take, for one write; `held` once that write committed. */
+  take: AlongWrite;
+  /** Whether every item is leased now. When another running job holds one, that is logged as leaseItem's, and what was taken is to be released. */
+  held: () => boolean;
+  /** The release, for one write; `released` once it committed. */
+  end: AlongWrite["statements"];
+  released: () => void;
+  /** Releases what is still held, in a write of its own. */
+  free: () => Promise<void>;
+};
+
+/** leaseItem of several items, all or none, whose take and release go out with the caller's own writes. Outside a job there is nothing to take, and all count as held. */
+export function leasesOf(db: Db, keys: readonly string[], log: (line: string) => void): Leases {
+  const job = currentJob();
+  if (!job || !keys.length) return { take: { statements: [], locks: [] }, held: () => true, end: [], released: () => {}, free: async () => {} };
+  let taken = new Set<string>();
+  return {
+    take: { statements: [takeLeaseRows(db, keys, { id: job.id, step: job.step })], locks: [], done: ([r]: BatchResult[]) => { taken = new Set((r?.rows ?? []).map((x) => String(x.key))); } },
+    held: () => {
+      const other = keys.find((k) => !taken.has(k));
+      if (other !== undefined) skipItem(other, log, "another job is working it");
+      return other === undefined;
+    },
+    end: [releaseLeaseRows(db, keys, job.id)],
+    released: () => { taken = new Set(); },
+    free: async () => {
+      if (!taken.size) return;
+      await releaseLeases(db, { keys: [...taken], jobId: job.id });
+      taken = new Set();
+    },
+  };
 }
