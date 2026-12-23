@@ -8,7 +8,7 @@ import { loadLiveJobs } from "../data/jobs/index.ts";
 import { taskOfStep, TASK_CHOICES } from "../remote/my-tasks.ts";
 import { takerTest, takerTestIn, type TakerCall } from "../remote/takers.ts";
 import type { RemoteView } from "../remote/view.ts";
-import { approvedLane, knownStep, modelsOf, perItemLane, usesClaude, type Params, type StepDef } from "./steps.ts";
+import { approvedLane, knownStep, modelsOf, perItemLane, SHARED_STEPS, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { filterSeq, someSeq } from "../async-seq.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
@@ -175,7 +175,9 @@ export async function jobBlockOf(db: Db, steps: Map<string, StepDef>, want: Want
   const same = [...held, ...(o.extra ?? []).filter((j) => j.step === want.step)];
   if (!o.precheck) {
     const w: Work = { repo: want.repo, number: want.number ?? null, approved: !!want.approved, perItem: !!want.perItem, task: want.task ?? null };
-    const clash = same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j), task: taskOf(j.params) }, w));
+    // Jobs of a shared step (steps.ts SHARED_STEPS) hold one back only once as many as may run at once are there.
+    const shared = SHARED_STEPS.get(want.step);
+    const clash = shared !== undefined ? same[shared - 1] : same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j), task: taskOf(j.params) }, w));
     if (clash) return { kind: "same", job: clash };
   }
   const cap = want.perItem ? Infinity : o.cap ?? await stepParallel(db);

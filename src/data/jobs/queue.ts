@@ -190,7 +190,7 @@ function limitOf(params: string): number | null {
  * (the same work running, the step already working `cap` repos, a running job of a mutex step) are the SQL twin of
  * `jobBlock` with `states: ["running"]`. `lane`: the job's lane param; a per-item job (`approved` or `item`) is one per PR
  * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
- * one per `task`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
+ * one per `task`; a step with `shared` runs that many jobs at once, whatever their repo. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
  * job still queued.
  * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead of the server's clock, and the next
  * claim number, which it returns; null when no row changed. A job whose saved_version is newer than this build's
@@ -219,7 +219,8 @@ export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: str
         : c.number !== null ? (e: kx.AnyEb) => e.or([laneless(e), e.and([perItemOf(db, e, "s.params"), sameNumber(e)])])
         : (e: kx.AnyEb) => e(e.fn.coalesce(kx.jsonText(db, "s.params", "$.lane"), e.val("")), "<>", "approved");
       const sameWork = c.repo === null ? same : same.where((e: kx.AnyEb) => e.or([e("s.repo", "is", null), e.and([e("s.repo", "=", e.ref("jobs.repo")), lane(e)])]));
-      const conds = [eb.not(eb.exists(sameWork))];
+      const conds = [c.shared == null ? eb.not(eb.exists(sameWork))
+        : eb(running(eb, "n").whereRef("n.step", "=", "jobs.step").select((e: kx.AnyEb) => e.fn.countAll<number>().as("n")), "<", c.shared)];
       if (c.cap !== null && !perItem) {
         const repos = running(eb, "p").whereRef("p.step", "=", "jobs.step").where((e: kx.AnyEb) => e.not(perItemOf(db, e, "p.params")));
         conds.push(eb.or([
@@ -239,9 +240,10 @@ export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: str
 
 /**
  * What claimJob checks of a job beside its row: its step, repo, item, task and lane, its step's repo cap and mutex steps, and the
- * log file it gets.
+ * log file it gets. `shared`: how many jobs of the step run at once whatever their repo, in place of the same-work rule
+ * (src/runner/steps.ts SHARED_STEPS).
  */
-export type ClaimRules = { step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string };
+export type ClaimRules = { step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; shared?: number | null; logPath: string };
 
 /** A queued job as claimReady offers it to its caller's rules. */
 export type ReadyJob = Pick<QueuedJob, "id" | "step" | "repo" | "params" | "limit" | "requested_by" | "resumes">;

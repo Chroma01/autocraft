@@ -348,14 +348,21 @@ test("a merge pass GitHub's rate limit stops is that repo's merge fault, and the
     { item: { repo: "lib", number: 1 }, as: null, key: "rm:lib#1", kind: "request-merge", head: HEAD },
   ], now);
   const ran: string[] = [];
+  let stored: string[] = [];
   // A pass the train's reserve error escapes from (the reads of src/merge/train/land.ts and guard.ts let it through): mergeStep records it for that repo only.
   const merge = { run: async (_db: Db, repo: string) => {
     ran.push(repo);
     if (repo === "app") throw new Transient("rate limit reserve: 10 points left, reserve 1000");
+    // A slow pass: by its end the other repo's fault is stored, so a later job's pass of that repo can clear it.
+    for (let i = 0; i < 200 && !stored.length; i++) {
+      await new Promise((done) => setTimeout(done, 5));
+      stored = (await loadPassFaults(db)).map((f) => f.repo);
+    }
     return { events: [], batches: [] };
   } };
   await mergeStep(db, now, { send: async () => ({ ok: true, result: null }), merge: merge as never });
   assert.deepEqual(ran.sort(), ["app", "lib"], "both repos' passes ran");
+  assert.deepEqual(stored, ["app"], "the failed pass's fault does not wait for the job's slow pass");
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "only the stopped repo has a merge fault");
   w.close();
 });
