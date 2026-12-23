@@ -325,6 +325,8 @@ async function recordEnd(db: Db, id: number, set: Record<string, unknown>, items
 /** `text` as Postgres stores it from JSON, which the pulse's rows travel as: a NUL or half a surrogate pair (a cut emoji) fails the statement. */
 const storable = (text: string): string => text.toWellFormed().replaceAll("\0", "\ufffd");
 
+const NO_FLAGS: JobFlags = { cancel_requested_at: null, error: null, started_at: null };
+
 /**
  * A running job's share of the process's pulse (pulse.ts): what it says of its progress, counts and items goes with the next one, and
  * `cancelled()` and `timeUp()` answer from the last. `lease`: the claim's lease, without which the pulse writes nothing of the job.
@@ -342,9 +344,13 @@ export function openJobPulse(db: Db, row: PulseRow, lease: PulseJob["lease"] = n
   const fresh = async (): Promise<JobFlags> => {
     // A job that was stopped and has ended unwinds here, as at any database access.
     refuseEnded();
-    if (!job.flags) await pulser.pulse();
-    else if (!job.lost && !left && performance.now() - job.flagsAt >= pulseTimes.staleMs) await pulser.next();
-    return job.flags ?? { cancel_requested_at: null, error: null, started_at: null };
+    if (left || job.lost || (job.flags && performance.now() - job.flagsAt < pulseTimes.staleMs)) return job.flags ?? NO_FLAGS;
+    const answered = pulser.next(job);
+    if (!job.flags) void pulser.pulse().catch(() => {});
+    await answered;
+    // It may have been stopped while it waited.
+    refuseEnded();
+    return job.flags ?? NO_FLAGS;
   };
   // The job's item rows (src/runner/job-items.ts) go with the next pulse; a full batch is written at once.
   const unsink = sinkJobItems(row.id, (r) => {

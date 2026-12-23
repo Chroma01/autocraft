@@ -45,11 +45,13 @@ export function setSessionRead(read: SessionRead | null, clear?: SessionRead): v
 
 const cache = new Map<PermKey, { at: number; value: AppPermission }>();
 const inflight = new Map<PermKey, Promise<AppPermission>>();
+/** What GitHub answered and other callers were told, until its batch is stored. */
+const unsaved = new Map<PermKey, Parameters<typeof savePermissions>[1][number]>();
 /** The last refreshLeaseLevels of each login, by lower-cased login. */
 const leaseReads = new Map<string, { at: number; read: Promise<void> }>();
 
 /** Test hook: forget every cached answer. */
-export function clearPermissionCache(): void { cache.clear(); inflight.clear(); leaseReads.clear(); }
+export function clearPermissionCache(): void { cache.clear(); inflight.clear(); unsaved.clear(); leaseReads.clear(); }
 
 /** A login and a tracked repo whose level is asked for. */
 export type LevelPair = { login: string; repo: string };
@@ -106,13 +108,24 @@ async function lookup(db: Db, asked: ReadonlyMap<PermKey, LevelPair>, deps: Perm
   await mapLimit([...asked], READS_AT_ONCE, async ([key, p]) => {
     const value = await ask(repos.get(p.repo)?.owner ?? null, p, tokenOf, deps);
     out.set(key, value);
-    if (value.kind === "ok") rows.push({ ...p, permission: value.permission, checkedAt: new Date().toISOString() });
+    if (value.kind === "ok") {
+      const row = { ...p, permission: value.permission, checkedAt: new Date().toISOString() };
+      rows.push(row);
+      unsaved.set(key, row);
+    }
     answered(key, value);
   });
   try {
     await savePermissions(db, rows);
   } catch (e) {
-    for (const r of rows) out.set(permKey(r.login, r.repo), failed(e));
+    // Not kept either: readers of the table would go on with the level before it.
+    for (const r of rows) {
+      const key = permKey(r.login, r.repo);
+      if (cache.get(key)?.value === out.get(key)) cache.delete(key);
+      out.set(key, failed(e));
+    }
+  } finally {
+    for (const r of rows) if (unsaved.get(permKey(r.login, r.repo)) === r) unsaved.delete(permKey(r.login, r.repo));
   }
   return out;
 }
@@ -270,6 +283,8 @@ export async function refreshLevels(db: Db, login: string, permission?: Permissi
   // Where the App cannot read a repo (not registered or installed for its owner, or GitHub answers 404), the login's live dashboard
   // session can: it reads the level and saves it, so a credential of someone who writes there does not lapse with the last visit.
   const read = await permissionsOf(db, due.map((repo) => ({ login, repo })), permission);
+  // The callers read the levels from the table: an answer shared by another call's batch may still wait there to be stored.
+  await savePermissions(db, due.flatMap((repo) => unsaved.get(permKey(login, repo)) ?? []));
   await Promise.all(due.map(async (repo) => {
     if (read.get(permKey(login, repo))!.kind === "unavailable") await sessionRead?.(db, login, repo);
   }));

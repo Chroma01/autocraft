@@ -86,6 +86,30 @@ both("what failed pulses carried is stored by the next one, under what the job n
   return null;
 });
 
+both("a look that waits while pulses fail ends when its job leaves the pulse, though other jobs keep it going", async (db) => {
+  const [stopped, other] = await running(db, 2);
+  const pulses = [await open(db, stopped!), await open(db, other!)];
+  await renewLeases(db);
+  const times = { ...pulseTimes };
+  Object.assign(pulseTimes, { staleMs: 0 });
+  const away = async (): Promise<never> => { throw new Error("the database is away"); };
+  const down = db.dialect === "postgres" ? mock.method(queryDb(db), "batch", away) : mock.method(db, "write", away);
+  try {
+    let ended = false;
+    const look = pulses[0]!.cancelled().then(() => { ended = true; });
+    pulses[1]!.progress("on");
+    await assert.rejects(renewLeases(db), /away/);
+    assert.equal(ended, false, "a failed pulse ends no look");
+    pulses[0]!.drop();
+    await look;
+  } finally {
+    down.mock.restore();
+    Object.assign(pulseTimes, times);
+  }
+  await pulses[1]!.end();
+  return null;
+});
+
 test("one job's data the database refuses, or its row another transaction holds, keeps no other job's lease and progress waiting", { skip: needsPg }, async () => {
   await withDb("postgres", async (db) => {
     const [bad, held, good] = await running(db, 3);

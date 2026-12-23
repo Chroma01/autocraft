@@ -140,7 +140,7 @@ class Pulser {
   #queued: Promise<void> | null = null;
   /** The next pulse renews every lease, due or not. */
   #renewAll = false;
-  #waiters: { since: number; resolve: () => void; reject: (e: unknown) => void }[] = [];
+  #waiters: { job: PulseJob; since: number; resolve: () => void; reject: (e: unknown) => void }[] = [];
 
   constructor(db: Db) {
     this.#db = db;
@@ -153,9 +153,12 @@ class Pulser {
     if (performance.now() - this.#sentAt >= pulseTimes.staleMs) void this.pulse().catch(() => {});
   }
 
-  /** Takes the job out; resolves once a pulse under way, which may carry its patch, has ended. */
+  /** Takes the job out and ends its waiting looks; resolves once a pulse under way, which may carry its patch, has ended. */
   async remove(job: PulseJob): Promise<void> {
     this.#jobs.delete(job);
+    const left = this.#waiters.filter((w) => w.job === job);
+    this.#waiters = this.#waiters.filter((w) => w.job !== job);
+    for (const w of left) w.resolve();
     this.#tick();
     await this.#running?.catch(() => {});
   }
@@ -188,12 +191,12 @@ class Pulser {
     return this.#queued ??= this.#running.catch(() => {}).then(() => { this.#queued = null; return this.#start(); });
   }
 
-  /** Resolves with the next pulse that succeeds, whoever starts it (the timer, at the latest), and rejects once those of `waitMs` failed; at once when no job is left to pulse. */
-  next(): Promise<void> {
-    if (!this.#timer) return Promise.resolve();
+  /** Resolves with the next pulse that succeeds, whoever starts it (the timer, at the latest), and rejects once those of `waitMs` failed; at once when `job` is no longer pulsed. */
+  next(job: PulseJob): Promise<void> {
+    if (!this.#timer || !this.#jobs.has(job)) return Promise.resolve();
     // The waiting job's process stays up until then.
     this.#timer.ref();
-    return new Promise<void>((resolve, reject) => this.#waiters.push({ since: performance.now(), resolve, reject }));
+    return new Promise<void>((resolve, reject) => this.#waiters.push({ job, since: performance.now(), resolve, reject }));
   }
 
   #start(): Promise<void> {
@@ -204,7 +207,7 @@ class Pulser {
     void p.catch(() => {}).finally(() => { if (this.#running === p) this.#running = null; });
     p.then(() => { for (const w of waiters) w.resolve(); }, (e: unknown) => {
       for (const w of waiters) {
-        if (!this.#timer) w.resolve();
+        if (!this.#timer || !this.#jobs.has(w.job)) w.resolve();
         else if (performance.now() - w.since >= pulseTimes.waitMs) w.reject(e);
         else {
           this.#timer.ref();

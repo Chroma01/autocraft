@@ -1,5 +1,6 @@
 // `job_items` writer and readers (M07 jobs).
 import { AsyncLocalStorage } from "node:async_hooks";
+import { hasConnectionLost } from "../../db/errors.ts";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -67,6 +68,7 @@ export async function flushJobItems(db: Db, jobId?: number, log: (line: string) 
     const rows = b.rows.splice(0, b.rows.length);
     b.flushedAt = Date.now();
     const insert = addJobItems(db, rows).catch((e: unknown) => {
+      if (hasConnectionLost(e)) maybeStored(rows);
       bufferOf(id).rows.unshift(...rows);
       log(`job items not recorded: ${(e as Error).message}`);
     });
