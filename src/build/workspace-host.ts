@@ -272,16 +272,16 @@ export class WorkspaceHost {
   }
 }
 
-/** The path of a host's database use (src/db/path-meter.ts): a round per pass, per wake and per tool call run. */
-const HOST_PATH = "tool-host";
+/** One round and unit of a host's database use (the `tool-host` path, src/db/path-meter.ts): a pass, a wake or a tool call run. */
+const hostRound = <T>(db: Db, fn: () => Promise<T>): Promise<T> => metered(db, "tool-host", () => { noteUnits(1); return fn(); });
 
-/** `s` with each call a HOST_PATH round of its own, apart from the pass that starts it: the call may outlive that pass. */
+/** `s` with each call, and each kill of shells, a round of its own, apart from the pass that starts it: it may outlive that pass. */
 function meteredSession(db: Db, s: ToolSession): ToolSession {
   return {
     ...(s.settlesRows !== undefined && { settlesRows: s.settlesRows }),
-    ...(s.stopShells && { stopShells: (rows) => s.stopShells!(rows) }),
+    ...(s.stopShells && { stopShells: (rows) => apart(() => hostRound(db, () => s.stopShells!(rows))) }),
     ...(s.adoptSeedFetch && { adoptSeedFetch: () => s.adoptSeedFetch!() }),
-    call: (...a) => apart(() => metered(db, HOST_PATH, () => { noteUnits(1); return s.call(...a); })),
+    call: (...a) => apart(() => hostRound(db, () => s.call(...a))),
   };
 }
 
@@ -303,13 +303,13 @@ export function startWorkspaceHost(db: Db, signal: AbortSignal, o: HostOptions):
     let wake: (() => void) | null = null;
     const sub = db.listen(CALL_CHANNEL, (p) => {
       if (p === null) wake?.();
-      else void metered(db, HOST_PATH, () => host.wake(Number(p))).catch((e: unknown) => log(`workspace host: workspace ${p}: ${(e as Error).message}`));
+      else void hostRound(db, () => host.wake(Number(p))).catch((e: unknown) => log(`workspace host: workspace ${p}: ${(e as Error).message}`));
     });
     signal.addEventListener("abort", () => wake?.(), { once: true });
     void (async () => {
       while (!signal.aborted) {
         try {
-          await metered(db, HOST_PATH, () => host.tick());
+          await hostRound(db, () => host.tick());
         } catch (e) {
           log(`workspace host: ${(e as Error).stack ?? e}`);
         }

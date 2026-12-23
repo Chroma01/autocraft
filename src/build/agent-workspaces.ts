@@ -609,7 +609,7 @@ export class AgentWorkspaceServer {
       workspace_id: r.workspace_id, n: null, run_id: null, tool, args: JSON.stringify(args), state: "running", result: null, created_at: at, started_at: at, deadline_at: null, finished_at: null,
       agent_login: r.agent_login ?? null, parent_id: r.id,
     }]);
-    return { id: id!, out: await this.sessionOf(r.workspace_id).call(tool, args, id!) };
+    return { id: id!, out: await this.sessionOf(r.workspace_id).call(tool, args, id!, { wake: REPLY_CHANNEL }) };
   }
 
   /**
@@ -741,7 +741,7 @@ export class AgentWorkspaceServer {
       from = Number.isFinite(saved) ? saved : calledOf((await loadToolCalls(this.db, r.workspace_id, { id: call }))[0]);
     } else {
       const args = lineStart(l);
-      const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id) } : await this.#sub(r, "shell", args);
+      const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id, { wake: REPLY_CHANNEL }) } : await this.#sub(r, "shell", args);
       if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text, from };
       // The line goes from after the session's start call (it may resume a parked workspace and wait for the seed's fetch), and,
       // for a row the session ran again because the pod never saw the command, from now; only a command the pod still had keeps its row's earlier time.
