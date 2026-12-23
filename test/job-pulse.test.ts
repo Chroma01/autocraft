@@ -3,6 +3,7 @@
 // running job, what a failed pulse carried is stored by a later one, and one job's bad data or locked row holds up no other job.
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { queryDb } from "../src/db/query-db.ts";
 import { sql } from "../src/db/sql.ts";
 import type { Db } from "../src/db/index.ts";
@@ -131,26 +132,33 @@ both("text cut inside an emoji, or with a NUL, is stored by the pulse", async (d
   return null;
 });
 
-test("a pulse that gets no answer fails in time, and the next one goes out on another connection", { skip: needsPg }, async () => {
+test("a pulse that gets no answer fails in time: its rows are stored once, and a waiting look at the cancel flag gets the next pulse's", { skip: needsPg }, async () => {
   await withDb("postgres", async (db) => {
     const [id] = await running(db);
+    const times = { ...pulseTimes };
+    Object.assign(pulseTimes, { everyMs: 30, staleMs: 0, answerMs: 200 });
     const pulse = await open(db, id!);
-    await renewLeases(db);
-    const { answerMs } = pulseTimes;
-    pulseTimes.answerMs = 200;
     const q = queryDb(db);
-    pulse.progress("half");
     try {
+      await renewLeases(db);
+      let look!: Promise<boolean>;
       await db.write(async () => {
         await q.run({ compile: () => sql`LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE`.compile(q.k) });
-        await assert.rejects(renewLeases(db), /no answer/);
+        await q.run(q.k.updateTable("jobs").set({ cancel_requested_at: "2026-01-01T00:00:00.000Z" }).where("id", "=", id!));
+        pulse.progress("half");
+        await noteJobItem(db, id!, "app", 1, "done", quiet);
+        look = pulse.cancelled();
+        look.catch(quiet);
+        for (let i = 0; i < 2; i++) await assert.rejects(renewLeases(db), /no answer/);
       }, { rows: true });
+      assert.equal(await look, true);
+      // The statements given up on run on their old connections once the table is free: while one holds the row, a pulse passes it over.
+      for (let i = 0; i < 50 && (await rowOf(db, id!)).progress !== "half"; i++) await sleep(20);
+      await pulse.end();
+      assert.deepEqual([(await rowOf(db, id!)).progress, await itemsOf(db, id!)], ["half", [1]]);
     } finally {
-      pulseTimes.answerMs = answerMs;
+      Object.assign(pulseTimes, times);
     }
-    await renewLeases(db);
-    assert.equal((await rowOf(db, id!)).progress, "half");
-    await pulse.end();
   });
 });
 
