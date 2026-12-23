@@ -72,7 +72,8 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
     if (redAtHead(e) && newRed(e.head)) why.push({ kind: "ci-red", text: `its CI is red at ${short(e.head)}` });
     const item = rows.heads.get(e.item.number);
     const refusal = landing.get(ref)?.refusal ?? null;
-    // Maintainer edits as the item core reads them (facts.ts): the checks row when it is at this head, else the items row; unknown is off.
+    // Maintainer edits as the item core reads them (facts.ts): the checks row when it is at this head, which holds the newer of the
+    // checks and item readings (the mirror's saveItems keeps it current), else the items row; unknown is off.
     const mayModify = c && c.head_oid === e.head ? !!c.maintainer_can_modify : !!item?.maintainerCanModify;
     if (isFork({ repo, head_repo: item?.headRepo ?? null }) && (!mayModify || refusal)) {
       why.push({ kind: "fork", text: refusal ? `its fork branch refused AutoCraft's update at ${short(e.head)}` : "its fork branch does not allow AutoCraft's updates" });
