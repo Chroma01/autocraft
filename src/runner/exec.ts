@@ -25,9 +25,6 @@ import { NEWER_STATE_EXIT, NewerStateError } from "./saved-state.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
 
-/** At most one write of a running job's progress, counts and cancel flag per this long. */
-const PULSE_MS = 2000;
-
 /** How long a stopping job waits for its GitHub writes in flight: inside the runner's 10 s before it kills the job, with time left to record usage. */
 const WRITE_SETTLE_MS = 7000;
 
@@ -54,14 +51,18 @@ export type ScopedJob = {
   settled: Promise<void>;
   /** Whether it has. */
   isSettled(): boolean;
+  /** Whether the write of the outcome also ended the job (`ends`): its row is `done`, its leases are released. */
+  recorded(): boolean;
 };
 
 /**
  * Runs job `id` as `scope` (src/runner/job-scope.ts) on `db`: writes progress, the summary or the error, and the job's model usage;
  * the runner sets the final state from the exit code. `deadlineMin`: the deadline the runner enforces, for the step's time slices.
- * The caller ends the scope once `done` resolves.
+ * `row`: the job's row as its claim left it; without it the run reads it. With `ends`, under a lease, a run that succeeds sets the
+ * job's final state in the write of its outcome where nothing stands against it (recordResult), and `recorded` says so; every other
+ * end is the runner's. The caller ends the scope once `done` resolves.
  */
-export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineMin: number | null }): ScopedJob {
+export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineMin: number | null; row?: JobRow; ends?: boolean }): ScopedJob {
   const { db, scope } = o;
   const ran: { code: number | null; ending: Promise<void> | null; stop: Promise<number> | null } = { code: null, ending: null, stop: null };
   let opened: { pulse: JobPulse; usageJson: () => Promise<string | undefined> } | null = null;
@@ -70,13 +71,13 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
   let stepEnded = (): void => {};
   const ended = new Promise<void>((r) => { stepEnded = r; });
   let settle = (): void => {};
-  let isSettled = false;
+  let isSettled = false, recorded = false;
   const settled = new Promise<void>((r) => { settle = () => { isSettled = true; r(); }; });
 
   const body = scope.run(async (): Promise<number> => {
     try {
-      // The job's row and what its step starts with, in one wave.
-      const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([jobRow(db, id), trackedNames(db), settingsReading(db)])));
+      // The job's row, when its claim did not hand it over, and what its step starts with (the process holds it), in one wave.
+      const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([o.row ?? jobRow(db, id), trackedNames(db), settingsReading(db)])));
       if (!row || row.state !== "running" || !row.started_at) {
         console.error(`job ${id} is not running`);
         return 2;
@@ -86,7 +87,9 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       // A resumed job (src/runner/resuming.ts) adds this run's calls to those of its earlier runs.
       let before: JobUsage | null = null;
       try { before = row.resumes && row.usage ? JSON.parse(row.usage) as JobUsage : null; } catch { /* unreadable: this run's alone */ }
-      const pulse = await openJobPulse(db, row, { minMs: PULSE_MS });
+      const pulse = openJobPulse(db, row, scope.lease);
+      // A scope that is cut stores nothing more.
+      scope.onEnd(() => pulse.drop());
       const usageJson = async (): Promise<string | undefined> => {
         const u = await usageOf(db, runs, startedAt);
         const all = u && before ? { calls: before.calls + u.calls, input: before.input + u.input, output: before.output + u.output, costUsd: before.costUsd === null && u.costUsd === null ? null : (before.costUsd ?? 0) + (u.costUsd ?? 0) } : u;
@@ -101,15 +104,16 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       const step = db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings, deadlineMin: o.deadlineMin }));
       void step.then(settle, settle);
       const { value: { code, result, park, newer }, stats } = await step;
-      // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park, or
-      // the version a handed-over job's saved state has, so a build older than it does not claim the job again.
+      // The outcome, the last progress and counts, what the job cost the database and, for a success, the job's end, in one write;
+      // then a parked run's park, or the version a handed-over job's saved state has, so a build older than it does not claim the job again.
       ran.ending = (async () => {
         const patch = await pulse.end();
-        await recordResult(db, id, { ...result, patch, stats: {
+        const end = o.ends && scope.lease && code === 0 && !park && newer === undefined ? scope.lease : undefined;
+        recorded = await recordResult(db, id, { ...result, patch, stats: {
           statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects,
           // By call site, added to the record of the job's earlier runs that its row had at the start.
           sites: [loaded.sites, stats.sites], sitesBefore: row.db_sites, countsBefore: row,
-        } });
+        } }, end && { end });
         if (newer !== undefined) {
           await markSavedVersion(db, id, newer);
           console.log(`${new Date().toISOString()} its saved state is version ${newer}, newer than this build: handed over`);
@@ -166,6 +170,7 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
     stop: () => { const p = stop(); stopAsked(); return p; },
     settled,
     isSettled: () => isSettled,
+    recorded: () => recorded,
   };
 }
 
@@ -265,7 +270,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     acted: (n) => pulse.acted(n),
     cancelled: async () => await pulse.cancelled(),
     stopping: async () => await ctx.cancelled() || (row.requested_by === AUTOPILOT_USER && !(await loadLiveConfig(db)).pipelineEnabled),
-    // The pulse reads the row's started_at, the runner's claim time, which the deadline counts from.
+    // The pulse brings the row's started_at, the claim's time, which the deadline counts from.
     timeUp: async () => sliceMs !== null && await pulse.timeUp(sliceMs),
     sliceEndsAt: () => (sliceMs === null ? null : Date.parse(startedAt) + sliceMs),
   };

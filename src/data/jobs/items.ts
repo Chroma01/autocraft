@@ -7,7 +7,7 @@ import type { Ref } from "../keys.ts";
 import { hasFilter, repoVisible } from "./sql.ts";
 import type { HiddenRepos, ItemJobRow, JobItemRow, JobState, NewJobItem, RefKey } from "./types.ts";
 
-/** One multi-row insert of up to 500 rows, for a statement that writes them beside its own (lifecycle.ts pulseJob, recordResult). */
+/** One multi-row insert of up to 500 rows, for a statement that writes them beside its own (lifecycle.ts recordResult). */
 export const jobItemsInsert = (db: Db, part: readonly NewJobItem[]) =>
   queryDb(db).k.insertInto("job_items").values(part.map((r) => ({ job_id: r.job_id, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at })));
 
@@ -22,8 +22,8 @@ export async function addJobItems(db: Db, rows: readonly NewJobItem[]): Promise<
 }
 
 /**
- * The open pulse of each job running in this process (lifecycle.ts openJobPulse): it takes the job's rows and writes them with its
- * next write of the job's progress and counts, so a job's items cost no statement of their own.
+ * The open pulse of each job running in this process (lifecycle.ts openJobPulse): it takes the job's rows, and the process's
+ * next pulse writes them with the job's progress and counts, so a job's items cost no statement of their own.
  */
 const sinks = new Map<number, (row: NewJobItem) => void>();
 

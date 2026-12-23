@@ -66,8 +66,8 @@ export async function loadItemLeases(db: Db): Promise<Map<string, number>> {
 /** How long a job lease runs from its claim or its last renewal; its holder renews it every third of it. */
 export const JOB_HOLD_MS = 30_000;
 
-/** A job lease: the job and the claim number its holder took it under. */
-export type JobHold = { id: number; epoch: number };
+/** A job lease: the job and the claim number its holder took it under; `at`: when the claim was sent (performance.now), where its holder knows. */
+export type JobHold = { id: number; epoch: number; at?: number };
 
 /**
  * A lease renewJobHolds did not renew, with its job's row as it read it after the renewal: `state` null when the row is gone.
