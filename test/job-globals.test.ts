@@ -171,6 +171,7 @@ const ALLOWED: Record<string, string> = {
   "health-checks.ts:keptQueueWhy": CACHE,
   "i18n/index.ts:tables": CACHE,
   "i18n/index.ts:active": SYNC,
+  "item/events.ts:pages": PROCESS,
   "item/facts-context.ts:states": CACHE,
   "item/facts.ts:realSensitive": SETUP,
   "item/facts.ts:realTested": SETUP,

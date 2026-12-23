@@ -24,6 +24,7 @@ import type { Db } from "../db/index.ts";
 import { isFenced } from "../db/fence.ts";
 import { metered, noteUnits } from "../db/path-meter.ts";
 import { exclusive } from "../async-seq.ts";
+import { BULK_RESERVE, lanePath, LANES, type LaneName } from "./lane-names.ts";
 import { SYNC_REQUESTS_CHANNEL, syncQueue } from "../data/mirror/index.ts";
 import { longCommands } from "../github/exec.ts";
 import {
@@ -31,17 +32,8 @@ import {
   seedRate, SYNC_RESERVE, syncChores, type Chore, type Querier, type WaitingQuerier,
 } from "../mirror.ts";
 
-export type LaneName = "reread" | "bulk" | "chores";
-export const LANES: readonly LaneName[] = ["reread", "bulk", "chores"];
-/** The path each lane's rounds are metered under (src/db/path-meter.ts PATHS). */
-export const lanePath = (lane: LaneName): string => `lane:${lane}`;
-
 /** The queue age the re-read lane keeps its oldest request under: bulk work pauses while it is over. */
 export const REREAD_TARGET_MS = 60_000;
-/** The rate-limit points above SYNC_RESERVE that only the re-read lane spends. */
-export const REREAD_SHARE = 500;
-/** Where the bulk lane and the chores stop and wait for the rate limit's reset. */
-export const BULK_RESERVE = SYNC_RESERVE + REREAD_SHARE;
 
 /** How often the re-read lane looks for requests; a drain that stopped at its row limit goes on at once. */
 export const REREAD_EVERY_MS = 5_000;

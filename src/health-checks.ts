@@ -31,7 +31,7 @@ import { itemId, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 import { hhmm, nodeTroubleText } from "./build/lost-nodes.ts";
 import { BACKSTOP_MS, pollRunState, SYNC_RESERVE } from "./mirror.ts";
-import { BULK_RESERVE, lanePath, LANES } from "./sync/lanes.ts";
+import { BULK_RESERVE, lanePath, LANES } from "./sync/lane-names.ts";
 import { CHORE_PREFIX, pathDef, PATHS, PROCESS_PREFIX } from "./db/path-meter.ts";
 import type { PathStatRow } from "./data/jobs/index.ts";
 
