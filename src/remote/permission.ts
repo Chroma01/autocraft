@@ -283,11 +283,11 @@ export async function refreshLevels(db: Db, login: string, permission?: Permissi
   // Where the App cannot read a repo (not registered or installed for its owner, or GitHub answers 404), the login's live dashboard
   // session can: it reads the level and saves it, so a credential of someone who writes there does not lapse with the last visit.
   const read = await permissionsOf(db, due.map((repo) => ({ login, repo })), permission);
-  // The callers read the levels from the table: an answer shared by another call's batch may still wait there to be stored.
-  await savePermissions(db, due.flatMap((repo) => unsaved.get(permKey(login, repo)) ?? []));
   await Promise.all(due.map(async (repo) => {
     if (read.get(permKey(login, repo))!.kind === "unavailable") await sessionRead?.(db, login, repo);
   }));
+  // The callers read the levels from the table: an answer shared by another call's batch may still wait there to be stored.
+  await savePermissions(db, due.flatMap((repo) => unsaved.get(permKey(login, repo)) ?? []));
 }
 
 /**
