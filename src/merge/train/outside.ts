@@ -46,6 +46,7 @@ import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
 import { orderLayers } from "./order.ts";
+import { landingTree, mergedByHand } from "./by-hand.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
@@ -185,7 +186,7 @@ export const strictOf = (ctx: Pick<PassCtx, "upToDate">): boolean => ctx.upToDat
 /**
  * In a repo that does not require up-to-date branches, the index of the lowest car of the stack that no longer lands on `mainHead`
  * with a merge, or -1 when every car does: the bottom car's base is not on the default branch any more (a force-push), or a car's
- * tip does not merge cleanly onto `mainHead`. A car still being built (tip at its base) holds nothing to merge. Throws when git
+ * tip does not merge cleanly onto `mainHead` (by-hand.ts landingTree, with the members merged by hand up to it). A car still being built (tip at its base) holds nothing to merge. Throws when git
  * cannot tell (a commit missing from the cache): the caller tries again next pass.
  */
 export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string): Promise<number> {
@@ -199,7 +200,8 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
   for (const [i, c] of stack.entries()) {
     if (c.tip === c.base) continue;
     if (!(await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork }))) throw new Error(`${c.branch}: its tip ${short(c.tip)} is not in the cache and could not be fetched`);
-    if ((await ctx.git.mergeTree(mainHead, c.tip)) === null) return i;
+    const byHand = stack.slice(0, i + 1).flatMap((x) => x.members.filter((m) => mergedByHand(ctx, m)));
+    if ((await landingTree(ctx.git, mainHead, c.tip, byHand)) === null) return i;
   }
   return -1;
 }
