@@ -699,10 +699,10 @@ async function finish(w: Writer, id: number, details: Details, error?: string, o
  * rebuilds the result from the row of the earlier write. `lasting`: the key names one write for good (it holds the id of the card,
  * command or call the write carries out), so an earlier done row of any run is that write; without it only a done row of this job's own
  * earlier run is. `find` looks on GitHub for a write begun at `since` whose outcome was never learned, whichever run began it, leaving out
- * `taken`: what other writes are recorded to have made. Its details complete that row. Without `find` GitHub itself refuses a repeat (one open PR per head, a push over a moved branch) or the repeat does
+ * `taken`: what other writes are recorded to have made; `tried` is the details of that row, error included. Its details complete that row. Without `find` GitHub itself refuses a repeat (one open PR per head, a push over a moved branch) or the repeat does
  * no harm (a rerun).
  */
-type Once<T> = { key: string; also?: string[]; lasting?: boolean; replay: (d: Details) => T; find?: (since: string, taken: ReadonlySet<string>) => Promise<Details | null> };
+type Once<T> = { key: string; also?: string[]; lasting?: boolean; replay: (d: Details) => T; find?: (since: string, taken: ReadonlySet<string>, tried: Details) => Promise<Details | null> };
 
 /** An earlier write's outcome is unknown and could not be settled (`cause`: GitHub could not be read, or what it shows not recorded): the write was not made again. */
 export class UnsettledError extends Error {}
@@ -766,7 +766,7 @@ async function started<T>(w: Writer, identity: string, action: string, target: s
     }
     if (before && once.find) {
       try {
-        const found = await once.find(before.unknown.at, await loadTakenWrites(w.db, { target, action, since: before.unknown.at }));
+        const found = await once.find(before.unknown.at, await loadTakenWrites(w.db, { target, action, since: before.unknown.at }), before.unknown.details);
         if (found) {
           const { error: _, ...was } = before.unknown.details;
           const d = { ...was, ...found, state: "done" };
@@ -981,6 +981,9 @@ export async function ghDismissReview(w: Writer, g: Guarded<"dismiss-review">, q
   return { state: r.dismissPullRequestReview?.pullRequestReview?.state ?? null };
 }
 
+/** GitHub's answer to a mutation the app has no right to make: nothing was made. */
+const NOT_ACCESSIBLE = /resource not accessible by integration/i;
+
 type ThreadNow = {
   isResolved?: boolean; pullRequest?: { number?: number; state?: string; headRefOid?: string; repository?: { nameWithOwner?: string } } | null;
   comments?: { totalCount?: number; nodes?: ({ author?: { login?: string; __typename?: string } | null } | null)[] };
@@ -992,7 +995,9 @@ type ThreadNow = {
  * was closed unmerged, the thread is another account's, or a person replied in it (a reply by a deleted account counts as one, and
  * so do replies past the first 100 comments). Only a thread none of these holds for is resolved. Made once per thread and `fix`
  * over every try of its effect, so one a person reopened between two tries stays open; so is one found resolved already (noted as
- * done with no request, `already` in its details). The reads and the mutation go in the grant's lane, which reaches the PR's repo.
+ * done with no request, `already` in its details). A try whose outcome was never learned (the request went out, the answer was lost)
+ * is not made again either: it is noted done (`outcomeUnknown`) and the thread is left as it is, except after a refusal for the app's
+ * rights, which a later try may go through. The reads and the mutation go in the grant's lane, which reaches the PR's repo.
  * Audited as `core-resolve-thread`.
  */
 export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
@@ -1007,7 +1012,10 @@ export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q
   if (pr.number !== o.number || pr.repository?.nameWithOwner?.toLowerCase() !== slugOf(o.repo).toLowerCase()) return { refused: "the thread is another pull request's" };
   if (pr.state !== "OPEN" && pr.state !== "MERGED") return { refused: "the pull request was closed" };
   if (pr.headRefOid !== o.head) return { moved: pr.headRefOid ?? "" };
-  const once = { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async () => null };
+  // A try whose outcome was never learned (its request went out and the answer was lost) is not made again: the thread may have been
+  // resolved and reopened by a person since, which nothing on GitHub tells from a thread never resolved, so it is left as it is.
+  // A try GitHub refused for the app's rights is no such try: its repeat may go through once the rights are given.
+  const once = { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async (_since: string, _taken: ReadonlySet<string>, tried: Details): Promise<Details | null> => (NOT_ACCESSIBLE.test(String(tried.error ?? "")) ? null : { outcomeUnknown: true }) };
   const target = refOf(o.repo, o.number);
   if (t.isResolved) {
     // Found resolved: noted as done for this fix, with no request, so that a person who reopens it before a retry of the effect

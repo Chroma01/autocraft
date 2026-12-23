@@ -60,7 +60,7 @@ type Reply = { login: string; bot?: true };
 /** GitHub's side: threads by id, with the review and line they were posted on, and what resolves them. */
 function github() {
   const threads = new Map<string, { review: number; comment: number; line: number; author: string; replies: Reply[]; resolved: boolean }>();
-  const gh = { threads, resolved: [] as string[], head: FIXED, fail: false, q: null as unknown as Querier };
+  const gh = { threads, resolved: [] as string[], head: FIXED, fail: false, lose: false, q: null as unknown as Querier };
   const author = (r: Reply) => ({ login: r.login, __typename: r.bot ? "Bot" : "User" });
   gh.q = validating({
     async query(text: string, vars: Record<string, unknown>) {
@@ -69,6 +69,8 @@ function github() {
         if (gh.fail) throw new Error("Resource not accessible by integration");
         threads.get(id)!.resolved = true;
         gh.resolved.push(id);
+        // The request is made and its answer is lost.
+        if (gh.lose) throw new Error("socket hang up");
         return { resolveReviewThread: { thread: { id, isResolved: true } } };
       }
       if (text.includes("node(id")) {
@@ -194,6 +196,36 @@ test("a review post still waiting for its retry holds the resolution until it se
     await insertEffects(w.db, [{ item, as: null, key: "task-reply:demo#7:31", kind: "comment", body: "r", review: { head: REVIEWED, body: "r", comments: [{ path: "src/table.rs", line: 10, body: "f", part: 1 }] } }], AT);
     await assert.rejects(w.send("early"), /has not settled/);
     assert.deepEqual(w.gh.resolved, []);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a resolve whose answer was lost is not sent again for the fix, so a thread a person reopened stays open", async () => {
+  const w = await world([1]);
+  try {
+    const { gh } = w;
+    gh.lose = true;
+    await assert.rejects(w.send("lost"), /socket hang up/);
+    gh.lose = false;
+    gh.threads.get("T1")!.resolved = false;
+    await w.send("lost");
+    assert.deepEqual(gh.resolved, ["T1"]);
+    assert.equal(gh.threads.get("T1")!.resolved, false);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a resolve GitHub refused for the app's rights is sent again once it may", async () => {
+  const w = await world([1]);
+  try {
+    const { gh } = w;
+    gh.fail = true;
+    await assert.rejects(w.send("denied"), /not accessible/);
+    gh.fail = false;
+    await w.send("denied");
+    assert.deepEqual(gh.resolved, ["T1"]);
   } finally {
     await w.t.close();
   }
