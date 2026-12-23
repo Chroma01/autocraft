@@ -70,13 +70,15 @@ const notRun = (layer: InfraLayer, reason: string, source: SourceRefusal | null 
  * the task, the base and the pod's reason. A merge's base is the default-branch head the run fetched (defaultHead); a merge train
  * car's conflict merges the car's base, which is not the default branch's head, so it records that base (`base`) instead, and the
  * question holds while the train still refuses the head onto it. A CI fix merges the commit its CI named, so it records none and
- * the question holds until the PR's head moves. An issue's implementation has no parents: its base is the default-branch head the session was seeded at,
- * which may be newer than the head the task was queued at (the question's head), so that seed is the `defaultHead` it records.
+ * the question holds until the PR's head moves, unless it merged the default branch's tip (`followsDefault`): then the next try
+ * merges the new tip, so that parent is the `defaultHead` it records. An issue's implementation has no parents: its base is the
+ * default-branch head the session was seeded at, which may be newer than the head the task was queued at (the question's head),
+ * so that seed is the `defaultHead` it records.
  */
 const patchUnbuildable = (input: GateInput, what: string, reason: string): GateCannot => {
   const car = input.task.trigger.batchResolve === true ? input.task.trigger.base : undefined;
-  // A CI fix merges the commit its CI named (ci-fix.ts mergedSeed), which a default-branch move does not change.
-  const defaultHead = car || input.task.kind === "ci-fix" ? undefined : input.parents?.[0] ?? (input.task.kind === "implement" ? input.base : undefined);
+  // A CI fix merges the commit its CI named (ci-fix.ts mergedSeed), which a default-branch move does not change, unless it had none.
+  const defaultHead = car || (input.task.kind === "ci-fix" && !input.followsDefault) ? undefined : input.parents?.[0] ?? (input.task.kind === "implement" ? input.base : undefined);
   return new GateCannot({ rule: "patch-unbuildable", detail: `${what}: the pod refused the change at ${podBaseOf(input).slice(0, 8)}; ${reason}`.slice(0, 1000), ...(defaultHead && { defaultHead }), ...(car && { base: car }) });
 };
 

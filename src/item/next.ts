@@ -1218,7 +1218,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until the head moves, or, for a merge (which records the default branch's head it merged), until that head moves too: the
         // same patch on the same base is refused the same way. A merge train car's conflict records the car base (`base`) instead:
         // it holds while the train still refuses the head onto it, so a train rebuilt on another base lets the PR in again. A CI fix
-        // records neither (the CI names its base). An issue's implementation is held above, while the default branch's head is the seed the pod built on (`defaultHead`; the
+        // records neither when the CI named its base (a CI fix that merged the default branch's tip records `defaultHead`). An issue's implementation is held above, while the default branch's head is the seed the pod built on (`defaultHead`; the
         // head the task was queued at for a question stored before it was recorded).
         case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead)
           && (c.base === undefined || f.merge.refused?.conflict?.main === c.base);

@@ -126,7 +126,7 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
  * same PR head, and the session goes on in its workspace (session.ts resumedSeed). A commit the CI names and the branch holds is
  * merged instead, whatever the run recorded, so a restart that finds another named commit makes another seed.
  */
-export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">, run?: Pick<TaskRun, "id" | "mergedDefault">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
+export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">, run?: Pick<TaskRun, "id" | "mergedDefault">): Promise<{ commit: string; branch: string; sha: string; batch?: number; followsDefault?: true; git: Git; head: string } | null> {
   const head = task.headAtStart;
   // AutoCraft's build and test (a repo with no CI) tested the bare head.
   if (!head || task.trigger.buildTask !== undefined) return null;
@@ -172,7 +172,9 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const times = (await s.git.must(["log", "--no-walk=unsorted", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
   const commit = await s.git.commitMerge(tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
-  return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), git: s.git, head: s.head };
+  // `followsDefault`: the merged commit is the default branch's tip (or the run's pin of it), not one the CI named, so the next try
+  // after the default branch moves merges another commit.
+  return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), ...(!(holds && named) && { followsDefault: true as const }), git: s.git, head: s.head };
 }
 
 /**
@@ -333,7 +335,7 @@ async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Pr
   }
   const kind: KindModule = {
     ...ciFixKind,
-    seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha] }),
+    seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha], ...(m.followsDefault && { followsDefault: true as const }) }),
     prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) }, onHead: workflows.length > 0 }),
   };
   if (!workflows.length) return await runTask(db, task, run, kind, deps.session);

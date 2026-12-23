@@ -469,6 +469,9 @@ test("a change the pod refuses or cannot apply to its base asks a person once, n
   // A CI fix merges the commit its CI named, so a default-branch move changes nothing for it: none is recorded.
   const ciFix = await runLintRefused(await freshLintDb(), { ...input(taskOf("ci-fix"), [lintFile]), parents: ["b".repeat(40)] }, "patch refused: patch has binary content");
   assert.ok(ciFix.thrown instanceof GateCannot && ciFix.thrown.cannot.defaultHead === undefined, String(ciFix.thrown));
+  // One that merged the default branch's tip (the CI named no commit the branch holds) records it: the next try merges the new tip.
+  const tip = await runLintRefused(await freshLintDb(), { ...input(taskOf("ci-fix"), [lintFile]), parents: ["b".repeat(40)], followsDefault: true }, "patch refused: patch has binary content");
+  assert.ok(tip.thrown instanceof GateCannot && tip.thrown.cannot.defaultHead === "b".repeat(40), String(tip.thrown));
 });
 
 test("a build task that ran no step because the pod refused its patch reads as lost with the patch flag; a source download cut short does not", async () => {

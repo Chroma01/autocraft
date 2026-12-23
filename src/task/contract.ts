@@ -691,7 +691,7 @@ export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result
  * extra try ended the same way (retry.ts); a recovery of `layer` no longer ends this question.
  * `defaultHead`: for `stale-lock` on a merge, the default-branch head the lint ran on (the pod's base), which the question records
  * instead of the default branch's head at the run's end. For `patch-unbuildable` it is the default-branch head a merge or an
- * issue's implementation was built on; a CI fix, whose base the CI names, and a merge train car's conflict record none.
+ * issue's implementation was built on; a CI fix that merged a commit its CI named, and a merge train car's conflict, record none (a CI fix that merged the tip records it).
  * `base`: for `patch-unbuildable` on a merge train car's conflict, the car base the pod refused the change on, so the question
  * holds only while the train still refuses the head onto it.
  */
@@ -984,6 +984,11 @@ export type GateInput = {
    * of the base with the commit flag only what differs from every parent, so what a parent already has passes.
    */
   parents?: string[];
+  /**
+   * A ci-fix merge whose other parent is the default branch's tip (or the run's pin of it) rather than a commit the CI named:
+   * a later try after the default branch moved merges another commit (KindModule.seed).
+   */
+  followsDefault?: true;
   /** The changed files with their diff, read from the pod by the harness. */
   /**
    * `mode`: set only when the change gives the file a mode other than it had (git's `new mode`, or `new file mode` of an
@@ -1123,9 +1128,10 @@ export type KindModule = {
   /**
    * The tree the workspace starts from. `parents`: a merge commit seed's parents besides the task's head, which the gate's
    * input carries (GateInput.parents). `upstreams`: the workspace also gets read-only clones of the tracked repos the item's
-   * repo depends on (src/task/upstreams.ts).
+   * repo depends on (src/task/upstreams.ts). `followsDefault`: a ci-fix merge seed's parent is the default branch's tip (or the
+   * run's pin of it), not a commit the CI named (GateInput.followsDefault).
    */
-  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null; parents?: string[]; upstreams?: true };
+  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null; parents?: string[]; followsDefault?: true; upstreams?: true };
   /** The instruction the session gets. */
   prompt(input: SessionInput): string;
   scopeSentence(task: Task): string | null;

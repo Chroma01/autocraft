@@ -370,7 +370,7 @@ describe("next() on a pull request", () => {
     // A merge records the default head it merged: a new one ends the question.
     assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m1")), true);
     assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m2")), false);
-    // A CI fix records neither (its CI names the base): only a new head ends it, whatever the default branch did.
+    // A CI fix of a commit its CI named records neither: only a new head ends it, whatever the default branch did.
     assert.equal(causeHolds(q({ head }), at("m2")), true);
     assert.equal(causeHolds(q({ head }), at("m2", "f".repeat(40))), false);
     // A car's conflict records the car base: it holds while the train still refuses the head onto it, whatever the default branch did.
