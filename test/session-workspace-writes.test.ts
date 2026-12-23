@@ -6,6 +6,7 @@ import { createEnv } from "../src/build/envs.ts";
 import { KubeError, type KubeApi } from "../src/build/kube-api.ts";
 import { endSessionRow, insertRun, insertSession, insertTask } from "../src/data/task/index.ts";
 import { InfraError } from "../src/effects/infra.ts";
+import { loadOwners, resetOwners } from "../src/owners.ts";
 import { INPUT_DIR, placeInputs, workspaceFor, type Seed } from "../src/task/workspace.ts";
 import { testDatabase } from "./test-db.ts";
 
@@ -15,6 +16,7 @@ const SHA = "a".repeat(40);
 async function setup() {
   const t = await testDatabase();
   const db = await t.open({ app: true });
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 4, settings: { image: "autocraft:test", workspaceSlots: 4, toolchainImages: { "rust-stable": "toolchain:test" } } }, "op");
   return { t, db };
 }
@@ -44,6 +46,7 @@ test("a workspace request reaches the workspace, the session and the run togethe
     const row = (await db.get(db.k.selectFrom("item_sessions").select(["workspace_id", "head"]).where("id", "=", live.id)))!;
     assert.deepEqual([row.workspace_id, row.head, await requested()], [String(ws!.id), SHA, String(ws!.id)]);
   } finally {
+    resetOwners();
     await t.close();
   }
 });
@@ -76,6 +79,7 @@ test("an input that cannot be written names itself, and no call of the files aft
     assert.match(unstarted.error!.message, /the node did not answer/);
     assert.match(unstarted.results[1]!, /the node did not answer/);
   } finally {
+    resetOwners();
     await t.close();
   }
 });
