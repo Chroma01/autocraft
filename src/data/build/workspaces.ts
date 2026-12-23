@@ -6,8 +6,10 @@ import { isRepoKey } from "../../owners.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
-import { loadSizings } from "./sizes.ts";
-import type { BoundCall, CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
+import { repoStateOf, repoStateQuery, type StoredToolchain } from "./build-state.ts";
+import { envsColumns, envsOf } from "./envs.ts";
+import { hasWarmTarget, loadSizings } from "./sizes.ts";
+import type { BoundCall, CallActivity, EnvRecord, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
 import { LIVE_STATES, POD_STATES } from "./types.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
@@ -119,21 +121,37 @@ export async function workspaceInUse(db: Db, id: number, nowMs: number): Promise
   return bound.some((c) => c.state === "leased");
 }
 
+const deadlineOf = (r: Pick<WorkspaceRequest, "limits">): number => r.limits?.deadlineSec ?? DEFAULT_WORKSPACE_DEADLINE_SEC;
+
+/** Refuses a request whose repo, base or deadline is invalid. */
+function checkRequest(r: WorkspaceRequest): void {
+  if (!isRepoKey(r.repo)) throw new WorkspaceError(400, "repo must be a repository name");
+  if (!SHA.test(r.baseSha)) throw new WorkspaceError(400, "the base must be a full 40-character commit sha");
+  const d = deadlineOf(r);
+  if (!Number.isInteger(d) || d < 300 || d > 24 * 3600) throw new WorkspaceError(400, "deadlineSec must be 300 to 86400");
+}
+
+/** Refuses environment `id` when it is not a Kubernetes one or is a warm writer (it holds the warm store's write credential, which a workspace must never see). */
+function checkEnv(id: string, env: { kind: string; settings: unknown } | undefined): void {
+  if (env?.kind !== "kubernetes") throw new WorkspaceError(400, `${id} is not a kubernetes environment`);
+  if ((env.settings as { warmWriter?: unknown } | null)?.warmWriter === true) throw new WorkspaceError(400, `${id} is a warm writer environment and takes no workspaces`);
+}
+
+/** The row of request `r`; `warm`: its repository has a warm target, so one with a CI checkout path works there. */
+const requestedRow = (r: WorkspaceRequest, warm: boolean, now: string) => ({
+  repo: r.repo, base_sha: r.baseSha, app: r.app ?? null, env_id: r.envId, state: "requested", state_at: now, limits: JSON.stringify({ deadlineSec: deadlineOf(r) }),
+  owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && warm ? WORKSPACE_LAYOUT_CI : 1, toolchain: r.toolchain,
+});
+
 /**
  * Records `requested` workspaces; the launcher creates each volume and pod when the environment has a free slot. Refuses the whole set
- * when a row is invalid, its environment is not a Kubernetes one, or it is a warm writer (it holds the warm store's write credential,
- * which a workspace must never see). A repository with a warm target works at the CI paths. Returns the ids in order.
+ * when a row is invalid or its environment takes no workspaces (checkEnv). A repository with a warm target works at the CI paths.
+ * Returns the ids in order.
  */
 export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: string): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db), { k } = q;
-  const deadline = (r: WorkspaceRequest): number => r.limits?.deadlineSec ?? DEFAULT_WORKSPACE_DEADLINE_SEC;
-  for (const r of rows) {
-    if (!isRepoKey(r.repo)) throw new WorkspaceError(400, "repo must be a repository name");
-    if (!SHA.test(r.baseSha)) throw new WorkspaceError(400, "the base must be a full 40-character commit sha");
-    const d = deadline(r);
-    if (!Number.isInteger(d) || d < 300 || d > 24 * 3600) throw new WorkspaceError(400, "deadlineSec must be 300 to 86400");
-  }
+  for (const r of rows) checkRequest(r);
   const envIds = [...new Set(rows.map((r) => r.envId))], ciRepos = [...new Set(rows.filter((r) => r.ciCheckout).map((r) => r.repo))];
   const [envs, sizings] = await Promise.all([
     q.all(k.selectFrom("main.build_envs").select(["id", "kind", "settings"]).where(kx.inList(db, "id", envIds))),
@@ -142,15 +160,11 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
   const envOf = new Map(envs.map((e) => [e.id, e]));
   for (const id of envIds) {
     const env = envOf.get(id);
-    if (env?.kind !== "kubernetes") throw new WorkspaceError(400, `${id} is not a kubernetes environment`);
-    let writer = false;
-    try { writer = (JSON.parse(env.settings ?? "null") as { warmWriter?: unknown } | null)?.warmWriter === true; } catch { /* no settings: not a writer */ }
-    if (writer) throw new WorkspaceError(400, `${id} is a warm writer environment and takes no workspaces`);
+    let settings: unknown = null;
+    try { settings = JSON.parse(env?.settings ?? "null"); } catch { /* no settings: not a writer */ }
+    checkEnv(id, env && { kind: env.kind, settings });
   }
-  const values = rows.map((r) => ({
-    repo: r.repo, base_sha: r.baseSha, app: r.app ?? null, env_id: r.envId, state: "requested", state_at: now, limits: JSON.stringify({ deadlineSec: deadline(r) }),
-    owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && sizings.get(r.repo)?.warmTarget !== "none" ? WORKSPACE_LAYOUT_CI : 1, toolchain: r.toolchain,
-  }));
+  const values = rows.map((r) => requestedRow(r, sizings.has(r.repo) && sizings.get(r.repo)!.warmTarget !== "none", now));
   const ids: number[] = [];
   await db.write(async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
@@ -158,6 +172,37 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
     for (const part of kx.batches(values)) ids.push(...(await q.all(k.insertInto("main.workspaces").values(part).returning("id"))).map((r) => Number(r.id)));
   });
   return ids;
+}
+
+/**
+ * The stored rows a workspace request for a repo decides from: the environments (without their tasks), the repo's toolchain read,
+ * and whether the repo has a warm target.
+ */
+export type WorkspaceBasis = { envs: EnvRecord[]; toolchain: StoredToolchain | null; warm: boolean };
+
+/** The queries of a WorkspaceBasis besides the environments, for a statement that reads them beside its own; repoBasisOf maps their rows. */
+export const repoBasisColumns = (db: Db, repo: string) => ({
+  repoState: repoStateQuery(db, repo),
+  repoSize: queryDb(db).k.selectFrom("main.build_sizes").select("warm_target").where("repo", "=", repo),
+});
+
+/** The repo's part of its WorkspaceBasis, from repoBasisColumns' rows. Pure. */
+export function repoBasisOf(r: Readonly<Record<keyof ReturnType<typeof repoBasisColumns>, readonly Record<string, unknown>[] | null>>, repo: string): Omit<WorkspaceBasis, "envs"> {
+  const { toolchain, warmBytes } = repoStateOf(r.repoState ?? [], repo);
+  return { toolchain, warm: hasWarmTarget(r.repoSize?.[0]?.warm_target as string | undefined, warmBytes) };
+}
+
+/** The WorkspaceBasis of `repo` as it is now. 1 statement. */
+export async function loadWorkspaceBasis(db: Db, repo: string): Promise<WorkspaceBasis> {
+  const r = await kx.readColumns(db, { envs: envsColumns(db).envs, ...repoBasisColumns(db, repo) }, "build.loadWorkspaceBasis");
+  return { envs: envsOf(r.envs ?? [], [], []), ...repoBasisOf(r, repo) };
+}
+
+/** The row requestWorkspaces inserts for `r`, decided from `basis` with no read; refuses what requestWorkspaces refuses. */
+export function workspaceRowOf(r: WorkspaceRequest, basis: WorkspaceBasis, now: string): ReturnType<typeof requestedRow> {
+  checkRequest(r);
+  checkEnv(r.envId, basis.envs.find((e) => e.id === r.envId));
+  return requestedRow(r, basis.warm, now);
 }
 
 /**
