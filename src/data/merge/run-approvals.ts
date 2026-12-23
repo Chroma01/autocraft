@@ -75,7 +75,7 @@ export async function loadRunsBefore(db: Db, rows: readonly RunsInput[]): Promis
 
 /**
  * Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. The previous rows are read
- * and rewritten in one `db.write` because `approved` and `reread` carry over from them; the repos' switches are read before it.
+ * and rewritten in one `db.write` because `approved` and `reread` carry over from them; with `before`, what it reads was read earlier in the caller's write.
  */
 export async function recordRuns(db: Db, rows: RunsInput[], at: string, o: { recheckDenied?: boolean; before?: RunsBefore } = {}): Promise<void> {
   const list = openOf(rows);

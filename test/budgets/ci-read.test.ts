@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { readCi } from "../../src/item/ci-poll.ts";
-import { READS_BEFORE_REQUEST } from "../../src/merge/mergeable.ts";
+import { READS_BEFORE_REQUEST, REQUESTS_PER_READ } from "../../src/merge/mergeable.ts";
 import type { Querier } from "../../src/mirror.ts";
 import { ciReadStep } from "../../src/runner/core-steps.ts";
 import { putRepos } from "../helpers/repos.ts";
@@ -21,10 +21,10 @@ const headOf = (n: number): string => `${n}`.padEnd(40, "a");
 
 afterEach(() => { installFactsDeps({}); });
 
-/** PRs 1..k spread over REPOS, each approved and waiting for the CI at its head, last read long ago while it was pending. */
+/** With the facts loaded in one query, as production has them: PRs 1..k spread over REPOS, each approved and waiting for the CI at its head, last read long ago while it was pending. */
 async function waiting(k: number) {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
   await putRepos(w.db, REPOS.map((name) => ({ name, visibility: "public", default_branch: "main" })));
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   for (const r of REPOS.slice(1)) await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)").run(r, T0);
@@ -73,8 +73,8 @@ test("a CI read that asks GitHub for the mergeable states of many PRs stores the
       let state = "UNKNOWN", asked = 0;
       const gh = github(() => state);
       await asJob(on, () => readCi(on, () => gh, new Date().toISOString(), () => {}, async () => { asked++; state = "MERGEABLE"; return state; }));
-      assert.equal(asked, k, "each PR is requested once");
-      assert.deepEqual(await w.rows("SELECT step FROM lane_state WHERE step LIKE 'mergeable-unknown:%'"), [], "an answered PR's count is dropped");
+      assert.equal(asked, Math.min(k, REQUESTS_PER_READ));
+      assert.equal((await w.rows("SELECT number FROM pr_checks WHERE mergeable = 'MERGEABLE'")).length, asked, "the answers are stored");
     } };
   }, { perUnit: PER_PR, tripsPerUnit: 0 });
   assert.ok(many.roundTrips <= JOB_TRIPS, `${many.roundTrips} round trips`);

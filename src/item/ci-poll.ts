@@ -157,11 +157,15 @@ function addError(failed: Map<string, string>, repo: string, error: string): voi
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** A repo's due PRs beyond the most one job stores (SAVE_CHECKS_ROWS over all repos, in readOrder) wait for the next job: their repos. */
+/**
+ * The due PRs one job reads: SAVE_CHECKS_ROWS at most, each repo's first ones (readOrder) before any repo's later ones, so a repo that
+ * cannot be read takes no other's place. `later`: the repos with a PR left for the next job.
+ */
 function capDue(due: Map<string, CiReadRow[]>): { now: Map<string, CiReadRow[]>; later: Set<string> } {
   const all = [...due.values()].flat();
   if (all.length <= SAVE_CHECKS_ROWS) return { now: due, later: new Set() };
-  const taken = new Set(readOrder(all).slice(0, SAVE_CHECKS_ROWS));
+  const at = [...due.values()].flatMap((rows) => rows.map((row, i) => ({ row, i }))).sort((a, b) => a.i - b.i);
+  const taken = new Set(at.slice(0, SAVE_CHECKS_ROWS).map((x) => x.row));
   const now = new Map([...due].map(([repo, rows]) => [repo, rows.filter((r) => taken.has(r))] as const).filter(([, rows]) => rows.length));
   return { now, later: new Set(all.filter((r) => !taken.has(r)).map((r) => r.repo)) };
 }
@@ -187,6 +191,8 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
   const { now: due, later: left } = capDue(all);
   const q = querier();
   const { queries, failed } = readPlan(due, (repo) => checksPerQuery(db, repo));
+  // What the readings tell is of this time or later: a rerun sent while they wait to be stored comes after them.
+  const askedAt = new Date().toISOString();
   const read: PrChecks[] = [];
   let sent = queries.length;
   // A time check that fails counts as time up: what was read is still stored, and the rest waits for the next job.
@@ -239,7 +245,7 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
   for (const r of rows) count.set(r.repo, (count.get(r.repo) ?? 0) + 1);
   try {
     // Each PR's mergeable events go with its row, so they reach the reducer in one step with its `checks-changed`.
-    await saveChecks(db, rows, undefined, [...events, ...mergeableEvents(due, rows)]);
+    await saveChecks(db, rows, askedAt, [...events, ...mergeableEvents(due, rows)]);
     await saveUnknown(db, marks);
   } catch (e) {
     for (const repo of count.keys()) addError(failed, repo, messageOf(e));

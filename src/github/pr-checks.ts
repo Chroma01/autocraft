@@ -242,6 +242,8 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   await db.write(async () => {
     const [was, runs] = await db.together(() => Promise.all([readingsOf(db, keys), loadRunsBefore(db, rows)]));
     before = was;
+    // A reading stored meanwhile by a read that began after this one stays.
+    rows = rows.filter((r) => !((was.get(`${r.repo}#${r.number}`)?.fetchedAt ?? "") > at));
     await saveCheckRows(db, rows.map((r) => ({
       repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
       mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,

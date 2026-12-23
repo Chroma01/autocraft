@@ -39,7 +39,7 @@ export const restMergeable: RestRead = async (repo, number) => {
   const args = ["api", `repos/${slugOf(repo)}/pulls/${number}`, "--jq", ".mergeable"];
   const env = await readEnvFor("gh", args);
   return await new Promise((resolve, reject) => {
-    const p = spawn("gh", args, { stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, ...(env ? { env } : {}) });
+    const p = spawn("gh", args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, ...(env ? { env } : {}) });
     let out = "", err = "";
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
@@ -77,27 +77,25 @@ export function countUnknown(stored: ReadonlyMap<string, LaneStateRow>, read: re
   return { put, drop };
 }
 
-/** Requests in flight at once. */
-const REQUESTS_AT_ONCE = 4;
+/** Requests of one read, all at once; the other PRs due are requested by the next reads. The readings wait for the answers. */
+export const REQUESTS_PER_READ = 8;
 
 /**
- * Requests from GitHub's REST endpoint, once per head, the state of each PR of `marks.put` with READS_BEFORE_REQUEST reads at its head.
- * Returns the states it answered, by `repo#number`, whose marks move to `drop`, and the PRs it did not answer for, now marked stuck.
- * A failed request leaves the PR for the next read, and so does `timeUp` once true. Writes nothing: `marks` is changed for the caller to store (saveUnknown).
+ * Requests from GitHub's REST endpoint, once per head, the state of each PR of `marks.put` with READS_BEFORE_REQUEST reads at its head,
+ * at most REQUESTS_PER_READ of them. Returns the states it answered, by `repo#number`, and the PRs it did not answer for, now marked stuck.
+ * A failed request leaves the PR for the next read, and so do all when `timeUp`. Writes nothing: `marks` is changed for the caller to store (saveUnknown).
  */
 export async function requestUnknown(marks: UnknownMarks, read: RestRead, log: (line: string) => void = () => {}, timeUp: () => Promise<boolean> = async () => false): Promise<{ answered: Map<string, string>; stuck: UnknownPr[] }> {
-  const ask = marks.put.filter(({ mark: m }) => m.reads >= READS_BEFORE_REQUEST && !m.requested && !m.stuck);
+  const ask = marks.put.filter(({ mark: m }) => m.reads >= READS_BEFORE_REQUEST && !m.requested && !m.stuck).slice(0, REQUESTS_PER_READ);
   const answered = new Map<string, string>(), stuck: UnknownPr[] = [];
-  let stop = false;
-  await mapLimit(ask, REQUESTS_AT_ONCE, async (p) => {
-    if (stop ||= await timeUp()) return;
+  if (!ask.length || await timeUp()) return { answered, stuck };
+  await mapLimit(ask, REQUESTS_PER_READ, async (p) => {
     try {
       const state = await read(p.repo, p.number);
-      if (state === null) { p.mark = { ...p.mark, requested: true, stuck: true }; stuck.push(p); } else answered.set(idOf(p.repo, p.number), state);
+      p.mark = { ...p.mark, requested: true, stuck: state === null };
+      if (state === null) stuck.push(p); else answered.set(idOf(p.repo, p.number), state);
     } catch (e) { log(`CI read: ${p.repo}#${p.number}: the REST read of its mergeable state failed: ${e instanceof Error ? e.message : String(e)}`); }
   });
-  marks.put = marks.put.filter((p) => !answered.has(idOf(p.repo, p.number)));
-  marks.drop.push(...ask.filter((p) => answered.has(idOf(p.repo, p.number))).map(({ repo, number }) => ({ repo, number })));
   if (answered.size || stuck.length) log(`CI read: asked GitHub to compute the mergeable state of ${[...answered.keys(), ...stuck.map((s) => idOf(s.repo, s.number))].join(", ")}${stuck.length ? `; still unknown: ${stuck.map((s) => idOf(s.repo, s.number)).join(", ")}` : ""}`);
   return { answered, stuck };
 }

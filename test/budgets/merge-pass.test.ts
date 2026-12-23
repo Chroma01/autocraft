@@ -23,8 +23,8 @@ const PER_PR = 0;
 const PASS_TRIPS = 10;
 /** Round trips a whole job may need, its lane's claim and the next jobs' queueing included. */
 const JOB_TRIPS = 20;
-/** Statements of the repo's pass today: eight are the quiet check's one wave, two the reads of its Merge train and AutoCraft Enabled switches in the queue's wave. */
-const PASS_STATEMENTS = 43;
+/** Statements of the repo's pass today: nine are the quiet check's one wave, two the reads of its Merge train and AutoCraft Enabled switches in the queue's wave. */
+const PASS_STATEMENTS = 44;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 
