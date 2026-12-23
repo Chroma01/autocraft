@@ -17,6 +17,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Db } from "../../src/db/index.ts";
 import { testRedirect } from "../../src/db/role.ts";
 import { loadTrackedRepos, settingsReading, withSettingsSnapshot } from "../../src/data/control/index.ts";
+import { ensurePrompts } from "../../src/data/prompts/index.ts";
 import { readingMark } from "../../src/data/control/held.ts";
 import { startLatencyProxy, type LatencyProxy } from "../../scripts/latency-proxy.ts";
 import { connectDb } from "../helpers/raw-db.ts";
@@ -100,7 +101,7 @@ const WARM_CONNECTIONS = 4;
  * and the tracked repos (src/data/control/held.ts), and it has read how its writes begin (src/db/postgres.ts reads that once
  * before a write's BEGIN, and again only after DOMAINS_TTL_MS).
  */
-async function warmHandle(db: Awaited<ReturnType<typeof connectDb>>): Promise<void> {
+export async function warmHandle(db: Awaited<ReturnType<typeof connectDb>>): Promise<void> {
   await Promise.all(Array.from({ length: WARM_CONNECTIONS }, () => db.prepare("SELECT 1 AS one").get()));
   for (const end = Date.now() + 10_000; readingMark(db) === null;) {
     if (Date.now() > end) throw new Error("the measured handle does not listen on the settings channel after 10 s");
@@ -117,6 +118,17 @@ async function warmHandle(db: Awaited<ReturnType<typeof connectDb>>): Promise<vo
  */
 export async function refreshWriteSettings(db: Awaited<ReturnType<typeof connectDb>>): Promise<void> {
   await db.run(db.k.updateTable("jobs").set({ progress: null }).where("id", "<", 0));
+}
+
+/**
+ * Warms a measured handle as a running service has it: its listening connection hears the prompts' notifications, so the prompt
+ * cache needs no read between them (Postgres; SQLite has none).
+ */
+export async function warmPrompts(db: Db): Promise<void> {
+  const sub = db.listen("prompts", () => {}, { background: true });
+  for (let i = 0; sub && !sub.listening() && i < 250; i++) await new Promise((r) => setTimeout(r, 20));
+  sub?.off();
+  await ensurePrompts(db);
 }
 
 /**
