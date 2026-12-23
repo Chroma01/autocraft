@@ -65,11 +65,15 @@ export async function endSessionsWork(db: Db, read: readonly ItemSession[], at: 
     if (reason !== undefined && s.workspaceId !== null) reasonOf.set(Number(s.workspaceId), reason);
   }
   const bound = calls.flatMap((c) => { const reason = reasonOf.get(c.workspaceId); return reason === undefined ? [] : [{ id: c.id, reason }]; });
-  const [, ended] = await Promise.all([
-    withdrawCalls(db, bound),
-    endSessionRows(db, [...reasons.keys()], at),
-    endWorkspaces(db, [...reasonOf.keys()], new Date(at).toISOString()).then(async (w) => { if (w.freed) await workspaceFreed(db); }),
-  ]);
+  const withdraw = () => withdrawCalls(db, bound);
+  const endRows = () => endSessionRows(db, [...reasons.keys()], at);
+  const endWork = async () => { if ((await endWorkspaces(db, [...reasonOf.keys()], new Date(at).toISOString())).freed) await workspaceFreed(db); };
+  if (db.defers()) return (await Promise.all([withdraw(), endRows(), endWork()]))[1].size;
+  // Without a pipeline each waits for the one before: a statement still queued when another fails would reach the connection after
+  // the ROLLBACK and commit alone.
+  await withdraw();
+  const ended = await endRows();
+  await endWork();
   return ended.size;
 }
 

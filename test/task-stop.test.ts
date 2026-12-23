@@ -162,6 +162,20 @@ test("an item whose sessions cannot end leaves the other items' ended", async ()
   await db.close();
 });
 
+test("a session whose calls cannot be withdrawn keeps its workspace, in a write that is not pipelined too", async () => {
+  const { db, now, workspace, call, state, made, sessionState } = await closedSessions(1);
+  const s = made[0]!;
+  await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("id", "=", await call(await workspace())));
+  // One call of this prompt has failed already, and this index refuses a second.
+  await db.script("CREATE UNIQUE INDEX one_failed ON remote_calls(prompt_id) WHERE state = 'failed'");
+
+  await assert.rejects(db.write(async () => await endSessionWork(db, s.session, now, "withdrawn: the item stopped")));
+  // Time for a statement the write left behind to reach the database.
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual([await sessionState(s), (await getWorkspace(db, s.ws))!.state, await state(s.call)], ["live", "ready", "queued"]);
+  await db.close();
+});
+
 test("ending a session read before its workspace request committed ends the new workspace and its call too", async () => {
   const { db, now, workspace, call, state } = await setup();
   const first = await workspace();
