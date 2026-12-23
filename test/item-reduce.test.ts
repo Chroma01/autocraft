@@ -1658,6 +1658,45 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
   }
 });
 
+test("a person's merge or take of a queued PR the automatic rule approved keeps the rule's checks and the PR's place; review and merge reviews it again", () => {
+  const mira = { login: "mira", at: at(5), via: "github" as const };
+  const ruled = rowOf(7, { state: "waiting", goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1", mergeQueued: { head: "h1", at: at(3) } });
+  const review = (id: number, scope: "final" | "full" | "pre-merge"): Task => ({
+    id, item: key(7), kind: "review", scope, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1", state: "done", outcome: "replied",
+    result: { summary: "Fine." }, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at(1), endedAt: at(2),
+  });
+  const tasks = [review(1, "full"), review(2, "final"), review(3, "pre-merge")];
+  const after = (commands: Command[], from = ruled) => {
+    const { row } = applyCommands(from, commands, mira, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+    return { row, next: next(prFactsOf({ row, review: reviewFacts(row, "h1", tasks, []) })) };
+  };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "take" }]] as Command[][]) {
+    const { row, next: n } = after(commands);
+    assert.deepEqual([row.started?.login, row.approved?.login, row.approved?.at], ["mira", "mira", at(5)], "the work and its approval are the person's");
+    assert.equal(n.type, "merge", `${commands[0]!.word}: ${JSON.stringify(n)}`);
+  }
+  const again = after([{ word: "merge", fullReview: true }]).next;
+  assert.ok(again.type === "start-task" && again.task.scope === "full", `a full review the person asks for runs: ${JSON.stringify(again)}`);
+  // AutoCraft's CI fix pushed h2 after the checks, and no review read it: the PR is not queued there.
+  const fixed: Task = { ...review(4, "final"), kind: "ci-fix", scope: null, pushes: true, outcome: "pushed", pushedHead: "h2", createdAt: at(3), endedAt: at(4) };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "take" }]] as Command[][]) {
+    const { row } = applyCommands({ ...ruled, mergeQueued: null }, commands, mira, { question: null, head: "h2", live: { pushing: null, readOnly: [] } });
+    const all = [...tasks, fixed];
+    const facts = prFactsOf({ row, review: reviewFacts(row, "h2", all, ownEdges([], all)) });
+    const n = next({ ...facts, github: { ...facts.github, head: "h2" }, ci: { ...facts.ci!, head: "h2" } });
+    assert.ok(n.type === "start-task" && n.task.kind === "review", `${commands[0]!.word} on an unchecked push: ${JSON.stringify(n)}`);
+  }
+  // A person's own finished review still counts for their merge, and for another person's.
+  for (const login of ["mira", "ann"]) {
+    const theirs = { login, at: T0, via: "github" as const };
+    const { row, next: n } = after([{ word: "merge", fullReview: false }], { ...ruled, goal: "review", started: theirs, approved: null, mergeQueued: null });
+    assert.deepEqual([row.started?.login, row.started?.at, n.type], [login, T0, "merge"], JSON.stringify(n));
+  }
+  // The rule's review alone, not approved for merge: the person's merge has the head checked.
+  const reviewed = after([{ word: "merge", fullReview: false }], { ...ruled, goal: "review", approved: null, mergeQueued: null }).next;
+  assert.ok(reviewed.type === "start-task" && reviewed.task.scope === "final", `a first approval has its final check: ${JSON.stringify(reviewed)}`);
+});
+
 test("a person's update beside an open question is queued plainly and starts with the question kept; the automatic rule's waits for the answer", async () => {
   const mira = { login: "mira", at: T0, via: "github" as const };
   const question: Question = { id: 3, item: key(1), kind: "decision", text: "Keep the second change?", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: 40 }, taskId: 40, askedAt: T0, inbox: ["mira"], state: "open" };
