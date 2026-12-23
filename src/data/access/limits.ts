@@ -1,7 +1,8 @@
 // The levels operators lowered people to, one per person and repo (repo_level_limits). A row caps what the level source says
 // (src/permissions/model.ts); it never raises a level and never applies to an operator, so a row left from before a login became one
 // counts again only when the login stops being one. The rows outlive the login's access row: signing in again does not lift a limit, and
-// a row follows the GitHub account to its new login when it signs in under another one (roles.ts removeLogin, addLoginByWrite).
+// a row follows the GitHub account to its new login when it signs in under another one (roles.ts removeLogin, addLoginByWrite), and
+// does not apply to another account that takes the login (limitCounts).
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
@@ -12,9 +13,23 @@ import type { Login, PermKey } from "./types.ts";
 
 export type RepoLimit = { login: string; repo: string; level: LoweredLevel; by: string; at: string };
 
-/** The login in `loginCol` is no operator, so a limit on it counts. */
-export const limitCounts = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): Expression<SqlBool> =>
-  eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.access as lo").select(eb.lit(1).as("one")).where(kx.ciEq(db, "lo.login", kx.exprOf(eb, loginCol))).where("lo.role", "=", "operator")));
+/**
+ * The limit row whose login column is `loginCol` (its `github_id` is the column beside it) was left by another GitHub account than the
+ * one that holds the login now: its access row is bound to an account, and the row was marked with a different one (removeLogin); an unmarked row
+ * compares unequal to nothing.
+ */
+const leftByAnother = (db: Db, eb: kx.AnyEb, loginCol: string): Expression<SqlBool> => {
+  const idCol = loginCol.replace(/login$/, "github_id");
+  return eb.exists(kx.schemaEb(eb).selectFrom("main.access as la").select(eb.lit(1).as("one")).where(kx.ciEq(db, "la.login", kx.exprOf(eb, loginCol)))
+    .where("la.github_id", "is not", null).where((e: kx.AnyEb) => e("la.github_id", "!=", kx.exprOf(e, idCol))));
+};
+
+/** The login in `loginCol` is no operator and is not another GitHub account than the one the limit was set for, so a limit on it counts. */
+export const limitCounts = (db: Db, eb: kx.AnyEb, loginCol: string): Expression<SqlBool> =>
+  eb.and([
+    eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.access as lo").select(eb.lit(1).as("one")).where(kx.ciEq(db, "lo.login", kx.exprOf(eb, loginCol))).where("lo.role", "=", "operator"))),
+    eb.not(leftByAnother(db, eb, loginCol)),
+  ]);
 
 /** The ON clause that joins `main.repo_level_limits as l` to a login and a repo column. */
 export const limitOn = (db: Db, loginCol: string, repoCol: string) => (j: any): any =>
@@ -49,10 +64,14 @@ export async function listRepoLimits(db: Db): Promise<RepoLimit[]> {
 
 const limitOf = async (db: Db, login: Login, repo: string) => {
   const q = queryDb(db);
-  return await q.get(q.k.selectFrom("main.repo_level_limits").select(["login", "level"]).where((eb) => kx.ciEq(db, "login", eb.val(login))).where("repo", "=", repo));
+  return await q.get(q.k.selectFrom("main.repo_level_limits").select(["login", "level"]).where((eb) => kx.ciEq(db, "login", eb.val(login))).where("repo", "=", repo)
+    .where((eb) => eb.not(leftByAnother(db, eb, "repo_level_limits.login"))));
 };
 
-/** Lowers the login on the repo, or changes the level it is lowered to, audited; "same" when it is so already, "operator" (and nothing written) for an operator. */
+/**
+ * Lowers the login on the repo, or changes the level it is lowered to, audited; "same" when it is so already (a limit another GitHub
+ * account left under the login does not count, and is replaced), "operator" (and nothing written) for an operator.
+ */
 export async function setRepoLimit(db: Db, by: string, l: { login: Login; repo: string; level: LoweredLevel }, o: { via?: string } = {}, at: string = new Date().toISOString()): Promise<"set" | "same" | "operator"> {
   const q = queryDb(db);
   return await db.write(async () => {
@@ -61,8 +80,9 @@ export async function setRepoLimit(db: Db, by: string, l: { login: Login; repo: 
     const was = await limitOf(db, l.login, l.repo);
     if (was?.level === l.level) return "same";
     const login = row?.login ?? was?.login ?? l.login;
+    // A person with an access row now holds the limit: a mark left by an account that held the login before goes (limitOf passed it over).
     await q.run(q.k.insertInto("main.repo_level_limits").values({ login, repo: l.repo, level: l.level, set_by: by, set_at: at })
-      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["level", "set_by", "set_at"]))));
+      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet((eb) => ({ ...kx.excluded(["level", "set_by", "set_at"])(eb), ...(row && { github_id: null }) }))));
     await addAudit(db, [{ login: by, action: "access-lower", target: login, details: { repo: l.repo, to: l.level, ...(was ? { from: was.level } : {}), ...(o.via && { via: o.via }) }, at }]);
     return "set";
   });

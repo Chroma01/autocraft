@@ -199,8 +199,9 @@ export async function removeLogin(db: Db, by: string, login: Login, o?: { keepOp
     const row = await rowOf(db, login).catch((e: unknown) => { if (o?.lapsed && e instanceof AccessRefused) return null; throw e; });
     if (!row || (o?.lapsed && row.source !== "github")) return null;
     if (o?.keepOperator) await keepAnOperator(db, row);
-    // The login's limits keep the GitHub account, so they follow it to another login (addLoginByWrite).
-    if (row.github_id !== null) await q.run(q.k.updateTable("main.repo_level_limits").set({ github_id: row.github_id }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
+    // The login's limits keep the GitHub account, so they follow it to another login (addLoginByWrite). One already marked is another
+    // account's, left under the login before this one took it: it keeps its mark.
+    if (row.github_id !== null) await q.run(q.k.updateTable("main.repo_level_limits").set({ github_id: row.github_id }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))).where("github_id", "is", null));
     await q.run(q.k.deleteFrom("main.access").where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     const sessions = await endLoginSessions(db, row.login);
     // Re-adding the login later must not bring its old agent tokens back.

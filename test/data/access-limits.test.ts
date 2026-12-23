@@ -80,3 +80,19 @@ both("a lowered person whose row lapsed with no write access is still lowered wh
   assert.equal(await access.clearRepoLimit(db, "op", "mia-2", "app"), true);
   assert.deepEqual(await access.listRepoLimits(db), []);
 });
+
+both("a limit left under a login applies to the account it was set for, not to another account that takes the login", async ({ db }) => {
+  await access.addLoginByWrite(db, { login: "mia", githubId: 7, repos: ["app"] });
+  await access.setRepoLimit(db, "op", { login: "mia", repo: "app", level: "read" });
+  assert.ok(await access.removeLogin(db, access.GITHUB_WRITE, "mia", { lapsed: "no-write" }));
+  // Another account takes the login: the old limit is not its own.
+  assert.equal((await access.addLoginByWrite(db, { login: "mia", githubId: 8, repos: ["app"] })).result, "added");
+  assert.deepEqual([...await access.loadLoweredOf(db, "mia")], []);
+  // Lowering the new account replaces the old account's row, and does not become the old account's limit.
+  assert.equal(await access.setRepoLimit(db, "op", { login: "mia", repo: "app", level: "read" }), "set");
+  assert.deepEqual([...await access.loadLoweredOf(db, "mia")], [["app", "read"]]);
+  await access.setRepoLimit(db, "op", { login: "mia", repo: "app", level: "none" });
+  // The first account comes back under another login: it carries nothing of the second's.
+  assert.equal((await access.addLoginByWrite(db, { login: "mia-2", githubId: 7, repos: ["app"] })).result, "added");
+  assert.deepEqual([[...await access.loadLoweredOf(db, "mia")], [...await access.loadLoweredOf(db, "mia-2")]], [[["app", "none"]], []]);
+});
