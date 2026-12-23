@@ -547,21 +547,26 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
  * core's grant at the checked head. A part that is no longer fixed by that fix is left out, and so is a thread an earlier send for the
  * same fix found or made resolved: a person who reopened it has the last word. A thread GitHub no longer has, one a person replied
  * in, and a PR at another head are no failures. Every thread is tried before a failure is thrown, so the outbox sends the rest again.
- * A review post of AutoCraft's about these parts that is still waiting is a failure too: its threads are found once it settles.
+ * A review post of AutoCraft's that is still waiting holds back only the parts it is about, which are tried once it settles: the other
+ * parts go first, and the failure for the held ones is thrown after them.
  */
 async function resolveThreads(db: Db, d: WriterDeps, e: Of<"resolve-threads">, row: EffectRow, batch?: OutboxBatch): Promise<ResolveResult | { skipped: string }> {
   const { repo, number } = e.item;
   // Read now, not from the round's cache: a same-head review since the round began may have planned a part again.
   const now = (await loadItemRow(db, e.item))?.parts ?? [];
-  const parts = e.parts.filter((p) => now.some((x) => x.n === p.n && x.state === "fixed" && x.fixedAt === p.fixedAt));
-  const wanted = new Set(parts.map((p) => p.n));
-  // A review post still waiting (for a retry, say) may have reached GitHub: its thread is known once the post settles, so this is tried again then.
-  if (parts.length && (await waitingEffects(db, e.item, ["comment"])).some((r) => aboutParts(r, wanted))) {
-    throw new Error(`${itemId(e.item)}: a review post about these parts has not settled yet`);
-  }
+  const fixed = e.parts.filter((p) => now.some((x) => x.n === p.n && x.state === "fixed" && x.fixedAt === p.fixedAt));
+  // A review post still waiting (for a retry, say) may have reached GitHub: the threads of its parts are known once it settles, so
+  // those are tried again then. The other parts go on.
+  const waiting = fixed.length ? await waitingEffects(db, e.item, ["comment"]) : [];
+  const held = fixed.filter((p) => waiting.some((r) => aboutParts(r, new Set([p.n]))));
+  const parts = fixed.filter((p) => !held.includes(p));
+  const late = (): Error => new Error(`${itemId(e.item)}: a review post about part${held.length > 1 ? "s" : ""} ${held.map((p) => p.n).join(", ")} has not settled yet`);
   const sent = await sentEffects(db, e.item, ["comment", "resolve-threads"]);
-  const reviews = postedReviews(sent, wanted);
-  if (!reviews.length) return { skipped: "no inline comment of AutoCraft's is about these parts" };
+  const reviews = postedReviews(sent, new Set(parts.map((p) => p.n)));
+  if (!reviews.length) {
+    if (held.length) throw late();
+    return { skipped: "no inline comment of AutoCraft's is about these parts" };
+  }
   const before = new Set(sent.flatMap((r) => (r.effect.kind === "resolve-threads" ? (r.result as Partial<ResolveResult> | null)?.settled ?? [] : [])));
   const g = await guardCoreResolve(db, e.item, e.head, e.as, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
@@ -584,6 +589,7 @@ async function resolveThreads(db: Db, d: WriterDeps, e: Of<"resolve-threads">, r
     }
   }
   if (failure) throw failure.error;
+  if (held.length) throw late();
   return { settled, ...(left.length && { left }) };
 }
 

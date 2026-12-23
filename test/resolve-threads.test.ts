@@ -230,3 +230,26 @@ test("a resolve GitHub refused for the app's rights is sent again once it may", 
     await w.t.close();
   }
 });
+
+test("a later effect for the same fix leaves a thread a person reopened, though the earlier effect's result is not on record", async () => {
+  const w = await world([1]);
+  try {
+    await w.send("first");
+    w.gh.threads.get("T1")!.resolved = false;
+    await w.send("second");
+    assert.deepEqual(w.gh.resolved, ["T1"]);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a review post still waiting holds back only the parts it is about", async () => {
+  const w = await world([1, 2]);
+  try {
+    await insertEffects(w.db, [{ item, as: null, key: "task-reply:demo#7:31", kind: "comment", body: "r", review: { head: REVIEWED, body: "r", comments: [{ path: "src/table.rs", line: 20, body: "f", part: 2 }] } }], AT);
+    await assert.rejects(w.send("partly"), /part 2 has not settled yet/);
+    assert.deepEqual(w.gh.resolved, ["T1"], "part 1's thread is resolved at once");
+  } finally {
+    await w.t.close();
+  }
+});

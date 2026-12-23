@@ -1780,13 +1780,14 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   result.findings.forEach((f, i) => {
     const k = keyOf(f);
     const at = known.get(k);
+    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part: it is that part
+    // even when another part has its title, file and line, which then takes nothing from it.
+    if (f.blocking && verifying.some((n) => n === f.part) && (at === undefined || row.parts[at]!.n !== f.part)) { partOf.set(i, f.part!); return; }
     if (at !== undefined) {
       partOf.set(i, row.parts[at]!.n);
       if (f.blocking) promote.set(at, f);
       return;
     }
-    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
-    if (f.blocking && verifying.some((n) => n === f.part)) { partOf.set(i, f.part!); return; }
     // A finding twice in one review is one part: the second names the number the first took.
     const twin = addedKeys.get(k);
     if (twin !== undefined) { partOf.set(i, twin); return; }

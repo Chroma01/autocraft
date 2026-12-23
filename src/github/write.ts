@@ -997,7 +997,8 @@ type ThreadNow = {
  * over every try of its effect, so one a person reopened between two tries stays open; so is one found resolved already (noted as
  * done with no request, `already` in its details). A try whose outcome was never learned (the request went out, the answer was lost)
  * is not made again either: it is noted done (`outcomeUnknown`) and the thread is left as it is, except after a refusal for the app's
- * rights, which a later try may go through. The reads and the mutation go in the grant's lane, which reaches the PR's repo.
+ * rights, which a later try may go through. Both hold for a later effect for the same fix too: the records of the thread's earlier tries
+ * are read before anything is sent. The reads and the mutation go in the grant's lane, which reaches the PR's repo.
  * Audited as `core-resolve-thread`.
  */
 export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
@@ -1017,6 +1018,10 @@ export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q
   // A try GitHub refused for the app's rights is no such try: its repeat may go through once the rights are given.
   const once = { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async (_since: string, _taken: ReadonlySet<string>, tried: Details): Promise<Details | null> => (NOT_ACCESSIBLE.test(String(tried.error ?? "")) ? null : { outcomeUnknown: true }) };
   const target = refOf(o.repo, o.number);
+  // A later effect for the same fix (another check of it) is sent for the first time, which looks for no earlier write (started): the
+  // records of the thread's earlier tries, of any effect, are read here, so a thread left as it was stays so.
+  const earlier = await loadWriteTries(w.db, { action: "core-resolve-thread", target, keys: [once.key] });
+  if (earlier.some((r) => r.details.state === "done" || (unclearWrite(r.details) && !NOT_ACCESSIBLE.test(String(r.details.error ?? ""))))) return "already";
   if (t.isResolved) {
     // Found resolved: noted as done for this fix, with no request, so that a person who reopens it before a retry of the effect
     // (another thread of it failed) has the last word, as for a thread resolved here.
