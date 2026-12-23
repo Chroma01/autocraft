@@ -12,7 +12,7 @@ import { weightTier } from "../remote/level.ts";
 import { repoDisabledText } from "../core/scope.ts";
 
 /** Set by the job process: which job and step the calls belong to, and whether a cancel was asked. */
-export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean>; /** True once the AutoCraft Enabled switch of the job's repo is off: no new model call starts. */ repoOff?(): Promise<boolean> };
+export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean>; /** True once the AutoCraft Enabled switch of the job's repo is off: no new model call starts. */ repoOff?(): Promise<boolean>; /** True once the pipeline is switched off for the job, read from memory: `stopping` without the cancel, which reads the job's row. */ switchedOff?(): Promise<boolean> };
 /** The running job's call context (src/runner/job-scope.ts): each job of a worker process has its own. */
 const callSlot = scoped<{ c: CallContext | null }>(() => ({ c: null }));
 export const setCallContext = (c: CallContext | null): void => void (callSlot().c = c);
@@ -30,6 +30,12 @@ export async function throwIfHalted(what: string): Promise<void> {
   const c = ctx();
   if (await c?.cancelled()) throw new CancelledError(`cancelled while ${what}`);
   if (await c?.stopping?.()) throw new StoppedError("the pipeline was switched off");
+  if (c?.repo && await c.repoOff?.()) throw new RepoDisabledError(c.repo);
+}
+/** The halts of throwIfHalted that are read from memory: the pipeline or the job's repo was switched off. */
+export async function throwIfSwitchedOff(): Promise<void> {
+  const c = ctx();
+  if (await c?.switchedOff?.()) throw new StoppedError("the pipeline was switched off");
   if (c?.repo && await c.repoOff?.()) throw new RepoDisabledError(c.repo);
 }
 /** A pool unit (classify/run.ts pool) runs in a store of its own: `called` turns true once it queued a model call (enqueueCall). */
@@ -169,6 +175,12 @@ export type ItemRefLike = { repo: string; number: number };
 
 /** The repos of a call's items, for queueRoom. */
 export const itemRepos = (items: readonly { repo: string }[]): string[] => [...new Set(items.map((i) => i.repo))];
+
+/** What a unit of work that calls a model names, for the skip record and log line of one left for want of a taker: its first item and how many more, or else its repos. */
+export function namedBy(refs: readonly ItemRefLike[], repos: readonly string[]): string {
+  const names = refs.length ? refs.map((r) => `${r.repo}#${r.number}`) : repos;
+  return names.length > 1 ? `${names[0]} and ${names.length - 1} more` : names[0] ?? "";
+}
 
 /** The repos a call made now names: those of its items (`repos`) and the job's repo param. Unknown (undefined) when neither is given. */
 const callRepos = (repos: readonly string[] | undefined): readonly string[] | undefined => {
@@ -318,11 +330,7 @@ export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | und
   };
   return {
     ...(opts.mayNotCall && { mayNotCall: true }),
-    untaken: (i) => {
-      const refs = refsOf(i), repos = [...reposOf(i) ?? []];
-      const names = refs.length ? refs.map((r) => `${r.repo}#${r.number}`) : repos;
-      return names.length > 1 ? `${names[0]} and ${names.length - 1} more` : names[0] ?? "";
-    },
+    untaken: (i) => namedBy(refsOf(i), reposOf(i) ?? []),
     round: () => { pass = null; rooms.clear(); takers.clear(); },
     room: async (i) => {
       const k = await keyOf(i);

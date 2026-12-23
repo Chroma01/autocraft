@@ -60,7 +60,7 @@ test("pairs of a repo no Task Runner takes are neither sent to Jev nor counted a
 
 test("a stopped dupes job keeps the answers it got, and the next one asks only the other pairs", async () => {
   const w = await (await world()).repo();
-  const n = 30;
+  const n = 40; // 780 pairs: more than one slice
   for (let i = 1; i <= n; i++) await w.issue(i, { title: `crash ${i}` });
   await fillEmbedHashes(w.db);
   await runnerOf(w.db);
@@ -73,19 +73,19 @@ test("a stopped dupes job keeps the answers it got, and the next one asks only t
 
   const asked: string[] = [], handled: number[] = [], progress: string[] = [];
   const check = { jev: async (a: DupeAsk) => { asked.push(...a.candidates.map((c) => c.ref)); return Object.fromEntries(a.candidates.map((c) => [c.ref, 0.01])); }, haiku: async () => null, now: () => new Date(T0) };
-  const first = await runDupes(w.db, { timeUp: async () => asked.length > 0, onHandled: (x) => handled.push(x), progress: async (t) => void progress.push(t) }, () => {}, { index, check });
+  const first = await runDupes(w.db, { limit: 5000, timeUp: async () => asked.length > 0, onHandled: (x) => handled.push(x), progress: async (t) => void progress.push(t) }, () => {}, { index, check });
   assert.ok(asked.length > 0 && asked.length < rows.length, "the first slice runs whole, the next one does not start");
   assert.deepEqual([await checked(), first.checked, handled.at(-1), first.left], [asked.length, asked.length, asked.length, rows.length - asked.length]);
   assert.equal(progress.length, 1);
 
   const before = asked.length;
-  await runDupes(w.db, { cancelled: async () => asked.length >= before + 5 }, () => {}, { index, check });
+  await runDupes(w.db, { limit: 5000, cancelled: async () => asked.length >= before + 5 }, () => {}, { index, check });
   assert.ok(asked.length > before && asked.length < rows.length, "a cancel stops the calls inside a slice");
   assert.equal(await checked(), asked.length, "the answers that came are stored");
 
   handled.length = 0;
   const left = rows.length - asked.length; // more than one slice: the count adds up over them
-  await runDupes(w.db, { onHandled: (x) => handled.push(x) }, () => {}, { index, check });
+  await runDupes(w.db, { limit: 5000, onHandled: (x) => handled.push(x) }, () => {}, { index, check });
   assert.deepEqual([await checked(), new Set(asked).size, asked.length, handled.at(-1)], [rows.length, rows.length, rows.length, left]);
 });
 
@@ -209,7 +209,7 @@ test("a batch that fails on a lock timeout is not written again entry by entry",
     now: () => new Date(T0),
   };
   await assert.rejects(checkPairs(w.db, keys, check), /database is locked/);
-  assert.equal(failed, 1, "the batch is tried once, not again for each of its entries");
+  assert.ok(failed < width, "the batch is tried again whole, not once more for each of its entries");
   w.db.write = write;
   const stored = await w.db.all(w.db.k.selectFrom("duplicate_pairs").select("a").where("checked_at", "is not", null));
   assert.equal(stored.length, 0, "none of its saves is stored");

@@ -2,6 +2,7 @@
 import type { Compilable, Selectable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { retryRows } from "../../db/rows.ts";
+import type { RowWrites } from "../inference/index.ts";
 import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
 import { domainLocks, streamDomain } from "../../db/domains.ts";
@@ -111,11 +112,11 @@ export async function loadCanonicalInfo(db: Db, refs: Ref[]): Promise<Map<RefKey
   return new Map([...items].map(([key, i]) => [key, { state: i.state, created_at: i.created_at, comments_count: i.comments_count, fixedBy: closures.get(key) ?? null }]));
 }
 
-/** Stores pair verdicts (pairVerdictWrites) in one row write: one round trip on Postgres. Returns the rows changed. */
-export async function savePairVerdicts(db: Db, rows: readonly PairVerdictPut[]): Promise<number> {
-  const stmts = pairVerdictWrites(db, rows);
+/** Stores pair verdicts (pairVerdictWrites) and `also`, the caller's row writes that go with them, in one row write: one round trip on Postgres. Returns the pairs changed. */
+export async function savePairVerdicts(db: Db, rows: readonly PairVerdictPut[], also: RowWrites = []): Promise<number> {
+  const own = pairVerdictWrites(db, rows), stmts = [...own, ...also];
   if (!stmts.length) return 0;
-  return (await retryRows(db, () => queryDb(db).batch(stmts, { rows: true }))).reduce((n, r) => n + r.changes, 0);
+  return (await retryRows(db, () => queryDb(db).batch(stmts, { rows: true }))).slice(0, own.length).reduce((n, r) => n + r.changes, 0);
 }
 
 /**
