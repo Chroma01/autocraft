@@ -87,11 +87,16 @@ describe("tarball archives", () => {
   });
 
   it("fetches a commit the clone lacks, only for a mount the bundle lists, and has none that GitHub does not have", async () => {
-    const src = join(dir, "src2");
+    const src = join(dir, "src3");
+    const plain = (...a: string[]): string => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: src, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } }).trim();
+    mkdirSync(src, { recursive: true });
+    plain("init", "-q");
+    writeFileSync(join(src, "g.txt"), "fetched\n");
+    plain("add", "."); plain("commit", "-qm", "c");
     const t = await testDatabase();
     try {
       const db = await t.open({ app: true });
-      const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: src, encoding: "utf8" }).trim(), gone = "1".repeat(40);
+      const sha = plain("rev-parse", "HEAD"), gone = "1".repeat(40);
       const fetches: string[] = [];
       const commitFetch: CommitFetch = async (g, _repo, want, ref) => {
         fetches.push(want);

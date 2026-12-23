@@ -11,7 +11,7 @@ import { loadItemRow, postMergeFindingOf } from "../../data/item/index.ts";
 import { CLASS_FOUND, classTitle, isNamedClass, type NamedClass } from "../../effects/followup-template.ts";
 import { runsOf } from "../../data/task/index.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
-import { InfraError } from "../../effects/infra.ts";
+import { InfraError, infraLayerOf } from "../../effects/infra.ts";
 import { guardImplementTask } from "../../github/guard.ts";
 import { ownPrSelect } from "../../github/adopt.ts";
 import { branchOf, forkOf, mainHeadOf } from "../../github/fork.ts";
@@ -132,7 +132,13 @@ export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = real
   const { repo } = task.item;
   const git = new Git(d.exec, d.root, repo);
   await git.init();
-  if (!await haveCommit(db, git, repo, commit)) return { task };
+  // A commit that cannot be had (a kept pack git refuses, say) is no reason to stop; only a layer's failure is thrown.
+  const held = await haveCommit(db, git, repo, commit).catch((e: unknown) => {
+    if (infraLayerOf(e)) throw e;
+    console.error(`task ${task.id}: the commit of its earlier try could not be had, so the session runs: ${(e as Error).message}`);
+    return false;
+  });
+  if (!held) return { task };
   const parent = await git.git(["rev-parse", `${commit}^`]);
   const seed = await d.defaultHead(db, repo);
   if (!seed) throw new InfraError("github", `the default branch head of ${repo} could not be read`);

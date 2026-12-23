@@ -289,11 +289,19 @@ export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">
 const pendingNote = (plan: RepinPlan, taskId: number | null): string =>
   `its repin of ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} waits for the lockfile rebuild${taskId !== null ? ` in build task #${taskId}` : ""}; its CI starts once the repin is written`;
 
+/** The builder's hook that merges pin-only conflicts with the car's side and repins nothing: for building a car's own tip again. */
+export function carSideHook(git: BatchGit): CarRepinHook {
+  return {
+    // A conflict git cannot judge here is not a pin-only one: the PR takes the conflict path, so a build never stops on it.
+    pinOnly: (onto, head) => pinOnlyMerge(git, onto, head).catch(() => null),
+    after: async () => ({ kind: "none" }),
+  };
+}
+
 /** The car builder's repin (build.ts CarRepinHook) over `env`. */
 export function repinHook(env: RepinEnv): CarRepinHook {
   return {
-    // A conflict git cannot judge here is not a pin-only one: the PR takes the conflict path, so a build never stops on it.
-    pinOnly: (onto, head) => pinOnlyMerge(env.git, onto, head).catch(() => null),
+    pinOnly: carSideHook(env.git).pinOnly,
     async after(car): Promise<RepinStep> {
       const plan = await planRepin(env.git, car, env.upstreams);
       if (plan.uncovered.length) return { kind: "uncovered", numbers: plan.uncovered };

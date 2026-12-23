@@ -106,7 +106,7 @@ async function pushImplementation(db: Db, input: GateInput): ReturnType<typeof o
   try {
     return await openImplementationPr(db, input);
   } catch (e) {
-    await keepUnpushed(db, await cloneOf(input), input.repo, input.commit)
+    await cloneOf(input).then((g) => keepUnpushed(db, g, input.repo, input.commit))
       .catch((x: unknown) => console.error(`task ${input.task.id}: the commit whose push failed was not kept for the next try: ${(x as Error).message}`));
     throw e;
   }

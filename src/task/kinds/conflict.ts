@@ -29,6 +29,8 @@ import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
 import { isSourceSizeRefusal } from "../../build/source-limit.ts";
 import { haveCommit, keepUnpushed } from "../../build/clone-commit.ts";
+import { CloneIncompleteError } from "../../build/clone-repair.ts";
+import { infraLayerOf } from "../../effects/infra.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
 /**
@@ -125,7 +127,13 @@ export const commitOnGitHub: CommitRead = async (repo, sha) => {
  * again).
  */
 async function carBase(db: Db, side: MergeSide, repo: string, base: string, onGitHub: CommitRead): Promise<MergeSide | { gone: string }> {
-  if (!await haveCommit(db, side.git, repo, base)) return { gone: "is no longer in AutoCraft's clone or on GitHub" };
+  try {
+    if (!await haveCommit(db, side.git, repo, base)) return { gone: "is no longer in AutoCraft's clone or on GitHub" };
+  } catch (e) {
+    // A layer's failure and a clone that lacks objects say nothing about the base: harnessError reads them.
+    if (infraLayerOf(e) || e instanceof CloneIncompleteError) throw e;
+    return { gone: `is not on GitHub, and AutoCraft's kept copy of it could not be restored (${(e as Error).message.replace(/\s+/g, " ").slice(0, 200)})` };
+  }
   if (await goneFromGitHub(db, repo, base, onGitHub)) return { gone: GONE };
   return { ...side, defaultHead: base };
 }

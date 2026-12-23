@@ -237,8 +237,11 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
   }
 }
 
-/** The runner's answer to a tarball request must begin within this. */
-const RUNNER_HEADERS_MS = 30_000;
+/**
+ * The runner's answer to a tarball request must begin within this: it first fetches a commit its clone lacks (cloneWith), which can
+ * take minutes. Under the helper's 10 minutes for one download.
+ */
+const RUNNER_HEADERS_MS = 5 * 60_000;
 
 /** The runner no longer knows the lease (it ended while the dashboard asked). */
 export class LeaseGone extends Error {

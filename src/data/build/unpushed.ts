@@ -11,14 +11,15 @@ export type UnpushedCommit = { repo: string; sha: string; parents: string[]; pac
 /** Keeps the row of a commit that has one for longer (`kept_at`); false when it has none. 1 statement. */
 export async function touchUnpushed(db: Db, repo: string, sha: string, at: string): Promise<boolean> {
   const q = queryDb(db);
-  return (await q.run(q.k.updateTable("main.unpushed_commits").set({ kept_at: at }).where("repo", "=", repo).where("sha", "=", sha))).changes > 0;
+  // In a write, as saveUnpushed: it waits for a prune under way (pruneUnpushed) on every kind of handle.
+  return await db.write(async () => (await q.run(q.k.updateTable("main.unpushed_commits").set({ kept_at: at }).where("repo", "=", repo).where("sha", "=", sha))).changes > 0);
 }
 
 /** Stores a commit. The same commit stored meanwhile only gets the later `kept_at`: its pack holds the same objects. 1 statement. */
 export async function saveUnpushed(db: Db, c: UnpushedCommit, at: string): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.unpushed_commits").values({ repo: c.repo, sha: c.sha, parents: JSON.stringify(c.parents), pack: c.pack, bytes: c.pack.length, kept_at: at })
-    .onConflict((oc) => oc.columns(["repo", "sha"]).doUpdateSet({ kept_at: at })));
+  await db.write(async () => await q.run(q.k.insertInto("main.unpushed_commits").values({ repo: c.repo, sha: c.sha, parents: JSON.stringify(c.parents), pack: c.pack, bytes: c.pack.length, kept_at: at })
+    .onConflict((oc) => oc.columns(["repo", "sha"]).doUpdateSet({ kept_at: at }))));
 }
 
 /** The stored commit, or null. 1 statement, `alone`. */
@@ -33,6 +34,11 @@ export async function loadUnpushed(db: Db, repo: string, sha: string): Promise<U
  * from it again) and those a commit that stays was packed without. Returns how many.
  */
 export async function pruneUnpushed(db: Db, before: string): Promise<number> {
+  // One write: a commit kept, or a workspace requested at one, between the read and the delete would stay without its parents.
+  return await db.write(async () => await prune(db, before));
+}
+
+async function prune(db: Db, before: string): Promise<number> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.unpushed_commits as c").select((eb) => [
     "c.repo", "c.sha", "c.parents", "c.kept_at",
@@ -51,14 +57,16 @@ export async function pruneUnpushed(db: Db, before: string): Promise<number> {
     }
   }
   const gone = new Map<string, string[]>();
-  for (const r of rows) if (!stays.has(`${r.repo}\0${r.sha}`)) gone.set(r.repo, [...gone.get(r.repo) ?? [], r.sha]);
+  for (const r of rows) {
+    if (stays.has(`${r.repo}\0${r.sha}`)) continue;
+    const shas = gone.get(r.repo);
+    if (shas) shas.push(r.sha);
+    else gone.set(r.repo, [r.sha]);
+  }
   let n = 0;
   for (const [repo, shas] of gone) {
     for (const part of kx.chunks(shas)) {
-      // Read again in the delete: a commit may have been kept, or a workspace requested at it, since the read above.
-      n += (await q.run(q.k.deleteFrom("main.unpushed_commits").where("repo", "=", repo).where(kx.inList(db, "sha", part)).where("kept_at", "<", before)
-        .where((eb) => eb.not(eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).where("w.repo", "=", repo)
-          .whereRef("w.base_sha", "=", "main.unpushed_commits.sha").where("w.state", "in", LIVE_STATES)))))).changes;
+      n += (await q.run(q.k.deleteFrom("main.unpushed_commits").where("repo", "=", repo).where(kx.inList(db, "sha", part)))).changes;
     }
   }
   return n;

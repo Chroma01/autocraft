@@ -2,13 +2,15 @@
 // one, and one a live workspace is based on is not deleted.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type CommitFetch, haveCommit, keepUnpushed, pruneUnpushed, UNPUSHED_KEEP_MS } from "../src/build/clone-commit.ts";
+import { cloneWith, type CommitFetch, haveCommit, keepUnpushed, pruneUnpushed, restoreUnpushed, UNPUSHED_KEEP_MS } from "../src/build/clone-commit.ts";
+import { missingObjects, type RepairFetch } from "../src/build/clone-repair.ts";
 import { withArchive } from "../src/build/workspace-launch.ts";
 import { createWorkspace, endWorkspace } from "../src/build/workspaces.ts";
 import { exec, Git } from "../src/github/git.ts";
+import { saveUnpushed } from "../src/data/build/index.ts";
 import { loadOwners, resetOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -94,6 +96,40 @@ test("an old unpushed commit stays while a live workspace is based on it, with t
     assert.equal(await pruneUnpushed(db, later), 2);
   } finally {
     resetOwners();
+    await t.close();
+  }
+});
+
+test("a kept pack git refuses leaves the commit to GitHub; a parent the clone holds without all its objects is made whole", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    await saveUnpushed(db, { repo: "app", sha: head, parents: [], pack: Buffer.from("not a pack") }, new Date().toISOString());
+    process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "refused");
+    const g = await cloneWith(db, "app", head, "x", fetchHub);
+    assert.equal((await g.git(["cat-file", "-e", `${head}^{commit}`])).code, 0);
+    const gone = "1".repeat(40);
+    await saveUnpushed(db, { repo: "app", sha: gone, parents: [], pack: Buffer.from("not a pack") }, new Date().toISOString());
+    const notThere: CommitFetch = async () => { throw new Error(`git fetch failed: fatal: remote error: upload-pack: not our ref ${gone}`); };
+    await assert.rejects(cloneWith(db, "app", gone, "x", notThere), /index-pack/, "neither has it: why the kept copy failed");
+
+    // Another clone holds the parent but lost a blob of it, which the kept pack leaves out.
+    const a = new Git(exec, join(dir, "maker"), "app");
+    await a.init();
+    await fetchHub(a, "app", head, "x");
+    const seed = await a.commitMerge((await a.must(["rev-parse", `${head}^{tree}`])).trim(), [head], "seed\n", WHO);
+    assert.ok(await keepUnpushed(db, a, "app", seed));
+    const b = new Git(exec, join(dir, "holed"), "app");
+    await b.init();
+    await fetchHub(b, "app", head, "x");
+    const blob = (await b.must(["rev-parse", `${head}:same.txt`])).trim();
+    rmSync(join(b.dir, "objects", blob.slice(0, 2), blob.slice(2)));
+    const repair: RepairFetch = async (to, _repo, sha) => {
+      plain(dir, "-c", "protocol.file.allow=always", `--git-dir=${to}`, "fetch", "-q", "--depth=1", "--no-tags", `file://${hub}`, `+${sha}:refs/repair/head`);
+    };
+    assert.ok(await restoreUnpushed(db, b, "app", seed, fetchHub, repair));
+    assert.deepEqual(await missingObjects(b, seed), []);
+  } finally {
     await t.close();
   }
 });
