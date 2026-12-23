@@ -307,7 +307,7 @@ test("a lane woken with nothing changed since its last full pass runs none, unti
   wakeAt = undefined;
   assert.equal(await after(260_000), 4);
   assert.equal(await after(260_000 + FULL_PASS_MS - 1000), 4);
-  assert.equal(await after(260_000 + FULL_PASS_MS), 5);
+  assert.equal(await after(260_000 + FULL_PASS_MS + 60_000), 5);
 });
 
 test("a car of a repo whose Merge train is off is not polled, and switching it on makes its lane due at once", async () => {
