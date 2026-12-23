@@ -51,6 +51,8 @@ export const PATHS: Readonly<Record<string, PathDef>> = {
   effects: { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "effects sent (age from due)" },
   dashboard: { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "requests" },
   mcp: { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "requests" },
+  "mcp-task": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "requests of Task Runners and of the model calls they run" },
+  "tool-host": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "the workspace tool host's passes, wakes and tool calls" },
 };
 /** Round trips one repo's merge pass costs when no car moves: its reads, its place writes and its lane's release (test/budgets/merge-pass.test.ts). */
 export const MERGE_PASS_TRIPS = 10;

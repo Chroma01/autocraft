@@ -201,13 +201,14 @@ export async function callerOfRequest(db: Db, headers: { "cf-access-jwt-assertio
 
 /** The caller of a credential's hash; `prefix` is the bearer token's kind (null for a service token, whose row says it). */
 async function callerOfHash(db: Db, hash: string, prefix: TokenKind | null): Promise<McpCaller | RestrictedCaller | null> {
-  const by = prefix === null ? "cf_client_hash" : "token_hash";
-  if (prefix !== "connector") {
-    const restricted = await access.loadRestrictedCaller(db, hash, by);
-    if (restricted) return { kind: "restricted", tokenId: restricted.id, login: restricted.login, discordUser: restricted.discordUser, expiresAt: restricted.expiresAt };
+  const found = await access.loadCredential(db, hash, prefix === null ? "cf_client_hash" : "token_hash", { refresh: (login) => refreshLeaseLevels(db, login), restricted: prefix !== "connector" });
+  if (!found) return null;
+  if ("restricted" in found) {
+    const r = found.restricted;
+    return { kind: "restricted", tokenId: r.id, login: r.login, discordUser: r.discordUser, expiresAt: r.expiresAt };
   }
-  const row = await access.loadCaller(db, hash, by, (login) => refreshLeaseLevels(db, login));
-  if (!row || !row.role) return null;
+  const row = found.caller;
+  if (!row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
   // A service token's row is found by its client id alone; one that is not ours (no cf_token_id) is no credential.

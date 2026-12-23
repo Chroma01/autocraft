@@ -134,7 +134,8 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   const [rows, stamp, lost, gone, parentLive] = await db.together(async () => await Promise.all([
     // The reply only of a done call: it is up to 4 MB and every poll would carry it.
     q.all(q.k.selectFrom("main.remote_calls").select((eb) => ["id", "state", eb.case().when("state", "=", "done").then(eb.ref("reply")).end().as("reply"), "error", "progress", "run_id", "leased_at", "attempt", "consumed_at", "usage", "turns", "session_id", "stop",
-      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token"])
+      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token", "ended_at",
+      eb.case().when("state", "=", "done").then(schemaEb(eb).selectFrom("main.agent_runs as ar").select("ar.reported_model").where("ar.id", "=", ref<number>("remote_calls.run_id"))).end().as("reported_model")])
       .where(inList(db, "id", ids, "bigint"))),
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
@@ -158,7 +159,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   for (const id of ids) out.set(id, { call: null, liveness, lost: false, gone: false, parentLive: false, parentSlotBusy: false, queued: null });
   for (const r of rows) {
     const id = Number(r.id);
-    const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop };
+    const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop, reportedModel: r.reported_model ?? null, endedAt: r.ended_at === null ? null : Number(r.ended_at) };
     const queued: QueuedWait | null = r.state !== "queued" ? null : {
       parentId: r.parent_id === null ? null : Number(r.parent_id), queuedMs: Number(r.queued_ms), queuedSince: r.queued_since === null ? null : Number(r.queued_since), since: Number(r.since),
       promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }), roomSeenAt: r.room_seen_at === null ? null : Number(r.room_seen_at), refusedToken: r.refused_token === null ? null : Number(r.refused_token),

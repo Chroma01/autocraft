@@ -11,23 +11,32 @@ export type KnownFlake = { repo: string; entry: string; check: string | null; fl
 export type FlakeSeen = { entry: string; check: string | null };
 
 /**
- * Records `seen` as flakes of `repo` at commit `head`: a new entry starts at 1, a known one counts once more unless it last flaked at
- * this commit. Rows last seen before `forgetBefore` go first, so an entry that comes back after it starts over.
+ * Records what flaked at each of `heads`: a new entry of a repo starts at 1, a known one counts once more unless it last flaked at
+ * that commit. Rows of those repos last seen before `forgetBefore` go first, so an entry that comes back after it starts over. One
+ * round trip.
  */
-export async function recordFlakes(db: Db, repo: string, head: string, seen: readonly FlakeSeen[], at: string, forgetBefore: string): Promise<void> {
-  const entries = [...new Map(seen.map((s) => [s.entry, s])).values()];
-  if (!entries.length) return;
+export async function recordFlakes(db: Db, heads: readonly { repo: string; head: string; seen: readonly FlakeSeen[] }[], at: string, forgetBefore: string): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
-    await q.run(q.k.deleteFrom("ci_flakes").where("repo", "=", repo).where("last_seen_at", "<", forgetBefore));
-    for (const part of kx.batches(entries)) {
-      await q.run(q.k.insertInto("ci_flakes").values(part.map((s) => ({ repo, entry: s.entry, check_name: s.check, flakes: 1, last_head: head, first_seen_at: at, last_seen_at: at })))
+  // An entry that flaked at several heads is written once per head, in statements of their own: one statement updates a row once.
+  const rounds: Map<string, FlakeSeen & { repo: string; head: string }>[] = [];
+  for (const { repo, head, seen } of heads) {
+    for (const s of new Map(seen.map((x) => [x.entry, x])).values()) {
+      const key = `${repo}\0${s.entry}`;
+      let round = rounds.find((r) => !r.has(key));
+      if (!round) rounds.push(round = new Map());
+      round.set(key, { ...s, repo, head });
+    }
+  }
+  if (!rounds.length) return;
+  await q.batch([
+    q.k.deleteFrom("ci_flakes").where("repo", "in", [...new Set(heads.map((h) => h.repo))]).where("last_seen_at", "<", forgetBefore),
+    ...rounds.flatMap((round) => kx.batches([...round.values()])).map((part) =>
+      q.k.insertInto("ci_flakes").values(part.map((s) => ({ repo: s.repo, entry: s.entry, check_name: s.check, flakes: 1, last_head: s.head, first_seen_at: at, last_seen_at: at })))
         .onConflict((oc) => oc.columns(["repo", "entry"]).doUpdateSet((eb) => ({
           flakes: eb.case().when("ci_flakes.last_head", "=", eb.ref("excluded.last_head")).then(eb.ref("ci_flakes.flakes")).else(eb(eb.ref("ci_flakes.flakes"), "+", 1)).end(),
           check_name: eb.ref("excluded.check_name"), last_head: eb.ref("excluded.last_head"), last_seen_at: eb.ref("excluded.last_seen_at"),
-        }))));
-    }
-  });
+        })))),
+  ]);
 }
 
 /** The repo's known flakes last seen at or after `since`, most flaky first. */

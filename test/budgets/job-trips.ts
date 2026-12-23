@@ -36,14 +36,14 @@ shadowFacts(null);
  * runs cost, plus one or two where a run's timing moves it. Lower a number with the change that cuts it.
  */
 export const OVER_LIMIT: Readonly<Record<string, number>> = {
-  "classify-new": 57,
-  "classify-all": 58,
+  "classify-new": 36,
+  "classify-all": 37,
   embed: 29,
   "labels-ensure": 106,
   "labels-apply": 55,
   "main-ci": 509,
-  prioritize: 48,
-  dupes: 35,
+  prioritize: 29,
+  dupes: 31,
   rank: 22,
   "dupes-compare": 27,
   eval: 77,
@@ -52,7 +52,7 @@ export const OVER_LIMIT: Readonly<Record<string, number>> = {
   task: 58,
   read: 2727,
   steer: 611,
-  merge: 11_540,
+  merge: 4075,
   effects: 309,
   status: 38,
   sweep: 2558,
@@ -123,7 +123,7 @@ async function jobTrips(step: StepDef, x: JobWorld, off: boolean): Promise<{ tri
 /** The job types that run in a test file of their own, beside the others: test/budgets/job-trips-<file>.test.ts. */
 const APART: Readonly<Record<string, readonly string[]>> = {
   merge: ["merge"],
-  core: ["item", "task", "read", "steer", "effects", "status", "sweep", "estimates"],
+  core: ["item", "ci-read", "task", "read", "steer", "effects", "status", "sweep", "estimates"],
 };
 
 /** The tests of the job types of `file` (APART), or of every other job type. */

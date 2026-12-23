@@ -15,6 +15,19 @@ export async function activeBatchRepos(db: Db): Promise<string[]> {
   return (await q.all(q.k.selectFrom("merge_batches").select("repo").distinct().where("state", "in", ACTIVE_BATCH))).map((r) => r.repo);
 }
 
+/**
+ * Whether a check suite that ended on commit `sha` of `repo` can move one of its active cars: it ran on the car's tip, or the car
+ * failed and it ran on what the failure is compared with, the default branch (`onMain`) or a member's own head. 1 statement.
+ */
+export async function suiteMovesCar(db: Db, repo: string, sha: string, onMain: boolean): Promise<boolean> {
+  const q = queryDb(db);
+  return !!(await q.get(q.k.selectFrom("merge_batches as b").select("b.id").where("b.repo", "=", repo).where("b.state", "in", ACTIVE_BATCH)
+    .where((eb) => eb.or([
+      eb("b.commit_sha", "=", sha),
+      eb.and([eb("b.first_failed_at", "is not", null), ...(onMain ? [] : [eb.exists(eb.selectFrom("merge_batch_prs as m").select(eb.lit(1).as("one")).whereRef("m.batch_id", "=", "b.id").where("m.head_oid", "=", sha))])]),
+    ])).limit(1)));
+}
+
 /** The cars still being worked on (ACTIVE_BATCH), per repo, for the control panel's queue depth. 1 statement. */
 export async function activeBatchCounts(db: Db): Promise<Map<string, number>> {
   const q = queryDb(db);

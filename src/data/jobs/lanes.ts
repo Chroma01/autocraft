@@ -108,6 +108,23 @@ export async function removeLaneState(db: Db, keys: { kind: LaneStateKind; step:
   return (await q.run(q.k.deleteFrom("lane_state").where(kx.tupleIn(db, ["kind", "step", "repo"], keys.map((k) => [k.kind, k.step, k.repo ?? ""]), ["text", "text", "text"])))).changes;
 }
 
+/**
+ * Changes marks in one round trip: `drop`'s go, `put`'s are stored (each key at most once), and with `only`, every mark of that step
+ * goes whose repo is not in `keep`.
+ */
+export async function changeMarks(db: Db, o: { put?: readonly { step: string; repo: string; value: string }[]; drop?: readonly { step: string; repo: string }[]; only?: { step: string; keep: readonly string[] } }): Promise<void> {
+  const q = queryDb(db);
+  const at = nowIso();
+  const { put = [], drop = [], only } = o;
+  const changes = [
+    ...kx.batches([...drop]).map((part) => q.k.deleteFrom("lane_state").where(kx.tupleIn(db, ["kind", "step", "repo"], part.map((d) => ["mark", d.step, d.repo]), ["text", "text", "text"]))),
+    ...(only ? [q.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", only.step).$if(only.keep.length > 0, (b) => b.where("repo", "not in", [...only.keep]))] : []),
+    ...kx.batches([...put]).map((part) => q.k.insertInto("lane_state").values(part.map((p) => ({ kind: "mark", step: p.step, repo: p.repo, value: p.value, job_id: null, at })))
+      .onConflict((oc) => oc.columns(["kind", "step", "repo"]).doUpdateSet(kx.excluded(["value", "job_id", "at"])))),
+  ];
+  if (changes.length) await retryRows(db, () => q.batch(changes, { rows: true }));
+}
+
 /** State rows of the kinds (all without `kinds`), keyed "kind|step|repo". */
 export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Map<string, LaneStateRow>> {
   if (kinds && !kinds.length) return new Map();

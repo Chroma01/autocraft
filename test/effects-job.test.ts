@@ -9,25 +9,27 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { withSettingsSnapshot } from "../src/data/control/index.ts";
 import type { Exec } from "../src/github/exec.ts";
-import { openBatch, updateBatches } from "../src/data/merge/index.ts";
-import { emit } from "../src/item/events.ts";
+import { loadMergeLanes, mergeLanesDue, openBatch, updateBatches, wakeMergeLane } from "../src/data/merge/index.ts";
+import { drainInbox, emit } from "../src/item/events.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { withSharedReads } from "../src/item/pass-reads.ts";
 import type { ApplyMergeEvent } from "../src/merge/adapter.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
+import { FULL_PASS_MS } from "../src/merge/train/quiet.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
-import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE, mergeStep, mergeWork, statusDue, statusStep } from "../src/runner/core-steps.ts";
+import { effectsStep, effectsWork, endPass, MERGE_WAKE_KINDS, mergeStep, scheduleMerges, statusDue, statusStep } from "../src/runner/core-steps.ts";
 import { loadLastJobPerStep } from "../src/data/jobs/index.ts";
 import { QUEUE_POLL_MS, scheduleCore } from "../src/runner/core-schedule.ts";
 import { dueEffects } from "../src/data/effects/index.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { resumeWritesForTests, stopWrites, writeBudget } from "../src/github/write.ts";
-import { setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
+import { pullBreak, resumeStage, setRepoSwitches, TRAIN_OFF_REASON, writeSetting } from "../src/data/control/index.ts";
 import { readOnlyRefusal } from "../src/github/read-only.ts";
 import { applyPlaces, type PlaceEvent } from "../src/item/place.ts";
+import { mergeTeller } from "../src/item/merge-tell.ts";
 import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { queuedSetup, setup, trainMerge } from "./helpers/queue-world.ts";
@@ -208,13 +210,13 @@ test("the effects job sends the due writes and runs no merge pass, CI read or st
   assert.deepEqual(passed, [], "no merge pass, though the repo has a queue");
   assert.equal(read, 0, "no CI read");
   assert.deepEqual(await w.rows("SELECT kind FROM effects WHERE kind IN ('status-comment', 'merge-check')"), [], "no status comment or merge check queued");
-  assert.equal(await mergeWork(w.db, AT, { queues: true, ci: false }), true, "the queue keeps the merge job due");
+  assert.equal(await mergeDue(w, AT), true, "the queue keeps the merge job due");
 });
 
 test("a PR that left the merge queue wakes its repo's merge pass in the merge job, though the repo has no queue left, and reaches no writer", async () => {
   const w = await setup(0);
   await enqueue(w.db, [{ item: { repo: "app", number: 1 }, as: null, key: "leave-merge:app#1:h1:t", kind: "leave-merge", head: "h1" }], AT);
-  assert.equal(await mergeWork(w.db, AT, { queues: false, ci: false }), true, "the leave makes the next merge job due");
+  assert.equal(await mergeDue(w, AT), true, "the leave makes the next merge job due");
   assert.equal(await effectsWork(w.db, AT), false, "it makes no effects job due");
   const sent: string[] = [];
   const send = async (_db: unknown, row: { effect: { kind: string } }) => { sent.push(row.effect.kind); return { ok: true as const, result: null }; };
@@ -227,28 +229,99 @@ test("a PR that left the merge queue wakes its repo's merge pass in the merge jo
   assert.deepEqual(passed, ["app"]);
   assert.deepEqual(sent, [], "no writer is called for it");
   assert.deepEqual(await w.rows("SELECT state FROM effects"), [{ state: "done" }]);
-  assert.equal(await mergeWork(w.db, AT, { queues: false, ci: false }), false);
+  assert.equal(await mergeDue(w, AT), false);
 });
 
-test("a merge job whose time is up starts no merge pass past each worker's first, and the repos left keep the next job due", async () => {
-  const w = await setup(0);
-  const repos = Array.from({ length: MERGE_PASSES_AT_ONCE + 4 }, (_, i) => `r${String(i).padStart(2, "0")}`);
+/** Tracks each of `repos` with one PR in its merge queue, and returns the job of a running merge job per repo. */
+async function queuedRepos(w: World, repos: readonly string[]): Promise<Map<string, number>> {
+  const jobs = new Map<string, number>();
   for (const [i, repo] of repos.entries()) {
     await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)").run(repo, T0);
     await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at) VALUES (?, ?, 'pr', 'waiting', 'merge', 'ci', ?, ?, 'h', 'direct', ?, ?)").run(repo, i + 1, `queue:${repo}`, T0, T0, T0);
   }
-  const passOf = (late: boolean, at: string) => async (): Promise<string[]> => {
-    const passed: string[] = [];
-    const merge = { run: async (_db: unknown, repo: string) => { passed.push(repo); await new Promise((r) => setTimeout(r, 1)); return { events: [], batches: [] }; } } as never;
-    await mergeStep(w.db, at, { querier: null, merge }, { timeUp: async () => late });
-    return passed;
+  assert.equal(await scheduleMerges(w.db, AT), repos.length, "the schedule queues one job per due repo");
+  assert.equal(await scheduleMerges(w.db, AT), 0, "and no second one while it waits");
+  for (const r of await w.rows("SELECT id, repo, params FROM jobs WHERE step = 'merge'")) {
+    assert.equal(r.params, "{}", "the row alone names the repo: a worker of an older version refuses a param it does not know");
+    assert.ok(r.repo);
+    jobs.set(String(r.repo), Number(r.id));
+  }
+  return jobs;
+}
+const startJob = (w: World, id: number) => w.db.prepare("UPDATE jobs SET state = 'running', hold_epoch = 1 WHERE id = ?").run(id);
+const endJob = (w: World, id: number) => w.db.prepare("UPDATE jobs SET state = 'done', ended_at = ? WHERE id = ?").run(AT, id);
+const queuedMerges = async (w: World) => (await w.rows("SELECT repo FROM jobs WHERE step = 'merge' AND state = 'queued' ORDER BY repo")).map((r) => r.repo);
+const mergeJob = (id: number) => ({ id, resumes: 0, epoch: 1 });
+
+test("a merge job runs one pass of its repo and, as it ends, queues the job of each lane due by then", async () => {
+  const w = await setup(0);
+  const jobs = await queuedRepos(w, ["r1", "r2", "r3"]);
+  // r3's job was cancelled: its lane is due with no job to take it.
+  await endJob(w, jobs.get("r3")!);
+  await startJob(w, jobs.get("r1")!);
+  const passed: string[] = [];
+  const merge = { run: async (_db: unknown, repo: string) => {
+    passed.push(repo);
+    await wakeMergeLane(w.db, "r1", AT);
+    assert.equal(await scheduleMerges(w.db, AT), 1, "the schedule queues the lane without a job, and none for the repo whose job runs");
+    await w.db.prepare("DELETE FROM jobs WHERE step = 'merge' AND repo = 'r3' AND state = 'queued'").run();
+    return { events: [], batches: [] };
+  } } as never;
+  await mergeStep(w.db, AT, { merge, send: noWrites }, { job: mergeJob(jobs.get("r1")!), repo: "r1" });
+  assert.deepEqual(passed, ["r1"]);
+  assert.deepEqual(await queuedMerges(w), ["r1", "r2", "r3"], "its own lane, woken during the pass, and the other one without a job");
+});
+
+test("two due repos pass at the same time, each in its job", async () => {
+  const w = await setup(0);
+  const jobs = await queuedRepos(w, ["r1", "r2"]);
+  for (const id of jobs.values()) await startJob(w, id);
+  let inPass = 0;
+  let both = () => {};
+  const together = new Promise<void>((resolve) => { both = resolve; });
+  const merge = { run: async () => { if (++inPass === 2) both(); await together; return { events: [], batches: [] }; } } as never;
+  await Promise.all([...jobs].map(([repo, id]) => mergeStep(w.db, AT, { merge, send: noWrites }, { job: mergeJob(id), repo })));
+  assert.equal(inPass, 2);
+});
+
+test("a lane woken with nothing changed since its last full pass runs none, until the wait that pass told ends or FULL_PASS_MS passed", async () => {
+  const w = await setup(1);
+  let text = "a", passes = 0;
+  let wakeAt: string | undefined;
+  const merge = { quiet: async () => text, run: async () => { passes++; return { events: [], batches: [], queued: await marks(), idle: true, ...(wakeAt ? { wakeAt } : {}) }; } } as never;
+  const marks = async () => (await w.rows("SELECT number, merge_head, merge_queued_at FROM item_state WHERE repo = 'app'")).map((r) => `${r.number}@${r.merge_head}@${r.merge_queued_at}`);
+  /** Wakes the lane and works it `ms` after AT; the full passes run by then. */
+  const after = async (ms: number) => {
+    const at = new Date(Date.parse(AT) + ms).toISOString();
+    await wakeMergeLane(w.db, "app", at);
+    await mergeStep(w.db, at, { merge, send: noWrites }, { repo: "app" });
+    assert.ok((await loadMergeLanes(w.db)).some((l) => l.repo === "app" && l.dueAt !== null && l.dueAt > at && l.holder === null), "the lane is free and polled again");
+    return passes;
   };
-  const late = await passOf(true, T1)();
-  assert.ok(late.length <= MERGE_PASSES_AT_ONCE && late.length < repos.length, `${late.length} of ${repos.length} repos passed once time was up`);
-  assert.equal(await mergeWork(w.db, T1, { queues: true, ci: false }), true);
-  // A repo passed is due again once its queue's poll comes round.
-  const all = await passOf(false, new Date(Date.parse(T1) + QUEUE_POLL_MS + 1000).toISOString())();
-  assert.deepEqual([...all].sort(), repos, "with time left every due repo is passed");
+  assert.equal(await after(0), 1);
+  assert.equal(await after(60_000), 1, "nothing changed");
+  text = "b";
+  wakeAt = new Date(Date.parse(AT) + 200_000).toISOString();
+  assert.equal(await after(120_000), 2, "a change is passed");
+  assert.equal(await after(180_000), 2);
+  assert.equal(await after(201_000), 3, "the wait it told ended");
+  wakeAt = undefined;
+  assert.equal(await after(260_000), 4);
+  assert.equal(await after(260_000 + FULL_PASS_MS - 1000), 4);
+  assert.equal(await after(260_000 + FULL_PASS_MS + 60_000), 5);
+});
+
+test("a car of a repo whose Merge train is off is not polled, and switching it on makes its lane due at once", async () => {
+  const w = await setup(1);
+  await openBatch(w.db, { repo: "app", baseSha: "main0", commitSha: "tip0", parentId: null, taskId: null, members: [], at: T0, build: null, runId: "car", prs: [] });
+  await pullBreak(w.db, "merge:app", { reason: TRAIN_OFF_REASON, by: "op", expiresAt: null });
+  const now = new Date().toISOString();
+  await wakeMergeLane(w.db, "app", now);
+  await mergeStep(w.db, now, { querier: null, merge: trainMerge(), send: noWrites }, { repo: "app" });
+  const due = async () => Date.parse((await loadMergeLanes(w.db)).find((l) => l.repo === "app")!.dueAt!);
+  assert.ok(await due() > Date.now() + 10 * QUEUE_POLL_MS, "past the queue's poll");
+  await resumeStage(w.db, "merge:app", "op");
+  assert.ok(await due() <= Date.now());
 });
 
 test("a row a running merge job stamps before a status pass and commits after it still gets its status comment from the next pass", async () => {
@@ -401,7 +474,7 @@ test("a place whose row changed between the read and the write goes to the reduc
   assert.equal((await detailOf(w, 1)).close, undefined);
 });
 
-test("when the places cannot be applied together, each goes through the reducer", async () => {
+test("when the places cannot be written together, the item job applies each", async () => {
   const w = await setup(3);
   // An unreadable row fails the one read of all rows, and the reducer's step of that item alone.
   await w.db.prepare("UPDATE item_state SET wait_detail = '{' WHERE number = 1").run();
@@ -410,6 +483,7 @@ test("when the places cannot be applied together, each goes through the reducer"
     return { events: [], batches: [] };
   } } as never;
   await mergeStep(w.db, AT, { querier: null, merge, send: async () => ({ ok: true, result: null }) });
+  await drainInbox(w.db, new Date(Date.now() + 1000).toISOString());
   for (const n of [2, 3]) assert.equal((await detailOf(w, n)).close?.kind, "pace", `PR ${n}`);
 });
 
@@ -511,6 +585,12 @@ test("a stop waits until a sent comment's audit row and its effect's settle are 
 
 const total = (m: ReadonlyMap<number, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
 
+/** Whether the schedule has a merge job to queue at `at`. */
+const mergeDue = async (w: World, at: string): Promise<boolean> => {
+  const d = await mergeLanesDue(w.db, MERGE_WAKE_KINDS, at, at);
+  return d.wake || d.asleep || d.lanes > 0;
+};
+
 const noWrites = async () => ({ ok: true as const, result: null });
 
 /**
@@ -545,7 +625,7 @@ test("a merge pass started before its time is up stops between places, and later
   await mergeStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => total(merge.told) >= k });
   const first = total(merge.told);
   assert.ok(first >= k && first < n, `the pass stops once its time is up: ${first} of ${n} places told, time up after ${k}`);
-  assert.equal(await mergeWork(w.db, AT, { queues: true, ci: false }), true, "the repo's queue keeps the next job due");
+  assert.deepEqual(await queuedMerges(w), ["app"], "the job it queued takes the rest");
 
   // Jobs whose time is up before their passes start still tell a place each, until every PR has heard its place.
   for (let job = 0; job < n && total(merge.told) < n; job++) {
@@ -576,7 +656,7 @@ test("a car that forms re-checks its members, not every PR waiting in the repo's
     cars.push(car!.id);
     db = w.db;
     const events = members.map((m) => ({ kind: "joined-car" as const, item: { repo: "app", number: m.number }, head: m.head, car: car!.id, place: { in: "car" as const, car: car!.id, index: 1, of: 1, minutesLeft: null } }));
-    return { db: w.db, run: () => emitPass(w.db, { events, batches: [{ repo: "app", batch: car!.id, change: "formed" }] }, AT) };
+    return { db: w.db, run: () => endPass(mergeTeller(w.db, { now: () => AT, log: () => {} }), { events, batches: [{ repo: "app", batch: car!.id, change: "formed" }] }) };
   }, 4, 12);
   const waits = await db!.prepare("SELECT number, wait_ref FROM item_state WHERE repo = 'app' AND number <= ? ORDER BY number").all(k);
   assert.deepEqual(waits, Array.from({ length: k }, (_, i) => ({ number: i + 1, wait_ref: `batch:${cars[1]}` })), "the members wait on their car");

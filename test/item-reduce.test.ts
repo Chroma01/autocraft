@@ -1202,7 +1202,7 @@ test("a hold of a queued PR wakes the merge pass, which takes it out of its car;
     };
     // The landed PR had no conflict resolutions and no car fixes.
     deps.resolutionBranches = async () => [];
-    deps.carFixesEnded = async () => [];
+    deps.carFixesOf = async () => ({ landed: [], any: false });
     const leaves = () => s.effects.filter((e) => e.kind === "leave-merge");
 
     await reduceItem(db, { item: key(1), at: at(1), key: "comment:h1", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "hold" }], text: "hold" }, deps);

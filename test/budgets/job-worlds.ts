@@ -15,6 +15,7 @@ import { setup, trainDeps } from "../helpers/queue-world.ts";
 import type { Db } from "../helpers/raw-db.ts";
 import { validating } from "../gql.ts";
 import { OPERATOR, T0, T1, tmpdir, world, type World } from "../world-db.ts";
+import { github, waiting } from "./ci-read-world.ts";
 import { runDupeCompare, type CompareDeps } from "../../src/dupes/compare.ts";
 import type { CompareIssues, ComparePrs } from "../../src/dupes/group.ts";
 import { runDupes } from "../../src/dupes/index.ts";
@@ -31,7 +32,7 @@ import { pollMainCi } from "../../src/mainci/index.ts";
 import { INFRA_RECHECK_MS } from "../../src/item/contract.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { codeVersion } from "../../src/runner/core-health.ts";
-import { mergeStep, taskStep } from "../../src/runner/core-steps.ts";
+import { ciReadStep, mergeStep, taskStep } from "../../src/runner/core-steps.ts";
 import { installEffectWriters } from "../../src/effects/outbox.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../../src/merge/check.ts";
 import { runQueue } from "../../src/merge/adapter.ts";
@@ -181,7 +182,7 @@ async function greenCar(k: number): Promise<JobWorld> {
     run: async (ctx) => {
       const r = await mergeStep(ctx.db, AT, {
         querier: null, send: async () => ({ ok: true as const, result: null }),
-        merge: { run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: ctx.log, ...(apply && { apply }), ...(o?.flush && { flush: o.flush }), ...(o?.timeUp && { timeUp: o.timeUp }), ...(o?.held && { held: o.held }) }) },
+        merge: { run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: ctx.log, ...(apply && { apply }), ...o }) },
       }, { job: { id: ctx.job.id, resumes: 0, epoch: null }, log: ctx.log, timeUp: ctx.timeUp });
       return r.note ?? `${r.did} merge events`;
     },
@@ -512,6 +513,19 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   },
 
   merge: greenCar,
+
+  // k approved PRs of four repos whose CI ended since their last read.
+  "ci-read": async (k) => {
+    const w = await waiting(k);
+    return {
+      w, params: {},
+      run: async (ctx) => `${(await ciReadStep(ctx.db, new Date().toISOString(), { querier: github(() => "MERGEABLE") }, { log: ctx.log, timeUp: ctx.timeUp })).did} pull requests read`,
+      did: async () => {
+        assert.equal(await count(w, "SELECT count(*) AS n FROM pr_checks WHERE mergeable = 'MERGEABLE'"), k, "every PR is read");
+        assert.equal(await count(w, "SELECT count(*) AS n FROM item_event_inbox"), 0, "every reading was applied");
+      },
+    };
+  },
 
   effects: async (k) => {
     const w = await setup(k);
