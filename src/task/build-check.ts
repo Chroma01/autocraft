@@ -67,10 +67,14 @@ const notRun = (layer: InfraLayer, reason: string, source: SourceRefusal | null 
 /**
  * A task that ran no step because the pod refused the change or cannot apply it to its base (patchRefusedOf): the same patch on
  * the same base fails the same way on every try, so the gate ends with GateCannot rule `patch-unbuildable` for a person, naming
- * the task, the base and the pod's reason. A merge's base is the default-branch head the run fetched (defaultHead).
+ * the task, the base and the pod's reason. A merge's base is the default-branch head the run fetched (defaultHead); a merge train
+ * car's conflict merges the car's base, which is not the default branch's head, so it records none and the question holds until
+ * the PR's head moves.
  */
-const patchUnbuildable = (input: GateInput, what: string, reason: string): GateCannot =>
-  new GateCannot({ rule: "patch-unbuildable", detail: `${what}: the pod refused the change at ${podBaseOf(input).slice(0, 8)}; ${reason}`.slice(0, 1000), ...(input.parents?.[0] && { defaultHead: input.parents[0] }) });
+const patchUnbuildable = (input: GateInput, what: string, reason: string): GateCannot => {
+  const car = input.task.trigger.batchResolve === true && input.task.trigger.base !== undefined;
+  return new GateCannot({ rule: "patch-unbuildable", detail: `${what}: the pod refused the change at ${podBaseOf(input).slice(0, 8)}; ${reason}`.slice(0, 1000), ...(!car && input.parents?.[0] && { defaultHead: input.parents[0] }) });
+};
 
 /** The error a lint task that ran no step ends the gate with: a refused patch is GateCannot `patch-unbuildable`, else the lint layer's failure. */
 export const lintNotRun = (input: GateInput, id: number, r: Extract<LintRead, { kind: "infra-failed" }>): Error =>

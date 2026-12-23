@@ -363,6 +363,22 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, facts), false, "the default branch already moved past the base the lint ran on");
   });
 
+  test("a patch-unbuildable question holds until the head moves; a merge's default head and an issue's seed also end it, a car's does not", () => {
+    const q = (cause: Record<string, unknown>) => ({ id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, cause: { kind: "cannot", rule: "patch-unbuildable", detail: "d", taskId: 41, ...cause } }) as unknown as Question;
+    const at = (defaultHead: string, head = pr().github.head) => pr({ row: approved(), github: { ...pr().github, defaultHead, head } });
+    const head = pr().github.head;
+    // A merge records the default head it merged: a new one ends the question.
+    assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m1")), true);
+    assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m2")), false);
+    // A car's conflict (or a fix) records none: only a new head ends it, whatever the default branch did.
+    assert.equal(causeHolds(q({ head }), at("m2")), true);
+    assert.equal(causeHolds(q({ head }), at("m2", "f".repeat(40))), false);
+    // An issue's implementation: held while the default branch's head is the one it was seeded at, released when it moves.
+    const issueAt = (defaultHead: string) => issue({ github: { ...issue().github, defaultHead } });
+    assert.equal(causeHolds(q({ head: "m1" }), issueAt("m1")), true);
+    assert.equal(causeHolds(q({ head: "m1" }), issueAt("m2")), false);
+  });
+
   test("a fork's branch that cannot take the default branch leaves its own red CI to a car, whose failure gets the CI fix", () => {
     const covered = { ...pr().review, finalCovered: true };
     const fork = { ...pr().github, fork: true };
