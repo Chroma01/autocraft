@@ -13,7 +13,7 @@ import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { adoptSeedFetches } from "../src/build/workspace-fetch.ts";
 import { IDLE_RELEASE_MS, startWorkspaceHost, WorkspaceHost } from "../src/build/workspace-host.ts";
-import { relayWorkspaceCall, type ToolSession } from "../src/build/workspace-relay.ts";
+import { CALL_CHANNEL, relayWorkspaceCall, type ToolSession } from "../src/build/workspace-relay.ts";
 import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { saveSettings } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
@@ -21,6 +21,7 @@ import { takePaths } from "../src/db/path-meter.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { withLocalNotify } from "./helpers/local-notify.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { grantWrite } from "./helpers/writers.ts";
@@ -140,6 +141,144 @@ describe("workspace tool host", async () => {
       assert.deepEqual([count(a), count(b)], [2, 2], "the four workspaces spread over both hosts");
     } finally {
       ac.abort();
+    }
+  });
+
+  test("a session goes on at another host as soon as its holder gives the workspace up", { timeout: 30_000 }, async () => {
+    const s = await session();
+    const bus = withLocalNotify(db);
+    const ran: { row: number; tool: string; by: string }[] = [];
+    const first = new WorkspaceHost(bus, { holder: `${hostname()}:${process.pid}-ga`, sessionOf: () => recording(ran, "first"), accepting: () => true });
+    const add = async () => { await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() })); };
+    const served = async (n: number) => { for (let i = 0; i < 300 && ran.length < n; i++) await new Promise((r) => setTimeout(r, 10)); };
+    await add();
+    await first.wake(s.ws);
+    await served(1);
+    const ac = new AbortController();
+    const was = allocation.pollMs;
+    allocation.pollMs = 5_000;
+    try {
+      startWorkspaceHost(bus, ac.signal, { holder: `${hostname()}:${process.pid}-gb`, sessionOf: () => recording(ran, "second"), accepting: () => true });
+      // Its first pass finds the workspace held; the next call's wake is then left to the holder, which stops before it serves it.
+      await new Promise((r) => setTimeout(r, 200));
+      await add();
+      await bus.notify(CALL_CHANNEL, String(s.ws));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(ran.map((r) => r.by), ["first"], "a workspace held elsewhere is left alone");
+      await first.close();
+      await served(2);
+      assert.deepEqual(ran.map((r) => r.by), ["first", "second"]);
+    } finally {
+      allocation.pollMs = was;
+      ac.abort();
+      await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+    }
+  });
+
+  test("a release that comes while a pass reads the leases is not forgotten", { timeout: 30_000 }, async () => {
+    const s = await session();
+    const ran: { row: number; tool: string; by: string }[] = [];
+    const add = async () => { await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() })); };
+    const a = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-ra`, sessionOf: () => recording(ran, "a"), accepting: () => true });
+    await add();
+    await a.wake(s.ws);
+    for (let i = 0; i < 300 && !ran.length; i++) await new Promise((r) => setTimeout(r, 10));
+    // The other host's first read has its answer, which it gets only once the holder is gone.
+    let read: () => void = () => {}, answer: () => void = () => {};
+    const isRead = new Promise<void>((r) => { read = r; }), answered = new Promise<void>((r) => { answer = r; });
+    let first = true;
+    const slow = new Proxy(db, { get: (t, k) => {
+      const v = Reflect.get(t, k) as unknown;
+      if (typeof v !== "function") return v;
+      if (k !== "get" || !first) return (v as (...x: unknown[]) => unknown).bind(t);
+      return async (...x: unknown[]) => {
+        first = false;
+        const r = await (v as (...y: unknown[]) => Promise<unknown>).apply(t, x);
+        read();
+        await answered;
+        return r;
+      };
+    } });
+    const b = new WorkspaceHost(slow, { holder: `${hostname()}:${process.pid}-rb`, sessionOf: () => recording(ran, "b"), accepting: () => true });
+    const pass = b.tick();
+    await isRead;
+    for (let i = 0; i < 300 && !await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).where("state", "=", "done")); i++) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 20));
+    await a.close();
+    assert.equal((await lease(s.ws)).served_by, null);
+    await b.freed(s.ws);
+    answer();
+    await pass;
+    await add();
+    await b.wake(s.ws);
+    for (let i = 0; i < 300 && ran.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(ran.map((r) => r.by), ["a", "b"], "the next call's wake takes the workspace");
+    await b.close();
+    await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+  });
+
+  test("a held workspace is kept while a later model call waits in the queue, and its idle time starts over with each call", { timeout: 30_000 }, async () => {
+    for (const named of [true, false]) {
+      const s = await session();
+      const host = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-k${named}`, sessionOf: () => recording([], "k"), accepting: () => true });
+      await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() }));
+      await host.wake(s.ws);
+      await new Promise((r) => setTimeout(r, 100));
+      const at = Date.now();
+      await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+      await host.tick(at);
+      // The next call names its workspace, or only the workspace names it.
+      const next = await queueWorkspaceCall(db, request(s.ws));
+      if (!named) await db.run(db.k.updateTable("remote_calls").set({ workspace_id: null }).where("id", "=", next));
+      await db.run(db.k.updateTable("workspaces").set({ remote_call_id: named ? null : next }).where("id", "=", s.ws));
+      await host.tick(at + IDLE_RELEASE_MS + 1);
+      assert.deepEqual(host.held, [s.ws], "kept for the queued call");
+      await db.run(db.k.updateTable("remote_calls").set({ state: "done" }).where("id", "=", next));
+      await host.tick(at + IDLE_RELEASE_MS + 2);
+      // A call whose turn starts, uses a tool and ends between two passes, just before the idle time is over.
+      const brief = await queueWorkspaceCall(db, request(s.ws)), runId = 100_000 + brief;
+      await db.run(db.k.updateTable("remote_calls").set({ state: "leased", run_id: runId }).where("id", "=", brief));
+      await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() }));
+      await host.wake(s.ws);
+      await new Promise((r) => setTimeout(r, 100));
+      await db.run(db.k.updateTable("remote_calls").set({ state: "done" }).where("id", "=", brief));
+      await host.tick(at + 2 * IDLE_RELEASE_MS);
+      await host.tick(at + 2 * IDLE_RELEASE_MS + 3);
+      assert.deepEqual(host.held, [s.ws], "the idle time began again when that call ended");
+      await host.tick(at + 3 * IDLE_RELEASE_MS + 1);
+      assert.deepEqual(host.held, []);
+    }
+  });
+
+  test("another machine's lease that runs out over a running shell is taken over at once, by a pass or by a call's wake", { timeout: 30_000 }, async () => {
+    const gone = "elsewhere:7";
+    const left = async (untilMs: number): Promise<{ ws: number; runId: number | null; secret: string; shell: number }> => {
+      const s = await session();
+      const now = new Date().toISOString();
+      const shell = Number((await db.get(db.k.insertInto("workspace_calls")
+        .values({ workspace_id: s.ws, n: 1, run_id: s.runId, tool: "shell", args: "{}", state: "running", created_at: now, started_at: now, held_by: gone }).returning("id")))!.id);
+      await db.run(db.k.updateTable("workspaces").set({ served_by: gone, served_until: new Date(untilMs).toISOString() }).where("id", "=", s.ws));
+      return { ...s, shell };
+    };
+    const ran: { row: number; tool: string; by: string }[] = [];
+    const has = async (row: number) => { for (let i = 0; i < 300 && !ran.some((r) => r.row === row); i++) await new Promise((r) => setTimeout(r, 10)); return ran.some((r) => r.row === row); };
+    const woken = await left(Date.now() - 1000);
+    const host = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-xa`, sessionOf: () => recording(ran, "xa"), accepting: () => true });
+    await host.wake(woken.ws);
+    assert.ok(await has(woken.shell), "the wake's take re-attaches the shell");
+    const was = allocation.pollMs;
+    allocation.pollMs = 10_000;
+    const ac = new AbortController();
+    try {
+      const passed = await left(Date.now() + 1000);
+      startWorkspaceHost(withLocalNotify(db), ac.signal, { holder: `${hostname()}:${process.pid}-xb`, sessionOf: () => recording(ran, "xb"), accepting: () => true });
+      assert.ok(await has(passed.shell), "the pass at the lease's end re-attaches the shell");
+      await submitCall(db, passed.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+    } finally {
+      allocation.pollMs = was;
+      ac.abort();
+      await host.close();
+      await submitCall(db, woken.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
     }
   });
 
