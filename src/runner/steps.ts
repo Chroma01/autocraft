@@ -303,7 +303,7 @@ export const STEPS: StepDef[] = [
     stage: runStage("prioritize"),
     requires: "operator",
     models: ["jev", "haiku"],
-    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 30000, default: 1000, help: "items sent to Jev in this job" }],
+    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 30000, default: 500, help: "items sent to Jev in this job" }],
     run: async (ctx) => {
       const { runPrioritize } = await import("../priority/index.ts");
       const r = await runPrioritize(ctx.db, { limit: Number(ctx.params.limit), onSent: ctx.handled, cancelled: ctx.cancelled, log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
@@ -320,7 +320,7 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     exclusive: "dupes",
     models: ["jev", "haiku"],
-    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 2000, help: "pairs to check in this job" }],
+    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 500, help: "pairs to check in this job" }],
     run: async (ctx) => {
       const { runDupes } = await import("../dupes/index.ts");
       const r = await runDupes(ctx.db, { limit: Number(ctx.params.limit), onHandled: ctx.handled, progress: ctx.progress, cancelled: ctx.cancelled, timeUp: ctx.timeUp, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
