@@ -1776,23 +1776,26 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const taken = new Set(before);
   const free = () => nextFree(row, taken);
   const added: Part[] = [];
-  const addedKeys = new Set<string>();
+  const addedKeys = new Map<string, number>();
   result.findings.forEach((f, i) => {
     const k = keyOf(f);
     const at = known.get(k);
+    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part: it is that part
+    // even when another part has its title, file and line, which then takes nothing from it.
+    if (f.blocking && verifying.some((n) => n === f.part) && (at === undefined || row.parts[at]!.n !== f.part)) { partOf.set(i, f.part!); return; }
     if (at !== undefined) {
       partOf.set(i, row.parts[at]!.n);
       if (f.blocking) promote.set(at, f);
       return;
     }
-    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part.
-    if (f.blocking && verifying.some((n) => n === f.part)) { partOf.set(i, f.part!); return; }
-    if (addedKeys.has(k)) return;
-    addedKeys.add(k);
+    // A finding twice in one review is one part: the second names the number the first took.
+    const twin = addedKeys.get(k);
+    if (twin !== undefined) { partOf.set(i, twin); return; }
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
     const said = f.n ?? nextFree(row, before) + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
+    addedKeys.set(k, n);
     partOf.set(i, n);
     // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
     const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...(f.stop && { stop: f.stop }), taskId: task.id, state: "listed" };
@@ -1947,14 +1950,13 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
 
 /**
  * Resolves the review threads of the parts a fix-check found made (`made`): the only reading that judges a fixed part, as the other
- * reviews are told not to report a listed part again, so their silence confirms nothing. A part whose file the check did not read
- * is not confirmed.
+ * reviews are told not to report a listed part again, so their silence confirms nothing. A part does not record which files its fix
+ * changed, so when the check names any changed file it did not read (`uncovered`), no fix is confirmed whole and every thread stays open.
  */
 function threadsFixed(it: Intent, task: Task, result: TaskResult, made: ReadonlySet<number>): void {
   const head = result.steeredTo ?? task.headAtStart;
-  if (it.row.kind !== "pr" || head === null) return;
-  const unread = result.uncovered ?? [];
-  const parts = it.row.parts.flatMap((p) => (made.has(p.n) && p.state === "fixed" && p.fixedAt !== undefined && p.file !== undefined && !unread.includes(p.file) ? [{ n: p.n, fixedAt: p.fixedAt }] : []));
+  if (it.row.kind !== "pr" || head === null || result.uncovered?.length) return;
+  const parts = it.row.parts.flatMap((p) => (made.has(p.n) && p.state === "fixed" && p.fixedAt !== undefined && p.file !== undefined ? [{ n: p.n, fixedAt: p.fixedAt }] : []));
   if (parts.length) it.effects.push({ item: it.row.item, as: null, key: `resolve-threads:${itemId(it.row.item)}:${task.id}`, kind: "resolve-threads", head, parts });
 }
 

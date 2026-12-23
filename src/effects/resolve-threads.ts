@@ -22,12 +22,17 @@ function reviewIdOf(row: EffectRow): number | null {
   return id === undefined ? null : Number(id);
 }
 
+/** Whether an effect is a review post with an inline comment about one of `parts`. */
+export function aboutParts(row: EffectRow, parts: ReadonlySet<number>): boolean {
+  return row.effect.kind === "comment" && !!row.effect.review?.comments.some((c) => c.part !== undefined && parts.has(c.part));
+}
+
 /** The reviews among an item's sent effects that have an inline comment about one of `parts`: their GitHub ids and their comments in the order sent. */
 export function postedReviews(sent: readonly EffectRow[], parts: ReadonlySet<number>): { id: number; comments: { path: string; line: number; part?: number }[] }[] {
   return sent.flatMap((row) => {
     const comments = row.effect.kind === "comment" ? row.effect.review?.comments : undefined;
     const id = reviewIdOf(row);
-    return id !== null && comments?.some((c) => c.part !== undefined && parts.has(c.part)) ? [{ id, comments }] : [];
+    return id !== null && comments && aboutParts(row, parts) ? [{ id, comments }] : [];
   });
 }
 

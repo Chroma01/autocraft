@@ -49,18 +49,23 @@ test("a posted finding names its part, and a fix-check resolves the threads of t
   assert.deepEqual(comment?.kind === "comment" && comment.review?.comments.map((c) => c.part), [5, 1]);
   assert.equal(resolves(posted.effects).length, 0, "a review other than the fix-check confirms no fix");
 
-  // Part 2 is not made, part 3 a follow-up, part 4 dropped, and the check did not read part 5's file.
-  const row = rowWith([part(1), part(2), part(3, { state: "listed" }), part(4, { state: "dropped" }), part(5, { file: "src/unread.rs" })]);
+  // Part 2 is not made, part 3 a follow-up, part 4 dropped; the check read every changed file.
+  const row = rowWith([part(1), part(2), part(3, { state: "listed" }), part(4, { state: "dropped" }), part(5)]);
   const check = review("fix-check", { trigger: { fixTask: 39, parts: [1, 2, 3, 4, 5] } });
-  const out = ended(row, check, { end: "outcome", outcome: "replied", result: { summary: "s", uncovered: ["src/unread.rs"], findings: [{ title: "Still wrong", detail: "", blocking: true, part: 2 }] } });
-  assert.deepEqual(resolves(out.effects).map((e) => [e.head, e.parts]), [[FIXED, [{ n: 1, fixedAt: FIXED }]]]);
+  const out = ended(row, check, { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Still wrong", detail: "", blocking: true, part: 2 }] } });
+  assert.deepEqual(resolves(out.effects).map((e) => [e.head, e.parts]), [[FIXED, [{ n: 1, fixedAt: FIXED }, { n: 5, fixedAt: FIXED }]]]);
+
+  // The finding is on src/a.ts, the fix also changed src/b.ts and the check did not read it: no thread is resolved, though a.ts was read.
+  const split = rowWith([part(1, { file: "src/a.ts" })]);
+  const unread = ended(split, review("fix-check", { trigger: { fixTask: 39, parts: [1] } }), { end: "outcome", outcome: "replied", result: { summary: "s", uncovered: ["src/b.ts"] } });
+  assert.equal(resolves(unread.effects).length, 0, "a changed file the check did not read keeps every thread open");
 });
 
 type Reply = { login: string; bot?: true };
 /** GitHub's side: threads by id, with the review and line they were posted on, and what resolves them. */
 function github() {
   const threads = new Map<string, { review: number; comment: number; line: number; author: string; replies: Reply[]; resolved: boolean }>();
-  const gh = { threads, resolved: [] as string[], head: FIXED, fail: false, q: null as unknown as Querier };
+  const gh = { threads, resolved: [] as string[], head: FIXED, fail: false, lose: false, q: null as unknown as Querier };
   const author = (r: Reply) => ({ login: r.login, __typename: r.bot ? "Bot" : "User" });
   gh.q = validating({
     async query(text: string, vars: Record<string, unknown>) {
@@ -69,6 +74,8 @@ function github() {
         if (gh.fail) throw new Error("Resource not accessible by integration");
         threads.get(id)!.resolved = true;
         gh.resolved.push(id);
+        // The request is made and its answer is lost.
+        if (gh.lose) throw new Error("socket hang up");
         return { resolveReviewThread: { thread: { id, isResolved: true } } };
       }
       if (text.includes("node(id")) {
@@ -130,6 +137,20 @@ test("only AutoCraft's own threads with no reply by a person are resolved, and a
   }
 });
 
+test("a reply by a person whose login is the app's bare slug keeps the thread open, and the app's own bot reply does not", async () => {
+  const w = await world([1, 2]);
+  try {
+    // GitHub gives a bot's login without `[bot]`, which a User may have as their name: only the type tells them apart.
+    w.gh.threads.get("T1")!.replies.push({ login: "autocraft-app" });
+    w.gh.threads.get("T2")!.replies.push({ login: "autocraft-app", bot: true });
+    const out = await w.send("first");
+    assert.deepEqual(w.gh.resolved, ["T2"]);
+    assert.deepEqual(out.left?.map((l) => l.part), [1]);
+  } finally {
+    await w.t.close();
+  }
+});
+
 test("a head that moved resolves nothing", async () => {
   const w = await world([1]);
   try {
@@ -158,6 +179,116 @@ test("a resolve GitHub refuses waits for its retry and leaves the item and its o
     const states = new Map((await db.prepare("SELECT id, state FROM effects WHERE id IN (?, ?)").all(id!, next!) as { id: number; state: string }[]).map((r) => [Number(r.id), r.state]));
     assert.deepEqual([states.get(id!), states.get(next!)], ["pending", "done"]);
     assert.deepEqual(await loadItemRow(db, item), before);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a finding a review states twice names one part for both of its comments", () => {
+  const dup = { title: "Off by one", detail: "", blocking: true, file: "src/row.rs", line: 3 };
+  const prReview = { head: FIXED, body: "The review.", comments: [{ path: "src/row.rs", line: 3, body: "a", finding: 0 }, { path: "src/row.rs", line: 3, body: "b", finding: 1 }] };
+  const posted = ended(rowWith([]), review("pre-merge"), { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ ...dup, n: 1 }, { ...dup, n: 2 }], reply: "The review.", prReview } });
+  const comment = posted.effects.find((e) => e.kind === "comment");
+  assert.deepEqual(comment?.kind === "comment" && comment.review?.comments.map((c) => c.part), [1, 1]);
+});
+
+test("a thread found resolved by another account stays open for the fix when a later thread's failure sends the effect again", async () => {
+  const w = await world([1, 2]);
+  try {
+    const { gh } = w;
+    gh.threads.get("T1")!.resolved = true;
+    gh.fail = true;
+    await assert.rejects(w.send("first"), /Resource not accessible/);
+    // A person reopens T1 before the retry: it is not resolved for this fix, and T2 is.
+    gh.threads.get("T1")!.resolved = false;
+    gh.fail = false;
+    await w.send("first");
+    assert.deepEqual(gh.resolved, ["T2"]);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a review post still waiting for its retry holds the resolution until it settles", async () => {
+  const w = await world([1]);
+  try {
+    await insertEffects(w.db, [{ item, as: null, key: "task-reply:demo#7:31", kind: "comment", body: "r", review: { head: REVIEWED, body: "r", comments: [{ path: "src/table.rs", line: 10, body: "f", part: 1 }] } }], AT);
+    await assert.rejects(w.send("early"), /has not settled/);
+    assert.deepEqual(w.gh.resolved, []);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a resolve whose answer was lost is not sent again for the fix, so a thread a person reopened stays open", async () => {
+  const w = await world([1]);
+  try {
+    const { gh } = w;
+    gh.lose = true;
+    await assert.rejects(w.send("lost"), /socket hang up/);
+    gh.lose = false;
+    gh.threads.get("T1")!.resolved = false;
+    await w.send("lost");
+    assert.deepEqual(gh.resolved, ["T1"]);
+    assert.equal(gh.threads.get("T1")!.resolved, false);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a resolve GitHub refused for the app's rights is sent again once it may", async () => {
+  const w = await world([1]);
+  try {
+    const { gh } = w;
+    gh.fail = true;
+    await assert.rejects(w.send("denied"), /not accessible/);
+    gh.fail = false;
+    await w.send("denied");
+    assert.deepEqual(gh.resolved, ["T1"]);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a later effect for the same fix leaves a thread a person reopened, though the earlier effect's result is not on record", async () => {
+  const w = await world([1]);
+  try {
+    await w.send("first");
+    w.gh.threads.get("T1")!.resolved = false;
+    await w.send("second");
+    assert.deepEqual(w.gh.resolved, ["T1"]);
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a review post still waiting holds back only the parts it is about", async () => {
+  const w = await world([1, 2]);
+  try {
+    await insertEffects(w.db, [{ item, as: null, key: "task-reply:demo#7:31", kind: "comment", body: "r", review: { head: REVIEWED, body: "r", comments: [{ path: "src/table.rs", line: 20, body: "f", part: 2 }] } }], AT);
+    await assert.rejects(w.send("partly"), /part 2 has not settled yet/);
+    assert.deepEqual(w.gh.resolved, ["T1"], "part 1's thread is resolved at once");
+  } finally {
+    await w.t.close();
+  }
+});
+
+test("a part a same-head review plans again while its threads are read keeps its thread open", async () => {
+  const w = await world([1, 2]);
+  try {
+    // The live read of part 1's thread is when the review lands: the commit is the same, but the part is planned again.
+    const read = w.gh.q;
+    w.gh.q = { query: async (text: string, vars: Record<string, unknown>) => {
+      const out = await read.query(text, vars);
+      if (text.includes("node(id") && vars.id === "T1") {
+        const row = (await loadItemRow(w.db, item))!;
+        await writeItemRow(w.db, { ...row, parts: row.parts.map((p) => (p.n === 1 ? { ...p, state: "planned" as const, fixedAt: undefined } : p)) }, row.version);
+      }
+      return out;
+    } } as unknown as Querier;
+    const out = await w.send("first");
+    assert.deepEqual(w.gh.resolved, ["T2"]);
+    assert.deepEqual(out.left?.map((l) => l.part), [1]);
   } finally {
     await w.t.close();
   }

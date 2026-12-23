@@ -289,9 +289,9 @@ A replacement the cleaning would change (a mention or a NUL in its code) is left
 **Resolved threads.** Once a fix-check finds a finding made, AutoCraft marks the review thread of that finding's inline comment resolved (effect `resolve-threads`), so the open threads on the PR show what is left. The fix-up's push alone resolves nothing, and neither does another review: reviews are told not to report a part the item already lists, so their silence says nothing about it. A fix-up that gets no fix-check (one made before the merge approval) leaves its threads open.
 
 - The thread is found by the stored id of the review AutoCraft posted, the line the comment was posted on and, for two comments on one line, their order; never by text. Its first comment must be by one of AutoCraft's own logins, so other reviewers' threads are never touched.
-- A thread stays open while its part is not fixed, is only listed as a follow-up or was dropped, when the check did not read its file, and when a person replied in it. A bot's reply does not count.
+- A thread stays open while its part is not fixed, is only listed as a follow-up or was dropped, when the check reports any changed file it did not read (a fix does not record which files belong to which part, so then no thread is resolved), and when a person replied in it. A bot's reply does not count.
 - The write reads the thread and the PR live first. A thread already resolved or deleted, and a PR that was closed unmerged or is at another head than the check read, are no failures and are not tried again. An outdated thread is resolved like any other.
-- A thread a person reopened is not resolved again for the same fix.
+- A thread a person reopened is not resolved again for the same fix. A resolve whose request went out and whose answer was lost is not sent again either: the thread is left as it is, open or resolved. A resolve GitHub refused for the app's rights is sent again.
 - A write GitHub refuses is retried and then listed like any other effect; no review, fix-up or merge waits for it. The GitHub App needs write access to Contents beside Pull requests for it, which its manifest asks for.
 
 #### Review instructions
