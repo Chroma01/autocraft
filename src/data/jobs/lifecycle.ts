@@ -290,7 +290,7 @@ async function recordEnd(db: Db, id: number, set: Record<string, unknown>, items
   const none = (eb: kx.AnyEb) => eb.lit(null);
   const update = (k: any) => k.updateTable("jobs as j").from(leftoversQuery(db, id).as("l")).set({
     ...set, state: or((eb) => eb.val("done"), "state"), ended_at: or((eb) => eb.val(t), "ended_at"), pid: or(none, "pid"), held_by: or(none, "held_by"), held_until: or(none, "held_until"), progress: or(none, "progress"),
-  }).where("j.id", "=", id).returning("j.state");
+  }).where("j.id", "=", id).returning("state");
   if (db.dialect !== "postgres") {
     return await db.write(async () => {
       await addJobItems(db, items);
@@ -321,11 +321,13 @@ export function openJobPulse(db: Db, row: PulseRow, lease: PulseJob["lease"] = n
   // The claimed row's flags, when it carries them, are as fresh as a pulse read now.
   const flags: JobFlags | null = row.cancel_requested_at !== undefined && row.error !== undefined ? { cancel_requested_at: row.cancel_requested_at, error: row.error, started_at: row.started_at ?? null } : null;
   const job: PulseJob = { id: row.id, lease, pending: {}, rows: [], flags, flagsAt: performance.now(), lost: false, alone: false };
+  /** Out of the pulse: a look answers from its last one. */
+  let left = false;
   const fresh = async (): Promise<JobFlags> => {
     // A job that was stopped and has ended unwinds here, as at any database access.
     refuseEnded();
     if (!job.flags) await pulser.pulse();
-    else if (!job.lost && performance.now() - job.flagsAt >= pulseTimes.staleMs) await pulser.next();
+    else if (!job.lost && !left && performance.now() - job.flagsAt >= pulseTimes.staleMs) await pulser.next();
     return job.flags ?? { cancel_requested_at: null, error: null, started_at: null };
   };
   // The job's item rows (src/runner/job-items.ts) go with the next pulse; a full batch is written at once.
@@ -335,6 +337,7 @@ export function openJobPulse(db: Db, row: PulseRow, lease: PulseJob["lease"] = n
   });
   pulser.add(job);
   const leave = async (): Promise<void> => {
+    left = true;
     unsink();
     await pulser.remove(job);
   };
@@ -348,12 +351,12 @@ export function openJobPulse(db: Db, row: PulseRow, lease: PulseJob["lease"] = n
       await drainJobItems(db, row.id);
       // A pulse under way that fails puts its patch back.
       await leave();
-      const patch = job.pending, left = job.rows;
+      const patch = job.pending, rows = job.rows;
       job.pending = {};
       job.rows = [];
       // The row is another run's: nothing of this one is written into it.
       if (job.lost) return {};
-      return left.length ? { ...patch, jobItems: left } : patch;
+      return rows.length ? { ...patch, jobItems: rows } : patch;
     },
     drop: () => void leave(),
   };

@@ -15,7 +15,8 @@ import { refreshWriteSettings } from "./budget.ts";
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./job-shell-steps.ts", import.meta.url));
 const { saveSettings, settingsReading } = await import("../../src/data/control/index.ts");
 const { readingMark } = await import("../../src/data/control/held.ts");
-const { dispatchJobs, loadJobs } = await import("../../src/data/jobs/index.ts");
+const { dispatchJobs, loadJobItems, loadJobs, pulseTimes } = await import("../../src/data/jobs/index.ts");
+const { probe } = await import("./job-shell-steps.ts");
 const { JobWorker } = await import("../../src/jobworker/main.ts");
 const { routeConsoleToJobs } = await import("../../src/runner/job-scope.ts");
 routeConsoleToJobs();
@@ -63,8 +64,46 @@ test("a job that does nothing costs at most 3 round trips from its claim to its 
     const pass = await w.sent(() => w.worker.pass());
     const one = await life(1);
     console.log(`a pass with no job: ${pass.length} round trips; with one job that does nothing: ${one.length}\n  ${one.join("\n  ")}`);
+    // The pass reads the queue in the round trip of its settings, with a job in it or not.
+    assert.ok(pass.length <= 3, `a pass with no job costs ${pass.length} round trips:\n${pass.join("\n")}`);
     assert.ok(one.length - pass.length <= 3, `a job that does nothing costs ${one.length - pass.length} round trips:\n${one.join("\n")}`);
   } finally {
+    await w.close();
+  }
+});
+
+test("jobs that run for many pulses cost nothing but the pulse, one statement for one job as for a hundred", { skip: needsPg }, async () => {
+  const everyMs = pulseTimes.everyMs;
+  pulseTimes.everyMs = 50;
+  const w = await world(100);
+  try {
+    for (const n of [1, 100]) {
+      probe.hold = true;
+      const ids = await w.queue("long-probe", n);
+      assert.deepEqual(await w.worker.pass(), ids);
+      // Past the first pulse, which has the settings read again.
+      await sleep(500);
+      const PULSES = 10;
+      const rounds = probe.rounds;
+      const isPulse = (sql: string): boolean => /with "v" as/.test(sql);
+      const sent: string[] = [];
+      const stop = w.db.observe((e) => { if (e.kind === "query") sent.push(e.sql); });
+      for (const end = Date.now() + 30_000; sent.filter(isPulse).length < PULSES; await sleep(5)) assert.ok(Date.now() < end, `only ${sent.length} pulses in 30 s`);
+      stop();
+      assert.deepEqual(sent.filter((s) => !isPulse(s)).map((s) => s.slice(0, 200)), [], `${n} jobs send nothing beside the pulse`);
+      assert.ok(probe.rounds - rounds > PULSES * n, "the jobs looked at their flags and noted items all the while");
+      probe.hold = false;
+      await w.idle();
+      const items = await loadJobItems(w.db, ids);
+      for (const r of (await loadJobs(w.db, ids)).values()) {
+        assert.deepEqual([r.state, r.summary], ["done", "let go"], `${r.error}\n${w.lines.join("\n")}`);
+        assert.equal(items.get(r.id)?.length, Number(r.items), "every item is stored once");
+        assert.equal(Number(r.db_round_trips), 0, `job ${r.id} counted round trips of its own: ${r.db_sites}`);
+      }
+    }
+  } finally {
+    probe.hold = false;
+    pulseTimes.everyMs = everyMs;
     await w.close();
   }
 });

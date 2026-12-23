@@ -1,6 +1,6 @@
 // Runs one claimed job: in a worker process of the runner's pool beside other jobs (src/runner/pool.ts), or in a process of
 // its own (`autocraft-server runner exec <id>`). Writes progress, the summary or the error, and the job's model usage; the
-// runner sets the final state from the exit code.
+// runner sets the final state from the exit code, but for a success the last write itself records (runJobScoped `ends`).
 import type { JobUsage } from "../../web/src/api/types.ts";
 import { NoTakerError, RepoDisabledError, setCallContext, StoppedError } from "../agents/call.ts";
 import { trackedNames } from "../repos.ts";

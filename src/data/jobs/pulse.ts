@@ -86,7 +86,7 @@ async function send(db: Db, entries: readonly Entry[]): Promise<{ answers: Answe
     // In-process: the statements cost no round trip, and one transaction keeps a job's counts and items together.
     return await db.write(async () => {
       const done: { id: unknown; hold_epoch: unknown }[] = entries.some(writes)
-        ? await q.all(k.updateTable("jobs as j").from(values).whereRef("j.id", "=", "v.id").where(mine).set(set).returning(["j.id", "j.hold_epoch"])) : [];
+        ? await q.all(k.updateTable("jobs as j").from(values).whereRef("j.id", "=", "v.id").where(mine).set(set).returning(["id", "hold_epoch"])) : [];
       const epochs = new Map(done.map((r) => [Number(r.id), Number(r.hold_epoch)]));
       const wrote = (e: Entry): boolean => writes(e) && epochs.has(e.id) && (!e.lease || epochs.get(e.id) === e.lease.epoch);
       await addJobItems(db, entries.filter(wrote).flatMap((e) => e.rows));
