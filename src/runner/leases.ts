@@ -64,11 +64,18 @@ export async function release(db: Db, key: string, jobId: number): Promise<void>
  * no holder to record, so the item is free. Call it once per item at the outermost site. Takes of one key do not nest: the same job may take a key it holds, but the inner release frees the outer lease too.
  */
 export async function leaseItem(db: Db, key: string, log: (line: string) => void): Promise<(() => Promise<void>) | null> {
+  return await leaseItems(db, [key], log);
+}
+
+/** leaseItem of several items, all or none: one take, and one release of them all. When another running job holds one, what was taken is released. */
+export async function leaseItems(db: Db, keys: readonly string[], log: (line: string) => void): Promise<(() => Promise<void>) | null> {
   const job = currentJob();
   if (!job) return async () => {};
-  if (!await take(db, key, job.id, job.step)) {
-    skipItem(key, log, "another job is working it");
-    return null;
-  }
-  return async () => await release(db, key, job.id);
+  const taken = await takeLeases(db, [...keys], { id: job.id, step: job.step });
+  const free = async (): Promise<void> => { await releaseLeases(db, { keys: [...taken], jobId: job.id }); };
+  const held = keys.find((k) => !taken.has(k));
+  if (held === undefined) return free;
+  if (taken.size) await free();
+  skipItem(held, log, "another job is working it");
+  return null;
 }

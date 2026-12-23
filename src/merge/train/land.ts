@@ -21,7 +21,7 @@ import { clearApproverFailures, loadPrMirror, markApproverFailure } from "../../
 import { automatic, itemId, runsAs, type ItemRow } from "../../item/contract.ts";
 import { freshWrite } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { leaseItem } from "../../runner/leases.ts";
+import { leaseItems } from "../../runner/leases.ts";
 import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
 import { APPROVER_READ_FAILURES, liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { isRateLimited } from "../../github/unsent.ts";
@@ -333,11 +333,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
   const leases: (() => Promise<void>)[] = [];
   const release = async () => { for (const f of leases.splice(0)) await f(); };
-  for (const m of members) {
-    const l = await leaseItem(ctx.db, `pr:${repo}#${m.number}`, ctx.log);
-    if (!l) { await release(); ctx.log(`  ${repo}: a PR in the landing is being worked; not landed this pass`); return train; }
-    leases.push(l);
-  }
+  const leased = await leaseItems(ctx.db, members.map((m) => `pr:${repo}#${m.number}`), ctx.log);
+  if (!leased) { ctx.log(`  ${repo}: a PR in the landing is being worked; not landed this pass`); return train; }
+  leases.push(leased);
   try {
     if (!(await holdMergeRoom(ctx.db, members.length, ctx.now))) { ctx.log(`  ${repo}: the daily merge limit has no room for ${members.length} PRs; waits`); return train; }
     leases.push(async () => freeMergeRoom(members.length));
@@ -597,16 +595,20 @@ async function fixHoldsOf(ctx: PassCtx): Promise<(row: ItemRow) => Promise<{ fix
  * The members GitHub shows at another head after the push (a push to the PR between guardLand and the fast-forward): their commits
  * up to the landed head are on the default branch, the newer ones are not. A PR GitHub shows merged, or still at the landed head (it
  * marks it merged shortly), landed; so does one whose read failed, which the sweep and the mirror revive if GitHub keeps it open.
+ * One read of all of them; a member at another head is read again with its checks, which stores its new head.
  * The reads go through the client for reads after a push (`afterLanding`), which the pass's reserve does not hold back: only
  * GitHub's own limit fails them.
  */
 async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Map<number, string>> {
   const live = liveOf(ctx.db, ctx.deps.afterLanding ?? ctx.deps.querier);
   const out = new Map<number, string>();
+  let heads: Awaited<ReturnType<NonNullable<typeof live.heads>>>;
+  try { heads = await live.heads!(ctx.repo, members.map((m) => m.number)); } catch { return out; }
   for (const m of members) {
-    let r: Awaited<ReturnType<typeof live>>;
-    try { r = await live(ctx.repo, m.number); } catch { continue; }
-    if (r && r.state !== "MERGED" && r.head !== m.head) out.set(m.number, r.head);
+    const r = heads.get(m.number);
+    if (!r || r.state === "MERGED" || r.head === m.head) continue;
+    out.set(m.number, r.head);
+    await live(ctx.repo, m.number).catch(() => null);
   }
   return out;
 }
