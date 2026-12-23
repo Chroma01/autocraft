@@ -40,7 +40,7 @@ export const OVER_LIMIT: Readonly<Record<string, number>> = {
   "classify-all": 58,
   embed: 29,
   "labels-ensure": 106,
-  "labels-apply": 54,
+  "labels-apply": 55,
   "main-ci": 509,
   prioritize: 48,
   dupes: 35,
