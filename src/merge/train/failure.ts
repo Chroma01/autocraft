@@ -56,7 +56,7 @@ import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_RE
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
-import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
+import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
@@ -487,7 +487,7 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   const alone = car.members.length === 1;
   // A car of one built on the default branch whose failing set there is not read: its trace could name a failure the branch has too,
   // so it goes the way of an untraced car of one (a rerun first, with the red-main check: verdictOf).
-  const mainUnknown = alone && !train.cars.some((c) => c.id === car.below) && !await mainFailingKnown(ctx.db, ctx.repo, car.base, ctx.now.getTime());
+  const mainUnknown = alone && !train.cars.some((c) => c.id === car.below) && !await carAtBase(ctx, car) && !await mainFailingKnown(ctx.db, ctx.repo, car.base, ctx.now.getTime());
   const own = mainUnknown ? [] : await traced(car);
   if (own.length) {
     const more: Culprit[] = [];

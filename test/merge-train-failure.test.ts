@@ -4,14 +4,16 @@
 // The car CI is faked; the cars, ejections and events are real rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadCars, loadEjections, loadEndedCarPrs, loadTrain, openBurst, recordEjections, replaceCars, retireCarPrs, updateCars } from "../src/data/merge/train.ts";
+import { loadCars, loadEjections, loadEndedCarPrs, loadTrain, openBurst, recordCars, recordEjections, replaceCars, retireCarPrs, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addCarFix, carFixesAt } from "../src/data/landing/index.ts";
 import type { Db } from "../src/db/index.ts";
+import { queryDb } from "../src/db/query-db.ts";
 import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
+import { carBaseline } from "../src/merge/train/redmain.ts";
 import { applyVerdict, decideFailure, endRows, handleFailures, rebuildWithTriageFix, splitParts, startLayers, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import { prSlots, rebuildFrom, rebuildUnder, reusePrs } from "../src/merge/train/outside.ts";
 import { repinFailed } from "../src/merge/train/pass.ts";
@@ -816,6 +818,25 @@ test("once the car below ended green, a known flake of the red car only reruns i
     assert.deepEqual(out.train.cars.map((c) => c.id), [t.below.id, t.red.id, t.above.id], "no car is moved or rebuilt");
     assert.deepEqual(t.w.cancelled, [], "the car above keeps its CI");
     assert.ok(!t.w.events.some((e) => e.kind === "left-car"), "no PR leaves its car");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a red car built on a car that landed is read against that car, also once rebuilt, and the default branch's own reading comes first", async () => {
+  const db = await migrated();
+  try {
+    const t = await belowRunningWorld(db);
+    await updateCars(db, REPO, [{ id: t.below.id, at: AT, set: { state: "merged" } }]);
+    const checked = (conclusion: string) => recordCars(db, REPO, [{ car: t.below.id, runs: [], checks: [{ name: "test", role: "other", status: "completed", conclusion, startedAt: AT, completedAt: AT, url: null }] }]);
+    const baseline = async () => (await carBaseline(t.w.ctx, await loadTrain(db, REPO), { ...t.red, below: null })).failing;
+    t.w.failing.set(t.below.tip, [FLAKY]);
+    await checked("success");
+    assert.deepEqual(await baseline(), [], "the landed car's checks passed");
+    await checked("failure");
+    assert.deepEqual(await baseline(), [FLAKY], "it landed with a failure the default branch had");
+    await queryDb(db).run(queryDb(db).k.insertInto("main_ci").values({ repo: REPO, head_sha: t.below.tip, branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: AT, headline: null, first_seen_at: AT, state_changed_at: AT, updated_at: AT }));
+    assert.deepEqual(await baseline(), [], "the branch's own reading of the commit comes first");
   } finally {
     await db.close();
   }
