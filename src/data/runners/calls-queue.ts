@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
 import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ref, type Eb } from "../../db/kx.ts";
 import { approvedLaneJob, openRunCall, resumingJobs } from "../jobs/fragments.ts";
-import { loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
+import { deferWakeJobs, loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
 import { deferFinishRuns } from "../inference/index.ts";
 import { finishCalls } from "./calls-unlease.ts";
@@ -385,7 +385,8 @@ export async function withdrawCalls(db: Db, rows: { id: number; reason: string }
       out.push(...got.map((r: any) => ({ id: Number(r.id), run_id: r.run_id as number | null })));
     }
     await finishCalls(db, out.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reasons.get(r.id)!, summary: "withdrawn" })));
-    await wakeCallJobs(db, out.map((r) => r.id));
+    if (db.defers()) await deferWakeJobs(db, out.map((r) => wakeKey.call(r.id)));
+    else await wakeCallJobs(db, out.map((r) => r.id));
     return out;
   });
   if (ended.length) dropQueueCache(db);

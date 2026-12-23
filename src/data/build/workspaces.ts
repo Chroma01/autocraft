@@ -1,10 +1,11 @@
 // Workspaces (`workspaces`) (package build-b).
 // reads: runners.remote_calls
+import type { SelectQueryBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { isRepoKey } from "../../owners.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { wakeJobs, wakeKey } from "../jobs/index.ts";
+import { deferWakeJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { repoStateOf, repoStateQuery, type StoredToolchain } from "./build-state.ts";
 import { envsColumns, envsOf } from "./envs.ts";
@@ -235,6 +236,33 @@ export async function endHeldWorkspaces(db: Db, rows: readonly { id: number; at:
   if (q.defers()) await q.defer(update); else await q.run(update);
 }
 
+/**
+ * Ends the live ones of workspaces `ids`, whatever live state each is in, and wakes the jobs parked on their ready waits in the same
+ * transaction. `freed`: one of them held a slot, or was parked and counted as about to resume, so the items waiting for a slot are
+ * due a check (src/build/core-events.ts workspaceFreed). On Postgres one statement, then the wake.
+ */
+export async function endWorkspaces(db: Db, ids: readonly number[], now: string): Promise<{ ended: Set<number>; freed: boolean }> {
+  if (!ids.length) return { ended: new Set(), freed: false };
+  const q = queryDb(db);
+  const set = { state: "ended", state_at: now, updated_at: now, ended_at: now };
+  const live = q.k.selectFrom("main.workspaces").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).where("state", "in", LIVE_STATES).orderBy("id");
+  const rows = await retryRows(db, () => atomically(db, 3, async () => {
+    let was: { id: number; state: string }[];
+    if (db.dialect === "postgres") {
+      was = await q.all((q.k as any).with("was", () => live.forUpdate()).updateTable("main.workspaces").from("was").set(set)
+        .whereRef("workspaces.id", "=", "was.id").returning(["was.id", "was.state"]));
+    } else {
+      was = await q.all(live);
+      if (was.length) await q.run(q.k.updateTable("main.workspaces").set(set).where(kx.inList(db, "id", was.map((w) => w.id), "bigint")));
+    }
+    const keys = was.map((w) => wakeKey.workspace(Number(w.id)));
+    if (db.defers()) await deferWakeJobs(db, keys);
+    else await wakeJobs(db, keys);
+    return was;
+  }));
+  return { ended: new Set(rows.map((r) => Number(r.id))), freed: rows.some((r) => r.state === "parked" || (POD_STATES as readonly string[]).includes(r.state)) };
+}
+
 /** The states a workspace starts in: a ready wait goes on while it is in one. */
 export const STARTING: readonly WorkspaceStateName[] = ["requested", "starting", "seeding"];
 
@@ -290,6 +318,20 @@ export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "
     l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? (c.queued_since === null ? since : Number(c.queued_since)) : null, leasedSince: s === "leased" ? (c.leased_at === null ? since : Number(c.leased_at)) : null });
   }
   return out;
+}
+
+/**
+ * The queued or leased calls bound to workspaces `ids` and to those of the id subquery `idsFrom`, as liveBoundCalls binds them: the
+ * call a workspace names as its session's is that workspace's, whatever workspace_id it carries. Each call once. 1 statement.
+ */
+export async function openCallsOfWorkspaces(db: Db, src: { ids: readonly number[]; idsFrom: SelectQueryBuilder<any, any, { id: number }> }): Promise<{ id: number; workspaceId: number }[]> {
+  const q = queryDb(db);
+  const named = q.k.selectFrom(kx.jsonEach(db, kx.json(src.ids), "e", "bigint")).select("e.value as id").union(src.idsFrom as any);
+  const w = q.k.with("w", () => q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "in", named as any));
+  const rows = await q.all(w.selectFrom("w").innerJoin("main.remote_calls as c", "c.workspace_id", "w.id").select((eb) => ["c.id", "w.id as ws", eb.lit(0).as("own")]).where("c.state", "in", LIVE_CALL)
+    .unionAll(q.k.selectFrom("w" as any).innerJoin("main.remote_calls as c", "c.id", "w.remote_call_id").select((eb: any) => ["c.id", "w.id as ws", eb.lit(1).as("own")]).where("c.state", "in", LIVE_CALL) as any)
+    .orderBy("own"));
+  return [...new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), workspaceId: Number(r.ws) }])).values()];
 }
 
 const LIVE_CALL = ["queued", "leased"] as const;

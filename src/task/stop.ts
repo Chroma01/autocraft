@@ -9,12 +9,12 @@ import type { Db } from "../db/index.ts";
 import { itemId, type Event, type ItemKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
 import type { ItemSession, Task, TaskRun } from "./contract.ts";
-import { endHeldSessions, heldSessions, heldWork, liveTasksMany, loadTask, runsOf, sessionsOf, type HeldWork, type StopScope } from "../data/task/index.ts";
-import { loadCalls, withdrawHeldCalls, withdrawWorkCalls } from "../data/runners/index.ts";
-import { cancelOpenTasks, endHeldWorkspaces, liveBoundCalls, LIVE_STATES, loadOpenTasks, loadWorkspaces, POD_STATES } from "../data/build/index.ts";
+import { endHeldSessions, endSessionRows, heldSessions, heldWork, loadTask, lockLiveSessions, runsOf, sessionsOf, sessionWorkspaceIds, type HeldWork, type StopScope } from "../data/task/index.ts";
+import { loadCalls, withdrawCalls, withdrawHeldCalls, withdrawWorkCalls } from "../data/runners/index.ts";
+import { cancelOpenTasks, endHeldWorkspaces, endWorkspaces, liveBoundCalls, LIVE_STATES, loadOpenTasks, loadWorkspaces, openCallsOfWorkspaces, POD_STATES } from "../data/build/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { deferWakeJobs, wakeJobs, wakeKey } from "../data/jobs/index.ts";
-import { capacityFreed } from "../build/core-events.ts";
+import { capacityFreed, workspaceFreed } from "../build/core-events.ts";
 import { LICENCES_STEP, LINT_STEP } from "./build-check.ts";
 import { PUSH_CHECK_ID } from "./push-check.ts";
 import { RESOLUTION_REVIEW_ID } from "./review/resolution.ts";
@@ -54,6 +54,43 @@ export async function cancelGateBuildTasks(db: Db, ...tasks: readonly GateTask[]
   return await cancelBuilds(db, await openGateBuilds(db, tasks));
 }
 
+/** Says which of the live sessions it is given end, by id, each with the reason its calls are withdrawn for; called on current rows, inside the write. */
+export type EndCheck = (live: readonly ItemSession[]) => ReadonlyMap<number, string>;
+
+/**
+ * Ends live sessions and their workspaces in the caller's write, withdrawing the calls bound to the workspaces first; in a pipelined
+ * write (WriteOptions.pipeline) the cost does not grow with the sessions. `read` may be stale: the sessions are locked and read
+ * again, and `check` gives those that end. It starts what it reads itself at once, so its reads go out behind the lock. A
+ * workspace request (src/task/workspace.ts make) that committed after the caller's read moved the session to a new workspace; that
+ * one ends too, with its bound calls, so no live workspace stays on an ended session. Returns how many ended.
+ */
+export async function endSessionsWork(db: Db, read: readonly ItemSession[], at: string, check: () => Promise<EndCheck>): Promise<number> {
+  if (!read.length) return 0;
+  const ids = read.map((s) => s.id);
+  const [live, ends, calls] = await Promise.all([
+    lockLiveSessions(db, ids),
+    check(),
+    openCallsOfWorkspaces(db, { ids: read.flatMap((s) => (s.workspaceId === null ? [] : [Number(s.workspaceId)])), idsFrom: sessionWorkspaceIds(db, ids) }),
+  ]);
+  const reasons = ends(live);
+  const reasonOf = new Map<number, string>();
+  for (const s of [...read, ...live]) {
+    const reason = reasons.get(s.id);
+    if (reason !== undefined && s.workspaceId !== null) reasonOf.set(Number(s.workspaceId), reason);
+  }
+  const bound = calls.flatMap((c) => { const reason = reasonOf.get(c.workspaceId); return reason === undefined ? [] : [{ id: c.id, reason }]; });
+  const withdraw = () => withdrawCalls(db, bound);
+  const endRows = () => endSessionRows(db, [...reasons.keys()], at);
+  const endWork = async () => { if ((await endWorkspaces(db, [...reasonOf.keys()], new Date(at).toISOString())).freed) await workspaceFreed(db); };
+  if (db.defers()) return (await Promise.all([withdraw(), endRows(), endWork()]))[1].size;
+  // Without a pipeline each waits for the one before: a statement still queued when another fails would reach the connection after
+  // the ROLLBACK and commit alone.
+  await withdraw();
+  const ended = await endRows();
+  await endWork();
+  return ended.size;
+}
+
 /**
  * What a task holds outside its row: its open runs, its live session, the workspaces they work in, and the live model calls (queued
  * or leased) of its open runs and those bound to the workspaces (the session's call and its read-only siblings). A run's last call
@@ -73,7 +110,7 @@ export async function liveWorkOf(db: Db, task: Task): Promise<{ runs: TaskRun[];
 /** Tasks the reducer just ended, at `at` (stopTasks). `known`: tasks the caller holds, used in place of a read. */
 export type TaskStop = { ids: readonly number[]; at: string; known?: ReadonlyMap<number, Task> };
 /** An item that stopped (endItemSessions). */
-export type ItemStop = { item: ItemKey; at: string; why: string; only?: (s: ItemSession, live: Task[]) => boolean };
+export type ItemStop = { item: ItemKey; at: string; why: string };
 /** A session to end (endSessionWork); `session` may be stale. */
 type SessionStop = { session: ItemSession; at: string; reason: string };
 
@@ -98,13 +135,12 @@ export async function stopWork(db: Db, w: { tasks?: readonly TaskStop[]; items?:
     const scope: StopScope = {
       tasks: cancelled, sessions: single.map((s) => ({ id: s.session.id, item: s.session.item, workspaceId: staleOf(s.session) })), ended: items.map((i) => i.item), promptIds: workPrompts(),
     };
-    const narrowed = items.filter((i) => i.only).map((i) => i.item);
     const mayEnd = items.length > 0 || single.length > 0 || cancelled.some((t) => !t.pushes && t.sessionId !== null);
-    const first = () => Promise.all([heldSessions(db, scope), liveTasksMany(db, narrowed)]);
+    const first = () => heldSessions(db, scope);
     const rest = () => Promise.all([heldWork(db, scope), openGateBuilds(db, gates), mayEnd ? loadTrackedRepos(db) : null]);
     // Pipelined, all of it goes in one message; else a call that finds no session to end stops at the first reads.
     const ahead = db.defers() ? Promise.all([first(), rest()]) : null;
-    const [held, live] = ahead ? (await ahead)[0] : await first();
+    const held = ahead ? (await ahead)[0] : await first();
 
     const byId = new Map(held.map((s) => [s.id, s]));
     const ending = new Map<number, { at: string; reason: string; workspaces: number[] }>();
@@ -120,7 +156,7 @@ export async function stopWork(db: Db, w: { tasks?: readonly TaskStop[]; items?:
     for (const s of single) if (end(s.session.id, s.at, s.reason, staleOf(s.session))) ended++;
     for (const i of items) {
       const id = itemId(i.item);
-      for (const s of held) if (itemId(s.item) === id && !s.busy && (!i.only || i.only(s, live.get(id) ?? [])) && end(s.id, i.at, `withdrawn: ${i.why}`)) ended++;
+      for (const s of held) if (itemId(s.item) === id && !s.busy && end(s.id, i.at, `withdrawn: ${i.why}`)) ended++;
     }
     if (!ending.size && !cancelled.length && !gates.length) return 0;
     const [work, builds, repos] = ahead ? (await ahead)[1] : await rest();
@@ -179,11 +215,10 @@ export async function stopTasks(db: Db, ids: readonly number[], at: string, know
 
 /**
  * The item stopped (held, put in the backlog, merged or closed): every live session of it that no live task runs in ends, with
- * its workspace and the call bound to it. A post-merge review queued in the same step has no session yet. `only` narrows the
- * sessions (the session sweep's rule), read with the item's live tasks inside the caller's transaction. Returns how many ended.
+ * its workspace and the calls bound to it. A post-merge review queued in the same step has no session yet. Returns how many ended.
  */
-export async function endItemSessions(db: Db, item: ItemKey, at: string, why = "the item stopped", o?: { only?: (s: ItemSession, live: Task[]) => boolean }): Promise<number> {
-  return await stopWork(db, { items: [{ item, at, why, ...(o?.only ? { only: o.only } : {}) }] });
+export async function endItemSessions(db: Db, item: ItemKey, at: string, why = "the item stopped"): Promise<number> {
+  return await stopWork(db, { items: [{ item, at, why }] });
 }
 
 /**

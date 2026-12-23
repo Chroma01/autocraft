@@ -13,7 +13,7 @@ import { getWorkspace } from "../src/build/workspaces.ts";
 import { loadTasks } from "../src/data/build/index.ts";
 import { openRun } from "../src/data/inference/index.ts";
 import { ensureItemRow } from "../src/data/item/index.ts";
-import { bindTaskSession, insertRun, insertSession, insertTask, liveSession, moveTask, sessionsOf, updateSession } from "../src/data/task/index.ts";
+import { bindTaskSession, endSessionRow, insertRun, insertSession, insertTask, liveSession, moveTask, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import { podsOf } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { awaitBuildTask, LINT_STEP } from "../src/task/build-check.ts";
@@ -139,6 +139,80 @@ test("the session sweep ends sessions nothing uses again and keeps those a runni
   await insertSession(db, { item: closed, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: now });
   assert.equal(await sweepSessions(db, now), 1, "a closed item's pushing session ends");
   assert.equal((await sessionsOf(db, item)).find((s) => s.id === making.id)!.state, "live");
+  await db.close();
+});
+
+/** `n` closed items (numbers from 8), each with a live session in a workspace a queued call is bound to. */
+async function closedSessions(n: number) {
+  const t = await setup();
+  const made = [];
+  for (let number = 8; number < 8 + n; number++) {
+    const of = { repo: "open-app", number };
+    await ensureItemRow(t.db, of, "pr", t.now);
+    await t.db.run(t.db.k.updateTable("item_state").set({ state: "closed" }).where("number", "=", number));
+    const ws = await t.workspace();
+    const session = await insertSession(t.db, { item: of, form: "push", workspaceId: String(ws), head: HEAD, lastCallId: null, startedAt: t.now });
+    made.push({ item: of, ws, session, call: await t.call(ws) });
+  }
+  const sessionState = async (s: { item: typeof item; session: { id: number } }) => (await sessionsOf(t.db, s.item)).find((x) => x.id === s.session.id)!.state;
+  return { ...t, made, sessionState };
+}
+
+test("the sweep's write checks each session again: one a task took meanwhile stays, one moved to a new workspace ends with it", async () => {
+  const { db, now, workspace, call, state, made, sessionState } = await closedSessions(3);
+  const [taken, moved, plain] = made;
+  let second = 0, bound = 0;
+  // Runs between the sweep's read and its write.
+  const write = db.write.bind(db);
+  db.write = async (fn, o) => {
+    db.write = write;
+    const task = await insertTask(db, { item: taken!.item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
+    await bindTaskSession(db, task.id, taken!.session.id);
+    second = await workspace();
+    assert.ok(await updateSession(db, moved!.session.id, { workspaceId: String(second) }));
+    bound = await call(second);
+    return await write(fn, o);
+  };
+
+  assert.equal(await sweepSessions(db, now), 2);
+  assert.equal(await sessionState(taken!), "live");
+  assert.equal((await getWorkspace(db, taken!.ws))!.state, "ready");
+  assert.equal(await state(taken!.call), "queued", "the call of the session that stays goes on");
+  for (const s of [moved!, plain!]) {
+    assert.equal(await sessionState(s), "ended");
+    assert.equal((await getWorkspace(db, s.ws))!.state, "ended");
+    assert.equal(await state(s.call), "failed");
+  }
+  assert.equal((await getWorkspace(db, second))!.state, "ended", "the new workspace ends too");
+  assert.equal(await state(bound), "failed", "with its call");
+  assert.equal((await db.get(db.k.selectFrom("remote_calls").select("error").where("id", "=", plain!.call)))!.error, "withdrawn: open-app#10 is closed");
+  await db.close();
+});
+
+test("an item whose sessions cannot end leaves the other items' ended", async () => {
+  const { db, now, state, made, sessionState } = await closedSessions(3);
+  const [good, bad, last] = made;
+  // Item 9 has an ended session already, and this index refuses it a second one.
+  assert.ok(await endSessionRow(db, (await insertSession(db, { item: bad!.item, form: "read-only", workspaceId: null, head: null, lastCallId: null, startedAt: now })).id, now));
+  await db.script("CREATE UNIQUE INDEX one_ended ON item_sessions(repo, number) WHERE state = 'ended' AND number = 9");
+
+  assert.equal(await sweepSessions(db, now), 2);
+  assert.deepEqual([await sessionState(good!), await sessionState(bad!), await sessionState(last!)], ["ended", "live", "ended"]);
+  assert.equal(await state(bad!.call), "queued", "what failed left nothing half done");
+  await db.close();
+});
+
+test("a session whose calls cannot be withdrawn keeps its workspace, in a write that is not pipelined too", async () => {
+  const { db, now, workspace, call, state, made, sessionState } = await closedSessions(1);
+  const s = made[0]!;
+  await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("id", "=", await call(await workspace())));
+  // One call of this prompt has failed already, and this index refuses a second.
+  await db.script("CREATE UNIQUE INDEX one_failed ON remote_calls(prompt_id) WHERE state = 'failed'");
+
+  await assert.rejects(db.write(async () => await endSessionWork(db, s.session, now, "withdrawn: the item stopped")));
+  // Time for a statement the write left behind to reach the database.
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual([await sessionState(s), (await getWorkspace(db, s.ws))!.state, await state(s.call)], ["live", "ready", "queued"]);
   await db.close();
 });
 
