@@ -9,6 +9,7 @@ import { after, test } from "node:test";
 import type { KubeApi } from "../src/build/kube-api.ts";
 import { CloneIncompleteError, cloneIncompleteText, isCloneIncompleteText, missingObjects, repairClone, SourceArchiveError, type RepairFetch } from "../src/build/clone-repair.ts";
 import { withArchive } from "../src/build/workspace-launch.ts";
+import { getWorkspace } from "../src/build/workspaces.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { exec, Git } from "../src/github/git.ts";
 import { loadOwners, resetOwners } from "../src/owners.ts";
@@ -174,10 +175,11 @@ test("a session's workspace for a commit the clone cannot complete is never made
 
     // The measure passes (as when the clone was damaged after it), and the seed of the made workspace fails on the clone.
     const other = await insertSession(s.db, { item: { repo: REPO, number: 8 }, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: NOW });
-    const failSeed = async (id: string) => {
-      await s.db.run(s.db.k.updateTable("workspaces").set({ state: "failed", error: `Seeding failed: ${cloneIncompleteText(REPO, SHA, [BLOB, TREE])}` }).where("id", "=", Number(id)));
+    const failSeed = async (id: number) => {
+      await s.db.run(s.db.k.updateTable("workspaces").set({ state: "failed", error: `Seeding failed: ${cloneIncompleteText(REPO, SHA, [BLOB, TREE])}` }).where("id", "=", id));
+      return { row: (await getWorkspace(s.db, id)) ?? null, seedFetch: null };
     };
-    const lost = await workspaceFor(s.db, other, seed, { ...env, sourceBytes: async () => 0 }, { requested: failSeed }).then(() => null, (e: unknown) => e);
+    const lost = await workspaceFor(s.db, other, seed, { ...env, sourceBytes: async () => 0 }, { look: failSeed }).then(() => null, (e: unknown) => e);
     assert.ok(lost instanceof CloneIncompleteError, String(lost));
     assert.equal((await s.workspaces()).length, 1, "no other workspace was made");
   } finally {

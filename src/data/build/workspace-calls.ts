@@ -138,6 +138,59 @@ export async function startWorkspaceCall(db: Db, workspaceId: number, row: Start
   });
 }
 
+/**
+ * Adds running harness calls to workspace `workspaceId`, in order, and stamps the workspace's last call at `touch`: one write, on
+ * Postgres one round trip. Returns their ids, or null when the workspace does not exist.
+ */
+export async function startWorkspaceCalls(db: Db, workspaceId: number, rows: readonly StartedCall[], touch: string): Promise<number[] | null> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const full = rows.map((r) => ({ tool: r.tool, args: storedCallText(r.args), created_at: r.created_at, started_at: r.started_at, deadline_at: r.deadline_at }));
+  const touched = (k: any) => k.updateTable("main.workspaces").set({ last_call_at: touch, updated_at: touch }).where("id", "=", workspaceId).returning("id");
+  if (db.dialect === "postgres") {
+    const k = q.k as any;
+    const lock = domainLocks([streamDomain("workspace_calls", workspaceId)])[0]!;
+    const v = kx.valuesTable(db, full.map((r, i) => ({ i, ...r })), { i: "bigint", tool: "text", args: "text", created_at: "text", started_at: "text", deadline_at: "text" }, "v");
+    const insert = k.with("w", touched).insertInto("main.workspace_calls").columns(["workspace_id", "tool", "args", "state", "created_at", "started_at", "deadline_at"])
+      .expression((eb: any) => eb.selectFrom("w").innerJoin(v, (j: any) => j.onTrue())
+        .select(["w.id as workspace_id", "v.tool", "v.args", kx.literal("running").as("state"), "v.created_at", "v.started_at", "v.deadline_at"]).orderBy("v.i")).returning("id");
+    const [, out] = await retryRows(db, () => q.batch([k.selectNoFrom(kx.advisoryXactLock(lock).as("locked")), insert], { rows: true }));
+    // The ids follow the order the rows were inserted in.
+    const ids = out!.rows.map((r) => Number((r as { id: unknown }).id)).sort((a, b) => a - b);
+    return ids.length ? ids : null;
+  }
+  return await atomically(db, 2, async () => {
+    if (!await q.get(touched(q.k))) return null;
+    return await addWorkspaceCalls(db, full.map((r) => ({ workspace_id: workspaceId, n: null, ...r, state: "running", result: null, finished_at: null, run_id: null })));
+  });
+}
+
+/** How a harness call of startWorkspaceCalls ended; `started_at`: when its exec began. */
+export type EndedCall = { id: number; state: "done" | "failed"; result: string; started_at: string; finished_at: string };
+
+/** Ends harness calls of workspace `workspaceId` and stamps its last call at `touch`: one write, on Postgres one round trip. */
+export async function endWorkspaceCalls(db: Db, workspaceId: number, rows: readonly EndedCall[], touch: string): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  const v = kx.valuesTable(db, rows.map((r) => stored(r)), { id: "bigint", state: "text", result: "text", started_at: "text", finished_at: "text" }, "v");
+  const ended = (q.k as any).updateTable("main.workspace_calls").from(v)
+    .set((eb: any) => Object.fromEntries(["state", "result", "started_at", "finished_at"].map((c) => [c, eb.ref(`v.${c}`)])))
+    .whereRef("workspace_calls.id", "=", "v.id");
+  await retryRows(db, () => q.batch([ended, q.k.updateTable("main.workspaces").set({ last_call_at: touch, updated_at: touch }).where("id", "=", workspaceId)], { rows: true }));
+}
+
+/** The query of workspace `workspaceId`'s latest seed fetch row (a `seed` call whose arguments name the fetch's directory), running or ended. */
+export const seedFetchQuery = (db: Db, workspaceId: number) => queryDb(db).k.selectFrom("main.workspace_calls").select(["id", "state", "args", "result"])
+  .where("workspace_id", "=", workspaceId).where("tool", "=", "seed").where((eb) => eb(kx.jsonText(db, kx.jsonReadable(db, "args"), "$.fetch"), "is not", null)).orderBy("id", "desc").limit(1);
+
+/** A row of seedFetchQuery. */
+export type SeedFetchCall = Pick<WorkspaceCallRow, "id" | "state" | "args" | "result">;
+
+/** Workspace `workspaceId`'s latest seed fetch row, or null. 1 statement. */
+export async function loadSeedFetch(db: Db, workspaceId: number): Promise<SeedFetchCall | null> {
+  return (await queryDb(db).get(seedFetchQuery(db, workspaceId))) ?? null;
+}
+
 /** Ends harness call `id` with `set` and, with `touch`, stamps its workspace's last call: one write, on Postgres one round trip. */
 export async function endWorkspaceCall(db: Db, id: number, set: Pick<WorkspaceCallRow, "state" | "result" | "finished_at">, touch: { workspaceId: number; at: string } | null): Promise<void> {
   const q = queryDb(db);

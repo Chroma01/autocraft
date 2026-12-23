@@ -53,6 +53,9 @@ const larger = (a: StepMemory, b: StepMemory): StepMemory => ({ requestBytes: Ma
 export const autoWarmTarget = (bytes: number | null, reflink: boolean): WarmTarget =>
   (!bytes ? "none" : reflink || warmTmpfsBytes(bytes) > AUTO_TMPFS_MAX_BYTES ? "pvc" : "tmpfs");
 
+/** Whether a repo whose stored target is `set` (none: automatic) and whose published version has `bytes` has a warm target, as loadSizings decides it. */
+export const hasWarmTarget = (set: string | null | undefined, bytes: number | null): boolean => (isTarget(set) ? set : autoWarmTarget(bytes, true)) !== "none";
+
 type History = { mem: RepoSizing["history"] } & Pick<RepoSizing, "cpu" | "cpuSeconds">;
 const historyCache = new WeakMap<Db, Map<string, { at: number; v: History }>>();
 const forget = (db: Db, repos: string[]): void => { for (const r of repos) historyCache.get(db)?.delete(r); };

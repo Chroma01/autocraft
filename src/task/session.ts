@@ -67,9 +67,9 @@ import { ghNameOf, ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
-import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WokenRows, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
-import { RunRows } from "./run-rows.ts";
+import { RunRows, type WorkspaceLook } from "./run-rows.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** How a run that ended because its workspace stopped answering begins its error. */
@@ -813,11 +813,11 @@ function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref:
  * at, whatever the default branch did since: its unused tree is not reseeded, and the launcher's seed fetch is the run's. Null
  * otherwise: the seed is read again (seedOf), and a lost workspace is made at the fresh head.
  */
-async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession): Promise<(Seed & { ref: string }) | null> {
+async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession, kept: WokenRows): Promise<(Seed & { ref: string }) | null> {
   if (run.callId !== null || run.requestedWorkspaceId == null) return null;
   const s = kind.seed(task);
   if (s.at !== "default-head" || s.ref != null) return null;
-  const base = await requestedBase(db, session, run.requestedWorkspaceId);
+  const base = await requestedBase(db, session, run.requestedWorkspaceId, kept);
   if (!base) return null;
   return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
@@ -860,6 +860,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   const stopIfEnded = async (): Promise<void> => {
     const s = await stateOf(db, task.id);
     if (s !== "running") throw new TaskStoppedError(task.id, s);
+  };
+  // The ready wait's look: the stop check and the workspace in one statement.
+  const lookAt = async (id: number): Promise<WorkspaceLook> => {
+    const seen = await rows.lookAtWorkspace(id);
+    const s = deps.taskState ? await deps.taskState(db, task.id) : seen.taskState;
+    if (s !== "running") throw new TaskStoppedError(task.id, s);
+    return seen;
   };
   const d: InputDeps = { ...inputDeps, ...deps.inputs };
   const form: SessionForm = task.pushes ? "push" : "read-only";
@@ -1066,7 +1073,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     }
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
     // One statement reads what the run goes on with from where its job left it, and the item's and repo's rows its inputs read.
-    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
+    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, requestedId: run.requestedWorkspaceId ?? null, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
     const cut = await cutOff(db, task, run, deps, w, rows);
     if (cut?.ungated) {
       session = cut.session;
@@ -1107,8 +1114,6 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
       return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own, (p) => p);
     }
-    // Going on from a stop can wait for the workspace too (readyRow): the wake's environments, repo and item are read again after it.
-    rows.dropSlow();
     const cont = await continuation(db, task, run, kind, w, rows);
     if (cont) {
       session = cont.session;
@@ -1137,17 +1142,21 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A takeover works in the words of people with write access only: an earlier task's conversation may hold anyone's comments.
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1 || task.trigger.preset === "takeover", workspace: w });
     await bindTaskSession(db, task.id, session.id);
-    const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
+    // What the wake read of the session's workspace and of what one is made from; nothing once the run waited since (dropSlow).
+    const basis = rows.basis(), woken = basis && session.workspaceId !== null ? rows.lastWorkspace(Number(session.workspaceId)) : undefined;
+    const kept: WokenRows = { at: performance.now(), ...(basis && { basis }), ...(woken && { workspace: woken }) };
+    const seed = await pinnedSeed(db, task, run, kind, session, kept) ?? await seedOf(db, task, kind, d);
     // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.
     rows.dropSlow();
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
-      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
+      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), run: run.id, kept, look: lookAt,
       stopKey: wakeKey.task(task.id),
     });
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, rows, ...(ws.upstreams && { upstreams: ws.upstreams }) });
-    await w.placeInputs(db, ws, input, files);
+    const placedIn = rows.lastWorkspace(Number(ws.id))?.row, envs = rows.envs();
+    await w.placeInputs(db, ws, input, files, placedIn && envs ? { row: placedIn, envs } : undefined);
     await deps.inputsPlaced?.(db);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
@@ -1383,6 +1392,8 @@ async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, 
   const found = await (async () => {
     if (task.sessionId === null || !w.workspaceAsIs || stop.workspaceId === null) return null;
     const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live" && (s.gated || !gatedTask(task)));
+    // Going on from a stop can wait for the workspace too (readyRow): the wake's environments, repo and item are read again after it.
+    if (session) rows.dropSlow();
     const ws = session ? await w.workspaceAsIs(db, session, stop.workspaceId) : null;
     const seed = ws ? resumedSeed(task, kind, ws.head) : null;
     return session && ws && seed ? { session, ws, seed } : null;
