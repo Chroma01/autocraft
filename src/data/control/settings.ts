@@ -469,7 +469,7 @@ const mapOf = (s: Store): Map<string, string | null> => {
 };
 
 /** Keeps the snapshot on `db` current after a write; null deletes. */
-function noteWritten(db: Db, rows: Iterable<readonly [string, string | null]>): void {
+export function noteWritten(db: Db, rows: Iterable<readonly [string, string | null]>): void {
   const s = pass.getStore();
   if (s?.db !== db) return;
   for (const map of new Set([s.map, mapOf(s)])) for (const [key, value] of rows) {
