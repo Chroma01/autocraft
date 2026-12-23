@@ -8,7 +8,7 @@ import type { StatRow } from "../../src/data/jobs/types.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { forgetTold } from "../../src/merge/train/pass.ts";
 import { mergeStep } from "../../src/runner/core-steps.ts";
-import { queuedSetup, trainMerge } from "../helpers/queue-world.ts";
+import { queuedSetup, rebuildMerge, rebuildSetup, trainMerge } from "../helpers/queue-world.ts";
 import { T1 } from "../world-db.ts";
 import { asJob, expectBudget } from "./budget.ts";
 
@@ -52,4 +52,22 @@ test("one repo's merge pass costs a fixed amount per queued PR it tells its plac
     // Round trips are counted on Postgres only.
     assert.ok(p.round_trips <= Math.min(PASS_TRIPS, MERGE_PASS_TRIPS), `one repo's pass: ${p.round_trips} round trips, budget ${PASS_TRIPS}`);
   }
+});
+
+test("a pass that rebuilds a car after one of its PRs left costs nothing more for each PR in it", async () => {
+  await expectBudget("merge pass, car rebuild", async (k) => {
+    forgetTold();
+    const w = await rebuildSetup(k);
+    const merge = rebuildMerge();
+    return {
+      db: w.db, file: w.file,
+      run: async (on) => {
+        resetPathsForTests();
+        await asJob(on, () => mergeStep(on, AT, { querier: null, merge, send: noWrites }));
+        console.log(Object.fromEntries(merge.told), takePaths().map((r) => `${r.scope} ${r.statements} st ${r.round_trips} rt`));
+        
+
+      },
+    };
+  }, { perUnit: 0 });
 });

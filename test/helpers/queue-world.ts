@@ -4,9 +4,14 @@ import { createEnv } from "../../src/build/envs.ts";
 import { AUTO_RULE } from "../../src/item/contract.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { runQueue, type ApplyMergeEvent, type MergeAdapter } from "../../src/merge/adapter.ts";
+import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
+import type { RebuildOptions } from "../../src/merge/train/outside.ts";
 import type { CarCi, TrainDeps } from "../../src/merge/train/types.ts";
 import type { Querier } from "../../src/mirror.ts";
 import { T0, tmpdir, world, type World } from "../world-db.ts";
+
+/** The default branch head of these worlds. */
+const MAIN = "m".repeat(40);
 
 /** Tracked repo "app" with its merge check on and PRs 1..n approved for merge and queued, the item core on. */
 export async function setup(n: number): Promise<World> {
@@ -57,7 +62,7 @@ export function trainDeps(): TrainDeps {
   };
   return {
     exec: async () => ({ code: 1, stdout: "", stderr: "not in this test" }), querier: {} as Querier, now: () => new Date(T0), root: tmpdir("effects-job-git"),
-    mainHead: async () => "m".repeat(40), ci,
+    mainHead: async () => MAIN, ci,
   };
 }
 
@@ -70,4 +75,47 @@ export function trainMerge(): MergeAdapter & { told: Map<number, number> } {
     await apply(e);
   };
   return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
+}
+
+/** The clock of the rebuild world's pass: a while after its PRs were approved and its car started. */
+const REBUILT_AT = new Date(Date.parse(T0) + 30 * 60_000);
+
+/**
+ * queuedSetup of PRs 1..k + 1, all in one car whose CI runs, of which the last has left the merge queue: the next pass rebuilds the car
+ * with the other k.
+ */
+export async function rebuildSetup(k: number): Promise<World> {
+  const w = await queuedSetup(k + 1);
+  const at = new Date(T0).toISOString();
+  const members = Array.from({ length: k + 1 }, (_, i) => ({ number: i + 1, head: `${i + 1}`.padEnd(40, "a"), resolved: false }));
+  const [car] = await openBurst(w.db, [{ repo: "app", base: MAIN, tip: "c".repeat(40), below: null, root: MAIN, members, state: "open" }], at, "test");
+  await updateCars(w.db, "app", [{ id: car!.id, at, set: { pr: { number: 9000, url: "https://example.test/pr/9000" }, fork: "org/app", prAt: at } }]);
+  await saveMainMark(w.db, "app", { sha: MAIN, by: "train", at });
+  for (const m of members) await w.db.prepare("UPDATE item_state SET wait_ref = ?, wait_detail = ? WHERE repo = 'app' AND number = ?").run(`batch:${car!.id}`, JSON.stringify({ head: m.head, running: 0, total: 1, batch: car!.id }), m.number);
+  await w.db.prepare("UPDATE item_state SET state = 'idle', goal = NULL, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = ?").run(k + 1);
+  return w;
+}
+
+/**
+ * The real merge pass over a rebuildSetup world as mergeStep's merge dep: the car's CI runs, a rebuilt car merges every PR cleanly and
+ * its CI starts. `told` counts the events it applies by kind.
+ */
+export function rebuildMerge(): MergeAdapter & { told: Map<string, number> } {
+  const base = trainDeps();
+  const ci: CarCi = {
+    ...base.ci!,
+    start: async () => ({ ok: true, pr: { number: 9001, url: "https://example.test/pr/9001" }, fork: "org/app", at: REBUILT_AT.toISOString() }),
+    read: async () => ({ state: "pending", runs: [], first: null, at: REBUILT_AT.toISOString(), ended: false }),
+  };
+  const train: TrainDeps = { ...base, ci, now: () => REBUILT_AT, exec: async () => ({ code: 0, stdout: "", stderr: "" }) };
+  const rebuild: RebuildOptions = {
+    who: { name: "bot", email: "bot@example.test" },
+    build: async (_git, i) => ({ tip: "d".repeat(40), merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [] }),
+  };
+  const told = new Map<string, number>();
+  const counted = (apply: ApplyMergeEvent): ApplyMergeEvent => async (e) => {
+    told.set(e.kind, (told.get(e.kind) ?? 0) + 1);
+    await apply(e);
+  };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, failure: { rebuild }, log: (l) => { if (process.env.LOG) console.log(l); }, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.held ? { held: true } : {}) }) };
 }

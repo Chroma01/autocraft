@@ -148,10 +148,19 @@ export async function retireCarFixes(db: Db, ids: readonly number[], at: string)
   await db.write(() => q.run(q.k.updateTable("main.car_fixes").set({ retired_at: at }).where(kx.inList(db, "id", [...ids], "bigint")).where("retired_at", "is", null)));
 }
 
-/** Drops the PR's car fixes once it merged or closed. 1 statement. */
+/** Drops the PR's car fixes once it merged or closed. 1 statement, deferred in a pipelined write. */
 export async function pruneCarFixes(db: Db, item: Key): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.deleteFrom("main.car_fixes").where("repo", "=", item.repo).where("number", "=", item.number)));
+  const drop = q.k.deleteFrom("main.car_fixes").where("repo", "=", item.repo).where("number", "=", item.number);
+  if (q.defers()) return await q.defer(drop);
+  await db.write(() => q.run(drop));
+}
+
+/** The PR's car fixes, newest first. 1 statement. */
+export async function carFixesOfItem(db: Db, item: Key): Promise<CarFix[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id", "desc"), { label: "landing.car-fixes-item" });
+  return rows.map(carFixOf);
 }
 
 /**
