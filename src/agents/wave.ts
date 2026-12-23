@@ -134,6 +134,8 @@ export async function askWave(db: Db, groups: readonly AnyGroup[], o: { cancelle
         const u = reply && group.usage?.(n);
         const size = (x: unknown): number => (x === undefined ? 0 : group.step.size ? group.step.size(x) : Array.isArray(x) ? x.length : 1);
         const endedAt = new Date(end.endedAt ?? Date.now()).toISOString();
+        // A reply that a resumed job adopts can have come before this run asked.
+        if (endedAt < ask.start) ask.start = endedAt;
         entries.push({
           ask, callId, run: run && "runId" in end && end.runId !== null ? { ...run, id: end.runId, endedAt } : null,
           usage: u ? { runId: u.run, agent: u.agent, stage: u.stage, model: u.model ?? model, items: size(group.inputs[n]) - size(ask.todo), u: ask.usage, start: ask.start, end: endedAt } : null,
