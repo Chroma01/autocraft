@@ -68,3 +68,15 @@ both("an account that signs in under a new login keeps its limits", async ({ db 
   assert.equal((await access.addLoginByWrite(db, { login: "mia-2", githubId: 7, repos: ["app"] })).result, "added");
   assert.deepEqual([...await access.loadLoweredOf(db, "mia-2")], [["app", "read"]]);
 });
+
+both("a lowered person whose row lapsed with no write access is still lowered when the account signs in under another login", async ({ db }) => {
+  await access.addLoginByWrite(db, { login: "mia", githubId: 7, repos: ["app"] });
+  await access.setRepoLimit(db, "op", { login: "mia", repo: "app", level: "none" });
+  assert.ok(await access.removeLogin(db, access.GITHUB_WRITE, "mia", { lapsed: "no-write" }));
+  assert.equal((await access.addLoginByWrite(db, { login: "mia-2", githubId: 7, repos: ["app"] })).result, "added");
+  assert.deepEqual([...await access.loadLoweredOf(db, "mia-2")], [["app", "none"]]);
+  // The old row is gone: restoring the person on the new login lifts the limit for good.
+  assert.deepEqual((await access.listRepoLimits(db)).map((l) => l.login), ["mia-2"]);
+  assert.equal(await access.clearRepoLimit(db, "op", "mia-2", "app"), true);
+  assert.deepEqual(await access.listRepoLimits(db), []);
+});

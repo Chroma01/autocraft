@@ -885,6 +885,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["access", "source_checked_at", "TEXT"],
   // The blocked row's GitHub account, so a renamed account stays blocked (src/dash/server/write-access.ts); NULL when it never signed in.
   ["access_blocks", "github_id", "INTEGER"],
+  // The GitHub account of the login a limit was lowered on, set when the login's access row is removed (src/data/access/roles.ts removeLogin), so
+  // the limit follows the account to a new login (addLoginByWrite); NULL while the login has its access row, or when it never had a GitHub id.
+  ["repo_level_limits", "github_id", "INTEGER"],
   // GitHub's repo identity (src/owners.ts keyById, keyOf): its databaseId, and its current name when that is not the key `name`.
   ["repos", "github_id", "INTEGER"],
   ["repos", "gh_name", "TEXT"],

@@ -1,6 +1,7 @@
 // The levels operators lowered people to, one per person and repo (repo_level_limits). A row caps what the level source says
 // (src/permissions/model.ts); it never raises a level and never applies to an operator, so a row left from before a login became one
-// counts again only when the login stops being one. The rows outlive the login's access row: signing in again does not lift a limit.
+// counts again only when the login stops being one. The rows outlive the login's access row: signing in again does not lift a limit, and
+// a row follows the GitHub account to its new login when it signs in under another one (roles.ts removeLogin, addLoginByWrite).
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
@@ -84,4 +85,20 @@ export async function copyRepoLimits(db: Db, from: Login, to: Login): Promise<vo
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.repo_level_limits").select(["repo", "level", "set_by", "set_at"]).where((eb) => kx.ciEq(db, "login", eb.val(from))));
   if (rows.length) await q.run(q.k.insertInto("main.repo_level_limits").values(rows.map((r) => ({ ...r, login: to }))).onConflict((oc) => oc.doNothing()));
+}
+
+/**
+ * Moves to `to` the limits of the GitHub account `githubId` that sit under another login (removeLogin marked them with the account when
+ * that login's row went): each is inserted for `to` unless `to` has a limit on the repo already, and the old row is deleted either way,
+ * so a limit an operator lifts later does not come back from it. Joins the caller's transaction.
+ */
+export async function moveRepoLimits(db: Db, githubId: number, to: Login): Promise<void> {
+  const q = queryDb(db);
+  const old = (eb: kx.AnyEb) => eb("github_id", "=", githubId);
+  const rows = await q.all(q.k.selectFrom("main.repo_level_limits").select(["login", "repo", "level", "set_by", "set_at"]).where(old).where((eb) => eb.not(kx.ciEq(db, "login", eb.val(to)))));
+  if (!rows.length) return;
+  // Two earlier logins that lowered the person on one repo: the stricter limit is inserted first, and the other finds the repo taken.
+  rows.sort((a, b) => Number(a.level !== "none") - Number(b.level !== "none"));
+  await q.run(q.k.insertInto("main.repo_level_limits").values(rows.map((r) => ({ ...r, login: to }))).onConflict((oc) => oc.doNothing()));
+  await q.run(q.k.deleteFrom("main.repo_level_limits").where(old).where((eb) => eb.not(kx.ciEq(db, "login", eb.val(to)))));
 }

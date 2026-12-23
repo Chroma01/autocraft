@@ -2964,6 +2964,7 @@ export interface RepoLevelLimits {
   level: string;
   set_by: string;
   set_at: string;
+  github_id: number | null;
 }
 
 export interface RepoPermissions {
@@ -4501,7 +4502,7 @@ export const COLUMNS = {
   remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"],
   remote_steers: ["call_id", "seq", "lease_secret_hash", "text", "sent_by", "created_at", "delivered_at"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
-  repo_level_limits: ["login", "repo", "level", "set_by", "set_at"],
+  repo_level_limits: ["login", "repo", "level", "set_by", "set_at", "github_id"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],
   repo_trusted_users: ["repo", "github_id", "login", "added_by", "added_at"],

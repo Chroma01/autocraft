@@ -6,7 +6,7 @@ import { freshConfig } from "../control/settings.ts";
 import type { Config } from "../control/types.ts";
 import { addAudit } from "../control/audit.ts";
 import type { AccessRow, Login, RemovedSummary, Role } from "./types.ts";
-import { copyRepoLimits, limitCounts } from "./limits.ts";
+import { copyRepoLimits, limitCounts, moveRepoLimits } from "./limits.ts";
 import type { LoweredLevel } from "../../permissions/model.ts";
 import { holdsCredentialsExpr } from "./fragments.ts";
 
@@ -85,6 +85,7 @@ export type LapseReason = "no-write" | "renamed";
  * the login is on the list already; "renamed" when an operator's row is bound to the same GitHub account under another login, so a
  * renamed account does not get past what an operator set for it. Every `github` row of the account under an earlier login is removed
  * in the same transaction, its repo limits copied to the new one (`moved`, whose workspaces the caller closes), also when the insert then finds the login added meanwhile.
+ * The limits an earlier login of the account kept after its row was removed (limits.ts moveRepoLimits) move to the new login as well.
  */
 export async function addLoginByWrite(db: Db, row: { login: Login; githubId: number; repos: readonly string[] }): Promise<{ result: "added" | "blocked" | "exists" | "renamed"; moved: Login[] }> {
   const q = queryDb(db);
@@ -100,6 +101,8 @@ export async function addLoginByWrite(db: Db, row: { login: Login; githubId: num
       await copyRepoLimits(db, o.login, row.login);
       if (await removeLogin(db, GITHUB_WRITE, o.login, { lapsed: "renamed" })) moved.push(o.login);
     }
+    // Limits left under logins whose rows lapsed (GitHub answered no write access) move to the new login too.
+    await moveRepoLimits(db, row.githubId, row.login);
     const at = new Date().toISOString();
     const r = await q.run(q.k.insertInto("main.access").values({
       login: row.login, role: "maintainer", added_by: GITHUB_WRITE, added_at: at, note: null, github_id: row.githubId, source: "github", source_checked_at: at,
@@ -196,6 +199,8 @@ export async function removeLogin(db: Db, by: string, login: Login, o?: { keepOp
     const row = await rowOf(db, login).catch((e: unknown) => { if (o?.lapsed && e instanceof AccessRefused) return null; throw e; });
     if (!row || (o?.lapsed && row.source !== "github")) return null;
     if (o?.keepOperator) await keepAnOperator(db, row);
+    // The login's limits keep the GitHub account, so they follow it to another login (addLoginByWrite).
+    if (row.github_id !== null) await q.run(q.k.updateTable("main.repo_level_limits").set({ github_id: row.github_id }).where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     await q.run(q.k.deleteFrom("main.access").where((eb) => kx.ciEq(db, "login", eb.val(row.login))));
     const sessions = await endLoginSessions(db, row.login);
     // Re-adding the login later must not bring its old agent tokens back.
