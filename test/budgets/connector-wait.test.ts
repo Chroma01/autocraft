@@ -41,6 +41,8 @@ async function waited(db: Handle, ws: number, seconds: number): Promise<{ m: Mea
     });
     for (let s = 0; s < seconds; s++) {
       await pause(5);
+      // The dashboard's other queries keep the pool's connection open: idle for 10 s, it would be closed and opened again for the next read.
+      await db.prepare("SELECT 1 AS one").get();
       mock.timers.tick(1000);
     }
     await pause(5);
