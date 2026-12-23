@@ -35,7 +35,7 @@ import { createHash } from "node:crypto";
 import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type WritePace } from "../data/control/index.ts";
+import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 import { retryRows } from "../db/rows.ts";
 
@@ -339,7 +339,19 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
  * the final details of the writes the send made, which the outbox records in the write that settles the effect (writeHeld).
  * `claim`: the effect's lease when the outbox left it to the send's first write (EffectClaim), taken in that write's audit row.
  */
-export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites; claim?: EffectClaim };
+export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites; claim?: EffectClaim; group?: WriteGroup };
+
+/** A write of a group (beginGroup): what its `started` row says, with the details a later run finds it by (`writeKey`). */
+export type PlannedWrite = { action: string; target: string; details: Details };
+
+/**
+ * Several GitHub writes that cost one round trip before the first of them and one after the last: `begun` holds the committed `started`
+ * rows no write took yet, by action and target, `held` the results not recorded yet and `commits` the pushed commits to record as
+ * AutoCraft's own. A write made in inGroup takes its row in place of beginning one, so its intent was committed before its call as for
+ * any other write.
+ */
+export type WriteGroup = { begun: Map<string, number>; held: HeldWrites; commits: { repo: string; sha: string; action: string }[] };
+const plannedKey = (action: string, target: string): string => `${action}\t${target}`;
 
 /**
  * An effect's lease that goes with the first audit row its send begins (beginWrite `claim`), so the claim and the row cost one round
@@ -576,11 +588,20 @@ async function begin(w: Writer, action: string, target: string, details: Details
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = clock();
   // An effect's send parked here records the writes it made before (held, EffectSend) first, so they leave the writes in flight.
-  const held = sending.getStore()?.held;
+  const send = sending.getStore();
+  const held = send?.held;
   const cleanup = async (): Promise<void> => {
     if (held) await flushHeld(w.db, held);
+    if (send?.group) await dropBegun(w.db, send.group);
     await beforePark?.();
   };
+  const planned = send?.group?.begun.get(plannedKey(action, target));
+  if (planned !== undefined) {
+    // Checked and taken in one turn of the event loop, as a row begun below: a stop waits for this write, or it is not made.
+    if (g.stoppedWhy !== null) return await park(cleanup);
+    send!.group!.begun.delete(plannedKey(action, target));
+    return planned;
+  }
   for (;;) {
     if (g.stoppedWhy !== null) return await park(cleanup);
     const now = clock();
@@ -660,6 +681,73 @@ async function finishMany(w: Writer, rows: readonly { id: number; details: Detai
   } finally {
     g.owed++;
     for (const r of now) untrack(r.id);
+  }
+}
+
+/**
+ * Begins the writes `rows` as one group: their `started` rows, and with them the caller's own rows (`also`), in one write. The writes are then made in inGroup, in any order, and recorded with endGroup. Refused as each write would be on its
+ * own (the read-only mode, a repo switched off), before any row is written. A paced write (CONTENT_ACTIONS) is left out of the group when
+ * its key has no room for all of them now: it then begins on its own, at its turn, and waits or is left paced as ever.
+ */
+export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?: AlongWrite): Promise<WriteGroup> {
+  const group: WriteGroup = { begun: new Map(), held: [], commits: [] };
+  refuseEnded();
+  for (const r of rows) refuseReadOnly(r.action, r.target);
+  for (const action of new Set(rows.map((r) => r.action))) await refuseDisabled(w, action, rows.filter((r) => r.action === action));
+  const g = gate();
+  g.owed = Math.max(0, g.owed - 1);
+  g.wake?.();
+  if (g.stoppedWhy !== null) return await park();
+  const now = (w.now ?? Date.now)();
+  // Two writes of one action on one target cannot be told apart by it: the later one begins on its own.
+  const mine = [...new Map(rows.map((r) => [plannedKey(r.action, r.target), r] as const)).values()].map((r) => {
+    const identity = String(r.details.identity ?? "");
+    const paced = CONTENT_ACTIONS.has(r.action) && !identity.startsWith("user:");
+    return { ...r, identity, paced, owner: identity.startsWith("user:") ? null : paceOwner(identity, r.target) };
+  });
+  const begun = await beginGrouped(w.db, mine.map((r) => ({
+    at: new Date(now).toISOString(), login: w.login, action: r.action, target: r.target, details: { ...r.details, ...jobOf(), ...(r.paced ? { paceOwner: r.owner } : {}) },
+    pace: r.paced ? { identity: r.identity, owner: r.owner!, bulk: BULK_ACTIONS.has(r.action) } : null,
+  })), now, also);
+  mine.forEach((r, i) => {
+    const id = begun[i];
+    if (id === null || id === undefined) return;
+    group.begun.set(plannedKey(r.action, r.target), id);
+    track(id, r.owner, !r.paced && r.owner !== null);
+  });
+  if (g.stoppedWhy !== null) return await park(() => dropBegun(w.db, group));
+  return group;
+}
+
+/** Runs `fn`, whose writes take the group's rows and hold their results until endGroup. */
+export const inGroup = <T>(group: WriteGroup, fn: () => Promise<T>): Promise<T> => sending.run({ mayHaveSent: true, held: group.held, group }, fn);
+
+/** Deletes the rows of the group's writes that were not made; they leave the writes in flight. */
+async function dropBegun(db: Db, group: WriteGroup): Promise<void> {
+  const ids = [...group.begun.values()];
+  group.begun.clear();
+  try {
+    await abandonWrites(db, ids);
+  } finally {
+    for (const id of ids) untrack(id);
+  }
+}
+
+/**
+ * Records the group: every result, the commits it pushed, the caller's own rows (`also`), and the rows of the writes that were not made
+ * deleted, in one write. Call it whatever became of the writes.
+ */
+export async function endGroup(w: Writer, group: WriteGroup, also?: AlongWrite): Promise<void> {
+  const held = group.held.splice(0);
+  const unmade = [...group.begun.values()];
+  group.begun.clear();
+  const done = held.flatMap((h) => ("id" in h ? [h] : []));
+  try {
+    await endGrouped(w.db, { done, unmade, commits: group.commits.splice(0) }, also);
+    for (const h of held) if ("record" in h) await h.record();
+  } finally {
+    if (done.length) gate().owed++;
+    for (const id of [...done.map((h) => h.id), ...unmade]) untrack(id);
   }
 }
 
@@ -1748,7 +1836,9 @@ export function pushOwnBranch(w: Writer, g: Grant | Guarded<"implement">, git: P
   const lease = g.scope === "pr" ? `--force-with-lease=refs/heads/${o.branch}:${g.head}` : "--force";
   return pushed(w, g, git, action, o.number === undefined ? `${o.repo}:${o.branch}` : refOf(o.repo, o.number), o, lease, details, { repo: o.repo, number: g.scope === "pr" ? g.number : null }).then(async (r) => {
     // Without this row the pipeline's own PR at this commit is not counted as its own (a person is asked), so a failed write only holds it.
-    if (r.code === 0) try { await addOwnCommits(w.db, [{ repo: o.repo, sha: o.sha, action }]); } catch (e) { console.error(`own commit not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
+    const group = sending.getStore()?.group;
+    if (r.code === 0 && group) group.commits.push({ repo: o.repo, sha: o.sha, action });
+    else if (r.code === 0) try { await addOwnCommits(w.db, [{ repo: o.repo, sha: o.sha, action }]); } catch (e) { console.error(`own commit not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
     return r;
   });
 }
