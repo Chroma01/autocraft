@@ -209,12 +209,14 @@ export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdat
  * audit row per member. A `merges` row's path is read from the member's item row in the same statement: `maintainer` when a person
  * approved the merge, `rule` when the automatic merge rule did, and `rule` when the row names no person, so a merge nobody can be
  * shown to have approved never counts toward an author's standing (loadAuthorHistory). Returns the state the car was in (a control may have ended it while the push ran; the landing still counts).
- * A car recorded as landed already writes nothing again. Under the repo's merge domain and each member's item domain, whose mirror
+ * A car recorded as landed already writes nothing again. `byHand`: the members merged by hand on GitHub before (src/merge/train/by-hand.ts),
+ * whose rows leave the car, so it lists only the PRs it landed. Under the repo's merge domain and each member's item domain, whose mirror
  * rows it writes.
  */
 export async function recordCarLanded(db: Db, r: {
   repo: string; car: number; at: string; mainSha: string; runId: string; by: string;
   members: readonly { number: number; head: string; ci?: string | null; mergeable?: string | null }[];
+  byHand?: readonly number[];
 }): Promise<{ was: BatchState }> {
   const q = queryDb(db);
   return await db.write(async () => {
@@ -223,6 +225,7 @@ export async function recordCarLanded(db: Db, r: {
     const was = b.state as BatchState;
     if (was === "merged") return { was };
     await q.run(q.k.updateTable("merge_batches").set({ state: "merged", summary: null, merge_sha: r.mainSha, updated_at: r.at }).where("id", "=", r.car));
+    if (r.byHand?.length) await q.run(q.k.deleteFrom("merge_batch_prs").where("batch_id", "=", r.car).where(kx.inList(db, "number", [...r.byHand], "bigint")));
     for (const part of kx.batches(r.members.map((m) => ({
       repo: b.repo, number: m.number, head_oid: m.head, run_id: r.runId, at: r.at, method: "merge", outcome: "merged", ci: m.ci ?? "success", mergeable: m.mergeable ?? "MERGEABLE",
     })))) {
@@ -331,27 +334,42 @@ export async function saveOutsideState(db: Db, repo: string, state: OutsideState
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_state", "updated_at"])))), { locks: [mergeDomain(repo)] });
 }
 
-/** The landing whose merge commit was last built in a repo (src/merge/train/land.ts): its expected head, its tip, and its date. */
-type Landing = { expected: string; tip: string; at: string };
+/**
+ * The landing whose merge commit was last built in a repo (src/merge/train/land.ts), or the last fast-forward with a member merged by hand: its expected head, its tip, its date, and the
+ * members it left out as merged by hand (absent: none).
+ */
+type Landing = { expected: string; tip: string; at: string; byHand?: number[] };
 
 /**
  * The date of the merge commit that lands `tip` onto `expected`: the time stored when a landing of this same pair was first built,
- * so a retry builds the same commit; else `now`, stored as the repo's landing. One pair per repo. 1 statement to read, 1 to write.
+ * so a retry builds the same commit; else `now`, stored as the repo's landing with `byHand`. One pair per repo. 1 statement to read, 1 to write.
  */
-export async function landingTime(db: Db, repo: string, expected: string, tip: string, now: string): Promise<string> {
+export async function landingTime(db: Db, repo: string, expected: string, tip: string, now: string, byHand: readonly number[] = []): Promise<string> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["landing"]).where("repo", "=", repo));
-  let stored: Partial<Landing> | null = null;
-  try {
-    stored = JSON.parse(r?.landing ?? "null") as Partial<Landing> | null;
-  } catch {
-    stored = null;
-  }
-  if (stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at))) return stored.at;
-  const value = JSON.stringify({ expected, tip, at: now } satisfies Landing);
+  const stored = await storedLanding(db, repo);
+  const same = !!stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at));
+  if (same && (stored.byHand ?? []).join() === byHand.join()) return stored.at!;
+  const at = same ? stored.at! : now;
+  const value = JSON.stringify({ expected, tip, at, ...(byHand.length ? { byHand: [...byHand] } : {}) } satisfies Landing);
   await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: now, landing: value })
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["landing", "updated_at"])))), { locks: [mergeDomain(repo)] });
-  return now;
+  return at;
+}
+
+async function storedLanding(db: Db, repo: string): Promise<Partial<Landing> | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["landing"]).where("repo", "=", repo));
+  try {
+    return JSON.parse(r?.landing ?? "null") as Partial<Landing> | null;
+  } catch {
+    return null;
+  }
+}
+
+/** The members the repo's last built landing left out as merged by hand, when it was of `tip`; else none. 1 statement. */
+export async function landingByHand(db: Db, repo: string, tip: string): Promise<Set<number>> {
+  const stored = await storedLanding(db, repo);
+  return new Set(stored?.tip === tip ? stored.byHand ?? [] : []);
 }
 
 /**

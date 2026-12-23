@@ -46,6 +46,7 @@ import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
 import { orderLayers } from "./order.ts";
+import { landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
@@ -185,7 +186,7 @@ export const strictOf = (ctx: Pick<PassCtx, "upToDate">): boolean => ctx.upToDat
 /**
  * In a repo that does not require up-to-date branches, the index of the lowest car of the stack that no longer lands on `mainHead`
  * with a merge, or -1 when every car does: the bottom car's base is not on the default branch any more (a force-push), or a car's
- * tip does not merge cleanly onto `mainHead`. A car still being built (tip at its base) holds nothing to merge. Throws when git
+ * tip does not merge cleanly onto `mainHead` (by-hand.ts landingTree, with the members merged by hand up to it). A car still being built (tip at its base) holds nothing to merge. Throws when git
  * cannot tell (a commit missing from the cache): the caller tries again next pass.
  */
 export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string): Promise<number> {
@@ -199,7 +200,8 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
   for (const [i, c] of stack.entries()) {
     if (c.tip === c.base) continue;
     if (!(await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork }))) throw new Error(`${c.branch}: its tip ${short(c.tip)} is not in the cache and could not be fetched`);
-    if ((await ctx.git.mergeTree(mainHead, c.tip)) === null) return i;
+    const byHand = stack.slice(0, i + 1).flatMap((x) => x.members.filter((m) => mergedByHand(ctx, m)));
+    if ((await landingTree(ctx.git, mainHead, c.tip, byHand)) === null) return i;
   }
   return -1;
 }
@@ -222,6 +224,10 @@ export async function acceptOutside(ctx: PassCtx, train: Train, mainHead: string
       from = await conflictFrom(ctx, train, mainHead);
     } catch (e) {
       ctx.log(`merge ${ctx.repo}: the default branch moved to ${short(mainHead)} outside the merge queue and the cars could not be checked against it: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass checks again`);
+      return train;
+    }
+    if (from >= 0 && stack.slice(0, from + 1).some((c) => c.members.some((m) => mergedByHand(ctx, m))) && await movedOffHead(ctx, mainHead)) {
+      ctx.log(`merge ${ctx.repo}: the default branch moved again past ${short(mainHead)}; the next pass checks the cars against its new head`);
       return train;
     }
     if (from >= 0) {

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
-import { putRepos } from "./helpers/repos.ts";
+import { putRepos, trackRepo } from "./helpers/repos.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createTask } from "../src/build/tasks.ts";
 import { getWorkspace } from "../src/build/workspaces.ts";
@@ -28,6 +28,7 @@ async function setup() {
   const db = await connectDb(":memory:");
   const now = new Date().toISOString();
   await putRepos(db, { name: "open-app", visibility: "public" });
+  await trackRepo(db, "open-app");
   await db.run(db.k.insertInto("items").values({ repo: "open-app", number: 7, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
   const workspace = async (): Promise<number> => Number((await db.get(db.k.insertInto("workspaces")
     .values({ repo: "open-app", base_sha: HEAD, env_id: "pods", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);

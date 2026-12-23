@@ -107,6 +107,30 @@ both("saveItems keeps a known mergeable at the same head and writes the text ref
   return [(await item(db, 1)).text_refs];
 });
 
+both("saveItems: a PR's draft and maintainer-edit flags reach its checks row at the read's head when the read is newer", async (db) => {
+  const T = (d: number) => `2026-01-0${d}T00:00:00.000Z`;
+  const pr = (number: number, o: Record<string, string | number | null>, at: string, detail: "full" | "light" = "full") => saveItems(db, [entry("app", number, o, { detail })], { readAt: at });
+  await seedItems(db, "app", [1, 2], { head_oid: "h1" });
+  const row = (number: number, is_draft: number) => ({ repo: "app", number, head_oid: "h1", state: "OPEN", is_draft, overall: "success", checks: "[]", mergeable: "MERGEABLE", maintainer_can_modify: 1, fetched_at: "x" });
+  await saveChecks(db, [row(1, 1), row(2, 0)], T(2));
+  const flags = async (number: number) => { const c = (await loadChecks(db, one("app", number))).get(`app#${number}`)!; return [Number(c.is_draft), Number(c.maintainer_can_modify)]; };
+  // A read that began before the checks were fetched, or at another head, leaves the checks row.
+  await pr(1, { head_oid: "h1", is_draft: 0, maintainer_can_modify: 1 }, T(1));
+  await pr(2, { head_oid: "h2", is_draft: 1, maintainer_can_modify: 1 }, T(3));
+  assert.deepEqual([await flags(1), await flags(2)], [[1, 1], [0, 1]]);
+  // Marked ready, turned into a draft: the newer item read decides.
+  await pr(1, { head_oid: "h1", is_draft: 0, maintainer_can_modify: null }, T(3), "light");
+  await pr(2, { head_oid: "h1", is_draft: 1, maintainer_can_modify: 1 }, T(4));
+  const after = [await flags(1), await flags(2)];
+  assert.deepEqual(after, [[0, 1], [1, 1]], "a light read keeps the stored maintainer-edit flag");
+  await pr(1, { head_oid: "h1", is_draft: 0, maintainer_can_modify: 0 }, T(4));
+  assert.deepEqual(await flags(1), [0, 0]);
+  // A newer checks read overrides the item reading again.
+  await saveChecks(db, [row(1, 1)], T(5));
+  assert.deepEqual(await flags(1), [1, 1]);
+  return [after, await flags(1)];
+});
+
 both("saveItems binds an author id once, and leaves the login alone when it has id-less merged history", async (db) => {
   await seedItems(db, "app", [9], { author: "old", author_id: null, state: "MERGED" });
   await bindAuthors(db, (await saveItems(db, [entry("app", 1, { author: "new", author_id: 7 }), entry("app", 2, { author: "old", author_id: 8 })], { readAt: "2026-01-01T00:00:00.000Z" })).authors);
