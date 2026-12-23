@@ -27,6 +27,7 @@ import type { Db } from "../db/index.ts";
 import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { startPathFlush } from "../db/path-meter.ts";
 import { envVar } from "../env.ts";
+import { startCompaction } from "../github/compact.ts";
 import { dbReady, PROBE_HEADERS, startHealthServer } from "../health.ts";
 import { referenceRebuildFailures } from "../reference-lint.ts";
 import { CALLER_STALE_MS } from "../remote/room.ts";
@@ -393,6 +394,8 @@ export async function jobWorkerMain(): Promise<number> {
   console.log(`jobworker: started as ${worker.holder}, ${worker.room} jobs at once`);
   // The per-path minutes of its in-process jobs and of those its isolated job processes hand over (src/db/path-meter.ts).
   const paths = startPathFlush(db, "jobworker");
+  // The clones its jobs fetch into may be on this pod's own disk, which no other process compacts.
+  startCompaction(db, ac.signal, (l) => console.log(l));
   try {
     await worker.serve(ac.signal);
   } finally {

@@ -20,6 +20,7 @@ import { scaleOf, scaleText, SCALE_MARK } from "./scale.ts";
 import { idleText } from "../sched/idle.ts";
 import { loadJobs, loadLaneState } from "../data/jobs/index.ts";
 import { loadSteps } from "./steps.ts";
+import { startCompaction } from "../github/compact.ts";
 import { dbReady, startHealthServer } from "../health.ts";
 import { envVar } from "../env.ts";
 import { startDiscord } from "../discord/index.ts";
@@ -192,6 +193,8 @@ async function serve(): Promise<void> {
   stalls.step("the pipeline");
   // The per-path minutes of this process (src/db/path-meter.ts), with those its jobs and the planner's thread hand over.
   const paths = startPathFlush(db, "runner");
+  // The launcher and the worker API fetch into the clones on this pod's disk; the leading periodic process may be in another pod.
+  startCompaction(db, ac.signal, (l) => console.log(l));
   // The in-process worker starts once the runner's recover has run, so it claims nothing that recover still reads; its stop gives
   // its jobs back (park, or resume as after a stop) before the database closes.
   // Widened by hand: it is assigned in the serve callback, which TypeScript does not see, so it would narrow it to null.

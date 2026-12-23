@@ -1,8 +1,10 @@
 // Compaction of the cached clones (fixupDir). Every fetch keeps what it receives as a pack of its own (fetch.unpackLimit=1) and
 // merge commits are written loose, so a clone that is fetched into all day gathers hundreds of packs and thousands of loose
-// objects. Each git command then opens pack index after pack index on the shared volume, and the simplest read takes seconds.
+// objects. Each git command then opens pack index after pack index, and on a network volume the simplest read takes seconds.
 // git's own automatic gc is off for the clones (HARDENING): it runs detached, dies with its pod, and its gc.pid holds the next
-// one off for hours. The periodic process compacts them instead (the `git: compact` chore, src/mirror.ts syncChores).
+// one off for hours. Every long-running process that fetches into clones compacts those on its disk instead: the periodic process
+// (the `git: compact` chore, src/mirror.ts syncChores), and the leading runner and each job worker (startCompaction). Processes that
+// share a clone directory take turns by a lock in it (COMPACT_LOCK), so one of them compacts one clone there at a time.
 //
 // A clone is compacted once it holds more than PACK_LIMIT packs or about LOOSE_LIMIT loose objects: a geometric repack rolls the
 // small packs and the loose objects into one pack and leaves the larger packs that already form a geometric progression, so the
@@ -36,6 +38,10 @@ export const COMPACT_BACKOFF_MS = 3 * 60 * 60_000;
 export const GC_PID_STALE_MS = 60 * 60_000;
 /** The file in a clone that records a compaction under way or its last failure; a success removes it. */
 export const COMPACT_RECORD = "autocraft-compact.json";
+/** The lock file in the clones' directory that the process compacting there holds. */
+export const COMPACT_LOCK = "autocraft-compact.lock";
+/** The time between two rounds of a process's own compaction (startCompaction), and before its first. */
+export const COMPACT_EVERY_MS = 10 * 60_000;
 /** Consecutive failed compactions of a clone after which health lists it. */
 export const COMPACT_FAULT_AFTER = 2;
 
@@ -222,9 +228,16 @@ export async function compactClone(root: string, repo: string, o: CompactOptions
 /**
  * Compacts each clone under `root` (fixupDir) that needs it, one at a time, logging one line per compaction. With `db`, a clone
  * whose compactions failed COMPACT_FAULT_AFTER times in a row is stored as a fault of the `compact` pass, which health lists, and
- * one that compacted clears its fault. Returns how many ran.
+ * one that compacted clears its fault. Returns how many ran: 0 while another process compacts there (COMPACT_LOCK), whose round
+ * covers the same clones. Once `signal` aborts no other clone is begun.
  */
-export async function compactClones(log: (line: string) => void, root = fixupDir(), o: Omit<CompactOptions, "fault"> & { db?: Db } = {}): Promise<number> {
+export async function compactClones(log: (line: string) => void, root = fixupDir(), o: CompactRound = {}): Promise<number> {
+  return await withFileLock(join(root, COMPACT_LOCK), async (held) => held ? await compactRound(log, root, o) : 0, { maxWaitMs: 0 });
+}
+
+export type CompactRound = Omit<CompactOptions, "fault"> & { db?: Db; signal?: AbortSignal };
+
+async function compactRound(log: (line: string) => void, root: string, o: CompactRound): Promise<number> {
   const repos = (await readdir(root, { withFileTypes: true }).catch(() => [])).filter((e) => e.isDirectory()).map((e) => e.name).sort();
   const db = o.db;
   const faults = db ? await import("../runner/core-pass-faults.ts") : null;
@@ -237,6 +250,7 @@ export async function compactClones(log: (line: string) => void, root = fixupDir
   };
   let n = 0;
   for (const repo of repos) {
+    if (o.signal?.aborted) break;
     const c = await compactClone(root, repo, { ...o, fault });
     if (!c) continue;
     n++;
@@ -246,4 +260,20 @@ export async function compactClones(log: (line: string) => void, root = fixupDir
     if (!c.error && faults && db) await stored(repo, () => faults.clearPassFaults(db, [{ pass: "compact", repo }]));
   }
   return n;
+}
+
+/**
+ * Compacts the clones on this process's disk (compactClones) every COMPACT_EVERY_MS until `signal` aborts, beside its other work: a
+ * round is not started before the one before it ended, and a failed one is logged. A repack under way when the process exits is ended
+ * with it (groupExec).
+ */
+export function startCompaction(db: Db, signal: AbortSignal, log: (line: string) => void): void {
+  let timer: NodeJS.Timeout | undefined;
+  const next = (): void => {
+    if (signal.aborted) return;
+    timer = setTimeout(() => void compactClones(log, undefined, { db, signal }).catch((e: unknown) => log(`git compact: ${(e as Error).message}`)).finally(next), COMPACT_EVERY_MS);
+    timer.unref();
+  };
+  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  next();
 }

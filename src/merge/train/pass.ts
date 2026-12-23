@@ -17,6 +17,7 @@ import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
 import { codeVersion, loadCoreHealth } from "../../runner/core-health.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
+import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
 import { BatchGit } from "../batch-git.ts";
 import { mergeCheckOn } from "../check.ts";
 import { queueAuthors } from "./authors.ts";
@@ -125,6 +126,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     log(`merge ${repo}: the default branch head could not be read; the train waits for the next pass`);
     return { events, cars: [] };
   }
+  if (!dryRun) await takeUnstarted(ctx, train);
   // 1. An outside push first: it records the head on first sight. In a repo that requires up-to-date branches it rebuilds the
   // train on a head it did not put there once the default branch settled and the rebuild cap lets it (outside.ts outsideCap); while
   // it waits nothing lands or starts: every car stands on the old head; their CI runs on. Any other repo keeps the cars that still
@@ -260,6 +262,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   }
   if (dryRun) return { events, cars: [] };
   await sweepQuietly(ctx, train);
+  await keepUnstarted(ctx, train);
   // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait. Once the job's time is up the places
   // not told yet wait for the next pass (placeNew marks only those told), which starts at the first of them; every pass tells
   // at least one, so the whole queue is told however late each job's passes run.
@@ -288,6 +291,35 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   }
   if (!left) placeFrom.delete(repo);
   return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}) };
+}
+
+/** The cars whose CI has not started, bottom first: their tips are on no branch of GitHub's yet. */
+const unstarted = (train: Train): Car[] => stackOf(train).filter((c) => c.state === "checking" && !c.pr && c.tip !== c.base);
+
+/**
+ * Keeps the tips of the cars whose CI has not started (held for a repin, a pause, a triage or a start to try again) in the database:
+ * the next pass may run in a process with another clone. A tip that cannot be kept is built again there (startPending).
+ */
+async function keepUnstarted(ctx: PassCtx, train: Train): Promise<void> {
+  for (const c of unstarted(train)) {
+    try {
+      if (await ctx.git.hasCommit(c.tip)) await keepUnpushed(ctx.db, ctx.git, ctx.repo, c.tip, { on: [c.base, ...c.members.map((m) => m.head)], log: ctx.log });
+    } catch (e) {
+      ctx.log(`  ${c.branch}: its tip was not kept in the database: ${errorOf(e)}`);
+    }
+  }
+}
+
+/** Puts the tips keepUnstarted kept into this process's clone when it lacks them. */
+async function takeUnstarted(ctx: PassCtx, train: Train): Promise<void> {
+  for (const c of unstarted(train)) {
+    try {
+      await ctx.git.init();
+      if (!await ctx.git.hasCommit(c.tip)) await restoreUnpushed(ctx.db, ctx.git, ctx.repo, c.tip);
+    } catch (e) {
+      ctx.log(`  ${c.branch}: its tip ${short(c.tip)} could not be put into the git cache: ${errorOf(e)}`);
+    }
+  }
 }
 
 /** The sweep of ended cars. Cleanup only: a failure here never undoes or hides what the pass did. */
@@ -456,8 +488,9 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
       const fixed = await rebuildWithTriageFix(ctx, train, idx, car, rebuild);
       if (fixed) return fixed;
     }
-    // A car built with a repin waiting starts once the repin commit is its tip.
-    const p = await loadCarRepin(ctx.db, ctx.repo, car.tip) ? await advanceRepin(await repinEnvFor(ctx, car.root, rebuild.who), car.tip) : { kind: "none" as const };
+    // A car built with a repin waiting starts once the repin commit is its tip. A tip this clone could not get is the start's to
+    // report (TIP_MISSING), which builds the car again: it is no failure of the repin.
+    const p = await loadCarRepin(ctx.db, ctx.repo, car.tip) && await ctx.git.hasCommit(car.tip) ? await advanceRepin(await repinEnvFor(ctx, car.root, rebuild.who), car.tip) : { kind: "none" as const };
     if (p.kind === "wait") { await note(ctx, car, p.note); continue; }
     if (p.kind === "failed") return await repinFailed(ctx, train, idx, car, p, rebuild);
     if (p.kind === "done") {

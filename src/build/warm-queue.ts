@@ -206,7 +206,8 @@ async function markLockChanges(db: Db, facts: Map<string, WarmFacts>, nowMs: num
   const held = [...facts].filter(([, f]) => !!f.head && !f.attempted && f.newestClaimedAt !== null && f.newestClaimedAt > since).map(([r]) => r);
   if (!held.length) return;
   const inputs = await loadWarmLockInputs(db, held);
-  const cmp = compare ?? (await import("./workspace-launch.ts")).compareCargoLocks;
+  const { compareCargoLocks } = await import("./workspace-launch.ts");
+  const cmp = compare ?? ((repo: string, from: string | null, to: string) => compareCargoLocks(db, repo, from, to));
   const marks = [];
   for (const repo of held) {
     const head = facts.get(repo)!.head!, i = inputs.get(repo);

@@ -2,7 +2,8 @@
 // checkout is untrusted: a bare repository only (no working tree, so no
 // filters, textconv drivers or hooks run), reached over HTTPS with the gh
 // credential helper, with every command given the same locked-down config.
-// The clones are on a shared volume: every file system call here is asynchronous.
+// The clones may be on a network volume that several processes share, or on each pod's own disk (what another process's clone alone
+// holds: src/build/clone-commit.ts): every file system call here is asynchronous.
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -74,7 +75,7 @@ export const GIT_ENV = { GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0", GIT
 export const gitDirEnv = (dir: string): { GIT_DIR: string } => ({ GIT_DIR: resolve(dir) });
 
 /**
- * How long a network git command (fetch, push, ls-remote) may run. Fetches into a shared clone on a network volume can take
+ * How long a network git command (fetch, push, ls-remote) may run. Fetches into a clone on a network volume can take
  * minutes under load while still progressing; ending them at the default limit lost whole sessions' work at their last step.
  */
 export const NETWORK_GIT_TIMEOUT_MS = 30 * 60_000;

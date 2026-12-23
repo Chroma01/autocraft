@@ -26,6 +26,8 @@ process.env.TMPDIR = temp;
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const REPO = "app";
+/** The clone holds the commit in every archive here, so the database is not read. */
+const NO_DB = null as never;
 const NOW = "2026-12-07T10:00:00.000Z";
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } }).trim();
 const src = join(dir, "src");
@@ -114,7 +116,7 @@ test("an archive that fails on a lost object is repaired and sent again; one the
 
   freshClone();
   const ok = sender();
-  assert.equal(await withArchive(REPO, SHA, 1024 ** 3, ok.send, { fetch: fixtureFetch }), 2, "sent twice");
+  assert.equal(await withArchive(NO_DB, REPO, SHA, 1024 ** 3, ok.send, { fetch: fixtureFetch }), 2, "sent twice");
   const [first, second] = ok.sent;
   assert.ok(first!.failed instanceof SourceArchiveError && first!.failed.message.includes(BLOB), String(first!.failed));
   assert.equal(second!.failed, null);
@@ -123,7 +125,7 @@ test("an archive that fails on a lost object is repaired and sent again; one the
   // Another caller's repair made the clone whole before this one's: the archive is sent again, not failed.
   freshClone();
   let sends = 0;
-  const other = await withArchive(REPO, SHA, 1024 ** 3, async (src: Tar) => {
+  const other = await withArchive(NO_DB, REPO, SHA, 1024 ** 3, async (src: Tar) => {
     if (!sends++) {
       lose(BLOB);
       await repairClone(clonedGit(), REPO, SHA, { fetch: fixtureFetch });
@@ -136,7 +138,7 @@ test("an archive that fails on a lost object is repaired and sent again; one the
 
   freshClone();
   const no = sender();
-  const refused = await withArchive(REPO, SHA, 1024 ** 3, no.send, { fetch: emptyFetch }).then(() => null, (e: unknown) => e);
+  const refused = await withArchive(NO_DB, REPO, SHA, 1024 ** 3, no.send, { fetch: emptyFetch }).then(() => null, (e: unknown) => e);
   assert.ok(refused instanceof CloneIncompleteError && refused.missing.includes(BLOB), String(refused));
   assert.equal(no.sent.length, 1, "nothing is sent again");
 

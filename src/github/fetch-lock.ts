@@ -8,7 +8,7 @@
 // pods on one volume). A lock whose heartbeat stopped is taken over; a holder whose event loop stalled past that point
 // only lets a second fetch run beside its own, which git tolerates.
 //
-// The clones sit on a shared volume, so every file system call here is asynchronous: a slow one must not hold the event loop.
+// The clones may sit on a network volume, so every file system call here is asynchronous: a slow one must not hold the event loop.
 import { randomBytes } from "node:crypto";
 import { link, mkdir, open, readdir, readFile, rename, stat, unlink, utimes, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";

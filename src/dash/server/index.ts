@@ -1197,7 +1197,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     res.on("close", () => { if (!res.writableEnded) ac.abort(); });
     let tar: Awaited<ReturnType<typeof archiveOf>>;
     try {
-      tar = await archiveOf(lease, repo, sha, { secret, signal: ac.signal });
+      tar = await archiveOf(db, lease, repo, sha, { secret, signal: ac.signal });
     } catch (e) {
       if (!(e instanceof LeaseGone)) throw e;
       res.writeHead(410, secure({ "cache-control": "no-store", "content-type": "application/json; charset=utf-8" }, "default-src 'none'"));

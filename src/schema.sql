@@ -1309,6 +1309,19 @@ CREATE TABLE IF NOT EXISTS kubelet_unreachable (
   last_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
+-- Commits AutoCraft made that GitHub does not have (src/build/clone-commit.ts): the merge commits workspaces are seeded at, the tips
+-- of merge train cars whose CI has not started, and implementations whose push failed. A process whose clone lacks one unpacks it
+-- from here. The runner deletes a row UNPUSHED_KEEP_MS after it was last kept, unless a live workspace has the commit as its base.
+CREATE TABLE IF NOT EXISTS unpushed_commits (
+  repo TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  parents TEXT NOT NULL,              -- JSON: the commits the pack was made without; a clone gets them first
+  pack BLOB NOT NULL,                 -- a thin git pack of the commit and the objects `parents` do not have
+  bytes INTEGER NOT NULL,             -- the pack's size
+  kept_at TEXT NOT NULL,              -- when it was last made or asked to be kept
+  PRIMARY KEY (repo, sha)
+);
+
 -- The agent build share (src/build/agent-build-slots.ts): one row per build pod a heavy command of an agent workspace (owner
 -- `agent:<login>`) asks for, waiting in line or granted a slot. Deleted when the command ends, when it never got its pod, and
 -- by the workspace launcher's pass once a granted row's pod ended or never came.

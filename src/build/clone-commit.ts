@@ -1,0 +1,117 @@
+// Commits in AutoCraft's clones (src/github/git.ts, the clones under fixupDir()). The processes may share one clone directory or each
+// have their own, and a job may go on in another process than it began in, so a commit one process has is not taken to be in
+// another's clone: it is fetched from GitHub (cloneWith).
+//
+// Some commits AutoCraft makes never reach GitHub: the merge commit a conflict or ci-fix workspace is seeded at, the tip of a merge
+// train car whose CI has not started, an implementation whose push failed. They are kept in the database (`unpushed_commits`) as a git
+// pack of the commit and the objects its parents do not have (keepUnpushed), and a clone that lacks one takes it from there, its
+// parents first (restoreUnpushed). git checks the pack as it takes it: its checksum, and each object's id from its content.
+import { spawn } from "node:child_process";
+import { loadUnpushed, pruneUnpushed as pruneRows, saveUnpushed, touchUnpushed } from "../data/build/index.ts";
+import type { Db } from "../db/index.ts";
+import { EXEC_TIMEOUT_MS } from "../github/exec.ts";
+import { exec, fixupDir, Git, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
+import { ghNameOf, ownerOf, slugOf } from "../owners.ts";
+
+/** The largest pack of an unpushed commit that is kept. A merge's own objects are its merged files and their directories, usually a few KiB. */
+export const UNPUSHED_MAX_BYTES = 8 * 1024 * 1024;
+/** How long an unpushed commit no live workspace is based on is kept after it was last made or asked to be kept. */
+export const UNPUSHED_KEEP_MS = 3 * 24 * 60 * 60_000;
+
+/** Fetches commit `sha` of `repo` into AutoCraft's clone `g` as `refs/workspace/<ref>`; throws when the fetch fails. */
+export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Promise<void>;
+
+/** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
+export const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
+  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${slugOf(repo)}.git`, `+${sha}:refs/workspace/${ref}`]);
+};
+
+/** git's words, in a failed fetch of a commit, for a commit the server does not have. */
+const COMMIT_GONE = /not our ref|couldn't find remote ref|unadvertised object|no such remote ref/i;
+
+/** Whether a failed fetch of a commit (cloneWith, or the clone repair's fetch) says GitHub has no such commit. */
+export const commitGone = (e: unknown): boolean => e instanceof Error && /^git fetch failed:/.test(e.message) && COMMIT_GONE.test(e.message);
+
+const holds = async (g: Git, sha: string): Promise<boolean> => (await g.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
+const lastLine = (s: string): string => s.trim().split("\n").filter((l) => l.trim()).pop() ?? "";
+
+/** A local git command in the clone at `dir` with bytes in and out; `out` is null once it passed `maxOut` bytes, which ends the command. */
+function gitBytes(dir: string, args: string[], input: string | Uint8Array, maxOut = Infinity): Promise<{ out: Buffer | null }> {
+  return new Promise((ok, fail) => {
+    const p = spawn("git", [...HARDENING, ...args], { env: { ...process.env, ...GIT_ENV, ...gitDirEnv(dir) }, stdio: ["pipe", "pipe", "pipe"], timeout: EXEC_TIMEOUT_MS });
+    const chunks: Buffer[] = [];
+    let size = 0, err = "";
+    p.stdout.on("data", (d: Buffer) => {
+      size += d.length;
+      if (size > maxOut) p.kill();
+      else chunks.push(d);
+    });
+    p.stderr.on("data", (d: Buffer) => (err = (err + d.toString("utf8")).slice(-4096)));
+    p.on("error", fail);
+    p.on("close", (code, signal) => {
+      if (size > maxOut) ok({ out: null });
+      else if (code === 0) ok({ out: Buffer.concat(chunks) });
+      else fail(new Error(`git ${args[0]} failed: ${lastLine(err) || (signal ? `killed by ${signal}` : `exit ${code}`)}`));
+    });
+    p.stdin.on("error", () => {});
+    p.stdin.end(input);
+  });
+}
+
+/**
+ * Keeps commit `sha` of `repo`, which the clone `g` holds and GitHub does not have, in the database. `on`: the commits it is packed
+ * without (its parents when left out), which another process can get: on GitHub, or kept here themselves. False when it is not kept (a
+ * pack over UNPUSHED_MAX_BYTES, or one git could not make), which is logged: only a process with this clone can read the commit then.
+ */
+export async function keepUnpushed(db: Db, g: Git, repo: string, sha: string, o: { on?: readonly string[]; log?: (line: string) => void } = {}): Promise<boolean> {
+  const at = (): string => new Date().toISOString();
+  if (await touchUnpushed(db, repo, sha, at())) return true;
+  const log = o.log ?? ((line: string) => console.error(line));
+  const lost = `the unpushed commit ${sha.slice(0, 8)} of ${repo} is not kept in the database, so only a process with this clone can read it`;
+  let parents: string[], pack: Buffer | null;
+  try {
+    parents = o.on ? [...new Set(o.on)] : (await g.must(["rev-parse", `${sha}^@`])).split("\n").map((l) => l.trim()).filter(Boolean);
+    pack = (await gitBytes(g.dir, ["pack-objects", "--revs", "--thin", "--delta-base-offset", "--stdout", "-q"], [sha, ...parents.map((p) => `^${p}`)].join("\n") + "\n", UNPUSHED_MAX_BYTES)).out;
+  } catch (e) {
+    log(`${lost}: ${(e as Error).message}`);
+    return false;
+  }
+  if (!pack) {
+    log(`${lost}: its pack is over ${UNPUSHED_MAX_BYTES / 1024 ** 2} MiB`);
+    return false;
+  }
+  await saveUnpushed(db, { repo, sha, parents, pack }, at());
+  return true;
+}
+
+/**
+ * Puts commit `sha` of `repo` from the database into the clone `g`, which lacks it: first the commits it was packed without (from the
+ * database, else with `fetch`), then its pack, which git installs whole. False when the database does not have it. Throws when a
+ * parent could not be fetched or git refused the pack.
+ */
+export async function restoreUnpushed(db: Db, g: Git, repo: string, sha: string, fetch: CommitFetch = githubCommitFetch): Promise<boolean> {
+  const c = await loadUnpushed(db, repo, sha);
+  if (!c) return false;
+  for (const [i, p] of c.parents.entries()) {
+    if (!await holds(g, p) && !await restoreUnpushed(db, g, repo, p, fetch)) await fetch(g, repo, p, `parent-${i}`);
+  }
+  await gitBytes(g.dir, ["index-pack", "--stdin", "--fix-thin"], c.pack);
+  if ((await g.git(["cat-file", "-e", `${sha}^{commit}^{tree}`])).code !== 0) throw new Error(`the kept pack of ${repo}@${sha.slice(0, 8)} does not hold the commit`);
+  return true;
+}
+
+/** Whether the clone `g` of `repo` has commit `sha`, taken from the database or fetched from GitHub when it lacks it. */
+export async function haveCommit(db: Db, g: Git, repo: string, sha: string): Promise<boolean> {
+  return await holds(g, sha) || await restoreUnpushed(db, g, repo, sha) || await g.fetchCommit(ownerOf(repo), ghNameOf(repo), sha);
+}
+
+/** AutoCraft's clone of `repo` with `sha`, which a clone that lacks it takes from the database, else fetches as refs/workspace/<ref>; throws when the fetch fails. */
+export async function cloneWith(db: Db, repo: string, sha: string, ref = "base", fetch: CommitFetch = githubCommitFetch): Promise<Git> {
+  const g = new Git(exec, fixupDir(), repo);
+  await g.init();
+  if (!await holds(g, sha) && !await restoreUnpushed(db, g, repo, sha, fetch)) await fetch(g, repo, sha, ref);
+  return g;
+}
+
+/** Deletes the kept commits past UNPUSHED_KEEP_MS that no live workspace needs; returns how many. */
+export const pruneUnpushed = (db: Db, nowMs = Date.now()): Promise<number> => pruneRows(db, new Date(nowMs - UNPUSHED_KEEP_MS).toISOString());

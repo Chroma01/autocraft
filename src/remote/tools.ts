@@ -8,7 +8,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { finished, PassThrough, Readable } from "node:stream";
 import { dirname, join } from "node:path";
-import { exec, fixupDir, Git, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
+import { type Git, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
+import { cloneWith, commitGone, type CommitFetch } from "../build/clone-commit.ts";
 import { repairClone, SourceArchiveError, type RepairFetch } from "../build/clone-repair.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { TOOLS as ITEM_TOOLS, type ToolResult } from "../itemtools/server/tools.ts";
@@ -273,21 +274,15 @@ function pruneArchives(dir: string, keep: string): void {
   } catch { /* the cache is best effort */ }
 }
 
-const gitOk = (args: string[], env: NodeJS.ProcessEnv): Promise<boolean> =>
-  new Promise((ok) => {
-    const p = spawn("git", [...HARDENING, ...args], { env, stdio: "ignore" });
-    p.on("error", () => ok(false));
-    p.on("close", (code) => ok(code === 0));
-  });
-
 /**
- * The tar stream of a tarball mount the lease's bundle lists, or null when the bundle has no such mount or our clone of
- * the repo lacks the commit. The stream ends normally only when the archive is complete; otherwise it is destroyed with
+ * The tar stream of a tarball mount the lease's bundle lists, or null when the bundle has no such mount or the commit is gone: a
+ * clone on this disk that lacks it gets it first (src/build/clone-commit.ts cloneWith; `commitFetch` replaces its fetch from
+ * GitHub), and a fetch that fails for another reason throws. The stream ends normally only when the archive is complete; otherwise it is destroyed with
  * an error. Archives are cached on disk per repo and commit, and at most ARCHIVE_SLOTS `git archive` run at once.
  * Instruction files stay in; the helper removes them. Without the clones on this disk (`runnerUrl`, unless `local`) the
  * runner streams it, authenticated by the lease's `secret`.
  */
-export async function archiveOf(lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal; repairFetch?: RepairFetch } = {}): Promise<Readable | null> {
+export async function archiveOf(db: Db, lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal; repairFetch?: RepairFetch; commitFetch?: CommitFetch } = {}): Promise<Readable | null> {
   if (!lease.mounts.some((m) => m.kind === "tarball" && m.repo === repo && m.sha === sha)) return null;
   const runner = opts.local ? null : runnerUrl();
   if (runner) {
@@ -316,8 +311,14 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
     try { utimesSync(file, now, now); } catch { /* evicted meanwhile */ }
     return createReadStream(file);
   }
-  const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(join(fixupDir(), repo)) };
-  if (!await gitOk(["cat-file", "-e", `${sha}^{commit}`], env)) return null;
+  let clone: Git;
+  try {
+    clone = await cloneWith(db, repo, sha, "tarball", opts.commitFetch);
+  } catch (e) {
+    if (commitGone(e)) return null;
+    throw e;
+  }
+  const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(clone.dir) };
   const out = new PassThrough();
   let git: ChildProcess | undefined, held = false;
   const release = (): void => { if (held) { held = false; archiveSlotDone(); } };
@@ -352,7 +353,7 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
         if (stopped) return;
         // A stream already begun cannot start again: this request fails with git's reason, and a clone that lacks objects of the
         // commit is repaired meanwhile (src/build/clone-repair.ts), so the next request archives the whole tree.
-        void repairClone(new Git(exec, fixupDir(), repo), repo, sha, opts.repairFetch ? { fetch: opts.repairFetch } : {}).catch((e: unknown) => console.error(`clone repair of ${repo}@${sha.slice(0, 8)} after a failed archive: ${(e as Error).message}`));
+        void repairClone(clone, repo, sha, opts.repairFetch ? { fetch: opts.repairFetch } : {}).catch((e: unknown) => console.error(`clone repair of ${repo}@${sha.slice(0, 8)} after a failed archive: ${(e as Error).message}`));
         return;
       }
       out.end();
