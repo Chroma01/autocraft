@@ -2,7 +2,8 @@
 // minute; once READS_BEFORE_REQUEST reads in a row at one head still showed it unknown, the PR is requested from GitHub's REST
 // endpoint, which starts GitHub's mergeability job, once per head. An answer is stored with the PR's reading; no
 // answer marks the head stuck, and next() updates the branch once, which gives GitHub a new head to compute (src/item/next.ts).
-// The counts are runner marks in lane_state (`mark`, step `mergeable-unknown:<number>`, the repo), dropped once the state is known.
+// The counts are runner marks in lane_state (`mark`, step `mergeable-unknown:<number>`, the repo), dropped once a read
+// shows the state known.
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
 import { mapLimit } from "../async-seq.ts";

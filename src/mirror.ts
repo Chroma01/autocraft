@@ -13,6 +13,7 @@ import { mentionNames, rememberSlug } from "./github/slugs.ts";
 import { appSlug } from "./github/identity.ts";
 import { envVar } from "./env.ts";
 import { markUnsent } from "./github/unsent.ts";
+import { longCommands } from "./github/exec.ts";
 import { AppReadError, ownerOfVariables, readEnv, resolveOwner } from "./github/read.ts";
 import { ghRepo, homeOwner, keyOf, knownOwner, ownerOf, shownRepo, UnknownOwnerError, writtenRepo, writtenRepoOf } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
@@ -112,6 +113,8 @@ export class Client {
   remaining: number | null = null;
   resetAt: Date | null = null;
   spent = 0;
+  /** When the client's latest wait for a rate limit ends or ended (epoch ms): a caller silent until then is not stuck. */
+  sleepingUntil = 0;
 
   /** The child's whole environment when set (the app lane's token); otherwise it is the read environment of the current identity. */
   private env: Record<string, string> | undefined;
@@ -141,6 +144,7 @@ export class Client {
     if (!this.waits) throw new Transient(why);
     const ms = this.resetAt ? Math.max(5_000, this.resetAt.getTime() - Date.now() + 5_000) : 60_000;
     console.log(`  ${why}: sleeping ${Math.round(ms / 1000)}s until rate limit reset`);
+    this.sleepingUntil = Math.max(this.sleepingUntil, Date.now() + ms);
     await sleep(ms);
     this.remaining = null;
   }
@@ -227,6 +231,7 @@ export class Client {
     if ((r.failed || r.errors.length > 0) && (r.text.includes("secondary rate limit") || r.text.includes("abuse"))) {
       if (this.waits) {
         console.log("  secondary rate limit: sleeping 90s");
+        this.sleepingUntil = Math.max(this.sleepingUntil, Date.now() + 90_000);
         await sleep(90_000);
       }
       // A client that does not wait has no sleep to back off with: the write pacer pauses a key on this wording (SECONDARY_LIMIT).
@@ -397,8 +402,9 @@ async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes
 type WriteOpts = {
   force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier;
   /**
-   * The item core applies the write's events after the call returns, and the next such write on the handle waits for that first,
-   * so a sync reads its next page while the core works through the last one, and is never more than one page ahead of it.
+   * The item core applies the write's events after the call returns, and the next such write on the handle waits for that first
+   * (at most APPLY_WAIT_MS), so a sync reads its next page while the core works through the last one, and is ahead of it only when
+   * the core is held up.
    */
   background?: boolean;
 };
@@ -411,12 +417,49 @@ function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
   return section("mirror", () => writeNodesNow(...args));
 }
 
-/** Per handle: the application of the background writes' events so far, which the next one waits for (WriteOpts.background). */
-const applying = new WeakMap<Db, Promise<void>>();
+/**
+ * Longest a background write is waited for once it committed. A page takes the core a few seconds; one whose steps read git from the
+ * shared clones can take as long as those commands may (many minutes on a slow volume), and every sync lane waits here. Going on is
+ * safe: the events are stored, each is applied once, and an item's events are applied in the order of its pages (src/item/events.ts
+ * applyInOrder).
+ */
+export const APPLY_WAIT_MS = 20_000;
 
-/** Resolves once the item core has applied the events of every background write made so far on this handle. */
-export async function backgroundWritesApplied(db: Db): Promise<void> {
-  await applying.get(db);
+/** A committed background write whose events the item core still applies; `late` once it was waited for in vain. */
+type Applying = { what: string; since: number; done: Promise<void>; late: boolean };
+/** Per handle: the background writes still being applied (WriteOpts.background). */
+const applying = new WeakMap<Db, Set<Applying>>();
+
+/** The background writes of the handle that are past APPLY_WAIT_MS, for a report of what work waits on. */
+export const lateApplying = (db: Db): string[] => [...applying.get(db) ?? []].filter((a) => a.late).map((a) => `${a.what} (${Math.round((Date.now() - a.since) / 1000)} s)`);
+
+/**
+ * Resolves once the item core has applied the events of every background write made so far on this handle, or `waitMs` after the
+ * commit of those it has not: each of these is logged once, with the commands under way, and not waited for again.
+ */
+export async function backgroundWritesApplied(db: Db, waitMs = APPLY_WAIT_MS): Promise<void> {
+  await Promise.all([...applying.get(db) ?? []].filter((a) => !a.late).map(async (a) => {
+    let timer: NodeJS.Timeout | undefined;
+    const over = new Promise<true>((r) => { timer = setTimeout(() => r(true), Math.max(0, a.since + waitMs - Date.now())); });
+    const late = await Promise.race([a.done.then(() => false), over]);
+    clearTimeout(timer);
+    if (!late || a.late) return;
+    a.late = true;
+    const commands = longCommands();
+    console.warn(`core: the events of ${a.what} are still being applied after ${Math.round((Date.now() - a.since) / 1000)} s; going on without them${commands.length ? ` (running: ${commands.slice(0, 5).join(", ")})` : ""}`);
+  }));
+}
+
+/** Notes a committed background write of `nodes` until `done`. */
+function noteApplying(db: Db, nodes: readonly NodeWrite[], done: Promise<void>): void {
+  const refs = nodes.map((w) => `${w.repo}#${w.n.number}`);
+  const a: Applying = { what: `${refs.length} item${refs.length === 1 ? "" : "s"} (${refs.slice(0, 3).join(" ")}${refs.length > 3 ? " …" : ""})`, since: Date.now(), done, late: false };
+  const all = applying.get(db) ?? new Set<Applying>();
+  applying.set(db, all.add(a));
+  void done.then(() => {
+    all.delete(a);
+    if (a.late) console.log(`core: the events of ${a.what} were applied after ${Math.round((Date.now() - a.since) / 1000)} s`);
+  });
 }
 
 /**
@@ -456,7 +499,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
   const live = appSlug();
   if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
   const background = !!opts.background && !db.inTransaction("write");
-  if (background) await applying.get(db);
+  if (background) await backgroundWritesApplied(db);
   // With the names a comment addresses the pipeline by, the core's rows of these items, read before the write: read in it, every
   // item-core step on them would conflict with it. So a step that commits between this read and the write is not seen by the
   // events it hands over (whether the core holds an item, has it closed, or pushed a head itself: mirror-events.ts `changes`);
@@ -484,7 +527,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
       // Before the events are applied: a binding decides whether an author is allowed.
       if (saved.authors.size) db.afterCommit(() => bindAuthors(db, saved.authors));
       if (opts.inside) await opts.inside();
-      if (core) await emitSaved(db, keys, saved, core);
+      if (core) await emitSaved(db, keys, saved, core, { inOrder: background });
     } else if (opts.inside) await opts.inside();
     if (done) db.afterCommit(applied);
   };
@@ -492,8 +535,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
   const o = { pipeline: true, ...(background ? { afterCommit: "background" as const } : {}) };
   if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write, o);
   else await db.write(write, o);
-  // With the ones stored since this write waited: background writers on a handle overlap (the reconcile and the webhook drain).
-  if (done) applying.set(db, Promise.all([applying.get(db), done]).then(() => undefined));
+  if (done) noteApplying(db, nodes, done);
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 
@@ -1043,9 +1085,10 @@ export function fullLockPath(): string {
 // Wraps a client for work that gives way to other work: a full re-sync, which runs beside the incremental sync, and the bulk
 // passes of the periodic process (poll, catch-up, reconcile), which give way to its re-read lane (src/sync/lanes.ts). Before each
 // request it waits while `busy()` (an incremental sync is running, the re-read lane is behind) and, when fewer than `minRemaining`
-// rate-limit points are left, sleeps until the limit resets so the work it gives way to keeps a budget.
+// rate-limit points are left, sleeps until the limit resets so the work it gives way to keeps a budget. With `maxWaitMs` a request
+// goes out after waiting that long, however busy the other work is.
 export type LowPriorityOpts = {
-  busy: () => boolean | Promise<boolean>; minRemaining: number; pollMs?: number;
+  busy: () => boolean | Promise<boolean>; minRemaining: number; pollMs?: number; maxWaitMs?: number;
   wait?: (ms: number) => Promise<void>; pause?: () => Promise<void>;
 };
 /** A client that can wait for its rate limit to reset: a mirror Client, or a test's stand-in. */
@@ -1058,7 +1101,8 @@ export function lowPriority(inner: WaitingQuerier, o: LowPriorityOpts): Querier 
     get resetAt() { return inner.resetAt ?? null; },
     ...(inner.repoMovedTo && { repoMovedTo: (owner: string, name: string) => inner.repoMovedTo!(owner, name) }),
     async query(query: string, variables: object): Promise<Node> {
-      while (await o.busy()) await wait(o.pollMs ?? 2000);
+      const until = Date.now() + (o.maxWaitMs ?? Infinity);
+      while (await o.busy() && Date.now() < until) await wait(o.pollMs ?? 2000);
       if (inner.remaining !== null && inner.remaining < o.minRemaining) {
         await (o.pause ?? (() => inner.sleepUntilReset(`${inner.remaining} points left, full re-sync keeps ${o.minRemaining} for the minute sync`)))();
       }
@@ -1803,8 +1847,10 @@ export function pollRunState(mode: string | null): "stopped" | "finished" | null
 /**
  * A chore after the poll: its name in the log, and its work. `skipped`, when given, is what the run still waits for when the
  * chore is skipped for lack of time: a run of its work already in progress, whose writes the end of the run must not cut.
+ * `besideMs`: the chores lane waits only this long for it and then runs the other chores beside it (work that shares nothing with
+ * them and has time limits of its own).
  */
-export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Promise<void> };
+export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Promise<void>; besideMs?: number };
 
 /**
  * The chores of a sync run that is neither --full nor --repo, whether it polls or not, in the order they run. Building the
@@ -1859,8 +1905,8 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
     // GitHub App installations on accounts that are not allowed owners.
     chore("github app: sweep", async () => Number(await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db))),
     // The cached clones' compaction: git's automatic gc is off for them (src/github/compact.ts). Last, as it may run for minutes;
-    // only in the periodic process, whose repack is not left running by a run that ends.
-    ...(o.compact ? [chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l), undefined, { db }))] : []),
+    // only in the periodic process, whose repack is not left running by a run that ends. The other chores go on beside a long one.
+    ...(o.compact ? [{ ...chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l), undefined, { db })), besideMs: 60_000 }] : []),
   ];
 }
 

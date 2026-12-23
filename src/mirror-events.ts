@@ -100,9 +100,9 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
 
 /**
  * In a sync write, after saveItems: the item events of what it changed (`saved`), stored with the write, and the links it moves,
- * found again once it committed. `core`: coreView, read before the write.
+ * found again once it committed. `core`: coreView, read before the write. `inOrder`: a background page's (emitOn).
  */
-export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView): Promise<void> {
+export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView, o: { inOrder?: boolean } = {}): Promise<void> {
   const side = (pick: "before" | "after"): Seen => {
     const items = new Map<string, ItemSeen>([...saved[pick]].map(([ref, r]) => [ref, seenOf(r)]));
     const comments = new Map<string, CommentSeen[]>([...saved.comments].map(([ref, c]) => [ref, pick === "before" ? c.before.map((id) => ({ id, author: null, at: null })) : c.after.map((x) => ({ id: x.id, author: x.author, at: x.created_at }))]));
@@ -110,7 +110,7 @@ export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core
     for (const [ref, g] of saved.gates) if (g[pick]) opinions.set(ref, opinionsOf(g[pick]!));
     return { items, comments, opinions };
   };
-  await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events));
+  await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events, o));
 }
 
 /**

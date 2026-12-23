@@ -26,7 +26,7 @@ import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { acceptOutside, handleOutside, isOutsidePush, liveCars, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { acceptOutside, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -175,10 +175,12 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     if (seen) await saveOutsideSeen(db, repo, null, now.toISOString());
     if (!train.main) train = { ...train, main: { sha: mainHead, by: "outside", at: now.toISOString() } };
     // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push. Any other
-    // repo lands them with a merge, which checks that they still merge (land.ts).
+    // repo lands them with a merge, so they stay while they merge onto that head.
     if (upToDate && stranded(train, mainHead)) {
       log(`merge ${repo}: the train's bottom car is not built on the default branch head ${short(mainHead)}`);
       train = await handleOutside(ctx, train, mainHead, rebuild);
+    } else if (!upToDate && mergeUnchecked(ctx, train, mainHead)) {
+      train = await acceptOutside(ctx, train, mainHead, rebuild);
     }
   }
   if (!dryRun && upToDate && stranded(train, mainHead)) {
@@ -308,8 +310,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   }
   if (!left) placeFrom.delete(repo);
   // A value wait ends as the running car's time falls, an unreadable head's at its own time; a repin, a red car and a build that took
-  // no PR go on in the next pass.
-  const idle = !left && !landing && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
+  // no PR go on in the next pass, and so do cars not checked against the default branch's head yet (the train's mark is not on it, or
+  // mergeUnchecked: the check failed, or this pass built a car).
+  const unchecked = train.main?.sha !== mainHead || (!upToDate && mergeUnchecked(ctx, train, mainHead));
+  const idle = !left && !landing && !unchecked && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
   return { events, cars: carChanges(repo, before, last), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}), ...(idle ? { idle: true as const } : {}) };
 }
 

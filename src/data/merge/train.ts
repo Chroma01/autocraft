@@ -362,22 +362,27 @@ export async function recordCarLanded(db: Db, r: Omit<Landed, "cars"> & LandedCa
 /** merge_repo_state.batch_size stays NOT NULL until the column is dropped; the train does not read it. */
 const BATCH_SIZE_COLUMN = 20;
 
-/** Sets the default branch head the train accepted, and ends the series of outside pushes it waited on (OutsideSeen). 1 statement. */
-export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promise<void> {
+/**
+ * Sets the default branch head the train accepted, and ends the series of outside pushes it waited on (OutsideSeen); with `marks`,
+ * stores them too. 1 statement.
+ */
+export async function saveMainMark(db: Db, repo: string, mark: MainMark, marks?: TrainMarks): Promise<void> {
   // An upsert of one row with values computed beforehand: a row write, one round trip.
-  await queryDb(db).batch([mainAccepted(db, repo, { mark })], { rows: true });
+  await queryDb(db).batch([mainAccepted(db, repo, { mark, ...(marks ? { marks } : {}) })], { rows: true });
 }
 
 /**
  * A default branch head the train accepts (saveMainMark), with what an outside push that made it rebuild leaves: the times of the
- * repo's outside rebuilds (`outside`) and the outside pushes seen (`history`). Absent ones stay as they are.
+ * repo's outside rebuilds (`outside`) and the outside pushes seen (`history`), and the train's marks (`marks`). Absent ones stay as
+ * they are.
  */
-export type MainAccepted = { mark: MainMark; outside?: OutsideState; history?: readonly OutsidePush[] };
+export type MainAccepted = { mark: MainMark; outside?: OutsideState; history?: readonly OutsidePush[]; marks?: TrainMarks };
 
-function mainAccepted(db: Db, repo: string, { mark, outside, history }: MainAccepted) {
+function mainAccepted(db: Db, repo: string, { mark, outside, history, marks }: MainAccepted) {
   const row = {
     updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null,
     ...(outside ? { outside_state: JSON.stringify(outside) } : {}), ...(history ? { outside_history: JSON.stringify(history) } : {}),
+    ...(marks ? { train_marks: JSON.stringify(marks) } : {}),
   };
   return queryDb(db).k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, ...row })
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(Object.keys(row) as (keyof typeof row)[])));
@@ -519,12 +524,15 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
 /**
  * What the train remembers of the repo's PRs from pass to pass, by PR number: `unreadable`, a head its clone could not read (src/merge/train/pass.ts
  * unreadable heads: `fails` in a row, out of cars until `until`, null past the last period); `single`, the PR head and default branch
- * head of the last car-of-one try. `at`: when each was noted. `version`: the code version that noted them (a release forgets them).
+ * head of the last car-of-one try. `at`: when each was noted. `merges`: the default branch head and the stack's top tip of the last
+ * check that found every car to merge onto that head (src/merge/train/outside.ts mergeUnchecked). `version`: the code version that
+ * noted them (a release forgets them).
  */
 export type TrainMarks = {
   version: string | null;
   unreadable: Record<string, { head: string; why: string; fails: number; until: string | null; at: string }>;
   single: Record<string, { head: string; main: string; at: string }>;
+  merges?: { head: string; tip: string };
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */
@@ -533,7 +541,7 @@ export async function loadTrainMarks(db: Db, repo: string): Promise<TrainMarks> 
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["train_marks"]).where("repo", "=", repo));
   try {
     const v = JSON.parse(r?.train_marks ?? "{}") as Partial<TrainMarks>;
-    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {} };
+    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {}, ...(v.merges ? { merges: v.merges } : {}) };
   } catch {
     return { version: null, unreadable: {}, single: {} };
   }

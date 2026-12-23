@@ -99,9 +99,9 @@ export type StepContext = {
   db: Db;
   /**
    * `resumes`: times the job resumed after a runner stop or restart (src/runner/resuming.ts); 0 on its first run.
-   * `requestedAt`: when the job was queued, where the runner knows it.
+   * `requestedAt`: when the job was queued, where the runner knows it. `repo`: the job's repo (jobs.repo).
    */
-  job: { id: number; requestedBy: string; startedAt: string; resumes: number; requestedAt?: string };
+  job: { id: number; requestedBy: string; startedAt: string; resumes: number; requestedAt?: string; repo?: string | null };
   params: Params;
   /** One line shown on the dashboard while the job runs. */
   progress(text: string): Promise<void>;
@@ -303,7 +303,7 @@ export const STEPS: StepDef[] = [
     stage: runStage("prioritize"),
     requires: "operator",
     models: ["jev", "haiku"],
-    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 30000, default: 1000, help: "items sent to Jev in this job" }],
+    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 30000, default: 500, help: "items sent to Jev in this job" }],
     run: async (ctx) => {
       const { runPrioritize } = await import("../priority/index.ts");
       const r = await runPrioritize(ctx.db, { limit: Number(ctx.params.limit), onSent: ctx.handled, cancelled: ctx.cancelled, log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
@@ -320,7 +320,7 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     exclusive: "dupes",
     models: ["jev", "haiku"],
-    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 2000, help: "pairs to check in this job" }],
+    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 500, help: "pairs to check in this job" }],
     run: async (ctx) => {
       const { runDupes } = await import("../dupes/index.ts");
       const r = await runDupes(ctx.db, { limit: Number(ctx.params.limit), onHandled: ctx.handled, progress: ctx.progress, cancelled: ctx.cancelled, timeUp: ctx.timeUp, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
@@ -639,7 +639,9 @@ export const STEPS: StepDef[] = [
     params: [{ name: "repo", label: "Repo", kind: "repo", help: "the repo to pass; without one, the repo due longest" }],
     run: async (ctx) => {
       const { mergeStep } = await import("./core-steps.ts");
-      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes, epoch: currentScope()?.lease?.epoch ?? null }, ...(ctx.params.repo ? { repo: String(ctx.params.repo) } : {}), log: ctx.log, timeUp: ctx.timeUp });
+      // The jobs the schedule queues name their repo in their row alone (queueMergeJobs); a person's names it as the param.
+      const repo = ctx.params.repo ?? ctx.job.repo;
+      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes, epoch: currentScope()?.lease?.epoch ?? null }, ...(repo ? { repo: String(repo) } : {}), log: ctx.log, timeUp: ctx.timeUp });
       // Never ctx.handled: the daily merge limit shares this step's name and counts the items its jobs handled.
       ctx.acted(r.did);
       return r.note ?? `${r.did} merge events`;

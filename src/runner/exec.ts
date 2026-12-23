@@ -249,7 +249,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
   const sliceMs = o.deadlineMin !== null ? o.deadlineMin * 60_000 * SLICE_SHARE : null;
   const ctx: StepContext = {
     db,
-    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0), requestedAt: row.requested_at },
+    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0), requestedAt: row.requested_at, repo: row.repo },
     params,
     async progress(text) {
       const t = Date.now();
@@ -269,9 +269,11 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     timeUp: async () => sliceMs !== null && await pulse.timeUp(sliceMs),
     sliceEndsAt: () => (sliceMs === null ? null : Date.parse(startedAt) + sliceMs),
   };
+  const switchedOff = async (): Promise<boolean> => row.requested_by === AUTOPILOT_USER && !await liveWrites(db);
   setCallContext({ jobId: id, step: step.name, stage: step.stage, class: step.priority ?? 0, ...(typeof params.repo === "string" && { repo: params.repo }), cancelled: ctx.cancelled,
     // Model calls (local and remote) are withdrawn when the pipeline is switched off, not during a drain: running jobs finish with their calls.
-    stopping: async () => await ctx.cancelled() || (row.requested_by === AUTOPILOT_USER && !await liveWrites(db)),
+    stopping: async () => await ctx.cancelled() || await switchedOff(), switchedOff, resumed: ctx.job.resumes > 0,
+    ...(o.deadlineMin !== null && { deadlineAt: Date.parse(startedAt) + o.deadlineMin * 60_000 }),
     ...(typeof params.repo === "string" && { repoOff: async () => (await snapshotTrackedRepos(db)).get(params.repo as string)?.enabled === false }) });
   try {
     // One reading of the settings table serves the step's reads; the keys it polls to stop or throttle stay live.
