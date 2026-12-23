@@ -304,8 +304,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   }
   if (!left) placeFrom.delete(repo);
   // A value wait ends as the running car's time falls, an unreadable head's at its own time; a repin, a red car and a build that took
-  // no PR go on in the next pass, and so does an outside push the cars could not be checked against (the train's mark is not on the head).
-  const idle = !left && !landing && train.main?.sha === mainHead && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
+  // no PR go on in the next pass, and so do cars not checked against the default branch's head yet (the train's mark is not on it, or
+  // mergeUnchecked: the check failed, or this pass built a car).
+  const unchecked = train.main?.sha !== mainHead || (!upToDate && mergeUnchecked(ctx, train, mainHead));
+  const idle = !left && !landing && !unchecked && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
   return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}), ...(idle ? { idle: true as const } : {}) };
 }
 
