@@ -30,6 +30,7 @@ import type { SessionReport } from "../src/task/contract.ts";
 import { applyCommands, withAnswers } from "../src/commands/apply.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
+import { trackRepo } from "./helpers/repos.ts";
 
 const BASE = "a".repeat(40), MOVED = "b".repeat(40), PUSHED = "c".repeat(40);
 const AT = "2026-11-29T00:00:00Z";
@@ -334,6 +335,7 @@ test("a rate-limited live read before a task's push is a refusal, not an error t
 
 test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await trackRepo(db, "app");
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
   await reloadRepoOwners(db);
   const MAIN = "d".repeat(40);
@@ -369,6 +371,7 @@ const lintTree = (): TreeReader => ({
 const lintFile = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
 const freshLintDb = async (): Promise<Db> => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await trackRepo(db, "app");
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
   await reloadRepoOwners(db);
   return db;
@@ -529,6 +532,7 @@ test("a change too large for a build task is a problem of the change, with no bu
 
 test("the gate's wait for its build task ends at once when a write in its process ends the task", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await trackRepo(db, "app");
   const queue = async () => await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
   for (const end of [(id: number) => cancelTasks(db, { ids: [id] }, "mira"), (id: number) => failQueuedTasks(db, [{ id, summary: "no environment" }], AT)]) {
     const id = await queue();
@@ -556,6 +560,7 @@ console.log("ended");
 test("a job process on SQLite stays alive in the gate's wait until another process ends the build task", { timeout: 30_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
   const file = join(mkdtempSync(join(SCRATCH, "gate-")), "t.db");
   const db = await connectDb(file);
+  await trackRepo(db, "app");
   const id = await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
   const child = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", WAITER, file, String(id)], {
     stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, AUTOCRAFT_REMOTE_TIME_SCALE: "0.01" },
