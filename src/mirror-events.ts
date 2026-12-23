@@ -240,10 +240,10 @@ const mergeableOf = (m: string | null): "mergeable" | "conflicting" | "unknown" 
  * CONFLICTING when another lands changes only that) and the time of the read, so a reading that repeats an earlier one after
  * another came between (red, a rerun pending, red again) is a new event.
  */
-export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string; mergeable?: string | null; merge_state?: string | null; read_at: string }[]): Promise<void> {
-  if (!rows.length || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
+export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string; mergeable?: string | null; merge_state?: string | null; read_at: string }[], more: readonly ItemEvent[] = []): Promise<void> {
+  if (!(rows.length + more.length) || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
   const at = new Date().toISOString();
-  await emit(db, ...rows.map((r): ItemEvent => ({ item: { repo: r.repo, number: r.number }, at, key: `checks:${r.head_oid}:${r.overall}:${hash(r.checks)}:${r.mergeable ?? ""}:${r.merge_state ?? ""}:${r.read_at}`, kind: "checks-changed", head: r.head_oid })));
+  await emit(db, ...rows.map((r): ItemEvent => ({ item: { repo: r.repo, number: r.number }, at, key: `checks:${r.head_oid}:${r.overall}:${hash(r.checks)}:${r.mergeable ?? ""}:${r.merge_state ?? ""}:${r.read_at}`, kind: "checks-changed", head: r.head_oid })), ...more);
 }
 
 function hash(s: string): string {

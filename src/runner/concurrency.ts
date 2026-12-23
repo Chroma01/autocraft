@@ -172,15 +172,15 @@ export async function jobBlockOf(db: Db, steps: Map<string, StepDef>, want: Want
   // `active`: the queued and running jobs, read once by a caller that asks many times while no job changes.
   const jobsIn = async (states: LiveState[] = ["queued", "running", "waiting"]): Promise<Active[]> => (o.active ? o.active.filter((j) => (states as string[]).includes(j.state)) : await activeJobs(db, states));
   const held = [...await jobsIn(o.states), ...(o.reserved ?? [])].filter((j) => j.step === want.step);
+  const shared = SHARED_STEPS.get(want.step);
   const same = [...held, ...(o.extra ?? []).filter((j) => j.step === want.step)];
   if (!o.precheck) {
     const w: Work = { repo: want.repo, number: want.number ?? null, approved: !!want.approved, perItem: !!want.perItem, task: want.task ?? null };
-    // Jobs of a shared step (steps.ts SHARED_STEPS) hold one back only once as many as may run at once are there.
-    const shared = SHARED_STEPS.get(want.step);
-    const clash = shared !== undefined ? same[shared - 1] : same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j), task: taskOf(j.params) }, w));
+    // A shared step (steps.ts SHARED_STEPS) runs one job per repo, and one that names none, up to its own limit.
+    const clash = shared !== undefined ? same.find((j) => j.repo === want.repo) ?? same[shared - 1] : same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j), task: taskOf(j.params) }, w));
     if (clash) return { kind: "same", job: clash };
   }
-  const cap = want.perItem ? Infinity : o.cap ?? await stepParallel(db);
+  const cap = want.perItem || shared !== undefined ? Infinity : o.cap ?? await stepParallel(db);
   if (cap !== Infinity) {
     let untaken = o.untaken;
     // A parked job holds no process and no repo of the capacity: it only counts as the same work.

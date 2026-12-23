@@ -1059,7 +1059,7 @@ async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<num
       const stored = await loadPrHeadFailures(ctx.db, ctx.repo, car.tip);
       if (stored?.state !== "read" || !car.ciRerunAt || stored.readAt > car.ciRerunAt) continue;
       const failing = storedFailing(stored.keys);
-      await learnFlakes(ctx.db, ctx.repo, car.tip, passedSince(failing, new Set(failing.flatMap((t) => (t.check ? [t.check] : [])))), ctx.now);
+      await learnFlakes(ctx.db, [{ repo: ctx.repo, head: car.tip, seen: passedSince(failing, new Set(failing.flatMap((t) => (t.check ? [t.check] : [])))) }], ctx.now);
     }
   }
 }

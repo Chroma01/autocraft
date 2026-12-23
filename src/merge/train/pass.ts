@@ -181,6 +181,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   }
   // A car with new failures that waits for its triage, its model read or the car below: nothing is stacked on it (step 5).
   let red: Car | null = null;
+  // This pass tried a landing: one that did not go through (a leased PR, a read that failed, no room today) is tried again next pass.
+  let landing = false;
   if (!dryRun) {
     // 2. A landing that pushed but did not record; cars a member left (it is no longer queued at its car head); cars whose CI did
     // not start; every car's runs.
@@ -212,6 +214,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       if (await singleDue(ctx, first, mainHead)) plan = await singleLanding(ctx, train, mainHead, gone);
     }
     if (plan.kind !== "none") {
+      landing = true;
       const from = events.length;
       train = await land(ctx, train, plan, green);
       // A PR that left a car while it landed (pushed to meanwhile, or refused by the guard) stays out of new cars in this pass.
@@ -296,7 +299,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     await emit({ kind: "car-place", item: w.item, head: w.head, place });
   }
   if (!left) placeFrom.delete(repo);
-  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}) };
+  // A value wait ends as the running car's time falls, an unreadable head's at its own time; a repin, a red car and a build that took
+  // no PR go on in the next pass, and so does an outside push the cars could not be checked against (the train's mark is not on the head).
+  const idle = !left && !landing && train.main?.sha === mainHead && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
+  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}), ...(idle ? { idle: true as const } : {}) };
 }
 
 /** The sweep of ended cars. Cleanup only: a failure here never undoes or hides what the pass did. */
