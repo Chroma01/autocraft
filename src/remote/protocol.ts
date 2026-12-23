@@ -308,6 +308,11 @@ export type TaskBundle = {
    * which the dashboard enforces on each tool call (src/remote/tools.ts callTaskTool); absent, every workspace tool.
    */
   workspaceTools?: string[];
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the session changes code or checks a fix-up, so its item tools
+   * give it only reviews by people with checked write access (src/remote/tools.ts callTaskTool).
+   */
+  writersOnly?: true;
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;

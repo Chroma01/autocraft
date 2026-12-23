@@ -61,6 +61,8 @@ export type WorkspaceCallRequest = {
    * The harness is told (--allowedTools) and the dashboard refuses any other workspace tool (TaskBundle.workspaceTools).
    */
   tools?: readonly WorkspaceToolName[];
+  /** The item tools give the session only writers' reviews (TaskBundle.writersOnly). */
+  writersOnly?: boolean;
   /**
    * A read-only sibling: the call shares the workspace with other siblings (a review's specialist passes) instead of holding it
    * alone. It needs `tools` without edit and write, and binds only while no call holds the workspace alone (bindWorkspaceCall).
@@ -130,7 +132,7 @@ export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<Tas
     referenceRepo: r.referenceRepo && extra.includes(REFERENCE_SERVER) ? r.referenceRepo : null,
     bundle: {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
-      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }),
+      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }), ...(r.writersOnly && { writersOnly: true as const }),
       ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
       hints: { claude: { args: workspaceClaudeArgs(r, servers), ...(agents !== undefined && { agents }) } },
     },

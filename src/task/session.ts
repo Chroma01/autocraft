@@ -8,14 +8,14 @@ import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Q
 import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { loadComments, loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
-import { loginsWithRole } from "../data/access/index.ts";
+import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
 import { appSlug, ownLoginTest } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
-import { outsideAccess, writersDiscussion } from "./review/outside-access.ts";
-import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
+import { outsideAccess, writersDiscussion, writersOf } from "./review/outside-access.ts";
+import { DISCUSSION_QUERY, discussionPeople, fitDiscussion, ISSUE_DISCUSSION_QUERY, liveEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
+import { IssueTextUnreadError, issueTextUnreadEnd, pinnedIssue } from "./pinned-issue.ts";
 import {
   addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
@@ -163,11 +163,12 @@ export type TurnReply = { callId: string; report: SessionReport | null; error?: 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
   /**
-   * The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's
-   * from the mirror. With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
+   * The title, body and discussion (src/task/review/discussion.ts), read live and whole: sessionInput fits it to its budget. For a
+   * `task` that plans or implements an issue they are as at the maintainer's command (src/task/pinned-issue.ts), and `pinned`.
+   * With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
    * every open one with its newest comment (`open`, openFindings), and the head GitHub gave (`head`).
    */
-  item(db: Db, item: ItemKey, o?: { settled: (id: string, at: string) => boolean }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string }>;
+  item(db: Db, item: ItemKey, o?: { settled?: (id: string, at: string) => boolean; task?: Task }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string; pinned?: true }>;
   /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
@@ -247,7 +248,8 @@ const ageMs = (s: ItemSession, at: string): number => Date.parse(at) - Date.pars
 
 /**
  * The item's session for a task of `form`. Pushing: the live one, unless `fresh` (a later try starts a fresh session, design
- * 3.5), one of its prompts was not gated (ItemSession.gated), or it is past SESSION_TURNS_MAX or SESSION_AGE_MS, which are ended first. Read-only: always a new one, so a review never
+ * 3.5, and so does a review takeover), one of its prompts was not gated (ItemSession.gated), or it is past SESSION_TURNS_MAX or
+ * SESSION_AGE_MS, which are ended first. Read-only: always a new one, so a review never
  * shares a tree or a harness session with another task.
  */
 export async function sessionFor(db: Db, item: ItemKey, form: SessionForm, at: string, o: { fresh?: boolean; workspace?: WorkspaceDeps } = {}): Promise<ItemSession> {
@@ -322,29 +324,38 @@ const ghText = async (args: string[]): Promise<string> => {
   return r.out;
 };
 
-/** The pull request's discussion read live with DISCUSSION_QUERY; a failed read is infra (layer github), so nobody's words are lost silently. */
-async function livePr(repo: string, number: number): Promise<LivePr> {
-  const r = await gh(["api", "graphql", "-f", `query=${DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`]);
+/**
+ * The item's discussion read live, which tells an app from a person (the mirror keeps no account type of a comment's author); a
+ * failed read is infra (layer github), so nobody's words are lost silently.
+ */
+async function liveDiscussion(repo: string, number: number, kind: "pr" | "issue"): Promise<LivePr> {
+  const r = await gh(["api", "graphql", "-f", `query=${kind === "pr" ? DISCUSSION_QUERY : ISSUE_DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`]);
   if (r.code !== 0) throw new InfraError("github", `the discussion of ${repo}#${number} could not be read: ${r.err.trim().split("\n")[0] || `gh exited ${r.code}`}`);
-  const pr = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null } | null } }).data?.repository?.pullRequest;
-  if (!pr) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
-  return pr;
+  const found = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null; issue?: LivePr | null } | null } }).data?.repository;
+  const item = kind === "pr" ? found?.pullRequest : found?.issue;
+  if (!item) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
+  return item;
 }
 
 export const inputDeps: InputDeps = {
   async item(db, item, o) {
     const k = refKey(item.repo, item.number);
+    if (o?.task && (isIssueReview(o.task) || o.task.kind === "plan" || o.task.kind === "implement")) {
+      // An issue review that work follows without coming back gives that work its instructions, so it reads the same text.
+      const state = await loadItemRow(db, item);
+      const then = o.task.kind === "plan" || o.task.kind === "implement" ? o.task.kind : state?.afterReview;
+      if (then === "plan" || then === "implement") return await pinnedIssue(db, item, state, then, o.task.kind === "plan" ? o.task.instruction : null);
+    }
+    const settled = o?.settled;
     const row = (await loadItems(db, [{ repo: item.repo, number: item.number }], "text")).get(k);
-    const [own, staff] = await Promise.all([ownLoginTest(db, item.repo), loginsWithRole(db, ["operator", "maintainer"])]);
-    const w: Writers = { own, itemAuthor: row?.author ?? null, staff: new Set(staff.map((l) => l.toLowerCase())) };
-    const pr = row?.kind === "pr" ? await livePr(item.repo, item.number) : null;
-    const entries = pr ? liveEntries(pr, w)
-      : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
-        .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
-    const access = pr && o ? await outsideAccess(db, item.repo, pr, own) : null;
-    const outside = pr && o && access ? outsideFindings(pr, own, access, o.settled) : [];
+    const own = await ownLoginTest(db, item.repo);
+    const live = row ? await liveDiscussion(item.repo, item.number, row.kind === "pr" ? "pr" : "issue") : {};
+    const w: Writers = { own, itemAuthor: row?.author ?? null, writers: await writersOf(db, item.repo, discussionPeople(live, own)) };
+    const pr = row?.kind === "pr" ? live : null;
+    const access = pr && settled ? await outsideAccess(db, item.repo, pr, own) : null;
+    const outside = pr && settled && access ? outsideFindings(pr, own, access, settled) : [];
     const open: OutsideRef[] | undefined = pr && access ? openFindings(pr, own, access) : undefined;
-    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
+    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: liveEntries(live, w), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
   },
   async standing(db, item) {
     const [row, tracked] = await Promise.all([loadItemRow(db, item), loadTrackedRepos(db, [item.repo])]);
@@ -544,7 +555,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item, o.rows);
   // The inputs' reads go out together: each level of their awaits is one round trip, not one per read.
   const [read, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await db.together(() => Promise.all([
-    d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
+    d.item(db, task.item, { task }), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), task.restricted ? Promise.resolve([]) : d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run, o.rows), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo, o.rows),
@@ -555,7 +566,9 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]));
   // A session that changes code and a fix-up's check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
-  const item = gatedTask(task) ? { ...read, comments: await writersDiscussion(db, task.item.repo, read.comments) } : read;
+  // What they may not hear is taken out first, so it takes no room in the budget.
+  const heard = gatedTask(task) ? await writersDiscussion(db, task.item.repo, read.comments) : read.comments;
+  const item = { ...read, comments: fitDiscussion(heard, read.pinned ? { pinned: true } : {}) };
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
@@ -624,6 +637,13 @@ const commitMessage = (task: Task, report: SessionReport): string => {
 };
 
 const failed = (why: string, cannot?: CannotBlock): RunEnd => ({ end: "outcome", outcome: "failed", why, ...(cannot && { cannot }) });
+/** `end` with, when it failed or the gate could not run, what the session's pushed report `of` said of the outside findings (src/item/reduce.ts outsideBlockers). */
+function keepOutside(end: RunEnd, of: OutcomeEnd): RunEnd {
+  const { outside, outsideN } = of.result;
+  if (end.end === "infra" || end.end === "source-size" || end.end === "packages-missing") return outside ? { ...end, outside } : end;
+  if (end.end !== "outcome" || end.outcome !== "failed" || (!outside && outsideN === undefined)) return end;
+  return { ...end, result: { summary: end.why, ...end.result, ...(outside && { outside }), ...(outsideN !== undefined && { outsideN }) } };
+}
 /** The model a session ran on, kept on its result for the note line of a reply posted on GitHub. */
 function withModel(end: RunEnd, model: string | undefined): RunEnd {
   if (!model || end.end !== "outcome" || !end.result) return end;
@@ -1114,7 +1134,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
         (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note, reviewOnly(task))}`);
     }
-    session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
+    // A takeover works in the words of people with write access only: an earlier task's conversation may hold anyone's comments.
+    session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1 || task.trigger.preset === "takeover", workspace: w });
     await bindTaskSession(db, task.id, session.id);
     const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
     // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.
@@ -1156,6 +1177,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     if (e instanceof SourceTooLargeError) {
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
       return (ended = sourceSizeEnd(task, kind.seed(task).at === "default-head", e.sha, e, e.message));
+    }
+    // An issue whose text at the maintainer's command cannot be read back: a maintainer decides, and no model ran.
+    if (e instanceof IssueTextUnreadError) {
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = issueTextUnreadEnd(e));
     }
     // A commit AutoCraft's clone lacks objects of, which its repair did not bring: no try and no infra failure, the item waits for a new head.
     if (e instanceof CloneIncompleteError) {
@@ -1583,7 +1609,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
   // try pushes it again when the push failed in the github layer (implement's beforeRun).
   const recordGate = async (st: GateStageRow, g: GateResult): Promise<void> =>
-    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g, ...(st.data.input.given && { given: st.data.input.given }) });
+    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g, ...(st.data.input.given && { given: st.data.input.given }), ...(st.data.input.issueTitle !== undefined && { issueTitle: st.data.input.issueTitle }) });
   const settled = async (st: GateStageRow, g: GateResult): Promise<void> => {
     await endStage(db, run.id, st.stage, g, c.now());
     await recordGate(st, g);
@@ -1628,22 +1654,22 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     if (g.infra) {
       // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
       await c.stopIfEnded();
-      return gateInfraEnd(task, c.seed.at === "default-head", g.infra);
+      return keepOutside(gateInfraEnd(task, c.seed.at === "default-head", g.infra), end);
     }
     if (g.cannot) {
       await c.stopIfEnded();
-      return failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot);
+      return keepOutside(failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot), end);
     }
     if (g.step === "lease" || g.step === "push") {
       await c.stopIfEnded();
-      return superseded(g);
+      return keepOutside(superseded(g), end);
     }
     const why = g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ");
     if (refusals >= GATE_REFUSALS_MAX) {
       const outside = await outsideRefusal(task, c.input, g.problems, (id) => (c.deps.inputs?.reviewedDiff ?? inputDeps.reviewedDiff)(db, id));
       if (outside) return outside;
       const prot = g.problems.find((p) => p.code === "protected-path");
-      return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
+      return keepOutside(failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined), end);
     }
     refusals++;
     followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));
@@ -1795,13 +1821,13 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
 
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
     if (!change) {
-      if (emptyAsks++ >= 1) return failed("the session reported a change, but the tree holds none");
+      if (emptyAsks++ >= 1) return keepOutside(failed("the session reported a change, but the tree holds none"), end);
       followUp(NO_CHANGE_MESSAGE, NO_CHANGE_FRESH_MESSAGE);
       continue;
     }
-    if ("fails" in change) return failed(change.fails);
+    if ("fails" in change) return keepOutside(failed(change.fails), end);
     if ("unusable" in change) {
-      if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
+      if (unusableAsks++ >= 1) return keepOutside(failed(`the change could not be taken from the tree: ${change.unusable}`), end);
       followUp(unusableMessage(change.unusable), unusableMessage(change.unusable, { fresh: true }));
       continue;
     }
@@ -1810,6 +1836,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       input: {
         repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
         scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }), ...(c.given && { given: c.given }),
+        ...(task.kind === "implement" && { issueTitle: c.input.item.title }),
       },
     };
     const stage = gateStage(at.callId);
@@ -1917,7 +1944,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
     servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
-    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(o.as?.agents && { agents: o.as.agents }),
+    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(gatedTask(o.task) && { writersOnly: true }), ...(o.as?.agents && { agents: o.as.agents }),
     ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }

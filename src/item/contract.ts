@@ -130,6 +130,8 @@ export type PartState = "planned" | "listed" | "dropped" | "fixed";
  * but for a fix-up check's own finding (`check`: a check listed it, in its own words) and the stored app's follow-ups.
  */
 export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string; access?: "write" | "app" | "asked"; check?: true; unconfirmed?: "again" | "settled" };
+/** Why open outside findings start no fix-up before the merge (src/task/outside.ts outsideLeft). */
+export type OutsideWhy = "fixes-off" | "cannot-push" | "failed" | "used-up";
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;
@@ -643,7 +645,7 @@ export type ChangesRequested = {
   reviews?: StandingReview[];
   clock?: string | null;
   takeoverAt?: string | null;
-  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
+  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; reading?: number; leftOut?: string[]; at: string } };
 };
 export type QuestionState = "open" | "answered" | "withdrawn";
 
@@ -872,10 +874,10 @@ export type ItemRow = {
    */
   outsideN?: number;
   /**
-   * The open outside findings at the head no fix-up works through before the merge (ReviewFacts.outside `left`): automatic fixes
-   * are off for the repo, or the approval's outside fix-ups are used up. The status comment names them. Absent: none.
+   * The open outside findings at the head no fix-up works through before the merge, and why (ReviewFacts.outside `left`). The status
+   * comment names them. Absent: none.
    */
-  outsideLeft?: { why: "fixes-off" | "used-up"; head: string; findings: OutsideRef[] };
+  outsideLeft?: { why: OutsideWhy; head: string; findings: OutsideRef[] };
   version: number;
   updatedAt: string;
 };
@@ -982,13 +984,15 @@ export type Tries = {
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
  * (TaskTrigger.carFix), which never counts toward the PR's own ci-fix tries, or `ci-fix:main` for an ejected PR's CI fix on the
- * moved default branch (TaskTrigger.onMain), whose tries count apart from those of the CI fix on the car's base.
+ * moved default branch (TaskTrigger.onMain), whose tries count apart from those of the CI fix on the car's base, or `fix:outside`
+ * for a fix-up for outside findings alone (TaskTrigger.outsideOnly), whose tries and the parts' fix-ups' never count for each other.
  */
-export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car" | "ci-fix:main";
+export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car" | "ci-fix:main" | "fix:outside";
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
-export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown; onMain?: unknown } }): TriesKey | null {
+export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown; onMain?: unknown; outsideOnly?: unknown } }): TriesKey | null {
   if (task.kind === "ci-fix" && task.trigger?.carFix) return "ci-fix:car";
   if (task.kind === "ci-fix" && task.trigger?.onMain) return "ci-fix:main";
+  if (task.kind === "fix" && task.trigger?.outsideOnly) return "fix:outside";
   if (task.kind !== "do") return task.kind;
   const id = task.id ?? task.taskId;
   return id === undefined ? null : `do:${id}`;
@@ -1244,13 +1248,14 @@ export type ReviewFacts = {
   /**
    * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: a reading is stored at the head (a
    * failed read counts: nothing waits on it), or the read was sent there (src/item/next.ts outsideReadEffect). `fresh`: the findings
-   * of a reading there that worked that no outside part settles (freshOutside). `left`: why none of them starts a fix-up (a switch
-   * pauses fix-ups, or the approval's outside fix-ups are used up); absent when they do. `capped`: a fix-up changes no file for
+   * of a reading there that worked that no outside part settles (freshOutside). `left`: why none of them starts a fix-up
+   * (outsideLeft); absent when they do. `newer`: the time of review activity no reading holds yet (newerActivity), which gets a read
+   * at the same head. `capped`: a fix-up changes no file for
    * outside findings (TaskTrigger.outsideLast, outsideCapped). `updated`: AutoCraft's own update or conflict-merge task pushed the
    * head, so no read is sent there: such a merge rarely changes the findings, and a move of the default branch updates every queued
    * PR at once. The fix-up's listing and the landing still read.
    */
-  outside?: { read: boolean; fresh: OutsideRef[]; left?: "fixes-off" | "used-up"; capped: boolean; updated?: true };
+  outside?: { read: boolean; fresh: OutsideRef[]; left?: OutsideWhy; newer?: string; capped: boolean; updated?: true };
 };
 
 /**
@@ -1281,8 +1286,17 @@ export type MergeFacts = {
    * refused landing of a car (`batch`) counts only while the PR is in that car.
    */
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
-  /** From the access tables: the person the merge runs as still has write access; true when it runs as the app. */
+  /**
+   * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
+   * stored, since every landing reads it live (src/merge/train/land.ts approverBlocks).
+   */
   approverCanWrite: boolean;
+  /**
+   * The landing could not read the approver's write access APPROVER_READ_FAILURES times in a row since their approval, the last
+   * counted at `at`, and the PR left its car: its merge waits the approver-read backoff, and the item reads the access again
+   * (FactsDeps.approverAccess). A later check of it, from any source, or a new approval ends it. Absent or null: none.
+   */
+  approverUnread?: { login: string; failures: number; at: string } | null;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */
   humanRule: CannotRule | null;
   /**

@@ -14,7 +14,8 @@ import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
 import { isRateLimited, rateLimited } from "../github/unsent.ts";
 import { emit } from "../item/events.ts";
-import { readOutside } from "../task/outside.ts";
+import { readCovers, readOutside } from "../task/outside.ts";
+import { loadOutsideReads } from "../data/task/index.ts";
 import { leftOut, uncounted } from "../task/review/outside-access.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
@@ -24,6 +25,7 @@ import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guar
 import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghPrReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
+import { TAKEOVER_READING } from "../task/takeover-text.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
@@ -502,9 +504,13 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
  * Reads the PR's open outside findings live and stores the reading under the head the effect was sent for (readOutside), worked or
  * failed; when GitHub gives another head it stores nothing (that head has its own effect). Then it tells the item: fresh findings
  * start a fix-up. Nothing waits on it. A read GitHub's rate limit held back is thrown, so the outbox sends it again and no failure
- * is counted.
+ * is counted. One sent for review activity (`after`) that a reading taken since holds reads nothing.
  */
 async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promise<unknown> {
+  if (e.after !== undefined) {
+    const read = (await loadOutsideReads(db, [e.item])).get(itemId(e.item));
+    if (read?.open && read.head === e.head && readCovers(read.at, e.after)) return { head: e.head, covered: read.at };
+  }
   const at = new Date().toISOString();
   const r = await readOutside(db, d.querier(), e.item, e.head, at, isRateLimited);
   await emit(db, { item: e.item, at, kind: "outside-read", head: e.head, readAt: at });
@@ -519,6 +525,7 @@ async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promis
  */
 async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const { repo, number } = e.item;
+  if (e.reading !== TAKEOVER_READING) return { skipped: "the requested changes were read by an earlier version: the takeover starts again" };
   const q = d.querier();
   const read = await readGate(db, q, repo, number, (line) => console.log(line), new Date().toISOString());
   if ("failures" in read) throw new InfraError("github", `${itemId(e.item)}: its reviews could not be read before the dismissal`);

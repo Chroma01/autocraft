@@ -734,6 +734,8 @@ CREATE TABLE IF NOT EXISTS review_gates (
   failures INTEGER NOT NULL DEFAULT 0, -- live reads that failed since the last success
   reviews TEXT,                       -- JSON: each writer's latest APPROVED or CHANGES_REQUESTED review ({login, state, at})
   failed_at TEXT,                     -- ISO time of the last failed live read
+  approver_failures INTEGER NOT NULL DEFAULT 0, -- failed reads in a row of the approver's write access at a landing, one per outage window
+  approver_failed_at TEXT,            -- ISO time of the last of them
   PRIMARY KEY (repo, number)
 );
 

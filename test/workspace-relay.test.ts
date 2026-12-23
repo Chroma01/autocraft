@@ -26,8 +26,11 @@ import { insertSession } from "../src/data/task/index.ts";
 import { endItemSessions } from "../src/task/stop.ts";
 import { turnTools } from "../src/task/session.ts";
 import { bundleOf } from "../src/remote/calls.ts";
-import { callTaskTool, taskLease } from "../src/remote/tools.ts";
+import { callTaskTool, taskLease, type TaskLease } from "../src/remote/tools.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { writeTestSnapshot } from "./test-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { savePermissions } from "../src/data/access/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-relay-"));
@@ -56,11 +59,11 @@ describe("workspace relay", async () => {
   const request = (workspaceId: number) => ({ workspaceId, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top" as const, effort: "medium" as const, stdin: "x", timeoutSeconds: 600, maxTurns: 50, items: [{ repo: "photocraft", number: 7 }], servers: ["items"] });
 
   /** A ready workspace with a leased session call bound to it; `promptId`: a task turn's, whose workspace tools it gets (turnTools). */
-  const session = async (promptId?: string): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
+  const session = async (promptId?: string, writersOnly = false): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
     const now = new Date().toISOString();
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
     const tools = promptId === undefined ? undefined : turnTools(promptId, true);
-    await queueWorkspaceCall(db, { ...request(ws), ...(promptId !== undefined && { promptId }), ...(tools && { tools }) });
+    await queueWorkspaceCall(db, { ...request(ws), ...(promptId !== undefined && { promptId }), ...(tools && { tools }), writersOnly });
     const r = await claimCall(db, caller, { requestId: `ws-relay-claim-${++claims}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.7", harness: "claude", harnessVersion: "2", tiers: { top: "opus" } }, async () => true);
     assert.ok(r.lease, JSON.stringify(r));
     const lease = r.lease;
@@ -120,6 +123,52 @@ describe("workspace relay", async () => {
     assert.equal(await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws)), undefined, "a refused call never reaches the workspace");
     assert.equal((await bundleOf(db, s.secret))?.workspaceTools, undefined, "the helper is not sent the list; the harness gets it as --allowedTools");
     await submitCall(db, s.secret, ok);
+  });
+
+  test("the item tools give a session that changes code no review by a person without write access", { timeout: 20_000 }, async () => {
+    const review = (id: string, author: string) => ({ repo: "photocraft", number: 7, id, kind: "review", author, created_at: "2026-01-01T00:00:00Z", body: `Words of ${author}`, review_state: "COMMENTED" });
+    await db.run(db.k.insertInto("comments").values([review("r1", "Mira"), review("r2", "sam")]));
+    const checkedAt = new Date().toISOString();
+    await savePermissions(db, [{ login: "mira", repo: "photocraft", permission: "write", checkedAt }, { login: "sam", repo: "photocraft", permission: "read", checkedAt }]);
+    process.env.AUTOCRAFT_SNAPSHOT_DIR = dir;
+    await writeTestSnapshot(join(dir, "t.db"), join(dir, "items.db"));
+    try {
+      for (const writersOnly of [false, true]) {
+        const s = await session(undefined, writersOnly);
+        const r = await callTaskTool(db, (await taskLease(db, s.secret))!, s.secret, "items", "item", { repo: "photocraft", number: 7 });
+        assert.deepEqual([r.text.includes("Words of Mira"), r.text.includes("Words of sam")], [true, !writersOnly], r.text);
+        await submitCall(db, s.secret, ok);
+      }
+    } finally {
+      delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+    }
+  });
+
+  test("the item tools show neither an implementation nor a session on its pull request the issue as it is now", { timeout: 20_000 }, async () => {
+    const now = new Date().toISOString();
+    const issue = { repo: "photocraft", number: 7 }, pr = { repo: "photocraft", number: 8 };
+    await db.run(db.k.updateTable("items").set({ title: "Zebra export", body: "Edited since" }).where("repo", "=", issue.repo).where("number", "=", issue.number));
+    await db.run(db.k.insertInto("items").values({ ...pr, kind: "pr", state: "OPEN", title: "Zebra stripes", body: "b", author: "bot", created_at: now, updated_at: now }));
+    const row = await ensureItemRow(db, issue, "issue", now);
+    process.env.AUTOCRAFT_SNAPSHOT_DIR = dir;
+    await writeTestSnapshot(join(dir, "t.db"), join(dir, "items.db"));
+    const s = await session("task.implement");
+    try {
+      const lease = (await taskLease(db, s.secret))!;
+      const shown = async (l: TaskLease): Promise<boolean[]> => {
+        const [item, found] = await Promise.all([callTaskTool(db, l, s.secret, "items", "item", issue), callTaskTool(db, l, s.secret, "items", "search_items", { query: "zebra" })]);
+        assert.match(found.text, /photocraft#8/, "the search runs");
+        return [item.text.includes("Edited since"), found.text.includes("photocraft#7")];
+      };
+      assert.deepEqual(await shown(lease), [false, false], "its own implementation");
+      const review: TaskLease = { ...lease, item: pr, promptId: "task.review.find" };
+      assert.deepEqual(await shown(review), [true, true], "a pull request that does not implement it");
+      await writeItemRow(db, { ...row, prNumber: pr.number }, row.version);
+      assert.deepEqual(await shown(review), [false, false], "the pull request that implements it");
+    } finally {
+      delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+      await submitCall(db, s.secret, ok);
+    }
   });
 
   test("a session's screenshots serve whole from the Workspaces page up to its image limit, until their workspace has long ended", { timeout: 20_000 }, async () => {

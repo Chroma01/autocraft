@@ -32,13 +32,14 @@ async function checksOf(db: Db, repo: string, logins: Iterable<string>, check: C
     await Promise.all(all.slice(i, i + CHECKS_AT_ONCE).map(async (login) => {
       const w = await check(db, login, repo).catch((e: unknown): WriteCheck => ({ kind: "unknown", why: e instanceof Error ? e.message : String(e) }));
       out.set(login, w);
-      if (w.kind !== "yes" && w.kind !== "no") console.log(`core: the write access of ${login} to ${repo} is not known, so their review words do not count: ${w.why}`);
+      if (w.kind !== "yes" && w.kind !== "no") console.log(`core: the write access of ${login} to ${repo} is not known, so their words do not count as a maintainer's: ${w.why}`);
     }));
   }
   return out;
 }
 
-const writersOf = async (db: Db, repo: string, logins: Iterable<string>, check: CheckWrite): Promise<Set<string>> =>
+/** Those of `logins`, in lower case, whose write access to `repo` is confirmed. */
+export const writersOf = async (db: Db, repo: string, logins: Iterable<string>, check: CheckWrite = freshWrite): Promise<Set<string>> =>
   new Set([...await checksOf(db, repo, logins, check)].flatMap(([login, w]) => (w.kind === "yes" ? [login] : [])));
 
 /** The access of the authors of `pr`'s open reviews and threads (OutsideAccess), from one check per login. */
@@ -81,8 +82,8 @@ export async function writersDiscussion(db: Db, repo: string, entries: readonly 
   const writers = await writersOf(db, repo, entries.filter(reviews).flatMap((e) => [e.author, ...(e.replies ?? []).map((r) => r.author)]), check);
   return entries.flatMap((e): DiscussionEntry[] => {
     if (!reviews(e)) return [e];
-    const { replies: all, ...head } = e;
-    const said = [{ author: e.author, body: e.body }, ...(all ?? [])].filter((r) => writers.has(r.author.toLowerCase()));
+    const { replies: all, author, body, maintainer, ...head } = e;
+    const said = [{ author, body, ...(maintainer && { maintainer }) }, ...(all ?? [])].filter((r) => writers.has(r.author.toLowerCase()));
     if (!said.length) return [];
     const [first, ...replies] = said;
     return [{ ...head, ...first!, ...(replies.length && { replies }) }];

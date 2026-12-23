@@ -100,8 +100,9 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * Dismisses a writer's changes-requested review after a review takeover proved every change it asked for (src/task/takeover.ts):
    * `reviewId` is its node id, `head` the head the proof read, `body` the dismissal message. The writer reads the reviews live first
    * and skips a review that no longer requests changes; the write refuses at any other head (src/github/write.ts ghDismissReview).
+   * `reading`: the version the proven points were read by (TakeoverResult.reading); one of another version is skipped.
    */
-  | { kind: "dismiss-review"; reviewId: string; reviewer: string; head: string; body: string }
+  | { kind: "dismiss-review"; reviewId: string; reviewer: string; head: string; body: string; reading?: number }
   /**
    * The change to the title or description of one of AutoCraft's own PRs that a fix gave for its description-only `parts`
    * (TaskResult.description): `edits` replace text of the body. The writer reads the PR live first and edits only a PR whose
@@ -111,8 +112,9 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   /**
    * Reads the PR's open outside findings live and stores the reading at `head` (src/task/outside.ts readOutside); a read that failed
    * counts as a failure at `head`, and one that found another head stores nothing. Then emits `outside-read`. Nothing waits on it; writes nothing to GitHub.
+   * `after`: sent for the review activity of that time (newerActivity); a reading at `head` that holds it by then takes its place.
    */
-  | { kind: "outside-read"; head: string }
+  | { kind: "outside-read"; head: string; after?: string }
 );
 
 export type EffectState = "pending" | "done" | "failed";

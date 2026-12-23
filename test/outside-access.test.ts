@@ -10,13 +10,14 @@ import type { Db } from "./helpers/raw-db.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
 import { InfraError } from "../src/effects/infra.ts";
+import { isRateLimited } from "../src/github/unsent.ts";
 import { outsideOf } from "../src/item/facts.ts";
 import type { Part } from "../src/item/contract.ts";
 import type { Querier } from "../src/mirror.ts";
 import { OUTSIDE_READ_PREFIX, type OutsidePart, type SessionReport, type Task } from "../src/task/contract.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { freshOutside, listOutside, readOutside } from "../src/task/outside.ts";
-import type { LivePr } from "../src/task/review/discussion.ts";
+import { openFindings, type LivePr } from "../src/task/review/discussion.ts";
 import { outsideAccess, writersDiscussion } from "../src/task/review/outside-access.ts";
 import { inputDeps, runTask, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -29,12 +30,12 @@ const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 10, min)).toISOString
 type By = { login: string; __typename?: string };
 const person = (login: string): By => ({ login, __typename: "User" });
 const app = (login: string): By => ({ login, __typename: "Bot" });
-const thread = (id: string, by: By, replies: By[] = [], association = "NONE") => ({
-  id, isResolved: false, isOutdated: false, path: "src/a.rs", line: 3,
-  head: { nodes: [{ id: `${id}c`, url: null as unknown as string, author: by, authorAssociation: association, createdAt: at(0), body: `Claim ${id}` }] },
-  tail: { nodes: replies.map((r, i) => ({ id: `${id}r${i}`, author: r, authorAssociation: association, createdAt: at(30 + i), body: `Reply by ${r.login}` })) },
+const thread = (id: string, by: By, replies: By[] = [], resolvedBy?: string) => ({
+  id, isResolved: resolvedBy !== undefined, resolvedBy: resolvedBy ? { login: resolvedBy } : null, isOutdated: false, path: "src/a.rs", line: 3,
+  head: { nodes: [{ id: `${id}c`, url: null as unknown as string, author: by, createdAt: at(0), body: `Claim ${id}` }] },
+  tail: { nodes: replies.map((r, i) => ({ id: `${id}r${i}`, author: r, createdAt: at(30 + i), body: `Reply by ${r.login}` })) },
 });
-const review = (id: string, by: By) => ({ id, url: null as unknown as string, author: by, authorAssociation: "MEMBER", createdAt: at(0), body: `Claim ${id}`, state: "CHANGES_REQUESTED" });
+const review = (id: string, by: By) => ({ id, url: null as unknown as string, author: by, createdAt: at(0), body: `Claim ${id}`, state: "CHANGES_REQUESTED" });
 const querier = (pr: LivePr) => ({ query: async () => ({ repository: { pullRequest: { headRefOid: HEAD, ...pr } } }) }) as unknown as Querier;
 
 /** `mira` can write, `sam` can only read; nothing can read anyone else's permission. */
@@ -55,7 +56,7 @@ test("only a person with confirmed write access and a listed app raise outside f
   const pr: LivePr = {
     reviews: { nodes: [review("R-mira", person("mira")), review("R-sam", person("sam")), review("R-stranger", person("stranger"))] },
     reviewThreads: { nodes: [
-      thread("mira", person("mira")), thread("sam", person("sam"), [], "MEMBER"), thread("stranger", person("stranger"), [person("mira")]),
+      thread("mira", person("mira")), thread("sam", person("sam")), thread("stranger", person("stranger"), [person("mira")]),
       thread("listed", app("coderabbitai"), [person("sam"), app("other-reviewer")]), thread("other", app("other-reviewer")),
       thread("lookalike", person("coderabbitai")), thread("suffix", person("coderabbitai[bot]")),
     ] },
@@ -73,6 +74,27 @@ test("only a person with confirmed write access and a listed app raise outside f
 
   await writeSetting(db, "outside_review_apps", "[]");
   assert.deepEqual((await read(pr)).map((f) => f.id).sort(), ["R-mira", "mira"], "an empty list counts no app");
+}));
+
+test("a writer's thread stays open until a writer or AutoCraft resolves it, an app's is closed by anyone, and a settled one does not come back", () => withDb(async (db) => {
+  const pr: LivePr = { reviewThreads: { nodes: [
+    thread("by-author", person("mira"), [], "sam"), thread("unread", person("mira"), [], "stranger"), thread("unnamed", person("mira"), [], ""),
+    thread("by-writer", person("mira"), [], "Mira"), thread("by-us", person("mira"), [], "autocraft-bot"),
+    thread("app", app("coderabbitai"), [], "sam"), thread("reader", person("sam"), [], "sam"),
+  ] } };
+  const own = (login: string | null) => login === "autocraft-bot";
+  const open = openFindings(pr, own, await outsideAccess(db, item.repo, pr, own));
+  assert.deepEqual(open.map((f) => f.id), ["by-author", "unread", "unnamed"]);
+  const settled = open.map((f, i): Part => ({ n: i + 1, title: "t", source: "outside", blocking: false, state: "dropped", outside: { id: f.id, login: f.login, access: "write", url: null, at: f.at, text: "" } }));
+  assert.deepEqual(freshOutside(open, settled), [], "one fix-up's outcome settles it, resolved or not");
+}));
+
+test("an access check GitHub's rate limit held back holds the reading, and one unknown for another reason does not", () => withDb(async (db) => {
+  const read = (limited: boolean) => readOutside(db, querier({ reviewThreads: { nodes: [thread("mira", person("mira"))] } }), item, HEAD, at(60), isRateLimited,
+    async () => ({ kind: "unknown", why: "HTTP 403", ...(limited && { limited: true as const }) }));
+  await assert.rejects(read(true), isRateLimited);
+  assert.equal((await loadOutsideReads(db, [item])).get("app#7"), undefined, "nothing is stored and no failure is counted");
+  assert.deepEqual(await read(false), { ok: true, open: [] });
 }));
 
 test("a permission check that fails counts its author out and stops nothing; each login is checked once", () => withDb(async (db) => {
@@ -102,7 +124,7 @@ test("a reading stored before it kept why findings count is read once more at it
   const settled = (id: string, state: Part["state"], n: number): Part => ({ n, title: "t", source: "outside", blocking: false, state, severity: "medium", outside: { id, login: "coderabbitai", url: null, at: at(0), text: "" } });
   const parts = [settled("T1", "fixed", 1), settled("T2", "listed", 2)];
   const effect = (key: string) => ({ effect: { item, as: null, key, kind: "outside-read", head: HEAD } }) as unknown as EffectRow;
-  const facts = async (effects: EffectRow[]) => outsideOf((await loadOutsideReads(db, [item])).get("app#7") ?? null, { parts }, { at: at(0) }, HEAD, [], effects, false);
+  const facts = async (effects: EffectRow[]) => outsideOf((await loadOutsideReads(db, [item])).get("app#7") ?? null, { parts }, { at: at(0) }, HEAD, [], effects, { fixesOff: false, pushDenied: false, own: () => false, now: at(60) });
   const before = effect(`outside-read:app#7:${HEAD}`);
   assert.deepEqual([(await facts([before])).read, (await facts([before])).fresh], [false, []], "unread, whatever read was sent before");
   assert.equal((await facts([before, effect(`${OUTSIDE_READ_PREFIX}app#7:${HEAD}`)])).read, true, "and sent once");
@@ -244,18 +266,39 @@ test("an author whose access stays unreadable neither fails the task nor holds t
   assert.deepEqual((await loadOutsideReads(db, [item])).get("app#7")!.open, [], "and the finding starts no fix-up");
 }));
 
-test("a fix-up's own live read of the pull request is gated", () => withDb(async (db) => {
-  await queryDb(db).run(queryDb(db).k.insertInto("main.items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", author: "lee", title: "t", body: "" }));
+/** The item's inputs as inputDeps reads them live, with GitHub answering `repository`. */
+async function readItem(db: Db, kind: "pr" | "issue", repository: Record<string, unknown>) {
+  await queryDb(db).run(queryDb(db).k.insertInto("main.items").values({ repo: item.repo, number: item.number, kind, state: "OPEN", author: "lee", title: "t", body: "" }));
   const dir = mkdtempSync(join(SCRATCH, "gh-"));
-  const pr = { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: [thread("sam", person("sam")), thread("mira", person("mira"), [person("sam")])] } };
-  writeFileSync(join(dir, "reply.json"), JSON.stringify({ data: { repository: { pullRequest: pr } } }));
+  writeFileSync(join(dir, "reply.json"), JSON.stringify({ data: { repository } }));
   writeFileSync(join(dir, "gh"), `#!/bin/sh\ncat '${join(dir, "reply.json")}'\n`, { mode: 0o755 });
   const path = process.env.PATH;
   process.env.PATH = `${dir}:${path}`;
   try {
-    const read = await inputDeps.item(db, item, { settled: () => false });
-    assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["Claim mira"], ["mira"]]);
+    return await inputDeps.item(db, item, { settled: () => false });
   } finally {
     process.env.PATH = path;
   }
+}
+
+test("a pull request's live read gates its outside findings and marks as a maintainer's only a writer's own words", () => withDb(async (db) => {
+  const nodes = [thread("sam", person("sam"), [person("mira")]), thread("mira", person("mira"), [person("sam")])];
+  const read = await readItem(db, "pr", { pullRequest: { headRefOid: HEAD, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes } } });
+  assert.deepEqual([read.outside?.map((f) => f.text), read.open?.map((f) => f.id)], [["    Claim mira"], ["mira"]]);
+  assert.deepEqual(read.comments.map((e) => [e.author, e.maintainer, e.replies!.map((r) => [r.author, r.maintainer])]), [["sam", undefined, [["mira", true]]], ["mira", true, [["sam", undefined]]]]);
+}));
+
+test("an app's comment on an issue reaches no prompt", () => withDb(async (db) => {
+  const said = (author: By) => ({ author, createdAt: at(0), body: `Comment by ${author.login}` });
+  const read = await readItem(db, "issue", { issue: { comments: { nodes: [said(app("echo-app")), said(person("sam"))] } } });
+  assert.deepEqual(read.comments.map((e) => e.author), ["sam"]);
+}));
+
+test("words a session that changes code may not hear take no room from a writer's", () => withDb(async (db) => {
+  const { deps, turns } = stubs([BOUNDS]);
+  const flood = Array.from({ length: 20 }, (_, i) => ({ author: "sam", at: at(i + 1), body: "y".repeat(2000), kind: "review" as const }));
+  deps.inputs!.item = async () => ({ title: "t", body: "", comments: [{ author: "mira", at: at(0), body: `Keep the old flag${".".repeat(1900)}`, kind: "review" }, ...flood] });
+  const task = await addTask(db, "fix", { parts: [1] });
+  await runTask(db, await running(db, task), await runOf(db, task), fixKind, deps);
+  assert.ok(turns[0]!.prompt.includes("Keep the old flag") && !turns[0]!.prompt.includes("yyy"));
 }));
