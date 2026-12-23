@@ -51,6 +51,8 @@ export type SealedStore = "sessions" | "user_tokens" | "user_token_revocations" 
 export type SealedRow = { store: SealedStore; id: number | string; sealed: Sealed; aadFields: Record<string, string | number | null> };
 export type ReporterSealed = { login: string; sealed: Sealed; version: number; status: UserTokenStatus };
 export type AppSealed = { appId: number; slug: string; sealed: Sealed };
+/** The app row as read: the App with its keys (null: none stored) and the row's `updated_at` (null: no row). */
+export type AppRead = { app: AppSealed | null; mark: string | null };
 export type AppState = Selectable<DB["github_app_states"]>;
 export type SetupLink = Selectable<DB["github_setup_links"]>;
 export type NewSetupLink = Pick<SetupLink, "id" | "org" | "created_by" | "hash" | "created_at" | "expires_at">;

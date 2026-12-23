@@ -2,15 +2,15 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import type { AllowedOwner, AppInstallFacts, AppSealed, AppState, Login, NewSetupLink, Sealed, SetupLink } from "./types.ts";
+import type { AllowedOwner, AppInstallFacts, AppRead, AppState, Login, NewSetupLink, Sealed, SetupLink } from "./types.ts";
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 
-/** The stored App with its sealed keys; null when no row exists or its keys were cleared. */
-export async function loadAppSealed(db: Db): Promise<AppSealed | null> {
+/** The stored App with its sealed keys, null when no row exists or its keys were cleared, and the row's mark (confirmedApp). */
+export async function loadAppSealed(db: Db): Promise<AppRead> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("github_app").select(["app_id", "slug", "keys_enc"]).where("id", "=", 1));
-  return r?.keys_enc ? { appId: Number(r.app_id), slug: r.slug ?? "", sealed: r.keys_enc as Sealed } : null;
+  const r = await q.get(q.k.selectFrom("github_app").select(["app_id", "slug", "keys_enc", "updated_at"]).where("id", "=", 1));
+  return { app: r?.keys_enc ? { appId: Number(r.app_id), slug: r.slug ?? "", sealed: r.keys_enc as Sealed } : null, mark: r?.updated_at ?? null };
 }
 
 /** Whether an App with keys is stored. */

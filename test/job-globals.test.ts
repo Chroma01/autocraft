@@ -78,6 +78,7 @@ const ALLOWED: Record<string, string> = {
   "data/access/identity.ts:inflight": CACHE,
   "data/access/identity.ts:invalidations": CACHE,
   "data/build/ended.ts:waiters": KEYED,
+  "data/control/held.ts:rereads": SETUP,
   "data/control/held.ts:watches": CACHE,
   "data/control/settings.ts:copies": KEYED,
   "data/jobs/items.ts:sinks": KEYED,

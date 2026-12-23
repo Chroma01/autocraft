@@ -458,7 +458,7 @@ function reviewQuerier(threads: Thread[], size = 100): Querier {
 const access = async (login: string): Promise<WriteCheck> => ({ kind: ["dana", "mira"].includes(login.toLowerCase()) ? "yes" : "no" });
 const readWith = (threads: Thread[], o: { size?: number; access?: (login: string) => Promise<WriteCheck> } = {}) => {
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
-  return readReviewTexts(reviewQuerier(threads, o.size), "demo", 7, [DANA.id], { access: o.access ?? access, own: (login) => login === "acme-bot" });
+  return readReviewTexts(reviewQuerier(threads, o.size), "demo", 7, [DANA.id], { access: async (logins) => new Map(await Promise.all(logins.map(async (l) => [l, await (o.access ?? access)(l)] as const))), own: (login) => login === "acme-bot" });
 };
 
 test("only the words of people with write access in a review's threads reach the reading and the session", async () => {

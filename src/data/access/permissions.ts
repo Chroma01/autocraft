@@ -3,6 +3,7 @@ import type { AliasedExpression, Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { retryRows } from "../../db/rows.ts";
 import { GITHUB_WRITE_WORDS, levelOfGithub } from "../../permissions/github-words.ts";
 import { answerOf, loweredBelow, type RepoLevel } from "../../permissions/model.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
@@ -96,16 +97,16 @@ export async function loadPermissionsOfSession(db: Db, idHash: string): Promise<
   return byRepo(await queryDb(db).all(levelRows(db, (eb, t) => eb(`${t}.login`, "in", eb.selectFrom("main.sessions").select("login").where("id_hash", "=", idHash)))));
 }
 
-/** Batched upsert, one statement per 500 rows. A pair listed twice (in any letter case of the login) keeps its last row. */
+/** Batched upsert in one write, one statement per 500 rows. A pair listed twice (in any letter case of the login) keeps its last row. */
 export async function savePermissions(db: Db, rows: { login: Login; repo: string; permission: string; checkedAt: string }[]): Promise<void> {
   const last = new Map<PermKey, (typeof rows)[number]>();
   for (const r of rows) last.set(permKey(r.login, r.repo), r);
   if (!last.size) return;
   const q = queryDb(db);
-  for (const part of kx.batches([...last.values()])) {
-    await q.run(q.k.insertInto("main.repo_permissions").values(part.map((r) => ({ login: r.login, repo: r.repo, permission: r.permission, checked_at: r.checkedAt })))
-      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["permission", "checked_at"]))));
-  }
+  // Values read from GitHub beforehand: only the rows' own locks, taken in one order.
+  const rowsByKey = [...last].sort(([x], [y]) => (x < y ? -1 : 1)).map(([, r]) => ({ login: r.login, repo: r.repo, permission: r.permission, checked_at: r.checkedAt }));
+  await retryRows(db, () => q.batch(kx.batches(rowsByKey).map((part) => q.k.insertInto("main.repo_permissions").values(part)
+    .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["permission", "checked_at"])))), { rows: true }));
 }
 
 /** Batched delete. */
