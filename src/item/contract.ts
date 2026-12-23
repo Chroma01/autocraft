@@ -1298,8 +1298,8 @@ export type MergeFacts = {
    */
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
   /**
-   * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
-   * stored, since every landing reads it live (src/merge/train/land.ts approverBlocks).
+   * The person the merge runs as still has write access, by the newest stored check and what an operator decided (a lowering, the viewer
+   * role, a removal from the access list); true when it runs as the app, and when neither says no, since every landing reads it live (src/merge/train/land.ts approverBlocks).
    */
   approverCanWrite: boolean;
   /**

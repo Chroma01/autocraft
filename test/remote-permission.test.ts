@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AppError } from "../src/github/app.ts";
 import { appPermission, clearPermissionCache, freshWrite, unreadWhy, writeAccess, type AppPermission, type PermissionFn } from "../src/remote/permission.ts";
+import { addLogin, removeLogin, setRole } from "../src/access.ts";
 import { PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../src/data/access/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -57,6 +58,13 @@ test("a write check the app cannot read and no recent check decides is refused w
   assert.equal(await reader.canWrite("photocraft"), false);
   assert.equal(await reader.writeError("photocraft"), null);
   assert.equal(await writeAccess(db, "writer", unavailable).canWrite("photocraft"), true);
+});
+
+test("an operator's removal or demotion made while GitHub is asked decides, whatever GitHub answers", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-permission-")), "t.db"));
+  for (const login of ["mira", "dana", "vera"]) await addLogin(db, "boss", login, "maintainer", null);
+  const during = async (login: string, change: () => Promise<unknown>) => (await freshWrite(db, login, "photocraft", async () => { await change(); return { kind: "ok", permission: "write" }; })).kind;
+  assert.deepEqual([await during("mira", () => removeLogin(db, "boss", "mira")), await during("dana", () => setRole(db, "boss", "dana", "viewer")), await during("vera", async () => {})], ["no", "no", "yes"]);
 });
 
 test("only a login GitHub knows no permission of, and that no check ever found able to write, reads as a stranger", async () => {

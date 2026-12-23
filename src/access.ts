@@ -176,12 +176,12 @@ export async function restoreLevel(db: Db, by: string, login: string, repo: stri
 export type RepoAccess = { repo: string; level: Level | null; source: Level | null; lowered: LoweredLevel | null };
 export type PersonLevels = { login: string; role: Role | null; repos: RepoAccess[] };
 
-/** The level that counts (src/permissions/model.ts): an operator writes everywhere, a viewer reads at most, and a lowering caps the rest. */
+/** The level that counts (src/permissions/model.ts): an operator writes everywhere, the access list caps a viewer and a removed person, and a lowering caps the rest. */
 function accessOf(repo: string, role: Role | null, known: RepoLevel | undefined): RepoAccess {
   const source = known?.source?.level ?? null;
   if (role === "operator") return { repo, level: "write", source, lowered: null };
   const lowered = known?.lowered ?? null;
-  const own = source && role === "viewer" ? capped(source, "read") : source;
+  const own = source && capped(source, known?.cap);
   return { repo, level: lowered === "none" ? "none" : own && capped(own, lowered), source, lowered };
 }
 
