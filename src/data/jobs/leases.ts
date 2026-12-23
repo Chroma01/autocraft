@@ -6,22 +6,26 @@ import { retryRows } from "../../db/rows.ts";
 import { nowIso } from "./sql.ts";
 
 /**
- * One statement; returns the keys taken (free, held by the same job, or held by a job that is not running). The takes
+ * One statement, one round trip; returns the keys taken (free, held by the same job, or held by a job that is not running). The takes
  * of one call are atomic with each other and with every other statement on the table.
  */
 export async function takeLeases(db: Db, keys: string[], job: { id: number; step: string }): Promise<Set<string>> {
-  const unique = [...new Set(keys)];
-  if (!unique.length) return new Set();
-  const q = queryDb(db);
+  if (!keys.length) return new Set();
+  const [taken] = await queryDb(db).batch([takeLeaseRows(db, keys, job)]);
+  return new Set((taken?.rows ?? []).map((r) => String(r.key)));
+}
+
+/** takeLeases' statement, for a write that sends it with its own: it returns the keys taken (`key`). `keys` is not empty. */
+export function takeLeaseRows(db: Db, keys: readonly string[], job: { id: number; step: string }) {
+  const { k } = queryDb(db);
   const at = nowIso();
-  const v = kx.valuesTable(db, unique.map((key) => ({ key })), { key: "text" }, "v");
-  const rows = await q.all(q.k.insertInto("work_leases").columns(["key", "job_id", "step", "taken_at"])
+  const v = kx.valuesTable(db, [...new Set(keys)].map((key) => ({ key })), { key: "text" }, "v");
+  return k.insertInto("work_leases").columns(["key", "job_id", "step", "taken_at"])
     .expression((eb) => eb.selectFrom(v).select(["v.key", eb.cast<number>(eb.val(job.id), "integer").as("job_id"), eb.val(job.step).as("step"), eb.val(at).as("taken_at")]).where(eb.lit(true)))
     .onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["job_id", "step", "taken_at"]))
       .where((eb) => eb.or([eb("work_leases.job_id", "=", eb.ref("excluded.job_id")),
         eb.not(eb.exists(eb.selectFrom("jobs as lj").select(eb.lit(1).as("one")).whereRef("lj.id", "=", "work_leases.job_id").where("lj.state", "=", "running")))])))
-    .returning("key"));
-  return new Set(rows.map((r) => r.key));
+    .returning("key");
 }
 
 /** Releases leases: the keys one job holds, or every lease of the jobs. */
@@ -29,11 +33,15 @@ export async function releaseLeases(db: Db, o: { keys: string[]; jobId: number }
   const q = queryDb(db);
   if ("keys" in o) {
     if (!o.keys.length) return 0;
-    return (await q.run(q.k.deleteFrom("work_leases").where("job_id", "=", o.jobId).where(kx.inList(db, "key", o.keys)))).changes;
+    const [gone] = await q.batch([releaseLeaseRows(db, o.keys, o.jobId)]);
+    return gone?.changes ?? 0;
   }
   if (!o.jobIds.length) return 0;
   return (await q.run(releaseJobLeases(db, o.jobIds))).changes;
 }
+
+/** The statement that releases those of `keys` job `jobId` holds. */
+export const releaseLeaseRows = (db: Db, keys: readonly string[], jobId: number) => queryDb(db).k.deleteFrom("work_leases").where("job_id", "=", jobId).where(kx.inList(db, "key", [...keys]));
 
 /** The statement that releases every lease of the jobs `jobIds` (not empty). */
 export const releaseJobLeases = (db: Db, jobIds: number[]) => queryDb(db).k.deleteFrom("work_leases").where(kx.inList(db, "job_id", jobIds, "bigint"));

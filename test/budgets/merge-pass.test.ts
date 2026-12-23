@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { MERGE_PASS_TRIPS, resetPathsForTests, takePaths } from "../../src/db/path-meter.ts";
 import type { Db } from "../../src/db/index.ts";
+import { savePermissions } from "../../src/data/access/index.ts";
 import { recordCarLanded } from "../../src/data/merge/index.ts";
 import type { StatRow } from "../../src/data/jobs/types.ts";
 import { AUTO_RULE } from "../../src/item/contract.ts";
@@ -14,7 +15,7 @@ import { withSharedReads } from "../../src/item/pass-reads.ts";
 import { mergeTeller } from "../../src/item/merge-tell.ts";
 import { forgetTold } from "../../src/merge/train/pass.ts";
 import { mergeStep } from "../../src/runner/core-steps.ts";
-import { landSetup, queuedSetup, rebuildMerge, rebuildSetup, trainMerge } from "../helpers/queue-world.ts";
+import { LAND_JOB, landMerge, landSetup, queuedSetup, rebuildMerge, rebuildSetup, trainMerge } from "../helpers/queue-world.ts";
 import { T1 } from "../world-db.ts";
 import { asJob, expectBudget } from "./budget.ts";
 
@@ -26,11 +27,11 @@ const PER_PR = 0;
  * Round trips of the repo's pass on Postgres today (its `merge:<repo>` round: its reads, its place writes, its lane's release). The
  * fresh world adds two writes a steady pass does not make: the default branch head seen first, and the first PR's car-of-one try.
  */
-const PASS_TRIPS = 10;
+const PASS_TRIPS = 9;
 /** Round trips a whole job may need, its lane's claim and the next jobs' queueing included. */
 const JOB_TRIPS = 20;
-/** Statements of the repo's pass today: nine are the quiet check's one wave, three in the queue's wave: its Merge train and AutoCraft Enabled switches, and the events a killed pass left. */
-const PASS_STATEMENTS = 45;
+/** Statements of the repo's pass today: most go out in its first two waves, where a step's read costs no round trip; nine are the quiet check's one wave. */
+const PASS_STATEMENTS = 62;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 
@@ -69,10 +70,11 @@ const asDeployed = () => installFactsDeps({ oneQuery: true, sensitive: async () 
 /** PRs a car takes: a pass over more of them writes further cars. */
 const CAR_SIZE = 25;
 /**
- * Round trips of a merge job whose one pass rebuilds the car of one PR, and those each further car adds: its own rows, checks and
- * branch (src/merge/train). What the pass tells the items costs the same for any number of PRs and cars.
+ * Round trips of a merge job whose one pass rebuilds the car of one PR, and those each further car adds here, where the stand-in CI
+ * starts one car at a time; the real one starts them all at once (merge-train.test.ts). What the pass tells the items costs the same
+ * for any number of PRs and cars.
  */
-const REBUILD_TRIPS = 35, REBUILD_CAR_TRIPS = 8, REBUILD_CAR_STATEMENTS = 14;
+const REBUILD_TRIPS = 17, REBUILD_CAR_TRIPS = 2, REBUILD_CAR_STATEMENTS = 2;
 
 /** Statements of a PR's step in the round's one write: its history line and its row, and for a rule's approval the review it starts. */
 const REBUILD_PR_STATEMENTS = { maint: 2, [AUTO_RULE]: 3 };
@@ -97,6 +99,28 @@ for (const [by, perUnit] of Object.entries(REBUILD_PR_STATEMENTS)) {
     assert.ok(one.roundTrips <= REBUILD_TRIPS, `${one.roundTrips} round trips, budget ${REBUILD_TRIPS}`);
   });
 }
+
+/** Round trips of a merge job whose one pass lands a car, whatever the number of its PRs. */
+const LAND_TRIPS = 29;
+
+test("a merge job that lands a car costs the same round trips for one PR in it and for many", async () => {
+  const { one } = await expectBudget("merge job, landing", async (k) => {
+    forgetTold();
+    const w = await landSetup(k);
+    await savePermissions(w.db, [{ login: "maint", repo: "app", permission: "write", checkedAt: new Date().toISOString() }]);
+    asDeployed();
+    const merge = landMerge();
+    return {
+      db: w.db, file: w.file,
+      run: async (on) => {
+        await asJob(on, () => mergeStep(on, AT, { querier: null, merge, send: noWrites }, { job: LAND_JOB }));
+        assert.equal(merge.told.get("merged"), k, "every PR landed");
+      },
+      close: async () => assert.deepEqual(await w.rows("SELECT DISTINCT state FROM item_state WHERE repo = 'app'"), [{ state: "merged" }]),
+    };
+  }, { perUnit: STARTED_STATEMENTS + MERGED_STATEMENTS, tripsPerUnit: 0 });
+  assert.ok(one.roundTrips <= LAND_TRIPS, `${one.roundTrips} round trips, budget ${LAND_TRIPS}`);
+});
 
 /** Round trips of what a landing tells its PRs: `merge-started` before its push, and `merged` at the end of its pass. */
 const STARTED_TRIPS = 8, MERGED_TRIPS = 10;

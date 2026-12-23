@@ -167,18 +167,20 @@ export async function claimMergeLane(db: Db, o: { holder: LaneHolder; at: string
  * again elsewhere, does not push beside that job's pass. One statement.
  */
 export async function keepMergeLane(db: Db, repo: string, holder: LaneHolder, leaseUntil: string): Promise<boolean> {
-  const q = queryDb(db);
-  const [r] = await q.batch([q.k.updateTable("merge_lanes").set({ lease_until: leaseUntil }).where("repo", "=", repo).where((eb) => heldBy(eb, holder))
-    .where((eb) => eb.exists(eb.selectFrom("jobs as hj").select(eb.lit(1).as("one")).where("hj.id", "=", holder.job).where("hj.state", "=", "running")
-      .$if(holder.epoch !== null, (b) => b.where("hj.hold_epoch", "=", holder.epoch!))))
-    .returning(["repo"])], { rows: true });
+  const [r] = await queryDb(db).batch([keepLaneRow(db, repo, holder, leaseUntil)], { rows: true });
   return (r?.rows ?? []).length > 0;
 }
 
-/** A landing found its repo's merge lane no longer its job's (keepMergeLane): another job's pass has the repo; nothing failed. */
+/** keepMergeLane's statement, for a write that carries it (carStartsBegun): it returns a row while `holder` holds the lane. */
+export const keepLaneRow = (db: Db, repo: string, holder: LaneHolder, leaseUntil: string) => queryDb(db).k.updateTable("merge_lanes").set({ lease_until: leaseUntil }).where("repo", "=", repo).where((eb) => heldBy(eb, holder))
+    .where((eb) => eb.exists(eb.selectFrom("jobs as hj").select(eb.lit(1).as("one")).where("hj.id", "=", holder.job).where("hj.state", "=", "running")
+      .$if(holder.epoch !== null, (b) => b.where("hj.hold_epoch", "=", holder.epoch!))))
+    .returning(["repo"]);
+
+/** A landing or a start of cars' CI (`what`) found its repo's merge lane no longer its job's (keepMergeLane): another job's pass has the repo; nothing failed. */
 export class MergeLaneLost extends Error {
-  constructor(repo: string, holder: LaneHolder, car: string) {
-    super(`the merge lane of ${repo} is no longer held by job ${holder.job}; the landing of ${car} stopped before its push`);
+  constructor(repo: string, holder: LaneHolder, what: string) {
+    super(`the merge lane of ${repo} is no longer held by job ${holder.job}; ${what} stopped before its push`);
     this.name = "MergeLaneLost";
   }
 }

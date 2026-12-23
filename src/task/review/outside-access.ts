@@ -42,12 +42,13 @@ async function checksOf(db: Db, repo: string, logins: Iterable<string>, check: C
 export const writersOf = async (db: Db, repo: string, logins: Iterable<string>, check: CheckWrite = freshWrite): Promise<Set<string>> =>
   new Set([...await checksOf(db, repo, logins, check)].flatMap(([login, w]) => (w.kind === "yes" ? [login] : [])));
 
-/** The access of the authors of `pr`'s open reviews and threads (OutsideAccess), from one check per login. */
-export async function outsideAccess(db: Db, repo: string, pr: LivePr, own: (login: string | null) => boolean, check: CheckWrite = freshWrite): Promise<OutsideAccess> {
+/** The people, not apps, who wrote `pr`'s open reviews and threads: only GitHub's account type tells an app from a person; a name never does. */
+export const outsidePeople = (pr: LivePr, own: (login: string | null) => boolean): string[] => outsideAuthors(pr, own).flatMap((a) => (a?.login && a.__typename !== "Bot" ? [a.login] : []));
+
+/** The access of the authors of the open reviews and threads of `pr`, or of several PRs of the repo (OutsideAccess), from one check per login. */
+export async function outsideAccess(db: Db, repo: string, pr: LivePr | readonly LivePr[], own: (login: string | null) => boolean, check: CheckWrite = freshWrite): Promise<OutsideAccess> {
   const apps = await listedApps(db);
-  // Only GitHub's account type tells an app from a person; a name never does.
-  const people = outsideAuthors(pr, own).flatMap((a) => (a?.login && a.__typename !== "Bot" ? [a.login] : []));
-  const writers = await writersOf(db, repo, people, check);
+  const writers = await writersOf(db, repo, [pr].flat().flatMap((p: LivePr) => outsidePeople(p, own)), check);
   return (a) => {
     if (!a?.login) return null;
     if (a.__typename === "Bot") return apps.has(appName(a.login)) ? { login: a.login, access: "app" } : null;

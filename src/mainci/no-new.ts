@@ -578,7 +578,12 @@ export async function excusedChecks(db: Db, repo: string, at: { head: string; ba
  * while a log is unread. A head whose run was superseded carries the failures of the newest head before it that CI tested.
  */
 export async function mainFailingAt(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<FailingTest[] | "unread"> {
-  const set = setAt(await MainView.load(db, repo), sha, now);
+  return mainFailingIn(await MainView.load(db, repo), sha, now);
+}
+
+/** mainFailingAt in the repo's view as read. */
+export function mainFailingIn(view: MainView, sha: string, now: number = Date.now()): FailingTest[] | "unread" {
+  const set = setAt(view, sha, now);
   if (set === "unknown") return "unread";
   // Unread past the bound: the head counts as failing nothing, so every failure of a car on it is new.
   if (set === "late") return [];

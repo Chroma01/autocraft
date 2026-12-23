@@ -22,7 +22,7 @@ export type RepoSwitchRow = { repo: string; on: boolean; by: string | null; at: 
  * What a GitHub write in a repo is gated on: the repo's switches, as gates (`on`: Review; `fix` and `merge` count only while Review
  * is on), and the global switch.
  */
-export type RepoGuard = { /** The repo's AutoCraft Enabled switch: off, nothing is written there. */ enabled: boolean; on: boolean; fix: boolean; merge: boolean; pipelineOn: boolean; /** The repo has the Fix red main approval (src/data/control/mainfix-approval.ts). */ mainFix: boolean };
+export type RepoGuard = { /** The repo's AutoCraft Enabled switch: off, nothing is written there. */ enabled: boolean; /** The repo is tracked with that switch off. */ disabled: boolean; on: boolean; fix: boolean; merge: boolean; pipelineOn: boolean; /** The repo has the Fix red main approval (src/data/control/mainfix-approval.ts). */ mainFix: boolean };
 /**
  * `enabled`: the repo's AutoCraft Enabled switch; `on`: its Review switch, with who flipped it last and when; `fix` and `merge`: its Fix
  * and Merge switches as stored (repoGates reads them as gates).

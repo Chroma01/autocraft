@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cancelTasks, loadArtifactFiles } from "../../data/build/index.ts";
-import { loadTrackedRepos } from "../../data/control/index.ts";
+import { snapshotTrackedRepos } from "../../data/control/index.ts";
 import { answeredQuestionsSince, openQuestionsIn } from "../../data/item/index.ts";
 import { addCarRepin, loadCarRepin, loadEndedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -117,8 +117,8 @@ export type RepinEnv = {
   root: string;
   upstreams: Upstreams;
   jobs: LockJobs;
-  /** The repo's toolchain (repoToolchain), for the lock command's image. */
-  toolchain: string;
+  /** The repo's toolchain (repoToolchain), for the lock command's image. A function is asked only once a repin is made. */
+  toolchain: string | (() => Promise<string>);
   /** The author and committer of the repin commit. */
   who: { name: string; email: string };
 };
@@ -257,7 +257,8 @@ export const locksOf = (plan: Pick<RepinPlan, "targets">): string[] => [...new S
 /** The build task input: the car's tip with the pins set, as a patch on `root`; a tree too large for one is cut to its manifests. */
 export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">, tip: string, plan: Pick<RepinPlan, "targets">): Promise<{ steps: TaskStep[]; patch: string; toolchain: string } | { why: string }> {
   const steps: TaskStep[] = [];
-  let toolchain = env.toolchain;
+  const repos = typeof env.toolchain === "string" ? env.toolchain : await env.toolchain();
+  let toolchain = repos;
   for (const reader of movers()) {
     const mine = plan.targets.filter((t) => t.ecosystem === reader.ecosystem);
     if (!mine.length) continue;
@@ -265,7 +266,7 @@ export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">
     const bad = names.find((n) => !CRATE.test(n));
     if (bad !== undefined) return { why: `the dependency name ${JSON.stringify(bad.slice(0, 40))} cannot go on the lock command` };
     const eco = ECOSYSTEMS[reader.ecosystem]!;
-    toolchain = eco.toolchain(env.toolchain);
+    toolchain = eco.toolchain(repos);
     steps.push(eco.step(reader.repin!.lockCommand(names), reader.repin!.lock));
   }
   const tree = await pinnedTree(env.git, tip, plan.targets);
@@ -621,7 +622,7 @@ export async function readLockTask(db: Db, taskId: number, locks: readonly strin
 /** The train's repin seams on the server: tracked repos, upstream caches beside the repo's, build tasks and their artifacts. */
 export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: string; email: string }): Promise<RepinEnv> {
   const tracked = new Map<string, string>();
-  for (const name of (await loadTrackedRepos(ctx.db)).keys()) {
+  for (const name of (await snapshotTrackedRepos(ctx.db)).keys()) {
     try { tracked.set(slugOf(name).toLowerCase(), name); } catch { /* an owner not known yet: not an upstream the train can move */ }
   }
   const read = new Map<string, Promise<{ git: Git; head: string } | null>>();
@@ -649,8 +650,7 @@ export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: s
     read: (taskId, locks) => readLockTask(db, taskId, locks, ctx.log),
     cancel: async (taskId) => { await cancelTasks(db, { ids: [taskId] }, "batch"); },
   };
-  const tc = await repoToolchain(ctx.db, ctx.repo);
-  return { db, repo: ctx.repo, git: ctx.git, now: ctx.now, dryRun: ctx.dryRun, root, upstreams, jobs, toolchain: tc.toolchain, who };
+  return { db, repo: ctx.repo, git: ctx.git, now: ctx.now, dryRun: ctx.dryRun, root, upstreams, jobs, toolchain: async () => (await repoToolchain(ctx.db, ctx.repo)).toolchain, who };
 }
 
 /** The repin seams of a pass, made once per pass and root when a car needs them. */

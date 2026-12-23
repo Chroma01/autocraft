@@ -17,12 +17,12 @@ const dayStartOf = (iso: string): string => `${iso.slice(0, 10)}T00:00:00.000Z`;
 
 /** PRs that may still merge today: the limit less those merged since the day's start (or the operator's later reset of the count). */
 export async function mergeDayLeft(db: Db, now: Date): Promise<number> {
-  const row = (await loadStageLimits(db, MERGE_LIMIT_DEFAULTS)).get("merge");
+  const day = dayStartOf(now.toISOString());
+  const [limits, today] = await db.together(() => Promise.all([loadStageLimits(db, MERGE_LIMIT_DEFAULTS), countMerges(db, { since: day })]));
+  const row = limits.get("merge");
   const perDay = row?.perDay ?? null;
   if (perDay === null) return Infinity;
-  const day = dayStartOf(now.toISOString());
-  const since = row?.resetAt && row.resetAt > day ? row.resetAt : day;
-  return perDay - await countMerges(db, { since });
+  return perDay - (row?.resetAt && row.resetAt > day ? await countMerges(db, { since: row.resetAt }) : today);
 }
 
 /** PRs whose merge call is running in this process: taken from the room until their rows are written. */

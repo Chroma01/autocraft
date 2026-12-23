@@ -223,8 +223,13 @@ export const plainLogin = (login: string): string => login.toLowerCase().replace
 
 /** Whether a login is ours on the repo (ownLogins), in any form GitHub or the mirror writes it. */
 export async function ownLoginTest(db: Db, repo: string): Promise<(login: string | null) => boolean> {
-  const own = new Set([...await ownLogins(db, repo)].map(plainLogin));
-  return (login) => login !== null && own.has(plainLogin(login));
+  return ownLoginOf(await ownLogins(db, repo));
+}
+
+/** ownLoginTest over the logins `own` (ownLogins). */
+export function ownLoginOf(own: ReadonlySet<string>): (login: string | null) => boolean {
+  const plain = new Set([...own].map(plainLogin));
+  return (login) => login !== null && plain.has(plainLogin(login));
 }
 
 /** Every login that is ours on any repo (for views that span repos). */

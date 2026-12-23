@@ -7,10 +7,10 @@ import type { Waiting } from "./types.ts";
 /**
  * By PR number, the author of the merge commit of each queued PR at its queued head: its approver, when their access row is bound to a GitHub id. A PR the
  * automatic merge rule approved (no approver), or an approver with no bound id, has none and its merge commit is AutoCraft's alone.
+ * `known`: the approvers' access rows, read already.
  */
-export async function queueAuthors(db: Db, queue: readonly Waiting[]): Promise<Map<number, { head: string; name: string; email: string }>> {
-  const logins = [...new Set(queue.flatMap((w) => (w.approver ? [w.approver] : [])))];
-  const rows = await access.loadAccess(db, logins);
+export async function queueAuthors(db: Db, queue: readonly Waiting[], known?: ReadonlyMap<string, access.AccessRow>): Promise<Map<number, { head: string; name: string; email: string }>> {
+  const rows = known ?? await access.loadAccess(db, [...new Set(queue.flatMap((w) => (w.approver ? [w.approver] : [])))]);
   const out = new Map<number, { head: string; name: string; email: string }>();
   for (const w of queue) {
     const row = w.approver ? rows.get(w.approver.toLowerCase()) : undefined;
