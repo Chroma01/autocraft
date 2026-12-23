@@ -267,7 +267,13 @@ export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdat
 /** A car that landed, with the members to record as merged. */
 export type LandedCar = { car: number; members: readonly { number: number; head: string; ci?: string | null; mergeable?: string | null }[] };
 /** What a landing records (recordCarsLanded). `mark`: the default branch head the train accepts with it (saveMainMark). */
-export type Landed = { repo: string; at: string; mainSha: string; runId: string; by: string; mark?: MainMark; cars: readonly LandedCar[] };
+export type Landed = {
+  repo: string; at: string; mainSha: string; runId: string; by: string; mark?: MainMark; cars: readonly LandedCar[];
+  /** The members merged by hand on GitHub before (src/merge/train/by-hand.ts): their rows leave `cars`, which list only the PRs they landed. */
+  byHand?: readonly number[];
+  /** Cars of the landing left with nothing to land. */
+  ended?: readonly CarUpdate[];
+};
 
 /**
  * The rows of a landing, for the write that carries them (recordCarsLanded, or the end of the landing's GitHub writes): the train's
@@ -315,6 +321,11 @@ export function carsLanded(db: Db, r: Landed): { write: AlongWrite; after: () =>
       audit(open(members.map((m) => ({ car: m.car, number: m.number, target: refOf(r.repo, m.number), head: `{"run":${JSON.stringify(r.runId)},"head":${JSON.stringify(m.head_oid)},"method":"merge","batch":"` })), { car: "bigint", number: "bigint", target: "text", head: "text" })
         .select((eb: any) => [eb.val(r.at).as("at"), eb.val(r.by).as("login"), eb.val("merge").as("action"), "v.target", text("v.head", "b.branch", eb.val('"}')).as("details")])),
     ] : []),
+    ...(r.byHand?.length ? [
+      k.deleteFrom("merge_batch_prs").where(kx.inList(db, "number", [...r.byHand], "bigint"))
+        .where("batch_id", "in", k.selectFrom("merge_batches").select("id").where("repo", "=", r.repo).where(kx.inList(db, "id", ids, "bigint")).where("state", "<>", "merged")),
+    ] : []),
+    ...(r.ended ? carUpdates(db, r.repo, r.ended) : []),
     k.updateTable("merge_batches").set({ state: "merged", summary: null, merge_sha: r.mainSha, updated_at: r.at }).where("repo", "=", r.repo).where(kx.inList(db, "id", ids, "bigint")).where("state", "<>", "merged"),
     ...(members.length ? [goneItemCalls(db, members)] : []),
   ];
@@ -336,7 +347,6 @@ export function carsLanded(db: Db, r: Landed): { write: AlongWrite; after: () =>
 
 /** Records the cars of a landing (carsLanded) in one write; the state each was in. One round trip. */
 export async function recordCarsLanded(db: Db, r: Landed): Promise<Map<number, BatchState>> {
-  if (!r.cars.length) return new Map();
   const { write, after } = carsLanded(db, r);
   write.done!(await queryDb(db).batch(write.statements, { locks: write.locks }));
   return await after();
@@ -447,8 +457,11 @@ export async function saveOutsideState(db: Db, repo: string, state: OutsideState
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_state", "updated_at"])))], { locks: [mergeDomain(repo)] });
 }
 
-/** The landing whose merge commit was last built in a repo (src/merge/train/land.ts): its expected head, its tip, and its date. */
-export type Landing = { expected: string; tip: string; at: string };
+/**
+ * The landing whose merge commit was last built in a repo (src/merge/train/land.ts), or the last fast-forward with a member merged by
+ * hand: its expected head, its tip, its date, and the members it left out as merged by hand (absent: none).
+ */
+export type Landing = { expected: string; tip: string; at: string; byHand?: number[] };
 
 /** The landing last stored for `repo`, or null. 1 statement. */
 export async function storedLanding(db: Db, repo: string): Promise<Partial<Landing> | null> {
@@ -463,11 +476,20 @@ export async function storedLanding(db: Db, repo: string): Promise<Partial<Landi
 
 /**
  * The date of the merge commit that lands `tip` onto `expected`: the time stored when a landing of this same pair was first built,
- * so a retry builds the same commit; else `now`, to be stored as the repo's landing (`save`, landingBegun). One pair per repo. Pure.
+ * so a retry builds the same commit; else `now`. `save`: what to store as the repo's landing, with `byHand`, when it is not that
+ * already (landingBegun). One pair per repo. Pure.
  */
-export function landingTime(stored: Partial<Landing> | null, expected: string, tip: string, now: string): { at: string; save?: Landing } {
-  if (stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at))) return { at: stored.at };
-  return { at: now, save: { expected, tip, at: now } };
+export function landingTime(stored: Partial<Landing> | null, expected: string, tip: string, now: string, byHand: readonly number[] = []): { at: string; save?: Landing } {
+  const same = !!stored && stored.expected === expected && stored.tip === tip && typeof stored.at === "string" && Number.isFinite(Date.parse(stored.at));
+  const at = same ? stored.at! : now;
+  if (same && (stored.byHand ?? []).join() === byHand.join()) return { at };
+  return { at, save: { expected, tip, at, ...(byHand.length ? { byHand: [...byHand] } : {}) } };
+}
+
+/** The members the repo's last built landing left out as merged by hand, when it was of `tip`; else none. 1 statement. */
+export async function landingByHand(db: Db, repo: string, tip: string): Promise<Set<number>> {
+  const stored = await storedLanding(db, repo);
+  return new Set(stored?.tip === tip ? stored.byHand ?? [] : []);
 }
 
 /**
