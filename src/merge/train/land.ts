@@ -17,7 +17,7 @@ import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, ghMergeLanding, type Writer } from "../../github/write.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
 import { loadPermissions, permKey } from "../../data/access/index.ts";
-import { loadItemRow, loadItemRows } from "../../data/item/index.ts";
+import { loadItemRows } from "../../data/item/index.ts";
 import { clearApproverFailures, loadPrMirror, markApproverFailure } from "../../data/mirror/index.ts";
 import { automatic, itemId, runsAs, type ItemRow } from "../../item/contract.ts";
 import { freshWrite } from "../../remote/permission.ts";
@@ -29,7 +29,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { tasksOf } from "../../data/task/index.ts";
 import { loadTrackedRepos, readConfig, repoGates, SETTINGS } from "../../data/control/index.ts";
 import { isFork, ownHeadRepo } from "../../github/pushable.ts";
-import { emit } from "../../item/events.ts";
+import { emitTogether } from "../../item/events.ts";
 import { freshOutside, outsideFixesPaused, outsideLeft, pushDenied, readOutside } from "../../task/outside.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
@@ -168,6 +168,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
       const at = ctx.now.toISOString();
       await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH })));
       for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
+      await ctx.kept?.();
       after = { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
     }
   }
@@ -402,6 +403,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         const why = out[0]![1];
         await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400), rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
+        await ctx.kept?.();
         return train;
       }
       const from = Math.min(...[...blocks.unread.keys(), ...blocks.out.keys()].map((n) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
@@ -472,6 +474,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       }
       const details = { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) };
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
+      // Written before the push they name (I2), and with them all that was told of these PRs before.
+      await ctx.applied?.();
       r = mergeSha
         ? await ghMergeLanding(w, g, ctx.git, { repo, branch, expected: plan.expected, tip, merge: mergeSha }, details)
         : await ghFastForward(w, g, ctx.git, { repo, branch, expected: plan.expected, tip }, details);
@@ -548,6 +552,7 @@ async function landBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<
 async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[], b: LandBlocks): Promise<void> {
   const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
   const at = ctx.now.toISOString();
+  const read: { m: CarMember; open: Parameters<typeof freshOutside>[0]; at: string }[] = [];
   let holds: ((row: ItemRow) => Promise<{ fixesOff: boolean; pushDenied: boolean }>) | undefined;
   for (const m of members) {
     const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at });
@@ -566,9 +571,17 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[], b: Land
       else ctx.log(`  ${ctx.repo}#${m.number}: its outside review findings could not be read ${o.failures} times in a row (${o.error}); it lands without them`);
       continue;
     }
-    await emit(ctx.db, { item, at: readAt, kind: "outside-read", head: m.head, readAt }).catch((e: unknown) => ctx.log(`  ${ctx.repo}#${m.number}: its outside reading was not told to the item: ${e instanceof Error ? e.message : String(e)}`));
-    const row = await loadItemRow(ctx.db, item);
-    const fresh = row?.approved ? freshOutside(o.open, row.parts) : [];
+    read.push({ m, open: o.open, at: readAt });
+  }
+  if (!read.length) return;
+  const itemOf = (m: CarMember) => ({ repo: ctx.repo, number: m.number });
+  await emitTogether(ctx.db, read.map((r) => ({ item: itemOf(r.m), at: r.at, kind: "outside-read", head: r.m.head, readAt: r.at })))
+    .catch((e: unknown) => ctx.log(`  ${ctx.repo}: the outside readings were not told to the items: ${e instanceof Error ? e.message : String(e)}`));
+  const rows = await loadItemRows(ctx.db, read.map((r) => itemOf(r.m)));
+  for (const { m, open } of read) {
+    const item = itemOf(m);
+    const row = rows.get(itemId(item));
+    const fresh = row?.approved ? freshOutside(open, row.parts) : [];
     if (!row?.approved || !fresh.length) continue;
     holds ??= await fixHoldsOf(ctx);
     if (!outsideLeft({ fresh, tasks: await tasksOf(ctx.db, item), approvedAt: row.approved.at, head: m.head, ...(await holds(row)) })) b.out.set(m.number, "new outside review findings wait for a fix-up");
@@ -684,6 +697,7 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
       }
     }
   }
+  await ctx.kept?.({ write: true });
   const gone = new Set(landing.map((c) => c.id));
   return { ...train, main: mark, cars: train.cars.filter((c) => !gone.has(c.id)) };
 }

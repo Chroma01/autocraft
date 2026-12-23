@@ -10,7 +10,7 @@ import { afterEach, test } from "node:test";
 import { withSettingsSnapshot } from "../src/data/control/index.ts";
 import type { Exec } from "../src/github/exec.ts";
 import { loadMergeLanes, mergeLanesDue, openBatch, updateBatches, wakeMergeLane } from "../src/data/merge/index.ts";
-import { emit } from "../src/item/events.ts";
+import { drainInbox, emit } from "../src/item/events.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { withSharedReads } from "../src/item/pass-reads.ts";
 import type { ApplyMergeEvent } from "../src/merge/adapter.ts";
@@ -19,7 +19,7 @@ import { forgetTold } from "../src/merge/train/pass.ts";
 import { FULL_PASS_MS } from "../src/merge/train/quiet.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
-import { effectsStep, effectsWork, emitPass, MERGE_WAKE_KINDS, mergeStep, scheduleMerges, statusDue, statusStep } from "../src/runner/core-steps.ts";
+import { effectsStep, effectsWork, endPass, MERGE_WAKE_KINDS, mergeStep, scheduleMerges, statusDue, statusStep } from "../src/runner/core-steps.ts";
 import { loadLastJobPerStep } from "../src/data/jobs/index.ts";
 import { QUEUE_POLL_MS, scheduleCore } from "../src/runner/core-schedule.ts";
 import { dueEffects } from "../src/data/effects/index.ts";
@@ -29,6 +29,7 @@ import { resumeWritesForTests, stopWrites, writeBudget } from "../src/github/wri
 import { pullBreak, resumeStage, setRepoSwitches, TRAIN_OFF_REASON, writeSetting } from "../src/data/control/index.ts";
 import { readOnlyRefusal } from "../src/github/read-only.ts";
 import { applyPlaces, type PlaceEvent } from "../src/item/place.ts";
+import { mergeTeller } from "../src/item/merge-tell.ts";
 import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { queuedSetup, setup, trainMerge } from "./helpers/queue-world.ts";
@@ -473,7 +474,7 @@ test("a place whose row changed between the read and the write goes to the reduc
   assert.equal((await detailOf(w, 1)).close, undefined);
 });
 
-test("when the places cannot be applied together, each goes through the reducer", async () => {
+test("when the places cannot be written together, the item job applies each", async () => {
   const w = await setup(3);
   // An unreadable row fails the one read of all rows, and the reducer's step of that item alone.
   await w.db.prepare("UPDATE item_state SET wait_detail = '{' WHERE number = 1").run();
@@ -482,6 +483,7 @@ test("when the places cannot be applied together, each goes through the reducer"
     return { events: [], batches: [] };
   } } as never;
   await mergeStep(w.db, AT, { querier: null, merge, send: async () => ({ ok: true, result: null }) });
+  await drainInbox(w.db, new Date(Date.now() + 1000).toISOString());
   for (const n of [2, 3]) assert.equal((await detailOf(w, n)).close?.kind, "pace", `PR ${n}`);
 });
 
@@ -654,7 +656,7 @@ test("a car that forms re-checks its members, not every PR waiting in the repo's
     cars.push(car!.id);
     db = w.db;
     const events = members.map((m) => ({ kind: "joined-car" as const, item: { repo: "app", number: m.number }, head: m.head, car: car!.id, place: { in: "car" as const, car: car!.id, index: 1, of: 1, minutesLeft: null } }));
-    return { db: w.db, run: () => emitPass(w.db, { events, batches: [{ repo: "app", batch: car!.id, change: "formed" }] }, AT) };
+    return { db: w.db, run: () => endPass(mergeTeller(w.db, { now: () => AT, log: () => {} }), { events, batches: [{ repo: "app", batch: car!.id, change: "formed" }] }) };
   }, 4, 12);
   const waits = await db!.prepare("SELECT number, wait_ref FROM item_state WHERE repo = 'app' AND number <= ? ORDER BY number").all(k);
   assert.deepEqual(waits, Array.from({ length: k }, (_, i) => ({ number: i + 1, wait_ref: `batch:${cars[1]}` })), "the members wait on their car");

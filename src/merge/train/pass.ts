@@ -6,7 +6,6 @@
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
 import { handOverCarBranch, loadCarRepin, retireCarPrs, loadCars, loadEndedCarBranches, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openBurst, openSuccessMergeChecks, saveOutsideSeen, saveTrainMarks, updateCars, type LaneHolder, type OutsideState, type TrainMarks } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
 import { exec } from "../../github/exec.ts";
 import { branchOf, mainHeadOf } from "../../github/fork.ts";
@@ -30,7 +29,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { acceptOutside, handleOutside, isOutsidePush, liveCars, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, pausedOnStart, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
-import { behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
+import { behindLiveResolutions, carFixLookup, liveResolutions, resolutionsAsked, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { placesOf } from "./status.ts";
@@ -40,8 +39,11 @@ import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, InFlight, NewC
 export type PassOptions = {
   /** The merge job that holds the repo's merge lane for this pass (PassCtx.lane). */
   lane?: LaneHolder;
-  /** Applies each event as it happens and is awaited before the pass goes on; the events also come back in the result. */
+  /** PassCtx.emit: takes each event as it happens, awaited before the pass goes on; the events also come back in the result. */
   emit?: (e: MergeEvent) => Promise<void>;
+  /** PassCtx.applied and PassCtx.kept, of an `emit` that holds events back. */
+  applied?: PassCtx["applied"];
+  kept?: PassCtx["kept"];
   log?: (line: string) => void;
   /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
   dryRun?: boolean;
@@ -118,7 +120,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // Whether the repo's rules require up-to-date branches (outside.ts strictOf). AutoCraft's own merge check is the freshness gate
   // wherever it is on, whatever the rules read showed; a read that throws keeps the stricter landing.
   const upToDate = (await mergeCheckOn(db, repo)) || !ci.upToDate || await ci.upToDate(repo).catch(() => true);
-  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), ...early, marks };
+  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), ...early, marks };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);
@@ -229,7 +231,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // builder could not read twice in a row, for a while (TrainMarks `unreadable`), and one whose resolution waits for another's
   // that is being made (resolve.ts behindLiveResolutions).
   await forgetUnreadable(ctx);
-  const behindLive = await behindLiveResolutions(db, repo, ctx.queue, now.toISOString());
+  const behindLive = await behindLiveResolutions(db, repo, ctx.queue, now.toISOString(), resolutionsAsked(ctx));
   const waitingOf = (t: Train): Waiting[] => {
     const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
     return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`) && !setAside(ctx, w, now) && !behindLive.has(w.item.number));
@@ -251,7 +253,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   } else if (decision.close) {
     const main = train.main?.sha ?? mainHead;
     // One asker for both builds: a PR the second build leaves out waits for a resolution the first asked for.
-    const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(db, repo, now.toISOString()), ctx.queue);
+    const asks = resolutionAsks(repo, ctx.git, () => liveResolutions(ctx), ctx.queue);
     let built = await buildAndStart(ctx, train, decision.layers, main, branch, asks, rebuild.who);
     let again: CloseDecision | null = null;
     if (built.empty) {
@@ -276,7 +278,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // not told yet wait for the next pass (placeNew marks only those told), which starts at the first of them; every pass tells
   // at least one, so the whole queue is told however late each job's passes run.
   const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
-  const behind = await resolutionWaitsOf(db, repo, ctx.queue, train.cars, now.toISOString());
+  const behind = await resolutionWaitsOf(db, repo, ctx.queue, train.cars, now.toISOString(), resolutionsAsked(ctx));
   for (const w of ctx.queue) {
     const u = unreadableWait(ctx, w) ?? behind.get(w.item.number) ?? null;
     if (u && places.get(w.item.number)?.in !== "car") places.set(w.item.number, { in: "queue", wait: u });
@@ -370,6 +372,7 @@ async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
   }
   await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE, rebuildReason: "cutover" }, onlyIf: ACTIVE_BATCH })));
   for (const c of old) for (const m of c.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: c.id, reason: CUTOVER_NOTE });
+  await ctx.kept?.();
   ctx.log(`merge ${ctx.repo}: ${old.length} car${old.length === 1 ? "" : "s"} from before the train superseded`);
   return { ...train, cars: train.cars.filter((c) => c.burstId !== null) };
 }
@@ -540,6 +543,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
       const summary = `${PUBLISH_FAILED_NOTE} ${tries + 1} tries: ${why}`.slice(0, 400);
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "failed", summary }, onlyIf: ACTIVE_BATCH }]);
       for (const m of car.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: car.id, reason: summary });
+      await ctx.kept?.();
       ctx.log(`  ${car.branch}: ${summary}`);
       return await rebuildUnder(ctx, { ...train, cars: train.cars.filter((c) => c.id !== car.id) }, idx, car.base, { text: `the car below ended: ${summary}`, cause: "below" }, rebuild);
     }
@@ -819,6 +823,12 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   // The spare integration PRs ended cars left go to the new cars before any new PR is opened.
   reusePrs(await prSlots(ctx.db, repo, [], train.cars), news);
   const opened = await openBurst(ctx.db, news, at, `train:${repo}:${at}`);
+  for (const [i, car] of opened.entries()) {
+    for (const m of car.members) {
+      await ctx.emit({ kind: "joined-car", item: key(repo, m.number), head: m.head, car: car.id, place: { in: "car", car: car.id, index: stack.length + i + 1, of, minutesLeft: null } });
+    }
+  }
+  await ctx.kept?.();
   const live = await liveCars(ctx.db, [...stack, ...opened]);
   for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
   const cars: Car[] = [];
@@ -831,7 +841,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     } catch (e) {
       if (!isRateLimited(e)) throw e;
       // GitHub's limit held back the read before the push: no start try is counted, and startPending starts the car once the limit frees.
-      // The cars are stored by now: the others start or wait the same way, and the joined-car events below still go out.
+      // The cars are stored by now: the others start or wait the same way, and their PRs were told they joined.
       ctx.log(`  ${car.branch}: its CI start waits for GitHub's rate limit: ${(e as Error).message}`);
       cars.push(car);
       continue;
@@ -849,11 +859,6 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: ${summary}`);
       cars.push({ ...car, summary });
-    }
-  }
-  for (const [i, car] of cars.entries()) {
-    for (const m of car.members) {
-      await ctx.emit({ kind: "joined-car", item: key(repo, m.number), head: m.head, car: car.id, place: { in: "car", car: car.id, index: stack.length + i + 1, of, minutesLeft: null } });
     }
   }
   ctx.log(`merge ${repo}: closed ${cars.length} car${cars.length === 1 ? "" : "s"} of ${cars.reduce((n, c) => n + c.members.length, 0)} PRs on ${short(base)}`);

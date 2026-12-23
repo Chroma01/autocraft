@@ -36,7 +36,7 @@
 // `rebuildUnder` is the rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { handOverCarBranch, loadCars, loadEndedCarPrs, loadOutsideState, retireCarPrs, replaceCars, saveMainMark, saveOutsideState, updateCars } from "../../data/merge/index.ts";
-import { liveOwnSideResolutions, loadTask } from "../../data/task/index.ts";
+import { loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
@@ -49,7 +49,7 @@ import { orderLayers } from "./order.ts";
 import { landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
-import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, liveResolutions, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
 import type { OutsidePush, OutsideSeen, OutsideState } from "../../data/merge/index.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
@@ -486,6 +486,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     if (!layers.length) {
       await updateCars(ctx.db, repo, superseded);
       committed = true;
+      await ctx.kept?.();
       return { ...train, cars: [...kept, ...others] };
     }
 
@@ -494,7 +495,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const resolution = resolutionLookup(ctx.db, repo, ctx.git);
     const fix = carFixLookup(ctx.db, repo, ctx.git);
     const authors = await queueAuthors(ctx.db, ctx.queue);
-    const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo, ctx.now.toISOString()), ctx.queue);
+    const asks = resolutionAsks(repo, ctx.git, () => liveResolutions(ctx), ctx.queue);
     const below = kept.length ? kept[kept.length - 1]! : null;
     const root = kept.length ? kept[0]!.root : base;
     const repin = o.build ? undefined : repinHook(await repinEnvFor(ctx, root, who));
@@ -538,16 +539,17 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     for (const [id, same] of reusePrs(slots, cars.filter((c) => c.parentId !== silentCar))) taken.set(id, same);
     const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`);
     committed = true;
+    // Bottom first: the cars that start now, then those that wait.
+    for (const [i, c] of [...opened.filter((x) => !waits(x)), ...opened.filter(waits)].entries()) {
+      for (const m of c.members) {
+        await ctx.emit({ kind: "joined-car", item: { repo, number: m.number }, head: m.head, car: c.id, place: { in: "car", car: c.id, index: kept.length + i + 1, of: kept.length + opened.length, minutesLeft: null } });
+      }
+    }
+    await ctx.kept?.();
     const live = await liveCars(ctx.db, [...kept, ...opened]);
     for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
     await endOld();
     const all = [...kept, ...await startCars(ctx, opened.filter((c) => !waits(c))), ...opened.filter(waits)];
-    for (const [i, c] of all.entries()) {
-      if (i < kept.length) continue;
-      for (const m of c.members) {
-        await ctx.emit({ kind: "joined-car", item: { repo, number: m.number }, head: m.head, car: c.id, place: { in: "car", car: c.id, index: i + 1, of: all.length, minutesLeft: null } });
-      }
-    }
     ctx.log(`merge ${repo}: rebuilt ${opened.length} car${opened.length === 1 ? "" : "s"} on ${short(base)}`);
     return { ...train, cars: [...all, ...others] };
   } finally {
