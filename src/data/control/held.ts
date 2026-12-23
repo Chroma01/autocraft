@@ -9,12 +9,26 @@
 // transaction's own uncommitted writes. SQLite has no notifications, and its statements cost no round trip: nothing is held there.
 import type { Db, Subscription } from "../../db/index.ts";
 import { isBookkeepingSetting } from "../../db/live.ts";
+import { queryDb } from "../../db/query-db.ts";
 import { outsideJob } from "../../runner/job-scope.ts";
 
 /** A reading no notification invalidated is read again after this long anyway, in case one was lost. */
 export const SAFETY_MS = 30_000;
 /** How old a reading may be to serve a bookkeeping key, whose writes notify nobody. */
 export const BOOKKEEPING_MS = 5000;
+
+/** How long after a pulse confirmed the reading (confirmHeld) it may serve a kill switch: the most a running job's snapshot has ever lagged. */
+export const CONFIRMED_MS = 5000;
+
+/** What moves when the control tables change: the counters of the topics their triggers bump (change_seq), and the app row's `updated_at`. */
+export type HeldMarks = { settings: number | null; build: number | null; app: string | null };
+
+/** The marks as columns of one row, for a statement a process sends regularly anyway (the pulse of its jobs); confirmHeld takes the row. */
+export function heldMarksQuery(db: Db) {
+  const k = queryDb(db).k;
+  const seq = (topic: string) => k.selectFrom("main.change_seq").select("seq").where("topic", "=", topic);
+  return k.selectNoFrom([seq("settings").as("settings"), seq("build-features").as("build"), k.selectFrom("main.github_app").select("updated_at").where("id", "=", 1).as("app")]);
+}
 
 /** One reading: the settings rows by key, or the tracked repos' rows. */
 export type Held<T> = { value: T; at: number };
@@ -27,6 +41,9 @@ type Watch = {
   gen: number;
   settings: (Held<ReadonlyMap<string, string | null>> & { gen: number }) | null;
   tracked: (Held<readonly TrackedRow[]> & { gen: number }) | null;
+  /** The marks as the last pulse read them (confirmHeld), and when its statement started; null before the first. */
+  marks: HeldMarks | null;
+  confirmedAt: number;
 };
 
 const watches = new WeakMap<object, Watch>();
@@ -34,7 +51,7 @@ const watches = new WeakMap<object, Watch>();
 function watchOf(db: Db): Watch {
   let w = watches.get(db);
   if (w) return w;
-  const made: Watch = { sub: null, gen: 0, settings: null, tracked: null };
+  const made: Watch = { sub: null, gen: 0, settings: null, tracked: null, marks: null, confirmedAt: 0 };
   watches.set(db, made);
   if (db.dialect === "postgres") {
     // The listening connection is the process's, not the job's that happened to read first.
@@ -94,6 +111,27 @@ export function processTracked(db: Db): readonly TrackedRow[] | undefined {
   const w = watches.get(db);
   if (!w) { watchOf(db); return undefined; }
   return current(w, w.tracked, SAFETY_MS)?.value;
+}
+
+/**
+ * Takes the marks a pulse read (heldMarksQuery) in a statement started at `startedAt` (Date.now): marks that moved since the pulse
+ * before drop the readings, as a lost notification should have; marks that did not confirm that every reading held is current as of
+ * `startedAt`. A change between the two pulses moves a mark, and a reading that began before the last pulse was judged then.
+ */
+export function confirmHeld(db: Db, marks: HeldMarks, startedAt: number): void {
+  if (db.dialect !== "postgres") return;
+  const w = watchOf(db);
+  const next: HeldMarks = { settings: marks.settings === null ? null : Number(marks.settings), build: marks.build === null ? null : Number(marks.build), app: marks.app };
+  const had = w.marks;
+  if (!had || had.settings !== next.settings || had.build !== next.build) w.gen++;
+  w.marks = next;
+  w.confirmedAt = startedAt;
+}
+
+/** The app row's mark as the last pulse read it; undefined when no pulse read it within CONFIRMED_MS. */
+export function confirmedApp(db: Db): string | null | undefined {
+  const w = watches.get(db);
+  return w?.marks && Date.now() - w.confirmedAt < CONFIRMED_MS ? w.marks.app : undefined;
 }
 
 /** Drops the readings held on `db`: a write to the settings table or the tracked repos began on it. */
