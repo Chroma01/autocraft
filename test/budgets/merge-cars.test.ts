@@ -23,9 +23,9 @@ const AT = new Date(T1).toISOString();
 const MAIN = "m".repeat(40);
 const tipOf = (i: number): string => `${i}`.padEnd(40, "c");
 /** Round trips of the repo's pass on Postgres, whatever the number of cars. */
-const SAME_TRIPS = 12;
+const SAME_TRIPS = 7;
 /** The same when every car's runs and checks changed. */
-const CHANGED_TRIPS = 14;
+const CHANGED_TRIPS = 8;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 
