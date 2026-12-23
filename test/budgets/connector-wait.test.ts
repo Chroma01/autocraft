@@ -28,33 +28,59 @@ async function workspace(db: Handle): Promise<number> {
 }
 
 /**
+ * `db` for a wait under a clock moved by hand, and `tick`, which moves it once no read of the wait is under way: the driver's time
+ * limits and its pause before a new connection run on that clock too, so a slow answer would count as minutes and end the connection.
+ */
+function clocked(db: Handle): { db: Handle; tick: (ms: number) => Promise<void> } {
+  let reads = 0;
+  const fresh = async (fn: () => Promise<unknown>): Promise<unknown> => {
+    reads++;
+    try { return await db.fresh(fn); } finally { reads--; }
+  };
+  return {
+    db: new Proxy(db, { get: (t, k) => {
+      if (k === "fresh") return fresh;
+      const v = Reflect.get(t, k) as unknown;
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+    } }),
+    tick: async (ms) => {
+      do await pause(5); while (reads);
+      mock.timers.tick(ms);
+    },
+  };
+}
+
+/**
  * Queues a call and waits for it with the clock moved by hand; its result is stored after `seconds`. The reply's notice has `noticeMs`
  * of real time to end the wait before the clock moves on to the next read.
  */
 async function waited(db: Handle, ws: number, seconds: number, noticeMs = 10_000): Promise<{ m: Measured; ticks: number; lateMs: number }> {
   let ticks = 0, settledAt = 0, endedAt = 0;
+  const clock = clocked(db);
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   try {
-    let id = 0;
+    let id = 0, queued!: () => void;
+    const isQueued = new Promise<void>((r) => { queued = r; });
     const m = measure(db, async () => {
       id = await queueCall(db, ws, "read", {}, "bob");
-      const out = await awaitCall(db, ws, id, { waitMs: 600_000, tick: () => { ticks++; } });
+      queued();
+      const out = await awaitCall(clock.db, ws, id, { waitMs: 600_000, tick: () => { ticks++; } });
       endedAt = Date.now();
       assert.equal(out?.text, "done");
     });
+    await isQueued;
     for (let s = 0; s < seconds; s++) {
-      await pause(5);
       // The dashboard's other queries keep the pool's connection open: idle for 10 s, it would be closed and opened again for the next read.
       await db.prepare("SELECT 1 AS one").get();
-      mock.timers.tick(1000);
+      await clock.tick(1000);
     }
-    await pause(5);
+    await clock.tick(0);
     await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ text: "done" }) }).where("id", "=", id));
     settledAt = Date.now();
     await db.notify(REPLY_CHANNEL, String(id));
     for (let ms = 0; ms < noticeMs + 10_000 && !endedAt; ms += 25) {
       await pause(25);
-      if (ms >= noticeMs) mock.timers.tick(1000);
+      if (ms >= noticeMs) await clock.tick(1000);
     }
     return { m: await m, ticks, lateMs: endedAt - settledAt };
   } finally {
