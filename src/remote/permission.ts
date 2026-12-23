@@ -78,23 +78,26 @@ export async function appPermissions(db: Db, pairs: readonly LevelPair[], deps: 
     else if (!asked.has(key)) asked.set(key, p);
   }
   if (asked.size) {
-    const all = outsideJob(() => lookup(db, asked, deps));
-    for (const key of asked.keys()) {
-      const one = all.then((values) => {
-        const value = values.get(key)!;
-        // A failure is not kept: the next claim asks again.
-        if (value.kind !== "error" && !(value.kind === "unavailable" && value.failed)) cache.set(key, { at: now(), value });
-        return value;
-      }).finally(() => inflight.delete(key));
-      inflight.set(key, one);
-      waits.push(one.then((v) => out.set(key, v)));
-    }
+    // Another caller's pair is answered as soon as GitHub answered it, whatever the others of this call wait for.
+    const answered = new Map<PermKey, (v: AppPermission) => void>();
+    for (const key of asked.keys()) inflight.set(key, new Promise((resolve) => answered.set(key, resolve)));
+    const settle = (key: PermKey, value: AppPermission): void => {
+      // A failure is not kept: the next claim asks again.
+      if (value.kind !== "error" && !(value.kind === "unavailable" && value.failed)) cache.set(key, { at: now(), value });
+      inflight.delete(key);
+      answered.get(key)!(value);
+    };
+    waits.push(outsideJob(() => lookup(db, asked, deps, settle)).then(
+      (values) => { for (const [key, v] of values) out.set(key, v); },
+      (e: unknown) => { for (const key of asked.keys()) if (inflight.has(key)) settle(key, failed(e)); throw e; },
+    ));
   }
   await Promise.all(waits);
   return out;
 }
 
-async function lookup(db: Db, asked: ReadonlyMap<PermKey, LevelPair>, deps: PermissionDeps): Promise<Map<PermKey, AppPermission>> {
+/** Asks GitHub for `asked`, telling `answered` each answer as it comes, and saves them together, each with the time of its own answer. */
+async function lookup(db: Db, asked: ReadonlyMap<PermKey, LevelPair>, deps: PermissionDeps, answered: (key: PermKey, value: AppPermission) => void): Promise<Map<PermKey, AppPermission>> {
   const repos = await loadRepos(db, { names: [...new Set([...asked.values()].map((p) => p.repo))] });
   const tokens = new Map<string, Promise<string>>();
   const tokenOf = (owner: string): Promise<string> => tokens.get(owner) ?? tokens.set(owner, (deps.mint ?? ((o) => installationToken(o)))(owner)).get(owner)!;
@@ -104,6 +107,7 @@ async function lookup(db: Db, asked: ReadonlyMap<PermKey, LevelPair>, deps: Perm
     const value = await ask(repos.get(p.repo)?.owner ?? null, p, tokenOf, deps);
     out.set(key, value);
     if (value.kind === "ok") rows.push({ ...p, permission: value.permission, checkedAt: new Date().toISOString() });
+    answered(key, value);
   });
   try {
     await savePermissions(db, rows);

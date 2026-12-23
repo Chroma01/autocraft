@@ -504,7 +504,7 @@ async function writeKnown(db: Db, rows: readonly (readonly [string, string | nul
 }
 
 export interface SnapshotOptions {
-  /** Keys every read takes from the table: settings a running step polls (the pipeline switch, limits). */
+  /** Keys never served from the snapshot: settings a running step polls (the pipeline switch, limits). They come from the process's held reading while it is current for them, else from the table. */
   live?: readonly string[];
   /** Read the table again after a write to it on this handle, from any code path. */
   watchWrites?: boolean;
@@ -671,7 +671,7 @@ export const configOf = (rows: ReadonlyMap<string, string | null>): Config => ma
 /**
  * The settings snapshot's whole map of stored values (withSettingsSnapshot), as `setting` and `readConfig` read them inside one:
  * the caller takes the `keys` it needs from it. Undefined outside a snapshot, where they read the table (settingsQuery), and when a
- * key of `keys` is live (read from the table on every use, never from the snapshot).
+ * key of `keys` is live (never read from the snapshot).
  */
 export const heldSettings = (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => snapshotOf(db, ...keys);
 

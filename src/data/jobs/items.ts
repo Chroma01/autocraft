@@ -7,9 +7,25 @@ import type { Ref } from "../keys.ts";
 import { hasFilter, repoVisible } from "./sql.ts";
 import type { HiddenRepos, ItemJobRow, JobItemRow, JobState, NewJobItem, RefKey } from "./types.ts";
 
-/** One multi-row insert of up to 500 rows, for a statement that writes them beside its own (lifecycle.ts recordResult). */
-export const jobItemsInsert = (db: Db, part: readonly NewJobItem[]) =>
-  queryDb(db).k.insertInto("job_items").values(part.map((r) => ({ job_id: r.job_id, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at })));
+/** Rows whose insert got no answer: it may have been committed. */
+const unsure = new WeakSet<NewJobItem>();
+/** Notes that the rows' insert got no answer, so the next one writes only those not stored. */
+export const maybeStored = (rows: readonly NewJobItem[]): void => { for (const r of rows) unsure.add(r); };
+export const isUnsure = (r: NewJobItem): boolean => unsure.has(r);
+
+/** One multi-row insert of up to 500 rows, for a statement that writes them beside its own (lifecycle.ts recordResult); rows that may be stored (maybeStored) only when they are not. */
+export const jobItemsInsert = (db: Db, part: readonly NewJobItem[]) => {
+  const k = queryDb(db).k;
+  const values = part.map((r) => ({ job_id: r.job_id, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at }));
+  if (!part.some(isUnsure)) return k.insertInto("job_items").values(values);
+  const v = kx.valuesTable(db, values.map((r, n) => ({ n, unsure: isUnsure(part[n]!) ? 1 : 0, ...r })), { n: "bigint", unsure: "bigint", job_id: "bigint", repo: "text", number: "bigint", outcome: "text", at: "text" }, "i");
+  return k.insertInto("job_items").columns(["job_id", "repo", "number", "outcome", "at"])
+    .expression((eb) => eb.selectFrom(v).select(["i.job_id", "i.repo", "i.number", "i.outcome", "i.at"] as never).where((w) => notStored(w, "i.job_id")).orderBy("i.n" as never) as never);
+};
+
+/** The condition that a row of the values table `i` (with `unsure`) is to be inserted for job `job`: it is not stored, or was never sent. */
+export const notStored = (eb: kx.AnyEb, job: string) => eb.or([eb("i.unsure", "=", 0), eb.not(eb.exists(eb.selectFrom("job_items as had").select(eb.lit(1).as("one"))
+  .whereRef("had.job_id", "=", job).whereRef("had.repo", "=", "i.repo").whereRef("had.number", "=", "i.number").whereRef("had.outcome", "=", "i.outcome").whereRef("had.at", "=", "i.at")))]);
 
 /** Multi-row insert, one statement per 500 rows. */
 export async function addJobItems(db: Db, rows: readonly NewJobItem[]): Promise<void> {

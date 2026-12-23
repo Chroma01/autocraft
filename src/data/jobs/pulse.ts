@@ -14,12 +14,12 @@ import { hasConnectionLost, isDataError } from "../../db/errors.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { confirmHeld, heldMarksQuery, type HeldMarks } from "../control/held.ts";
-import { addJobItems } from "./items.ts";
+import { addJobItems, isUnsure, maybeStored, notStored } from "./items.ts";
 import { JOB_HOLD_MS, type JobHold, type Unrenewed } from "./leases.ts";
 import type { JobFlags, JobPatch, NewJobItem } from "./types.ts";
 
-/** `everyMs`: the time between pulses; `staleMs`: past this age of the last one that succeeded, a look at a job's flags waits for the next; `answerMs`: how long a pulse waits for its answer, so a connection gone silent leaves time to renew the leases on another. Tests set shorter ones. */
-export const pulseTimes = { everyMs: 2000, staleMs: 5000, answerMs: 8000 };
+/** `everyMs`: the time between pulses; `staleMs`: past this age of the last one that succeeded, a look at a job's flags waits for the next; `answerMs`: how long a pulse waits for its answer, so a connection gone silent leaves time to renew the leases on another; `waitMs`: how long a look waits through pulses that fail before it fails too: a database that stalls holds the jobs up and ends none. Tests set shorter ones. */
+export const pulseTimes = { everyMs: 2000, staleMs: 5000, answerMs: 8000, waitMs: 150_000 };
 /** Longest wait for a lock the statement's triggers take (the change counters'): a lease must be renewed well within JOB_HOLD_MS. */
 const LOCK_WAIT_MS = 3000;
 
@@ -93,7 +93,7 @@ async function send(db: Db, entries: readonly Entry[]): Promise<{ answers: Answe
       return { answers: entries.map((e) => answer(rows.get(e.id), wrote(e))), marks: null };
     });
   }
-  const items = entries.flatMap((e, idx) => e.rows.map((r) => ({ idx, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at }))).map((r, n) => ({ n, ...r }));
+  const items = entries.flatMap((e, idx) => e.rows.map((r) => ({ idx, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at, unsure: isUnsure(r) ? 1 : 0 }))).map((r, n) => ({ n, ...r }));
   const writing = entries.some(writes);
   let head = k.with("v", (c: any) => c.selectFrom(values).select(cols));
   if (writing) {
@@ -104,9 +104,9 @@ async function send(db: Db, entries: readonly Entry[]): Promise<{ answers: Answe
         .returning(["m.idx as widx", ...ROW.map((n) => `j.${n} as w_${n}`)]));
   }
   if (items.length) {
-    const list = kx.valuesTable(db, items, { n: "bigint", idx: "bigint", repo: "text", number: "bigint", outcome: "text", at: "text" }, "i");
+    const list = kx.valuesTable(db, items, { n: "bigint", idx: "bigint", repo: "text", number: "bigint", outcome: "text", at: "text", unsure: "bigint" }, "i");
     head = head.with("added", (c: any) => c.insertInto("job_items").columns(["job_id", "repo", "number", "outcome", "at"])
-      .expression((eb: any) => eb.selectFrom(list).innerJoin("wrote", "wrote.widx", "i.idx").innerJoin("v", "v.idx", "i.idx").select(["v.id", "i.repo", "i.number", "i.outcome", "i.at"]).orderBy("i.n")).returning("job_id"));
+      .expression((eb: any) => eb.selectFrom(list).innerJoin("wrote", "wrote.widx", "i.idx").innerJoin("v", "v.idx", "i.idx").select(["v.id", "i.repo", "i.number", "i.outcome", "i.at"]).where((w: any) => notStored(w, "v.id")).orderBy("i.n")).returning("job_id"));
   }
   const stmt = head.selectFrom("v").leftJoin("jobs as j", "j.id", "v.id").$if(writing, (b: any) => b.leftJoin("wrote as w", "w.widx", "v.idx"))
     .innerJoin(heldMarksQuery(db).as("marks"), (j: any) => j.onTrue())
@@ -140,7 +140,7 @@ class Pulser {
   #queued: Promise<void> | null = null;
   /** The next pulse renews every lease, due or not. */
   #renewAll = false;
-  #waiters: { resolve: () => void; reject: (e: unknown) => void }[] = [];
+  #waiters: { since: number; resolve: () => void; reject: (e: unknown) => void }[] = [];
 
   constructor(db: Db) {
     this.#db = db;
@@ -188,12 +188,12 @@ class Pulser {
     return this.#queued ??= this.#running.catch(() => {}).then(() => { this.#queued = null; return this.#start(); });
   }
 
-  /** Resolves with the next pulse, whoever starts it (the timer, at the latest), and rejects when it fails; at once when no job is left to pulse. */
+  /** Resolves with the next pulse that succeeds, whoever starts it (the timer, at the latest), and rejects once those of `waitMs` failed; at once when no job is left to pulse. */
   next(): Promise<void> {
     if (!this.#timer) return Promise.resolve();
     // The waiting job's process stays up until then.
     this.#timer.ref();
-    return new Promise<void>((resolve, reject) => this.#waiters.push({ resolve, reject }));
+    return new Promise<void>((resolve, reject) => this.#waiters.push({ since: performance.now(), resolve, reject }));
   }
 
   #start(): Promise<void> {
@@ -202,7 +202,16 @@ class Pulser {
     const p = apart(() => this.#run());
     this.#running = p;
     void p.catch(() => {}).finally(() => { if (this.#running === p) this.#running = null; });
-    p.then(() => { for (const w of waiters) w.resolve(); }, (e: unknown) => { for (const w of waiters) w.reject(e); });
+    p.then(() => { for (const w of waiters) w.resolve(); }, (e: unknown) => {
+      for (const w of waiters) {
+        if (!this.#timer) w.resolve();
+        else if (performance.now() - w.since >= pulseTimes.waitMs) w.reject(e);
+        else {
+          this.#timer.ref();
+          this.#waiters.push(w);
+        }
+      }
+    });
     return p;
   }
 
@@ -256,6 +265,7 @@ class Pulser {
       await this.#exchange(all);
     } catch (e) {
       const patched = all.filter((x) => Object.keys(x.patch).length > 0 || x.rows.length > 0);
+      if (hasConnectionLost(e)) for (const x of patched) maybeStored(x.rows);
       for (const x of patched) this.#putBack(x);
       if (!patched.length || hasConnectionLost(e)) {
         failed(e);
@@ -278,6 +288,7 @@ class Pulser {
         await this.#exchange([e]);
         job.alone = false;
       } catch (err) {
+        if (hasConnectionLost(err)) maybeStored(e.rows);
         this.#putBack(e);
         if (!job.alone) console.error(`job ${job.id}: its progress is not stored: ${(err as Error)?.message ?? String(err)}`);
         job.alone = true;

@@ -97,7 +97,7 @@ export async function loadPermissionsOfSession(db: Db, idHash: string): Promise<
   return byRepo(await queryDb(db).all(levelRows(db, (eb, t) => eb(`${t}.login`, "in", eb.selectFrom("main.sessions").select("login").where("id_hash", "=", idHash)))));
 }
 
-/** Batched upsert in one write, one statement per 500 rows. A pair listed twice (in any letter case of the login) keeps its last row. */
+/** Batched upsert in one write, one statement per 500 rows. A pair listed twice (in any letter case of the login) keeps its last row. A row checked later than the one given stays: several reads of a pair may end out of order. */
 export async function savePermissions(db: Db, rows: { login: Login; repo: string; permission: string; checkedAt: string }[]): Promise<void> {
   const last = new Map<PermKey, (typeof rows)[number]>();
   for (const r of rows) last.set(permKey(r.login, r.repo), r);
@@ -106,7 +106,8 @@ export async function savePermissions(db: Db, rows: { login: Login; repo: string
   // Values read from GitHub beforehand: only the rows' own locks, taken in one order.
   const rowsByKey = [...last].sort(([x], [y]) => (x < y ? -1 : 1)).map(([, r]) => ({ login: r.login, repo: r.repo, permission: r.permission, checked_at: r.checkedAt }));
   await retryRows(db, () => q.batch(kx.batches(rowsByKey).map((part) => q.k.insertInto("main.repo_permissions").values(part)
-    .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["permission", "checked_at"])))), { rows: true }));
+    .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["permission", "checked_at"]))
+      .where((eb) => eb.or([eb("main.repo_permissions.checked_at", "is", null), eb("main.repo_permissions.checked_at", "<=", eb.ref("excluded.checked_at"))])))), { rows: true }));
 }
 
 /** Batched delete. */
