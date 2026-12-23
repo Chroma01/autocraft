@@ -24,8 +24,7 @@ export type PlaceEvent = Extract<MergeEvent, { kind: "car-place" }>;
  */
 export async function applyPlaces(db: Db, events: readonly PlaceEvent[], at: string): Promise<PlaceEvent[]> {
   if (!events.length) return [];
-  const rows = await loadItemRows(db, [...new Map(events.map((e) => [itemId(e.item), e.item])).values()]);
-  const cars = await carsOf(db, events);
+  const [rows, cars] = await db.together(() => Promise.all([loadItemRows(db, [...new Map(events.map((e) => [itemId(e.item), e.item])).values()]), carsOf(db, events)]));
   const reducer = new Set<string>();
   const placed = new Map<string, { row: ItemRow; detail: CiWait["detail"] }>();
   for (const e of events) {

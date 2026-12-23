@@ -165,6 +165,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
       const at = ctx.now.toISOString();
       await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH })));
       for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
+      await ctx.kept?.();
       after = { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
     }
   }
@@ -368,6 +369,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         const why = out[0]![1];
         await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400), rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
+        await ctx.kept?.();
         return train;
       }
       const from = Math.min(...[...blocks.unread.keys(), ...blocks.out.keys()].map((n) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
@@ -436,6 +438,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       }
       const details = { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) };
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
+      // Written before the push they name (I2), and with them all that was told of these PRs before.
+      await ctx.applied?.();
       r = mergeSha
         ? await ghMergeLanding(w, g, ctx.git, { repo, branch, expected: plan.expected, tip, merge: mergeSha }, details)
         : await ghFastForward(w, g, ctx.git, { repo, branch, expected: plan.expected, tip }, details);
@@ -642,6 +646,7 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
       }
     }
   }
+  await ctx.kept?.();
   const gone = new Set(landing.map((c) => c.id));
   return { ...train, main: mark, cars: train.cars.filter((c) => !gone.has(c.id)) };
 }

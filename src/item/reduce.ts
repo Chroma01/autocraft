@@ -12,7 +12,7 @@ import { unpushedBlockers } from "../task/outside.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
-import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
+import { carFixesOfItem, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
@@ -92,8 +92,10 @@ export type ReduceDeps = {
   reviewStartsUnder: typeof reviewStartsUnder;
   /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
   resolutionBranches: typeof resolutionBranches;
-  /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with; its car_fixes rows are dropped: it ended. */
-  carFixesEnded: (db: Db, item: ItemKey, car: number | null) => Promise<{ car: number; tip: string; commit: string }[]>;
+  /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with, and whether it has any car_fixes row. */
+  carFixesOf: (db: Db, item: ItemKey, car: number | null) => Promise<CarFixesRead>;
+  /** Drops the PR's car_fixes rows: it ended. */
+  pruneCarFixes: typeof pruneCarFixes;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -128,11 +130,12 @@ export type ReduceDeps = {
   trackedRepos: (db: Db) => Promise<string[]>;
 };
 
-async function carFixesEnded(db: Db, item: ItemKey, car: number | null): Promise<{ car: number; tip: string; commit: string }[]> {
-  const ids = car !== null ? (await loadCars(db, [car])).get(car)?.carFixes ?? [] : [];
-  const fixes = (await carFixesByIds(db, ids)).filter((f) => f.number === item.number);
-  await pruneCarFixes(db, item);
-  return fixes.map((f) => ({ car: f.car, tip: f.tip, commit: f.commit }));
+type CarFixesRead = { landed: { car: number; tip: string; commit: string }[]; any: boolean };
+
+async function carFixesOf(db: Db, item: ItemKey, car: number | null): Promise<CarFixesRead> {
+  const [fixes, cars] = await Promise.all([carFixesOfItem(db, item), car !== null ? loadCars(db, [car]) : null]);
+  const ids = new Set((car !== null && cars?.get(car)?.carFixes) || []);
+  return { landed: fixes.filter((f) => ids.has(f.id)).map((f) => ({ car: f.car, tip: f.tip, commit: f.commit })), any: fixes.length > 0 };
 }
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -146,7 +149,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, removeItemRows: itemData.removeItemRows, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesOf, pruneCarFixes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts, preloadFactsMany,
@@ -2219,7 +2222,7 @@ const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
 const WRITES = ["ensureItemRow", "createItemRows", "removeItemRows", "writeItemRow", "insertEventLine", "insertEventLines", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "emit", "releaseEjection", "stopTasks", "endItemSessions", "steerReviews"] as const satisfies readonly (keyof ReduceDeps)[];
+  "onMainCi", "emit", "releaseEjection", "pruneCarFixes", "stopTasks", "endItemSessions", "steerReviews"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
@@ -2244,7 +2247,7 @@ function sweepDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>): R
  * by its from-state or an append, which the round's write repeats on the rows its lock read found as the plan read them
  * (src/item/batch.ts). Every other seam that reads or writes refuses, and the item takes its own step.
  */
-const PREDICTED = ["writeItemRow", "moveTask", "insertTask", "insertRun", "insertEventLine", "insertEventLines", "enqueue", "emit", "withdraw"] as const satisfies readonly (keyof ReduceDeps)[];
+const PREDICTED = ["writeItemRow", "moveTask", "insertTask", "insertRun", "insertEventLine", "insertEventLines", "enqueue", "emit", "withdraw", "pruneCarFixes"] as const satisfies readonly (keyof ReduceDeps)[];
 
 /** Where the stand-in ids of the tasks a plan run inserts start: above any id the tasks table gives. */
 const PLACEHOLDER_IDS = Number.MAX_SAFE_INTEGER - 1_000_000;
@@ -2252,13 +2255,46 @@ const PLACEHOLDER_IDS = Number.MAX_SAFE_INTEGER - 1_000_000;
 /** What a round's plan run found: how many writes it predicted (0: the step changes nothing). */
 export type Probe = { writes: number };
 
+/**
+ * The reads a step of a round makes after next(), for a PR that ended (its resolution branches, its car fixes, the follow-ups to file,
+ * whether a post-merge review is due). A plan run cannot make them: it puts those it has no answer for in `wanted` and goes on with a
+ * stand-in, the round makes the reads of all its items together, and the item is planned again on `answers`
+ * (src/item/batch.ts). The round's write takes them from `answers` alone.
+ */
+export type Asked = { answers: Map<string, unknown>; wanted: Map<string, () => Promise<unknown>> };
+
+/** The seams Asked answers. `planning`: a plan run, which may ask. */
+function askedDeps(d: ReduceDeps, asked: Asked, planning: boolean): Pick<ReduceDeps, "resolutionBranches" | "carFixesOf" | "followUpEffects" | "postMergeReviewDue"> {
+  const get = async <T>(key: string, read: () => Promise<T>, standIn: T): Promise<T> => {
+    if (asked.answers.has(key)) return asked.answers.get(key) as T;
+    if (!planning) throw UNPLANNED;
+    asked.wanted.set(key, read);
+    return standIn;
+  };
+  return {
+    resolutionBranches: (db, item) => get("branches", () => d.resolutionBranches(db, item), []),
+    carFixesOf: (db, item, car) => get(`car-fixes:${car}`, () => d.carFixesOf(db, item, car), { landed: [], any: false }),
+    followUpEffects: async (db, item, at, lows = [], samePlaces = [], unfiled = [], row) => {
+      const got = await get("follow-ups", async () => {
+        const notes = { lows: [] as string[], samePlaces: [] as string[], unfiled: [] as string[] };
+        return { effects: await d.followUpEffects(db, item, at, notes.lows, notes.samePlaces, notes.unfiled, row), ...notes };
+      }, { effects: [], lows: [], samePlaces: [], unfiled: [] });
+      lows.push(...got.lows);
+      samePlaces.push(...got.samePlaces);
+      unfiled.push(...got.unfiled);
+      return got.effects;
+    },
+    postMergeReviewDue: (db, row, sha, o) => get(`post-merge:${sha}:${JSON.stringify(o ?? {})}`, () => d.postMergeReviewDue(db, row, sha, o), null),
+  };
+}
+
 /** The seams of a round's plan run: sweepDeps, with the PREDICTED writes counted and answered as they succeed. */
-function planDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>, probe: Probe): ReduceDeps {
+function planDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>, probe: Probe, asked?: Asked): ReduceDeps {
   const base = sweepDeps(d, loaded);
   const wrote = <T>(v: T) => async (): Promise<T> => { probe.writes++; return v; };
   let placeholder = 0;
   const predicted: Pick<ReduceDeps, (typeof PREDICTED)[number]> = {
-    writeItemRow: wrote(true), moveTask: wrote(true), insertEventLine: wrote(0), insertEventLines: wrote(true), enqueue: wrote([]), emit: wrote(undefined), withdraw: wrote(true),
+    writeItemRow: wrote(true), moveTask: wrote(true), insertEventLine: wrote(0), insertEventLines: wrote(true), enqueue: wrote([]), emit: wrote(undefined), withdraw: wrote(true), pruneCarFixes: wrote(undefined),
     insertTask: async (_db, spec, at) => {
       probe.writes++;
       // The table gives the task its id; the plan run names none that a later write or the result could carry. Its stand-in sorts
@@ -2271,7 +2307,7 @@ function planDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>, pro
   };
   // The facts after its writes follow in memory (applyPlan); a step that would load them again takes its own step.
   let loads = 0;
-  return { ...base, ...predicted, loadFacts: async () => { if (loads++ > 0) throw WOULD_READ; return loaded.facts; } };
+  return { ...base, ...predicted, ...(asked ? askedDeps(d, asked, true) : {}), loadFacts: async () => { if (loads++ > 0) throw WOULD_READ; return loaded.facts; } };
 }
 
 /** A seam a round's write reached that its plan run did not predict: the round's write fails, and its items take their own steps. */
@@ -2282,11 +2318,11 @@ const UNPLANNED = new Error("core: a round's write reached a seam its plan run d
  * and the facts), the others refused. The write holds only its items' row locks, so a step that reaches anything else must not
  * run there: it throws UNPLANNED, which ends the round's write, and its items take their own steps.
  */
-function roundDeps(d: ReduceDeps, locked: itemData.LockedRow): ReduceDeps {
+function roundDeps(d: ReduceDeps, locked: itemData.LockedRow, asked?: Asked): ReduceDeps {
   const refuse = () => Promise.reject(UNPLANNED);
   const allowed: readonly string[] = [...PURE, ...PREDICTED, "loadFacts"];
   const out = Object.fromEntries(Object.keys(d).map((k) => [k, allowed.includes(k) ? d[k as keyof ReduceDeps] : refuse])) as ReduceDeps;
-  return { ...out, lockItemRowApplied: async () => locked };
+  return { ...out, ...(asked ? askedDeps(d, asked, false) : {}), lockItemRowApplied: async () => locked };
 }
 
 /**
@@ -2327,6 +2363,8 @@ export type StepOptions = {
    * its lock read gave in place of its own lock read. The caller checked that the page's facts hold for it.
    */
   round?: itemData.LockedRow;
+  /** With `probe` or `round`: the reads the round makes for the step (Asked). */
+  asked?: Asked;
 };
 
 /**
@@ -2470,8 +2508,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // The page's facts hold while the row, its live tasks and its open question are as the page read them; else they load again.
     const g = pre?.g;
     // Nor while the sensitive-content check of a rule-approved head is due: prefetchSensitive read it after the page's load, so
-    // the page's facts hold it as unread.
-    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version && !sensitiveDue(pageFacts, at)
+    // the page's facts hold it as unread. A round read the check for its items itself (src/item/batch.ts).
+    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version && (!!o.round || !sensitiveDue(pageFacts, at))
       && locked.live === itemData.liveSignature(g.live.get(itemId(item)) ?? []) && locked.question === (g.openQuestions.get(itemId(item))?.id ?? null);
     const facts0 = pageHolds ? pageFacts : factsAhead && !created ? await factsAhead : await d.loadFacts(db, item, at, factsDeps);
     if (factsAhead && !created) for (const [k, read] of laterAhead) factsDeps.readLater(k, read);
@@ -2571,8 +2609,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       plan.moved.push({ id: m.id, patch: m.patch });
       if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id);
     }
-    // Of a fold, work is dropped for the last event that ends or moves the item's work (a push, a merge, a close, a reopening).
-    const dropCause = [...evs].reverse().find((e) => e.kind === "head-moved" || e.kind === "merged" || e.kind === "closed" || e.kind === "reopened") ?? event;
+    // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
+    const placeOnly = (e: ItemEvent) => e.kind === "merge-event" && e.event.kind === "car-place";
+    // Of a fold, work is dropped for the last event that ends or moves the item's work (a push, a merge, a close, a reopening), else
+    // the last that tells more than the PR's place.
+    const dropCause = [...evs].reverse().find((e) => e.kind === "head-moved" || e.kind === "merged" || e.kind === "closed" || e.kind === "reopened")
+      ?? [...evs].reverse().find((e) => !placeOnly(e)) ?? event;
     row1 = withDropped(row1, intentDrops(original, row1, it, dropCause, liveList(facts0), task, cancelled, at));
     // The reviews someone else's push kept are steered to its head once the step committed, by `steer` jobs (queueSteers): git,
     // the workspace and the calls' leases are reached outside the transaction and outside this step, which the mirror's writes wait
@@ -2629,7 +2671,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (wrote && planShadow && !o.probe) planShadow(item, planned, planned ? await d.loadFacts(db, item, at, { ...factsDeps, readLater: () => undefined }) : null);
     const facts1 = !wrote ? facts0 : planned ?? (await d.loadFacts(db, item, at, factsDeps));
     // next() reads the event's row: the stored row's state and wait may be provisional.
-    let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
+    let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, evs);
     // Work asked for after an update whose merge the head will not hold: next() leaves it out, and the step drops it below. On an
     // approved item it is recorded first, so this next() already holds the merge for it.
     const gone = afterUpdateDropped(facts);
@@ -2753,7 +2795,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
     // neither does a merge pause, which keeps the PR in its car.
     const left = was;
-    if (left && !queued && !paused && it.merged === null && event?.kind !== "merge-event") {
+    if (left && !queued && !paused && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
       effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
@@ -2786,12 +2828,16 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
-      const call = original.mergeStarted?.call;
+      // Of a fold, the landing's own event may have come with its `merge-started`.
+      const start = evs.findLast((e) => e.kind === "merge-event" && e.event.kind === "merge-started");
+      const call = start?.kind === "merge-event" && start.event.kind === "merge-started" ? start.event.call : original.mergeStarted?.call;
       const landedBy = entering("merged") && call?.by === "batch" ? call.batch : null;
-      carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
+      const fixes = await d.carFixesOf(db, item, landedBy ?? null);
+      carFixes = fixes.landed;
+      if (fixes.any) await d.pruneCarFixes(db, item);
     }
     if (entering("merged")) {
-      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled)));
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, stored)));
       const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");
       const sha = it.merged ?? (mergedEvent?.kind === "merged" ? mergedEvent.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
       // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge
@@ -2808,7 +2854,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // The task whose run ended, when this step ended it done, is as read but for its state.
     const doneTask = task && endedDone.includes(task.id) && !cancelled.includes(task.id) ? new Map([[task.id, { ...task, state: "done" as const }]]) : undefined;
     if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at, doneTask);
-    if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
+    // In a round, a merged item's idle session is the session sweep's to end (src/task/session.ts sweepSessions).
+    if (entering("parked") || (entering("merged") && !o.round && !o.probe) || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
     const assign = assignmentEffect(item, fresh ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
     if (assign) effects.push(assign);
@@ -2842,8 +2889,6 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (samePlaces.length) notes.push(`not filed as issues (same place as another follow-up): ${samePlaces.join(", ")}`);
     if (unfiled.length) notes.push(`not filed as issues: ${unfiled.join(", ")}`);
     const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0 || unfiled.length > 0;
-    // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
-    const placeOnly = (e: ItemEvent) => e.kind === "merge-event" && e.event.kind === "car-place";
     // An event's line is due when the step moved the item (the event that moved it: of a fold, the last one that can move the item,
     // `dropCause`, else the last), for the kinds that always keep one, for a keyed event of a step that changed anything (its key
     // records it as applied) and for a refusal. Of a fold, the other events' lines tell no state change.
@@ -2899,14 +2944,14 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
   };
   if (loaded) {
     // Outside any transaction and with no statement: a seam it reaches throws, and the caller takes the full step.
-    const dry = await apply(o.probe ? planDeps(d, loaded, o.probe) : sweepDeps(d, loaded));
+    const dry = await apply(o.probe ? planDeps(d, loaded, o.probe, o.asked) : sweepDeps(d, loaded));
     if (!o.probe || o.probe.writes === 0) noteStep(lineKind, "dry", dry.changed);
     return dry;
   }
   if (o.round) {
     const locked = o.round;
     db.afterCommit(after);
-    const out = await apply(roundDeps(d, locked));
+    const out = await apply(roundDeps(d, locked, o.asked));
     noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
     return out;
   }
@@ -2932,10 +2977,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
 
 /**
  * A merge event's own step reads what it carries before the history line keeps it: an ejection's failing tests, and the place the
- * train gave the PR at its current head.
+ * train gave the PR at its current head (of a fold, the last one that fits).
  */
-function withMergeEvent(f: Facts, event: ItemEvent | null): Facts {
-  if (f.kind !== "pr" || event?.kind !== "merge-event") return f;
+const withMergeEvent = (f: Facts, events: readonly ItemEvent[]): Facts => events.reduce(withOneMergeEvent, f);
+
+function withOneMergeEvent(f: Facts, event: ItemEvent): Facts {
+  if (f.kind !== "pr" || event.kind !== "merge-event") return f;
   const m = event.event;
   const ejected = f.merge.ejected;
   if (m.kind === "ejected" && ejected?.car === m.car) {

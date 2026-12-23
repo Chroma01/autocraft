@@ -88,11 +88,12 @@ export async function removeInbox(db: Db, id: number): Promise<void> {
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where("id", "=", id))));
 }
 
-/** removeInbox for the rows of a page the reducer applied together, in one statement. */
+/** removeInbox for the rows of a page the reducer applied together, in one statement, deferred in a pipelined write. */
 export async function removeInboxMany(db: Db, ids: readonly number[]): Promise<void> {
   if (!ids.length) return;
-  if (ids.length === 1) return await removeInbox(db, ids[0]!);
   const q = queryDb(db);
+  if (q.defers()) return await q.defer(q.k.deleteFrom("main.item_event_inbox").where(kx.inList(db, "id", [...ids], "bigint")));
+  if (ids.length === 1) return await removeInbox(db, ids[0]!);
   // Rows by id: a row write, as removeInbox.
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where(kx.inList(db, "id", [...ids], "bigint")))));
 }

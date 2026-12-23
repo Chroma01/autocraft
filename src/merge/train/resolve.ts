@@ -7,7 +7,7 @@ import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { MergeEvent } from "./events.ts";
 import type { BuildPr, LaterPr } from "./build.ts";
-import type { BuiltCar, CarFixLookup, CarMember, QueueWait, ResolutionLookup } from "./types.ts";
+import type { BuiltCar, CarFixLookup, CarMember, PassCtx, QueueWait, ResolutionLookup } from "./types.ts";
 
 /**
  * AutoCraft's stored resolutions of the repo (resolutions, keyed by number, head and base), as the car builder reads them: the
@@ -92,6 +92,15 @@ async function conflicts(repo: string, git: BatchGit, u: { head: string; base: s
   return remember(pairs, k, c);
 }
 
+/** Writes the pass's `needs-resolution` events before the resolutions being made are read: each may have started one. */
+export const resolutionsAsked = (ctx: PassCtx) => async (): Promise<void> => { await ctx.applied?.("needs-resolution"); };
+
+/** The conflict resolutions being made now for PRs of the pass's repo, those the pass asked for included. */
+export async function liveResolutions(ctx: PassCtx): Promise<LiveResolution[]> {
+  await resolutionsAsked(ctx)();
+  return await liveOwnSideResolutions(ctx.db, ctx.repo, ctx.now.toISOString());
+}
+
 /** PRs whose resolution waits for another's (resolutionAsks), by `repo#number`: the head it waits at and the PR it waits for. */
 const behindOf = new Map<string, { head: string; behind: number }>();
 
@@ -156,12 +165,13 @@ function waitingBehind(repo: string, queue: readonly { item: { number: number };
 /**
  * The queue places of the PRs in `queue` whose resolution waits for another's (resolutionAsks), while it still does: that PR's
  * conflict task still counts (liveOwnSideResolutions), or it is in a car with its resolution. Reads the live resolutions only when
- * such a PR waits.
+ * such a PR waits. `asked`: resolutionsAsked.
  */
-export async function resolutionWaitsOf(db: Db, repo: string, queue: readonly { item: { number: number }; head: string }[], cars: readonly { members: readonly CarMember[] }[], now: string): Promise<Map<number, QueueWait>> {
+export async function resolutionWaitsOf(db: Db, repo: string, queue: readonly { item: { number: number }; head: string }[], cars: readonly { members: readonly CarMember[] }[], now: string, asked?: () => Promise<void>): Promise<Map<number, QueueWait>> {
   const out = new Map<number, QueueWait>();
   const waiting = waitingBehind(repo, queue);
   if (!waiting.length) return out;
+  await asked?.();
   const first = new Set([...(await liveOwnSideResolutions(db, repo, now)).map((r) => r.number), ...cars.flatMap((c) => c.members.filter((m) => m.resolved).map((m) => m.number))]);
   for (const [n, behind] of waiting) {
     if (first.has(behind)) out.set(n, { kind: "resolution", behind });
@@ -173,11 +183,12 @@ export async function resolutionWaitsOf(db: Db, repo: string, queue: readonly { 
 /**
  * The PRs of `queue` whose resolution waits for another's whose conflict task still counts (liveOwnSideResolutions): a car built
  * now would leave them out (resolutionAsks), so the close rule hands its slots to the others. One whose wait is for a resolution
- * already in a car is not among them: built on that car, it is asked for its own.
+ * already in a car is not among them: built on that car, it is asked for its own. `asked`: resolutionsAsked.
  */
-export async function behindLiveResolutions(db: Db, repo: string, queue: readonly { item: { number: number }; head: string }[], now: string): Promise<Set<number>> {
+export async function behindLiveResolutions(db: Db, repo: string, queue: readonly { item: { number: number }; head: string }[], now: string, asked?: () => Promise<void>): Promise<Set<number>> {
   const waiting = waitingBehind(repo, queue);
   if (!waiting.length) return new Set();
+  await asked?.();
   const live = new Set((await liveOwnSideResolutions(db, repo, now)).map((r) => r.number));
   return new Set(waiting.filter(([, behind]) => live.has(behind)).map(([n]) => n));
 }

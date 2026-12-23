@@ -167,12 +167,11 @@ async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Pr
  * with the latest task's text; one a listed part has is filed as the part, and so is one at the same place (notFiled). Text
  * that names the product or the pipeline's account is not filed (the same refusal as the post-merge filing). A low-severity
  * part or follow-up is not filed: it goes to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's
- * history line notes both.
+ * history line notes both. `given`: the item's row, when the caller holds it.
  */
-export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = []): Promise<Effect[]> {
-  const row = await loadItemRow(db, item);
-  if (!row || await quiet(db, item)) return [];
-  const login = await pipelineLogin(db);
+export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = [], given?: ItemRow): Promise<Effect[]> {
+  const [row, hush, login, tasks] = await Promise.all([given ?? loadItemRow(db, item), quiet(db, item), pipelineLogin(db), tasksOf(db, item)]);
+  if (!row || hush) return [];
   const byFinding = new Map<string, IssueEffect>();
   const low = new Map<string, IssueEffect>();
   // `cls`: a listed part's class, which its issue names as a post-merge finding's is (a security or data-loss one in its title and its
@@ -215,7 +214,6 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
       add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.blocking ? "high" : p.severity, p.n, filed.get(p.n), p.class, source);
     }
   }
-  const tasks = await tasksOf(db, item);
   for (const t of tasks) {
     if (t.state !== "done") continue;
     // A stored result may hold follow-ups no reader checked (an older kind's raw report): only titled ones are filed.
@@ -357,8 +355,9 @@ export async function followUpCapHold(db: Db, row: EffectRow, now: string): Prom
  */
 export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean } = {}): Promise<{ reviewed?: string } | null> {
   void mergedSha;
-  if (!row.approved || await quiet(db, row.item)) return null;
-  const tasks = await tasksOf(db, row.item);
+  if (!row.approved) return null;
+  const [hush, tasks] = await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
+  if (hush) return null;
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
   // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the
   // post-merge review reads the whole change then, so that finding is filed or fixed from its result.

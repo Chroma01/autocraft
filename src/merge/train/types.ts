@@ -475,8 +475,15 @@ export type PassCtx = {
    */
   paused?: ReadonlyMap<number, string>;
   now: Date;
-  /** Applies an item event and resolves once it is written. */
+  /**
+   * Tells an item event. It may be held and written with the pass's others (src/item/merge-tell.ts, which says when each kind is): a
+   * step that relies on a written one asks for it with `applied`, and one whose own write made its events final calls `kept`.
+   */
   emit: (e: MergeEvent) => Promise<void>;
+  /** Resolves once every event told is written; with `kind`, those told are written when one of that kind is among them. */
+  applied?: (kind?: MergeEvent["kind"]) => Promise<void>;
+  /** Resolves once a stop of the job loses none of the events told. */
+  kept?: () => Promise<void>;
   log: (line: string) => void;
   /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
   dryRun: boolean;

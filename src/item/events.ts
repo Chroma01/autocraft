@@ -41,6 +41,16 @@ export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
 }
 
 /**
+ * emit() for several item events told outside a write, applied together as a write's are (applyPage): one round for those of the
+ * FOLDS kinds, whatever their number.
+ */
+export async function emitTogether(db: Db, events: readonly ItemEvent[]): Promise<void> {
+  if (!events.length || !(await coreOn(db))) return;
+  noteEmit(events);
+  await applyPage(db, events, []);
+}
+
+/**
  * Applies the inbox rows due by `now` (a commit that never applied its events, a retry come due). Returns how many it
  * applied. Called by the item step (src/runner/core-steps.ts). `timeUp`: true once the step's job used its slice of its deadline;
  * the drain then starts no further row, and the rows it claimed and did not start are due again at once. A re-check goes in parts
@@ -155,7 +165,39 @@ async function applyPage(db: Db, events: readonly Event[], ids: readonly number[
     }
   }
   for (const g of alone) for (const [i, e] of g.events.entries()) await applyOne(db, e, g.rows[i]!);
-  for (const [e, row] of rest) await applyOne(db, e, row);
+  for (const group of keyedTogether(rest)) {
+    if (group.length === 1) await applyOne(db, ...group[0]!);
+    else await applyKeyed(db, group);
+  }
+}
+
+/** The re-checks that do nothing but re-check who waits on their keys, which several of one kind and time may do as one. */
+const KEYED_ONLY: readonly EventKind[] = ["item-moved", "batch-changed"];
+
+/** `rest` in order, neighbours of one KEYED_ONLY kind and time in one group. */
+function keyedTogether(rest: readonly [Event, InboxRef][]): [Event, InboxRef][][] {
+  const out: [Event, InboxRef][][] = [];
+  for (const x of rest) {
+    const prev = out.at(-1)?.[0]?.[0];
+    if (prev && KEYED_ONLY.includes(prev.kind) && prev.kind === x[0].kind && prev.at === x[0].at) out.at(-1)!.push(x);
+    else out.push([x]);
+  }
+  return out;
+}
+
+/** Applies re-checks of keyedTogether as one, over all their keys: one read finds who waits, one round re-checks them. */
+async function applyKeyed(db: Db, group: readonly [Event, InboxRef][]): Promise<void> {
+  const { reduce } = await import("./reduce.ts");
+  const events = group.map(([e]) => e as RecheckEvent);
+  const all = { ...events[0]!, keys: events.flatMap((e) => e.keys) } as RecheckEvent;
+  try {
+    await underEmitter(all, () => reduce(db, all));
+  } catch (err) {
+    for (const [e, row] of group) await keep(db, e, row, err);
+    return;
+  }
+  // Applied: rows left behind are applied again, which changes nothing.
+  await removeInboxMany(db, group.flatMap(([, row]) => (row.id !== null ? [row.id] : []))).catch(() => undefined);
 }
 
 /**
@@ -186,6 +228,9 @@ async function keep(db: Db, e: Event, row: InboxRef, err: unknown): Promise<void
     console.error(`core: event ${e.kind} could not be kept for a retry: ${failed instanceof Error ? failed.message : String(failed)}`);
   }
 }
+
+/** keep() for an event another module applied (src/item/merge-tell.ts); `row`: its inbox row, when it has one. */
+export const keepFailed = (db: Db, e: Event, row: number | null, err: unknown): Promise<void> => keep(db, e, { id: row, tries: 0 }, err);
 
 /** The events the task step sends again when their run's end was not applied (src/runner/core-steps.ts taskStep). */
 const RESENT: readonly EventKind[] = ["run-ended", "run-lost"];

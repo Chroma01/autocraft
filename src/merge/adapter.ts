@@ -41,37 +41,39 @@ export type BatchChange = CarChange;
 export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[]; left?: true; queued?: string[]; wakeAt?: string };
 
 /**
- * Applies one merge event through the reducer (`merge-event`) and resolves once it is written. A `car-place` may instead be held
- * back: it resolves before the write, which comes before the repo's next other event is applied and at the latest with the pass's
- * `FlushMergeEvents` (without the reducer where only the PR's place moves, src/item/place.ts).
+ * Takes one merge event for the reducer (`merge-event`): it is written at once, or held and written with the pass's others
+ * (src/item/merge-tell.ts), then at the latest where the train asks for it (`HeldMergeEvents`) or the pass ends.
  */
 export type ApplyMergeEvent = (e: MergeEvent) => Promise<void>;
 
 /** Writes what `ApplyMergeEvent` held back of the repo's events. It does not reject. */
 export type FlushMergeEvents = () => Promise<void>;
 
+/** What a pass asks of an `ApplyMergeEvent` that holds events back (PassCtx.applied, PassCtx.kept). */
+export type HeldMergeEvents = { applied?: (kind?: MergeEvent["kind"]) => Promise<void>; kept?: () => Promise<void> };
+
 export interface MergeAdapter {
   /**
    * Hands the repo's queue to the train, in the runner job `job`; returns what it did in this pass. The queue is read under the repo's
    * lease, so every entry (head, approver, rank, red main) is the one next() last wrote. With `apply` each event is applied through it
-   * as it happens, and awaited before the train goes on (a landing's `merge-started` before its push), and `events` comes back empty;
-   * without it the events come back in `events`. `o.flush` is called before each round releases the lease, so what `apply` held
+   * as it happens, and awaited before the train goes on, and `events` comes back empty; one that holds events back takes the train's
+   * asks for them in `o.applied` (a landing's `merge-started` before its push) and `o.kept`. Without it the events come back in `events`. `o.flush` is called before each round releases the lease, so what `apply` held
    * back is written under it and never over what a later pass wrote. With `o.timeUp` (the job's time slice) the pass stops at its
    * next clean point once it is true (runQueue), the rest of the queue waits for the next pass, and the pass comes back with `left`.
    * With `o.held` the caller holds the repo's merge lane (src/data/merge/lanes.ts), which stands for the repo's lease.
    */
-  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent, o?: { timeUp?: () => Promise<boolean>; flush?: FlushMergeEvents; held?: boolean }): Promise<MergePass>;
+  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent, o?: { timeUp?: () => Promise<boolean>; flush?: FlushMergeEvents; held?: boolean } & HeldMergeEvents): Promise<MergePass>;
 }
 
 /**
  * The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, `apply`, `flush`, and
  * `timeUp`, true once the job's time is up.
  */
-export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent; flush?: FlushMergeEvents; timeUp?: () => Promise<boolean>; held?: boolean };
+export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent; flush?: FlushMergeEvents; timeUp?: () => Promise<boolean>; held?: boolean } & HeldMergeEvents;
 
 /** The adapter over the train. */
 export const mergeAdapter: MergeAdapter = {
-  run: (db, repo, job, apply, o) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }),
+  run: (db, repo, job, apply, o) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}) }),
 };
 
 const refOf = (repo: string, n: number) => `${repo}#${n}`;
@@ -134,7 +136,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           rows = queued;
           const queue = await rankedQueue(db, repo, rows);
           // The read-only mode (src/github/read-only.ts) writes nothing to GitHub: the pass is a dry run, which pushes, opens and merges nothing.
-          const o: PassOptions = { emit: apply, log, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
+          const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
           const pass = await trainPass(db, repo, queue.entries, o, deps.train);
           batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
           if (pass.left) left = true;
@@ -162,8 +164,8 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
  * The pass as the simulator drives it: one `runQueue` round set over the repo's queue, read under the repo's lease, with the train's
  * outside world (`deps`) and failure seams given.
  */
-export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; apply: ApplyMergeEvent; deps: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void }): Promise<TrainPassResult> {
-  const r = await runQueue(p.db, p.repo, p.job, { train: p.deps, apply: p.apply, ...(p.failure ? { failure: p.failure } : {}), ...(p.log ? { log: p.log } : {}) });
+export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; apply: ApplyMergeEvent; deps: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void } & HeldMergeEvents): Promise<TrainPassResult> {
+  const r = await runQueue(p.db, p.repo, p.job, { train: p.deps, apply: p.apply, ...(p.applied ? { applied: p.applied } : {}), ...(p.kept ? { kept: p.kept } : {}), ...(p.failure ? { failure: p.failure } : {}), ...(p.log ? { log: p.log } : {}) });
   return { events: r.events, cars: r.batches.map((b) => ({ repo: b.repo, car: b.batch, change: b.change })) };
 }
 
