@@ -4,8 +4,10 @@
 // Postgres only. A reading is current while the handle listens on the `settings` notification channel, no notification arrived
 // and no write to the settings table on the handle began since it was read, and it is younger than SAFETY_MS. The channel is
 // notified at the commit of every settings write except the bookkeeping keys, through the `settings` topic or, for the build
-// switches, the `build-features` topic (src/db/live.ts NOTIFY_CHANNELS), and of every tracked-repo write; a bookkeeping key is served from a reading younger than BOOKKEEPING_MS only, the
-// bound a running job's snapshot has always had. A reading made inside a transaction is not kept: it may hold that
+// switches, the `build-features` topic (src/db/live.ts NOTIFY_CHANNELS), and of every tracked-repo write; a bookkeeping key is
+// served from a reading younger than BOOKKEEPING_MS only, the bound a running job's snapshot has always had. In a process that
+// runs jobs, their pulse (src/data/jobs) also reads the topics' counters and confirms the readings (confirmHeld): they then last
+// until a change, serve the kill switches too, and are read again at once after a change, outside every job. A reading made inside a transaction is not kept: it may hold that
 // transaction's own uncommitted writes. SQLite has no notifications, and its statements cost no round trip: nothing is held there.
 import type { Db, Subscription } from "../../db/index.ts";
 import { isBookkeepingSetting } from "../../db/live.ts";
@@ -16,7 +18,6 @@ import { outsideJob } from "../../runner/job-scope.ts";
 export const SAFETY_MS = 30_000;
 /** How old a reading may be to serve a bookkeeping key, whose writes notify nobody. */
 export const BOOKKEEPING_MS = 5000;
-
 /** How long after a pulse confirmed the reading (confirmHeld) it may serve a kill switch: the most a running job's snapshot has ever lagged. */
 export const CONFIRMED_MS = 5000;
 
