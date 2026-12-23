@@ -46,7 +46,7 @@ import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
 import { orderLayers } from "./order.ts";
-import { landingTree, mergedByHand } from "./by-hand.ts";
+import { landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
@@ -224,6 +224,10 @@ export async function acceptOutside(ctx: PassCtx, train: Train, mainHead: string
       from = await conflictFrom(ctx, train, mainHead);
     } catch (e) {
       ctx.log(`merge ${ctx.repo}: the default branch moved to ${short(mainHead)} outside the merge queue and the cars could not be checked against it: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass checks again`);
+      return train;
+    }
+    if (from >= 0 && stack.slice(0, from + 1).some((c) => c.members.some((m) => mergedByHand(ctx, m))) && await movedOffHead(ctx, mainHead)) {
+      ctx.log(`merge ${ctx.repo}: the default branch moved again past ${short(mainHead)}; the next pass checks the cars against its new head`);
       return train;
     }
     if (from >= 0) {

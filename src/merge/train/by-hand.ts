@@ -10,8 +10,8 @@
 //   put back as they were at the car's base look unchanged there, and a plain merge would bring the PR's change back.
 // `landingTree` finds that last case: it merges again with the default branch marked as holding the PR's head, as a merge commit
 // would have left it. Only when both merges give one tree does the car land; else it is rebuilt on the default branch.
-import { carFixesByIds } from "../../data/landing/index.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
+import { branchOf } from "../../github/fork.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { Car, CarMember, PassCtx, Train } from "./types.ts";
 
@@ -28,25 +28,35 @@ export function landingPart(ctx: Pick<PassCtx, "byHand">, car: Car): Car {
 }
 
 /**
- * The members of the train's cars merged on GitHub into `branch` at their car heads, by number, from the mirror. Only members out of
- * the merge queue are read, all in one wave. One whose AutoCraft CI fix is in its car (Car.carFixes) is left out: that fix was made
- * for the PR's own landing, so the PR leaves its car as any other that left the queue.
+ * Whether car `car` may keep member `m` once it was merged by hand. Not when the car holds work of AutoCraft's for a PR's own landing,
+ * whose post-merge review covers it: a resolution of `m`, or a CI fix (Car.carFixes; whose it is cannot be told, a merged PR's fix rows
+ * are gone). The PR then leaves its car as any other that left the queue.
  */
+export const mayStay = (car: Pick<Car, "carFixes">, m: Pick<CarMember, "resolved">): boolean => !car.carFixes.length && !m.resolved;
+
+/** The members of the train's cars merged on GitHub into `branch` at their car heads (mayStay), by number, from the mirror. At most 1 read. */
 export async function loadMergedByHand(ctx: PassCtx, train: Train, branch: string): Promise<Map<number, string>> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
-  const out = new Map<number, string>();
-  const left = train.cars.flatMap((c) => c.members.filter((m) => queued.get(m.number) !== m.head && ctx.paused?.get(m.number) !== m.head));
-  if (!left.length) return out;
-  const fixes = train.cars.flatMap((c) => c.carFixes);
-  const [prs, fixed] = await ctx.db.together(() => Promise.all([
-    loadItems(ctx.db, left.map((m) => ({ repo: ctx.repo, number: m.number })), "pr"), carFixesByIds(ctx.db, fixes),
-  ]));
-  const withFix = new Set(fixed.map((f) => f.number));
-  for (const m of left) {
+  const left = train.cars.flatMap((c) => c.members.filter((m) => mayStay(c, m) && queued.get(m.number) !== m.head && ctx.paused?.get(m.number) !== m.head));
+  return new Map((await mergedInMirror(ctx, left, branch)).map((m) => [m.number, m.head]));
+}
+
+/** Those of `members` the mirror shows merged into `branch` at their car heads. 1 read, none for no members. */
+export async function mergedInMirror(ctx: PassCtx, members: readonly CarMember[], branch: string): Promise<CarMember[]> {
+  if (!members.length) return [];
+  const prs = await loadItems(ctx.db, members.map((m) => ({ repo: ctx.repo, number: m.number })), "pr");
+  return members.filter((m) => {
     const pr = prs.get(refKey(ctx.repo, m.number));
-    if (pr?.state === "MERGED" && pr.head_oid === m.head && pr.base_ref === branch && !withFix.has(m.number)) out.set(m.number, m.head);
-  }
-  return out;
+    return pr?.state === "MERGED" && pr.head_oid === m.head && pr.base_ref === branch;
+  });
+}
+
+/**
+ * Whether the default branch, read now, is no longer at `head`: a PR merged by hand after the pass read `head` is not on it, which says
+ * nothing against its car. The next pass reads the new head. A head that cannot be read now counts as moved.
+ */
+export async function movedOffHead(ctx: PassCtx, head: string): Promise<boolean> {
+  return await ctx.deps.mainHead(ctx.repo, await branchOf(ctx.db, ctx.repo)).catch(() => null) !== head;
 }
 
 /**

@@ -33,7 +33,7 @@ const BASE = { a: a("base"), b: "base\n" };
  * PRs 1 and 2 in open cars as `layers` says, on the default branch at `m0`. `hand`: PR 1 was merged by hand and `later`, when given,
  * is what `a` holds after a later commit there. The mirror shows it merged at `mirrorHead` (default: its car head).
  */
-async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: string; mirrorHead?: string; byHand?: number[]; queued?: number[] }) {
+async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: string; mirrorHead?: string; byHand?: number[]; queued?: number[]; carFixes?: number[]; resolved?: boolean }) {
   const dir = join(SCRATCH, `by-hand-${process.pid}-${++n}`);
   mkdirSync(dir, { recursive: true });
   const db = await connectDb(join(dir, "db.sqlite"));
@@ -62,12 +62,12 @@ async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: 
   };
   const m0 = await commit(BASE);
   const heads = new Map([[1, await commit({ ...BASE, a: a("PR 1") }, m0)], [2, await commit({ ...BASE, b: "PR 2\n" }, m0)]]);
-  const layers: { base: string; tip: string; members: { number: number; head: string; resolved: boolean }[] }[] = [];
+  const layers: { carFixes?: number[]; base: string; tip: string; members: { number: number; head: string; resolved: boolean }[] }[] = [];
   let base = m0;
   for (const l of o.layers) {
-    const members = l.map((number) => ({ number, head: heads.get(number)!, resolved: false }));
+    const members = l.map((number) => ({ number, head: heads.get(number)!, resolved: !!o.resolved && number === 1 }));
     const { tip } = await buildCar(git, { repo: REPO, base, prs: members, who: WHO, resolution: async () => null });
-    layers.push({ base, tip, members });
+    layers.push({ base, tip, members, ...(o.carFixes ? { carFixes: o.carFixes } : {}) });
     base = tip;
   }
   const cars = await openBurst(db, layers.map((l) => ({ repo: REPO, below: null, root: m0, state: "open" as const, ...l })), T0, "test");
@@ -105,18 +105,19 @@ async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: 
   const remoteMain = async (): Promise<string> => (await realExec("git", ["--git-dir", remote, "rev-parse", "refs/heads/main"])).stdout.trim();
   const show = async (what: string): Promise<string> => (await realExec("git", ["--git-dir", remote, "show", what])).stdout;
   /** One pass: the cars from before read as `was` says, rebuilt ones as `rebuilt`. */
-  const pass = async (was: CarCiReading = GREEN, rebuilt: CarCiReading = PENDING) => {
+  const pass = async (was: CarCiReading = GREEN, rebuilt: CarCiReading = PENDING, firstHead?: string) => {
+    let reads = 0;
     const ci: CarCi = {
       start: async (car) => { calls.push("start"); return { ok: true, pr: { number: 950 + car.id, url: `https://github.com/home-org/app/pull/${950 + car.id}` }, fork: "home-org/app", at: NOW }; },
       read: async (car) => (old.has(car.id) ? was : rebuilt), failing: async () => [], rerunFailed: async () => { calls.push("rerun"); return "started"; },
       cancel: async () => { calls.push("cancel"); return true; }, close: async () => { calls.push("close"); }, tipGreen: async () => ({ green: false, why: "", pending: true }), upToDate: async () => false,
     };
     return await trainPass(db, REPO, waiting, { log: () => {}, failure: { culprit: null, readLog: async () => null, newFailuresOf: async () => [{ id: "test a", check: "ci" }], rebuild: { build: buildCar, who: WHO } } },
-      { exec, querier: querier as never, now: () => new Date(NOW), root: dirname(git.dir), mainHead: remoteMain, ci });
+      { exec, querier: querier as never, now: () => new Date(NOW), root: dirname(git.dir), mainHead: async () => (firstHead !== undefined && reads++ === 0 ? firstHead : await remoteMain()), ci });
   };
   const members = async () => (await loadTrain(db, REPO)).cars.map((c) => c.members.map((m) => m.number));
   const recorded = async () => (await db.k.selectFrom("merges").select("number").orderBy("number").execute()).map((r) => r.number);
-  return { db, cars, main, calls, pass, remoteMain, show, members, recorded };
+  return { db, m0, main, calls, pass, remoteMain, show, members, recorded };
 }
 
 const numbersOf = (events: { kind: string; item: { number: number } }[], kind: string): number[] => events.filter((e) => e.kind === kind).map((e) => e.item.number);
@@ -191,4 +192,31 @@ test("a red car with a member merged by hand is rebuilt without it, and nothing 
   assert.deepEqual(events.filter((e) => e.kind === "ejected" || e.kind === "needs-car-fix"), []);
   assert.ok(!w.calls.includes("rerun"));
   await w.db.close();
+});
+
+test("a merge by hand that goes in after the pass read the default branch costs the car nothing: the next pass lands it", async () => {
+  // The merge is found by the landing's live read, or by the pass's own read of the mirror.
+  for (const queued of [[1, 2], [2]]) {
+    const w = await world({ layers: [[1, 2]], hand: "squash", queued });
+    await w.pass(GREEN, PENDING, w.m0);
+    assert.deepEqual([await w.remoteMain(), await w.members(), w.calls], [w.main, [[1, 2]], []], "the car waits as it is");
+    // The item core read PR 2 meanwhile, without the CI facts this test leaves out: it stays queued.
+    await w.db.prepare("UPDATE item_state SET merge_head = accepted_head, merge_mode = 'batch', merge_queued_at = ? WHERE number = 2").run(T0);
+    await w.pass();
+    assert.deepEqual([await w.show("main:a"), await w.show("main:b"), await w.recorded(), w.calls], [a("PR 1"), "PR 2\n", [2], []]);
+    await w.db.close();
+  }
+});
+
+test("a merge by hand rebuilds the car when it holds AutoCraft's own CI fix or resolution, which no landing of that PR would have reviewed", async () => {
+  // The fix's row is gone, as it is once its PR merged.
+  for (const o of [{ carFixes: [5] }, { resolved: true }]) {
+    for (const queued of [[2], [1, 2]]) {
+      const w = await world({ layers: [[1, 2]], hand: "merge", queued, ...o });
+      await w.pass();
+      assert.equal(await w.remoteMain(), w.main);
+      assert.deepEqual(await w.members(), [[2]]);
+      await w.db.close();
+    }
+  }
 });

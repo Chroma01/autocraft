@@ -335,7 +335,7 @@ export async function saveOutsideState(db: Db, repo: string, state: OutsideState
 }
 
 /**
- * The landing whose merge commit was last built in a repo (src/merge/train/land.ts): its expected head, its tip, its date, and the
+ * The landing whose merge commit was last built in a repo (src/merge/train/land.ts), or the last fast-forward with a member merged by hand: its expected head, its tip, its date, and the
  * members it left out as merged by hand (absent: none).
  */
 type Landing = { expected: string; tip: string; at: string; byHand?: number[] };
