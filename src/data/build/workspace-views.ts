@@ -57,7 +57,7 @@ export async function loadWorkspaceCalls(db: Db, w: number, q: { before?: number
 export async function loadCallOutput(db: Db, w: number, id: number, ownTools: readonly string[]): Promise<{ output: string | null } | null> {
   const d = queryDb(db);
   const r = await d.get(d.k.selectFrom("main.workspace_calls")
-    .select((eb) => {
+    .select(() => {
       const res = kx.jsonReadable(db, "result");
       return [kx.jsonText(db, res, "$.text").as("text"), kx.jsonText(db, res, "$.error").as("error")] as const;
     })
@@ -69,7 +69,7 @@ export async function loadCallOutput(db: Db, w: number, id: number, ownTools: re
 export async function loadCallImage(db: Db, w: number, id: number): Promise<{ data: string | null; mime: string | null; sha: string | null } | null> {
   const d = queryDb(db);
   const r = await d.get(d.k.selectFrom("main.workspace_calls")
-    .select((eb) => {
+    .select(() => {
       const res = kx.jsonReadable(db, "result");
       return [kx.jsonText(db, res, "$.images[0].data").as("data"), kx.jsonText(db, res, "$.images[0].mimeType").as("mime"), kx.jsonText(db, res, "$.images[0].sha256").as("sha")] as const;
     })

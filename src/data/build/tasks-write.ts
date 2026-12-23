@@ -111,9 +111,10 @@ export async function cloneTasks(db: Db, ids: number[], jobId: number | null): P
 /**
  * Cancels tasks that are not in a terminal state, by id or by step (and repo), with one `task-cancel` audit row each. An active
  * one stays listed in its worker's claim and heartbeat answers for two minutes. `summaryOf` may set a summary other than the
- * default ("Cancelled before it started." / "Cancelled by an operator."). 3 statements, 4 with `summaryOf`.
+ * default ("Cancelled before it started." / "Cancelled by an operator."). `queued`: only tasks no environment claimed; others come
+ * back as `already`. 3 statements, 4 with `summaryOf`.
  */
-export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: string; repo?: string }, by: string, summaryOf?: (t: { id: number; repo: string; was: TaskState }) => string | null): Promise<CancelOutcome[]> {
+export async function cancelTasks(db: Db, sel: { ids: number[]; queued?: true } | { step: string; repo?: string }, by: string, summaryOf?: (t: { id: number; repo: string; was: TaskState }) => string | null): Promise<CancelOutcome[]> {
   if ("ids" in sel && sel.ids.length === 0) return [];
   const q = queryDb(db);
   const out = await db.write(async () => {
@@ -121,14 +122,15 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
       .$if("ids" in sel, (s) => s.where(kx.inList(db, "id", (sel as { ids: number[] }).ids, "bigint")))
       .$if(!("ids" in sel), (s) => s.where("step", "=", (sel as { step: string }).step).where("state", "not in", [...TERMINAL]).$if(!!(sel as { repo?: string }).repo, (r) => r.where("repo", "=", (sel as { repo: string }).repo)))
       .orderBy("id"));
-    const open = found.filter((t) => !(TERMINAL as readonly string[]).includes(t.state));
+    const queued = "ids" in sel && !!sel.queued;
+    const open = found.filter((t) => (queued ? t.state === "queued" : !(TERMINAL as readonly string[]).includes(t.state)));
     const at = new Date().toISOString();
     const won = new Set<number>();
     if (open.length) {
       const r = await q.all(q.k.updateTable("build_tasks").set((eb) => ({
         state: "cancelled", ended_at: at, cancel_requested_at: at,
         summary: eb.case("state").when("queued").then("Cancelled before it started.").else("Cancelled by an operator.").end(),
-      })).where(kx.inList(db, "id", open.map((t) => t.id), "bigint")).where("state", "not in", [...TERMINAL]).returning("id"));
+      })).where(kx.inList(db, "id", open.map((t) => t.id), "bigint")).where("state", "not in", [...TERMINAL]).$if(queued, (u) => u.where("state", "=", "queued")).returning("id"));
       for (const t of r) won.add(t.id);
       const custom = summaryOf ? open.filter((t) => won.has(t.id)).flatMap((t) => {
         const s = summaryOf({ id: t.id, repo: t.repo, was: t.state as TaskState });

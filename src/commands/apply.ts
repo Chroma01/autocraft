@@ -425,6 +425,17 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (accepted) r.acceptedHead = accepted;
     if (seen) r.seenHead = seen;
   };
+  /**
+   * The start time a person keeps when they take over a PR the automatic rule started and approved for merge, else their own. Only
+   * while the PR is in the merge queue at the head they act on: it is queued once every check the rule's approval asked for covered
+   * that head (src/item/next.ts), so those checks still count and the PR keeps its place and its car. A PR not queued there may owe a
+   * check of AutoCraft's own push that a person's approval no longer asks for: it is reviewed anew. Read before the approval moves.
+   */
+  const ruleStart = (): By | null => {
+    const head = o.seenHead ?? o.head;
+    return r.kind === "pr" && by.login !== AUTO_RULE && r.goal === "merge" && r.started?.login === AUTO_RULE && r.approved?.login === AUTO_RULE
+      && !!head && r.mergeQueued?.head === head ? { ...by, at: r.started.at } : null;
+  };
   let pushingPlaced = false;
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
@@ -535,9 +546,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Approved for merge by {login}: the implementation merges when its review finds no blocker.", { login: r.approved.login }));
           break;
         }
+        r.fullReview = c.fullReview || fixUpBlind;
+        // A full review the person asks for is a new one: the rule's reviews do not count for it.
+        if (!r.fullReview) r.started = ruleStart() ?? r.started;
         start("merge");
         r.approved = keepApproval();
-        r.fullReview = c.fullReview || fixUpBlind;
         lines.push(r.fullReview
           ? t("Approved for merge by {login} if the full review finds no blocker; AutoCraft makes its fixes and merges on green CI.", { login: r.approved.login })
           : t("Approved for merge by {login}; AutoCraft makes any outstanding fixes and merges on green CI.", { login: r.approved.login }));
@@ -855,7 +868,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       case "take":
         if (r.started?.login !== AUTO_RULE) break;
-        r.started = by;
+        r.started = ruleStart() ?? by;
         // The taker's work is a person's: an approval the automatic rule gave becomes theirs, so no switch pauses it.
         if (r.approved?.login === AUTO_RULE) r.approved = by;
         lines.push(t("Taken over by {login}.", who));
