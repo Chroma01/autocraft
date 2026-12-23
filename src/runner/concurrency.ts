@@ -8,7 +8,7 @@ import { loadLiveJobs } from "../data/jobs/index.ts";
 import { taskOfStep, TASK_CHOICES } from "../remote/my-tasks.ts";
 import { takerTest, takerTestIn, type TakerCall } from "../remote/takers.ts";
 import type { RemoteView } from "../remote/view.ts";
-import { approvedLane, knownStep, modelsOf, perItemLane, usesClaude, type Params, type StepDef } from "./steps.ts";
+import { approvedLane, knownStep, modelsOf, perItemLane, SHARED_STEPS, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { filterSeq, someSeq } from "../async-seq.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
@@ -114,10 +114,11 @@ export async function untakenTest(db: Db, steps?: Map<string, StepDef>, nowMs: n
 type Work = { repo: string | null; number: number | null; approved: boolean; perItem: boolean; task: number | null };
 
 /**
- * Two jobs of one step do the same work: one of them is not about a single repo; or the same repo and: the same finding (security-fix),
+ * Two jobs of one step do the same work, except merge jobs (steps.ts SHARED_STEPS): one of them is not about a single repo; or the same repo and: the same finding (security-fix),
  * a per-item job and another job naming the same item, an item job and a job of the repo without a lane or item, or two jobs without a lane.
  */
 function sameWork(step: string, a: Work, b: Work): boolean {
+  if (SHARED_STEPS.has(step)) return false;
   if (a.repo === null || b.repo === null) return true;
   if (a.repo !== b.repo) return false;
   if (step === "security-fix") return a.number === b.number;

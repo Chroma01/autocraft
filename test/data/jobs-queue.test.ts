@@ -57,6 +57,21 @@ both("claimJob takes a queued dupes job while a dupes-compare job runs: the two 
   return { mutexSteps: rules.mutexSteps, claimed };
 });
 
+both("a queued merge job starts beside a running one, and two sweeps do not", async (db) => {
+  const { STEPS, claimRulesOf } = await import("../../src/runner/steps.ts");
+  const { jobBlock, wantOf } = await import("../../src/runner/concurrency.ts");
+  const steps = new Map(STEPS.map((s) => [s.name, s]));
+  const starts = async (step: string) => {
+    const [, queued] = await seedJobs(db, [{ step, state: "running", repo: null }, { step, repo: null }]);
+    const free = (await jobBlock(db, steps, wantOf(step, {}), { states: ["running"], mutex: true })) === null;
+    const claimed = (await claimJob(db, { ...claimRulesOf({ step, repo: null, params: "{}" }, steps.get(step)!, steps, Infinity, "/tmp/x.log"), id: queued!, holder: "test:1" })) !== null;
+    return { free, claimed };
+  };
+  const results = { merge: await starts("merge"), sweep: await starts("sweep") };
+  assert.deepEqual(results, { merge: { free: true, claimed: true }, sweep: { free: false, claimed: false } });
+  return results;
+});
+
 both("setPids and failQueued write many rows in one statement each and leave a started job alone", async (db) => {
   const [a, b, c] = await seedJobs(db, [{ state: "running" }, { state: "queued" }, { state: "running" }]);
   assert.equal(await setPids(db, [{ id: a!, pid: 11 }, { id: c!, pid: 12 }]), 2);
@@ -89,6 +104,7 @@ test("the runner tick reads the same number of statements for 1 and 6 running jo
 
 both("claimJob and jobBlock agree on generated running sets (same repo, finding, item lanes, null repo, cap, mutex)", async (db) => {
   const { jobBlock, wantOf } = await import("../../src/runner/concurrency.ts");
+  const { SHARED_STEPS } = await import("../../src/runner/steps.ts");
   const q = queryDb(db);
   const steps = new Map([["review", { exclusive: "x" }], ["verify", { exclusive: "x" }], ["security-fix", {}], ["merge", {}]]) as never;
   let seed = 7;
@@ -112,7 +128,7 @@ both("claimJob and jobBlock agree on generated running sets (same repo, finding,
     const active = running.map((r, i) => ({ id: i + 1000, step: r.step, state: "running", repo: r.repo, number: r.number, params: JSON.stringify(r.params) }));
     const blocked = await jobBlock(db, steps, wantOf(want.step, want.params), { states: ["running"], mutex: true, active });
     const mutexSteps = names.filter((n) => (steps as Map<string, { exclusive?: string }>).get(n)?.exclusive && (steps as Map<string, { exclusive?: string }>).get(n)!.exclusive === (steps as Map<string, { exclusive?: string }>).get(want.step)?.exclusive);
-    const claimed = (await claimJob(db, { id: id!, holder: "test:1", step: want.step, repo: want.repo, number: want.number, lane: want.lane, cap, mutexSteps, logPath: "/tmp/x.log" })) !== null;
+    const claimed = (await claimJob(db, { id: id!, holder: "test:1", step: want.step, repo: want.repo, number: want.number, lane: want.lane, cap, mutexSteps, shared: SHARED_STEPS.has(want.step), logPath: "/tmp/x.log" })) !== null;
     assert.equal(claimed, blocked === null, `round ${round}: ${JSON.stringify({ cap, running, want, blocked })}`);
     out.push(claimed);
   }
