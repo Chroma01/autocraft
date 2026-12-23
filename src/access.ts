@@ -145,7 +145,8 @@ export async function setWorkspaces(db: Db, by: string, login: string, on: boole
  * Lowers a person on one tracked repo to `read` or `none`, whatever GitHub grants them: from then on every check of their level there
  * answers the lower of the two (src/permissions/model.ts), approvals they gave stop counting, their agent workspaces on the repo close
  * and the calls their Task Runners hold for it go back to the queue (a lease written from an earlier check is refused when it is
- * written, and sweepUnconfirmed returns what a cut-short lowering left). False when they were lowered so already. An operator cannot be
+ * written or, when it read the limit before this committed, returned by the cleanup that waits for it; sweepUnconfirmed returns what a
+ * cut-short lowering left). False when they were lowered so already. An operator cannot be
  * lowered. Only operators call this and restoreLevel: the dashboard route, the MCP tools and the CLI check the role.
  */
 export async function lowerLevel(db: Db, by: string, login: string, repo: string, level: unknown, o: { via?: string } = {}): Promise<boolean> {
