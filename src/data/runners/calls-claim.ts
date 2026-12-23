@@ -6,7 +6,8 @@ import type { ItemRef } from "../../../web/src/api/types.ts";
 import { loadCooloffs } from "./cooloffs.ts";
 import { goneCallExpr, loadLiveness } from "./calls-expiry.ts";
 import { loadQueueFor, loadQueueSignature } from "./calls-queue-load.ts";
-import { cachedQueue, callRepos, onInteractiveSlots, dropQueueCache, lostLeaseExpr } from "./calls-shared.ts";
+import { loadLoweredOf } from "../access/limits.ts";
+import { cachedQueue, callDomain, callRepos, callsWrite, onInteractiveSlots, dropQueueCache, lostLeaseExpr, remoteLeaseLock } from "./calls-shared.ts";
 import { unlease } from "./calls-unlease.ts";
 import { loadRunnerRole } from "./cross.ts";
 import { maxCallsOf } from "./helpers.ts";
@@ -100,15 +101,24 @@ export async function clearPicks(db: Db, ids: number[], login?: string): Promise
   return Number(r.changes);
 }
 
-/** Returns every call that names `repo` and is leased to one of the login's Task Runners to the queue (a restricted one's own reviews stay); their ids. */
+/**
+ * Returns every call that names `repo` and is leased to one of the login's Task Runners to the queue (a restricted one's own reviews
+ * stay), while the login is lowered on the repo; their ids. It first waits for the lease writes of the login that are under way (the
+ * lease lock, src/data/runners/calls-lease.ts), so a lease written from a check made before the lowering is found, and one written
+ * after it is refused there. Each call is returned in one transaction with a fresh read of the limit: a lease taken after an operator
+ * restored the login is not returned, whatever scan found it.
+ */
 export async function returnLeasesOn(db: Db, login: string, repo: string, why: string, now: number = Date.now()): Promise<number[]> {
+  await db.write(async () => {}, { lock: remoteLeaseLock(login) });
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.remote_calls as c").leftJoin("main.mcp_tokens as t", "t.id", "c.token_id")
     .select(["c.id", "c.run_id", "c.lease_secret_hash", "c.repos", "c.items", "c.repo", "t.restricted"]).where("c.state", "=", "leased").where((eb) => ciEq(db, "c.user_login", eb.val(login))));
   const out: number[] = [];
   for (const r of rows) {
     if (Number(r.restricted ?? 0) === 1 || !callRepos({ repos: r.repos, refs: JSON.parse(r.items) as { repo: string }[], repo: r.repo }).includes(repo)) continue;
-    if (await unlease(db, { id: Number(r.id), runId: r.run_id, hash: r.lease_secret_hash }, why, now)) out.push(Number(r.id));
+    const id = Number(r.id);
+    const returned = await callsWrite(db, [callDomain(id)], async () => (await loadLoweredOf(db, login)).has(repo) && await unlease(db, { id, runId: r.run_id, hash: r.lease_secret_hash }, why, now));
+    if (returned) out.push(id);
   }
   return out;
 }

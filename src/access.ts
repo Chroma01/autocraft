@@ -78,8 +78,9 @@ export async function removeLapsed(db: Db, login: string): Promise<boolean> {
  * The periodic sweep. Ends the sessions (audited) of every `github` row GitHub has not confirmed for HOLD_MAX; the row stays, and a
  * sign-in that GitHub confirms goes on with it, one that GitHub answers with no write on any tracked repo removes it
  * (src/dash/server/write-access.ts). Closes each person's agent workspaces on the repos where they no longer hold `workspace`: their
- * levels are read again first, and one GitHub has not confirmed for HOLD_MAX counts for nothing. The number of logins it ended
- * something of.
+ * levels are read again first, and one GitHub has not confirmed for HOLD_MAX counts for nothing. It also returns the calls that Task
+ * Runners hold for a login on a repo an operator lowered them on (lowerLevel), which a lowering cut short leaves. The number of
+ * logins it ended something of.
  */
 export async function sweepUnconfirmed(db: Db, nowMs: number = Date.now(), permission?: PermissionFn): Promise<number> {
   const before = new Date(nowMs - access.HOLD_MAX).toISOString();
@@ -108,6 +109,9 @@ export async function sweepUnconfirmed(db: Db, nowMs: number = Date.now(), permi
       for (const repo of lost) await closeWorkspaces(db, access.GITHUB_WRITE, login, repo);
       return lost.length > 0;
     });
+  }
+  for (const l of await access.listRepoLimits(db)) {
+    await each(l.login, async () => (await returnLeasesOn(db, l.login, l.repo, `returned to the queue: an operator lowered ${l.login} on ${l.repo}`)).length > 0);
   }
   return ended.size;
 }
@@ -140,7 +144,8 @@ export async function setWorkspaces(db: Db, by: string, login: string, on: boole
 /**
  * Lowers a person on one tracked repo to `read` or `none`, whatever GitHub grants them: from then on every check of their level there
  * answers the lower of the two (src/permissions/model.ts), approvals they gave stop counting, their agent workspaces on the repo close
- * and the calls their Task Runners hold for it go back to the queue. False when they were lowered so already. An operator cannot be
+ * and the calls their Task Runners hold for it go back to the queue (a lease written from an earlier check is refused when it is
+ * written, and sweepUnconfirmed returns what a cut-short lowering left). False when they were lowered so already. An operator cannot be
  * lowered. Only operators call this and restoreLevel: the dashboard route, the MCP tools and the CLI check the role.
  */
 export async function lowerLevel(db: Db, by: string, login: string, repo: string, level: unknown, o: { via?: string } = {}): Promise<boolean> {
