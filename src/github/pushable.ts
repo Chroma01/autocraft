@@ -11,3 +11,7 @@ export function isFork(row: { repo: string; head_repo: string | null | undefined
   const slug = knownSlug(row.repo);
   return !row.head_repo || slug === null || row.head_repo.toLowerCase() !== slug.toLowerCase();
 }
+
+/** The PR's head repository is the pipeline account's fork of the repo: a PR AutoCraft opened on the legacy identity. */
+export const ownHeadRepo = (repo: string, headRepo: string | null, pipelineLogin: string | null): boolean =>
+  !!pipelineLogin && !!headRepo && isFork({ repo, head_repo: headRepo }) && headRepo.split("/")[0]!.toLowerCase() === pipelineLogin.toLowerCase();

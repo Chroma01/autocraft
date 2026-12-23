@@ -221,7 +221,7 @@ test("fix: open outside findings become outside parts with their outcomes, and o
     const deps = (replies: SessionReport[]): SessionDeps => {
       const d = sessionDeps(replies, prompts, gates);
       return { ...d, inputs: { ...d.inputs, parts: async () => structuredClone(w.s.row.parts),
-        item: async (_db, _item, o) => ({ title: "Decode 16-bit PNGs", body: "", comments: [], ...(o && { outside: outsideFindings(pr, own, access, o.settled) }) }) } };
+        item: async (_db, _item, o) => ({ title: "Decode 16-bit PNGs", body: "", comments: [], ...(o?.settled && { outside: outsideFindings(pr, own, access, o.settled) }) }) } };
     };
     await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, deps([{
       outcome: "pushed", summary: "Checked empty rows and widened the row width",
@@ -247,6 +247,16 @@ test("fix: open outside findings become outside parts with their outcomes, and o
     assert.deepEqual(again.map((p) => p.state), ["fixed", "listed"], "the reopened thread becomes a new outside part, a follow-up");
   } finally {
     await t.close();
+  }
+});
+
+test("fix: a failed end and a question keep what the session found of the outside findings", () => {
+  const task = { id: 1, item, kind: "fix", trigger: { parts: [], outsideOnly: true, outside: [{ id: "T1", kind: "thread", n: 3, login: "dana", access: "write", url: null, at: T0, text: "Drops a page." }] } } as unknown as Task;
+  const outside = [{ n: 3, outcome: "follow-up", title: "The save drops a page", body: "In our words.", blocking: "data-loss" }];
+  for (const report of [{ outcome: "failed", summary: "no", outside }, { outcome: "needs-decision", summary: "Which?", question: { kind: "decision", text: "Which?" }, outside }] as unknown as SessionReport[]) {
+    const end = fixKind.end(task, report, {} as never) as { outcome: string; result?: { outside?: { id: string; class?: string }[] } };
+    assert.equal(end.outcome, report.outcome);
+    assert.deepEqual(end.result?.outside?.map((o) => [o.id, o.class]), [["T1", "data-loss"]], report.outcome);
   }
 });
 

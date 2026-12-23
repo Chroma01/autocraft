@@ -428,8 +428,8 @@ export function nextPr(f: PrFacts): Next {
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
   // Other reviewers' open findings at the head (src/task/outside.ts) start a fix-up before the merge, even when AutoCraft's own
-  // review planned nothing. Nothing waits for them to be read (outsideReadEffect). While automatic fixes are off for the repo, or
-  // once the approval's fix-ups for them are used up (`left`), the merge goes on and the status comment names them.
+  // review planned nothing. Nothing waits for them to be read (outsideReadEffect). Findings no fix-up starts for (`left`,
+  // src/task/outside.ts outsideLeft) never hold the merge: the status comment names them.
   const fresh = f.review.outside && !f.review.outside.left ? f.review.outside.fresh.length : 0;
   if (fresh) return reviewHold(f) ?? start(f, "fix", null, { parts: [], outsideOnly: true, ...outsideLast }, `${fresh} open outside review finding${fresh > 1 ? "s" : ""} at the head wait${fresh > 1 ? "" : "s"} for a fix-up`);
   // The automatic rule merges only a change its review read in full; a person's approval merges whatever the review left
@@ -1114,6 +1114,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
   const f = facts;
   const c = question.cause;
+  // No end of a fix-up for outside findings alone asks a person: such a question ends. One about a part a check found not made, or a
+  // blocking finding that fix-up confirmed (`checked`), is about a planned part and goes by it below.
+  if (f.asker?.trigger.outsideOnly && question.taskId === f.asker.id && !(c.kind === "failed-twice" && c.checked)) return false;
   // Any cause is gone once someone else pushed past the head it was asked at, or work a person asked for beside the question
   // pushed since it was asked (ReviewFacts.personPush): that push is a new head too, though AutoCraft made it.
   const personPushed = f.kind === "pr" && f.review.personPush !== undefined && f.review.personPush.at > question.askedAt;
@@ -1938,8 +1941,9 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
   const head = headOf(f);
   const key = triesKey({ kind, trigger });
   const t = key ? f.tries[key] : undefined;
-  // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts).
-  if (t && key !== "ci-fix:car" && workTries(t) >= WORK_TRIES_MAX) {
+  // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts). Neither does a fix-up for
+  // outside findings alone: one starts only for findings no failed one was for, at most OUTSIDE_SESSIONS_MAX times (outsideLeft).
+  if (t && key !== "ci-fix:car" && key !== "fix:outside" && workTries(t) >= WORK_TRIES_MAX) {
     const own = (t.own ?? 0) >= workTries(t);
     return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0, undefined, own), why: `${why}; two tries failed at this head` };
   }
@@ -2199,16 +2203,19 @@ function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next
 }
 
 /**
- * One read of an approved PR's open outside findings at each new head (src/task/outside.ts): the outside-read effect reads them live
- * and stores the reading, which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge.
- * Sent beside whatever next() decides; nothing waits on it. Null once a reading is stored at the head, a failed one too, and at a
- * head AutoCraft's own update or conflict-merge task pushed (ReviewFacts.outside.updated): the fix-up's listing and the landing
- * read again. Pure.
+ * One read of an approved PR's open outside findings at each new head, and one at the same head for review activity newer than the
+ * stored reading (ReviewFacts.outside `newer`, src/task/outside.ts): the outside-read effect reads them live and stores the reading,
+ * which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge, or take the PR out of its
+ * car. Sent beside whatever next() decides; nothing waits on it. Without newer activity it is null once a reading is stored at the
+ * head, a failed one too, and at a head AutoCraft's own update or conflict-merge task pushed (`updated`): the fix-up's listing and
+ * the landing read again. Pure.
  */
 export function outsideReadEffect(f: Facts): Effect | null {
-  if (f.kind !== "pr" || !f.review?.outside || f.review.outside.read || f.review.outside.updated || f.row.state === "merged" || f.row.state === "closed") return null;
-  const head = f.github.head;
-  return { item: f.item, as: null, key: `${OUTSIDE_READ_PREFIX}${itemId(f.item)}:${head}`, kind: "outside-read", head };
+  if (f.kind !== "pr" || !f.review?.outside || f.row.state === "merged" || f.row.state === "closed") return null;
+  const { read, updated, newer } = f.review.outside;
+  const head = f.github.head, key = `${OUTSIDE_READ_PREFIX}${itemId(f.item)}:${head}`;
+  if (!read && !updated) return { item: f.item, as: null, key, kind: "outside-read", head };
+  return newer === undefined ? null : { item: f.item, as: null, key: `${key}:${newer}`, kind: "outside-read", head, after: newer };
 }
 
 /**

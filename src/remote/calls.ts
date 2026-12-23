@@ -820,7 +820,7 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   const l = secret ? await runners.loadLeaseBundle(db, secret, Date.now(), levelsOf(db)) : null;
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
-  const { itemSession: _stored, workspaceTools: _enforced, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
+  const { itemSession: _stored, workspaceTools: _enforced, writersOnly: _gated, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
   const room = l.lease.leaseTimeoutMs === null ? null : Math.floor(l.lease.leaseTimeoutMs / 1000);
   // The cut applies to the limit each helper runs to: the fixed one, and the cap of the progress limits.
   const cut = room === null ? {} : { timeoutSeconds: Math.min(b.timeoutSeconds, room), ...(b.capSeconds !== undefined && { capSeconds: Math.min(b.capSeconds, room) }) };

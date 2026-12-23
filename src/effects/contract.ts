@@ -112,8 +112,9 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   /**
    * Reads the PR's open outside findings live and stores the reading at `head` (src/task/outside.ts readOutside); a read that failed
    * counts as a failure at `head`, and one that found another head stores nothing. Then emits `outside-read`. Nothing waits on it; writes nothing to GitHub.
+   * `after`: sent for the review activity of that time (newerActivity); a reading at `head` that holds it by then takes its place.
    */
-  | { kind: "outside-read"; head: string }
+  | { kind: "outside-read"; head: string; after?: string }
 );
 
 export type EffectState = "pending" | "done" | "failed";

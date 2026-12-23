@@ -75,7 +75,7 @@ export const PR_EXTRA = `isDraft mergedAt mergedBy { login } additions deletions
 const MIRRORED_OPINIONS = 20;
 export const PR_FULL = `maintainerCanModify mergeable reviewDecision
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt body url state commit { oid } comments { totalCount } } }
+  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt submittedAt body url state commit { oid } comments { totalCount } } }
   ${formalReviews(MIRRORED_OPINIONS)}`;
 
 export function itemsQuery(kind: Kind, detail: Detail): string {
@@ -374,7 +374,8 @@ function commentRows(repo: string, kind: Kind, n: Node, own: string[]): CommentI
   if (kind === "pr") {
     for (const c of (n.reviews?.nodes ?? []).filter(Boolean)) {
       // A review without a body still counts: its inline threads are the discussion, and it makes earlier reviews stale.
-      rows.push({ repo, number: n.number, id: c.id, kind: "review", author: login(c.author), created_at: c.createdAt, body: c.body, review_state: c.state, commit_oid: c.commit?.oid ?? null, counted: counted(c), author_association: c.authorAssociation ?? null, mentions_pipeline: mentions(c.body, own), url: c.url ?? null });
+      // Its time is when it was submitted: a review's createdAt is when its author started the draft.
+      rows.push({ repo, number: n.number, id: c.id, kind: "review", author: login(c.author), created_at: c.submittedAt ?? c.createdAt, body: c.body, review_state: c.state, commit_oid: c.commit?.oid ?? null, counted: counted(c), author_association: c.authorAssociation ?? null, mentions_pipeline: mentions(c.body, own), url: c.url ?? null });
     }
   }
   return rows;
