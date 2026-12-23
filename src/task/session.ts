@@ -1144,7 +1144,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await bindTaskSession(db, task.id, session.id);
     // What the wake read of the session's workspace and of what one is made from; nothing once the run waited since (dropSlow).
     const basis = rows.basis(), woken = basis && session.workspaceId !== null ? rows.lastWorkspace(Number(session.workspaceId)) : undefined;
-    const kept: WokenRows = { ...(basis && { basis }), ...(woken && { workspace: woken }) };
+    const kept: WokenRows = { at: performance.now(), ...(basis && { basis }), ...(woken && { workspace: woken }) };
     const seed = await pinnedSeed(db, task, run, kind, session, kept) ?? await seedOf(db, task, kind, d);
     // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.
     rows.dropSlow();

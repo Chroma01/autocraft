@@ -188,14 +188,12 @@ export function leaseGivenUp(jobId: number): void {
  *  - the job's own park (parkJob), which calls leaseGivenUp before it is sent;
  *  - the end its host records (src/runner/lifecycle.ts endJob: done, failed, cancelled, or queued again after a stop, a lost
  *    connection or a handover), written after the job's scope ended; an ended scope is not answered from memory;
- *  - a take-back (takeBack, of reclaimExpired and recoverJobs) of a job whose lease ran out by the server's clock, or whose
+ *  - a take-back (takeBack, of reclaimExpired and recoverJobs) of a job whose lease has run out by the server's clock, checked
+ *    again in the write, or whose
  *    holder is a process of the taker's machine that has exited (mayRecover). A job's work can outlive its holder only in a child
  *    process (a pool worker, `runner exec`), so only a job whose holder is this very process is answered from memory.
  * A cancel (an operator's, the CLI's, the pipeline's switch-off) and a stop at the deadline only mark a running job, and the writes
- * that end jobs by hand (markCancelQueued, markEndedQueued, failQueued) match queued and waiting rows alone. Under job_host other
- * than `workers`, recoverJobs takes a job by a row it read just before, without checking that the lease was not renewed since:
- * that needs the 20 s and more a renewed lease still runs to pass between its two reads. What a cluster call is recorded by (its
- * start record) is a fenced write, which refuses that case and any change of the row by hand before the call.
+ * that end jobs by hand (markCancelQueued, markEndedQueued, failQueued) match queued and waiting rows alone.
  */
 function leaseKnownUntil(j: JobFence): number | null {
   const scope = currentScope();

@@ -60,8 +60,13 @@ export type WorkspaceEnv = {
   repairFetch?: RepairFetch;
 };
 
-/** Rows the caller read a moment ago (the run's wake, src/task/run-rows.ts), taken instead of a read; a part that is absent is read. */
-export type WokenRows = { basis?: WorkspaceBasis; workspace?: WorkspaceLook };
+/**
+ * Rows the caller read a moment ago (the run's wake, src/task/run-rows.ts), at `at` (performance.now()), taken instead of a read; a
+ * part that is absent is read.
+ */
+export type WokenRows = { at: number; basis?: WorkspaceBasis; workspace?: WorkspaceLook };
+/** How old the kept basis may be when a workspace is requested from it: the seed's commit and size can take a fetch to find. */
+const BASIS_FRESH_MS = 10_000;
 
 /**
  * A task run's own workspace across its job's ends: `own` is the workspace the run noted before (its job parked or restarted
@@ -149,7 +154,8 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const make = async (why: string | null): Promise<number> => {
     await sizeCheck();
     if (session.workspaceId !== null) await endWorkspace(db, Number(session.workspaceId), now());
-    const from = basis ?? await loadWorkspaceBasis(db, repo);
+    const fresh = run.kept !== undefined && performance.now() - run.kept.at < BASIS_FRESH_MS;
+    const from = (fresh ? basis : undefined) ?? await loadWorkspaceBasis(db, repo);
     basis = undefined;
     const envId = sessionEnvOf(buildEnvsOf(from.envs));
     const row = await newWorkspace(db, { repo, baseSha: at, envId, limits: { deadlineSec: SESSION_WORKSPACE_DEADLINE_SEC }, owner: `${ITEM_SESSION_WORKSPACE_OWNER} ${session.id}` }, from, now());
