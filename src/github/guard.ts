@@ -5,6 +5,7 @@ import type { Querier } from "../mirror.ts";
 import { readHeads, refreshChecks } from "./pr-checks.ts";
 import { isRateLimited } from "./unsent.ts";
 import { loadCoreOn, loadRepoGuards, loadTrackedRepos, setting, SETTINGS, trainBreak, trainOffText } from "../data/control/index.ts";
+import type { TripRow } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
@@ -118,12 +119,14 @@ export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
  * passes without the repo's switch and the global switch when every one of them passes, so what people started or approved one by one
  * runs in a repo that is off or while the pipeline is off. `login`: the person pressing a button right now, who acts as themselves.
  */
-export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[]; reads?: Pick<GuardReads, "repoGate"> } = {}): Promise<GuardedRepo | Refused> {
+export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[]; reads?: Pick<GuardReads, "repoGate"> & { trainBreak?(repo: string): Promise<TripRow | undefined> } } = {}): Promise<GuardedRepo | Refused> {
   // A merge's writes (a car's branch and PR) wait while the repo's Merge train is off, whoever approved its members.
   if (need === "merge") {
-    const off = await trainBreak(db, repo);
+    const off = await (o.reads?.trainBreak ?? ((r: string) => trainBreak(db, r)))(repo);
     if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
   }
+  // Cleaning up AutoCraft's own work passes whatever the switches say (gateRepo): nothing to read.
+  if (need === "close-own") return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
   const members = o.members ?? [];
   const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment" || need === "labels") && members.length > 0 && members.every((m) => m.ok);
   // What people started or approved is not automatic work: neither the global switch nor the repo's refuses it.

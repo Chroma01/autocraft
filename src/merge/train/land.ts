@@ -430,7 +430,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     try {
       // The repo's lane is still this pass's job's, or another job's pass of the repo may run beside it: no push then.
       if (ctx.lane !== undefined && !(await keepMergeLane(ctx.db, repo, ctx.lane, new Date(ctx.deps.now().getTime() + MERGE_LANE_LEASE_MS).toISOString()))) {
-        throw new MergeLaneLost(repo, ctx.lane, topCar.branch);
+        throw new MergeLaneLost(repo, ctx.lane, `the landing of ${topCar.branch}`);
       }
       const details = { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) };
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });

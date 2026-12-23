@@ -8,9 +8,10 @@ import { itemDomain, mergeDomain } from "../../db/domains.ts";
 import { AUTO_RULE } from "../../item/contract.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Car, CarCheck, CarMember, CarRun, Ejection, EjectSource, MainMark, NewCar, Train } from "../../merge/train/types.ts";
-import { addAudit } from "../control/index.ts";
+import { addAudit, type AlongWrite } from "../control/index.ts";
 import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../stages/index.ts";
+import { keepLaneRow, type LaneHolder } from "./lanes.ts";
 import { refOf, short } from "./read.ts";
 import { ACTIVE_BATCH, type BatchState, type CloseReason, type RebuildReason } from "./types.ts";
 
@@ -215,6 +216,40 @@ export async function updateCars(db: Db, repo: string, rows: readonly CarUpdate[
   return rows.filter((_, i) => out[i]!.rows.length > 0).map((r) => r.id);
 }
 
+/** What the start of cars stores ahead of its GitHub writes, with their `started` rows (src/github/write.ts beginGroup): the fork each car is pushed to, so an ended car's branch there is known whatever happens next; and whether `lane`'s holder still has the repo's lane, told by `lost` when not. */
+export function carStartsBegun(db: Db, repo: string, o: { forks: readonly { car: number; fork: string }[]; at: string; lane?: { holder: LaneHolder; until: string; lost: () => void } }): AlongWrite {
+  const rows = carUpdates(db, repo, o.forks.map((f) => ({ id: f.car, at: o.at, set: { fork: f.fork } })));
+  const lane = o.lane;
+  return {
+    statements: lane ? [...rows, keepLaneRow(db, repo, lane.holder, lane.until)] : rows, locks: [mergeDomain(repo)],
+    ...(lane ? { done: (results) => { if (!results[rows.length]!.rows.length) lane.lost(); } } : {}),
+  };
+}
+
+/**
+ * What the start of cars stores once its GitHub writes are made, with their results (endGroup): each started car's integration PR, the
+ * ended cars on its branch handed over to it (handOverCarBranch), the summary of a car that did not start, and the runs of ended cars
+ * that were cancelled. A car a control ended meanwhile is left as it is, and `ended` tells which.
+ */
+export function carStartsEnded(db: Db, repo: string, o: {
+  opened: readonly { car: number; branch: string; fork: string; pr: { number: number; url: string }; at: string; set: CarPatch }[];
+  refused: readonly { car: number; summary: string; at: string }[]; cancelled: readonly { car: number; runId: number }[];
+}, ended: (cars: number[]) => void): AlongWrite {
+  const k = queryDb(db).k;
+  return {
+    statements: [
+      ...carUpdates(db, repo, o.opened.map((c) => ({ id: c.car, at: c.at, set: { ...c.set, state: "open", pr: c.pr, fork: c.fork, prAt: c.at }, onlyIf: ["checking"] }))),
+      ...o.opened.map((c) => handOver(db, repo, { branch: c.branch, fork: c.fork, pr: c.pr.number }, c.car)
+        .where((eb) => eb.exists(eb.selectFrom("merge_batches as now").select(eb.lit(1).as("one")).where("now.id", "=", c.car).where("now.state", "=", "open").where("now.pr_number", "=", c.pr.number)))),
+      ...carUpdates(db, repo, o.refused.map((c) => ({ id: c.car, at: c.at, set: { summary: c.summary }, onlyIf: ACTIVE_BATCH }))),
+      ...(o.cancelled.length ? [k.updateTable("merge_car_runs").set({ cancelled: 1 }).where("cancelled", "=", 0)
+        .where((eb) => kx.tupleIn(db, [eb.ref("batch_id"), eb.ref("run_id")], o.cancelled.map((c) => [c.car, c.runId]), ["bigint", "bigint"]))] : []),
+    ],
+    locks: [mergeDomain(repo)],
+    done: (results) => ended(o.opened.filter((_, i) => !results[i]!.rows.length).map((c) => c.car)),
+  };
+}
+
 /**
  * Ends cars (`ended`, as updateCars) and opens the layered batch that replaces them (`cars`, as openBurst) in one write, under the
  * repo's merge domain: a stop before the commit leaves the old cars as they were, never ended with no cars in their place. One round trip.
@@ -382,10 +417,11 @@ export async function landingTime(db: Db, repo: string, expected: string, tip: s
  * on that same PR: the sweep neither closes the PR nor deletes the branch for them. 1 statement.
  */
 export async function handOverCarBranch(db: Db, repo: string, o: { branch: string; fork: string; pr: number }, car: number): Promise<void> {
-  const q = queryDb(db);
-  await q.batch([q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo).where("branch", "=", o.branch)
-    .where("fork", "=", o.fork).where("pr_number", "=", o.pr).where("id", "<>", car).where("state", "not in", ACTIVE_BATCH)], { locks: [mergeDomain(repo)] });
+  await queryDb(db).batch([handOver(db, repo, o, car)], { locks: [mergeDomain(repo)] });
 }
+
+const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: number }, car: number) => queryDb(db).k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo)
+  .where("branch", "=", o.branch).where("fork", "=", o.fork).where("pr_number", "=", o.pr).where("id", "<>", car).where("state", "not in", ACTIVE_BATCH);
 
 /**
  * What the train remembers of the repo's PRs from pass to pass, by PR number: `unreadable`, a head its clone could not read (src/merge/train/pass.ts

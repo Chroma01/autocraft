@@ -42,6 +42,14 @@ export async function loadCarRepin(db: Db, repo: string, from: string): Promise<
   return rows[0] ? repinOf(rows[0] as Row) : null;
 }
 
+/** Those of the car tips `tips` in `repo` that have a repin. 1 statement. */
+export async function loadCarRepinTips(db: Db, repo: string, tips: readonly string[]): Promise<Set<string>> {
+  if (!tips.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_car_repins").select("from_sha").distinct().where("repo", "=", repo).where(kx.inList(db, "from_sha", [...tips])), { label: "merge.carRepinTips" });
+  return new Set(rows.map((r) => r.from_sha));
+}
+
 /** The ended (failed or done) repin tries of `repo` updated since `since`, newest update first. 1 statement. */
 export async function loadEndedRepins(db: Db, repo: string, since: string): Promise<CarRepin[]> {
   const q = queryDb(db);

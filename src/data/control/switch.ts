@@ -132,7 +132,7 @@ export async function loadRepoGuards(db: Db, repos: RepoKeys): Promise<Map<strin
   const pipelineOn = SETTINGS.pipelineWrites.read(sw?.value ?? undefined) as boolean;
   for (const r of rows) {
     const g = gatesOf({ review: Number(r.pipeline) === 1, fix: Number(r.fix_on) === 1, merge: Number(r.merge_on) === 1 });
-    out.set(r.repo, { enabled: r.tracked !== null && Number(r.enabled) === 1, on: g.review, fix: g.fix, merge: g.merge, pipelineOn, mainFix: r.tracked !== null && r.mainFix !== null });
+    out.set(r.repo, { enabled: r.tracked !== null && Number(r.enabled) === 1, disabled: r.tracked !== null && Number(r.enabled) !== 1, on: g.review, fix: g.fix, merge: g.merge, pipelineOn, mainFix: r.tracked !== null && r.mainFix !== null });
   }
   return out;
 }

@@ -348,9 +348,31 @@ export type RerunStart = "started" | "again" | "used";
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
 
 /** The CI side of a car. ci.ts is the GitHub one; the simulator gives its own. */
+/**
+ * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
+ * held back the reads before it, or a merge pause (`pause`) holds a member out of the queue.
+ */
+export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause"; cause?: unknown };
+
+export type StartAllOptions = {
+  /** Ended cars whose runs still going are cancelled first (`cancel`). */
+  cancel?: readonly Car[];
+  /** The summary a car whose start failed is left with; null, and a start that waits: its own stays. */
+  refused?: (car: Car, error: string) => string | null;
+  /** More of a started car's fields, stored with its PR. */
+  started?: { summary: null };
+  /** The merge job that holds the repo's lane: MergeLaneLost is thrown before anything is pushed when it no longer does. */
+  lane?: LaneHolder;
+};
+
 export interface CarCi {
   /** Pushes the car's branch and opens its integration PR: its CI starts (or, in a repo with no CI, AutoCraft's tip build). */
-  start(car: Car): Promise<{ ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string }>;
+  start(car: Car): Promise<CarStart>;
+  /**
+   * `start` of several cars of one repo, bottom first, by id, after the cancels of ended cars: what it reads and stores costs the same
+   * for one car and for many, one write before the GitHub calls and one after. Absent (a stand-in): the pass starts them one by one.
+   */
+  startAll?(cars: readonly Car[], o?: StartAllOptions): Promise<Map<number, CarStart>>;
   /** Reads the car's runs and jobs at its tip, and records them (merge_car_runs). */
   read(car: Car): Promise<CarCiReading>;
   /**

@@ -44,6 +44,7 @@ import { ghNameOf, ownerOf } from "../../owners.ts";
 import { OUTSIDE_HISTORY_MAX, OUTSIDE_HISTORY_MS, OUTSIDE_HOLD_CI_FACTOR, OUTSIDE_HOLD_MAX_MS, OUTSIDE_HOLD_MIN_GAPS, OUTSIDE_QUIET_GAPS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
+import { isRateLimited } from "../../github/unsent.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
@@ -51,7 +52,7 @@ import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
 import type { OutsidePush, OutsideSeen, OutsideState } from "../../data/merge/index.ts";
-import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
+import type { Car, CarMember, CarStart, MainMark, NewCar, PassCtx, StartAllOptions, Train } from "./types.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
 
@@ -373,13 +374,6 @@ export async function pausedCars(ctx: PassCtx, train: Train): Promise<Set<number
   return new Set(stack.filter((c) => c.members.some((m) => isMemberPaused(ctx, now, m))).map((c) => c.id));
 }
 
-/** Whether a refused car start (`NOT_GRANTED`) is due to a merge pause that started during the pass; logs the wait if so. */
-export async function pausedOnStart(ctx: PassCtx, car: Pick<Car, "branch" | "members">, error: string): Promise<boolean> {
-  if (error !== NOT_GRANTED || !(await pausedMembers(ctx, car.members)).length) return false;
-  ctx.log(`  ${car.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
-  return true;
-}
-
 /**
  * Ends the stack's cars from index `from` up (the rows superseded, their runs cancelled, and the integration PRs no rebuilt car
  * reuses left spare; a silent car's closed with `why.text`) and rebuilds their PRs that are still queued at the same head on `base`,
@@ -411,23 +405,22 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const taken = new Map<number, boolean>();
   let committed = false;
   let ended = false;
-  const endOld = async (): Promise<void> => {
-    if (ended || !committed) return;
+  const endOldAndStart = async (cars: readonly Car[]): Promise<Car[]> => {
+    if (ended || !committed) return [];
     ended = true;
-    for (const c of old) {
-      // A car at the same tip runs the same commit: its CI goes on for the rebuilt car.
-      if (taken.get(c.id)) continue;
+    // A car at the same tip runs the same commit: its CI goes on for the rebuilt car.
+    const cancel: Car[] = [];
+    for (const c of old.filter((c) => !taken.get(c.id))) {
+      if (!c.pr || c.id !== silentCar) { cancel.push(c); continue; }
       try {
-        if (c.pr && c.id === silentCar) {
-          // Retired first: a close that fails leaves the sweep to close it, and no car takes it as a spare meanwhile.
-          await retireCarPrs(ctx.db, repo, [c.pr.number]);
-          await ctx.ci.close(c, reason);
-        }
-        else await ctx.ci.cancel(c);
+        // Retired first: a close that fails leaves the sweep to close it, and no car takes it as a spare meanwhile.
+        await retireCarPrs(ctx.db, repo, [c.pr.number]);
+        await ctx.ci.close(c, reason);
       } catch (e) {
         ctx.log(`  ${c.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
       }
     }
+    return (await startCars(ctx, cars, { cancel, refused: (_, error) => `CI not started: ${error}`.slice(0, 400) })).cars;
   };
   try {
     const queued = new Map(ctx.queue.map((w) => [w.item.number, w]));
@@ -534,8 +527,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     committed = true;
     const live = await liveCars(ctx.db, [...kept, ...opened]);
     for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
-    await endOld();
-    const all = [...kept, ...await startCars(ctx, opened.filter((c) => !waits(c))), ...opened.filter(waits)];
+    const all = [...kept, ...await endOldAndStart(opened.filter((c) => !waits(c))), ...opened.filter(waits)];
     for (const [i, c] of all.entries()) {
       if (i < kept.length) continue;
       for (const m of c.members) {
@@ -545,7 +537,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     ctx.log(`merge ${repo}: rebuilt ${opened.length} car${opened.length === 1 ? "" : "s"} on ${short(base)}`);
     return { ...train, cars: [...all, ...others] };
   } finally {
-    await endOld();
+    await endOldAndStart([]);
   }
 }
 
@@ -609,29 +601,58 @@ export async function liveCars(db: PassCtx["db"], cars: readonly Car[]): Promise
 }
 
 /**
- * Starts each car's CI (its branch and integration PR); the ended cars on the same branch, PR and fork hand it over to the car
- * (handOverCarBranch); a car whose start failed stays `checking` with the error as its summary,
- * unless a merge pause started during the pass (`pausedOnStart`), which leaves its summary intact for `startPending`. The summary a
- * car carries (RebuildOptions.onTop) stays when it starts.
+ * Starts the CI of cars, bottom first (each its branch and integration PR), after the cancels of the ended cars `cancel`, and returns
+ * them as they are then. A started car's ended cars on the same branch, PR and fork hand it over to the car (handOverCarBranch); a car
+ * that started on another PR (the old one closed meanwhile, or the pipeline's fork changed) leaves the old car to the sweep. A car
+ * whose start failed stays `checking` with `refused`'s summary; one that only waits (GitHub's rate limit, a merge pause that started
+ * during the pass) keeps its own, and startPending (pass.ts) starts it later. `results`: what each start came to.
  */
-async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
-  const out: Car[] = [];
+export async function startCars(ctx: PassCtx, cars: readonly Car[], o: Pick<StartAllOptions, "cancel" | "started"> & { refused: (car: Car, error: string) => string | null }): Promise<{ cars: Car[]; results: Map<number, CarStart> }> {
+  const pausedAtRead = (car: Car, error: string): boolean => error === NOT_GRANTED && car.members.some((m) => ctx.paused?.get(m.number) === m.head);
+  const refused = (car: Car, error: string): string | null => (pausedAtRead(car, error) ? null : o.refused(car, error));
+  const results = ctx.ci.startAll ? await ctx.ci.startAll(cars, { ...o, refused, ...(ctx.lane ? { lane: ctx.lane } : {}) }) : await startEach(ctx, cars, { ...o, refused });
+  const out = cars.map((c): Car => {
+    const r = results.get(c.id)!;
+    if (r.ok) return { ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, ...o.started };
+    if (!r.waits && pausedAtRead(c, r.error)) results.set(c.id, { ...r, waits: "pause" });
+    const now = results.get(c.id) as Extract<CarStart, { ok: false }>;
+    if (now.waits === "pause") ctx.log(`  ${c.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
+    else if (now.waits === "limit") ctx.log(`  ${c.branch}: its CI start waits for GitHub's rate limit: ${r.error}`);
+    if (now.waits) return c;
+    const summary = refused(c, r.error);
+    if (summary === null) return c;
+    ctx.log(`  ${c.branch}: ${summary}`);
+    return { ...c, summary };
+  });
+  return { cars: out, results };
+}
+
+/** startCars with a CI side that starts one car at a time (CarCi.startAll absent). */
+async function startEach(ctx: PassCtx, cars: readonly Car[], o: StartAllOptions): Promise<Map<number, CarStart>> {
+  const out = new Map<number, CarStart>();
+  for (const c of o.cancel ?? []) {
+    try { await ctx.ci.cancel(c); } catch (e) { ctx.log(`  ${c.branch}: could not cancel its runs: ${String((e as Error).message ?? e).slice(0, 160)}`); }
+  }
   for (const c of cars) {
     const at = ctx.now.toISOString();
-    const r = await ctx.ci.start(c);
-    if (r.ok) {
-      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: c.summary }, onlyIf: ACTIVE_BATCH }]);
-      // A car that started on another PR (the old one closed meanwhile, or the pipeline's fork changed) leaves the old car to the sweep.
-      await handOverCarBranch(ctx.db, ctx.repo, { branch: c.branch, fork: r.fork, pr: r.pr.number }, c.id);
-      out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
-    } else if (await pausedOnStart(ctx, c, r.error)) {
-      out.push(c);
-    } else {
-      const summary = `CI not started: ${r.error}`.slice(0, 400);
-      ctx.log(`  ${c.branch}: ${summary}`);
-      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
-      out.push({ ...c, summary });
+    let r: CarStart;
+    try {
+      r = await ctx.ci.start(c);
+    } catch (e) {
+      if (!isRateLimited(e)) throw e;
+      out.set(c.id, { ok: false, error: String((e as Error).message ?? e), waits: "limit", cause: e });
+      continue;
     }
+    if (r.ok) {
+      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, ...o.started }, onlyIf: ACTIVE_BATCH }]);
+      await handOverCarBranch(ctx.db, ctx.repo, { branch: c.branch, fork: r.fork, pr: r.pr.number }, c.id);
+    } else if (r.error === NOT_GRANTED && (await pausedMembers(ctx, c.members)).length) {
+      r = { ...r, waits: "pause" };
+    } else {
+      const summary = o.refused?.(c, r.error) ?? null;
+      if (summary !== null) await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
+    }
+    out.set(c.id, r);
   }
   return out;
 }
