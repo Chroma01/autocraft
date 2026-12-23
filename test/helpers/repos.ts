@@ -26,3 +26,8 @@ export async function putRepos(db: Db, rows: RepoInsert | readonly RepoInsert[])
 export function ownersOnly(owners: Record<string, string>, home: string | null = TEST_OWNER): void {
   loadOwners(() => ({ rows: Object.entries(owners).map(([name, owner]) => ({ name, owner })), home }));
 }
+
+/** Tracks repo `name` with its automatic work on or off (`pipeline`): build environments take a repo's queued builds only by it. */
+export async function trackRepo(db: Db, name: string, pipeline: 0 | 1 = 1): Promise<void> {
+  await db.run(db.k.insertInto("tracked_repos").values({ name, pipeline }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline })));
+}
