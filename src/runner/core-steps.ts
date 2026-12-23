@@ -16,12 +16,12 @@ import { KINDS } from "../task/kinds/index.ts";
 import { handLate } from "../task/kinds/implement.ts";
 import { GIVEN_BACK, harnessTask, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { unpushedBlockers } from "../task/outside.ts";
-import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
+import { itemId, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { prepareStep, recheckItem, reduce, reduceItem, type RecheckRounds } from "../item/reduce.ts";
-import { applyPlaces, type PlaceEvent } from "../item/place.ts";
+import { mergeTeller, type MergeTeller } from "../item/merge-tell.ts";
 import { loadFacts, loadFactsMany, poolTakes, preloadFactsMany, sessionEnvironments, workspacePool, workspaceSlotFree, type Preload } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
 import { cancelOrphanTasks, type EnvRecord } from "../data/build/index.ts";
@@ -921,36 +921,6 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   };
   const merge = deps?.merge ?? mergeAdapter;
   let applied = 0;
-  // A repo's `car-place` events wait here and are applied together (applyPlaces), before the repo's next other event and before
-  // its pass releases the repo's lease, so each item still sees its events in order. Those that move more than the place go through
-  // the reducer. flushPlaces never rejects: it runs as a pass ends, where its failure would replace the pass's own result, and the
-  // train counts every buffered place as told, so one that cannot be emitted must not drop those behind it.
-  const places = new Map<string, PlaceEvent[]>();
-  const flushPlaces = async (repo: string): Promise<void> => {
-    const due = places.get(repo);
-    if (!due) return;
-    places.delete(repo);
-    const left = await applyPlaces(db, due, clock()).catch((e) => {
-      log(`merge places: ${repo}: ${e instanceof Error ? e.message : String(e)}; applied through the reducer`);
-      return due;
-    });
-    for (const e of left) {
-      await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e })
-        .catch((err) => log(`merge places: ${e.item.repo}#${e.item.number}: ${err instanceof Error ? err.message : String(err)}`));
-    }
-  };
-  // Each other merge event is applied as it happens: a merge-started is written before the merge call it names (I2).
-  const apply = async (e: MergeEvent) => {
-    applied++;
-    if (e.kind === "car-place") {
-      const due = places.get(e.item.repo);
-      if (due) due.push(e);
-      else places.set(e.item.repo, [e]);
-      return;
-    }
-    await flushPlaces(e.item.repo);
-    await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
-  };
   // The events of one pass share the facts' repo-wide reads (src/item/pass-reads.ts), and a pass whose time is up stops at its
   // next clean point (between rounds, between places told), leaving its lane due at once.
   let stopped: StoppedError | null = null;
@@ -980,16 +950,19 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
       try {
         await withSharedReads(db, async () => {
           noteUnits(1, lane.dueAt ? { ages: [Math.max(0, start - Date.parse(lane.dueAt))] } : {});
-          // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
-          // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
-          const flush = () => flushPlaces(repo);
-          let pass: Awaited<ReturnType<typeof merge.run>>;
-          try { pass = await merge.run(db, repo, job, apply, { flush, held: true, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
-          did += pass.events.length + pass.batches.length;
-          queued = pass.queued;
-          wakeAt = pass.wakeAt;
-          if (pass.left) left = unread = true;
-          await emitPass(db, pass, clock());
+          // The pass's events are written together, under its lane, also when it failed (src/item/merge-tell.ts).
+          const teller = mergeTeller(db, { now: clock, log });
+          const apply = async (e: MergeEvent) => { applied++; await teller.tell(e); };
+          let pass: MergePass | null = null;
+          try {
+            pass = await merge.run(db, repo, job, apply, { applied: teller.applied, kept: teller.kept, held: true, ...(timeUp ? { timeUp } : {}) });
+            did += pass.events.length + pass.batches.length;
+            queued = pass.queued;
+            wakeAt = pass.wakeAt;
+            if (pass.left) left = unread = true;
+          } finally {
+            await endPass(teller, pass);
+          }
         });
       } catch (e) {
         // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
@@ -1049,8 +1022,6 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   };
   // Both end before the job goes on, also when one fails: a merge pass never outlives its job.
   const [ci, merged] = await Promise.allSettled([ciRead(), mergePasses()]);
-  // Events a pass told for an item of another repo than its own.
-  for (const repo of [...places.keys()]) await flushPlaces(repo);
   if (stopped) throw stopped;
   for (const r of [ci, merged]) if (r.status === "rejected") throw r.reason;
   return { did: did + applied };
@@ -1080,17 +1051,13 @@ export const MERGE_REPASSES_MAX = 20;
 const CI_READ_LEASE = "merge-ci-read";
 
 /**
- * A merge pass as events: each item's merge event, then each batch's move as a re-check of its members and the cars behind. A car
- * that forms re-checks no PR waiting in the queue: its members moved on their `joined-car` events, and the pass tells each queued
- * PR whose place changed with a `car-place` event.
+ * The end of a merge pass (null: it threw): the item events it returned, then all held ones, with each car's move as a re-check of its
+ * members and the cars behind. A car that forms re-checks no PR waiting in the queue: its members moved on their `joined-car` events,
+ * and the pass tells each queued PR whose place changed with a `car-place` event.
  */
-export async function emitPass(db: Db, pass: MergePass, at: string): Promise<void> {
-  for (const e of pass.events) await emit(db, { item: e.item, at, kind: "merge-event", event: e });
-  for (const b of pass.batches) {
-    const keys: RecheckKey[] = [{ kind: "ci", ref: refs.batch(b.batch) }, { kind: "item", ref: refs.batch(b.batch) }];
-    const event: RecheckEvent = { kind: "batch-changed", repo: b.repo, batch: b.batch, change: b.change, at, keys };
-    await emit(db, event);
-  }
+export async function endPass(teller: MergeTeller, pass: Pick<MergePass, "events" | "batches"> | null): Promise<void> {
+  for (const e of pass?.events ?? []) await teller.tell(e);
+  await teller.finish(pass?.batches);
 }
 
 /**

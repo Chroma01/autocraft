@@ -10,7 +10,7 @@ import type { Db } from "../../src/db/index.ts";
 import { SCRATCH } from "../scratch.ts";
 import type { ExecResult, Exec } from "../../src/github/git.ts";
 import { itemId, type FailingTest, type ItemId, type ItemKey } from "../../src/item/contract.ts";
-import { runTrainPass as trainPassOfAdapter, type MergeAdapter, type MergeJob } from "../../src/merge/adapter.ts";
+import { runTrainPass as trainPassOfAdapter, type HeldMergeEvents, type MergeAdapter, type MergeJob } from "../../src/merge/adapter.ts";
 import type { MergeEvent as TrainEvent, TrainPassResult } from "../../src/merge/train/events.ts";
 import { loadPermissions, permKey } from "../../src/data/access/index.ts";
 import { type Car, type CarCi, type CarCiState, type CarRun, type FirstFailure, type PassCtx, type TrainDeps } from "../../src/merge/train/types.ts";
@@ -115,7 +115,7 @@ export type SimTrainPass = {
   /** The simulated culprit read and failure logs (the model read answers from what the simulated world knows). */
   failure: FailureOptions;
   log: (line: string) => void;
-};
+} & HeldMergeEvents;
 
 /** One train pass over the repo's queue, as the merge adapter runs it. */
 export type TrainPassRunner = (p: SimTrainPass) => Promise<TrainPassResult>;
@@ -454,7 +454,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
 
   const pass = o.pass ?? runTrainPass;
   const adapter: MergeAdapter = {
-    run: (db, repo, job, apply) => atSimTime(clock, async () => {
+    run: (db, repo, job, apply, o) => atSimTime(clock, async () => {
       const events: TrainEvent[] = [];
       const log = process.env.SIM_MERGE_LOG ? (l: string) => process.stderr.write(`train ${clock.now().slice(11, 16)} ${l}\n`) : () => {};
       const r = await pass({

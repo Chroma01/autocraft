@@ -17,7 +17,7 @@ export type InboxRow = { id: number; event: Event; tries: number; nextAt: string
  * Stores events, one row per event (its key, inboxKey): an event that has a row already, a failed one waiting for its retry or a
  * copy sent again, keeps that row, so its retries count on it. Such a row is due again at `nextAt`, also one that had failed for
  * good, so the drain applies the event when the emitter dies after its commit. Returns each event's row id, in the order of
- * `events`. Call inside the emitter's write transaction. Inside a pipelined write the insert is deferred: the ids are filled once it
+ * `events`. Call inside the emitter's write transaction, or for events whose emitter has written already. Inside a pipelined write the insert is deferred: the ids are filled once it
  * was sent, which for an insert that travels with the COMMIT is after the commit (read them in afterCommit).
  */
 export async function addInbox(db: Db, events: readonly Event[], at: string, nextAt: string): Promise<number[]> {
@@ -48,13 +48,15 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
     }
     return ids;
   }
-  await db.write(async () => {
+  const parts = kx.batches(rows);
+  const all = async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
     byKey.clear();
-    for (const part of kx.batches(rows)) {
-      for (const r of await q.all(insert(part))) byKey.set(String(r.event_key), Number(r.id));
-    }
-  });
+    for (const part of parts) for (const r of await q.all(insert(part))) byKey.set(String(r.event_key), Number(r.id));
+  };
+  // Outside a write, one statement is a write of its own, which costs one round trip.
+  if (parts.length === 1 && !db.inTransaction()) await retryRows(db, () => atomically(db, 1, all));
+  else await db.write(all);
   fill();
   return ids;
 }

@@ -10,7 +10,7 @@
 // An event the train's own write made final is stored in the inbox until then (`kept`), so a job killed in between loses none: the
 // item job applies it once KEPT_MS is over. The events before such a write need none: a pass killed there decides again.
 import type { Db } from "../db/index.ts";
-import { addInbox, itemsWaitingOn } from "../data/item/index.ts";
+import { addInbox, itemsWaitingOn, removeInboxMany } from "../data/item/index.ts";
 import type { MergeEvent } from "../merge/train/events.ts";
 import type { BatchChange } from "../merge/adapter.ts";
 import { reduceRound, roundsApply, type RoundUnit } from "./batch.ts";
@@ -64,12 +64,18 @@ export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) 
     return { item: last.item, events: g.map((h) => h.event), at: last.at, kind: last.kind, held: g, rows: g.flatMap((h) => (h.row === null ? [] : [h.row])) };
   });
 
+  /** The reference run of the tests (useRounds): each event its own step, at the times the rounds would write it. */
+  const oneByOne = async (hs: readonly Held[], checks: readonly RecheckEvent[] = []): Promise<void> => {
+    await emitOn(db, [...hs.map((h) => h.event), ...checks]);
+    await removeInboxMany(db, hs.flatMap((h) => (h.row === null ? [] : [h.row])));
+  };
+
   /** Writes what is held now, before the train goes on: an item no round takes takes its own step. */
   const write = async (): Promise<void> => {
     const hs = held;
     held = [];
     if (!hs.length) return;
-    if (!roundsApply()) return await emitOn(db, hs.map((h) => h.event));
+    if (!roundsApply()) return await oneByOne(hs);
     const units = unitsOf(hs);
     const done = await reduceRound(db, units, undefined, { size: TELL_ROUND, dropApplied: true, ownIfLoadFails: true });
     for (const u of units) {
@@ -87,7 +93,7 @@ export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) 
     let hs = held;
     held = [];
     if (!hs.length && !checks.length) return;
-    if (!roundsApply()) return await emitOn(db, [...hs.map((h) => h.event), ...checks]);
+    if (!roundsApply()) return await oneByOne(hs, checks);
     // Places alone move only the wait's detail (src/item/place.ts), without the items' facts.
     if (!checks.length && hs.every((h) => h.event.event.kind === "car-place")) {
       const left = new Set<MergeEvent>(await applyPlaces(db, hs.map((h) => h.event.event as PlaceEvent), at)
@@ -118,10 +124,9 @@ export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) 
   return {
     tell: async (e) => {
       const event = { item: e.item, at: o.now(), kind: "merge-event" as const, event: e };
-      if (roundsApply()) noteEmit([event]);
+      noteEmit([event]);
       held.push({ event, row: null });
-      // Without rounds (a test's reference run) each event is applied as it is told.
-      if (atOnce(e) || !roundsApply()) await write();
+      if (atOnce(e)) await write();
     },
     applied: async (kind) => { if (kind === undefined || held.some((h) => h.event.event.kind === kind)) await write(); },
     kept: async () => {

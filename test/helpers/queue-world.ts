@@ -4,6 +4,7 @@ import { createEnv } from "../../src/build/envs.ts";
 import { AUTO_RULE } from "../../src/item/contract.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { runQueue, type ApplyMergeEvent, type MergeAdapter } from "../../src/merge/adapter.ts";
+import { setRepoSwitches } from "../../src/data/control/index.ts";
 import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
 import type { RebuildOptions } from "../../src/merge/train/outside.ts";
 import type { CarCi, TrainDeps } from "../../src/merge/train/types.ts";
@@ -11,7 +12,7 @@ import type { Querier } from "../../src/mirror.ts";
 import { T0, tmpdir, world, type World } from "../world-db.ts";
 
 /** The default branch head of these worlds. */
-const MAIN = "m".repeat(40);
+const MAIN = "e".repeat(40);
 
 /** Tracked repo "app" with its merge check on and PRs 1..n approved for merge and queued, the item core on. */
 export async function setup(n: number): Promise<World> {
@@ -74,7 +75,7 @@ export function trainMerge(): MergeAdapter & { told: Map<number, number> } {
     if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
     await apply(e);
   };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
 }
 
 /** The clock of the rebuild world's pass: a while after its PRs were approved and its car started. */
@@ -117,5 +118,48 @@ export function rebuildMerge(): MergeAdapter & { told: Map<string, number> } {
     told.set(e.kind, (told.get(e.kind) ?? 0) + 1);
     await apply(e);
   };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, failure: { rebuild }, log: (l) => { if (process.env.LOG) console.log(l); }, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.held ? { held: true } : {}) }) };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, failure: { rebuild }, log: (l) => { if (process.env.LOG) console.log(l); }, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.held ? { held: true } : {}) }) };
+}
+
+/** The merge job of a landSetup world, which runs: a landing asks for its lane before the push. */
+export const LAND_JOB = { id: 1, resumes: 0 };
+
+/** queuedSetup of PRs 1..k in one car, whose CI is green: the next pass, of LAND_JOB, lands it. */
+export async function landSetup(k: number): Promise<World> {
+  const w = await queuedSetup(k);
+  const at = new Date(T0).toISOString();
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_enabled', '1') ON CONFLICT (key) DO UPDATE SET value = '1'").run();
+  await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, requested_at, state, started_at) VALUES (?, 'merge', '{}', 'core', ?, 'running', ?)").run(LAND_JOB.id, at, at);
+  await setRepoSwitches(w.db, [{ repo: "app", on: true }], "op");
+  await w.db.prepare("UPDATE tracked_repos SET fix_on = 1, merge_on = 1 WHERE name = 'app'").run();
+  const members = Array.from({ length: k }, (_, i) => ({ number: i + 1, head: `${i + 1}`.padEnd(40, "a"), resolved: false }));
+  const [car] = await openBurst(w.db, [{ repo: "app", base: MAIN, tip: "c".repeat(40), below: null, root: MAIN, members, state: "open" }], at, "test");
+  await updateCars(w.db, "app", [{ id: car!.id, at, set: { pr: { number: 9000, url: "https://example.test/pr/9000" }, fork: "org/app", prAt: at } }]);
+  await saveMainMark(w.db, "app", { sha: MAIN, by: "train", at });
+  for (const m of members) await w.db.prepare("UPDATE item_state SET wait_ref = ?, wait_detail = ? WHERE repo = 'app' AND number = ?").run(`batch:${car!.id}`, JSON.stringify({ head: m.head, running: 0, total: 1, batch: car!.id }), m.number);
+  return w;
+}
+
+/** The real merge pass over a landSetup world as mergeStep's merge dep: the car is green and its push goes through. `told` as rebuildMerge's. */
+export function landMerge(): MergeAdapter & { told: Map<string, number> } {
+  const base = trainDeps();
+  const at = REBUILT_AT.toISOString();
+  const ci: CarCi = { ...base.ci!, read: async () => ({ state: "green", runs: [], first: null, at, ended: true }) };
+  const querier = {
+    query: async (q: string, vars?: { number?: number }) => {
+      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { totalCount: 0, nodes: [] } } } };
+      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      const numbers = [...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => Number(m[1]));
+      return { repository: Object.fromEntries((numbers.length ? numbers : [vars!.number!]).map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: `${n}`.padEnd(40, "a"), mergeable: "MERGEABLE", maintainerCanModify: false }])) };
+    },
+    spent: 0, remaining: 5000,
+  } as unknown as Querier;
+  const exec: TrainDeps["exec"] = async (_cmd, args) => ({ code: 0, stdout: args.some((a) => a.includes("/check-runs")) ? JSON.stringify({ id: 70 }) : "", stderr: "" });
+  const train: TrainDeps = { ...base, ci, querier, exec, now: () => REBUILT_AT, writer: { mint: async () => "installation-token" }, permission: async () => ({ kind: "ok", permission: "write" }) };
+  const told = new Map<string, number>();
+  const counted = (apply: ApplyMergeEvent): ApplyMergeEvent => async (e) => {
+    told.set(e.kind, (told.get(e.kind) ?? 0) + 1);
+    await apply(e);
+  };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: (l) => { if (process.env.LOG) console.log(l); }, ...(apply ? { apply: counted(apply) } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.held ? { held: true } : {}) }) };
 }
