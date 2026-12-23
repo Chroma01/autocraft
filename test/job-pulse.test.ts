@@ -68,14 +68,15 @@ both("what failed pulses carried is stored by the next one, under what the job n
   pulse.acted(1);
   await noteJobItem(db, id!, "app", 1, "first", quiet);
   const away = async (): Promise<never> => { throw new Error("the database is away"); };
-  const down = db.dialect === "postgres" ? mock.method(queryDb(db), "batch", away) : mock.method(db, "write", away);
+  // The pulse's write, and the read it falls back to for the flags alone.
+  const down = db.dialect === "postgres" ? [mock.method(queryDb(db), "batch", away), mock.method(queryDb(db), "all", away)] : [mock.method(db, "write", away)];
   try {
     await assert.rejects(renewLeases(db), /away/);
     pulse.handled(2);
     await noteJobItem(db, id!, "app", 2, "second", quiet);
     await assert.rejects(renewLeases(db), /away/);
   } finally {
-    down.mock.restore();
+    for (const m of down) m.mock.restore();
   }
   await renewLeases(db);
   const r = await rowOf(db, id!);

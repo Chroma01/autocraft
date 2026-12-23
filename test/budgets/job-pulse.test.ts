@@ -13,7 +13,7 @@ import { needsPg, testDatabase } from "../test-db.ts";
 import { refreshWriteSettings } from "./budget.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./job-shell-steps.ts", import.meta.url));
-const { saveSettings, settingsReading } = await import("../../src/data/control/index.ts");
+const { loadTrackedRepos, saveSettings, settingsReading } = await import("../../src/data/control/index.ts");
 const { readingMark } = await import("../../src/data/control/held.ts");
 const { dispatchJobs, loadJobItems, loadJobs, pulseTimes } = await import("../../src/data/jobs/index.ts");
 const { probe } = await import("./job-shell-steps.ts");
@@ -31,9 +31,9 @@ async function world(room: number) {
   await saveSettings(db, [{ key: "job_host", value: "workers" }], "test");
   const lines: string[] = [];
   const worker = new JobWorker({ db, dbTarget: t.target, logs: join(dir, "logs"), holder: "pod-a:1", room, log: (l) => lines.push(l) });
-  // The handle as a running service has it: listening, with its settings held.
+  // The handle as a running service has it: listening, with its settings and tracked repos held.
   for (const end = Date.now() + 10_000; readingMark(db) === null; await sleep(20)) if (Date.now() > end) throw new Error("the handle does not listen on the settings channel");
-  await settingsReading(db);
+  await Promise.all([settingsReading(db), loadTrackedRepos(db)]);
   const queue = async (step: string, n: number): Promise<number[]> => {
     const ids = (await db.all(db.k.insertInto("jobs").values(Array.from({ length: n }, (_, i) => ({ step, params: "{}", repo: `r${i}`, requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }))).returning("id"))).map((r) => Number(r.id));
     await dispatchJobs(db, ids.map((id) => ({ id, rank: id })));
@@ -98,7 +98,8 @@ test("jobs that run for many pulses cost nothing but the pulse, one statement fo
       for (const r of (await loadJobs(w.db, ids)).values()) {
         assert.deepEqual([r.state, r.summary], ["done", "let go"], `${r.error}\n${w.lines.join("\n")}`);
         assert.equal(items.get(r.id)?.length, Number(r.items), "every item is stored once");
-        assert.equal(Number(r.db_round_trips), 0, `job ${r.id} counted round trips of its own: ${r.db_sites}`);
+        // The settings and tracked repos at its start, when a change has just dropped the process's reading of them.
+        assert.ok(Number(r.db_round_trips) <= 1, `job ${r.id} counted more round trips than its start's: ${r.db_sites}`);
       }
     }
   } finally {
