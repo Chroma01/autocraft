@@ -18,7 +18,7 @@ import { emit } from "../item/events.ts";
 import { readCovers, readOutside } from "../task/outside.ts";
 import { loadOutsideReads } from "../data/task/index.ts";
 import { leftOut, uncounted } from "../task/review/outside-access.ts";
-import { itemId, type ItemKey } from "../item/contract.ts";
+import { itemId, type ItemKey, type Part } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
@@ -547,14 +547,16 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
  * core's grant at the checked head. A part that is no longer fixed by that fix is left out, and so is a thread an earlier send for the
  * same fix found or made resolved: a person who reopened it has the last word. A thread GitHub no longer has, one a person replied
  * in, and a PR at another head are no failures. Every thread is tried before a failure is thrown, so the outbox sends the rest again.
- * A review post of AutoCraft's that is still waiting holds back only the parts it is about, which are tried once it settles: the other
+ * A part a same-head review plans again while the threads are read is asked about once more right before each mutation, and its
+ * thread is left open. A review post of AutoCraft's that is still waiting holds back only the parts it is about, which are tried once it settles: the other
  * parts go first, and the failure for the held ones is thrown after them.
  */
 async function resolveThreads(db: Db, d: WriterDeps, e: Of<"resolve-threads">, row: EffectRow, batch?: OutboxBatch): Promise<ResolveResult | { skipped: string }> {
   const { repo, number } = e.item;
   // Read now, not from the round's cache: a same-head review since the round began may have planned a part again.
   const now = (await loadItemRow(db, e.item))?.parts ?? [];
-  const fixed = e.parts.filter((p) => now.some((x) => x.n === p.n && x.state === "fixed" && x.fixedAt === p.fixedAt));
+  const madeAt = (now: readonly Part[], p: { n: number; fixedAt: string }): boolean => now.some((x) => x.n === p.n && x.state === "fixed" && x.fixedAt === p.fixedAt);
+  const fixed = e.parts.filter((p) => madeAt(now, p));
   // A review post still waiting (for a retry, say) may have reached GitHub: the threads of its parts are known once it settles, so
   // those are tried again then. The other parts go on.
   const waiting = fixed.length ? await waitingEffects(db, e.item, ["comment"]) : [];
@@ -578,8 +580,10 @@ async function resolveThreads(db: Db, d: WriterDeps, e: Of<"resolve-threads">, r
     for (const t of threadsOf(p.n, reviews, threads)) {
       const fix = threadFix(t.id, p.fixedAt);
       if (before.has(fix)) continue;
+      // Asked again right before the mutation, after the live reads: a same-head review may have planned the part again meanwhile.
+      const still = async (): Promise<boolean> => madeAt((await loadItemRow(db, e.item))?.parts ?? [], p);
       try {
-        const r = await ghResolveThread({ db, login: ACTOR }, g, q, { repo, number, threadId: t.id, head: e.head, fix }, { effect: row.id, part: p.n });
+        const r = await ghResolveThread({ db, login: ACTOR }, g, q, { repo, number, threadId: t.id, head: e.head, fix, still }, { effect: row.id, part: p.n });
         if (typeof r === "string") settled.push(fix);
         else if ("moved" in r) return { settled, moved: r.moved };
         else left.push({ part: p.n, why: r.refused });

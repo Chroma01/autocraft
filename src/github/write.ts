@@ -999,11 +999,12 @@ type ThreadNow = {
  * over every try of its effect, so one a person reopened between two tries stays open; so is one found resolved already (noted as
  * done with no request, `already` in its details). A try whose outcome was never learned (the request went out, the answer was lost)
  * is not made again either: it is noted done (`outcomeUnknown`) and the thread is left as it is, except after a refusal for the app's
- * rights, which a later try may go through. Both hold for a later effect for the same fix too: the records of the thread's earlier tries
+ * rights, which a later try may go through. `still`, when given, is asked right before the mutation: when it answers no (the caller's
+ * decision about the fix changed since the effect was read) the thread is `refused` and left open. Both hold for a later effect for the same fix too: the records of the thread's earlier tries
  * are read before anything is sent. The reads and the mutation go in the grant's lane, which reaches the PR's repo.
  * Audited as `core-resolve-thread`.
  */
-export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
+export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string; still?: () => Promise<boolean> }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
   covers(g, o.repo, o.number);
   if (g.action.kind !== "resolve-thread") throw new Error(`a grant for ${g.action.kind} does not allow resolving a review thread`);
   if (g.head !== o.head) throw new Error(`the grant holds ${o.repo}#${o.number} at ${g.head.slice(0, 7)}, not ${o.head.slice(0, 7)}`);
@@ -1043,6 +1044,8 @@ export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q
     return !(own(login) || c?.author?.__typename === "Bot" || isBotLogin(login));
   };
   if (replies.some(person) || (t.comments?.totalCount ?? 0) > replies.length + 1) return { refused: "a person replied in the thread" };
+  // The caller's own decision about the fix (`still`) is asked last: the commit is the same, but AutoCraft may have put the part back on its plan.
+  if (o.still && !await o.still()) return { refused: "the part was planned again" };
   await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head },
     () => q.query(RESOLVE_THREAD, { id: o.threadId }), undefined, undefined, once);
   return "resolved";

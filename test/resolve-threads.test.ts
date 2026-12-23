@@ -272,3 +272,24 @@ test("a review post still waiting holds back only the parts it is about", async 
     await w.t.close();
   }
 });
+
+test("a part a same-head review plans again while its threads are read keeps its thread open", async () => {
+  const w = await world([1, 2]);
+  try {
+    // The live read of part 1's thread is when the review lands: the commit is the same, but the part is planned again.
+    const read = w.gh.q;
+    w.gh.q = { query: async (text: string, vars: Record<string, unknown>) => {
+      const out = await read.query(text, vars);
+      if (text.includes("node(id") && vars.id === "T1") {
+        const row = (await loadItemRow(w.db, item))!;
+        await writeItemRow(w.db, { ...row, parts: row.parts.map((p) => (p.n === 1 ? { ...p, state: "planned" as const, fixedAt: undefined } : p)) }, row.version);
+      }
+      return out;
+    } } as unknown as Querier;
+    const out = await w.send("first");
+    assert.deepEqual(w.gh.resolved, ["T2"]);
+    assert.deepEqual(out.left?.map((l) => l.part), [1]);
+  } finally {
+    await w.t.close();
+  }
+});
