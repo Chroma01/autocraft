@@ -36,26 +36,25 @@ shadowFacts(null);
  * runs cost, plus one or two where a run's timing moves it. Lower a number with the change that cuts it.
  */
 export const OVER_LIMIT: Readonly<Record<string, number>> = {
-  "classify-new": 36,
-  "classify-all": 37,
+  "classify-new": 32,
+  "classify-all": 35,
   embed: 29,
   "labels-ensure": 106,
   "labels-apply": 55,
   "main-ci": 509,
-  prioritize: 29,
-  dupes: 31,
+  prioritize: 27,
+  dupes: 29,
   rank: 22,
   "dupes-compare": 27,
-  eval: 77,
-  groom: 283,
-  item: 820,
-  task: 58,
-  read: 2727,
+  eval: 76,
+  groom: 271,
+  task: 40,
+  read: 1915,
   steer: 611,
-  merge: 4075,
+  merge: 29,
   effects: 309,
-  status: 38,
-  sweep: 2558,
+  status: 37,
+  sweep: 41,
 };
 
 /** The job types whose whole job has no world here yet, and why. */

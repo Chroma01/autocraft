@@ -253,6 +253,7 @@ const ALLOWED: Record<string, string> = {
   "remote/permission.ts:inflight": CACHE,
   "remote/permission.ts:leaseReads": CACHE,
   "remote/permission.ts:sessionRead": SETUP,
+  "remote/permission.ts:unsaved": CACHE,
   "remote/started.ts:startedCache": CACHE,
   "remote/view.ts:takerCache": CACHE,
   "sched/score-read.ts:envUnits": CACHE,

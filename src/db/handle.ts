@@ -1031,7 +1031,8 @@ export class Handle implements QueryDb {
     const key = m && textSite(compiled.sql);
     count(m, key, 1, 0);
     const onRows = o.onRows;
-    this.#engine.defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } });
+    const { defer } = this.#engine;
+    await this.#controlWrite([compiled.sql], async () => defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } }));
   }
 
   requireWriter(why: string, keys?: readonly string[]): void {

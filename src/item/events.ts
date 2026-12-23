@@ -133,8 +133,8 @@ const pages = new WeakMap<Db, { turn: ReturnType<typeof limiter>; latest: Map<st
 
 /**
  * applyPage for the background pages of the sync, which no longer wait for each other once one is held up (src/mirror.ts
- * APPLY_WAIT_MS): the events of an item an earlier page still holds are applied after that page, the others at once, so an older push
- * never lands on a newer one.
+ * APPLY_WAIT_MS): the events of an item an earlier page still holds are applied after that page, the others at once. An event that page
+ * could not apply waits in the inbox and holds no later page back.
  */
 async function applyInOrder(db: Db, held: readonly Held[]): Promise<void> {
   const p = pages.get(db) ?? { turn: limiter(PAGES_AT_ONCE), latest: new Map<string, Promise<void>>() };

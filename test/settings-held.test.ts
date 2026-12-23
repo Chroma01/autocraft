@@ -41,6 +41,10 @@ test("a held settings reading gives way to every change: another process's, the 
     const kill = await a.meter(() => freshConfig(a, ["pipeline_enabled"]));
     assert.equal(kill.stats.statements, 1, "a kill switch is always read from the table");
 
+    await a.write(() => writeSetting(a, "jev_parallel", "4"), { pipeline: true });
+    assert.equal((await freshConfig(a, ["jev_parallel"])).jevParallel, 4, "a write deferred to its commit reaches the next read");
+    await soon(async () => { await settingsReading(a); return (await a.meter(() => freshConfig(a, ["jev_parallel"]))).stats.statements === (a.dialect === "postgres" ? 0 : 1); }, "and a reading is held again");
+
     await writeSetting(b, "jev_parallel", "5");
     await soon(async () => (await freshConfig(a, ["jev_parallel"])).jevParallel === 5, "another process's change reaches a guard's read");
     await withSettingsSnapshot(a, async () => {
@@ -107,7 +111,7 @@ test("a pulse's marks let a job read the switches from memory, and end the readi
 
     // The process's own write of a known key is read back without another read of the table.
     await pulse();
-    await settingsReading(a);
+    await soon(async () => (await a.meter(() => Promise.all([settingsReading(a), loadTrackedRepos(a)]))).stats.statements === 0, "the re-read the pulse started is over");
     const own = await a.meter(async () => { await writeSetting(a, "core_due_at", "x"); return await setting(a, "core_due_at"); });
     assert.deepEqual([own.value, own.stats.statements], ["x", 1]);
 

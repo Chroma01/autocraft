@@ -72,9 +72,10 @@ const CAR_SIZE = 25;
 /**
  * Round trips of a merge job whose one pass rebuilds the car of one PR, and those each further car adds here, where the stand-in CI
  * starts one car at a time; the real one starts them all at once (merge-train.test.ts). What the pass tells the items costs the same
- * for any number of PRs and cars.
+ * for any number of PRs and cars. A rule's approval starts a review, whose id the PR's row waits for.
  */
-const REBUILD_TRIPS = 17, REBUILD_CAR_TRIPS = 2, REBUILD_CAR_STATEMENTS = 2;
+const REBUILD_TRIPS: Readonly<Record<string, number>> = { maint: 17, [AUTO_RULE]: 18 };
+const REBUILD_CAR_TRIPS = 2, REBUILD_CAR_STATEMENTS = 2;
 
 /** Statements of a PR's step in the round's one write: its history line and its row, and for a rule's approval the review it starts. */
 const REBUILD_PR_STATEMENTS = { maint: 2, [AUTO_RULE]: 3 };
@@ -96,7 +97,7 @@ for (const [by, perUnit] of Object.entries(REBUILD_PR_STATEMENTS)) {
         },
       };
     }, { perUnit, tripsPerUnit: 0, chunk: CAR_SIZE, perChunk: REBUILD_CAR_STATEMENTS, tripsPerChunk: REBUILD_CAR_TRIPS });
-    assert.ok(one.roundTrips <= REBUILD_TRIPS, `${one.roundTrips} round trips, budget ${REBUILD_TRIPS}`);
+    assert.ok(one.roundTrips <= REBUILD_TRIPS[by]!, `${one.roundTrips} round trips, budget ${REBUILD_TRIPS[by]}`);
   });
 }
 
