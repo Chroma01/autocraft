@@ -14,7 +14,7 @@
 // `investigate` or `fix-up` with no AutoCraft login (carryOutTrusted); anything more from them is answered with those forms, at
 // most once an hour. Answers go through write.ts.
 import { actorOf, loadLowered, permKey, trustedUser, type AccessRow, type TrustedUser } from "../data/access/index.ts";
-import { loadItemRows } from "../data/item/index.ts";
+import { hasStoredEvents, loadItemRows } from "../data/item/index.ts";
 import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { addAudit, repoDisabled, setting, SETTINGS, withSettingsSnapshot } from "../data/control/index.ts";
@@ -619,11 +619,11 @@ async function drain(db: Db, deps: CommandDeps): Promise<number> {
                 continue;
               }
             }
-          } else if (!await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) {
+          } else if (!await inMirror(db, r) && (await hasSyncRequests(db, { repo: r.repo, number: r.number }) || await hasStoredEvents(db, { repo: r.repo, number: r.number }))) {
             // A command that pins no head does not wait for a read, unless its item is not in the mirror yet, or the item core has
             // not applied it yet (an issue opened a moment ago; the periodic process's drain stores the row, then the core's events
-            // follow): then it waits only while a read of the item is still queued, which the webhook drain makes and removes only
-            // once its events are applied, rather than reach request() before the item is known. Once that read is done or dropped
+            // follow): then it waits only while a read of the item is still queued, or the events of one are stored and not
+            // applied (the drain removes the read before that when the core is held up), rather than reach request() before the item is known. Once that read is done or dropped
             // and the item is still missing (moved, other owner), the command runs and request() refuses it.
             continue;
           }
