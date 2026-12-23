@@ -77,11 +77,14 @@ export function taskOfParams(params: string): number | null {
   try { const n = (JSON.parse(params) as { task?: unknown }).task; return typeof n === "number" ? n : null; } catch { return null; }
 }
 
+/** Merge jobs that run at once at most: a further one starts on due lanes while the others' passes run. */
+export const MERGE_JOBS_AT_ONCE = 3;
+
 /**
- * Steps whose jobs run beside each other though none names a repo: each claims its work row by row (a merge job its due merge
- * lanes, src/data/merge/lanes.ts), and the schedule keeps their number (src/runner/core-schedule.ts MERGE_JOBS_AT_ONCE).
+ * Steps whose jobs run beside each other though none names a repo, and how many at once: each job claims its work row by row (a
+ * merge job its due merge lanes, src/data/merge/lanes.ts).
  */
-export const SHARED_STEPS: ReadonlySet<string> = new Set(["merge"]);
+export const SHARED_STEPS: ReadonlyMap<string, number> = new Map([["merge", MERGE_JOBS_AT_ONCE]]);
 
 /**
  * What the claim of queued job `job` checks beside its row (claimJob): its step, repo, item, task and lane, the step's repo cap
@@ -89,7 +92,7 @@ export const SHARED_STEPS: ReadonlySet<string> = new Set(["merge"]);
  */
 export function claimRulesOf(job: { step: string; repo: string | null; params: string }, step: StepDef, steps: ReadonlyMap<string, StepDef>, cap: number, logPath: string): ClaimRules {
   const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
-  return { step: step.name, repo: job.repo, number: numberOfParams(job.params), task: taskOfParams(job.params), lane: laneOf(job.params), cap: cap === Infinity ? null : cap, mutexSteps, ...(SHARED_STEPS.has(step.name) && { shared: true }), logPath };
+  return { step: step.name, repo: job.repo, number: numberOfParams(job.params), task: taskOfParams(job.params), lane: laneOf(job.params), cap: cap === Infinity ? null : cap, mutexSteps, shared: SHARED_STEPS.get(step.name) ?? null, logPath };
 }
 
 export type StepContext = {

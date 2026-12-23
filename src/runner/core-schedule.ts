@@ -12,10 +12,10 @@ import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, loadSweepVersion, saveSw
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
 import { CI_READ_MS } from "../item/ci-poll.ts";
 import { ESTIMATES_EVERY_MS } from "../sched/estimates.ts";
-import { coreOn, effectsWork, itemWork, MERGE_JOBS_AT_ONCE, mergeWork, statusDue, taskWork } from "./core-steps.ts";
+import { coreOn, effectsWork, itemWork, mergeWork, statusDue, taskWork } from "./core-steps.ts";
 export { QUEUE_POLL_MS } from "./core-steps.ts";
 import { codeVersion } from "./core-health.ts";
-import { APPROVED_LANE } from "./steps.ts";
+import { APPROVED_LANE, MERGE_JOBS_AT_ONCE } from "./steps.ts";
 
 /** Who the core's jobs are requested by: not the autopilot, so they run while the pipeline switch is off. */
 export const CORE_USER = "core";

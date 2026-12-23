@@ -114,11 +114,10 @@ export async function untakenTest(db: Db, steps?: Map<string, StepDef>, nowMs: n
 type Work = { repo: string | null; number: number | null; approved: boolean; perItem: boolean; task: number | null };
 
 /**
- * Two jobs of one step do the same work, except merge jobs (steps.ts SHARED_STEPS): one of them is not about a single repo; or the same repo and: the same finding (security-fix),
+ * Two jobs of one step do the same work: one of them is not about a single repo; or the same repo and: the same finding (security-fix),
  * a per-item job and another job naming the same item, an item job and a job of the repo without a lane or item, or two jobs without a lane.
  */
 function sameWork(step: string, a: Work, b: Work): boolean {
-  if (SHARED_STEPS.has(step)) return false;
   if (a.repo === null || b.repo === null) return true;
   if (a.repo !== b.repo) return false;
   if (step === "security-fix") return a.number === b.number;
@@ -176,7 +175,9 @@ export async function jobBlockOf(db: Db, steps: Map<string, StepDef>, want: Want
   const same = [...held, ...(o.extra ?? []).filter((j) => j.step === want.step)];
   if (!o.precheck) {
     const w: Work = { repo: want.repo, number: want.number ?? null, approved: !!want.approved, perItem: !!want.perItem, task: want.task ?? null };
-    const clash = same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j), task: taskOf(j.params) }, w));
+    // Jobs of a shared step (steps.ts SHARED_STEPS) hold one back only once as many as may run at once are there.
+    const shared = SHARED_STEPS.get(want.step);
+    const clash = shared !== undefined ? same[shared - 1] : same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j), task: taskOf(j.params) }, w));
     if (clash) return { kind: "same", job: clash };
   }
   const cap = want.perItem ? Infinity : o.cap ?? await stepParallel(db);
