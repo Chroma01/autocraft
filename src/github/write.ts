@@ -348,9 +348,11 @@ export type PlannedWrite = { action: string; target: string; details: Details };
  * Several GitHub writes that cost one round trip before the first of them and one after the last: `begun` holds the committed `started`
  * rows no write took yet, by action, target and `writeKey`, `held` the results not recorded yet and `commits` the pushed commits to record as
  * AutoCraft's own. A write made in inGroup takes its row in place of beginning one, so its intent was committed before its call as for
- * any other write.
+ * any other write. `limited`: the pacing keys on which a write of the group hit GitHub's secondary limit: a paced write of such a key no
+ * longer takes its row, and begins on its own, which reads the pause.
  */
-export type WriteGroup = { begun: Map<string, number>; held: HeldWrites; commits: { repo: string; sha: string; action: string }[] };
+export type WriteGroup = { begun: Map<string, number>; limited: Set<string>; held: HeldWrites; commits: { repo: string; sha: string; action: string }[] };
+const limitKey = (details: Details, owner: string): string => `${String(details.identity ?? "")}\t${owner}`;
 const plannedKey = (action: string, target: string, details: Details): string => `${action}\t${target}\t${String(details.writeKey ?? "")}`;
 
 /**
@@ -600,7 +602,9 @@ async function begin(w: Writer, action: string, target: string, details: Details
     // Checked and taken in one turn of the event loop, as a row begun below: a stop waits for this write, or it is not made.
     if (g.stoppedWhy !== null) return await park(cleanup);
     send!.group!.begun.delete(plannedKey(action, target, details));
-    return planned;
+    const f = g.inFlight.get(planned);
+    if (!f || f.unpaced || f.owner === null || !send!.group!.limited.has(limitKey(details, f.owner))) return planned;
+    try { await abandonWrites(w.db, [planned]); } finally { untrack(planned); }
   }
   for (;;) {
     if (g.stoppedWhy !== null) return await park(cleanup);
@@ -667,7 +671,10 @@ async function finishMany(w: Writer, rows: readonly { id: number; details: Detai
     const owner = f && (!f.unpaced || limited) ? f.owner : null;
     const final = owner === null ? d : { ...d, paceOwner: owner };
     if (send) {
-      if (limited && owner !== null) send.budget?.spoil({ identity: String(r.details.identity ?? ""), owner });
+      if (limited && owner !== null) {
+        send.budget?.spoil({ identity: String(r.details.identity ?? ""), owner });
+        send.group?.limited.add(limitKey(r.details, owner));
+      }
       if (f && !limited) {
         send.held.push({ id: r.id, details: final });
         continue;
@@ -691,7 +698,7 @@ async function finishMany(w: Writer, rows: readonly { id: number; details: Detai
  * its key has no room for all of them now: it then begins on its own, at its turn, and waits or is left paced as ever.
  */
 export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?: AlongWrite): Promise<WriteGroup> {
-  const group: WriteGroup = { begun: new Map(), held: [], commits: [] };
+  const group: WriteGroup = { begun: new Map(), limited: new Set(), held: [], commits: [] };
   refuseEnded();
   for (const r of rows) refuseReadOnly(r.action, r.target);
   for (const action of new Set(rows.map((r) => r.action))) await refuseDisabled(w, action, rows.filter((r) => r.action === action));
@@ -767,7 +774,10 @@ async function finish(w: Writer, id: number, details: Details, error?: string, o
   const send = sending.getStore();
   if (send) {
     const limited = owner !== null && error !== undefined && SECONDARY_LIMIT.test(error);
-    if (limited) send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
+    if (limited) {
+      send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
+      send.group?.limited.add(limitKey(details, owner));
+    }
     // Recorded now: a write begun outside this send (not tracked), and a secondary-limit failure, whose row pauses the key
     // for every writer (paceWait) and so cannot wait for the settle.
     if (f && !limited) {

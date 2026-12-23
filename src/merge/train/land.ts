@@ -579,8 +579,8 @@ type LiveReading = { out: string } | { unread: string } | { open: OutsideRef[] }
 /**
  * Each member's live review read (src/merge/changes-requested.ts readReviews), with the reviewer's own later instructions on
  * the item from the queue, then its live read of other reviewers' open findings (src/task/outside.ts fetchOutside). Once every member is
- * read, all of it is stored in one write, which takes the members' leases (`leases`), and each item is told of an outside reading that is not the one it knows (ItemEvent
- * `outside-read`), so the findings it lands with are named. A member leaves when a writer's review holds it or its review
+ * read, all of it is stored in one write, which takes the members' leases (`leases`), and each item is told of an outside reading with open
+ * findings, or that is not the one stored before (ItemEvent `outside-read`), so the findings it lands with are named. A member leaves when a writer's review holds it or its review
  * reads failed REVIEW_READ_FAILURES times in a row; one whose read failed fewer times, or found the PR at another head, waits. A member
  * whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them. When GitHub's rate limit holds back a read, what was read
  * until then is stored and told, and its error is thrown.
@@ -619,7 +619,7 @@ async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (logi
     out.set(m.number, { open: r.open });
   }
   const stored = await saveLandingReads(db, reads, leases.take);
-  const news = reads.outside.filter((o) => stored.news.has(o.item.number)).map((o) => ({ item: o.item, at: o.at, kind: "outside-read" as const, head: o.head, readAt: o.at }));
+  const news = reads.outside.filter((o) => o.open.length > 0 || stored.news.has(o.item.number)).map((o) => ({ item: o.item, at: o.at, kind: "outside-read" as const, head: o.head, readAt: o.at }));
   if (news.length) await (ctx.deps.tell ?? ((events) => emitTogether(db, events)))(news).catch((e: unknown) => ctx.log(`  ${repo}: the outside readings were not told to the items: ${e instanceof Error ? e.message : String(e)}`));
   if (limit) throw limit.error;
   for (const [number, n] of stored.gates) out.set(number, n >= REVIEW_READ_FAILURES ? { out: `its reviews could not be read from GitHub ${n} times in a row` } : { unread: "its reviews could not be read" });

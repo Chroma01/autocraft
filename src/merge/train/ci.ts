@@ -500,10 +500,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
   /**
    * Approves the fork runs GitHub holds on the cars' PRs (their members were reviewed at their car heads), unless GitHub refused the
-   * identity. Returns what approveBatchRuns did for each car it was called for. The rows are read, marked and stored for all cars together.
+   * identity. Returns what approveBatchRuns did for each car it was called for, or its error, which holds back that car only. The rows are
+   * read, marked and stored for all cars together.
    */
-  async function approveRuns(cars: readonly Car[]): Promise<Map<number, string>> {
-    const out = new Map<number, string>();
+  async function approveRuns(cars: readonly Car[]): Promise<Map<number, string | Error>> {
+    const out = new Map<number, string | Error>();
     const withPr = cars.flatMap((car) => (car.pr ? [{ car, ref: { repo: car.repo, number: car.pr.number }, key: `${car.repo}#${car.pr.number}@${car.tip}` as const }] : []));
     if (!withPr.length) return out;
     const before = await loadRunApprovals(db, withPr.map((c) => c.ref));
@@ -514,10 +515,14 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const results: RunResult[] = [];
     try {
       for (const { car, ref, key } of due) {
-        const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { ...ref, head: car.tip },
-          car.members.map((m) => ({ number: m.number, head: m.head })), { stored: stored.get(key), save: (r) => results.push(r) });
-        log(`  ${car.branch}: fork runs: ${did}`);
-        out.set(car.id, did);
+        try {
+          const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { ...ref, head: car.tip },
+            car.members.map((m) => ({ number: m.number, head: m.head })), { stored: stored.get(key), save: (r) => results.push(r) });
+          log(`  ${car.branch}: fork runs: ${did}`);
+          out.set(car.id, did);
+        } catch (e) {
+          out.set(car.id, e instanceof Error ? e : new Error(String(e)));
+        }
       }
     } finally {
       await saveRunResults(db, results);
@@ -572,9 +577,14 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         }
       }
     }
-    const judged = noCi ? all.filter((r) => r.judged.state !== "none") : all;
-    const waiting = judged.filter((r) => r.judged.state === "approval").map((r) => r.car);
-    const approved = waiting.length ? await approveRuns(waiting) : new Map<number, string>();
+    const reported = noCi ? all.filter((r) => r.judged.state !== "none") : all;
+    const waiting = reported.filter((r) => r.judged.state === "approval").map((r) => r.car);
+    const approved = waiting.length ? await approveRuns(waiting) : new Map<number, string | Error>();
+    const judged = reported.filter(({ car }) => {
+      const did = approved.get(car.id);
+      if (did instanceof Error) out.set(car.id, did);
+      return !(did instanceof Error);
+    });
     const records = judged.map(({ car, facts, judged: j }): CarRecord & { runs: CarRun[] } => {
       const runs = facts.runs.map((r): CarRun => ({
         runId: r.id, workflow: r.name, createdAt: r.createdAt, startedAt: r.startedAt, completedAt: r.completedAt,
@@ -676,13 +686,13 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return `${on}Lands ${car.members.length} approved pull request${car.members.length === 1 ? "" : "s"} together. Each one is merged with its own commits.\n\n${links}\n`;
   }
 
+  const reads = o.reads;
   /**
    * CarCi.startAll. In order: git and GitHub are read for every car; one wave reads what lets the cars start, straight from the tables
    * (each member in the merge queue at its car head, the repo's Merge train and AutoCraft Enabled switches, the item core's); one write
    * stores the start of every GitHub write to come and checks the lane; the writes are made, the cancels first, then each car's bottom
    * first; one write stores what came of them. A car whose start fails does not hold the others back.
    */
-  const reads = o.reads;
   async function startAll(cars: readonly Car[], o: StartAllOptions = {}): Promise<Map<number, CarStart>> {
     const out = new Map<number, CarStart>();
     const repo = (cars[0] ?? o.cancel?.[0])?.repo;

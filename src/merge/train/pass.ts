@@ -162,14 +162,14 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       }
     }
     // The rebuild's write accepts the head and ends the series. One that could not run keeps the series, so the next pass tries again
-    // at once.
-    let accepted = false;
+    // at once. One that stopped after that write leaves what it recorded, and what another job's pass may have stored since.
     try {
       train = await handleOutside(ctx, train, mainHead, rebuild, pushed);
-      accepted = train.main?.sha === mainHead;
-    } finally {
-      if (!accepted) await store?.();
+    } catch (e) {
+      if (ctx.acceptedHead !== mainHead) await store?.().catch((x: unknown) => log(`merge ${repo}: the outside push waited on was not stored: ${errorOf(x)}`));
+      throw e;
     }
+    if (train.main?.sha !== mainHead) await store?.();
   } else {
     // The default branch is back at the head the train accepted (or at one of its own landings): the series waited on ends.
     if (seen) await saveOutsideSeen(db, repo, null, now.toISOString());

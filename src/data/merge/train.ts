@@ -450,14 +450,6 @@ export async function loadOutsideState(db: Db, repo: string): Promise<OutsideSta
   }
 }
 
-/** Stores the repo's outside rebuilds. 1 statement. */
-export async function saveOutsideState(db: Db, repo: string, state: OutsideState, at: string): Promise<void> {
-  const q = queryDb(db);
-  const value = JSON.stringify(state);
-  await q.batch([q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_state: value })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_state", "updated_at"])))], { locks: [mergeDomain(repo)] });
-}
-
 /**
  * The landing whose merge commit was last built in a repo (src/merge/train/land.ts), or the last fast-forward with a member merged by
  * hand: its expected head, its tip, its date, and the members it left out as merged by hand (absent: none).

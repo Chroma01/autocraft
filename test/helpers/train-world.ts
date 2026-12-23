@@ -58,15 +58,15 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
 
 /**
  * `green`: the cars' CI is green, else it runs. `during`: run while the pass works, once a rebuild builds its cars and once a landing
- * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec.
+ * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
  */
-export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean };
+export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails" | "createFails"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
@@ -85,6 +85,7 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "
       if (args[1] === "list") return ok(prs.has(branch) ? urlOf(prs.get(branch)!) : "");
       calls.writes.push(`pr ${args[1]}`);
       if (args[1] !== "create") return ok(urlOf(Number(args[2])));
+      if (o.createFails) return { code: 1, stdout: "", stderr: o.createFails };
       prs.set(branch, 9000 + prs.size);
       return ok(urlOf(prs.get(branch)!));
     }

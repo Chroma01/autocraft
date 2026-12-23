@@ -477,6 +477,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     if (!layers.length) {
       await replaceCars(ctx.db, repo, superseded, [], at, "", o.accepted);
       committed = true;
+      if (o.accepted) ctx.acceptedHead = o.accepted.mark.sha;
       await ctx.kept?.();
       return { ...train, cars: [...kept, ...others] };
     }
@@ -530,6 +531,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     for (const [id, same] of reusePrs(slots, cars.filter((c) => c.parentId !== silentCar))) taken.set(id, same);
     const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`, o.accepted);
     committed = true;
+    if (o.accepted) ctx.acceptedHead = o.accepted.mark.sha;
     // Bottom first: the cars that start now, then those that wait.
     for (const [i, c] of [...opened.filter((x) => !waits(x)), ...opened.filter(waits)].entries()) {
       for (const m of c.members) {

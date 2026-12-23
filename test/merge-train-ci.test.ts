@@ -392,6 +392,25 @@ test("a fork run GitHub keeps at action_required after it stopped accepting appr
   assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, null, "the note is gone once nothing waits for approval");
 });
 
+test("a car whose held fork runs cannot be approved now has its own error, and the green car beside it keeps its reading", async () => {
+  const w = await world();
+  const db = w.db;
+  await coreOn(db);
+  const green = sha("a"), waits = sha("b"), member = sha("5");
+  const row = await ensureItemRow(db, { repo: "app", number: 5 }, "pr", NOW);
+  const by = { login: "op", at: NOW, via: "github" as const };
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+  const exec = fakeGh({ [green]: { runs: [run(1, "completed", "success")], checks: [check("test", "completed", "success")] }, [waits]: { runs: [{ ...run(2, "completed", "action_required"), head_repository: { full_name: "pipeline-bot/app" }, repository: { full_name: "o/app" } }] } });
+  const querier = { query: async () => { throw new Transient("rate limit reserve: 10 points left, reserve 1000"); }, spent: 0, remaining: 0 } as unknown as Querier;
+  const cars = await openBurst(db, [green, waits].map((tip, i) => ({ repo: "app", base: i ? green : sha("0"), tip, below: null, root: sha("0"), members: [{ number: 4 + i, head: i ? member : sha("4"), resolved: false }], state: "open" as const })), NOW, "t");
+  await updateCars(db, "app", cars.map((c, i) => ({ id: c.id, at: NOW, set: { pr: { number: 8 + i, url: `https://github.com/o/app/pull/${8 + i}` }, prAt: NOW } })));
+  const ci = githubCarCi(db, { exec, querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null });
+  const read = await ci.readAll!([...(await loadCars(db, cars.map((c) => c.id))).values()]);
+  const [a, b] = cars.map((c) => read.get(c.id)!);
+  assert.equal(a instanceof Error ? a.message : a!.state, "green");
+  assert.ok(b instanceof Error, "the other car waits for the next pass");
+});
+
 test("a fork run GitHub answered 'not waiting' for is not approved again at the same tip after the approved list expires", async () => {
   const tip = sha("a"), member = sha("5");
   const w = await world();

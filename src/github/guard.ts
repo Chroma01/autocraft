@@ -186,7 +186,7 @@ type MemberRefused = Refused & { number?: number };
 
 /**
  * What the tables say of merging `members` of one repo, read in one wave and never from a settings snapshot: who each is merged as up
- * to the first, in the order given, that does not pass, those that pass, and that refusal. AutoCraft off for the repo refuses it whatever
+ * to the first, in the order given, that does not pass, those that pass, and that refusal. The item core or AutoCraft off for the repo refuses it whatever
  * its members, so no car is rebuilt without one of them for it.
  */
 async function storedMerges(db: Db, repo: string, members: readonly { number: number; head: string }[]): Promise<{ as: Identity[]; passed: { number: number; head: string }[]; refusal: MemberRefused | null }> {
@@ -197,9 +197,9 @@ async function storedMerges(db: Db, repo: string, members: readonly { number: nu
   ]));
   const as: Identity[] = [];
   if (gate?.disabled) return { as, passed: [], refusal: { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" } };
+  if (!coreOn) return { as, passed: [], refusal: { refused: `${repo}: the item core is off` } };
   const stored = (m: { number: number; head: string }): Refused | null => {
     const name = `${repo}#${m.number}`;
-    if (!coreOn) return { refused: `${name}: the item core is off` };
     if (off) return { refused: `${name}: ${trainOffText(repo, off)}`, code: "train-off" };
     const row = rows.get(itemId({ repo, number: m.number }));
     if (!row?.mergeQueued || row.mergeQueued.head !== m.head) return { refused: `${name}: not in the merge queue at ${short(m.head)}` };

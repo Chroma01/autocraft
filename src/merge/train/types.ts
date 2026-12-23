@@ -349,7 +349,6 @@ export type RerunStart = "started" | "again" | "used";
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
 
-/** The CI side of a car. ci.ts is the GitHub one; the simulator gives its own. */
 /**
  * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
  * held back the reads before it, or a merge pause (`pause`) holds a member out of the queue.
@@ -367,6 +366,7 @@ export type StartAllOptions = {
   lane?: LaneHolder;
 };
 
+/** The CI side of a car. ci.ts is the GitHub one; the simulator gives its own. */
 export interface CarCi {
   /** Pushes the car's branch and opens its integration PR: its CI starts (or, in a repo with no CI, AutoCraft's tip build). */
   start(car: Car): Promise<CarStart>;
@@ -539,4 +539,6 @@ export type PassCtx = {
   marks?: TrainMarks;
   /** What the pass read before its first step (reads.ts). Absent: each step reads its own. */
   reads?: PassReads;
+  /** The default branch head a rebuild of this pass recorded as accepted, set once its write committed. */
+  acceptedHead?: string;
 };

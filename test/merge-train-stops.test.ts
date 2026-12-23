@@ -65,3 +65,13 @@ test("a push that fails among the starts of a rebuild's cars leaves its car to t
   assert.deepEqual(rows.filter((r) => r.state === "started"), []);
   await w.db.close();
 });
+
+test("once GitHub's secondary limit refuses the first integration PR of a rebuild, its other PRs are not asked for", async () => {
+  const w = await carWorld(31);
+  await leaveQueue(w.db, 31);
+  const { calls } = await asJob(w.db, () => onePass(w.db, { green: false, createFails: "HTTP 403: You have exceeded a secondary rate limit" }));
+  assert.ok((await loadTrain(w.db, "app")).cars.filter((c) => c.pr === null).length > 1, "more than one car needs a PR of its own");
+  assert.equal(calls.writes.filter((x) => x === "pr create").length, 1);
+  assert.deepEqual(await w.rows("SELECT action FROM audit WHERE details LIKE '%\"state\":\"started\"%'"), []);
+  await w.db.close();
+});

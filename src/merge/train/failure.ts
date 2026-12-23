@@ -311,8 +311,6 @@ function triageNamed(said: CarTriage, car: Car): CarMember[] | null {
   return named;
 }
 
-/** How long after a car triage ended its culprits verdict is looked for (carryOutTriages). */
-
 /** A car triage that ended with culprits that count, with the car it triaged and the PRs it names there. */
 type TriageCulprits = { task: Task; car: Car; named: CarMember[] };
 
