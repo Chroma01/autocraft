@@ -567,6 +567,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * failure. `detail` names the base and cargo's refusal. A new head or a new default-branch head tries again (next.ts causeHolds).
  */
 /**
+ * `build-scope`: the claim's scope rule refuses a build the task waits for (src/task/build-check.ts awaitBuildTask), since automatic
+ * work is off for the repo and the item holds no started work. Automatic work back on, a person starting the item, a yes, a
+ * person's command that resets the tries, or a new head tries again (next.ts causeHolds).
+ */
+/**
  * `patch-unbuildable`: the pod refused the change, or cannot apply it to the pod's base, so the gate's build, lint or licence task
  * ran no step (src/task/build-check.ts patchUnbuildable). The same patch on the same base fails the same way on every try, so a
  * person is asked once. `detail` names the task, the base and the pod's reason. A new head tries again, and so does a new
@@ -575,7 +580,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * onto the car base (`base`); a fix's patch base is the PR's head and a CI fix that merged a commit its CI named builds on that
  * commit, so only a new head ends theirs.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock" | "patch-unbuildable";
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock" | "build-scope" | "patch-unbuildable";
 /** The phrase of a repin-failed reason whose upstream's lockfile rebuild failed the same way for more than one target commit. */
 export const REPIN_MANY_TARGETS = "fails the same way for more than one target commit";
 
@@ -1441,6 +1446,8 @@ type FactsBase = {
   /** Each person whose own task is live or requested on the item: their runner (their `do` and `ask` run there, design 7.2). */
   ownRunners: Record<string, RunnerFacts>;
   pods: PodFacts;
+  /** The repo's automatic work is on (tracked_repos.pipeline): the claim's scope rule takes every build of the repo. */
+  repoOn?: true;
   /** Pauses that cover this item's steps, by task kind and `merge`. */
   paused: Partial<Record<TaskKind | "merge", Pause>>;
   /**

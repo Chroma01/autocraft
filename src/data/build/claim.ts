@@ -16,6 +16,19 @@ import { WARM_STEP } from "./types.ts";
 /** The most queued tasks a claim looks at, in `priority desc, id` order. */
 export const CLAIM_CANDIDATES = 500;
 
+/** The reads behind refs and started work of the scope rule: people's work in the tasks' repos, and the tasks' merge batches and car repins. 3 statements at most. */
+const scopeReads = (db: Db, tasks: readonly TaskRecord[]) => [
+  tasks.length ? loadStartedRefs(db, { repos: [...new Set(tasks.map((t) => t.repo))], asked: true }) : Promise.resolve(new Set<string>()),
+  tasks.length ? loadBatchesByTask(db, tasks.map((t) => t.id)) : Promise.resolve(new Map() as Awaited<ReturnType<typeof loadBatchesByTask>>),
+  loadRepinMoversByTask(db, tasks.filter((t) => t.step === "merge-repin").map((t) => t.id)),
+] as const;
+
+/** What the claim's scope rule (src/build/choose.ts scopeRefusal) reads for `tasks`, as loadClaimInputs reads it for its candidates. 4 statements at most, in one wave. */
+export async function loadScopeInputs(db: Db, tasks: readonly TaskRecord[]): Promise<Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">> {
+  const [tracked, startedRefs, batches, repinMovers] = await db.together(async () => await Promise.all([loadTrackedRepos(db), ...scopeReads(db, tasks)]));
+  return { tracked, startedRefs, batches, repinMovers };
+}
+
 /**
  * Everything one claim pass reads, in two waves whatever the queue length: wave 1 the environment and its running count, the queued
  * candidates (without patches: `hasPatch` tells, `loadTasks` with `patch` reads the picked ones), the other enabled environments, the
@@ -42,9 +55,7 @@ export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm
   const [sizings, warmFacts, started, batches, repinMovers] = await db.together(async () => await Promise.all([
     repos.length ? loadSizings(db, repos) : Promise.resolve(new Map()),
     warm?.image && warmRepos.length ? loadWarmFacts(db, warmRepos, { version: warm.version, rev: warm.rev, image: warm.image }) : Promise.resolve(new Map()),
-    repos.length ? loadStartedRefs(db, { repos, asked: true }) : Promise.resolve(new Set<string>()),
-    candidates.length ? loadBatchesByTask(db, candidates.map((t) => t.id)) : Promise.resolve(new Map()),
-    candidates.length ? loadRepinMoversByTask(db, candidates.filter((t) => t.step === "merge-repin").map((t) => t.id)) : Promise.resolve(new Map<number, number[]>()),
+    ...scopeReads(db, candidates),
   ]));
   return {
     env, running: Number(running?.n ?? 0), candidates, otherEnvs: (others as EnvDbRow[]).map((r) => toEnv(r, [], nowMs)),

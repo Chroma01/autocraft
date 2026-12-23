@@ -36,6 +36,7 @@ const { JobScope } = await import("../src/runner/job-scope.ts");
 const { SAVED_STATE_VERSION } = await import("../src/runner/saved-state.ts");
 const { JOBS_READY_CHANNEL, WAKE_CHANNEL, wakeJobs, wakeKeysOf, wakePayloads } = await import("../src/data/jobs/index.ts");
 const { withLocalNotify } = await import("./helpers/local-notify.ts");
+const { trackRepo } = await import("./helpers/repos.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
 type SessionDeps = import("../src/task/session.ts").SessionDeps;
 type KindModule = import("../src/task/contract.ts").KindModule;
@@ -55,6 +56,7 @@ async function setup(park: boolean) {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   allocation.pollMs = 10;
+  await trackRepo(db, item.repo);
   await saveSettings(db, [{ key: "core_v2", value: "1" }, ...(park ? [{ key: "runner_park", value: "1" }, { key: "workspace_tool_host", value: "pool" }] : [])], "test");
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
   await grantWrite(db, "bob");

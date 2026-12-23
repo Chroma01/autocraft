@@ -231,6 +231,48 @@ test("loadFacts populates ci.tests from parsed head logs and keeps check:<name> 
   }
 });
 
+/**
+ * An approved merge PR whose stored checks at its head say `checksDraft` and whose item row says `itemDraft`, then an item read
+ * that began after the checks were fetched with `readDraft`: its facts and next().
+ */
+async function draftAfterRead(checksDraft: number, itemDraft: number, readDraft: number) {
+  const { installFactsDeps, loadFacts } = await import("../src/item/facts.ts");
+  const { loadItems, saveItems } = await import("../src/data/mirror/index.ts");
+  const { T0, world } = await import("./world-db.ts");
+  const w = await (await world()).repo();
+  const head = "2194".padEnd(40, "a");
+  try {
+    installFactsDeps({ sensitive: async () => [] });
+    await w.pr(1, { head });
+    await w.db.prepare("UPDATE items SET base_ref = 'main', is_draft = ? WHERE repo = 'app' AND number = 1").run(itemDraft);
+    await w.db.prepare("UPDATE pr_checks SET is_draft = ? WHERE repo = 'app' AND number = 1").run(checksDraft);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
+      VALUES ('app', 1, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?)`).run(T0, head, T0);
+    // The checks were fetched at T1 (world-db); the item read begins a day later.
+    const stored = (await loadItems(w.db, [{ repo: "app", number: 1 }], "full")).get("app#1")!;
+    await saveItems(w.db, [{ repo: "app", kind: "pr", detail: "full", row: { ...stored, is_draft: readDraft }, comments: [] }], { readAt: "2026-01-03T00:00:00Z" });
+    const f = await loadFacts(w.db, { repo: "app", number: 1 }, "2026-01-03T00:01:00Z");
+    assert.ok(f && f.kind === "pr");
+    const ready = { first: "op", ready: true };
+    return { draft: f.github.draft, next: next({ ...f, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, pods: { workspace: true, build: true } }) };
+  } finally {
+    installFactsDeps({});
+    w.close();
+  }
+}
+
+test("a PR marked ready after its checks were read as a draft goes on (#2194)", async () => {
+  const { draft, next: n } = await draftAfterRead(1, 1, 0);
+  assert.equal(draft, false);
+  assert.ok(!(n.type === "wait" && n.why === "Draft: waits until marked ready"), JSON.stringify(n));
+});
+
+test("a PR turned into a draft after its checks were read as ready waits for its author (#2194)", async () => {
+  const { draft, next: n } = await draftAfterRead(0, 0, 1);
+  assert.equal(draft, true);
+  assert.ok(n.type === "wait" && n.wait.kind === "author" && n.wait.detail.what === "ready", JSON.stringify(n));
+});
+
 test("a push do that answered the review's recommendation owes a fix-check, and counts as made once it is checked", () => {
   const goalReview = row({ goal: "review", fullReview: false, approved: null, acceptedHead: "b" });
   const full = task(1, { result: { summary: "", recommendation: { text: "Fix 1 and 3, then merge.", commands: [{ word: "fix", parts: [1, 3] }, { word: "merge", fullReview: false }] } } });

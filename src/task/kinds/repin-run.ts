@@ -13,7 +13,7 @@ import { jobInput, locksOf, pinnedTree, pinsAt, readLockTask, REPIN_STEP, target
 import { READERS } from "../../deps/reader.ts";
 import { pinCommit } from "../../deps/on-default.ts";
 import { repoToolchain } from "../../build/toolchain-choice.ts";
-import { awaitBuildTask, gateTaskOnce } from "../build-check.ts";
+import { awaitBuildTask, GateCannot, gateTaskOnce } from "../build-check.ts";
 import { commitDiff } from "../workspace.ts";
 import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { t } from "../../i18n/index.ts";
@@ -67,7 +67,7 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const job = await jobInput({ git, root, toolchain: (await repoToolchain(db, repo)).toolchain }, head, { targets });
     if ("why" in job) return failed(t("Nothing was repinned: {why}.", { why: job.why }));
     const locks = locksOf({ targets });
-    const id = await gateTaskOnce(db, { step: REPIN_STEP, repo, headSha: root, baseSha: root, requires: { os: "linux", toolchains: [job.toolchain] }, plan: job.steps, patch: job.patch },
+    const id = await gateTaskOnce(db, { step: REPIN_STEP, repo, number: task.item.number, headSha: root, baseSha: root, requires: { os: "linux", toolchains: [job.toolchain] }, plan: job.steps, patch: job.patch },
       async (n) => (await readLockTask(db, n, locks, log)).state === "passed");
     await awaitBuildTask(db, id);
     const lock = await readLockTask(db, id, locks, log);
@@ -89,6 +89,10 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const why = t("Nothing was pushed: the gate refused the repin at {step}: {problems}", { step: g.step, problems: g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ") });
     return { end: "outcome", outcome: "failed", why, result: { summary: why, reply: why }, ...(g.cannot && { cannot: g.cannot }) };
   } catch (e) {
+    if (e instanceof GateCannot) {
+      const why = t("Nothing was repinned: {why}.", { why: e.cannot.detail });
+      return { end: "outcome", outcome: "failed", why, result: { summary: why, reply: why }, cannot: e.cannot };
+    }
     return harnessError(e, task);
   }
 }

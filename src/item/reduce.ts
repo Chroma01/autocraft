@@ -210,6 +210,8 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // once the branch moves past that base (the ejection's `onMain`), and failures can be the default branch's. Questions carry no
   // re-check key, so each default-branch head re-runs the repo's.
   if (event.kind === "main-ci" || event.kind === "main-moved") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
+  // A repo's automatic work back on ends its build-scope questions.
+  if (event.kind === "switch-changed" && event.repo !== null) items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
   if (redMainPr) items.push(redMainPr);
   // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
   // layer, so every infra wait is re-checked (queuedHold tries again at once), a failed-twice question whose tries were
@@ -1271,6 +1273,7 @@ function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
   if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
   if (c.rule === "stale-lock") return t("AutoCraft cannot fetch this repository's crates: {detail}. A person updates or adds Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
+  if (c.rule === "build-scope") return t("AutoCraft stopped this work: {detail}. Start the item or turn automatic work on for the repository, and AutoCraft goes on; it also goes on at a new head.", { detail: c.detail });
   if (c.rule === "patch-unbuildable") return t("AutoCraft cannot build this change: {detail}. A person changes the change or its base, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
   // A rule with no template asks its detail as the whole question.
   if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
