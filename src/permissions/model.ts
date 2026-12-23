@@ -49,8 +49,11 @@ export type InstancePermission = keyof typeof INSTANCE_PERMISSIONS;
 export const holdsInstance = (who: { operator: boolean; writes: boolean }, p: InstancePermission): boolean =>
   who.operator || (INSTANCE_PERMISSIONS[p] === "writer" && who.writes);
 
-/** What is known of a person's level on a repo: the source's last answer (null: never read) and the level an operator lowered them to. */
-export type RepoLevel = { source: { level: Level; checkedAt: string } | null; lowered: LoweredLevel | null };
+/**
+ * What is known of a person's level on a repo: the source's last answer (null: never read) and the level an operator lowered them to.
+ * `cap`: the most the access list leaves them on every repo, from the readers that look there (src/data/access loadPermissions).
+ */
+export type RepoLevel = { source: { level: Level; checkedAt: string } | null; lowered: LoweredLevel | null; cap?: LoweredLevel };
 
 /** The lower of the two. */
 export const capped = (level: Level, lowered: LoweredLevel | null | undefined): Level => (lowered && !atLeast(lowered, level) ? lowered : level);
@@ -58,12 +61,15 @@ export const capped = (level: Level, lowered: LoweredLevel | null | undefined): 
 /** Whether the lowering alone refuses the permission, whatever the source says. */
 export const loweredBelow = (lowered: LoweredLevel | null | undefined, p: RepoPermission): boolean => !!lowered && !atLeast(lowered, REPO_PERMISSIONS[p]);
 
+/** Whether an operator's decision alone refuses the permission, whatever the source says: the lowering on the repo or the access list's cap. */
+export const refusedByOperator = (l: Pick<RepoLevel, "lowered" | "cap"> | null | undefined, p: RepoPermission): boolean => loweredBelow(l?.lowered, p) || loweredBelow(l?.cap, p);
+
 /** "unknown" is neither: the source has not answered, or too long ago. */
 export type Answer = "yes" | "no" | "unknown";
 
-/** Whether the person holds the permission. The source's answer counts while it is younger than `yesMs` (a yes) or `noMs` (a no); a lowering always does. */
+/** Whether the person holds the permission. The source's answer counts while it is younger than `yesMs` (a yes) or `noMs` (a no); an operator's lowering or cap always does. */
 export function answerOf(l: RepoLevel | null | undefined, p: RepoPermission, o: { yesMs: number; noMs: number; now: number }): Answer {
-  if (loweredBelow(l?.lowered, p)) return "no";
+  if (refusedByOperator(l, p)) return "no";
   if (!l?.source) return "unknown";
   const yes = atLeast(l.source.level, REPO_PERMISSIONS[p]);
   if (!(o.now - Date.parse(l.source.checkedAt) < (yes ? o.yesMs : o.noMs))) return "unknown";

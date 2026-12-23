@@ -10,7 +10,7 @@ import type { Level, RepoLevel } from "./model.ts";
 export type LevelAnswer = { kind: "level"; level: Level } | { kind: "unknown"; why: string; limited?: true } | { kind: "unread"; why: string; limited?: true; notFound?: true };
 
 export interface LevelSource {
-  /** What is known of many pairs, by `permKey` (src/data/access), in one read that never asks the backend; with what an operator lowered. */
+  /** What is known of many pairs, by `permKey` (src/data/access), in one read that never asks the backend; with what an operator lowered and the access list's cap. */
   cached(db: Db, pairs: readonly { login: string; repo: string }[]): Promise<Map<string, RepoLevel>>;
   /** One pair's level as the backend has it now, without what an operator lowered; the answer refreshes the cache. */
   live(db: Db, login: string, repo: string): Promise<LevelAnswer>;
