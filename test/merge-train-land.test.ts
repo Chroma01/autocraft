@@ -578,6 +578,25 @@ test("a maintainer's merge command ends the wait for an approver whose access ca
   await c.w.db.close();
 });
 
+test("a maintainer's merge command on a PR whose approver an operator removed approves in their own name, before anyone is asked", async () => {
+  const c = await approvedCars(() => ({ kind: "ok", permission: "write" }));
+  const { db } = c.w;
+  const item = { repo: REPO, number: 1 };
+  assert.equal(await addLoginByWrite(db, { login: "Mira", githubId: 1, repos: [REPO] }), "added");
+  await savePermissions(db, [{ login: "mira", repo: REPO, permission: "write", checkedAt: new Date().toISOString() }]);
+  await removeLogin(db, "boss", "mira");
+  await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, base_ref, author, title) VALUES ('app', 1, 'pr', 'OPEN', ?, 'main', 'lee', 'One')").run(c.heads.get(1)!);
+  const approver = async () => { const f = await loadFacts(db, item, T0, { readLater: () => {} }); assert.ok(f?.kind === "pr"); return { by: f.row.approved?.login, can: f.merge.approverCanWrite }; };
+  assert.deepEqual(await approver(), { by: "mira", can: false });
+  const r = await request(db, { actor: { login: "dana", githubId: 2 }, on: item, items: [], text: "merge", via: "github" }, {
+    store: { tracked: async () => new Set([REPO]), disabled: async () => new Set(), refusal: async () => null, trainOff: async () => null }, readers: false, now: () => T0,
+  });
+  assert.equal(r.kind, "applied", JSON.stringify(r));
+  assert.deepEqual(await approver(), { by: "dana", can: true });
+  await db.settled();
+  await db.close();
+});
+
 test("an approver whose access cannot be read holds back only their car: the green car below it lands", async () => {
   const c = await approvedCars((login) => (login === "dana" ? FAILED : { kind: "ok", permission: "write" }));
   await c.pass(0, new Set(c.cars.map((x) => x.id)));

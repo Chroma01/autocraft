@@ -60,8 +60,8 @@ export type ApplyContext = {
   reviewed?: Reviewed;
   /** The update the row's goal work waits on (ItemRow.updateFirst) will not reach the head (PrFacts.afterUpdate dropped). */
   updateDropped?: boolean;
-  /** The PR's merge waits because its approver's write access cannot be read (approverUnreadOn): a merge command approves it in its sender's name. */
-  approverUnread?: boolean;
+  /** The PR's approver has no write access, or it cannot be read (approverOutOn): a merge command approves it in its sender's name. */
+  approverOut?: boolean;
   /** The task whose end asked the open question (Facts.asker): what an `answer` runs again. */
   asker?: Task | null;
   /**
@@ -236,8 +236,8 @@ export type Linked = { item: ItemKey; head: string | null; after?: true };
 /** The links an `ignore` may name, from the item's facts (LinkFacts.waitsOn). */
 export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head, ...(l.source === "after" ? { after: true as const } : {}) }));
 
-/** Whether the PR's merge waits for its approver's write access to be read (MergeFacts.approverUnread). */
-export const approverUnreadOn = (f: Facts | null): boolean => f?.kind === "pr" && !!f.merge.approverUnread;
+/** Whether the PR's approval does not carry its merge: the approver has no write access (MergeFacts.approverCanWrite), or it cannot be read (approverUnread). */
+export const approverOutOn = (f: Facts | null): boolean => f?.kind === "pr" && (!!f.merge.approverUnread || f.merge.approverCanWrite === false);
 
 /** The dependencies that hold the item's work and have not landed (ApplyContext.holds), from its facts. */
 export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
@@ -401,8 +401,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // whose findings are planned for fixing (ItemRow.afterReview). After a full review that left nothing open, there is nothing to fix.
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again. So does a
-  // person's merge command while that access cannot be read: it may never be, as when the account was renamed or deleted.
-  const reapproves = (o.approverUnread === true && by.login !== AUTO_RULE)
+  // person's merge command before that question is asked, or while the access cannot be read: it may never be, as when the account was
+  // renamed or deleted.
+  const reapproves = (o.approverOut === true && by.login !== AUTO_RULE)
     || (o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access");
   // A person's start or merge approval on a PR records the head their surface showed them (By.head), or, from a surface that names
   // none, the head the start accepts (the facts' head); a carry needs it at the carried head. The facts' head goes only on the
