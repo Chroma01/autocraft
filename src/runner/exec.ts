@@ -11,12 +11,12 @@ import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.
 import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
 import { jobRow, scrub, type JobRow } from "./jobs.ts";
 import { exitCodeOf } from "./lifecycle.ts";
-import { markSavedVersion, recordResult } from "../data/jobs/index.ts";
+import { markSavedVersion, mergeDbSites, recordResult, topSitesText } from "../data/jobs/index.ts";
 import { loadSteps, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
-import { startPathFlush } from "../db/path-meter.ts";
+import { JOB_TRIPS_LIMIT, startPathFlush } from "../db/path-meter.ts";
 import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
 import { JOB_LEASE_ENV, JobScope, parseLeaseEnv } from "./job-scope.ts";
@@ -104,6 +104,10 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       const step = db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings, deadlineMin: o.deadlineMin }));
       void step.then(settle, settle);
       const { value: { code, result, park, newer }, stats } = await step;
+      const trips = Number(row.db_round_trips ?? 0) + loaded.roundTrips + stats.roundTrips;
+      if (trips > JOB_TRIPS_LIMIT) {
+        console.log(`${new Date().toISOString()} this job cost ${trips} database round trips, over the limit of ${JOB_TRIPS_LIMIT}; most at ${topSitesText(mergeDbSites(row.db_sites, loaded.sites, stats.sites))}`);
+      }
       // The outcome, the last progress and counts, what the job cost the database and, for a success, the job's end, in one write;
       // then a parked run's park, or the version a handed-over job's saved state has, so a build older than it does not claim the job again.
       ran.ending = (async () => {

@@ -37,6 +37,16 @@ Both suites end with the slowest files and tests (`--slowest N` sets how many) a
 
 `test/budgets/` holds the cost budgets of the hot paths: each runs its path at one unit of work and at a hundred, and the large run may cost only what the small one costs, plus what each further unit and chunk costs on `main` today. On SQLite they bound statements; on Postgres statements and round trips. When the suite's Postgres is reached over TCP, as in `pnpm test:pg:ci`, the measured run goes through `scripts/latency-proxy.ts` at 10 ms each way, and each budget prints its wall time and the statements that grew. A change that cuts a path's cost lowers its budget in the same change.
 
+### Database round trips
+
+**A job costs at most 20 database round trips, for any reason and whatever the number of items it handles; 1 to 5 is typical.** Read everything the job needs in one wave (`db.together`), decide in memory, and write in one batch. Never query in a loop over items: load them by their keys in one statement. A job over 20 is a bug to fix, not a number to accept.
+
+The limit is `JOB_TRIPS_LIMIT` in `src/db/path-meter.ts`, and three things hold jobs to it:
+
+- `test/budgets/job-trips*.test.ts` run every job type of the step registry whole, on Postgres, over 1 item and over 100. They count round trips and measure no time, so they do not go through the latency proxy. A new job type needs a world in `test/budgets/job-worlds.ts`. The types over the limit today are in `OVER_LIMIT` in `test/budgets/job-trips.ts` with their numbers. That list only gets shorter: lower or remove a number with the change that cuts it, and never add or raise one.
+- The tests stop at 100 items and stand in for some models and workspaces (`PARTIAL`); the `job-trips` [health check](docs/operations.md#health-checks) fails while a job of the last hour went over it.
+- The log of a job that went over it ends with its round trips and the three call sites that made most of them.
+
 To test backend integration, build the frontend without `VITE_MOCK=1` and follow the [dashboard setup](README.md#start-the-dashboard-and-add-the-first-operator). The [operations guide](docs/operations.md) explains how the backend serves the frontend build.
 
 The documentation generator updates marked blocks in the README and `docs/pipeline.md`; it does not validate the surrounding prose.

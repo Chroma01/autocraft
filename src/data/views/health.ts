@@ -14,7 +14,7 @@ import type { RunnerHealth, UserSettings } from "../runners/types.ts";
 import type { HealthThresholds } from "../runners/views.ts";
 import type { EndpointStatus } from "../build/types.ts";
 import type { DeadlineStop, PathStatRow, StepRun } from "../jobs/types.ts";
-import { minuteOf, pathDef, WEBHOOK_FAILED_PREFIX } from "../../db/path-meter.ts";
+import { JOB_TRIPS_LIMIT, minuteOf, pathDef, WEBHOOK_FAILED_PREFIX } from "../../db/path-meter.ts";
 import { holdsCredentialsExpr } from "../access/fragments.ts";
 import type { RepoErrorRow, SyncRunRow, SyncState } from "../mirror/types.ts";
 import type { TrackedRepo } from "../control/types.ts";
@@ -70,9 +70,11 @@ export type HealthFacts = {
   jobWorkers: jobs.JobWorkerFacts & { host: "runner" | "workers" };
   /**
    * The per-path minutes (db_stats, src/db/path-meter.ts) of the last PATHS_WINDOW_MS, failure counts left out, oldest first; a path
-   * whose latest run over its target or budget reaches the start of that window has its minutes of the last PATHS_LONG_WINDOW_MS.
+   * whose latest run over its queue-age target reaches the start of that window has its minutes of the last PATHS_LONG_WINDOW_MS.
    */
   paths: PathStatRow[];
+  /** The job types with a job over JOB_TRIPS_LIMIT among those that ended in the last JOB_TRIPS_WINDOW_MS, the worst job first. */
+  jobTrips: jobs.JobTripsRow[];
   /** Failed webhook deliveries the delivery checks found in the last hour, by status (`502`, `no answer`), most first. */
   webhookFailed: { status: string; n: number }[];
   /**
@@ -85,10 +87,12 @@ export type HealthFacts = {
 /** The span of HealthFacts.paths: long enough for a queue age over its target for the fail threshold, with room. */
 export const PATHS_WINDOW_MS = 20 * 60_000;
 /**
- * How far back the minutes of a path whose run over its target (or its round-trip budget) reaches the start of that window are
+ * How far back the minutes of a path whose run over its queue-age target reaches the start of that window are
  * read, so the run's start and length show beyond PATHS_WINDOW_MS. A run longer than this is shown as starting here.
  */
 export const PATHS_LONG_WINDOW_MS = 24 * 3600_000;
+/** The span of HealthFacts.jobTrips. */
+export const JOB_TRIPS_WINDOW_MS = 3600_000;
 /** The span of HealthFacts.webhookFailed and newItemLatencies. */
 export const FAILED_WINDOW_MS = 3600_000;
 /** An item counts toward the new-item latency only when GitHub created it at most this long before the window starts. */
@@ -138,7 +142,7 @@ function failureOf(value: string | undefined): HealthFacts["tickFailure"] {
 
 /**
  * `rows` (the last PATHS_WINDOW_MS) with the minutes of the last PATHS_LONG_WINDOW_MS for each path whose first minute is at the
- * window's start and over its target or twice its round-trip budget: its run may reach back further than the rows show.
+ * window's start and over its queue-age target: its run may reach back further than the rows show.
  * (The checks in src/health-checks.ts decide the same over-ness.) Reads nothing more when no path is over at the start.
  */
 async function longRuns(db: Db, nowMs: number, rows: readonly PathStatRow[]): Promise<PathStatRow[]> {
@@ -148,7 +152,7 @@ async function longRuns(db: Db, nowMs: number, rows: readonly PathStatRow[]): Pr
   const longer = [...first.values()].filter((r) => {
     const d = pathDef(r.scope);
     if (!d || Date.parse(`${r.minute}:00Z`) > edge) return false;
-    return (d.targetMs !== null && Math.max(r.queue_p95_ms, r.queue_oldest_ms) > d.targetMs) || (d.budget !== null && r.units > 0 && r.round_trips / r.units > 2 * d.budget);
+    return (d.targetMs !== null && Math.max(r.queue_p95_ms, r.queue_oldest_ms) > d.targetMs);
   }).map((r) => r.scope);
   if (!longer.length) return [...rows];
   const since = minuteOf(nowMs - PATHS_LONG_WINDOW_MS);
@@ -161,7 +165,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
   const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
-    userTokens, ack, removalRows, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers, recentPaths, failed, opened] = await db.together(() => Promise.all([
+    userTokens, ack, removalRows, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers, recentPaths, jobTrips, failed, opened] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -191,6 +195,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     build.countStartDeadlines(db, nowMs, START_DEADLINE_WINDOW_MS),
     jobs.loadJobWorkerFacts(db, nowMs),
     jobs.loadPathStats(db, minuteOf(nowMs - PATHS_WINDOW_MS), { notPrefix: WEBHOOK_FAILED_PREFIX }),
+    jobs.loadJobTrips(db, new Date(nowMs - JOB_TRIPS_WINDOW_MS).toISOString(), JOB_TRIPS_LIMIT),
     jobs.loadPathStats(db, minuteOf(nowMs - FAILED_WINDOW_MS), { prefix: WEBHOOK_FAILED_PREFIX }),
     q.all(q.k.selectFrom("item_events as e").innerJoin("items as i", (j) => j.onRef("i.repo", "=", "e.repo").onRef("i.number", "=", "e.number"))
       .select(["e.at", "i.created_at"]).where("e.kind", "=", "opened").where("e.at", ">=", new Date(nowMs - FAILED_WINDOW_MS).toISOString())
@@ -210,7 +215,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
     userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, runner, takers, startDeadlines,
     jobWorkers: { ...jobWorkers, host: coreCfg.jobHost },
-    paths,
+    paths, jobTrips,
     webhookFailed: failedByStatus(failed),
     newItemLatencies: opened.flatMap((r) => { const ms = Date.parse(r.at) - Date.parse(r.created_at ?? ""); return Number.isFinite(ms) ? [Math.max(0, ms)] : []; }),
   };

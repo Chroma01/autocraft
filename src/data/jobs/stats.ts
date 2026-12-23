@@ -2,7 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import type { PathStatRow, StatRow, StepQueryStat } from "./types.ts";
+import type { JobTripsRow, PathStatRow, StatRow, StepQueryStat } from "./types.ts";
 
 /** The columns addStats keeps at their largest value instead of adding up. */
 const LARGEST = ["queue_p95_ms", "queue_oldest_ms", "loop_use", "idle_rtt_ms"] as const;
@@ -80,6 +80,27 @@ export async function loadStepQueryStats(db: Db, sinceDays: number): Promise<Ste
   const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "items", "effects", "db_statements", "db_round_trips", "db_ms", "started_at"])
     .where("started_at", ">=", since).where("db_statements", "is not", null).where("state", "in", ["done", "failed"]).orderBy("id"));
   return rows.map((r) => ({ step: r.step, items: Number(r.items ?? 0), effects: Number(r.effects ?? 0), statements: Number(r.db_statements), round_trips: Number(r.db_round_trips ?? 0), ms: Number(r.db_ms ?? 0), started_at: r.started_at! }));
+}
+
+/**
+ * The steps with a job over `limit` round trips among the jobs that ended at or after `since`, the worst job first. One read of the
+ * window (on Postgres 18 through jobs_user_ended, on SQLite over the table); only the worst job's sites are read, and each step returns its worst and its median row.
+ */
+export async function loadJobTrips(db: Db, since: string, limit: number): Promise<JobTripsRow[]> {
+  const q = queryDb(db);
+  const ranked = q.k.selectFrom("jobs as j").select((eb) => ["j.id", "j.step", "j.db_round_trips as trips", "j.db_sites",
+    eb.fn.agg<number>("row_number").over((o) => o.partitionBy("j.step").orderBy("j.db_round_trips", "desc").orderBy("j.id", "desc")).as("rn"),
+    eb.fn.countAll<number>().over((o) => o.partitionBy("j.step")).as("n"),
+    eb.fn.sum<number>(eb.case().when("j.db_round_trips", ">", limit).then(1).else(0).end()).over((o) => o.partitionBy("j.step")).as("over_n"),
+    eb.fn.min<string | null>(eb.case().when("j.db_round_trips", ">", limit).then(eb.ref("j.ended_at")).end()).over((o) => o.partitionBy("j.step")).as("over_since")])
+    .where("j.ended_at", ">=", since).where("j.db_round_trips", "is not", null);
+  // The median is the lower middle job: rn counts down from the worst. The 2 is a literal: SQLite binds a parameter as REAL, which divides without rounding down.
+  const rows = await q.all(q.k.selectFrom(ranked.as("r")).select((eb) => ["r.id", "r.step", "r.trips", "r.rn", "r.n", "r.over_n", "r.over_since", eb.case().when("r.rn", "=", 1).then(eb.ref("r.db_sites")).end().as("sites")])
+    .where("r.over_n", ">", 0).where((eb) => eb.or([eb("r.rn", "=", 1), eb("r.rn", "=", eb(eb("r.n", "/", eb.lit(2)), "+", eb.lit(1)))])));
+  const median = new Map(rows.filter((r) => Number(r.rn) === Math.floor(Number(r.n) / 2) + 1).map((r) => [r.step, Number(r.trips)]));
+  return rows.filter((r) => Number(r.rn) === 1)
+    .map((r) => ({ step: r.step, jobs: Number(r.n), over: Number(r.over_n), median: median.get(r.step)!, worst: Number(r.trips), worstJob: Number(r.id), since: r.over_since!, sites: r.sites }))
+    .sort((a, b) => b.worst - a.worst || a.step.localeCompare(b.step));
 }
 
 /** Deletes records older than the keep window. */
