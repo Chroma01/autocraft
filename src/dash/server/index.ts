@@ -43,7 +43,7 @@ import { writesSomewhere } from "../../data/access/index.ts";
 import { grantHolds, signInAccess } from "./write-access.ts";
 import { FakeProvider, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission, setSessionRead, unreadWhy } from "../../remote/permission.ts";
-import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, readThroughSession, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
+import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, readThroughSession, refreshSessionLevels, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
@@ -389,6 +389,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const mcpExpensive = new TokenBucket(share(40), shareRate(1));
   const callbackUrl = `${config.baseUrl ?? ""}/auth/callback`;
   let lastPrune = 0;
+  let lastLevels = 0;
   // The previous maintenance pass, for the runners whose status went stale in between; the first pass looks back two periods.
   let staleChecked = Date.now() - scaled(120_000);
 
@@ -431,6 +432,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!isBusy(e)) console.log(`remote maintenance failed: ${(e as Error).message}`);
     }
     await hourly().catch((e: unknown) => { if (!isBusy(e)) console.log(`hourly pruning failed: ${(e as Error).message}`); });
+    // The levels of maintainers with a live session that the GitHub App cannot read, every few minutes: the access sweep of the periodic
+    // process holds no session key and must find them fresh (src/dash/server/sessions.ts refreshSessionLevels).
+    if (Date.now() - lastLevels > scaled(300_000)) {
+      lastLevels = Date.now();
+      await refreshSessionLevels(rdb).catch((e: unknown) => { if (!isBusy(e)) console.log(`session levels failed: ${(e as Error).message}`); });
+    }
   });
   const maintenance = setInterval(() => void maintain.skip(), scaled(60_000));
   maintenance.unref();

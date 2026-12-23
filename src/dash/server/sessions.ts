@@ -7,7 +7,7 @@ import * as access from "../../data/access/index.ts";
 import { PERM_READ_TTL, PERM_WRITE_TTL, OPERATOR_SESSION_MAX, SESSION_MAX, SESSION_TTL, sessionEndsAt } from "../../data/access/index.ts";
 import type { Sealed } from "../../data/access/index.ts";
 import type { Db } from "../../db/index.ts";
-import { githubLevels, writeAccess } from "../../remote/permission.ts";
+import { githubLevels, refreshLeaseLevels, writeAccess } from "../../remote/permission.ts";
 import { levelOfGithub } from "../../permissions/github-words.ts";
 import { answerOf, atLeast, loweredBelow, REPO_PERMISSIONS, type Answer, type Level, type RepoLevel, type RepoPermission } from "../../permissions/model.ts";
 
@@ -178,6 +178,17 @@ export async function readThroughSession(db: Db, box: TokenBox, provider: Provid
   } catch (e) {
     console.error(`permission read through the session of ${login} on ${repo}: ${(e as Error).message}`);
   }
+}
+
+/**
+ * Reads again the levels of every maintainer who has a live dashboard session (src/remote/permission.ts refreshLeaseLevels): those the
+ * GitHub App cannot read are read through the session, which the periodic process, holding no session key, cannot do. Its sweep
+ * (src/access.ts sweepUnconfirmed) then finds them fresh. One failing login is logged and the others go on.
+ */
+export async function refreshSessionLevels(db: Db, now: number = Date.now()): Promise<void> {
+  const logins = new Map<string, string>();
+  for (const s of await access.listSessions(db, now)) if (s.role === "maintainer") logins.set(s.login.toLowerCase(), s.login);
+  for (const login of logins.values()) await refreshLeaseLevels(db, login);
 }
 
 /** Reads a login's cached permissions at the first call, unless given; a failed read is tried again. */
