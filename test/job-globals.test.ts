@@ -284,6 +284,7 @@ const ALLOWED: Record<string, string> = {
   "access.ts:commands": TABLE,
   "agents/call.ts:units": ALS,
   "agents/call.ts:allocation": TEST,
+  "agents/jev.ts:rateLimits": PROCESS,
   "agents/runs.ts:starts": PROCESS,
   "agents/runs.ts:ends": PROCESS,
   "autoci/index.ts:commands": TABLE,
