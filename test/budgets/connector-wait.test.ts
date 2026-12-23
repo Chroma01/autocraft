@@ -27,8 +27,11 @@ async function workspace(db: Handle): Promise<number> {
   return Number((await db.get(db.k.insertInto("workspaces").values({ repo: "app", base_sha: "a".repeat(40), env_id: "k", state: "ready", state_at: at, created_at: at, updated_at: at, owner: "agent:bob" }).returning("id")))!.id);
 }
 
-/** Queues a call and waits for it with the clock moved by hand; its result is stored after `seconds`. */
-async function waited(db: Handle, ws: number, seconds: number): Promise<{ m: Measured; ticks: number; lateMs: number }> {
+/**
+ * Queues a call and waits for it with the clock moved by hand; its result is stored after `seconds`. The reply's notice has `noticeMs`
+ * of real time to end the wait before the clock moves on to the next read.
+ */
+async function waited(db: Handle, ws: number, seconds: number, noticeMs = 10_000): Promise<{ m: Measured; ticks: number; lateMs: number }> {
   let ticks = 0, settledAt = 0, endedAt = 0;
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   try {
@@ -49,9 +52,9 @@ async function waited(db: Handle, ws: number, seconds: number): Promise<{ m: Mea
     await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ text: "done" }) }).where("id", "=", id));
     settledAt = Date.now();
     await db.notify(REPLY_CHANNEL, String(id));
-    for (let i = 0; i < 40 && !endedAt; i++) {
+    for (let ms = 0; ms < noticeMs + 10_000 && !endedAt; ms += 25) {
       await pause(25);
-      if (i >= 20) mock.timers.tick(1000);
+      if (ms >= noticeMs) mock.timers.tick(1000);
     }
     return { m: await m, ticks, lateMs: endedAt - settledAt };
   } finally {
@@ -73,7 +76,7 @@ test("a 120 s Connector wait is woken by the reply and reads the call a few time
     assert.ok(ticks >= 7, `the reply was kept open (${ticks} ticks)`);
     sub!.off();
     // Without notices the row is read every second.
-    const down = await waited(withoutListen(db), ws, 5);
+    const down = await waited(withoutListen(db), ws, 5, 0);
     assert.ok(down.lateMs <= 1000 && trips(down.m) >= 5, `${trips(down.m)} reads, ${down.lateMs} ms late`);
   } finally {
     await raw.close();

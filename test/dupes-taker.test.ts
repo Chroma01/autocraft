@@ -26,6 +26,16 @@ async function runnerOf(db: Db): Promise<void> {
   const runner = await createToken(db, "bob", "runner", { kind: "runner" });
   await storeStatus(db, runner.row.id, "bob", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }));
 }
+/**
+ * Runs `around` in place of each write of its own: Db.batch on Postgres, which sends a store in one round trip, Db.write on SQLite.
+ * One nested in another write is part of it. Gives back what undoes it.
+ */
+function aroundWrites(db: Db, around: <T>(write: () => Promise<T>) => Promise<T>): () => void {
+  const write = db.write.bind(db), batch = db.batch.bind(db);
+  if (db.dialect === "postgres") db.batch = async (qs, opts) => (db.inTransaction("write") ? await batch(qs, opts) : await around(() => batch(qs, opts)));
+  else db.write = async (fn, opts) => (db.inTransaction("write") ? await write(fn, opts) : await around(() => write(fn, opts)));
+  return () => { db.write = write; db.batch = batch; };
+}
 const index = { embedder: { id: "m" }, ready: async () => {} } as unknown as VectorIndex;
 
 test("pairs of a repo no Task Runner takes are neither sent to Jev nor counted as handled", async () => {
@@ -124,14 +134,12 @@ test("Jev answers that come at once are stored one write at a time, and unsure o
   const answer = (ref: string): number => [0.97, 0.02, 0.5][keys.findIndex((k) => pairRef(k.repo, k.a, k.b) === ref) % 3]!;
   const unsure = keys.map((k) => pairRef(k.repo, k.a, k.b)).filter((ref) => answer(ref) === 0.5);
 
-  // Writes started and not ended; one nested in another is part of it.
+  // Writes started and not ended.
   let inFlight = 0, most = 0;
-  const write = w.db.write.bind(w.db);
-  w.db.write = async (fn, opts) => {
-    if (w.db.inTransaction("write")) return write(fn, opts);
+  aroundWrites(w.db, async (write) => {
     most = Math.max(most, ++inFlight);
-    try { return await write(fn, opts); } finally { inFlight--; }
-  };
+    try { return await write(); } finally { inFlight--; }
+  });
   // Each round of requests answers together, once all of them are waiting.
   let waiting: (() => void)[] = [];
   const keptAtHaiku: string[] = [];
@@ -193,12 +201,10 @@ test("a batch that fails on a lock timeout is not written again entry by entry",
   await w.db.run(w.db.k.insertInto("duplicate_pairs").values(keys.map((k) => ({ ...k, created_at: T0 }))));
   // The requests' saves are written together once the requests end; that write waits out the writer lock and fails.
   let failed = 0;
-  const write = w.db.write.bind(w.db);
-  w.db.write = async (fn, opts) => {
-    if (w.db.inTransaction("write")) return write(fn, opts);
+  const restore = aroundWrites(w.db, async () => {
     failed++;
     throw Object.assign(new Error("database is locked"), { errcode: 5 });
-  };
+  });
   let waiting: (() => void)[] = [];
   const check = {
     jev: async (a: DupeAsk) => {
@@ -210,7 +216,7 @@ test("a batch that fails on a lock timeout is not written again entry by entry",
   };
   await assert.rejects(checkPairs(w.db, keys, check), /database is locked/);
   assert.equal(failed, 3, "the batch is tried three times whole, not once more for each of its entries");
-  w.db.write = write;
+  restore();
   const stored = await w.db.all(w.db.k.selectFrom("duplicate_pairs").select("a").where("checked_at", "is not", null));
   assert.equal(stored.length, 0, "none of its saves is stored");
 });
