@@ -102,45 +102,69 @@ export async function loadLandedCars(db: Db, repo: string, limit: number): Promi
   return rows.map(toCar);
 }
 
+/** The columns of a new car's row that its NewCar alone decides, with their types; `branch` null: a new branch, the `fresh`th of the batch. */
+const NEW_CAR = {
+  pos: "bigint", branch: "text", fresh: "bigint", below_id: "bigint", state: "text", base_sha: "text", commit_sha: "text", parent_id: "bigint", task_id: "bigint", build_state: "text",
+  build_tries: "bigint", root_sha: "text", split_of: "bigint", silent_rebuilt: "bigint", summary: "text", car_fixes: "text", moved: "bigint", alone: "text", fix_at: "text", fix_task: "bigint",
+  culprit_call: "bigint", ci_reruns: "bigint", ci_rerun_at: "text", first_failed_at: "text", failed_job: "text",
+} as const;
+
+/**
+ * openBurst's statements. None needs another's result: under the repo's merge domain the cars the insert added are the repo's newest
+ * ones, in the order given, so the later statements find them by that. The last statement returns the cars.
+ */
+function burstRows(db: Db, repo: string, cars: readonly NewCar[], at: string, runId: string) {
+  const q = queryDb(db), k = q.k as any;
+  const prefix = `integration-${repo}-${at.slice(0, 10).replace(/-/g, "")}-`;
+  let fresh = 0;
+  const v = kx.valuesTable(db, cars.map((c, pos) => ({
+    // A car that takes over an ended car's integration PR keeps its branch (NewCar.branch).
+    pos, branch: c.branch ?? null, fresh: c.branch ? 0 : ++fresh, below_id: pos === 0 ? c.below : null, state: c.state ?? "checking", base_sha: c.base, commit_sha: c.tip, parent_id: c.parentId ?? null,
+    task_id: c.taskId ?? null, build_state: c.buildState ?? null, build_tries: c.buildState === "pending" ? 1 : 0, root_sha: c.root, split_of: c.splitOf ?? null, silent_rebuilt: c.silentRebuilt ? 1 : 0,
+    summary: c.summary ?? null, car_fixes: c.carFixes?.length ? JSON.stringify(c.carFixes) : null, moved: c.moved ? 1 : 0, alone: c.alone ?? null, fix_at: c.fixAt ?? null, fix_task: c.fixTask ?? null,
+    culprit_call: c.culpritCall ?? null, ci_reruns: c.ciReruns ?? 0, ci_rerun_at: c.ciRerunAt ?? null, first_failed_at: c.firstFailedAt ?? null, failed_job: c.failedJob ?? null,
+  })), NEW_CAR, "v");
+  const own = Object.keys(NEW_CAR).filter((c) => c !== "pos" && c !== "branch" && c !== "fresh");
+  const insert = k.insertInto("merge_batches").columns(["repo", "created_at", "updated_at", "branch", ...own]).expression(k.selectFrom(v).select((eb: any) => [
+    eb.val(repo).as("repo"), eb.val(at).as("created_at"), eb.val(at).as("updated_at"),
+    eb.fn.coalesce("v.branch", kx.concat(eb.val(prefix), eb(eb.selectFrom("merge_batches as had").select((e: any) => e.fn.countAll().as("n")).where("had.repo", "=", repo)
+      .where((e: any) => kx.like(db, "had.branch", e.val(`${prefix}%`))), "+", eb.ref("v.fresh")))).as("branch"),
+    ...own.map((c) => `v.${c}`),
+  ]).orderBy("v.pos"));
+  const newest = k.selectFrom("merge_batches as nb").select("nb.id").where("nb.repo", "=", repo).orderBy("nb.id", "desc").limit(cars.length);
+  /** The new cars by position, with the ids of the first of them and of the one each is built on. */
+  const added = k.selectFrom("merge_batches as mb").where("mb.id", "in", newest)
+    .select((eb: any) => ["mb.id", "mb.branch", "mb.burst_id", "mb.below_id", eb(eb.fn.agg("row_number").over((o: any) => o.orderBy("mb.id")), "-", eb.lit(1)).as("pos")]);
+  const members = kx.valuesTable(db, cars.flatMap((c, car) => c.members.map((m, position) => ({ car, position, number: m.number, head_oid: m.head, resolved: m.resolved ? 1 : 0 }))),
+    { car: "bigint", position: "bigint", number: "bigint", head_oid: "text", resolved: "bigint" }, "m");
+  // The row's JSON up to the two ids, which only the insert knows.
+  const starts = kx.valuesTable(db, cars.map((c, pos) => ({ pos, head: JSON.stringify({ run: runId, base: c.base, prs: c.members.map((m) => m.number) }).slice(0, -1) })), { pos: "bigint", head: "text" }, "s");
+  const text = (...parts: kx.Ex[]): kx.Ex => parts.reduce((a, b) => kx.concat(a, b));
+  return [
+    insert,
+    k.updateTable("merge_batches").set((eb: any) => ({
+      burst_id: eb.selectFrom(newest.as("n")).select((e: any) => e.fn.min("n.id").as("id")),
+      below_id: eb.fn.coalesce(eb.selectFrom(newest.as("n")).select((e: any) => e.fn.max("n.id").as("id")).whereRef("n.id", "<", "merge_batches.id"), eb.ref("merge_batches.below_id")),
+    })).where("merge_batches.id", "in", newest),
+    ...(cars.some((c) => c.members.length) ? [k.insertInto("merge_batch_prs").columns(["batch_id", "repo", "number", "head_oid", "position", "resolved"])
+      .expression(k.selectFrom(added.as("a")).innerJoin(members, "m.car", "a.pos").select((eb: any) => ["a.id", eb.val(repo).as("repo"), "m.number", "m.head_oid", "m.position", "m.resolved"]))] : []),
+    k.insertInto("main.audit").columns(["at", "login", "action", "target", "details"])
+      .expression(k.selectFrom(added.as("a")).innerJoin(starts, "s.pos", "a.pos").select((eb: any) => [
+        eb.val(at).as("at"), eb.val("batch").as("login"), eb.val("batch-start").as("action"), kx.concat(eb.val(`${repo}:`), "a.branch").as("target"),
+        (text("s.head", eb.val(',"burst":'), "a.burst_id", eb.val(',"below":'), eb.fn.coalesce(eb.cast("a.below_id", "text"), eb.val("null")), eb.val("}")) as any).as("details"),
+      ]).orderBy("a.pos")),
+    carViews(db).where("b.id", "in", newest).orderBy("b.id"),
+  ];
+}
+
 /**
  * Opens a layered batch in one write: cars bottom first, each with its branch name (a new one, or the one it takes over), members and
  * `batch-start` audit row. The first car
  * is built on `cars[0].below` (or the default branch); every later one on the car before it, whose id its `below` takes. Each car's
- * `burstId` is the first car's id. Every car is of the first car's repo; the write is under that repo's merge domain.
+ * `burstId` is the first car's id. Every car is of the first car's repo; the write is under that repo's merge domain. One round trip.
  */
 export async function openBurst(db: Db, cars: readonly NewCar[], at: string, runId: string): Promise<Car[]> {
-  if (!cars.length) return [];
-  const q = queryDb(db);
-  const repo = cars[0]!.repo;
-  if (cars.some((c) => c.repo !== repo)) throw new Error(`openBurst: cars of more than one repo (${[...new Set(cars.map((c) => c.repo))].join(", ")})`);
-  const ids = await db.write(async () => {
-    const prefix = `integration-${repo}-${at.slice(0, 10).replace(/-/g, "")}-`;
-    const n = Number((await q.get(q.k.selectFrom("merge_batches").select((eb) => eb.fn.countAll<number>().as("n")).where("repo", "=", repo)
-      .where((eb) => kx.like(db, "branch", eb.val(`${prefix}%`)))))!.n);
-    const out: number[] = [];
-    let fresh = 0;
-    for (const [i, c] of cars.entries()) {
-      // A car that takes over an ended car's integration PR keeps its branch (NewCar.branch).
-      const branch = c.branch ?? `${prefix}${n + ++fresh}`;
-      const below = i === 0 ? c.below : out[i - 1]!;
-      const row = (await q.get(q.k.insertInto("merge_batches").values({
-        repo, branch, state: c.state ?? "checking", base_sha: c.base, commit_sha: c.tip, parent_id: c.parentId ?? null, task_id: c.taskId ?? null,
-        created_at: at, updated_at: at, build_state: c.buildState ?? null, build_tries: c.buildState === "pending" ? 1 : 0, below_id: below, root_sha: c.root,
-        burst_id: out[0] ?? null, split_of: c.splitOf ?? null, silent_rebuilt: c.silentRebuilt ? 1 : 0, summary: c.summary ?? null,
-        car_fixes: c.carFixes?.length ? JSON.stringify(c.carFixes) : null, moved: c.moved ? 1 : 0, alone: c.alone ?? null, fix_at: c.fixAt ?? null, fix_task: c.fixTask ?? null,
-        culprit_call: c.culpritCall ?? null, ci_reruns: c.ciReruns ?? 0, ci_rerun_at: c.ciRerunAt ?? null, first_failed_at: c.firstFailedAt ?? null, failed_job: c.failedJob ?? null,
-      }).returning("id")))!;
-      const id = Number(row.id);
-      if (i === 0) await q.run(q.k.updateTable("merge_batches").set({ burst_id: id }).where("id", "=", id));
-      out.push(id);
-      for (const values of kx.batches(c.members.map((m, pos) => ({ batch_id: id, repo, number: m.number, head_oid: m.head, position: pos, resolved: m.resolved ? 1 : 0 }))))
-        await q.run(q.k.insertInto("merge_batch_prs").values(values));
-      await addAudit(db, [{ login: "batch", action: "batch-start", target: `${repo}:${branch}`, at, details: { run: runId, base: c.base, prs: c.members.map((m) => m.number), burst: out[0], below } }]);
-    }
-    return out;
-  }, { locks: [mergeDomain(repo)] });
-  const opened = await loadCars(db, ids);
-  return ids.map((id) => opened.get(id)!);
+  return cars.length ? await replaceCars(db, cars[0]!.repo, [], cars, at, runId) : [];
 }
 
 /** The fields of a car the train changes after it opens. */
@@ -193,13 +217,14 @@ export async function updateCars(db: Db, repo: string, rows: readonly CarUpdate[
 
 /**
  * Ends cars (`ended`, as updateCars) and opens the layered batch that replaces them (`cars`, as openBurst) in one write, under the
- * repo's merge domain: a stop before the commit leaves the old cars as they were, never ended with no cars in their place.
+ * repo's merge domain: a stop before the commit leaves the old cars as they were, never ended with no cars in their place. One round trip.
  */
 export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdate[], cars: readonly NewCar[], at: string, runId: string): Promise<Car[]> {
-  return await db.write(async () => {
-    await updateCars(db, repo, ended);
-    return await openBurst(db, cars, at, runId);
-  }, { locks: [mergeDomain(repo)] });
+  if (cars.some((c) => c.repo !== repo)) throw new Error(`replaceCars: cars of more than one repo (${[...new Set([repo, ...cars.map((c) => c.repo)])].join(", ")})`);
+  const rows = [...carUpdates(db, repo, ended), ...(cars.length ? burstRows(db, repo, cars, at, runId) : [])];
+  if (!rows.length) return [];
+  const out = await queryDb(db).batch(rows, { locks: [mergeDomain(repo)] });
+  return cars.length ? out[out.length - 1]!.rows.map(toCar) : [];
 }
 
 /**
