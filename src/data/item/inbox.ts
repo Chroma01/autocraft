@@ -68,6 +68,15 @@ export async function inboxTries(db: Db, id: number): Promise<number> {
   return Number(r?.tries ?? 0);
 }
 
+/** The merge events of `repo` stored and not tried yet, oldest first, each with when it is due. 1 statement. */
+export async function mergeEventsKept(db: Db, repo: string): Promise<InboxRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "event", "tries", "next_at"]).where("failed_at", "is", null).where("tries", "=", 0)
+    .where("event_key", "like", `${repo.replace(/[%_\\]/g, "_")}#%|merge-event|%`).orderBy("id"));
+  return rows.map((r) => ({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: r.next_at }))
+    .filter((r) => "item" in r.event && r.event.item.repo === repo);
+}
+
 /** The row of an event sent without its row id; null when it has none. */
 export async function findInbox(db: Db, event: Event): Promise<{ id: number; tries: number } | null> {
   const q = queryDb(db);

@@ -17,11 +17,14 @@ import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
 import { knownSlug } from "../owners.ts";
 import { classless, classTitle, classVariants, findingKey, followUpKey, followUpOf, issueBody, issueTitle, isNamedClass, listedPartText, locationOf, refusal, upstreamSource } from "./followup-template.ts";
 export { findingKey } from "./followup-template.ts";
-import { FINDING_CLASSES, severityOf, type FindingClass, type FollowUp, type Severity, type TaskResult } from "../task/contract.ts";
+import { FINDING_CLASSES, severityOf, type FindingClass, type FollowUp, type Severity, type Task, type TaskResult } from "../task/contract.ts";
 import { uncounted } from "../task/review/outside-access.ts";
 import type { Effect, EffectRow } from "./contract.ts";
 
 /** A quiet pull request (a security fix whose advisory is not published): nothing public is said about it, so no follow-up is filed and no post-merge review runs. */
+/** What the follow-ups of a merged item and its post-merge review read of it: whether it is quiet, and all its tasks. */
+export type MergedReads = { quiet: boolean; tasks: readonly Task[] };
+
 const quiet = async (db: Db, item: ItemKey): Promise<boolean> => (await loadQuiet(db, [`${item.repo}#${item.number}`])).size > 0;
 
 /**
@@ -167,10 +170,10 @@ async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Pr
  * with the latest task's text; one a listed part has is filed as the part, and so is one at the same place (notFiled). Text
  * that names the product or the pipeline's account is not filed (the same refusal as the post-merge filing). A low-severity
  * part or follow-up is not filed: it goes to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's
- * history line notes both. `given`: the item's row, when the caller holds it.
+ * history line notes both. `given`: what the caller holds of the item already.
  */
-export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = [], given?: ItemRow): Promise<Effect[]> {
-  const [row, hush, login, tasks] = await Promise.all([given ?? loadItemRow(db, item), quiet(db, item), pipelineLogin(db), tasksOf(db, item)]);
+export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = [], given: Partial<MergedReads> & { row?: ItemRow } = {}): Promise<Effect[]> {
+  const [row, hush, login, tasks] = await Promise.all([given.row ?? loadItemRow(db, item), given.quiet ?? quiet(db, item), pipelineLogin(db), given.tasks ?? tasksOf(db, item)]);
   if (!row || hush) return [];
   const byFinding = new Map<string, IssueEffect>();
   const low = new Map<string, IssueEffect>();
@@ -351,12 +354,12 @@ export async function followUpCapHold(db: Db, row: EffectRow, now: string): Prom
  * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
  * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. A review part still
  * planned at the merge (a finding no fix-up made before a hand merge) also makes it due, and it then reads the whole change.
- * Null: not due.
+ * Null: not due. `given`: the item's reads, when the caller made them.
  */
-export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean } = {}): Promise<{ reviewed?: string } | null> {
+export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
   void mergedSha;
   if (!row.approved) return null;
-  const [hush, tasks] = await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
+  const [hush, tasks] = given ? [given.quiet, given.tasks] : await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
   if (hush) return null;
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
   // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the

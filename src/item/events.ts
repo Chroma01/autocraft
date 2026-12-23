@@ -295,7 +295,8 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "merge-event": {
       const m = event.event;
       if (m.kind === "merged") return `merge:merged:${m.sha}`;
-      if (m.kind === "merge-started") return `merge:started:${m.head}:${m.call.by === "job" ? `job:${m.call.job.id}:${m.call.job.resumes}` : `batch:${m.call.batch}`}`;
+      // A car whose landing was refused may be landed again: each try is an event of its own.
+      if (m.kind === "merge-started") return `merge:started:${m.head}:${m.call.by === "job" ? `job:${m.call.job.id}:${m.call.job.resumes}` : `batch:${m.call.batch}:${event.at}`}`;
       return null;
     }
     default: return null;

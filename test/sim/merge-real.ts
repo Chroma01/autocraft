@@ -459,6 +459,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
       const log = process.env.SIM_MERGE_LOG ? (l: string) => process.stderr.write(`train ${clock.now().slice(11, 16)} ${l}\n`) : () => {};
       const r = await pass({
         db, repo, job, deps: depsOf(repo), failure, log,
+        ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}),
         apply: async (e) => {
           if (e.kind === "merge-started") calls.set(itemId(e.item), e.call.by);
           if (apply) await apply(e);

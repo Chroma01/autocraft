@@ -139,8 +139,6 @@ export type FactsDeps = {
    * routing view and the environments with its item's facts this way.
    */
   with?: WithRead;
-  /** A caller's own read, issued with the load's first wave, so it goes out in the same message; the caller holds its result. */
-  beside?: () => Promise<unknown>;
 };
 
 /** FactsDeps.with. */
@@ -381,16 +379,16 @@ export async function preloadFacts(db: Db, item: ItemKey, now: string, o: Preloa
 /**
  * `readLater`: takes the reads the load leaves for after the step (FactsDeps.readLater); the caller runs them. `page`: load also
  * without the facts statement, with a statement per loader (a page of events, src/item/reduce.ts reduceBatch: one load for all
- * its items costs less than a load per item either way). `beside`: FactsDeps.beside.
+ * its items costs less than a load per item either way).
  */
-type PreloadOptions = { pins?: ReadonlyMap<string, string | null>; deps?: Partial<Omit<FactsDeps, "readLater">>; readLater?: FactsDeps["readLater"]; page?: boolean; beside?: FactsDeps["beside"] };
+type PreloadOptions = { pins?: ReadonlyMap<string, string | null>; deps?: Partial<Omit<FactsDeps, "readLater">>; readLater?: FactsDeps["readLater"]; page?: boolean };
 
 /**
  * preloadFacts for many items at once (the task routing's facts, a page of events): their facts, and the load as the Preload of a
  * step of any of them. Null without the facts statement unless `page`, and inside a transaction.
  */
 export async function preloadFactsMany(db: Db, items: ItemKey[], now: string, o: PreloadOptions = {}): Promise<{ facts: Map<string, Facts>; pre: Preload } | null> {
-  const deps: FactsDeps = { ...realDeps(), ...o.deps, ...(o.pins?.size ? { pins: o.pins } : {}), ...(o.readLater ? { readLater: o.readLater } : {}), ...(o.beside ? { beside: o.beside } : {}) };
+  const deps: FactsDeps = { ...realDeps(), ...o.deps, ...(o.pins?.size ? { pins: o.pins } : {}), ...(o.readLater ? { readLater: o.readLater } : {}) };
   if (!items.length || !(deps.oneQuery || o.page) || db.inTransaction()) return null;
   const headRead = new Map<string, Reading>();
   const readHead: HeadRead = async (d, repo, h) => {
@@ -1900,7 +1898,7 @@ const recording = (got: ReadonlyMap<string, unknown>, needs: Map<string, Need>):
  */
 export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps, ahead?: AheadView): Promise<{ g: Gathered; facts: Map<string, Facts> } | null> {
   const repoReads = loadCache(db);
-  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true, { ...deps.kept, ...(ahead ? { ahead } : {}) }, deps.oneQuery ? deps.with : undefined, deps.beside);
+  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true, { ...deps.kept, ...(ahead ? { ahead } : {}) }, deps.oneQuery ? deps.with : undefined);
   if (!g) return null;
   // A stored reading of a holding review without its id or submission time (one stored before they were kept) gets a live read
   // after the step, which reduces the item again: otherwise nothing reads a PR nobody touches, and its takeover never comes due.
@@ -2027,7 +2025,7 @@ function carriedRows(keys: readonly ItemKey[], carried: Readonly<Record<string, 
  * The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. `givenAhead`:
  * the runner snapshot to route over instead of reading one (the shadow check's second load). `withRead`: FactsDeps.with.
  */
-async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, given: NonNullable<FactsDeps["kept"]> = {}, withRead?: WithRead, beside?: () => Promise<unknown>) {
+async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, given: NonNullable<FactsDeps["kept"]> = {}, withRead?: WithRead) {
   const nowMs = Date.parse(now);
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
@@ -2049,7 +2047,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     oneQuery && !carried ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
     unless(() => loadItemRows(db, uniq)),
     loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) }, fold, carry: { ...(carried ? factsColumns(db, uniq, { taskWindow: TASK_WINDOW }) : {}), ...withCarry } }),
-    unless(() => loadLatestMainHeads(db, repoNames)), unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)), beside?.(),
+    unless(() => loadLatestMainHeads(db, repoNames)), unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)),
   ]));
   const one = many ?? (carried ? carriedRows(uniq, ctx.carried) : null);
   // What the caller read in the statement (FactsDeps.with): its columns, and the kept reads read afresh.

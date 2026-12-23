@@ -950,18 +950,22 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
       try {
         await withSharedReads(db, async () => {
           noteUnits(1, lane.dueAt ? { ages: [Math.max(0, start - Date.parse(lane.dueAt))] } : {});
-          // The pass's events are written together, under its lane, also when it failed (src/item/merge-tell.ts).
+          // The pass's events are written together, under its lane, also when it failed (src/item/merge-tell.ts); one that lost its
+          // lane leaves them to the pass that holds it.
           const teller = mergeTeller(db, { now: clock, log });
           const apply = async (e: MergeEvent) => { applied++; await teller.tell(e); };
-          let pass: MergePass | null = null;
+          let pass: MergePass | null = null, lost = false;
           try {
-            pass = await merge.run(db, repo, job, apply, { applied: teller.applied, kept: teller.kept, held: true, ...(timeUp ? { timeUp } : {}) });
+            pass = await merge.run(db, repo, job, apply, { applied: teller.applied, kept: teller.kept, takeOver: teller.takeOver, held: true, ...(timeUp ? { timeUp } : {}) });
             did += pass.events.length + pass.batches.length;
             queued = pass.queued;
             wakeAt = pass.wakeAt;
             if (pass.left) left = unread = true;
+          } catch (e) {
+            lost = e instanceof MergeLaneLost;
+            throw e;
           } finally {
-            await endPass(teller, pass);
+            await (lost ? teller.drop() : endPass(teller, pass));
           }
         });
       } catch (e) {

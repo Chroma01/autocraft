@@ -6,15 +6,20 @@
 // - At once, with all told before it: AT_ONCE, whose result a later step of the same pass reads back from the database.
 // - Where the train asks for it (`applied`), before it goes on: every event before a landing's push (a `merge-started` is written before
 //   the push it names, I2), and `needs-resolution` before the train reads which resolutions are being made.
-// - The others at the end of the pass (`finish`), also of a pass that threw or lost its lane.
+// - Once a landing is recorded (`kept` with `write`): its `merged`, so no re-check of the item in the rest of the pass finds the PR
+//   merged without the commit and the car that landed it.
+// - The others at the end of the pass (`finish`), also of a pass that threw.
 // An event the train's own write made final is stored in the inbox until then (`kept`), so a job killed in between loses none: the
-// item job applies it once KEPT_MS is over. The events before such a write need none: a pass killed there decides again.
+// repo's next pass applies it before it reads its queue (`takeOver`), so it never lands on what that pass told, and the item job does
+// once KEPT_MS is over with no such pass. The events before such a write need none: a pass killed there decides again. A pass that
+// lost its lane ends as a killed one (`drop`): another job's pass may have told these items something newer.
 import type { Db } from "../db/index.ts";
-import { addInbox, itemsWaitingOn, removeInboxMany } from "../data/item/index.ts";
+import { addInbox, itemsWaitingOn, removeInboxMany, type InboxRow } from "../data/item/index.ts";
+import { MERGE_LANE_LEASE_MS } from "../data/merge/index.ts";
 import type { MergeEvent } from "../merge/train/events.ts";
 import type { BatchChange } from "../merge/adapter.ts";
 import { reduceRound, roundsApply, type RoundUnit } from "./batch.ts";
-import { itemId, refs, type ItemEvent, type RecheckEvent, type RecheckKey } from "./contract.ts";
+import { INBOX_LEASE_MS, itemId, refs, type ItemEvent, type RecheckEvent, type RecheckKey } from "./contract.ts";
 import { emitOn, keepFailed } from "./events.ts";
 import { applyPlaces, type PlaceEvent } from "./place.ts";
 import { noteEmit } from "./step-stats.ts";
@@ -25,14 +30,18 @@ export type MergeTeller = {
   tell: (e: MergeEvent) => Promise<void>;
   /** Writes what is held, before the train goes on; with `kind`, only when an event of that kind is held. */
   applied: (kind?: MergeEvent["kind"]) => Promise<void>;
-  /** Stores what is held in the inbox: the train wrote what the events tell. */
-  kept: () => Promise<void>;
+  /** Stores what is held in the inbox: the train wrote what the events tell. With `write`, writes it instead. */
+  kept: (o?: { write?: boolean }) => Promise<void>;
+  /** The start of a pass: writes what an earlier pass of the repo stored and did not write. False: there was nothing. */
+  takeOver: (rows: readonly InboxRow[]) => Promise<boolean>;
+  /** The end of a pass that lost its lane: what is stored is the next pass's, and that pass decides the rest again. */
+  drop: () => Promise<void>;
   /** The end of the pass: writes what is held and re-checks who waits on the cars that moved. It does not reject. */
   finish: (cars?: readonly { repo: string; batch: number; change: BatchChange }[]) => Promise<void>;
 };
 
-/** How long a kept event waits for its pass before the item job applies it: longer than a pass of a few round trips and its builds. */
-const KEPT_MS = 15 * 60_000;
+/** How long a kept event waits for its pass, or the repo's next one, before the item job applies it: no pass outlives its lane's lease. */
+const KEPT_MS = MERGE_LANE_LEASE_MS;
 
 /** Items one round of a pass loads and writes together: a facts load and a write take this many in one message. */
 const TELL_ROUND = 500;
@@ -46,7 +55,8 @@ const atOnce = (e: MergeEvent): boolean => e.kind === "needs-car-fix" || e.kind 
 /** The events that are told again by themselves, so they need no inbox row: a new process tells every place and dry-run line again. */
 const toldAgain = (e: MergeEvent): boolean => e.kind === "car-place" || e.kind === "dry-run";
 
-type Held = { event: ItemEvent & { kind: "merge-event" }; row: number | null };
+/** `row`: its inbox row. `final`: the train wrote what it tells (`kept`). */
+type Held = { event: ItemEvent & { kind: "merge-event" }; row: number | null; final?: true };
 
 export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) => void }): MergeTeller {
   let held: Held[] = [];
@@ -70,14 +80,21 @@ export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) 
     await removeInboxMany(db, hs.flatMap((h) => (h.row === null ? [] : [h.row])));
   };
 
-  /** Writes what is held now, before the train goes on: an item no round takes takes its own step. */
-  const write = async (): Promise<void> => {
+  /**
+   * Writes what is held now, before the train goes on: an item no round takes takes its own step, or with `later` is the item job's,
+   * due now.
+   */
+  const write = async (later = false): Promise<void> => {
     const hs = held;
     held = [];
     if (!hs.length) return;
     if (!roundsApply()) return await oneByOne(hs);
     const units = unitsOf(hs);
-    const done = await reduceRound(db, units, undefined, { size: TELL_ROUND, dropApplied: true, ownIfLoadFails: true });
+    const done = await reduceRound(db, units, undefined, { size: TELL_ROUND, dropApplied: true, ownIfLoadFails: true, roundsOnly: later });
+    if (later) {
+      const at = o.now();
+      return await store(units.filter((u) => !done.get(itemId(u.item))?.ok).flatMap((u) => u.held), at);
+    }
     for (const u of units) {
       const r = done.get(itemId(u.item));
       if (!r?.ok) for (const h of u.held) await keepFailed(db, h.event, h.row, r?.error ?? new Error("not reduced"));
@@ -129,10 +146,26 @@ export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) 
       if (atOnce(e)) await write();
     },
     applied: async (kind) => { if (kind === undefined || held.some((h) => h.event.event.kind === kind)) await write(); },
-    kept: async () => {
+    kept: async (k) => {
+      for (const h of held) h.final = true;
+      if (k?.write) return await write(true);
       const hs = held.filter((h) => h.row === null && !toldAgain(h.event.event));
       // A failed store leaves them held: the end of the pass writes them all the same.
       await store(hs, new Date(Date.parse(o.now()) + KEPT_MS).toISOString()).catch((e) => failed("not stored until the end of the pass", e));
+    },
+    takeOver: async (rows) => {
+      const now = o.now(), claimed = new Date(Date.parse(now) + INBOX_LEASE_MS).toISOString();
+      // A row due within the inbox's lease is one the item job applies now.
+      const mine = rows.filter((r) => r.nextAt <= now || r.nextAt > claimed);
+      if (!mine.length) return false;
+      held.push(...mine.map((r): Held => ({ event: r.event as Held["event"], row: r.id, final: true })));
+      await write();
+      return true;
+    },
+    drop: async () => {
+      const hs = held.filter((h) => h.final && h.row === null && !toldAgain(h.event.event));
+      held = [];
+      await store(hs, o.now()).catch((e) => failed("lost with the pass's lane", e));
     },
     finish: async (cars) => { await finish(cars).catch((e) => failed("lost at the end of the pass", e)); },
   };

@@ -8,7 +8,7 @@
 // kind, takes its own locked step (src/item/reduce.ts step), as does an item still left after ROUNDS rounds.
 import type { Db } from "../db/index.ts";
 import { itemId, type EventKind, type ItemEvent, type ItemKey } from "./contract.ts";
-import { liveSignature, removeInboxMany, type LockedRow } from "../data/item/index.ts";
+import { eventsAppliedFrom, eventsAppliedQuery, liveSignature, removeInboxMany, type LockedRow } from "../data/item/index.ts";
 import { readSensitiveAgain, sensitiveDue, type Preload } from "./facts.ts";
 import type { Event, Facts } from "./contract.ts";
 import { AHEAD_KEEP_MS } from "../runner/core-route.ts";
@@ -16,8 +16,9 @@ import { noteStep, underEmitter } from "./step-stats.ts";
 import type { Reduced } from "./contract.ts";
 import { eventKeyOf } from "./events.ts";
 import { isConflict } from "../db/errors.ts";
+import type { EndedReads } from "./ended-reads.ts";
 import { mapLimit } from "../async-seq.ts";
-import { depsOf, REVIEW_IDS, step, type Asked, type Probe, type ReduceDeps } from "./reduce.ts";
+import { depsOf, noneAsked, REVIEW_IDS, step, type Asked, type Probe, type ReduceDeps } from "./reduce.ts";
 
 /** Items one round loads and writes together. */
 export const ROUND_SIZE = 100;
@@ -148,17 +149,17 @@ async function oneRound(db: Db, given: readonly RoundUnit[], d: ReduceDeps, o: R
   const own: Own[] = [], again: Own[] = [];
   const now = given.reduce((m, u) => (u.at > m ? u.at : m), given[0]!.at);
   const later = new Map<string, () => Promise<unknown>>();
-  // The events applied before are read beside the load, in its first message.
+  // The events applied before are read in the facts statement, where there is one.
   const keyed = o.dropApplied ? given.flatMap((u) => keysOf(u).map((key) => ({ item: u.item, key }))) : [];
-  let applied: Set<string> | null = keyed.length ? null : new Set();
   const loading = d.preloadFactsMany(db, given.map((u) => u.item), now, {
     page: true, readLater: (k, read) => { if (!later.has(k)) later.set(k, read); },
-    ...(keyed.length ? { beside: async () => { applied = await d.eventsApplied(db, keyed); } } : {}),
+    ...(keyed.length ? { deps: { with: { carry: { applied: eventsAppliedQuery(db, keyed) }, fresh: [] } } } : {}),
   });
   const load = o.ownIfLoadFails ? await loading.catch((e: unknown) => { console.error(`core: a round's facts load failed; each item takes its own step: ${e instanceof Error ? e.message : String(e)}`); return null; }) : await loading;
   const loadedAt = Date.now();
   if (!load) return { out, own: given.map((u) => ({ u })), again };
-  const before = applied ?? (await d.eventsApplied(db, keyed));
+  const carried = load.pre.g?.withRead?.rows.applied;
+  const before = !keyed.length ? new Set<string>() : Array.isArray(carried) ? eventsAppliedFrom(carried) : await d.eventsApplied(db, keyed);
   // Inbox rows of the items this round is done with: they go in its write, or after it when it has none.
   const spent: number[] = [];
   const units = given.flatMap((u) => {
@@ -183,6 +184,7 @@ async function oneRound(db: Db, given: readonly RoundUnit[], d: ReduceDeps, o: R
   const dry: RoundUnit[] = [];
   const writers: Writer[] = [];
   const askedOf = new Map<string, Asked>();
+  const ended = new Map<string, EndedReads>();
   // Each item's plan run. Those whose step asks for reads (Asked) are planned again once the round made the reads of all of them.
   let plan: readonly RoundUnit[] = units;
   for (let nth = 1; plan.length; nth++) {
@@ -199,7 +201,7 @@ async function oneRound(db: Db, given: readonly RoundUnit[], d: ReduceDeps, o: R
       const alone = () => own.push({ u, load: { facts, pre: preNow(), later: mine() } });
       if (!row || !roundsOn) { alone(); continue; }
       const probe: Probe = { writes: 0 };
-      const asked = askedOf.get(id) ?? { answers: new Map<string, unknown>(), wanted: new Map<string, () => Promise<unknown>>() };
+      const asked = askedOf.get(id) ?? noneAsked();
       askedOf.set(id, asked);
       const planned = await underEmitter(u.events.at(-1) ?? { kind: u.kind }, () =>
         step(db, u.item, u.at, u.events, u.kind, d, { given: preNow(), loaded: { row: facts?.row ?? row, facts }, probe, asked, ...(o.made?.has(id) ? { page: { facts, later: [], made: true } } : {}) }).catch(() => null));
@@ -210,11 +212,17 @@ async function oneRound(db: Db, given: readonly RoundUnit[], d: ReduceDeps, o: R
     }
     if (asking.length) {
       const failed = new Set<RoundUnit>();
+      const unread = asking.map((u) => u.item).filter((k) => !ended.has(itemId(k)));
+      try {
+        if (unread.length) for (const [id, r] of await d.loadEndedReads(db, unread, [...new Set(unread.flatMap((k) => [...askedOf.get(itemId(k))!.cars]))])) ended.set(id, r);
+      } catch (e) {
+        console.error(`core: the reads of ${unread.length} ended items failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
       await db.together(() => Promise.all(asking.flatMap((u) => {
-        const asked = askedOf.get(itemId(u.item))!;
+        const asked = askedOf.get(itemId(u.item))!, given = ended.get(itemId(u.item));
         const wanted = [...asked.wanted];
         asked.wanted.clear();
-        return wanted.map(async ([key, read]) => { try { asked.answers.set(key, await read()); } catch { failed.add(u); } });
+        return wanted.map(async ([key, read]) => { try { if (!given) throw new Error("not read"); asked.answers.set(key, await read(given)); } catch { failed.add(u); } });
       })));
       for (const u of failed) own.push({ u, load: { facts: load.facts.get(itemId(u.item)) ?? null, pre: preNow(), later: [] } });
       plan = asking.filter((u) => !failed.has(u));

@@ -12,7 +12,8 @@ import { unpushedBlockers } from "../task/outside.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
-import { carFixesOfItem, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
+import { pruneCarFixes } from "../data/landing/index.ts";
+import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from "./ended-reads.ts";
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
@@ -90,10 +91,12 @@ export type ReduceDeps = {
   droppedPushes: typeof droppedPushes;
   /** For someone else's push: which start heads of the running reviews the new head holds (git), so those reviews go on; called outside the transaction. */
   reviewStartsUnder: typeof reviewStartsUnder;
-  /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
+  /** What the round reads for all its PRs that ended (src/item/ended-reads.ts), given to the four seams below. */
+  loadEndedReads: typeof loadEndedReads;
+  /** The branches that hold the PR's conflict resolutions for a batch. */
   resolutionBranches: typeof resolutionBranches;
   /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with, and whether it has any car_fixes row. */
-  carFixesOf: (db: Db, item: ItemKey, car: number | null) => Promise<CarFixesRead>;
+  carFixesOf: typeof carFixesOf;
   /** Drops the PR's car_fixes rows: it ended. */
   pruneCarFixes: typeof pruneCarFixes;
   next: typeof next;
@@ -130,14 +133,6 @@ export type ReduceDeps = {
   trackedRepos: (db: Db) => Promise<string[]>;
 };
 
-type CarFixesRead = { landed: { car: number; tip: string; commit: string }[]; any: boolean };
-
-async function carFixesOf(db: Db, item: ItemKey, car: number | null): Promise<CarFixesRead> {
-  const [fixes, cars] = await Promise.all([carFixesOfItem(db, item), car !== null ? loadCars(db, [car]) : null]);
-  const ids = new Set((car !== null && cars?.get(car)?.carFixes) || []);
-  return { landed: fixes.filter((f) => ids.has(f.id)).map((f) => ({ car: f.car, tip: f.tip, commit: f.commit })), any: fixes.length > 0 };
-}
-
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
   const row = (await loadItems(db, [item], "ref")).get(itemId(item));
   return row?.kind === "pr" || row?.kind === "issue" ? row.kind : null;
@@ -149,7 +144,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, removeItemRows: itemData.removeItemRows, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesOf, pruneCarFixes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, loadEndedReads, resolutionBranches, carFixesOf, pruneCarFixes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts, preloadFactsMany,
@@ -2261,30 +2256,40 @@ export type Probe = { writes: number };
  * stand-in, the round makes the reads of all its items together, and the item is planned again on `answers`
  * (src/item/batch.ts). The round's write takes them from `answers` alone.
  */
-export type Asked = { answers: Map<string, unknown>; wanted: Map<string, () => Promise<unknown>> };
+export type Asked = {
+  answers: Map<string, unknown>;
+  /** Each makes its read, of what `given` does not hold. */
+  wanted: Map<string, (given: EndedReads) => Promise<unknown>>;
+  /** The cars the reads name. */
+  cars: Set<number>;
+};
+export const noneAsked = (): Asked => ({ answers: new Map(), wanted: new Map(), cars: new Set() });
 
 /** The seams Asked answers. `planning`: a plan run, which may ask. */
 function askedDeps(d: ReduceDeps, asked: Asked, planning: boolean): Pick<ReduceDeps, "resolutionBranches" | "carFixesOf" | "followUpEffects" | "postMergeReviewDue"> {
-  const get = async <T>(key: string, read: () => Promise<T>, standIn: T): Promise<T> => {
+  const get = async <T>(key: string, read: (given: EndedReads) => Promise<T>, standIn: T): Promise<T> => {
     if (asked.answers.has(key)) return asked.answers.get(key) as T;
     if (!planning) throw UNPLANNED;
     asked.wanted.set(key, read);
     return standIn;
   };
   return {
-    resolutionBranches: (db, item) => get("branches", () => d.resolutionBranches(db, item), []),
-    carFixesOf: (db, item, car) => get(`car-fixes:${car}`, () => d.carFixesOf(db, item, car), { landed: [], any: false }),
-    followUpEffects: async (db, item, at, lows = [], samePlaces = [], unfiled = [], row) => {
-      const got = await get("follow-ups", async () => {
+    resolutionBranches: (db, item) => get("branches", (given) => d.resolutionBranches(db, item, given), []),
+    carFixesOf: (db, item, car) => {
+      if (planning && car !== null) asked.cars.add(car);
+      return get(`car-fixes:${car}`, (given) => d.carFixesOf(db, item, car, given), { landed: [], any: false });
+    },
+    followUpEffects: async (db, item, at, lows = [], samePlaces = [], unfiled = [], held) => {
+      const got = await get("follow-ups", async (given) => {
         const notes = { lows: [] as string[], samePlaces: [] as string[], unfiled: [] as string[] };
-        return { effects: await d.followUpEffects(db, item, at, notes.lows, notes.samePlaces, notes.unfiled, row), ...notes };
+        return { effects: await d.followUpEffects(db, item, at, notes.lows, notes.samePlaces, notes.unfiled, { ...held, quiet: given.quiet, tasks: given.tasks }), ...notes };
       }, { effects: [], lows: [], samePlaces: [], unfiled: [] });
       lows.push(...got.lows);
       samePlaces.push(...got.samePlaces);
       unfiled.push(...got.unfiled);
       return got.effects;
     },
-    postMergeReviewDue: (db, row, sha, o) => get(`post-merge:${sha}:${JSON.stringify(o ?? {})}`, () => d.postMergeReviewDue(db, row, sha, o), null),
+    postMergeReviewDue: (db, row, sha, o) => get(`post-merge:${sha}:${JSON.stringify(o ?? {})}`, (given) => d.postMergeReviewDue(db, row, sha, o, given), null),
   };
 }
 
@@ -2837,7 +2842,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       if (fixes.any) await d.pruneCarFixes(db, item);
     }
     if (entering("merged")) {
-      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, stored)));
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
       const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");
       const sha = it.merged ?? (mergedEvent?.kind === "merged" ? mergedEvent.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
       // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge

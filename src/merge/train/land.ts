@@ -655,7 +655,7 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
       }
     }
   }
-  await ctx.kept?.();
+  await ctx.kept?.({ write: true });
   const gone = new Set(landing.map((c) => c.id));
   return { ...train, main: mark, cars: train.cars.filter((c) => !gone.has(c.id)) };
 }

@@ -7,7 +7,7 @@ import { repoDisabledText } from "../core/scope.ts";
 import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
-import { latestInstructions, mergePausedRows, mergeQueueRows } from "../data/item/index.ts";
+import { latestInstructions, mergeEventsKept, mergePausedRows, mergeQueueRows, type InboxRow } from "../data/item/index.ts";
 import { getBatch, loadBatches } from "../data/merge/index.ts";
 import { loadGates } from "../data/mirror/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
@@ -19,7 +19,7 @@ import { githubReadOnly } from "../github/read-only.ts";
 import { trainPass, type PassOptions } from "./train/pass.ts";
 import { queueRisk } from "./train/risk.ts";
 import type { CarChange, MergeCall, MergeEvent, MergeJob, TrainPassResult } from "./train/events.ts";
-import type { TrainDeps, Waiting } from "./train/types.ts";
+import type { PassCtx, TrainDeps, Waiting } from "./train/types.ts";
 
 export type { MergeCall, MergeEvent, MergeJob };
 
@@ -46,8 +46,11 @@ export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: 
  */
 export type ApplyMergeEvent = (e: MergeEvent) => Promise<void>;
 
-/** What a pass asks of an `ApplyMergeEvent` that holds events back (PassCtx.applied, PassCtx.kept). */
-export type HeldMergeEvents = { applied?: (kind?: MergeEvent["kind"]) => Promise<void>; kept?: () => Promise<void> };
+/**
+ * What a pass asks of an `ApplyMergeEvent` that holds events back (PassCtx.applied, PassCtx.kept). `takeOver` is given the repo's
+ * merge events an earlier pass stored and did not write; true when it wrote any.
+ */
+export type HeldMergeEvents = { applied?: PassCtx["applied"]; kept?: PassCtx["kept"]; takeOver?: (rows: readonly InboxRow[]) => Promise<boolean> };
 
 export interface MergeAdapter {
   /**
@@ -71,7 +74,7 @@ export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; lo
 
 /** The adapter over the train. */
 export const mergeAdapter: MergeAdapter = {
-  run: (db, repo, job, apply, o) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}) }),
+  run: (db, repo, job, apply, o) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}) }),
 };
 
 const refOf = (repo: string, n: number) => `${repo}#${n}`;
@@ -124,7 +127,11 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         // merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused). Item steps take
         // no queue lease, so both are read in one snapshot: a PR whose pause starts or lifts meanwhile is in one of them.
         // One wave reads one snapshot (Db.together).
-        const [queued, paused, dryRun, off, tracked] = await db.together(() => Promise.all([mergeQueueRows(db, repo), mergePausedRows(db, repo), mergeDryRun(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db)]));
+        const read = () => db.together(() => Promise.all([mergeQueueRows(db, repo), mergePausedRows(db, repo), mergeDryRun(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db), deps.takeOver ? mergeEventsKept(db, repo) : []]));
+        let first = await read();
+        // What a killed pass told and did not write comes before anything this one decides: the queue is read again after it.
+        if (first[5].length && (await deps.takeOver!(first[5]))) first = await read();
+        const [queued, paused, dryRun, off, tracked] = first;
         seen = new Set(queued.map(markOf));
         const why = tracked.get(repo)?.enabled === false ? repoDisabledText(repo) : off ? trainOffText(repo, off) : null;
         if (why !== null) {
@@ -159,7 +166,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
  * outside world (`deps`) and failure seams given.
  */
 export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; apply: ApplyMergeEvent; deps: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void } & HeldMergeEvents): Promise<TrainPassResult> {
-  const r = await runQueue(p.db, p.repo, p.job, { train: p.deps, apply: p.apply, ...(p.applied ? { applied: p.applied } : {}), ...(p.kept ? { kept: p.kept } : {}), ...(p.failure ? { failure: p.failure } : {}), ...(p.log ? { log: p.log } : {}) });
+  const r = await runQueue(p.db, p.repo, p.job, { train: p.deps, apply: p.apply, ...(p.applied ? { applied: p.applied } : {}), ...(p.kept ? { kept: p.kept } : {}), ...(p.takeOver ? { takeOver: p.takeOver } : {}), ...(p.failure ? { failure: p.failure } : {}), ...(p.log ? { log: p.log } : {}) });
   return { events: r.events, cars: r.batches.map((b) => ({ repo: b.repo, car: b.batch, change: b.change })) };
 }
 

@@ -482,8 +482,8 @@ export type PassCtx = {
   emit: (e: MergeEvent) => Promise<void>;
   /** Resolves once every event told is written; with `kind`, those told are written when one of that kind is among them. */
   applied?: (kind?: MergeEvent["kind"]) => Promise<void>;
-  /** Resolves once a stop of the job loses none of the events told. */
-  kept?: () => Promise<void>;
+  /** Resolves once a stop of the job loses none of the events told; with `write`, once they are written. */
+  kept?: (o?: { write?: boolean }) => Promise<void>;
   log: (line: string) => void;
   /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
   dryRun: boolean;

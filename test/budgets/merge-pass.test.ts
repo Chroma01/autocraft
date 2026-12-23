@@ -10,6 +10,7 @@ import { recordCarLanded } from "../../src/data/merge/index.ts";
 import type { StatRow } from "../../src/data/jobs/types.ts";
 import { AUTO_RULE } from "../../src/item/contract.ts";
 import { forgetFactsCaches, installFactsDeps } from "../../src/item/facts.ts";
+import { withSharedReads } from "../../src/item/pass-reads.ts";
 import { mergeTeller } from "../../src/item/merge-tell.ts";
 import { forgetTold } from "../../src/merge/train/pass.ts";
 import { mergeStep } from "../../src/runner/core-steps.ts";
@@ -70,7 +71,10 @@ const CAR_SIZE = 25;
  */
 const REBUILD_TRIPS = 35, REBUILD_CAR_TRIPS = 8, REBUILD_CAR_STATEMENTS = 14;
 
-for (const by of ["maint", AUTO_RULE]) {
+/** Statements of a PR's step in the round's one write: its history line and its row, and for a rule's approval the review it starts. */
+const REBUILD_PR_STATEMENTS = { maint: 2, [AUTO_RULE]: 3 };
+
+for (const [by, perUnit] of Object.entries(REBUILD_PR_STATEMENTS)) {
   test(`a merge job that rebuilds a car after one of its PRs left costs nothing more for each PR in it (approved by ${by})`, async () => {
     const { one } = await expectBudget(`merge job, car rebuild (${by})`, async (k) => {
       forgetTold();
@@ -86,13 +90,17 @@ for (const by of ["maint", AUTO_RULE]) {
           assert.equal(merge.told.get("joined-car"), k, "every PR left in the car joins a rebuilt one");
         },
       };
-    }, { perUnit: PER_PR, chunk: CAR_SIZE, perChunk: REBUILD_CAR_STATEMENTS, tripsPerChunk: REBUILD_CAR_TRIPS });
+    }, { perUnit, tripsPerUnit: 0, chunk: CAR_SIZE, perChunk: REBUILD_CAR_STATEMENTS, tripsPerChunk: REBUILD_CAR_TRIPS });
     assert.ok(one.roundTrips <= REBUILD_TRIPS, `${one.roundTrips} round trips, budget ${REBUILD_TRIPS}`);
   });
 }
 
 /** Round trips of what a landing tells its PRs: `merge-started` before its push, and `merged` at the end of its pass. */
 const STARTED_TRIPS = 3, MERGED_TRIPS = 8;
+/** Statements of a PR's step in each of the two writes. */
+const STARTED_STATEMENTS = 3, MERGED_STATEMENTS = 3;
+/** Runs `fn` as the merge job runs a pass. */
+const inPass = (on: Db, fn: () => Promise<void>) => asJob(on, () => withSharedReads(on, fn));
 
 test("a landing tells all its PRs that it started, and that they merged, in a fixed number of round trips", async () => {
   const head = (n: number) => `${n}`.padEnd(40, "a");
@@ -110,8 +118,8 @@ test("a landing tells all its PRs that it started, and that they merged, in a fi
   };
   const start = await expectBudget("merge events, landing starts", async (k) => {
     const { w, started } = await landing(k);
-    return { db: w.db, file: w.file, run: started };
-  }, { perUnit: 0 });
+    return { db: w.db, file: w.file, run: (on) => inPass(on, () => started(on)) };
+  }, { perUnit: STARTED_STATEMENTS, tripsPerUnit: 0 });
   assert.ok(start.many.roundTrips <= STARTED_TRIPS, `${start.many.roundTrips} round trips, budget ${STARTED_TRIPS}`);
   const end = await expectBudget("merge events, landed", async (k) => {
     const { w, car, started } = await landing(k);
@@ -119,15 +127,18 @@ test("a landing tells all its PRs that it started, and that they merged, in a fi
     await recordCarLanded(w.db, { repo: "app", car, at: AT, mainSha: "c".repeat(40), runId: "test", by: "test", members: members(k) });
     return {
       db: w.db, file: w.file,
-      run: async (on) => {
+      close: async () => {
+        assert.deepEqual(await w.rows("SELECT DISTINCT state FROM item_state WHERE repo = 'app'"), [{ state: "merged" }]);
+        assert.deepEqual(await w.rows("SELECT id FROM item_event_inbox"), []);
+      },
+      run: (on) => inPass(on, async () => {
         const teller = mergeTeller(on, { now: () => AT, log: assert.fail });
         for (const m of members(k)) await teller.tell({ kind: "merged", item: { repo: "app", number: m.number }, head: m.head, sha: "c".repeat(40), by: null });
         await teller.kept();
         await teller.finish([{ repo: "app", batch: car, change: "landed" }]);
-        assert.deepEqual(await w.rows("SELECT DISTINCT state FROM item_state WHERE repo = 'app'"), [{ state: "merged" }]);
-        assert.deepEqual(await w.rows("SELECT id FROM item_event_inbox"), []);
-      },
+      }),
     };
-  }, { perUnit: 0 });
+  }, { perUnit: MERGED_STATEMENTS, tripsPerUnit: 0 });
+  if (process.env.SITES) for (const m of [start, end]) console.log([...m.many.sites].filter(([, v]) => v.roundTrips).map(([k, v]) => `${v.roundTrips} rt ${v.statements} st ${k.replace(/file:\S*\/src/g, "src")}`).join("\n"), "\n");
   assert.ok(end.many.roundTrips <= MERGED_TRIPS, `${end.many.roundTrips} round trips, budget ${MERGED_TRIPS}`);
 });
