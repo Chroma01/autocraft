@@ -48,54 +48,55 @@ export const restMergeable: RestRead = async (repo, number) => {
 };
 
 /**
- * Counts the reads of one repo's PRs that showed an unknown state, and drops the marks of those now known, closed or at a new head.
- * Returns the open PRs due for the REST request: READS_BEFORE_REQUEST reads at the head and not requested yet. `loaded`: the
- * marks as loadUnknownMarks read them, for a caller that notes several repos after one read (each touches only its own marks).
+ * Counts the reads of PRs (of any repos) that showed an unknown state, and drops the marks of those now known, closed or at a new
+ * head. Returns the open PRs due for the REST request: READS_BEFORE_REQUEST reads at the head and not requested yet, each with its
+ * mark as stored. One read of the marks and one write, however many PRs and repos.
  */
-export async function noteUnknown(db: Db, repo: string, read: readonly PrChecks[], at: string, loaded?: ReadonlyMap<string, UnknownMark>): Promise<number[]> {
+export async function noteUnknown(db: Db, read: readonly PrChecks[], at: string): Promise<UnknownPr[]> {
   if (!read.length) return [];
-  const marks = loaded ?? await loadUnknownMarks(db);
-  const put: UnknownMark[] = [], putFor: number[] = [], drop: number[] = [];
+  const marks = await loadUnknownMarks(db);
+  const put: UnknownPr[] = [], drop: ItemRef[] = [];
+  const repos = new Set(read.map((r) => r.repo)), ids = new Set(read.map((r) => idOf(r.repo, r.number)));
   // A mark left by a PR the read no longer follows (its goal ended) goes after a week; one still unknown then is counted afresh.
   const old = new Date(Date.parse(at) - MARK_DAYS * 86_400_000).toISOString();
   for (const [id, m] of marks) {
-    const n = Number(id.slice(id.lastIndexOf("#") + 1));
-    if (id.startsWith(`${repo}#`) && m.since < old && !read.some((r) => r.number === n)) drop.push(n);
+    const cut = id.lastIndexOf("#"), repo = id.slice(0, cut);
+    if (repos.has(repo) && m.since < old && !ids.has(id)) drop.push({ repo, number: Number(id.slice(cut + 1)) });
   }
   for (const r of read) {
-    const m = marks.get(idOf(repo, r.number));
-    if (r.state !== "OPEN" || known(r.mergeable)) { if (m) drop.push(r.number); continue; }
-    const same = m && m.head === r.head_oid;
-    put.push(same ? { ...m, reads: m.reads + 1 } : { head: r.head_oid, since: at, reads: 1, requested: false, stuck: false });
-    putFor.push(r.number);
+    const m = marks.get(idOf(r.repo, r.number));
+    if (r.state !== "OPEN" || known(r.mergeable)) { if (m) drop.push({ repo: r.repo, number: r.number }); continue; }
+    const mark = m && m.head === r.head_oid ? { ...m, reads: m.reads + 1 } : { head: r.head_oid, since: at, reads: 1, requested: false, stuck: false };
+    put.push({ repo: r.repo, number: r.number, mark });
   }
-  if (drop.length || put.length) await db.write(async () => {
-    await removeLaneState(db, drop.map((n) => ({ kind: "mark", step: `${STEP}${n}`, repo })));
-    await saveLaneState(db, put.map((m, i) => ({ kind: "mark", step: `${STEP}${putFor[i]}`, repo, value: JSON.stringify(m) })));
-  });
-  return put.flatMap((m, i) => (m.reads >= READS_BEFORE_REQUEST && !m.requested && !m.stuck ? [putFor[i]!] : []));
+  if (drop.length && put.length) await db.write(async () => { await dropMarks(db, drop); await saveMarks(db, put); });
+  else if (drop.length) await dropMarks(db, drop);
+  else await saveMarks(db, put);
+  return put.filter(({ mark: m }) => m.reads >= READS_BEFORE_REQUEST && !m.requested && !m.stuck);
 }
 
+type ItemRef = { repo: string; number: number };
+/** A PR whose mergeable state is unknown, with its mark. */
+export type UnknownPr = ItemRef & { mark: UnknownMark };
+
+const dropMarks = async (db: Db, prs: readonly ItemRef[]): Promise<void> => { await removeLaneState(db, prs.map((p) => ({ kind: "mark", step: `${STEP}${p.number}`, repo: p.repo }))); };
+const saveMarks = (db: Db, prs: readonly UnknownPr[]): Promise<void> =>
+  saveLaneState(db, prs.map((p) => ({ kind: "mark", step: `${STEP}${p.number}`, repo: p.repo, value: JSON.stringify(p.mark) })));
+
 /**
- * Requests each PR of `numbers` from GitHub's REST endpoint, once per head. Returns those GitHub answered for (their checks are to be
- * read again) and those it did not, now marked stuck. A failed request leaves the PR for the next read.
+ * Requests each PR of `prs` (as noteUnknown gives them) from GitHub's REST endpoint, once per head. Returns those GitHub answered for
+ * (their checks are to be read again) and those it did not, now marked stuck. A failed request leaves the PR for the next read.
  */
-export async function requestUnknown(db: Db, repo: string, numbers: readonly number[], read: RestRead, log: (line: string) => void = () => {}): Promise<{ answered: number[]; stuck: { number: number; head: string }[] }> {
-  const answered: number[] = [], stuck: { number: number; head: string }[] = [];
-  if (!numbers.length) return { answered, stuck };
-  const marks = await loadUnknownMarks(db);
-  const put: { n: number; m: UnknownMark }[] = [];
-  for (const n of numbers) {
-    const m = marks.get(idOf(repo, n));
-    if (!m) continue;
-    let state: string | null;
-    try { state = await read(repo, n); } catch (e) { log(`CI read: ${repo}#${n}: the REST read of its mergeable state failed: ${e instanceof Error ? e.message : String(e)}`); continue; }
-    const now = { ...m, requested: true, stuck: state === null };
-    put.push({ n, m: now });
-    if (state === null) stuck.push({ number: n, head: m.head });
-    else answered.push(n);
+export async function requestUnknown(db: Db, prs: readonly UnknownPr[], read: RestRead, log: (line: string) => void = () => {}): Promise<{ answered: UnknownPr[]; stuck: UnknownPr[] }> {
+  const put: UnknownPr[] = [];
+  for (const { repo, number, mark } of prs) {
+    try {
+      put.push({ repo, number, mark: { ...mark, requested: true, stuck: (await read(repo, number)) === null } });
+    } catch (e) { log(`CI read: ${repo}#${number}: the REST read of its mergeable state failed: ${e instanceof Error ? e.message : String(e)}`); }
   }
-  await saveLaneState(db, put.map(({ n, m }) => ({ kind: "mark", step: `${STEP}${n}`, repo, value: JSON.stringify(m) })));
-  if (put.length) log(`CI read: ${repo}: asked GitHub to compute the mergeable state of ${put.map((p) => `#${p.n}`).join(", ")}${stuck.length ? `; still unknown: ${stuck.map((s) => `#${s.number}`).join(", ")}` : ""}`);
+  await saveMarks(db, put);
+  const answered = put.filter((p) => !p.mark.stuck), stuck = put.filter((p) => p.mark.stuck);
+  const named = (list: readonly UnknownPr[]) => list.map((p) => `${p.repo}#${p.number}`).join(", ");
+  if (put.length) log(`CI read: asked GitHub to compute the mergeable state of ${named(put)}${stuck.length ? `; still unknown: ${named(stuck)}` : ""}`);
   return { answered, stuck };
 }

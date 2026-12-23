@@ -1,5 +1,5 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, sized by the repo's checks per head, stored in pr_checks.
-import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
+import { CHECKS_PER_QUERY, MERGE_CHECK_NAME, type ItemEvent } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ghRepo } from "../owners.ts";
 import { optionalChecks } from "../optional-checks.ts";
@@ -228,9 +228,10 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
  * Stores checks rows and what follows from them (approvable runs). Each part reads its
  * rows in one query per batch and writes in multi-row statements: on Postgres every statement is a network round trip.
  * `checks-changed` goes only for PRs whose stored reading changed (readingsOf), in the same write: the CI read polls every
- * PR waiting on its checks each minute, and a reading that repeats the stored one gives the reducer nothing new.
+ * PR waiting on its checks each minute, and a reading that repeats the stored one gives the reducer nothing new. `more`: events of
+ * the same reading, sent with them, so the reducer takes each PR's in one step.
  */
-export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISOString()): Promise<void> {
+export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISOString(), more: readonly ItemEvent[] = []): Promise<void> {
   // A PR read twice keeps its last reading: a multi-row upsert cannot touch one row twice.
   rows = [...new Map(rows.map((r) => [`${r.repo}#${r.number}`, r])).values()];
   if (!rows.length) return;
@@ -251,7 +252,7 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
     // A rerun marked after the read before this one (markChecksRerun) is settled by this read, even when the reading repeats.
     const reran = (k: string): boolean => { const b = before.get(k); return !!b?.rerunAt && !!b.fetchedAt && b.rerunAt >= b.fetchedAt; };
     const changed = rows.filter((r) => { const k = `${r.repo}#${r.number}`; return before.get(k)?.sig !== after.get(k)?.sig || reran(k); });
-    await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null, read_at: at })));
+    await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null, read_at: at })), more);
   });
   await learnFlakesAfterRerun(db, rows, before, at);
 }

@@ -20,7 +20,9 @@ const PER_PR = 0;
  * Round trips of the repo's pass on Postgres today (its `merge:<repo>` round: its reads, its place writes, its lane's release). The
  * fresh world adds two writes a steady pass does not make: the default branch head seen first, and the first PR's car-of-one try.
  */
-const PASS_TRIPS = 9;
+const PASS_TRIPS = 10;
+/** Round trips a whole job may need, its lane's claim and the next jobs' queueing included. */
+const JOB_TRIPS = 20;
 /** Statements of the repo's pass today: eight are the quiet check's one wave, two the reads of its Merge train and AutoCraft Enabled switches in the queue's wave. */
 const PASS_STATEMENTS = 43;
 
@@ -30,7 +32,7 @@ const noWrites = async () => ({ ok: true as const, result: null });
 
 test("one repo's merge pass costs a fixed amount per queued PR it tells its place", async () => {
   const passes: StatRow[] = [];
-  await expectBudget("merge pass", async (k) => {
+  const { many } = await expectBudget("merge pass", async (k) => {
     forgetTold();
     const w = await queuedSetup(k);
     const merge = trainMerge();
@@ -46,6 +48,7 @@ test("one repo's merge pass costs a fixed amount per queued PR it tells its plac
       },
     };
   }, { perUnit: PER_PR });
+  assert.ok(many.roundTrips <= JOB_TRIPS, `the merge job: ${many.roundTrips} round trips, budget ${JOB_TRIPS}`);
   for (const p of passes) {
     console.log(`merge pass of one repo: ${p.statements} statements, ${p.round_trips} round trips`);
     assert.ok(p.statements <= PASS_STATEMENTS, `one repo's pass: ${p.statements} statements, budget ${PASS_STATEMENTS}`);

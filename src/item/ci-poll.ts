@@ -5,13 +5,13 @@
 import type { Db } from "../db/index.ts";
 import { Transient, type Querier } from "../mirror.ts";
 import { isRateLimited } from "../github/unsent.ts";
-import { CHECKS_PER_QUERY, checksPerQuery, checksQueryTimedOut, learnContexts, parseChecks, prChecksFields, refreshChecks, saveChecks, type Overall, type PrChecks } from "../github/pr-checks.ts";
+import { CHECKS_PER_QUERY, checksPerQuery, checksQueryTimedOut, learnContexts, parseChecks, prChecksFields, saveChecks, type Overall, type PrChecks } from "../github/pr-checks.ts";
 import { ciReadRows, type CiReadRow } from "../data/item/index.ts";
 import { SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 import { perAlias, type Answer, type Field } from "../github/aliased.ts";
 import { ghNameOf, ownerOf } from "../owners.ts";
 import { emit } from "./events.ts";
-import { loadUnknownMarks, noteUnknown, requestUnknown, restMergeable, type RestRead } from "../merge/mergeable.ts";
+import { noteUnknown, requestUnknown, restMergeable, type RestRead } from "../merge/mergeable.ts";
 import { CI_READ_PER_REPO, type ItemEvent } from "./contract.ts";
 
 /** Least time between two reads of a PR's checks that only poll (CORE_TIMERS "CI read" in src/stages/registry.ts). */
@@ -155,37 +155,18 @@ function addError(failed: Map<string, string>, repo: string, error: string): voi
   failed.set(repo, before === undefined ? error : before.split("; ").includes(error) ? before : `${before}; ${error}`);
 }
 
+/** What one round of the CI read did: the checks stored, by repo; the repos it failed on; those with a part not read; the queries. */
+type Round = { saved: Map<string, PrChecks[]>; failed: Map<string, string>; left: Set<string>; queries: number; sent: number };
+
 /**
- * Reads the checks of the PRs due, several repos per query (readPlan), stores them together, then follows up each repo's
- * mergeable states; a repo whose read fails is reported in its pass and the others go on. A query GitHub fails as a whole is
- * asked again one repo at a time (src/github/aliased.ts perAlias), so a repo that cannot be read fails only its own pass; a
- * rate limit fails every repo of the queries it stops. A repo read in several parts keeps the parts that read when another
- * fails: they are stored and followed up, and its pass reports the failed part's error with the count it read. A due PR the
- * answer has no node for (GitHub returned it, or the repository, as null) is an error of its repo's pass too, beside what it read.
- * `querier` is called only when a PR is due. A PR whose mergeable state stayed unknown for READS_BEFORE_REQUEST reads is
- * requested once per head through `rest` (src/merge/mergeable.ts; null: never): an answer is read back with its checks, and no
- * answer marks it stuck and emits `mergeable-changed` (unknown), so next() takes it up.
- * `o.timeUp` is asked before each query after the first: once true, or once asking it fails, no further query is sent, what was
- * read is stored and followed up as above, and each repo with a part not read comes back with `left` (and no error of its own);
- * its PRs stay due, and readPlan puts it first in the next read.
+ * Reads the checks of the PRs of `due` (readPlan) and stores them together, each PR's `mergeable-changed` event (mergeableEvents)
+ * with its row, so they reach the reducer in one step with its `checks-changed`.
  */
-export async function readCi(db: Db, querier: () => Querier, now: string, log: (line: string) => void = () => {}, rest: RestRead | null = restMergeable, o: { timeUp?: () => Promise<boolean> } = {}): Promise<CiReadPass[]> {
-  const due = await ciReadDue(db, now);
-  if (!due.size) return [];
-  const q = querier();
+async function readRound(db: Db, q: Querier, due: ReadonlyMap<string, readonly CiReadRow[]>, log: (line: string) => void, timeUp: () => Promise<boolean>): Promise<Round> {
   const { queries, failed } = readPlan(due, (repo) => checksPerQuery(db, repo));
-  const read = new Map<string, PrChecks[]>();
+  const read: PrChecks[] = [];
   const left = new Set<string>();
   let sent = queries.length;
-  // A time check that fails counts as time up: what was read is still stored, and the rest waits for the next job.
-  const timeUp = async (): Promise<boolean> => {
-    try {
-      return !!o.timeUp && (await o.timeUp());
-    } catch (e) {
-      log(`CI read: the job's time could not be read (${e instanceof Error ? e.message : String(e)}); the rest waits for the next job`);
-      return true;
-    }
-  };
   for (const [i, parts] of queries.entries()) {
     if (i > 0 && (await timeUp())) {
       sent = i;
@@ -199,7 +180,7 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
     } catch (e) {
       // GitHub gave up on the query: its repos' next reads are asked in smaller parts.
       if (e instanceof Transient && !isRateLimited(e)) for (const repo of new Set(parts.map((p) => p.repo))) checksQueryTimedOut(db, repo);
-      for (const p of parts) addError(failed, p.repo, e instanceof Error ? e.message : String(e));
+      for (const p of parts) addError(failed, p.repo, messageOf(e));
       continue;
     }
     parts.forEach((p, k) => {
@@ -207,80 +188,103 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
       if ("error" in a) { addError(failed, p.repo, a.error); return; }
       const parsed = parseChecks(p.repo, (a.node ?? {}) as Parameters<typeof parseChecks>[1]);
       learnContexts(db, p.repo, parsed);
-      read.set(p.repo, [...(read.get(p.repo) ?? []), ...parsed]);
+      read.push(...parsed);
       // A PR GitHub gave no node for (null, or the repository itself null) has no reading: its repo's pass says so.
       const got = new Set(parsed.map((c) => c.number));
       const missing = p.numbers.filter((n) => !got.has(n));
-      if (missing.length) {
-        const error = `GitHub returned no pull request for ${missing.map((n) => `#${n}`).join(", ")} in the checks query`;
-        addError(failed, p.repo, error);
-      }
+      if (missing.length) addError(failed, p.repo, `GitHub returned no pull request for ${missing.map((n) => `#${n}`).join(", ")} in the checks query`);
     });
   }
   // The parts of a repo that did read are kept when another part of it failed. Stored together: each saveChecks takes the write
   // lock once, for up to SAVE_CHECKS_ROWS PRs of any repos; only the rows of a batch that failed are lost.
-  const rows = [...read.values()].flat();
   const saved = new Map<string, PrChecks[]>();
-  for (let i = 0; i < rows.length; i += SAVE_CHECKS_ROWS) {
-    const part = rows.slice(i, i + SAVE_CHECKS_ROWS);
+  for (let i = 0; i < read.length; i += SAVE_CHECKS_ROWS) {
+    const part = read.slice(i, i + SAVE_CHECKS_ROWS);
     try {
-      await saveChecks(db, part);
+      await saveChecks(db, part, undefined, mergeableEvents(due, part));
       for (const r of part) saved.set(r.repo, [...(saved.get(r.repo) ?? []), r]);
     } catch (e) {
-      for (const r of part) failed.set(r.repo, e instanceof Error ? e.message : String(e));
+      for (const repo of new Set(part.map((r) => r.repo))) addError(failed, repo, messageOf(e));
     }
   }
-  const out: CiReadPass[] = [];
-  const leftOf = (repo: string): { left?: true } => (left.has(repo) ? { left: true } : {});
-  for (const [repo, error] of failed) {
-    log(`CI read: ${repo}: ${error}`);
-    if (!saved.has(repo)) out.push({ repo, read: 0, error, ...leftOf(repo) });
-  }
-  for (const repo of left) if (!saved.has(repo) && !failed.has(repo)) out.push({ repo, read: 0, left: true });
-  const marks = saved.size ? await loadUnknownMarks(db) : new Map();
-  for (const [repo, checks] of saved) {
-    // A repo with a failed part keeps its error in the pass, beside the count of the PRs it did read.
-    const partError = failed.get(repo);
+  return { saved, failed, left, queries: queries.length, sent };
+}
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/**
+ * Reads the checks of the PRs due, several repos per query (readPlan), stores them together, then follows up the unknown
+ * mergeable states of all of them at once; a repo whose read fails is reported in its pass and the others go on. A query GitHub
+ * fails as a whole is asked again one repo at a time (src/github/aliased.ts perAlias), so a repo that cannot be read fails only
+ * its own pass; a rate limit fails every repo of the queries it stops. A repo read in several parts keeps the parts that read
+ * when another fails: they are stored and followed up, and its pass reports the failed part's error with the count it read. A due
+ * PR the answer has no node for (GitHub returned it, or the repository, as null) is an error of its repo's pass too, beside what
+ * it read. `querier` is called only when a PR is due. A PR whose mergeable state stayed unknown for READS_BEFORE_REQUEST reads is
+ * requested once per head through `rest` (src/merge/mergeable.ts; null: never): an answer is read back with its checks, and no
+ * answer marks it stuck and emits `mergeable-changed` (unknown), so next() takes it up.
+ * `o.timeUp` is asked before each query after the first: once true, or once asking it fails, no further query is sent, what was
+ * read is stored and followed up as above, and each repo with a part not read comes back with `left` (and no error of its own);
+ * its PRs stay due, and readPlan puts it first in the next read. The database round trips do not grow with the PRs or the repos
+ * (test/budgets/ci-read.test.ts).
+ */
+export async function readCi(db: Db, querier: () => Querier, now: string, log: (line: string) => void = () => {}, rest: RestRead | null = restMergeable, o: { timeUp?: () => Promise<boolean> } = {}): Promise<CiReadPass[]> {
+  const due = await ciReadDue(db, now);
+  if (!due.size) return [];
+  const q = querier();
+  // A time check that fails counts as time up: what was read is still stored, and the rest waits for the next job.
+  const timeUp = async (): Promise<boolean> => {
     try {
-      const before = due.get(repo) ?? [];
-      await emitMergeable(db, before, checks);
-      const unknown = await noteUnknown(db, repo, checks, now, marks);
-      if (rest && unknown.length) {
-        const asked = await requestUnknown(db, repo, unknown, rest, log);
-        if (asked.answered.length) {
-          const again = await refreshChecks(db, q, repo, asked.answered, log);
-          await emitMergeable(db, before, again);
-          await noteUnknown(db, repo, again, now);
-        }
-        const at = new Date().toISOString();
-        if (asked.stuck.length) await emit(db, ...asked.stuck.map((s): ItemEvent => ({ item: { repo, number: s.number }, at, key: `mergeable-stuck:${s.head}`, kind: "mergeable-changed", mergeable: "unknown" })));
-      }
-      out.push({ repo, read: checks.length, ...(partError !== undefined ? { error: partError } : {}), ...leftOf(repo) });
+      return !!o.timeUp && (await o.timeUp());
     } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      log(`CI read: ${repo}: ${error}`);
-      out.push({ repo, read: checks.length, error: partError !== undefined ? `${partError}; ${error}` : error, ...leftOf(repo) });
+      log(`CI read: the job's time could not be read (${messageOf(e)}); the rest waits for the next job`);
+      return true;
     }
+  };
+  const { saved, failed, left, queries, sent } = await readRound(db, q, due, log, timeUp);
+  const readRows = [...saved.values()].flat();
+  try {
+    await followUnknown(db, q, due, readRows, now, log, rest, timeUp);
+  } catch (e) {
+    for (const repo of saved.keys()) addError(failed, repo, messageOf(e));
   }
-  const stored = [...saved.values()].reduce((n, c) => n + c.length, 0);
-  log(`CI read: ${stored} PRs of ${saved.size} repos in ${sent} queries${failed.size ? `, ${failed.size} repos failed (in whole or in part)` : ""}`);
-  return out;
+  for (const [repo, error] of failed) log(`CI read: ${repo}: ${error}`);
+  log(`CI read: ${readRows.length} PRs of ${saved.size} repos in ${sent} of ${queries} queries${failed.size ? `, ${failed.size} repos failed (in whole or in part)` : ""}`);
+  return [...new Set([...failed.keys(), ...left, ...saved.keys()])].map((repo): CiReadPass => ({
+    repo, read: saved.get(repo)?.length ?? 0, ...(failed.has(repo) ? { error: failed.get(repo)! } : {}), ...(left.has(repo) ? { left: true } : {}),
+  }));
+}
+
+/** Counts the unknown mergeable states of `read`, and requests those due for it: see readCi. */
+async function followUnknown(db: Db, q: Querier, due: ReadonlyMap<string, readonly CiReadRow[]>, read: readonly PrChecks[], now: string, log: (line: string) => void, rest: RestRead | null, timeUp: () => Promise<boolean>): Promise<void> {
+  const unknown = await noteUnknown(db, read, now);
+  if (!rest || !unknown.length) return;
+  const { answered, stuck } = await requestUnknown(db, unknown, rest, log);
+  if (stuck.length) {
+    const at = new Date().toISOString();
+    const events = stuck.map((s): ItemEvent => ({ item: { repo: s.repo, number: s.number }, at, key: `mergeable-stuck:${s.mark.head}`, kind: "mergeable-changed", mergeable: "unknown" }));
+    // In a write, so the events reach the reducer as one page.
+    await db.write(() => emit(db, ...events));
+  }
+  if (!answered.length) return;
+  const ids = new Set(answered.map((p) => `${p.repo}#${p.number}`));
+  const again = new Map([...due].map(([repo, rows]) => [repo, rows.filter((r) => ids.has(`${repo}#${r.number}`))] as const).filter(([, rows]) => rows.length));
+  const second = await readRound(db, q, again, log, timeUp);
+  await noteUnknown(db, [...second.saved.values()].flat(), now);
+  // A PR not read again stays due: its state is still unknown.
+  for (const [repo, error] of second.failed) log(`CI read: ${repo}: not read again after GitHub was asked for its mergeable state: ${error}`);
 }
 
 /**
- * `mergeable-changed` for a PR whose mergeable state GitHub now reports as known at the head the mirror has, where the stored
- * one was not: the checks event of the same reading is keyed by the checks alone, so it does not carry the change.
+ * `mergeable-changed` for each PR whose mergeable state GitHub now reports as known at the head the mirror has, where the stored
+ * one was not: the reducer drops a merge refusal on it, which it does not on `checks-changed`.
  */
-async function emitMergeable(db: Db, before: readonly CiReadRow[], read: readonly { number: number; head_oid: string; mergeable: string | null }[]): Promise<void> {
-  const was = new Map(before.map((r) => [r.number, r]));
+function mergeableEvents(due: ReadonlyMap<string, readonly CiReadRow[]>, read: readonly { repo: string; number: number; head_oid: string; mergeable: string | null }[]): ItemEvent[] {
+  const was = new Map([...due.values()].flat().map((r) => [`${r.repo}#${r.number}`, r]));
   const at = new Date().toISOString();
-  const events: ItemEvent[] = [];
-  for (const r of read) {
-    const b = was.get(r.number);
-    if (!b || !knownMergeable(r.mergeable) || b.head !== r.head_oid) continue;
-    if (b.checksHead === r.head_oid && b.mergeable === r.mergeable) continue;
-    const mergeable = r.mergeable === "MERGEABLE" ? "mergeable" : "conflicting";
-    events.push({ item: { repo: b.repo, number: b.number }, at, key: `mergeable:${r.mergeable}:${r.head_oid}`, kind: "mergeable-changed", mergeable });
-  }
-  if (events.length) await emit(db, ...events);
+  return read.flatMap((r): ItemEvent[] => {
+    const b = was.get(`${r.repo}#${r.number}`);
+    if (!b || !knownMergeable(r.mergeable) || b.head !== r.head_oid) return [];
+    if (b.checksHead === r.head_oid && b.mergeable === r.mergeable) return [];
+    return [{ item: { repo: b.repo, number: b.number }, at, key: `mergeable:${r.mergeable}:${r.head_oid}`, kind: "mergeable-changed", mergeable: r.mergeable === "MERGEABLE" ? "mergeable" : "conflicting" }];
+  });
 }

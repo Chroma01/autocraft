@@ -61,20 +61,20 @@ test("a car's timed landing refusal shows on its members' wait until its time, t
 test("an unknown mergeable state is requested once after a run of reads, and the PR stays in the merge queue", async () => {
   const w = (current = await (await world()).repo());
   const read = (mergeable: string | null, head = "sha9"): PrChecks[] => [{ repo: "app", number: 9, head_oid: head, state: "OPEN", is_draft: false, overall: "success", checks: [], mergeable, maintainer_can_modify: true }];
-  let due: number[] = [];
-  for (let i = 0; i < READS_BEFORE_REQUEST; i++) due = await noteUnknown(w.db, "app", read("UNKNOWN"), T1);
-  assert.deepEqual(due, [9], "requested after the run of unknown reads");
+  let due: Awaited<ReturnType<typeof noteUnknown>> = [];
+  for (let i = 0; i < READS_BEFORE_REQUEST; i++) due = await noteUnknown(w.db, read("UNKNOWN"), T1);
+  assert.deepEqual(due.map((p) => p.number), [9], "requested after the run of unknown reads");
   let asked = 0;
-  const r = await requestUnknown(w.db, "app", due, async () => { asked++; return null; });
+  const r = await requestUnknown(w.db, due, async () => { asked++; return null; });
   assert.deepEqual(r.stuck.map((s) => s.number), [9]);
-  assert.deepEqual(await noteUnknown(w.db, "app", read("UNKNOWN"), T1), [], "once per head");
+  assert.deepEqual(await noteUnknown(w.db, read("UNKNOWN"), T1), [], "once per head");
   assert.equal(asked, 1);
 
   // The train builds its cars with git: GitHub's unknown state holds no PR out of the merge queue.
   const unknown = next(facts({ merge: { ...MERGE, mergeable: "unknown" } }));
   assert.equal(unknown.type, "merge", unknown.why);
 
-  await noteUnknown(w.db, "app", read("MERGEABLE"), T1);
+  await noteUnknown(w.db, read("MERGEABLE"), T1);
 });
 
 // ---- next() facts -------------------------------------------------------------------------------------------------------------
