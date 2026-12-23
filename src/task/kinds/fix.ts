@@ -41,10 +41,13 @@ export const fixKind: KindModule = {
     const description = descriptionOf(report, parts);
     const listed = task.trigger.outside ?? [];
     const outside = outsideOutcomes(report, listed);
-    const also = { ...(description && { description }), ...(outside.length && { outside }), ...(listed.length && { outsideN: Math.max(...listed.map((p) => p.n)) }) };
+    const found = { ...(outside.length && { outside }), ...(listed.length && { outsideN: Math.max(...listed.map((p) => p.n)) }) };
+    const also = { ...(description && { description }), ...found };
     const lines = outsideSummary(listed, outside);
     const r = lines ? { ...report, summary: `${report.summary.trimEnd()}\n\n${lines}` } : report;
-    return pushingEnd(r, task.item.repo, { fixedParts: parts, ...also }, report.outcome === "nothing-to-do" ? { fixedParts: parts, ...also } : {});
+    const end = pushingEnd(r, task.item.repo, { fixedParts: parts, ...also }, report.outcome === "nothing-to-do" ? { fixedParts: parts, ...also } : {});
+    // A failed end or a question keeps what the session found of the outside findings (src/item/reduce.ts outsideBlockers).
+    return end.outcome === "failed" || end.outcome === "needs-decision" ? { ...end, result: { summary: r.summary, ...end.result, ...found } } : end;
   },
 };
 

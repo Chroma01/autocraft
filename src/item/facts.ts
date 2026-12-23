@@ -19,7 +19,7 @@ import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
-import { freshOutside, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft } from "../task/outside.ts";
+import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -75,7 +75,7 @@ import { loadPassFaults } from "../runner/core-pass-faults.ts";
 import { cachedAhead, loadRouteView, ownRunner, runnerRoute, viewFor, type AheadView, type RouteView } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { ghRepo } from "../owners.ts";
-import { isFork } from "../github/pushable.ts";
+import { isFork, ownHeadRepo } from "../github/pushable.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { GITHUB_IDENTITY_KEY, identityOf, plainLogin } from "../github/identity.ts";
 import { reposKey, sharedRead } from "./pass-reads.ts";
@@ -758,18 +758,18 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
 /**
  * ReviewFacts.outside at `head` for a PR approved for merge (`approved`): from its stored outside reading (`read`, any head), its
  * parts, tasks (an update or conflict-merge task of AutoCraft's that pushed the head) and effects (an outside-read sent at the
- * head). `fixesOff`: a switch pauses its outside fix-ups (outsideFixesPaused).
+ * head). `fixesOff`: a switch pauses its outside fix-ups (outsideFixesPaused). `pushDenied`: AutoCraft cannot push to its branch.
+ * `own`: whether a login is AutoCraft's.
  */
-export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">, approved: Pick<By, "at">, head: string, tasks: readonly Task[], effects: readonly EffectRow[], fixesOff: boolean): NonNullable<ReviewFacts["outside"]> {
+export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">, approved: Pick<By, "at">, head: string, tasks: readonly Task[], effects: readonly EffectRow[], o: { fixesOff: boolean; pushDenied: boolean; own: (login: string) => boolean; now: string }): NonNullable<ReviewFacts["outside"]> {
   const r = read?.head === head && read.open ? read.open : null;
   const counts = outsideCounts(tasks, approved.at);
   const fresh = r ? freshOutside(r, row.parts) : [];
-  // The findings a live outside-only fix-up works on are fresh until its run ends: its slot is not yet used up.
-  const live = tasks.some((t) => t.kind === "fix" && t.trigger.outsideOnly === true && t.createdAt >= approved.at && (t.state === "queued" || t.state === "running"));
-  const left = fresh.length ? outsideLeft(live && !fixesOff ? { sessions: 0 } : counts, fixesOff) : undefined;
+  const left = outsideLeft({ fresh, tasks, approvedAt: approved.at, head, fixesOff: o.fixesOff, pushDenied: o.pushDenied });
+  const newer = newerActivity(read, o.own, head, effects, o.now);
   const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head && e.effect.key?.startsWith(OUTSIDE_READ_PREFIX) === true);
   const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
-  return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
+  return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), ...(newer !== undefined && { newer }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }
 
 /** ReviewFacts.changeType from the reviews since the start (newest first) and those that cover the head. */
@@ -2689,15 +2689,16 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       if (unbuildableTask(all, onto, head)) merge.unbuildable = unbuildableBase(all, ask({ kind: "questions", item: k }), onto, head, defaultHead);
     }
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
+    const github: PrFacts["github"] = {
+      state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
+      authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
+      maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
+      // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
+      ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
+    };
     const facts: PrFacts = {
       ...base, kind: "pr",
-      github: {
-        state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
-        authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
-        maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
-        // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
-        ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
-      },
+      github,
       app: identity === "app",
       ...(afterUpdate ? { afterUpdate } : {}),
       landing: landingOf(landings.get(key), {
@@ -2707,7 +2708,10 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
-      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix })) }) },
+      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
+        fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),
+        pushDenied: pushDenied(github), own: (login) => ours.has(plainLogin(login)), now,
+      }) }) },
       merge,
     };
     return facts;
@@ -2849,10 +2853,6 @@ export function unbuildableBase(tasks: readonly Task[], questions: readonly Ques
     && (q.cause.defaultHead === undefined || q.cause.defaultHead === defaultHead));
   return { base, why: "unbuildable", detail: found.detail, taskId: t.id, asked };
 }
-
-/** The PR's head repository is the pipeline account's fork of the repo: a PR AutoCraft opened on the legacy identity. */
-const ownHeadRepo = (repo: string, headRepo: string | null, pipelineLogin: string | null): boolean =>
-  !!pipelineLogin && !!headRepo && isFork({ repo, head_repo: headRepo }) && headRepo.split("/")[0]!.toLowerCase() === pipelineLogin.toLowerCase();
 
 /**
  * Where AutoCraft's merge of the default branch lands for a PR (PrFacts.landing): on AutoCraft's side while a refusal of that merge

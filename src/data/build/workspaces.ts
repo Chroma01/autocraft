@@ -78,7 +78,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
       .where("workspace_id", "in", ready).orderBy("id")),
     q.all(k.selectFrom("main.workspace_calls as c").innerJoin("main.workspaces as w", "w.id", "c.workspace_id")
       .select((eb) => {
-        const res = eb.case().when(kx.jsonValid(db, "c.result")).then(eb.ref("c.result")).end();
+        const res = kx.jsonReadable(db, "c.result");
         return ["c.workspace_id", "c.id", "c.tool", "c.started_at", "c.finished_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
           kx.jsonNum(db, res, "$.acct.ref").as("ref"), kx.jsonNum(db, res, "$.acct.ended").as("ended"), kx.jsonNum(db, res, "$.acct.later").as("later")] as const;
       })
