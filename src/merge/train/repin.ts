@@ -57,7 +57,8 @@ const REPIN_ASK_BEFORE = "the landing queue could not repin";
 
 const short = (sha: string): string => sha.slice(0, 8);
 const oneLine = (s: string, n = 200): string => s.replace(/\s+/g, " ").trim().slice(0, n);
-const CRATE = /^[A-Za-z0-9_-]{1,64}$/;
+/** Goes up when a lock command changes what it writes: a car built again at a tip then repins it anew, not with the lockfile kept from before. */
+const LOCK_RULES = 2;
 
 // ---- per ecosystem ---------------------------------------------------------------
 
@@ -205,14 +206,8 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
   return { targets, movers: [...moved].sort((a, b) => a - b), uncovered: [...uncovered].sort((a, b) => a - b) };
 }
 
-/**
- * The target's crates are the names its lock command updates. A crate a [patch] entry names is left out: once setPin moves the
- * patch's rev, the lockfile's entry no longer matches its source and `cargo update -p` refuses the name ("did not match any
- * packages"), while the update re-resolves the patched crate on its new source anyway.
- */
 export function targetOf(reader: DepReader, upstream: string, slug: string, commit: string, pins: readonly DepPin[]): RepinTarget {
-  const patched = new Set(pins.flatMap((p) => p.patched ?? []));
-  return { ecosystem: reader.ecosystem, upstream, slug, commit, crates: [...new Set(pins.flatMap((p) => p.crates))].filter((c) => !patched.has(c)).sort() };
+  return { ecosystem: reader.ecosystem, upstream, slug, commit, crates: [...new Set(pins.flatMap((p) => p.crates))].sort() };
 }
 
 // ---- the repin commit -----------------------------------------------------------------
@@ -263,12 +258,9 @@ export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">
   for (const reader of movers()) {
     const mine = plan.targets.filter((t) => t.ecosystem === reader.ecosystem);
     if (!mine.length) continue;
-    const names = [...new Set(mine.flatMap((t) => t.crates))];
-    const bad = names.find((n) => !CRATE.test(n));
-    if (bad !== undefined) return { why: `the dependency name ${JSON.stringify(bad.slice(0, 40))} cannot go on the lock command` };
     const eco = ECOSYSTEMS[reader.ecosystem]!;
     toolchain = eco.toolchain(repos);
-    steps.push(eco.step(reader.repin!.lockCommand(names), reader.repin!.lock));
+    steps.push(eco.step([...reader.repin!.lockCommand], reader.repin!.lock));
   }
   const tree = await pinnedTree(env.git, tip, plan.targets);
   const diff = async (paths: string[]): Promise<string> => await env.git.must(["diff", "--no-renames", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", env.root, tree, ...(paths.length ? ["--", ...paths] : [])]);
@@ -308,8 +300,9 @@ export function repinHook(env: RepinEnv): CarRepinHook {
       const plan = await planRepin(env.git, car, env.upstreams);
       if (plan.uncovered.length) return { kind: "uncovered", numbers: plan.uncovered };
       if (!plan.targets.length) return { kind: "none" };
-      const stored: RepinPlan = { targets: plan.targets, movers: plan.movers };
-      const had = await loadCarRepin(env.db, env.repo, car.tip);
+      const stored: RepinPlan = { targets: plan.targets, movers: plan.movers, lockRules: LOCK_RULES };
+      const newest = await loadCarRepin(env.db, env.repo, car.tip);
+      const had = newest?.plan.lockRules === LOCK_RULES ? newest : null;
       if (had?.state === "done" && had.commit && await repinHeld(env, had.commit)) return { kind: "done", tip: had.commit };
       if (had?.state === "pending") return { kind: "pending", note: pendingNote(had.plan, had.taskId) };
       if (env.dryRun) return { kind: "pending", note: pendingNote(stored, null) };

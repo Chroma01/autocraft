@@ -13,8 +13,8 @@ export type RepinState = "pending" | "done" | "failed";
 /** `branch`: a branch of the upstream whose sources get the commit too (a PR's own repin, never a car's). */
 export type RepinTarget = { ecosystem: string; upstream: string; slug: string; commit: string; crates: string[]; branch?: string };
 
-/** What a repin moves (`targets`), and the car members that change a moved pin (`movers`). */
-export type RepinPlan = { targets: RepinTarget[]; movers: number[] };
+/** What a repin moves (`targets`), the car members that change a moved pin (`movers`), and the lock command's version it was made with (`lockRules`). */
+export type RepinPlan = { targets: RepinTarget[]; movers: number[]; lockRules?: number };
 
 export type CarRepin = {
   id: number; repo: string; from: string; plan: RepinPlan; taskId: number | null; state: RepinState; commit: string | null; reason: string | null;
