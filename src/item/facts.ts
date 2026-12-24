@@ -19,7 +19,7 @@ import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, saveSensitive, workspaceSlotWaiters, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
-import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
+import { freshOutside, newerActivity, outsideCapped, outsideCounts, judgedSince, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate, type GateRead } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -806,7 +806,8 @@ export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">,
   const newer = newerActivity(read, o.own, head, effects, o.now);
   const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head && e.effect.key?.startsWith(OUTSIDE_READ_PREFIX) === true);
   const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
-  return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), ...(newer !== undefined && { newer }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
+  const judged = judgedSince(tasks, approved.at, head, o.now);
+  return { ...(judged !== undefined && { judgedSince: judged }), read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), ...(newer !== undefined && { newer }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }
 
 /** ReviewFacts.outsideReading. */

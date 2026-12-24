@@ -358,7 +358,7 @@ export type TipGreen = { green: true } | { green: false; why: string; pending: b
 
 /**
  * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
- * held back the reads before it, or a merge pause or an unread check of its head (`pause`) holds a member out of the queue.
+ * held back the reads before it, or a merge pause, an unread check of its head or findings being judged (`pause`) hold a member out of the queue.
  */
 export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause"; cause?: unknown };
 
@@ -523,18 +523,22 @@ export type PassCtx = {
   /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
   gone?: ReadonlySet<string>;
   /**
-   * PRs held out of the queue only by a merge pause, unread pins or an unread sensitive-content check (ItemRow.mergePaused), each with the head it was queued at: a
+   * PRs held out of the queue only by a merge pause, unread pins, an unread sensitive-content check or other reviewers' findings being judged (ItemRow.mergePaused), each with the head it was queued at: a
    * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
    * unstarted; one whose CI had started keeps running. With them, the approved versions that ride (`riding`) whose merge a switch
    * holds (src/merge/adapter.ts ridingEntries); the landing adds one held by a switch turned off during the pass.
    * Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
+  /** Of `paused`, the PRs whose outside findings are being judged, which a car waits for up to a bound (pass.ts judgedTooLong). */
+  judged?: ReadonlySet<number>;
   /**
-   * PRs whose approved version rides in a running car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its
-   * car. They are not in `queue`: their car keeps them and lands them at that head, and no other car takes them meanwhile. Absent: none.
+   * PRs whose approved version rides in a car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its car. They
+   * are not in `queue`: their car, or the car it is rebuilt as, keeps them and lands them at that head, and no other car takes them
+   * meanwhile. The pass takes out each one whose ride it ended, and gives the others the car they moved to (riding.ts
+   * replaceWithRides). Absent: none.
    */
-  riding?: ReadonlyMap<number, Riding>;
+  riding?: Map<number, Riding>;
   /**
    * Car members merged by hand on GitHub at their car heads, by number with that head (by-hand.ts): a car whose CI started keeps
    * them, and its landing leaves them out. The landing adds one its live read finds. Absent: none, or the repo requires up-to-date branches.

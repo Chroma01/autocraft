@@ -12,7 +12,8 @@
 // conflict-merge did not push (the planner's outside-read effect, src/effects/writers.ts); a fix task's listing and the merge train's landing (src/merge/train/land.ts) store readings too
 // (outside_reads). A finding of a reading at the head that no outside part settles is fresh (freshOutside): it starts a fix-up
 // before the merge even when AutoCraft's own review planned nothing (src/item/next.ts), and a fresh one at the landing takes the PR
-// out of its car. Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
+// out of its car. A PR that has its place in the merge queue or a car keeps it, and does not land, while such a fix-up judges them,
+// until it has a change to push (src/item/next.ts judgesOnly). Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
 // cannot push to, once a fix-up for outside findings alone failed on them, or once OUTSIDE_SESSIONS_MAX such fix-ups ran since the
 // approval. The merge goes on and the status comment names the findings no fix-up worked through. A fix-up for outside findings
 // alone never holds the merge and never carries the PR, however it ends (src/item/reduce.ts), but for a finding it confirmed as blocking
@@ -21,7 +22,7 @@
 // changes no file for outside findings (TaskTrigger.outsideLast): each becomes a reason or a follow-up, and a blocking one asks a
 // person.
 import type { Db } from "../db/index.ts";
-import type { ItemKey, OutsideWhy, Part } from "../item/contract.ts";
+import { JUDGING_HOLD_MS, type ItemKey, type OutsideWhy, type Part } from "../item/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import type { Querier } from "../mirror.ts";
 import { ghRepo } from "../owners.ts";
@@ -113,6 +114,23 @@ export function newerActivity(read: OutsideRead | null, own: (login: string) => 
   const sent = effects.some(({ effect: e, state, nextAt, createdAt }) => e.kind === "outside-read" && e.head === head
     && (e.after === newest || readCovers(createdAt, newest) || (state === "pending" && nextAt <= now)));
   return sent ? undefined : newest;
+}
+
+/** Whether a task only judges other reviewers' findings until it has a change to push: a fix-up for them alone, or the check of what one settled. */
+export const judgesOutside = (t: Pick<Task, "kind" | "scope" | "trigger">): boolean =>
+  (t.kind === "fix" && t.trigger.outsideOnly === true) || (t.kind === "review" && t.scope === "fix-check");
+
+/**
+ * When the judging of outside findings at `head` that goes on, or ended less than JUDGING_HOLD_MS ago, began: the first of its tasks
+ * since the approval with no longer gap after it. A short time in the queue between two of them starts no new hold.
+ */
+export function judgedSince(tasks: readonly Pick<Task, "id" | "kind" | "scope" | "trigger" | "headAtStart" | "createdAt" | "endedAt">[], approvedAt: string, head: string, now: string): string | undefined {
+  let since: string | undefined, end = -Infinity;
+  for (const t of tasks.filter((x) => judgesOutside(x) && x.headAtStart === head && x.createdAt >= approvedAt).sort((a, b) => a.id - b.id)) {
+    if (Date.parse(t.createdAt) > end + JUDGING_HOLD_MS) since = t.createdAt;
+    end = Math.max(end, Date.parse(t.endedAt ?? now));
+  }
+  return Date.parse(now) > end + JUDGING_HOLD_MS ? undefined : since;
 }
 
 /** Whether a fix-up changes no file for outside findings (TaskTrigger.outsideLast): their rounds are used up. */

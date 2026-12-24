@@ -13,8 +13,8 @@
 // the others to the same target commit. The second of either asks the repo's maintainers on one of those PRs (a `cannot` question,
 // repin-failed), unless one is open about those upstreams already; while it is, cars are built without the members that move them.
 // An upstream whose reader has no repin, or whose pins are not commits on its default branch, merges as plain git.
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cancelTasks, loadArtifactFiles } from "../../data/build/index.ts";
 import { snapshotTrackedRepos } from "../../data/control/index.ts";
@@ -231,11 +231,16 @@ export async function pinnedTree(git: BatchGit, tip: string, targets: readonly R
     const f = await git.file(tip, e.path);
     files.push({ path: e.path, mode: f.ok ? f.mode : "100644", content: e.content });
   }
-  const index = join(git.dir, `repin-index-${randomUUID()}`);
+  return await inTemp(async (dir) => await git.withFiles(await git.treeOf(tip), files, join(dir, "index")));
+}
+
+/** `work` with a temporary directory of its own on the local disk: the clone may be on a network volume, where each small file is slow. */
+async function inTemp<T>(work: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "repin-"));
   try {
-    return await git.withFiles(await git.treeOf(tip), files, index);
+    return await work(dir);
   } finally {
-    rmSync(index, { force: true });
+    await rm(dir, { recursive: true, force: true }).catch((e: unknown) => console.error(`repin: ${dir} was not removed: ${(e as Error).message}`));
   }
 }
 
@@ -560,8 +565,7 @@ export async function pinOnlyMerge(git: BatchGit, onto: string, head: string): P
   }
   const bases = (await git.git(["merge-base", "--all", onto, head])).stdout.trim().split("\n").filter(Boolean);
   if (bases.length !== 1) return null;
-  const dir = mkdtempSync(join(git.dir, "repin-merge-"));
-  try {
+  return await inTemp(async (dir) => {
     const files: { path: string; mode: string; content: string }[] = [];
     for (const [path, k] of kinds) {
       const [o, a, b] = await Promise.all([git.file(bases[0]!, path), git.file(onto, path), git.file(head, path)]);
@@ -576,9 +580,7 @@ export async function pinOnlyMerge(git: BatchGit, onto: string, head: string): P
       files.push({ path, mode: a.mode, content });
     }
     return await git.withFiles(m.tree, files, join(dir, "index"));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 /**
@@ -607,9 +609,7 @@ function fillPins(merged: string, sides: readonly string[], blank: (text: string
 /** `git merge-file` of three texts: the merge, or null when it conflicts (`ours`: the car side wins every conflict). */
 async function mergeFile(git: Git, dir: string, base: string, a: string, b: string, ours: boolean): Promise<string | null> {
   const [pa, po, pb] = ["a", "o", "b"].map((n) => join(dir, n));
-  writeFileSync(pa!, a);
-  writeFileSync(po!, base);
-  writeFileSync(pb!, b);
+  await Promise.all([writeFile(pa!, a), writeFile(po!, base), writeFile(pb!, b)]);
   const r = await git.git(["merge-file", "-p", ...(ours ? ["--ours"] : []), pa!, po!, pb!]);
   if (r.code < 0 || r.code > 127) throw new Error(`git merge-file failed: ${r.stderr.trim()}`);
   return r.code === 0 ? r.stdout : null;
@@ -641,7 +641,7 @@ export async function readLockTask(db: Db, taskId: number, locks: readonly strin
     const file = files.get(`${taskId}/${artifactOf(l)}`);
     const path = file ? absolute(file) : null;
     if (!path) return { state: "failed", why: `the build task returned no ${artifactOf(l)}` };
-    got.set(l, readFileSync(path, "utf8"));
+    got.set(l, await readFile(path, "utf8"));
   }
   return { state: "passed", locks: got };
 }

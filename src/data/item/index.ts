@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  AUTO_RULE, isTrustedActor, INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeLanded, type MergeQueued, type MergeRiding,
+  AUTO_RULE, isTrustedActor, INFRA_RECHECK_MS, JUDGING_HOLD_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeLanded, type MergePaused, type MergeQueued, type MergeRiding,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -92,7 +92,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
     requests: parse<TaskSpec[]>(r.requests, []),
     mergeQueued: queued,
-    mergePaused: parse<MergeQueued | null>(r.merge_paused ?? null, null),
+    mergePaused: parse<MergePaused | null>(r.merge_paused ?? null, null),
     mergeRiding: parse<MergeRiding | null>(r.merge_riding ?? null, null),
     mergeLanded: parse<MergeLanded | null>(r.merge_landed ?? null, null),
     mergeStarted: started,
@@ -166,7 +166,7 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
 }
 
 /**
- * The repo's rows held out of the merge queue only by a merge pause, unread pins or an unread sensitive-content check (merge_paused set, ItemRow.mergePaused), as each
+ * The repo's rows held out of the merge queue only by a merge pause, unread pins, an unread sensitive-content check or other reviewers' findings being judged (merge_paused set, ItemRow.mergePaused), as each
  * PR number with the head it was queued at: the merge pass keeps them in their cars.
  */
 export async function mergePausedRows(db: Db, repo: string): Promise<Map<number, string>> {
@@ -181,14 +181,15 @@ export async function mergePausedRows(db: Db, repo: string): Promise<Map<number,
 }
 
 /**
- * What a merge pass keeps in the repo's cars beside its queue: `paused`, as mergePausedRows, and `riding`, the rows whose approved
+ * What a merge pass keeps in the repo's cars beside its queue: `paused`, as mergePausedRows, `judged`, those of
+ * them whose outside findings are being judged (ItemRow.mergePaused `judging`), and `riding`, the rows whose approved
  * version rides in a car after a push (merge_riding set, ItemRow.mergeRiding), unordered. 1 statement.
  */
-export async function mergeKeptRows(db: Db, repo: string): Promise<{ paused: Map<number, string>; riding: ItemRow[] }> {
+export async function mergeKeptRows(db: Db, repo: string): Promise<{ paused: Map<number, string>; judged: Set<number>; riding: ItemRow[] }> {
   const q = queryDb(db);
   const rows = (await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo)
     .where((eb) => eb.or([eb("merge_paused", "is not", null), eb("merge_riding", "is not", null)])))).map((r) => itemRowOf(r as StateDbRow));
-  return { paused: new Map(rows.flatMap((r) => (r.mergePaused ? [[r.item.number, r.mergePaused.head] as const] : []))), riding: rows.filter((r) => r.mergeRiding) };
+  return { paused: new Map(rows.flatMap((r) => (r.mergePaused ? [[r.item.number, r.mergePaused.head] as const] : []))), judged: new Set(rows.flatMap((r) => (r.mergePaused?.judging ? [r.item.number] : []))), riding: rows.filter((r) => r.mergeRiding) };
 }
 
 /** The repos with rows in the merge queue (merge_head set, index item_state_queue). */
@@ -758,7 +759,8 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at their `takeoverAt`
  * (the takeover's time, CORE_TIMERS "Review takeover"; with the detail's `proof`, the end of the infra backoff after which a
  * stopped proof runs again), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
- * CORE_TIMERS "CI report bound") and on a queued PR's unread content check at the detail's `until` (CORE_TIMERS "Content check hold"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
+ * CORE_TIMERS "CI report bound") and on a queued PR's unread content check at the detail's `until` (CORE_TIMERS "Content check hold"), and the
+ * end of the place a PR in no car keeps while other reviewers' findings on it are judged (ItemRow.mergePaused `judging`, CORE_TIMERS "Outside findings hold"), which waits or works. `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  * An infra wait with no end on a layer whose stored health check fails (core_health) takes no hourly mark: the layer's next
  * passing check re-checks it (`health-changed`). One statement reads every row it may return.
  */
@@ -767,8 +769,8 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
   const after = o?.after;
   const timedDue = (eb: kx.Eb) => eb.and([eb("wait_until", "is not", null), eb("wait_until", "<=", now), ...(after !== undefined ? [eb("wait_until", ">", after)] : [])]);
   const [rows, failing] = await Promise.all([
-    q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind", "wait_since", "wait_until", "wait_detail"]).where("state", "=", "waiting")
-      .where((eb) => (after !== undefined ? eb.or([timedDue(eb), eb("wait_kind", "in", ["infra", "github", "ci"])]) : timedDue(eb)))
+    q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind", "wait_since", "wait_until", "wait_detail", "merge_paused"]).where("state", "in", ["waiting", "working"])
+      .where((eb) => eb.or([timedDue(eb), eb("merge_paused", "is not", null), ...(after !== undefined ? [eb("wait_kind", "in", ["infra", "github", "ci"])] : [])]))
       .orderBy("wait_until").orderBy("repo").orderBy("number")),
     after !== undefined ? failingLayers(db) : Promise.resolve(new Set<string>()),
   ]);
@@ -777,6 +779,11 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
   // In the item step's `core-item` round (src/db/path-meter.ts): how long each wait has been due.
   noteUnits(0, { ages: timed.map((r) => nowMs - Date.parse(r.wait_until as string)).filter(Number.isFinite) });
   const out: ItemKey[] = timed.map((r) => ({ repo: r.repo, number: Number(r.number) }));
+  for (const r of rows) {
+    const judging = r.merge_paused === null ? undefined : parse<MergePaused | null>(r.merge_paused, null)?.judging;
+    const ends = judging === undefined ? NaN : Date.parse(judging) + JUDGING_HOLD_MS;
+    if (ends <= nowMs && (after === undefined || ends > Date.parse(after))) out.push({ repo: r.repo, number: Number(r.number) });
+  }
   if (after !== undefined) {
     const afterMs = Date.parse(after);
     const key = (r: { repo: string; number: number | string }) => ({ repo: r.repo, number: Number(r.number) });

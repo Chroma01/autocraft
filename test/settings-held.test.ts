@@ -111,11 +111,14 @@ test("a pulse's marks let a job read the switches from memory, and end the readi
 
     // The process's own write of a known key is read back without another read of the table, once the re-read the pulse started is
     // over: one that ends during the write has read the table as it was before, so the write is not added to it.
+    // Each try writes a value of its own, so none finds the one a try before it wrote.
     await pulse();
+    let tries = 0;
     await soon(async () => {
       await Promise.all([settingsReading(a), loadTrackedRepos(a)]);
-      const own = await a.meter(async () => { await writeSetting(a, "core_due_at", "x"); return await setting(a, "core_due_at"); });
-      assert.equal(own.value, "x");
+      const mine = `x${++tries}`;
+      const own = await a.meter(async () => { await writeSetting(a, "core_due_at", mine); return await setting(a, "core_due_at"); });
+      assert.equal(own.value, mine);
       return own.stats.statements === 1;
     }, "the process's own write is read back from memory");
 

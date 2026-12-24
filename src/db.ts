@@ -791,10 +791,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
   // 1 for a turn of an item session (its bundle's itemSession), set when the call is queued, so the queue load reads no bundle.
   ["remote_calls", "item_session", "INTEGER NOT NULL DEFAULT 0"],
-  // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or an unread check of its head was queued at
+  // JSON MergePaused: the head a PR held out of the merge queue only by a merge pause, an unread check of its head or findings being judged was queued at
   // (src/item/contract.ts ItemRow.mergePaused).
   ["item_state", "merge_paused", "TEXT"],
-  // JSON MergeRiding: the approved version of the PR that stays in a running merge car after a push (src/item/contract.ts ItemRow.mergeRiding).
+  // JSON MergeRiding: the approved version of the PR that stays in its merge car after a push (src/item/contract.ts ItemRow.mergeRiding).
   ["item_state", "merge_riding", "TEXT"],
   // JSON MergeLanded: the approved version of a PR that is still open which a merge car landed (src/item/contract.ts ItemRow.mergeLanded).
   ["item_state", "merge_landed", "TEXT"],
