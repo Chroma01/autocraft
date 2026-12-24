@@ -1,8 +1,10 @@
 // What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
 import { createHash } from "node:crypto";
 import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip } from "./types.ts";
-import { baselineOf, provenBy, readChecks, type Failed, type Reading } from "./checks.ts";
+import { baselineOf, provenBy, readChecks, sameFailure, type Cause, type Failed, type Reading } from "./checks.ts";
 import { due, isLong } from "./retry.ts";
+
+export const DAY_MS = 86_400_000;
 
 export type Placed = { car: Car; tip: Tip | undefined; reading: Reading | null };
 export type View = {
@@ -71,7 +73,42 @@ export function readOf(v: View, id: number): PrRead | null {
 
 /** The commit that tells whether a car's failure is its own: what its members stand on, or the head that a sync merged in. */
 export const under = (at: number, car: Car) => (at === 0 ? car.base : (car.sync ?? car.base));
-export const proof = (v: View, at: number, car: Car, failed: Failed) => provenBy(failed, v.s.tips, under(at, car).tree, v.s.train);
+/** Whether a run of the code under this car could not be read now: then its baseline may be larger than it looks. */
+export function baseUnknown(v: View, at: number): boolean {
+  const car = v.line[at]?.car;
+  const trees = [...baseTrees(v.line.slice(0, at + 1).map((one) => one.car)), ...(car ? [under(at, car).tree] : [])];
+  return v.s.tips.some((tip) => tip.checks.is !== "known" && trees.includes(tip.tree));
+}
+
+/** A failure with a name was often seen on an earlier car of the last day: a run of the base since then tells enough. */
+function firstSeen(v: View, failed: Failed): Failed {
+  if (!failed.named) return failed;
+  const same = v.s.jobs.filter((job) => job.kind === "diagnosis" && sameFailure(job.input.signature, failed.signature));
+  const asked = same.map((job) => job.requestedAt).filter((at) => v.now - at <= DAY_MS);
+  return { ...failed, seen: [Math.min(...asked, ...failed.seen), ...failed.seen] };
+}
+
+/** Where a failure of the car at this place comes from. What a car below has from outside, this one has too. */
+export function proof(v: View, at: number, failed: Failed): Cause {
+  if (baseUnknown(v, at)) return "unknown";
+  const own = (place: number, one: Failed) => {
+    const car = v.line[place]?.car;
+    return car ? provenBy(firstSeen(v, one), v.s.tips, under(place, car).tree, v.s.train) : null;
+  };
+  const same = v.line.slice(0, at).map(({ reading }) => reading?.failed.find((one) => sameFailure(one.signature, failed.signature)));
+  return same.some((one, below) => one && own(below, one) === "outside") ? "outside" : own(at, failed);
+}
+/** Every failure of the car comes from outside, so it waits for a fix from there. */
+export const failsFromOutside = (v: View, at: number) => {
+  const reading = v.line[at]?.reading;
+  return !!reading?.ended && !!reading.failed.length && !reading.unread.length && causes(v, at).every(({ cause }) => cause === "outside");
+};
+/** The failures of a car with their causes. Jobs behind a failed one are skipped: they say nothing of their own. */
+export function causes(v: View, at: number): { failed: Failed; cause: Cause }[] {
+  const all = v.line[at]?.reading?.failed ?? [];
+  const real = all.filter((failed) => !failed.skipped);
+  return (real.length ? real : all).map((failed) => ({ failed, cause: proof(v, at, failed) }));
+}
 
 export function tell(v: View, key: string, pr: number | null, body: string, why: string, wait: string | null = null): void {
   if (v.s.told.includes(key) || v.acts.some((act) => act.do === "tell" && act.row.key === key)) return;

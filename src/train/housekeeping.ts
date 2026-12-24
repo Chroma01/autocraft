@@ -2,7 +2,7 @@
 import type { Answer, Job, Tip } from "./types.ts";
 import { rerunOf, type Failed } from "./checks.ts";
 import { shouldTell } from "./retry.ts";
-import { ask, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
+import { ask, baseTrees, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
 export function keepHouse(v: View, isStale: (at: number) => boolean): void {
@@ -79,7 +79,8 @@ function cleanUp(v: View): void {
     // The rerun tells whether an entry that went out by the model's word was named rightly.
     const failures = v.s.culprits.flatMap(({ out }) => (out?.failure?.source === "model" && out.failure.sha === sha ? [out.failure] : []));
     const checks = checksOf(tip);
-    if (failures.some(({ signature }) => !mayTry(v, `rerun:${sha}`) || rerunOf(signature, checks, v.s.train, v.now) === "running")) continue;
+    const reruns = failures.map(({ signature }) => rerunOf(signature, checks, v.s.train, v.now));
+    if (reruns.some((rerun) => rerun === "running" || rerun === "to start" || !mayTry(v, `rerun:${sha}`))) continue;
     const givenUp = logsGivenUp(v.s, sha, v.now);
     if (failuresOf(tip).some(({ name, attempt }) => attempt.failure?.is !== "known" && !givenUp(name, attempt.n))) continue;
     const act = isRunning(tip) ? ({ do: "cancel", wait: `cancel:${sha}` } as const) : ({ do: "delete branch", wait: `delete:${sha}` } as const);
@@ -104,7 +105,9 @@ function unknowns(v: View): Map<string, string> {
     if (read?.newerApproval) need(`newer:${entry.id}`, read.newerApproval.containsThis);
     if (entry.state === "waiting") for (const number of entry.after) need(`after:${number}`, s.afterLanded[number]);
   }
-  for (const sha of new Set([...s.cars.map((car) => car.tip.sha), ...s.leftovers])) {
+  const trees = baseTrees(v.line.map(({ car }) => car));
+  const base = s.tips.filter((tip) => trees.includes(tip.tree)).map((tip) => tip.sha);
+  for (const sha of new Set([...s.cars.map((car) => car.tip.sha), ...s.leftovers, ...base])) {
     const tip = s.tips.find((one) => one.sha === sha);
     need(`checks:${sha}`, tip?.checks);
     for (const { name, attempt } of tip ? failuresOf(tip) : []) need(logWait(sha, name, attempt.n), attempt.failure);
@@ -140,6 +143,7 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
   const unknown = unknowns(v);
   for (const [what, why] of unknown) if (mayTry(v, what)) v.acts.push({ do: "wait", wait: what, why });
   for (const wait of v.s.waits) {
+    if (v.acts.some((act) => "wait" in act && act.wait === wait.what)) continue;
     const open = READS.includes(wait.what.split(":")[0] ?? "") ? unknown.has(wait.what) : stillOpen(v, wait.what, isStale);
     if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });
     if (open === false || !shouldTell(wait, v.now)) continue;

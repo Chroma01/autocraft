@@ -31,7 +31,10 @@ export type Car = {
   state: "testing" | "landing" | "landed" | "retired"; endCause: RetireCause | null;
 };
 
-/** `stage` is how far the job came: a setup failure proves nothing, and only "tests" (it ran its tests) can be in a baseline. */
+/**
+ * `stage` is how far the job came: a setup failure proves nothing, and only "tests" (it ran its tests) can be in a baseline. For a
+ * failed build, `tests` holds the errors it names, worded so that the same error reads the same in every run; empty if unknown.
+ */
 export type Failure = { stage: "setup" | "build" | "tests"; tests: string[] };
 export type Attempt = {
   n: number; state: "queued" | "running" | "success" | "failed" | "cancelled" | "timed out" | "skipped";
