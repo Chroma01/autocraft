@@ -1,0 +1,90 @@
+// What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
+import { createHash } from "node:crypto";
+import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip } from "./types.ts";
+import { baselineOf, provenBy, readChecks, type Failed, type Reading } from "./checks.ts";
+import { due, isLong } from "./retry.ts";
+
+export type Placed = { car: Car; tip: Tip | undefined; reading: Reading | null };
+export type View = {
+  s: Snapshot; now: number; acts: Action[];
+  /** The live cars from the bottom to the top, and the live probes. */
+  line: Placed[]; probes: Placed[];
+  /** Entries that go out, or are found merged, in this step. */
+  leaving: Set<number>;
+  /** Counts the cars made in this step. */
+  made: number;
+};
+
+/** The key a job of this content has, in any process. */
+export function jobKey(job: { kind: Job["kind"]; input: object }): string {
+  return `${job.kind}:${createHash("sha256").update(JSON.stringify(job.input)).digest("hex").slice(0, 32)}`;
+}
+
+export function look(s: Snapshot, now: number): View {
+  const cars: Car[] = [];
+  const train = s.cars.filter((car) => car.kind === "train");
+  let next = train.find((car) => !train.some((other) => other.id === car.parent));
+  while (next && !cars.includes(next)) {
+    cars.push(next);
+    const below = next.id;
+    next = train.find((car) => car.parent === below);
+  }
+  const read = (car: Car, trees: string[]): Placed => {
+    const tip = s.tips.find((one) => one.sha === car.tip.sha);
+    if (tip?.checks.is !== "known" || tip.pull.is !== "known") return { car, tip, reading: null };
+    const baseline = baselineOf(s.tips, trees, s.train);
+    return { car, tip, reading: readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now)) };
+  };
+  return {
+    s, now, acts: [], leaving: new Set(), made: 0,
+    line: cars.map((car, i) => read(car, baseTrees(cars.slice(0, i + 1)))),
+    probes: s.cars.filter((car) => car.kind === "probe").map((car) => read(car, [])),
+  };
+}
+
+export const logWait = (sha: string, check: string, attempt: number) => `log:${sha}:${check}:${attempt}`;
+/** Whether the log of a failed attempt was asked for in vain for 30 min. It then counts as a failure nobody can name. */
+export const logsGivenUp = (s: Snapshot, sha: string, now: number) => (check: string, attempt: number) =>
+  isLong(s.waits.find((wait) => wait.what === logWait(sha, check, attempt)), now);
+
+/** The trees that hold only what the default branch has: under the bottom car, and each head merged in since. */
+export function baseTrees(cars: Car[]): string[] {
+  return [...cars.slice(0, 1).map((car) => car.base.tree), ...cars.flatMap((car) => (car.sync ? [car.sync.tree] : []))];
+}
+
+export const yes = (answer: Answer<boolean> | undefined) => answer?.is === "known" && answer.value;
+export const no = (answer: Answer<boolean> | undefined) => answer?.is === "known" && !answer.value;
+export const entryOf = (v: View, id: number) => v.s.entries.find((entry) => entry.id === id);
+export const isLive = (entry: Entry | undefined): entry is Entry => entry?.state === "waiting" || entry?.state === "riding";
+export const isOut = (v: View, id: number) => entryOf(v, id)?.state === "out" || v.acts.some((act) => act.do === "out" && act.entry === id);
+/** The members that ride on: neither out, nor going out, nor landed. */
+export const riders = (v: View, car: Car) => car.members.filter((id) => isLive(entryOf(v, id)) && !v.leaving.has(id));
+export const pullOf = (tip: Tip | undefined) => (tip?.pull.is === "known" ? tip.pull.value : null);
+export const mayTry = (v: View, what: string) => due(v.s.waits.find((wait) => wait.what === what), v.now);
+export const nextId = (v: View) => `${v.s.train.version}.${++v.made}`;
+export const runIsOver = ({ reading }: Placed) => reading !== null && reading.ended && !reading.running && !reading.stuck.length;
+
+export function readOf(v: View, id: number): PrRead | null {
+  const answer = v.s.prs[id];
+  return answer?.is === "known" ? answer.value : null;
+}
+
+/** The commit that tells whether a car's failure is its own: what its members stand on, or the head that a sync merged in. */
+export const under = (at: number, car: Car) => (at === 0 ? car.base : (car.sync ?? car.base));
+export const proof = (v: View, at: number, car: Car, failed: Failed) => provenBy(failed, v.s.tips, under(at, car).tree, v.s.train);
+
+export function tell(v: View, key: string, pr: number | null, body: string, why: string, wait: string | null = null): void {
+  if (v.s.told.includes(key) || v.acts.some((act) => act.do === "tell" && act.row.key === key)) return;
+  v.acts.push({ do: "tell", row: { key, pr, body, sentAt: null }, wait, why });
+}
+
+export function ask(v: View, job: Job, why: string): void {
+  if (v.s.jobs.some((one) => one.key === job.key) || v.acts.some((act) => act.do === "job" && act.job.key === job.key)) return;
+  v.acts.push({ do: "job", job, why });
+}
+
+export function rerun(v: View, sha: string, checks: { check: string; attempt: number }[], why: string): void {
+  const wait = `rerun:${sha}`;
+  if (!checks.length || !mayTry(v, wait) || v.acts.some((act) => act.do === "rerun" && act.sha === sha)) return;
+  v.acts.push({ do: "rerun", sha, checks: checks.map(({ check, attempt }) => ({ name: check, attempt })), wait, why });
+}

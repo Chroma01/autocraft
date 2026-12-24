@@ -30,9 +30,14 @@ export function unanswered(wait: Wait, last: NonNullable<Wait["last"]>, now: num
   return { ...wait, last, nextAt: Math.max(wait.nextAt, now + retryAfter) };
 }
 
-/** Whether a person should hear of it: once, after 30 min. */
+/** Whether it went unanswered for 30 min. */
+export function isLong(wait: Wait | undefined, now: number): boolean {
+  return wait !== undefined && now - wait.firstAt >= TELL_AFTER_MS;
+}
+
+/** Whether a person should hear of it: once. */
 export function shouldTell(wait: Wait, now: number): boolean {
-  return wait.toldAt === null && now - wait.firstAt >= TELL_AFTER_MS;
+  return wait.toldAt === null && isLong(wait, now);
 }
 
 /** Whether to go on without the job's answer. A late answer is still used. */
