@@ -329,6 +329,21 @@ test("a red base: nobody goes out, a person is told once, and the car lands with
   assert.deepEqual([outs(build), landings(build), pick(build, "tell").length], [[], [], 1]);
 });
 
+test("a job that stopped before its last test never passes by the baseline, gives none, and blames nobody", () => {
+  const stopped = (one: Tip) => {
+    for (const { failure } of one.checks.is === "known" ? one.checks.value.flatMap((all) => all.attempts) : []) if (failure?.is === "known") failure.value.complete = false;
+    return one;
+  };
+  const [carRun, baseRun] = [() => tip("car1", check("test", ["t1"], ["t1"])), () => probed(["t1"])];
+  for (const tips of [[stopped(carRun()), baseRun()], [carRun(), stopped(baseRun())]]) {
+    const acts = step({ ...oneCar(1, []), tips });
+    assert.deepEqual([landings(acts), outs(acts), pick(acts, "job"), pick(acts, "tell").length], [[], [], [], 1]);
+  }
+  // The base may have stopped before t2, so t2 is not proven to be the car's own.
+  const other = { ...oneCar(1, [], { verdicts: [unsure("car1", "test\nt2")] }), tips: [tip("car1", check("test", ["t2"], ["t2"])), stopped(baseRun())] };
+  assert.deepEqual([outs(step(other)), pick(step(other), "rerun").length], [[], 1]);
+});
+
 test("a failure beside one of the baseline still counts, and is the car's own", () => {
   const s = oneCar(4, [["t1", "t2"], ["t1", "t2"]], { verdicts: [unsure("car1", "test\nt2")], tips: [probed(["t1"])] });
   assert.deepEqual(landings(step(s)), []);
