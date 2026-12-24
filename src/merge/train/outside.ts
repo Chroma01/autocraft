@@ -472,7 +472,7 @@ export async function rebuildUnder(ctx: PassCtx, train: Train, from: number, bas
 }
 
 /**
- * The members held out of the queue only by a merge pause or an unread check of their head, at their car heads, in the pass's snapshot (PassCtx.paused)
+ * The members held out of the queue only by a merge pause, an unread check of their head or findings being judged, at their car heads, in the pass's snapshot (PassCtx.paused)
  * or as read now: a pause may start during the pass.
  */
 export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
@@ -481,7 +481,7 @@ export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[])
 }
 
 /**
- * The cars of `train` holding a member held out of the queue only by a merge pause or an unread check of its head, at its car head, in the pass's
+ * The cars of `train` holding a member held out of the queue only by a merge pause, an unread check of its head or findings being judged, at its car head, in the pass's
  * snapshot (PassCtx.paused). A pause that started since is found by the landing's guard, which then lands the cars below (land.ts).
  */
 export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>

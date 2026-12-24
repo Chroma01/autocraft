@@ -19,6 +19,7 @@ import { APPROVER_READ_RETRY_MS, REVIEW_READ_RETRY_MS } from "../stages/registry
 import { takeoverText } from "../task/takeover-text.ts";
 import { namedFailure } from "../merge/flakes.ts";
 import { TRAIN_NAME } from "../core/scope.ts";
+import { judgesOutside } from "../task/outside.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -64,21 +65,18 @@ export function mergePauseOf(n: Next): boolean {
   return w.kind === "github" && (w.detail.what === "deps" || (w.detail.what === "sensitive" && w.detail.until !== undefined));
 }
 
-/** Whether a task only judges other reviewers' findings until it has a change to push: a fix-up for them alone, or the check of what one settled. */
-const judgesOutside = (t: Pick<Task, "kind" | "scope" | "trigger">): boolean =>
-  (t.kind === "fix" && t.trigger.outsideOnly === true) || (t.kind === "review" && t.scope === "fix-check");
-
 /**
- * Whether next() (`n`) holds a PR out of the merge queue only for tasks that judge other reviewers' findings on it (judgesOutside):
- * without them, and with those findings settled, it would be queued at its head, or held out by a pause that keeps its place
- * (mergePauseOf). Such a PR keeps its place and its car, whose landing waits, for JUDGING_HOLD_MS at most, until the task ended or has a
- * change to push (ItemEvent `outside-fix`). Anything a person asked for, and any finding planned for fixing, is work of its own.
+ * Whether next() (`n`) holds a PR out of the merge queue only for the judging of other reviewers' findings on it: tasks that judge
+ * them (judgesOutside), or findings such a task is due for, which may wait behind a chat. Without them it would be queued at its head, or
+ * held out by a pause that keeps its place (mergePauseOf). Such a PR keeps its place and its car, whose landing waits (JUDGING_HOLD_MS),
+ * until the task ended or has a change to push (ItemEvent `outside-fix`). Anything a person asked for, and any finding planned for fixing, is work of its own.
  */
 export function judgesOnly(f: Facts, n: Next, decide: (f: Facts) => Next = next): boolean {
   if (f.kind !== "pr" || n.type === "ask" || n.type === "merge" || (n.type === "done" && n.state !== "working")) return false;
   const { pushing, readOnly } = f.live;
-  if (!(n.type === "start-task" && judgesOutside(n.task)) && ![...(pushing ? [pushing] : []), ...readOnly].some((t) => judgesOutside(t.task))) return false;
-  const { fixCheck: _check, ...review } = f.review;
+  const { fixCheck, ...review } = f.review;
+  const due = fixCheck !== undefined || (!!review.outside?.fresh.length && !review.outside.left);
+  if (!due && ![...(pushing ? [pushing] : []), ...readOnly].some((t) => judgesOutside(t.task))) return false;
   const after = decide({
     ...f, live: { pushing: pushing && judgesOutside(pushing.task) ? null : pushing, readOnly: readOnly.filter((t) => !judgesOutside(t.task)) },
     review: { ...review, ...(review.outside && { outside: { ...review.outside, fresh: [] } }) },

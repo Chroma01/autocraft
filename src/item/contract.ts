@@ -435,8 +435,10 @@ export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
 export const SENSITIVE_HOLD_MS = 30 * 60_000;
 
 /**
- * How long a PR keeps its merge car or its place in the queue while AutoCraft judges other reviewers' findings on it, from the first
- * task that judges them: its car lands nothing meanwhile, nor do the cars above it.
+ * How long the judging of other reviewers' findings may hold something up. Of a merge car: its landing, for all its PRs together, from
+ * when its CI ended green, or that of a car above it which would land it too (a car whose CI cannot start, or be rerun, without the PRs
+ * judged: from when it was built, or its CI failed); a car whose CI runs is not held up. The train then drops the PRs still judged
+ * (src/merge/train/pass.ts judgedTooLong). Of a PR in no car: its place in the queue, from the first task that judges it.
  */
 export const JUDGING_HOLD_MS = 30 * 60_000;
 
@@ -747,7 +749,7 @@ export type MergeQueued = { head: string; at: string };
 
 /**
  * A PR held out of its repo's merge queue that keeps its place there (ItemRow.mergePaused). `judging`: since when only the tasks that
- * judge other reviewers' findings on it hold it out (src/item/next.ts judgesOnly), for JUDGING_HOLD_MS at most.
+ * judge other reviewers' findings on it hold it out (src/item/next.ts judgesOnly); in no car for JUDGING_HOLD_MS at most.
  */
 export type MergePaused = MergeQueued & { judging?: string };
 
@@ -1337,9 +1339,9 @@ export type ReviewFacts = {
    * at the same head. `capped`: a fix-up changes no file for
    * outside findings (TaskTrigger.outsideLast, outsideCapped). `updated`: AutoCraft's own update or conflict-merge task pushed the
    * head, so no read is sent there: such a merge rarely changes the findings, and a move of the default branch updates every queued
-   * PR at once. The fix-up's listing and the landing still read.
+   * PR at once. The fix-up's listing and the landing still read. `judgedSince`: src/task/outside.ts judgedSince.
    */
-  outside?: { read: boolean; fresh: OutsideRef[]; left?: OutsideWhy; newer?: string; capped: boolean; updated?: true };
+  outside?: { read: boolean; fresh: OutsideRef[]; left?: OutsideWhy; newer?: string; capped: boolean; updated?: true; judgedSince?: string };
 };
 
 /**

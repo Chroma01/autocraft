@@ -358,7 +358,7 @@ export type TipGreen = { green: true } | { green: false; why: string; pending: b
 
 /**
  * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
- * held back the reads before it, or a merge pause or an unread check of its head (`pause`) holds a member out of the queue.
+ * held back the reads before it, or a merge pause, an unread check of its head or findings being judged (`pause`) hold a member out of the queue.
  */
 export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause"; cause?: unknown };
 
@@ -530,6 +530,8 @@ export type PassCtx = {
    * Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
+  /** Of `paused`, the PRs whose outside findings are being judged, which a car waits for up to a bound (pass.ts judgedTooLong). */
+  judged?: ReadonlySet<number>;
   /**
    * PRs whose approved version rides in a running car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its
    * car. They are not in `queue`: their car keeps them and lands them at that head, and no other car takes them meanwhile. Absent: none.

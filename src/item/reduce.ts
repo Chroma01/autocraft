@@ -2935,13 +2935,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         break;
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
-    // Held out of the queue only by a merge pause or an unread check of its head (mergePauseOf), at the head it was queued at: the PR stays in its car, whose
+    // Held out of the queue only by a merge pause or an unread check of its head (mergePauseOf) at the head it was queued at: the PR stays in its car, whose
     // landing the guard refuses until next() queues it again (ItemRow.mergePaused). So it does while tasks only judge other reviewers'
-    // findings on it (judgesOnly), until one has a change to push or JUDGING_HOLD_MS passed. Every other result clears the mark.
+    // findings on it (judgesOnly), until one has a change to push; the train bounds how long that holds a car up, and in no car the place
+    // ends after JUDGING_HOLD_MS. Every other result clears the mark.
     const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
     const placed = !queued && was && facts.kind === "pr" && was.head === facts.github.head ? { head: was.head, at: was.at } : null;
-    const judging = placed && it.merged === null && !evs.some((e) => e.kind === "outside-fix") && judgesOnly(facts, n, d.next) ? original.mergePaused?.judging ?? at : null;
-    const paused = judging !== null ? (Date.parse(at) < Date.parse(judging) + JUDGING_HOLD_MS ? { ...placed!, judging } : null) : mergePauseOf(n) ? placed : null;
+    const judging = placed && it.merged === null && !evs.some((e) => e.kind === "outside-fix") && judgesOnly(facts, n, d.next) && facts.kind === "pr" ? original.mergePaused?.judging ?? facts.review.outside?.judgedSince ?? at : null;
+    const inCar = facts.kind === "pr" && facts.merge.batch?.head === placed?.head;
+    const paused = judging !== null ? (inCar || Date.parse(at) < Date.parse(judging) + JUDGING_HOLD_MS ? { ...placed!, judging } : null) : mergePauseOf(n) ? placed : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
     // neither does what only holds it out of the queue (`paused`) or a version that rides on, which keep the PR in its car.

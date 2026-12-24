@@ -181,14 +181,15 @@ export async function mergePausedRows(db: Db, repo: string): Promise<Map<number,
 }
 
 /**
- * What a merge pass keeps in the repo's cars beside its queue: `paused`, as mergePausedRows, and `riding`, the rows whose approved
+ * What a merge pass keeps in the repo's cars beside its queue: `paused`, as mergePausedRows, `judged`, those of
+ * them whose outside findings are being judged (ItemRow.mergePaused `judging`), and `riding`, the rows whose approved
  * version rides in a car after a push (merge_riding set, ItemRow.mergeRiding), unordered. 1 statement.
  */
-export async function mergeKeptRows(db: Db, repo: string): Promise<{ paused: Map<number, string>; riding: ItemRow[] }> {
+export async function mergeKeptRows(db: Db, repo: string): Promise<{ paused: Map<number, string>; judged: Set<number>; riding: ItemRow[] }> {
   const q = queryDb(db);
   const rows = (await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo)
     .where((eb) => eb.or([eb("merge_paused", "is not", null), eb("merge_riding", "is not", null)])))).map((r) => itemRowOf(r as StateDbRow));
-  return { paused: new Map(rows.flatMap((r) => (r.mergePaused ? [[r.item.number, r.mergePaused.head] as const] : []))), riding: rows.filter((r) => r.mergeRiding) };
+  return { paused: new Map(rows.flatMap((r) => (r.mergePaused ? [[r.item.number, r.mergePaused.head] as const] : []))), judged: new Set(rows.flatMap((r) => (r.mergePaused?.judging ? [r.item.number] : []))), riding: rows.filter((r) => r.mergeRiding) };
 }
 
 /** The repos with rows in the merge queue (merge_head set, index item_state_queue). */
@@ -759,7 +760,7 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * (the takeover's time, CORE_TIMERS "Review takeover"; with the detail's `proof`, the end of the infra backoff after which a
  * stopped proof runs again), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
  * CORE_TIMERS "CI report bound") and on a queued PR's unread content check at the detail's `until` (CORE_TIMERS "Content check hold"), and the
- * end of the place a PR keeps while other reviewers' findings on it are judged (ItemRow.mergePaused `judging`, CORE_TIMERS "Outside findings hold"), which waits or works. `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
+ * end of the place a PR in no car keeps while other reviewers' findings on it are judged (ItemRow.mergePaused `judging`, CORE_TIMERS "Outside findings hold"), which waits or works. `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  * An infra wait with no end on a layer whose stored health check fails (core_health) takes no hourly mark: the layer's next
  * passing check re-checks it (`health-changed`). One statement reads every row it may return.
  */
