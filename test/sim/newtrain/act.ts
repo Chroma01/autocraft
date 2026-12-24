@@ -13,6 +13,8 @@ export type SimOptions = {
   seed: string; faults: string[]; scale: number; decide: Decide; world: Omit<WorldOptions, "seed">;
   /** When the load and the faults stop. */
   until: number; log?: (line: string) => void;
+  /** What the model says instead of the right answer; null: it never answers. */
+  model?: (right: Verdict) => Verdict | null;
 };
 type Pod = { name: string; next: number; busy: boolean; token: number };
 type Event = { at: number; seq: number; run: () => void };
@@ -419,7 +421,10 @@ export class Sim {
     } else if (this.faults.hits("silent", nth, this.now)) this.at(this.now + 30 * MIN, () => again("the model did not answer"));
     else {
       this.at(this.now + (this.faults.hits("slow", nth, this.now) ? 30 : 4) * MIN + roll * 6 * MIN, () => {
-        this.verdicts.push(freeze(this.judge(job.input)));
+        const right = this.judge(job.input);
+        const said = this.options.model ? this.options.model(right) : right;
+        if (!said) { again("the model did not answer"); return; }
+        this.verdicts.push(freeze(said));
         finish("verdict written");
       });
     }

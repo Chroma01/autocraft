@@ -7,6 +7,14 @@ import { HOUR, MIN, TEST_JOBS, type Defect, type Pr, type PrState } from "./worl
 export const FIRST_PR = 1000;
 const APPROVER = { by: "lee", how: "merge command" };
 
+export function pullRequest(sim: Sim, n: number, base: bigint, needsPin: string | null = null): Pr {
+  const head = sim.world.commit(`pr-${n}`, base, true);
+  const first: PrState = { at: 0, state: "open", draft: false, base: "main", head: head.sha, hold: false, changes: null, approval: null, gone: false };
+  const pr: Pr = { n, log: [first], after: [], needsPin };
+  sim.world.prs.set(n, pr);
+  return pr;
+}
+
 /** `prs` by index, so that a smaller set keeps the times and the troubles of the ones that stay. */
 export function load(sim: Sim, total: number, indexes: number[]): void {
   const { world, faults, options } = sim;
@@ -50,10 +58,8 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
     const r = (key: string) => roll(`pr ${n} ${key}`);
     const hits = (name: string, key = "") => faults.hits(name, `pr ${n} ${key}`);
     const approved = r("in burst") < burst.share ? burst.from + r("when") * 10 * MIN : r("when") * 0.92 * until;
-    const head = world.commit(`pr-${n}`, base, true);
-    const first: PrState = { at: 0, state: "open", draft: false, base: "main", head: head.sha, hold: false, changes: null, approval: null, gone: false };
-    const pr: Pr = { n, log: [first], after: [], needsPin: pin.find((p) => i >= p.from && i < p.from + 3)?.sha ?? null };
-    world.prs.set(n, pr);
+    const pr = pullRequest(sim, n, base, pin.find((p) => i >= p.from && i < p.from + 3)?.sha ?? null);
+    const head = world.get(`pr-${n}`);
     if (hits("after")) {
       const other = n - 1 - Math.floor(r("after which") * 5);
       if (world.prs.has(other)) pr.after.push(other);
@@ -132,8 +138,13 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
     at(sim.now + (2 + roll("rewind after") * 40) * MIN, () => { if (world.head() === commit) world.moveMain(before, sim.now); });
   });
 
-  // Admission: the webhook of an approval, and a look at everything each minute.
+  admission(sim, repair);
+}
 
+/** Admission: a look at every approval each minute. `repair` hears of each entry that needs its author. */
+export function admission(sim: Sim, repair: (pr: Pr, entry: Entry) => void = () => {}): void {
+  const { world, faults } = sim;
+  const repaired = new Set<number>();
   const admit = () => {
     for (const pr of world.prs.values()) {
       const s = world.state(pr);
@@ -151,10 +162,9 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
       if ((why !== "culprit" && why !== "conflict") || repaired.has(e.id)) continue;
       repaired.add(e.id);
       // The author of a pull request that was named wrongly has nothing to repair.
-      if (!sim.check.wronged.includes(e) && roll(`repairs ${e.pr}`) < 0.7) repair(world.prs.get(e.pr)!, e);
+      if (!sim.check.wronged.includes(e) && faults.roll(`repairs ${e.pr}`) < 0.7) repair(world.prs.get(e.pr)!, e);
     }
   };
-  const repaired = new Set<number>();
   const every = () => { admit(); sim.at(sim.now + MIN, every); };
   sim.at(10_000, every);
 }
