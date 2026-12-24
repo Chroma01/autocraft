@@ -22,6 +22,7 @@ import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/tr
 import { CAR_FIX_NOTE, CONFLICT_NOTE, githubCarCi, NOT_GRANTED, PAUSED_NOTE, SILENT_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
 import { startLayers } from "../src/merge/train/failure.ts";
+import { madeWithOthers } from "../src/merge/train/resolve.ts";
 import { CAR_PUBLISH_TRIES, OUTSIDE_HISTORY_MAX, OUTSIDE_HOLD_MAX_MS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { buildCar, type BuildInput } from "../src/merge/train/build.ts";
@@ -2199,6 +2200,35 @@ test("a triage's fix of the bottom car is in its rebuild while a car above confl
   await w.db.close();
 });
 
+test("a triage's fix does not go with a car whose approved version was pushed to since: the car is rebuilt without that version and the fix, or, when the fix is that PR's, does not wait for it", async () => {
+  for (const pushed of [3, 4]) {
+    const { w, files, base, heads, one, car, pass, cars, ride } = await conflictWorld();
+    const two = await car([3, 4], one.tip, one.id);
+    const on = (await w.git.must(["rev-parse", `${two.tip}^1`])).trim();
+    const at = "2026-12-01T10:30:00.000Z";
+    const task = await insertTask(w.db, { item: { repo: REPO, number: 4 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: two.id, tip: two.tip, base: on, prs: [3, 4] } }, requestedBy: null, headAtStart: heads.get(4)! }, at);
+    await moveTask(w.db, task.id, ["queued"], { state: "done", at, outcome: "pushed", result: { summary: "fixed" } });
+    const commit = await files({ ...base, b: "PR 1\n", c: "PR 3\n", d: "PR 4 fixed\n" }, on);
+    await addCarFix(w.db, REPO, { number: 4, head: heads.get(4)!, base: on, tip: two.tip, commit, jobs: ["gate"], remote: null, branch: null, car: two.id, at, taskId: task.id });
+    await updateCars(w.db, REPO, [{ id: two.id, at, set: { fixAt: at, fixTask: task.id, summary: `${CAR_FIX_NOTE}; it waits` } }]);
+
+    const events = await pass([1, 3, 4].filter((n) => n !== pushed), [], [two.id], undefined, [await ride({ number: pushed, car: two.id })]);
+    if (pushed === 3) {
+      assert.deepEqual((await cars()).map((c) => c.prs), [[1], [4]]);
+      assert.ok(events.some((e) => e.kind === "left-car" && e.item.number === 3));
+      const rebuilt = (await loadTrain(w.db, REPO)).cars[1]!;
+      assert.equal(await w.git.must(["show", `${rebuilt.tip}:d`]), "PR 4\n", "built without the fix");
+      assert.ok(!rebuilt.summary?.startsWith(CAR_FIX_NOTE), "and not waiting for it");
+      const old = await w.db.k.selectFrom("merge_batches").select("summary").where("id", "=", two.id).executeTakeFirstOrThrow();
+      assert.match(old.summary!, /without it/);
+    } else {
+      const still = (await loadTrain(w.db, REPO)).cars.find((c) => c.id === two.id);
+      assert.ok(!still?.summary?.startsWith(CAR_FIX_NOTE), `it does not wait for the fixed PR: ${still?.summary}`);
+    }
+    await w.db.close();
+  }
+});
+
 test("once the PR that conflicts with the default branch leaves the queue, its car is rebuilt without it on the car below, which keeps its CI", async () => {
   const { one, stack, pass, cars, w } = await conflictWorld();
   await stack();
@@ -2473,5 +2503,30 @@ test("a car whose integration PR was closed before its CI ran waits under the CI
   const r = await pass();
   assert.deepEqual(r.merged, []);
   assert.ok(r.cars[0]!.id !== cars[0]!.id && r.cars[0]!.silentRebuilt, "rebuilt at the bound");
+  await w.db.close();
+});
+
+test("a car fix applies only on the commits it was made on", async () => {
+  const w = await world();
+  const m0 = await w.commit("base");
+  const [p1, p2, p3] = [await w.commit("pr 1", m0), await w.commit("pr 2", m0), await w.commit("pr 3", m0)];
+  /** A fix of PR 2 in a car of PRs 1 and 2 on `base`, with a repin between them. */
+  const fixOn = async (base: string) => await w.commit("fix", await w.commit("Merge #2", await w.commit("Repin up to 1234567", await w.commit("Merge #1", base, p1)), p2));
+  const refused = async (commit: string, base: string) => await madeWithOthers(w.git, { commit, head: p2, remote: null, branch: null }, base);
+  const car = await w.commit("Merge #1 again", await w.commit("Merge #3", m0, p3), p1);
+  const fix = await fixOn(m0);
+  assert.equal(await refused(fix, car), null);
+  assert.equal(await refused(fix, await w.commit("Merge #1", m0, await w.commit("pr 1 grew", p1))), null, "a new head on top of the old one holds it");
+  assert.ok(await refused(fix, await w.commit("Merge #1", m0, await w.commit("pr 1 rewritten", m0))), "a new head without the old one does not");
+
+  const direct = await w.commit("pushed to main", m0);
+  assert.equal(await refused(await fixOn(direct), await w.commit("Merge #1", direct, p1)), null);
+  assert.ok(await refused(await fixOn(direct), car), "a commit the default branch no longer has");
+
+  const gone = "1".repeat(40);
+  const text = (await w.git.must(["cat-file", "commit", fix])).replace(/^parent .*$/m, `parent ${gone}`);
+  const broken = (await w.git.must(["hash-object", "-t", "commit", "-w", "--stdin"], { input: text })).trim();
+  assert.ok(await refused(broken, car), "a history the cache does not hold");
+  assert.ok(await refused(gone, car), "a fix commit the cache does not hold");
   await w.db.close();
 });

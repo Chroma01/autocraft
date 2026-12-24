@@ -58,7 +58,7 @@ import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot, targetsOf } from "./redmain.ts";
-import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, madeWithOthers, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, FirstFailure, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
 
@@ -646,9 +646,9 @@ const fixWaitNote = (what: string, until: string): string => `${CAR_FIX_NOTE}; i
 const NO_CAR_FIX = "it is handled as a red car with no CI fix of the car";
 const isLive = (t: Task): boolean => t.state === "queued" || t.state === "running";
 
-/** Why a car is rebuilt after its triage made a fix: with it, or, when it could not be recorded onto the moved car, without it. */
+/** Why a car is rebuilt after its triage made a fix: with it, or, when the rebuilt car cannot take it, without it (`missing`: what kept it out). */
 const fixRebuildNote = (task: Task, missing: string | null): string => (missing
-  ? `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} could not be recorded onto the moved car (${missing}), so the car is rebuilt without it`
+  ? `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} ${missing}, so the car is rebuilt without it`
   : `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} is in, and the car is rebuilt with it`);
 
 /**
@@ -679,8 +679,9 @@ export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: numb
  * the train, when it may: moveRed), and once a fix is made and the fixed PR is back in the merge queue at its head, the car and every
  * car above it are rebuilt, the fix merged in its PR's place (on a moved car, recorded onto it first: fixOntoMoved). The wait ends at
  * carFixWaitMs after the ask: a session still running is cancelled (`car-fix-ended`). Null when no fix is coming (no task started, it
- * ended without one, or the wait ran out): the car is handled as any red car, with the session's verdict when it gave one
- * (triageVerdict).
+ * ended without one, or the wait ran out) or the fixed PR rides in the car after a push (riding.ts), so it is not queued at that head
+ * again: the car is handled as any red car, with the session's verdict when it gave one (triageVerdict). The rebuild drops the other
+ * members that ride, whose commits the fix was made with: the car is then rebuilt without it.
  */
 async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<Train | null> {
   const task = await carFixTask(ctx, car);
@@ -725,9 +726,13 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
     return await ended(`its triage in task #${task.id} ${said && said.verdict !== "fix" ? `judges the failure ${said.verdict}` : "ended with no fix"}`);
   }
   if (ctx.dryRun) return null;
+  if (ridesIn(ctx, car, last)) return await ended(`newer commits were pushed to #${last.number}, which AutoCraft's CI fix from task #${task.id} is for`);
   // The rebuild keeps only PRs queued at their car head: the fixed PR comes back to the queue once the core read the task's end.
   if (!ctx.queue.some((w) => w.item.number === last.number && w.head === last.head)) return await wait(`#${last.number} to be back in the merge queue with the fix from task #${task.id}`);
-  const missing = car.moved ? await fixOntoMoved(ctx, car, task) : null;
+  const rides = car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number);
+  const lost = !rides.length && car.moved ? await fixOntoMoved(ctx, car, task) : null;
+  const missing = rides.length ? `was made with ${list(rides)}, which ${rides.length === 1 ? "leaves" : "leave"} the car as newer commits were pushed to ${rides.length === 1 ? "it" : "them"}`
+    : lost ? `could not be recorded onto the moved car (${lost})` : null;
   const reason = fixRebuildNote(task, missing);
   ctx.log(`  ${car.branch}: ${reason}`);
   const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, { ...o.rebuild, ...(missing ? {} : { keepBase: true }) });
@@ -833,8 +838,9 @@ async function moveRed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions):
 /**
  * Before moved car `car` is rebuilt with the fix of its triage `task`: the fix is recorded again onto the commit before its last PR's
  * merge in this car. The triage made it on the tip of the red car the car moved from, whose commit before that merge the rebuild on
- * this car's base does not have, so the car builder would not find it (resolve.ts carFixLookup). Null when it is recorded there; else
- * why it could not be, and the rebuild would not find the fix.
+ * this car's base does not have, so the car builder would not find it (resolve.ts carFixLookup). A fix that does not apply to
+ * this car (resolve.ts madeWithOthers) is not recorded. Null when it is recorded there; else why it could not be, and the rebuild
+ * would not find the fix.
  */
 async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string | null> {
   const last = car.members[car.members.length - 1];
@@ -845,6 +851,8 @@ async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string 
   const parent = await ctx.git.git(["rev-parse", "--verify", "--quiet", `${car.tip}^1`]);
   const base = parent.code === 0 ? parent.stdout.trim() : "";
   if (!base) return `the car's tip ${car.tip.slice(0, 7)} is not in the cache`;
+  const others = await madeWithOthers(ctx.git, fix, base);
+  if (others) return others;
   if (fix.base === base) return null;
   await addCarFix(ctx.db, ctx.repo, { number: fix.number, head: fix.head, base, tip: car.tip, commit: fix.commit, jobs: fix.jobs, remote: fix.remote, branch: fix.branch, car: car.id, at: ctx.now.toISOString(), taskId: null });
   delete ctx.reads?.fixes;

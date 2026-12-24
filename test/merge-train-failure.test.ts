@@ -63,6 +63,12 @@ function worldOf(db: Db, queue: Waiting[]): World {
   return { ctx, events, started, reran, failing, cancelled };
 }
 
+/** `git` that answers the commit before a tip's last merge (`<tip>~before`), and for which every car fix applies. */
+const tipsGit = (git: BatchGit): BatchGit => ({
+  ...git, keptCommit: async () => "kept",
+  git: async (args: string[]) => ({ code: args[0] === "rev-parse" || args[0] === "rev-list" ? 0 : 1, stdout: args[0] === "rev-parse" ? `${args.at(-1)!.replace(/\^1$/, "")}~before\n` : "", stderr: "" }),
+}) as unknown as BatchGit;
+
 /** A split's parts, recorded and opened as real rows, one car per part, in the write that ends the cars they replace. */
 const startInto = (w: World) => async (ctx: PassCtx, input: StartInput): Promise<Car[]> => {
   w.started.push(input);
@@ -303,7 +309,7 @@ async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting
   if (o.runs !== undefined) w.ctx.params = { ...PARAMS, runs: o.runs };
   w.failing.set(red!.tip, [{ id: "check:docs", check: "docs" }]);
   // The commit before a tip's last merge.
-  w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "rev-parse" ? { code: 0, stdout: `${args.at(-1)!.replace(/\^1$/, "")}~before\n`, stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  w.ctx.git = tipsGit(w.ctx.git);
   const tasks: number[] = [];
   w.ctx.emit = async (e) => {
     w.events.push(e);
@@ -898,7 +904,7 @@ async function movedInTriageWorld(db: Db) {
   const task = await insertTask(db, { item: { repo: REPO, number: 2 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: red!.id, tip: "tipT", base: "tipT~before", prs: [1, 2] } }, requestedBy: null, headAtStart: "head2" }, AT);
   await updateCars(db, REPO, [{ id: red!.id, at: AT, set: { fixTask: task.id } }]);
   const w = worldOf(db, [waiting(1), waiting(4)]);
-  w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "rev-parse" ? { code: 0, stdout: `${args.at(-1)!.replace(/\^1$/, "")}~before\n`, stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  w.ctx.git = tipsGit(w.ctx.git);
   w.failing.set("tipT", [{ id: "check:docs", check: "docs" }]);
   const o = { culprit: null, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c: PassCtx, _t: unknown, c: Car) => w.failing.get(c.tip) ?? [] };
   const out = await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[red!.id, failed()]]), o);
@@ -1014,7 +1020,7 @@ test("an ejection and a move run their cars on the integration PRs already open:
     assert.ok(bottom.members.length >= 2, "the bottom car can move");
     await updateCars(db, REPO, [{ id: bottom.id, at: LATER, set: { firstFailedAt: AT, failedJob: "docs" } }]);
     w.failing.set(bottom.tip, [{ id: "check:docs", check: "docs" }]);
-    w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "rev-parse" ? { code: 0, stdout: `${args.at(-1)!.replace(/\^1$/, "")}~before\n`, stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+    w.ctx.git = tipsGit(w.ctx.git);
     const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "docs", conclusion: "failure", runId: 7, steps: [{ job: "docs", step: "build", tail: "docs/scorecard.md is stale" }] }] });
     const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
     const train = await loadTrain(db, REPO);
