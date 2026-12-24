@@ -21,6 +21,8 @@ globalThis.Date = class extends Wall {
 
 if (process.env.REPLAY_WORKER) {
   const { setTimeout: later, setInterval: often, clearInterval: end } = globalThis;
+  // Real time goes on in a long build too, whose worker must keep its hold.
+  often(() => setOffset(offset), 1000).unref();
   const isFrom = (file: RegExp): boolean => file.test(new Error().stack ?? "");
   globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms = 0, ...a: unknown[]) => {
     if (ms !== 10_000 || !isFrom(/src\/train\/(judge|pins)\.ts/)) return later(fn, ms, ...a);
