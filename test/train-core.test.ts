@@ -343,6 +343,33 @@ test("a setup that fails is tried again by the retry rule and takes nobody out",
   assert.deepEqual([outs(acts), pick(acts, "rerun").map((act) => act.sha)], [[], ["car1"]]);
 });
 
+/** A red car of `count` whose log nobody could read, asked for since `since`. */
+function unreadCar(count: number, since: number, base: Run[]): Snapshot {
+  const s = oneCar(count, ["unread", "unread"], { tips: [probed(...base)] });
+  s.waits = [{ ...tried(undefined, "log:car1:test:2", since), nextAt: NOW + MIN }];
+  return s;
+}
+
+test("a failure whose log stays unread for 30 min goes the mechanical way, without the model", () => {
+  const early = step(unreadCar(4, NOW - 10 * MIN, ["ok"]));
+  assert.deepEqual(early, []);
+  const late = unreadCar(4, NOW - 40 * MIN, ["ok"]);
+  // The base was fine before the car's last attempt ended.
+  for (const one of late.tips) if (one.sha === "probe" && one.checks.is === "known") for (const attempt of one.checks.value[0]?.attempts ?? []) attempt.endedAt = NOW - 1.5 * MIN;
+  assert.deepEqual([pick(step(late), "job").map(({ job }) => job.kind), untilCars(late).retire], [["build"], [{ car: "1.1", cause: "split" }]]);
+  const first = oneCar(4, ["unread"]);
+  first.waits = [{ ...tried(undefined, "log:car1:test:1", NOW - 40 * MIN), nextAt: NOW + MIN }];
+  assert.deepEqual(step(first).map((act) => act.do), ["rerun", "tell"]);
+});
+
+test("a failure whose log is not read never passes by a baseline, and gives none", () => {
+  for (const base of [["t1"], "unread", "build"] as Run[]) {
+    const acts = step(unreadCar(1, NOW - 40 * MIN, [base]));
+    assert.deepEqual([landings(acts), outs(acts)], [[], []]);
+  }
+  assert.deepEqual(landings(step(oneCar(1, [["t1"], ["t1"]], { verdicts: [unsure("car1")], tips: [probed("unread")] }))), []);
+});
+
 test("a wrongly named PR comes back when the failure happens without it", () => {
   const out = { reason: "culprit", evidence: "", failure: { signature: "test\nt1", source: "model" } } as const;
   const culprits = [entry(9, { state: "out", carId: null, out })];

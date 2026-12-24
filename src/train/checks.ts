@@ -9,6 +9,8 @@ export type Failed = {
   check: string; attempt: number; signature: string; stage: "setup" | "build" | "tests";
   /** Whether it names failing tests, and whether the job was skipped rather than run. */
   named: boolean; skipped: boolean;
+  /** Its log could not be read for long: nobody knows what failed, so it is only ever compared with a run that succeeded. */
+  opaque: boolean;
   /** When this failure was first and last seen, and whether the last two finished attempts share it. */
   firstSeen: number; lastSeen: number; repeated: boolean;
 };
@@ -16,7 +18,7 @@ export type Reading = {
   /** Every expected check succeeded, or failed only as the default branch does (`over`). */
   passes: boolean; over: string[];
   failed: Failed[];
-  /** Failed checks whose log could not be read. */
+  /** Failed checks whose log is not read yet. */
   unread: string[];
   /** Every expected check finished once, or ran past its allowance. */
   ended: boolean;
@@ -37,9 +39,10 @@ function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]
   return { stage: attempt.failure.value.stage, tests: attempt.failure.value.tests };
 }
 
-/** Check name plus the failing tests, or the stage when no test failed. */
-function signatureOf(check: string, stage: string, tests: string[]): string {
-  return [check, ...(tests.length ? tests.toSorted() : [`(${stage})`])].join("\n");
+/** Check name plus the failing tests, or how the attempt ended when it names none. */
+function signatureOf(check: string, attempt: Attempt, tests: string[]): string {
+  const end = attempt.state === "failed" ? (result(attempt)?.stage ?? "log not read") : attempt.state;
+  return [check, ...(tests.length ? tests.toSorted() : [`(${end})`])].join("\n");
 }
 
 /** The same check failed with at least one failure in common. */
@@ -66,8 +69,13 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Set<stri
   return failures;
 }
 
-/** Read one commit's checks. A missing check is running until its allowance (three times its usual time) is over. */
-export function readChecks(checks: Check[], pull: Pull | null, train: Train, baseline: Set<string>, now: number): Reading {
+/**
+ * Read one commit's checks. A missing check is running until its allowance (three times its usual time) is over. `givenUp` says
+ * whether the log of a failed attempt was asked for long enough.
+ */
+export function readChecks(
+  checks: Check[], pull: Pull | null, train: Train, baseline: Set<string>, now: number, givenUp: (check: string, attempt: number) => boolean,
+): Reading {
   // A repository whose expected checks are not known has nothing that could pass.
   const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
   for (const want of train.expected) {
@@ -83,8 +91,9 @@ export function readChecks(checks: Check[], pull: Pull | null, train: Train, bas
       if (!lastEnded && !hangs) reading.ended = false;
     }
     if (!lastEnded || lastEnded.state === "success") continue;
-    const end = result(lastEnded);
-    if (!end) {
+    const known = result(lastEnded);
+    const end = known ?? { stage: "setup" as const, tests: [] };
+    if (!known && !givenUp(want.name, lastEnded.n)) {
       reading.passes = false;
       reading.unread.push(want.name);
       continue;
@@ -95,16 +104,14 @@ export function readChecks(checks: Check[], pull: Pull | null, train: Train, bas
       continue;
     }
     reading.passes = false;
-    const signature = signatureOf(want.name, lastEnded.state === "failed" ? end.stage : lastEnded.state, fresh);
-    const same = attempts.filter(finished).filter((attempt) => {
-      const then = result(attempt);
-      const stage = attempt.state === "failed" ? then?.stage : attempt.state;
-      return then && stage !== "success" && sameFailure(signature, signatureOf(want.name, stage ?? "", then.tests));
-    });
+    const signature = signatureOf(want.name, lastEnded, fresh);
+    const same = attempts
+      .filter((attempt) => finished(attempt) && attempt.state !== "success")
+      .filter((attempt) => sameFailure(signature, signatureOf(want.name, attempt, result(attempt)?.tests ?? [])));
     const before = attempts.filter(finished).at(-2);
     reading.failed.push({
       check: want.name, attempt: lastEnded.n, signature, stage: end.stage === "success" ? "setup" : end.stage,
-      named: fresh.length > 0, skipped: lastEnded.state === "skipped",
+      named: fresh.length > 0, skipped: lastEnded.state === "skipped", opaque: !known,
       firstSeen: same[0]?.endedAt ?? now, lastSeen: lastEnded.endedAt ?? now, repeated: before !== undefined && same.includes(before),
     });
   }
@@ -121,11 +128,13 @@ export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train
     .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? tip.checks.value : []))
     .filter((check) => check.name === failed.check && check.app === app)
     .flatMap((check) => check.attempts)
-    .filter((attempt) => attempt.endedAt !== null && attempt.endedAt > failed.firstSeen && result(attempt))
+    .filter((attempt) => attempt.endedAt !== null && attempt.endedAt > failed.firstSeen && (failed.opaque || result(attempt)))
     .toSorted((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
   const last = runs.at(-1);
-  const base = last && result(last);
-  if (!last || !base) return null;
+  if (!last) return null;
+  const base = result(last);
+  if (failed.opaque && base?.stage !== "success") return "outside";
+  if (!base) return null;
   const [there, here] = [STAGES[base.stage], STAGES[failed.stage]];
   if (there === STAGES.setup && here > there) return null;
   // Tests the base fails are in the baseline, so what is left of a car's failed tests passed there. Without names on both
