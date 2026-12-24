@@ -103,14 +103,19 @@ function rereadWrite(db: Db, heads: readonly MainHead[], at: string): HeadsWrite
   };
 }
 
+/** What a stored check list (main_ci.checks, written by JSON.stringify) holds when one of its checks has not ended. */
+const PENDING_CHECK = '%"state":"pending"%';
+
 /**
- * The stored heads of tracked repos whose checks were still running when last read and that were first seen at or after
- * `since`, the newest `perRepo` of each repo (by first seen, then sha): the heads a poll may read again (loadRecheckMainHeads
- * picks among them once the tips are known).
+ * The stored heads of tracked repos whose checks had not all ended when last read and that were first seen at or after `since`,
+ * the newest `perRepo` of each repo (by first seen, then sha): the heads a poll may read again (loadRecheckMainHeads picks among
+ * them once the tips are known). A head is red from its first failed gate check, while the others may still fail, so a red head
+ * with a pending check counts too.
  */
 export const runningMainHeadsQuery = (db: Db, since: string, perRepo: number) => {
   const q = queryDb(db);
-  const ranked = q.k.selectFrom("main.main_ci as m").where((eb) => trackedRepo(eb, "m.repo")).where("m.state", "=", "running").where("m.first_seen_at", ">=", since)
+  const ranked = q.k.selectFrom("main.main_ci as m").where((eb) => trackedRepo(eb, "m.repo")).where("m.first_seen_at", ">=", since)
+    .where((eb) => eb.or([eb("m.state", "=", "running"), eb.and([eb("m.state", "=", "red"), kx.like(db, "m.checks", eb.val(PENDING_CHECK))])]))
     .select((eb) => ["m.repo", "m.head_sha", "m.branch", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("m.repo").orderBy("m.first_seen_at", "desc").orderBy("m.head_sha", "desc")).as("rn")]);
   return q.k.selectFrom(ranked.as("r")).select(["r.repo", "r.head_sha", "r.branch"]).where("r.rn", "<=", perRepo).orderBy("r.repo").orderBy("r.rn");
 };
@@ -131,8 +136,8 @@ export function recheckFrom(rows: readonly { repo: string; head_sha: string; bra
 }
 
 /**
- * Stored heads to read again because their checks were still running when the branch moved on: per repo of `tips`, its heads
- * other than the tip just read whose state is `running` and that were first seen at or after `since`, the newest `perRepo` of them.
+ * Stored heads to read again because their checks had not all ended when the branch moved on: per repo of `tips`, its heads
+ * other than the tip just read among runningMainHeadsQuery's, the newest `perRepo` of them.
  * `skip` (keyed `repo@sha`): heads left out, which do not take one of the `perRepo` places.
  */
 export async function loadRecheckMainHeads(db: Db, tips: { repo: string; sha: string }[], since: string, perRepo: number, skip: ReadonlySet<string> = new Set()): Promise<{ repo: string; head_sha: string; branch: string }[]> {
@@ -218,7 +223,7 @@ export async function loadSettledRedFailureRows(db: Db): Promise<unknown[]> {
   return await queryDb(db).all(settledRedFailuresQuery(db), { label: "mirror.loadSettledRedFailureRows" });
 }
 
-/** runningMainHeadsQuery's rows: the running heads a poll may read again, before the tips are known. */
+/** runningMainHeadsQuery's rows: the heads a poll may read again, before the tips are known. */
 export async function loadRunningMainHeads(db: Db, since: string, perRepo: number): Promise<{ repo: string; head_sha: string; branch: string }[]> {
   return await queryDb(db).all(runningMainHeadsQuery(db, since, perRepo), { label: "mirror.loadRunningMainHeads" });
 }
