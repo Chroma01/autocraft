@@ -22,7 +22,7 @@ function check(name: string, ...runs: Run[]): Check[] {
     if (run === "runs") return { ...base, state: "running", endedAt: null };
     if (run === "skipped" || run === "cancelled") return { ...base, state: run };
     if (run === "unread") return { ...base, state: "failed", failure: unknown };
-    const failure: Failure = Array.isArray(run) ? { stage: "tests", tests: run } : { stage: run === "setup" ? "setup" : "build", tests: [] };
+    const failure: Failure = Array.isArray(run) ? { stage: "tests", tests: run, complete: true } : { stage: run === "setup" ? "setup" : "build", tests: [], complete: false };
     return { ...base, state: "failed", failure: known(failure) };
   });
   return [{ name, app: "ci", attempts }];

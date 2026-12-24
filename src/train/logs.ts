@@ -1,7 +1,7 @@
 // What a failed job's log says: how far the job came, and the tests that failed. A job that proves nothing must not look like one that
 // ran its tests, since only those make a baseline.
 import { CI_CHECK_NAME } from "../autoci/report.ts";
-import { compareRead, headFailures, COMPARE_CAP } from "../mainci/no-new.ts";
+import { compareRead, headFailures } from "../mainci/no-new.ts";
 import { parseJobLog, type FailedCheck, type FailedStep, type JobStep } from "../task/ci-logs.ts";
 import { api, repoPath, saidNo, type Reach } from "./ask.ts";
 import { known, unknown } from "./git.ts";
@@ -12,12 +12,14 @@ export type CheckRun = {
   id: number; name: string; status: string; conclusion: string | null; started_at: string | null; completed_at: string | null; details_url?: string | null;
   app?: { slug?: string } | null; check_suite?: { id?: number } | null; output?: { title?: string | null; summary?: string | null; text?: string | null } | null;
 };
-type FailedLog = { steps: FailedStep[]; cut?: boolean; bad?: string };
+type FailedLog = { steps: FailedStep[]; cut?: boolean; /** Test steps after the failed one, which never ran. */ unrun?: boolean };
 
 const SETUP_STEP = /^\s*(set ?up\b|checkout\b|check out\b|install\b|download\b|restore\b|cache\b|configure\b|initiali[sz]e\b|log ?in\b|run actions\/|post\b|complete job)/i;
 
+const TEST_STEP = /test|check|lint|clippy|build|doc/i;
+
 /** The failed steps of a check run, with their logs. */
-export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap = COMPARE_CAP): Promise<Answer<FailedLog>> {
+export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap = Infinity): Promise<Answer<FailedLog>> {
   try {
     if (run.app?.slug !== "github-actions") {
       const own = run.name === CI_CHECK_NAME ? await compareRead(reach.db, reach.git.repo, sha).ownLog?.({ name: run.name, checkId: run.id }) : null;
@@ -34,7 +36,8 @@ export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap 
     if (log.code !== 0 || log.signal) return unknown(`the log could not be read: ${String(Object.values(saidNo(log)).at(-1))}`);
     if (!log.stdout.trim()) return unknown("the log is empty");
     const failed = parseJobLog(run.name, log.stdout, steps, cap);
-    return known({ steps: failed, cut: failed.reduce((sum, step) => sum + step.tail.length, 0) >= cap });
+    const after = steps.slice(steps.findIndex((step) => step.conclusion === "failure") + 1);
+    return known({ steps: failed, unrun: after.some((step) => step.conclusion === "skipped" && TEST_STEP.test(step.name ?? "")), cut: failed.reduce((sum, step) => sum + step.tail.length, 0) >= cap });
   } catch (error) {
     return unknown(error);
   }
@@ -46,15 +49,28 @@ export async function readFailure(reach: Reach, sha: string, run: CheckRun): Pro
 }
 
 export function failureOf(name: string, log: FailedLog): Failure {
-  if (!log.steps.length) return { stage: "setup", tests: [] };
+  if (!log.steps.length) return { stage: "setup", tests: [], complete: false };
   const check: FailedCheck = { name, conclusion: "failure", runId: null, steps: log.steps, ...(log.cut && { cut: true }) };
   const read = headFailures({ head: "", checks: [check] })[name]!;
   // Tests failed and not all of them can be named: named ones alone would compare as a smaller failure than it is.
-  if (read.bad || read.steps.some((step) => step.crash)) return { stage: "tests", tests: [] };
-  if (read.tests.length) return { stage: "tests", tests: read.tests.toSorted() };
+  if (read.bad || read.steps.some((step) => step.crash)) return { stage: "tests", tests: [], complete: false };
+  if (read.tests.length) return { stage: "tests", tests: read.tests.toSorted(), complete: !log.cut && !log.unrun && log.steps.every((step) => ranAll(step.tail)) };
   const outside = read.signals?.infra && !read.signals.build;
-  if (outside || log.steps.every((step) => SETUP_STEP.test(step.step))) return { stage: "setup", tests: [] };
-  return { stage: "build", tests: buildErrors(log.steps.map((step) => step.tail).join("\n")) };
+  if (outside || log.steps.every((step) => SETUP_STEP.test(step.step))) return { stage: "setup", tests: [], complete: false };
+  return { stage: "build", tests: buildErrors(log.steps.map((step) => step.tail).join("\n")), complete: false };
+}
+
+/**
+ * Whether a test log proves that all its tests ran: each nextest run ended with a summary that counts every test it began with (one that
+ * stopped says "120/5502 tests run"), and cargo test ended as only `--no-fail-fast` does.
+ */
+export function ranAll(text: string): boolean {
+  const lines = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  const begun = [...lines.matchAll(/^.*?\bStarting (\d+) tests? across/gm)].map((found) => found[1]);
+  const ended = [...lines.matchAll(/^.*?\bSummary \[[^\]]*\] +(\d+)(\/\d+)? tests? run:/gm)].map((found) => (found[2] ? "stopped" : found[1]));
+  if (/tests? (was|were) not run|error: test failed, to rerun pass/.test(lines)) return false;
+  if (begun.length !== ended.length || begun.some((count, at) => count !== ended[at])) return false;
+  return begun.some((count) => count !== "0") || /error: \d+ targets? failed:/.test(lines);
 }
 
 /** Errors that only say that there were errors. */
