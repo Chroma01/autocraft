@@ -1,5 +1,6 @@
 // reads: build.build_envs, access.user_tokens, access.access, control.audit
 // The inputs of every health check, loaded in one wave. The checks stay pure functions over these facts in src/health-checks.ts.
+import { loadTrainHealth, type TrainHealth } from "../train/index.ts";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { leaderStatus } from "../../db/leader.ts";
@@ -75,6 +76,8 @@ export type HealthFacts = {
   paths: PathStatRow[];
   /** The job types with a job over JOB_TRIPS_LIMIT among those that ended in the last JOB_TRIPS_WINDOW_MS, the worst job first. */
   jobTrips: jobs.JobTripsRow[];
+  /** The repos whose merge train has approved PRs waiting, or something to say (src/data/train/health.ts). */
+  trains: TrainHealth[];
   /** Failed webhook deliveries the delivery checks found in the last hour, by status (`502`, `no answer`), most first. */
   webhookFailed: { status: string; n: number }[];
   /**
@@ -165,7 +168,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
   const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
-    userTokens, ack, removalRows, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers, recentPaths, jobTrips, failed, opened] = await db.together(() => Promise.all([
+    userTokens, ack, removalRows, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers, recentPaths, jobTrips, trains, failed, opened] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -196,6 +199,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     jobs.loadJobWorkerFacts(db, nowMs),
     jobs.loadPathStats(db, minuteOf(nowMs - PATHS_WINDOW_MS), { notPrefix: WEBHOOK_FAILED_PREFIX }),
     jobs.loadJobTrips(db, new Date(nowMs - JOB_TRIPS_WINDOW_MS).toISOString(), JOB_TRIPS_LIMIT),
+    loadTrainHealth(db, nowMs),
     jobs.loadPathStats(db, minuteOf(nowMs - FAILED_WINDOW_MS), { prefix: WEBHOOK_FAILED_PREFIX }),
     q.all(q.k.selectFrom("item_events as e").innerJoin("items as i", (j) => j.onRef("i.repo", "=", "e.repo").onRef("i.number", "=", "e.number"))
       .select(["e.at", "i.created_at"]).where("e.kind", "=", "opened").where("e.at", ">=", new Date(nowMs - FAILED_WINDOW_MS).toISOString())
@@ -215,7 +219,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
     userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, runner, takers, startDeadlines,
     jobWorkers: { ...jobWorkers, host: coreCfg.jobHost },
-    paths, jobTrips,
+    paths, jobTrips, trains,
     webhookFailed: failedByStatus(failed),
     newItemLatencies: opened.flatMap((r) => { const ms = Date.parse(r.at) - Date.parse(r.created_at ?? ""); return Number.isFinite(ms) ? [Math.max(0, ms)] : []; }),
   };

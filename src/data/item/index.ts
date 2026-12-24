@@ -165,6 +165,16 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 
+/** The repo's rows the merge train of src/train reads: those in the merge queue, those with an approved version that rides, and those of its live entries. */
+export async function trainItemRows(db: Db, repo: string): Promise<ItemRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where((eb) => eb.or([
+    eb("merge_head", "is not", null), eb("merge_riding", "is not", null),
+    eb("number", "in", eb.selectFrom("train_entries").select("pr").where("train_entries.repo", "=", repo).where("train_entries.state", "in", ["waiting", "riding"])),
+  ])));
+  return rows.map((r) => itemRowOf(r as StateDbRow));
+}
+
 /**
  * The repo's rows held out of the merge queue only by a merge pause, unread pins, an unread sensitive-content check or other reviewers' findings being judged (merge_paused set, ItemRow.mergePaused), as each
  * PR number with the head it was queued at: the merge pass keeps them in their cars.
