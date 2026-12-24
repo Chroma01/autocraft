@@ -566,6 +566,15 @@ test("waiting entries form one car when approvals settle; the next head is merge
   assert.deepEqual(pick(step(onTop([["t1"]])), "job").map(({ job }) => job.kind), ["diagnosis"]);
 });
 
+test("a build that never ends does not hold up new cars once one of its entries went out", () => {
+  const waiting = (id: number) => entry(id, { state: "waiting", carId: null });
+  const input = { on: "main0", sync: null, entries: [1, 2], probe: null, resolutions: [] };
+  const jobs = [{ kind: "build", key: "old", requestedAt: NOW - 60 * MIN, input, result: null } as const];
+  assert.deepEqual(step(snapshot({ entries: [waiting(1), waiting(2)], jobs })), []);
+  const asked = pick(step(snapshot({ entries: [waiting(2)], jobs })), "job").flatMap(({ job }) => (job.kind === "build" ? [job.input.entries] : []));
+  assert.deepEqual(asked, [[2]]);
+});
+
 test("a repository that wants branches up to date gets a sync car on top of a green one", () => {
   const s = oneCar(2, ["ok"], { head: known(commit("main1")) });
   s.train.strict = true;
