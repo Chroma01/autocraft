@@ -387,7 +387,9 @@ function waitDraft(wait: Wait): Draft {
         }
         case "sensitive": {
           const head = d.head ? short(d.head) : t("the head"), reason = d.reason ? ` (${oneLine(d.reason.replaceAll(";", ","), 120)})` : "";
-          return said(t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; it is read again at the item's next step or sweep, and the pull request does not merge before.", { head, reason }), t("Waiting to read {head} from GitHub for the automatic merge rule's content check", { head }));
+          const line = d.until ? t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; the pull request keeps its place in the merge queue meanwhile, and the check is looked at again at {until} at the latest.", { head, reason, until: when(d.until) })
+            : t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; it is read again at the item's next step or sweep, and the pull request does not merge before.", { head, reason });
+          return said(line, t("Waiting to read {head} from GitHub for the automatic merge rule's content check", { head }));
         }
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "dep-default": {

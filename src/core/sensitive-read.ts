@@ -13,10 +13,10 @@ import { cachedOrGit, gitPrDiff } from "../task/review/own-diffs.ts";
 import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "./workflow-runs.ts";
 
 /**
- * The reasons a PR's head stays outside the automatic rule (empty: none); null when GitHub could not be read now; `diffError`
- * when neither GitHub nor git gave the diff at the head, a failure of this item's that the rule backs off on (facts.ts).
+ * The reasons a PR's head stays outside the automatic rule (empty: none); `diffError` when neither GitHub nor git gave the diff at the
+ * head, GitHub did not give what the check reads beside it, or the check could not judge it (facts.ts counts and bounds these).
  */
-export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | null | { diffError: string }>;
+export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | { diffError: string }>;
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PACKAGE_JSON = /(^|\/)package\.json$/;
@@ -110,22 +110,17 @@ async function workflowStepsAt(repo: string, slug: string, ref: string): Promise
 
 /**
  * The real reader: the diff at `head` (cached by head), the head's text of the files read whole and the workflow steps of the
- * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit); one neither gives is `diffError`. Any other
- * failed read gives null, so the next sweep reads again and the rule waits on it.
+ * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit).
  */
 export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff } = {}): SensitiveRead {
   const fetch = o.diff ?? ghDiff, fromGit = o.git ?? gitPrDiff;
   return async (repo, number, head) => {
     const org = knownOwner(repo);
-    if (org === null) return null;
+    if (org === null) return { diffError: `the owner of ${repo} is not known` };
     const d = await cachedOrGit(repo, number, head, fetch, fromGit);
     if (!d.ok) return { diffError: d.error };
     const slug = slugOf(repo);
-    // The item only says that its check is not read yet: the reason is in the log.
-    const unread = (what: string, r: { err: string }): null => {
-      console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)}: ${what} not read: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "no answer"}`);
-      return null;
-    };
+    const unread = (what: string, r: { err: string }) => ({ diffError: `${what}: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "GitHub gave no answer"}` });
     const files: Record<string, string> = {};
     for (const path of wholeFilesOf(d.text).slice(0, MAX_WHOLE_FILES)) {
       const c = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${slug}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${head}`]);
@@ -143,4 +138,11 @@ export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff 
     }
     return sensitiveReasons(d.text, org, { files, runs });
   };
+}
+
+/** `read`, whose exceptions are `diffError` too, and which logs why a head gave no answer. */
+export async function readLogged(read: SensitiveRead, repo: string, number: number, head: string): ReturnType<SensitiveRead> {
+  const r = await read(repo, number, head).catch((e: unknown) => ({ diffError: `the check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300) }));
+  if (!Array.isArray(r)) console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)} not read: ${r.diffError}`);
+  return r;
 }

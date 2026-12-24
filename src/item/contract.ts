@@ -310,7 +310,9 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
  * are not read yet; the same poll reads them. `what: "sensitive"`: the automatic merge rule's sensitive-content check of `head` could
- * not be read from GitHub yet (PrFacts.sensitive); every step of the item reads it again, the sweep's at the latest. `what: "carry"`: AutoCraft opens the pull request that carries this one
+ * not be read from GitHub yet (PrFacts.sensitive); every step of the item reads it again, the sweep's at the latest. With `until`, the PR
+ * keeps its place in the merge queue or its car while it waits (ItemRow.mergePaused), and the time-due re-check (waitsDue) re-plans the
+ * item then: at the next read, or when the place ends (SENSITIVE_HOLD_MS). `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
  * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it, and `takeoverAt`, when
  * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue); with `proof`, the
@@ -408,12 +410,12 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  * (github) has none either: another repository's merges and branches set its pace, and the task itself ends it after 7 days.
  * Nor has a wait for the default branch (ci `main`) while the repo's red-main PR is open or opening: that PR and its health
  * check carry the delay. Without one (the repo has no Fix red main approval) nothing of AutoCraft's ends the wait, so it keeps
- * the kind's bound. A CI-read or mirror wait (github) with `until` in its detail is Delayed at that time instead of the kind's bound.
+ * the kind's bound. A CI-read, mirror or sensitive-content wait (github) with `until` in its detail is Delayed at that time instead of the kind's bound.
  */
 export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
   if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream" || wait.detail.what === "dep-default")) return null;
-  if (wait.kind === "github" && (wait.detail.what === "ci-read" || wait.detail.what === "mirror") && wait.detail.until) return "until";
+  if (wait.kind === "github" && (wait.detail.what === "ci-read" || wait.detail.what === "mirror" || wait.detail.what === "sensitive") && wait.detail.until) return "until";
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
@@ -422,6 +424,12 @@ export function delayedAfter(wait: Wait): WaitBound {
 export const CHECKS_PER_QUERY = 40;
 /** PRs the CI read takes per repo in one pass: two checks queries of a repo with few checks per head (src/item/ci-poll.ts). */
 export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
+
+/**
+ * How long a PR whose sensitive-content check gives no answer keeps its merge car or its place in the queue, from the first read that
+ * gave none: its car lands nothing meanwhile, nor do the cars above it.
+ */
+export const SENSITIVE_HOLD_MS = 30 * 60_000;
 
 /** The least time CI at a head may take to report a first check before AutoCraft restarts its runs (design 5.1). */
 export const CI_REPORT_MIN_MS = 30 * 60_000;
@@ -1577,8 +1585,8 @@ export type PrFacts = FactsBase & {
    * The sensitive-content reasons of the current head (src/core/sensitive.ts: README, brand files, CI and build configuration,
    * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it
    * takes up, and this checks every later head before the merge. Empty: none. `unread`: no answer of the check holds for this head and
-   * GitHub could not be read yet (read outside the reducer's transaction, `prefetchSensitive`). `diff`: neither GitHub nor git gave the head's diff, in
-   * `failures` reads; the next is not before `retryAt` (INFRA_BACKOFF_MS), and the DIFF_UNREAD_MAX-th asks `cannot`. Absent for
+   * GitHub could not be read yet (read outside the reducer's transaction, `prefetchSensitive`), or its rate limit refused the read.
+   * `diff`: why the diff, or what the check reads beside it, was not read, in `failures` reads by any process; the next is not before `retryAt` (INFRA_BACKOFF_MS), and the DIFF_UNREAD_MAX-th asks `cannot`. Absent for
    * any other PR.
    */
   sensitive?: string[] | "unread" | { diff: string; failures: number; retryAt: string };
@@ -1587,6 +1595,8 @@ export type PrFacts = FactsBase & {
    * holding the PR until it is read again; none counts only for a PR that rides in a merge car at the head.
    */
   sensitiveEarlier?: string[];
+  /** While `sensitive` has no answer: when the first read since the last answer gave none (SENSITIVE_HOLD_MS counts from it); absent before one. */
+  sensitiveSince?: string;
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
   landing: Landing;
   /** The person's work queued after their `update` (TaskTrigger.afterUpdate), by the update's key; absent: none waits. */

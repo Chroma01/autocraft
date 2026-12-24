@@ -570,7 +570,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     // Its start needs every member queued (startAll): a paused member's car waits for the pause to lift, counting no start try.
     const paused = car.members.filter((m) => queued.get(m.number) !== m.head && pausedAt(ctx, m));
     if (paused.length) {
-      ctx.log(`  ${car.branch}: its CI starts once ${paused.map((m) => `#${m.number}`).join(", ")} ${paused.length === 1 ? "is" : "are"} back in the merge queue after the merge pause`);
+      ctx.log(`  ${car.branch}: its CI starts once ${paused.map((m) => `#${m.number}`).join(", ")} ${paused.length === 1 ? "is" : "are"} back in the merge queue`);
       continue;
     }
     // A moved red car whose triage made a fix starts in a rebuild with it, not on the tip that lacks it.

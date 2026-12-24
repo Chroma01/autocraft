@@ -24,7 +24,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
 export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
-export { loadSensitiveAnswers, saveSensitiveAnswers, type SensitiveAnswer } from "./sensitive.ts";
+export { loadSensitive, saveSensitive, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "./sensitive.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -741,7 +741,7 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at their `takeoverAt`
  * (the takeover's time, CORE_TIMERS "Review takeover"; with the detail's `proof`, the end of the infra backoff after which a
  * stopped proof runs again), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
- * CORE_TIMERS "CI report bound"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
+ * CORE_TIMERS "CI report bound") and on a queued PR's unread content check at the detail's `until` (CORE_TIMERS "Content check hold"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  * An infra wait with no end on a layer whose stored health check fails (core_health) takes no hourly mark: the layer's next
  * passing check re-checks it (`health-changed`). One statement reads every row it may return.
  */
@@ -782,8 +782,9 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
         if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;
       }
-      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound (GithubWait `until`).
-      if ((detail.what === "ci-read" || detail.what === "mirror") && typeof detail.until === "string") {
+      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound, and an unread
+      // sensitive-content check of a queued PR, at its next read or the end of its hold (GithubWait `until`).
+      if ((detail.what === "ci-read" || detail.what === "mirror" || detail.what === "sensitive") && typeof detail.until === "string") {
         const at = Date.parse(detail.until);
         if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;

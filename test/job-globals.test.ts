@@ -184,7 +184,6 @@ const ALLOWED: Record<string, string> = {
   "item/facts.ts:shadow": TEST,
   "item/facts.ts:workflowCache": CACHE,
   "item/facts.ts:sensitiveCache": CACHE,
-  "item/facts.ts:diffUnread": KEYED,
   "item/facts.ts:knownBuildCache": CACHE,
   "item/facts.ts:testedCache": CACHE,
   "item/facts.ts:reviewIdReads": PROCESS,

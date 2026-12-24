@@ -4030,17 +4030,20 @@ CREATE TABLE IF NOT EXISTS outside_reads (
   PRIMARY KEY (repo, number)
 );
 
--- The answer of the automatic merge rule's sensitive-content check of a pull request (src/core/sensitive-read.ts): the newest read, one
--- row per pull request. head, base: the head and the base branch it was read at; rules: the version of the check's rules it was read by
--- (sensitiveRules); reasons: JSON string[], empty when the rule may merge the head; at: when it was read.
+-- The automatic merge rule's sensitive-content check of a pull request (src/core/sensitive-read.ts), one row per pull request: the newest
+-- answer, and the reads since that gave none. head, base: the head and the base branch the answer was read at; rules: the version of the
+-- check's rules it was read by (sensitiveRules); reasons: JSON string[], empty when the rule may merge the head; at: when it was read;
+-- all five NULL before the first answer. unread: JSON {head, base, failures, error, since, at, retryAt} (src/data/item/sensitive.ts),
+-- NULL after an answer.
 CREATE TABLE IF NOT EXISTS sensitive_answers (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
-  head TEXT NOT NULL,
-  base TEXT NOT NULL,
-  rules TEXT NOT NULL,
-  reasons TEXT NOT NULL,
-  at TEXT NOT NULL,
+  head TEXT,
+  base TEXT,
+  rules TEXT,
+  reasons TEXT,
+  at TEXT,
+  unread TEXT,
   PRIMARY KEY (repo, number)
 );
 

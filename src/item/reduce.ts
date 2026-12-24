@@ -2908,13 +2908,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         queued = null;
         break;
     }
-    // Held out of the queue only by a merge pause or unread pins, at the head it was queued at: the PR stays in its car, whose
+    // Held out of the queue only by a merge pause or an unread check of its head (mergePauseOf), at the head it was queued at: the PR stays in its car, whose
     // landing the guard refuses until next() queues it again (ItemRow.mergePaused). Every other result clears the mark.
     const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
     const paused = !queued && was && facts.kind === "pr" && was.head === facts.github.head && mergePauseOf(n) ? was : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
-    // neither does a merge pause, which keeps the PR in its car.
+    // neither does what only holds it out of the queue (`paused`), which keeps the PR in its car.
     const left = was;
     if (left && !queued && !paused && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
       effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });

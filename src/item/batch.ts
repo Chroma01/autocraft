@@ -9,8 +9,8 @@
 // its own.
 import type { Db } from "../db/index.ts";
 import { itemId, type EventKind, type ItemEvent, type ItemKey } from "./contract.ts";
-import { eventsAppliedFrom, eventsAppliedQuery, FACTS_CHUNK, liveSignature, removeInboxMany, saveSensitiveAnswers, type LockedRow } from "../data/item/index.ts";
-import { keepSensitive, readSensitiveAgain, sensitiveDue, type LateRead, type Preload, type SensitiveRow } from "./facts.ts";
+import { eventsAppliedFrom, eventsAppliedQuery, FACTS_CHUNK, liveSignature, removeInboxMany, saveSensitive, type LockedRow, type SensitiveRow } from "../data/item/index.ts";
+import { keepSensitive, readSensitiveAgain, sensitiveDue, type LateRead, type Preload } from "./facts.ts";
 import { saveGates, type GateRead } from "../data/mirror/index.ts";
 import type { Event, Facts } from "./contract.ts";
 import { AHEAD_KEEP_MS } from "../runner/core-route.ts";
@@ -279,11 +279,11 @@ async function oneRound(db: Db, given: readonly RoundUnit[], d: ReduceDeps, o: R
   // The page's routing view, environments and pool are handed on only while they are as fresh as a kept routing view may be.
   const preNow = (): Preload => (Date.now() - loadedAt < AHEAD_KEEP_MS ? load.pre : { ...load.pre, kept: null });
   // The sensitive-content check of the rule-approved heads with no answer that holds (GitHub), as a step of their own would make it.
-  // The answers go in the round's write, or after it when it has none.
+  // What it read goes in the round's write, or after it when it has none.
   const unread = roundsOn ? units.flatMap((u) => { const f = load.facts.get(itemId(u.item)); return f && sensitiveDue(f, u.at) ? [{ u, f }] : []; }) : [];
-  const answers: SensitiveRow[] = [];
+  const readings: SensitiveRow[] = [];
   await mapLimit(unread, SENSITIVE_AT_ONCE, async ({ u, f }) => {
-    await d.prefetchSensitive(db, u.item, { now: u.at, pre: load.pre, save: (row) => { answers.push(row); } });
+    await d.prefetchSensitive(db, u.item, { now: u.at, pre: load.pre, save: (row) => { readings.push(row); } });
     readSensitiveAgain(f, u.at);
   });
   const dry: RoundUnit[] = [];
@@ -389,11 +389,11 @@ async function oneRound(db: Db, given: readonly RoundUnit[], d: ReduceDeps, o: R
         if (events.length) await d.emit(db, ...events);
         const rows = [...spent, ...ok.flatMap((w) => w.u.rows ?? [])];
         if (rows.length) await removeInboxMany(db, rows);
-        await saveSensitiveAnswers(db, answers);
+        await saveSensitive(db, readings);
         return results;
       }, { rows: true, joinWrites: true, pipeline: true });
       spent.length = 0;
-      answers.length = 0;
+      readings.length = 0;
       const byWriter = new Map(taken);
       for (const w of writers) {
         const reduced = byWriter.get(w);
@@ -411,7 +411,7 @@ async function oneRound(db: Db, given: readonly RoundUnit[], d: ReduceDeps, o: R
       }
     }
   }
-  await keepSensitive(db, answers);
+  await keepSensitive(db, readings);
   // Applied: rows left behind are applied again, which changes nothing.
   if (spent.length && !o.rowsAfter) await removeInboxMany(db, spent).catch(() => undefined);
   // A stored review without its id is read live once the steps are done, and the item reduced again on what was stored.

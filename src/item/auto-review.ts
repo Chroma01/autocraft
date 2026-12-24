@@ -9,7 +9,7 @@
 // classifications ask again, which covers a runner opting in, a classification settling and a permission read that failed.
 import type { Db } from "../db/index.ts";
 import { freshConfig, loadTrackedRepos, repoGates, SETTINGS } from "../data/control/index.ts";
-import { loadSensitiveAnswers, reviewedPrs } from "../data/item/index.ts";
+import { loadSensitive, reviewedPrs, type SensitiveRow } from "../data/item/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { loadTrustedUsers } from "../data/access/index.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -20,7 +20,7 @@ import type { SensitiveRead } from "../core/sensitive-read.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
 import { itemId, type ItemEvent, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
-import { keepSensitive, loadFactsMany, type SensitiveRow } from "./facts.ts";
+import { keepSensitive, loadFactsMany } from "./facts.ts";
 import { idleOf, idlePrs, meetRule, readSensitive, sensitiveReasonsOf, type IdleCache, type IdlePr } from "./auto-rule.ts";
 
 /** What the automatic review decided for the PRs due now: those it takes up, and those it skips for their author. */
@@ -100,7 +100,7 @@ async function eligibleAuthors(db: Db, repo: string, prs: readonly IdlePr[], now
  */
 async function notTheRules(db: Db, repo: string, prs: readonly IdlePr[], read: SensitiveRead, now: string, fresh: SensitiveRow[]): Promise<IdlePr[]> {
   if (!prs.length) return [];
-  const [run, stored] = await db.together(() => Promise.all([classifyRun(db), loadSensitiveAnswers(db, prs.map((p) => p.item))]));
+  const [run, stored] = await db.together(() => Promise.all([classifyRun(db), loadSensitive(db, prs.map((p) => p.item))]));
   const settled = run ? await loadSettled(db, prs.map((p) => p.item), run) : new Map();
   const known = prs.filter((p) => {
     const s = settled.get(itemId(p.item));

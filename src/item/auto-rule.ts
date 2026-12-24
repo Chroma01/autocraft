@@ -7,16 +7,16 @@
 // the rule approved is checked again before its merge (PrFacts.sensitive, next()).
 import type { Db } from "../db/index.ts";
 import { freshConfig, loadTrackedRepos, repoGates, SETTINGS } from "../data/control/index.ts";
-import { itemsInStates, loadItemRows, loadSensitiveAnswers, type SensitiveAnswer } from "../data/item/index.ts";
+import { itemsInStates, loadItemRows, loadSensitive, type SensitiveRow, type SensitiveStored } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { classifyRun, loadDupeState, loadSettled, prDuplicates } from "../data/triage/index.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
 import { autoEligible, sizeOf } from "../core/rules.ts";
-import { answerHolds, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
+import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
 import { isCarryBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
-import { keepSensitive, loadFactsMany, type SensitiveRow } from "./facts.ts";
+import { keepSensitive, loadFactsMany } from "./facts.ts";
 
 /**
  * An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row, whether the automatic review was
@@ -102,12 +102,12 @@ export type CheckedPr = Pick<IdlePr, "item" | "head" | "base">;
  * The reasons of the PRs' heads: the stored answer where one holds, else read from GitHub now, which adds it to `fresh` for the caller
  * to store (keepSensitive). A head that could not be read is absent.
  */
-export async function sensitiveReasonsOf(prs: readonly CheckedPr[], stored: ReadonlyMap<string, SensitiveAnswer>, read: SensitiveRead, now: string, fresh: SensitiveRow[]): Promise<Map<string, string[]>> {
+export async function sensitiveReasonsOf(prs: readonly CheckedPr[], stored: ReadonlyMap<string, SensitiveStored>, read: SensitiveRead, now: string, fresh: SensitiveRow[]): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
   for (const { item, head, base } of prs) {
-    const id = itemId(item), kept = stored.get(id);
+    const id = itemId(item), kept = stored.get(id)?.answer;
     if (kept?.head === head && kept.base === base && answerHolds(kept, now)) { out.set(id, kept.reasons); continue; }
-    const reasons = await read(item.repo, item.number, head);
+    const reasons = await readLogged(read, item.repo, item.number, head);
     if (!Array.isArray(reasons)) continue;
     out.set(id, reasons);
     fresh.push({ item, answer: { head, base, rules: sensitiveRules(), reasons, at: now } });
@@ -127,7 +127,7 @@ export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[
   const facts = await loadFactsMany(db, candidates.map((c) => c.item), now);
   const ready = candidates.filter((c) => facts.get(itemId(c.item))?.runner.review?.ready === true);
   const fresh: SensitiveRow[] = [];
-  const reasons = await sensitiveReasonsOf(ready, await loadSensitiveAnswers(db, ready.map((c) => c.item)), o.sensitive ?? readSensitive, now, fresh);
+  const reasons = await sensitiveReasonsOf(ready, await loadSensitive(db, ready.map((c) => c.item)), o.sensitive ?? readSensitive, now, fresh);
   await keepSensitive(db, fresh);
   const clean = ready.filter((c) => reasons.get(itemId(c.item))?.length === 0);
   const events = clean.map((c) => ({ item: c.item, at: now, key: `auto-eligible:${c.head}`, kind: "auto-eligible" as const }));

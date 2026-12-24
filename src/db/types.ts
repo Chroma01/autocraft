@@ -3293,11 +3293,12 @@ export interface SecurityScans {
 export interface SensitiveAnswers {
   repo: string;
   number: number;
-  head: string;
-  base: string;
-  rules: string;
-  reasons: string;
-  at: string;
+  head: string | null;
+  base: string | null;
+  rules: string | null;
+  reasons: string | null;
+  at: string | null;
+  unread: string | null;
 }
 
 export interface Sessions {
@@ -4552,7 +4553,7 @@ export const COLUMNS = {
   security_quiet_prs: ["repo", "pr", "finding"],
   security_scan_tests: ["repo", "number", "test_path", "crate", "test_patch", "test_source", "task_id", "retried", "state", "detail", "created_at", "ended_at"],
   security_scans: ["id", "repo", "commit_sha", "state", "cap_usd", "cost_usd", "estimate_usd", "areas_total", "areas_done", "started_by", "started_at", "ended_at", "error", "job_id", "threat_model"],
-  sensitive_answers: ["repo", "number", "head", "base", "rules", "reasons", "at"],
+  sensitive_answers: ["repo", "number", "head", "base", "rules", "reasons", "at", "unread"],
   sessions: ["id_hash", "login", "csrf", "token_enc", "created_at", "last_seen", "expires_at", "user_agent"],
   settings: ["key", "value"],
   stage_limits: ["step", "per_day", "updated_by", "updated_at", "reset_at", "limit_set"],

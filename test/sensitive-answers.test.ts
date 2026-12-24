@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { sensitiveRules, type SensitiveRead } from "../src/core/sensitive-read.ts";
-import { loadItemRow, loadSensitiveAnswers, mergePausedRows, saveSensitiveAnswers } from "../src/data/item/index.ts";
+import { loadItemRow, loadSensitive, mergePausedRows, saveSensitive } from "../src/data/item/index.ts";
 import { guardLand, type Live } from "../src/github/guard.ts";
 import { reduceRound } from "../src/item/batch.ts";
 import { AUTO_RULE, type ItemKey } from "../src/item/contract.ts";
@@ -17,6 +17,7 @@ afterEach(() => { current?.close(); current = null; installFactsDeps({}); forget
 const ITEM: ItemKey = { repo: "app", number: 1 };
 const HEAD = "1".padEnd(40, "a");
 const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toISOString();
+const LIMITED = { diffError: "HTTP 403: API rate limit exceeded" };
 const README = ["changes the README"];
 
 /** PRs the automatic rule approved, 1 and 2, in a merge car whose CI runs; `says` is what a read of a head from GitHub gives. */
@@ -52,7 +53,7 @@ test("an answer one process read is used by another without a read of GitHub", a
 
   // Another process: nothing in memory, and GitHub refuses every read.
   forgetFactsCaches();
-  github.says = null;
+  github.says = LIMITED;
   assert.equal((await recheck(2)).mergeQueued?.head, HEAD, "the stored answer keeps it queued");
   assert.equal(github.reads, 1);
 
@@ -65,8 +66,8 @@ test("an answer one process read is used by another without a read of GitHub", a
 test("a check that is not read yet leaves the PR in its car, which does not land before the answer", async () => {
   const { w, github, recheck, lands } = await ruleCar();
   const left = async () => (await w.db.prepare("SELECT id FROM effects WHERE kind = 'leave-merge'").all()).length;
-  for (const [min, says] of [[1, null], [2, { diffError: "HTTP 502" }]] as const) {
-    github.says = says as typeof github.says;
+  for (const [min, says] of [[1, LIMITED], [2, { diffError: "HTTP 502" }]] as const) {
+    github.says = says;
     const row = await recheck(min);
     assert.equal(row.state, "waiting");
     assert.equal(row.mergeQueued, null);
@@ -85,14 +86,14 @@ test("a check that is not read yet leaves the PR in its car, which does not land
 
   // A PR with no place in the queue gets none while its check is unread.
   await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 2").run();
-  github.says = null;
+  github.says = LIMITED;
   const out = await recheck(11, 2);
   assert.deepEqual([out.state, out.mergeQueued, out.mergePaused ?? null], ["waiting", null, null]);
 });
 
 test("an answer with reasons takes the PR out of its car, also after a time unread", async () => {
   const { github, recheck, lands } = await ruleCar();
-  github.says = null;
+  github.says = LIMITED;
   await recheck(1);
   github.says = README;
   const row = await recheck(2);
@@ -103,8 +104,8 @@ test("an answer with reasons takes the PR out of its car, also after a time unre
 test("an answer of earlier rules keeps a PR in its car until the head is read again, and lets none into one", async () => {
   const { w, github, recheck, lands } = await ruleCar();
   const earlier = { head: HEAD, base: "main", rules: "earlier", reasons: [] as string[], at: at(0) };
-  await saveSensitiveAnswers(w.db, [{ item: ITEM, answer: earlier }, { item: { repo: "app", number: 2 }, answer: { ...earlier, head: "2".padEnd(40, "a") } }]);
-  github.says = null;
+  await saveSensitive(w.db, [{ item: ITEM, answer: earlier }, { item: { repo: "app", number: 2 }, answer: { ...earlier, head: "2".padEnd(40, "a") } }]);
+  github.says = LIMITED;
   assert.equal((await recheck(1)).mergeQueued?.head, HEAD);
   assert.equal(await lands(), true);
   assert.equal(github.reads, 1, "the head is read by the new rules");
@@ -115,5 +116,66 @@ test("an answer of earlier rules keeps a PR in its car until the head is read ag
 
   github.says = README;
   assert.equal((await recheck(2)).state, "asking", "the new rules' answer counts once it is there");
-  assert.deepEqual((await loadSensitiveAnswers(w.db, [ITEM])).get("app#1"), { head: HEAD, base: "main", rules: sensitiveRules(), reasons: README, at: at(2) });
+  assert.deepEqual((await loadSensitive(w.db, [ITEM])).get("app#1")?.answer, { head: HEAD, base: "main", rules: sensitiveRules(), reasons: README, at: at(2) });
+});
+
+test("a check GitHub's rate limit keeps unread holds the car for half an hour, whichever process reads, and then leaves it", async () => {
+  const { w, github, recheck } = await ruleCar();
+  github.says = LIMITED;
+  for (const min of [1, 11, 21, 30]) {
+    forgetFactsCaches();
+    const row = await recheck(min);
+    assert.equal(row.mergePaused?.head, HEAD, `kept after ${min} minutes`);
+    assert.ok(row.wait?.kind === "github" && row.wait.detail.until === at(31), "the wait says until when");
+  }
+  forgetFactsCaches();
+  const row = await recheck(31);
+  assert.deepEqual([row.state, row.mergeQueued, row.mergePaused ?? null], ["waiting", null, null]);
+  assert.equal((await w.db.prepare("SELECT id FROM effects WHERE kind = 'leave-merge'").all()).length, 1, "the train is told, so the others land");
+  assert.equal((await recheck(41)).state, "waiting", "nobody is asked about GitHub's limit");
+  github.says = [];
+  assert.equal((await recheck(51)).mergeQueued?.head, HEAD, "it joins the queue again once the check is read");
+});
+
+test("failed reads count across processes, the third asks a person, and a reset of the tries or an answer starts the count again", async () => {
+  const { w, github, recheck } = await ruleCar();
+  const unread = async () => (await loadSensitive(w.db, [ITEM])).get("app#1")?.unread;
+  // The reader's own exception counts as any failure.
+  installFactsDeps({ readHead: async () => ({ kind: "skip", why: "not read in this test" }), sensitive: async () => { github.reads++; throw new Error("unexpected token"); } });
+  for (const [min, failures, state] of [[1, 1, "waiting"], [3, 2, "waiting"], [4, 2, "waiting"], [9, 3, "asking"]] as const) {
+    forgetFactsCaches();
+    const row = await recheck(min);
+    assert.deepEqual([row.state, (await unread())?.failures], [state, failures], `after ${min} minutes`);
+    assert.equal(row.mergePaused?.head === HEAD, state === "waiting", "it stays in its car until a person is asked");
+  }
+  assert.equal(github.reads, 3, "no read during a backoff");
+  await w.db.prepare("UPDATE item_state SET tries_since = ? WHERE repo = 'app' AND number = 1").run(at(10));
+  await recheck(11);
+  assert.equal((await unread())?.failures, 1);
+  installFactsDeps({ readHead: async () => ({ kind: "skip", why: "not read in this test" }), sensitive: async () => [] });
+  await recheck(13);
+  assert.equal(await unread(), null);
+});
+
+test("a stored answer that does not read as a list of reasons is none", async () => {
+  const { w, github, recheck } = await ruleCar();
+  await recheck(1);
+  for (const reasons of ["not json", "null", '{"a":1}', "[1]"]) {
+    forgetFactsCaches();
+    github.says = LIMITED;
+    await w.db.prepare("UPDATE sensitive_answers SET reasons = ?, unread = NULL WHERE number = 1").run(reasons);
+    const row = await recheck(2);
+    assert.deepEqual([row.mergeQueued, row.mergePaused?.head], [null, HEAD], reasons);
+  }
+});
+
+test("a late answer about a head the PR has left does not replace the answer of its head", async () => {
+  const { w } = await ruleCar();
+  const answer = (head: string, min: number) => ({ item: ITEM, answer: { head, base: "main", rules: sensitiveRules(), reasons: [], at: at(min) } });
+  await saveSensitive(w.db, [answer(HEAD, 1)]);
+  await saveSensitive(w.db, [answer("0".repeat(40), 2)]);
+  assert.equal((await loadSensitive(w.db, [ITEM])).get("app#1")?.answer?.head, HEAD);
+  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run("9".repeat(40));
+  await saveSensitive(w.db, [answer("9".repeat(40), 0)]);
+  assert.equal((await loadSensitive(w.db, [ITEM])).get("app#1")?.answer?.head, "9".repeat(40));
 });

@@ -355,7 +355,7 @@ export type TipGreen = { green: true } | { green: false; why: string; pending: b
 
 /**
  * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
- * held back the reads before it, or a merge pause (`pause`) holds a member out of the queue.
+ * held back the reads before it, or a merge pause or an unread check of its head (`pause`) holds a member out of the queue.
  */
 export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause"; cause?: unknown };
 

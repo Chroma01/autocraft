@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -42,7 +42,7 @@ function mergeBesideChat(f: PrFacts): Next | null {
 
 /**
  * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
- * or for its head's pins or sensitive-content check not read yet. The daily limit and the reads lift by themselves; a switch and the
+ * or for its head's pins or sensitive-content check not read yet (the check for SENSITIVE_HOLD_MS at most: then the wait has no `until`). The daily limit and the reads lift by themselves; a switch and the
  * merge breaker wait for a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
  */
 export function mergePauseOf(n: Next): boolean {
@@ -52,8 +52,7 @@ export function mergePauseOf(n: Next): boolean {
     const d = w.detail;
     return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";
   }
-  if (w.kind === "backoff") return "diff" in w.detail;
-  return w.kind === "github" && (w.detail.what === "deps" || w.detail.what === "sensitive");
+  return w.kind === "github" && (w.detail.what === "deps" || (w.detail.what === "sensitive" && w.detail.until !== undefined));
 }
 
 /**
@@ -392,11 +391,12 @@ export function nextPr(f: PrFacts): Next {
   // The automatic rule merges no head that changes what a person looks at first (README, brand files, CI and build
   // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
   // While the check of the head is not read, a PR in the merge queue at that head keeps its place and its car (mergePauseOf, below),
-  // whose landing is refused until the answer is there; any other PR waits here and does not join.
+  // whose landing is refused until the answer is there, for SENSITIVE_HOLD_MS at most, since the cars above wait with it. Any other PR
+  // waits here and does not join.
   const placed = queuedHead(f.row) === head;
   const sensitive = sensitiveSays(f, placed && f.merge.batch?.head === head);
-  const sensitiveUnread = sensitive === undefined || Array.isArray(sensitive) ? null : sensitiveUnreadNext(f, sensitive);
-  if (sensitiveUnread && (!placed || sensitiveUnread.type === "ask")) return sensitiveUnread;
+  const sensitiveUnread = sensitive === undefined || Array.isArray(sensitive) ? null : sensitiveUnreadNext(f, sensitive, placed);
+  if (sensitiveUnread && !mergePauseOf(sensitiveUnread)) return sensitiveUnread;
   if (Array.isArray(sensitive) && sensitive.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
   // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
@@ -623,19 +623,27 @@ function sensitiveSays(f: PrFacts, inCar: boolean): PrFacts["sensitive"] {
   return !Array.isArray(f.sensitive) && earlier && (earlier.length || inCar) ? earlier : f.sensitive;
 }
 
-/** A head whose sensitive-content check is not read: a diff neither GitHub nor git gives backs off and, at the DIFF_UNREAD_MAX-th failure, asks a person. */
-function sensitiveUnreadNext(f: PrFacts, sensitive: Exclude<NonNullable<PrFacts["sensitive"]>, string[]>): Next {
+/**
+ * A head whose sensitive-content check is not read. A read that failed backs off and, at the DIFF_UNREAD_MAX-th failure, asks a person.
+ * `placed`: a PR in the merge queue at the head keeps its place while it waits, which the wait's `until` says (mergePauseOf), until
+ * SENSITIVE_HOLD_MS after the first read that gave no answer.
+ */
+function sensitiveUnreadNext(f: PrFacts, sensitive: Exclude<NonNullable<PrFacts["sensitive"]>, string[]>, placed: boolean): Next {
   const head = f.github.head;
-  if (sensitive === "unread") return githubWait(f, { what: "sensitive", head }, "The rule-approved head's sensitive-content check is not read yet");
-  const text = unreadText(head, sensitive.diff);
-  if (sensitive.failures >= DIFF_UNREAD_MAX) {
-    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${sensitive.failures} times` };
+  const failed = sensitive === "unread" ? null : sensitive;
+  const text = failed ? unreadText(head, failed.diff) : "";
+  if (failed && failed.failures >= DIFF_UNREAD_MAX) {
+    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${failed.failures} times` };
   }
-  if (f.now < sensitive.retryAt) {
+  const again = failed && f.now < failed.retryAt ? failed.retryAt : null;
+  const why = failed ? `${text}; ${again ? `read again at ${again}` : "it is read again"}` : "The rule-approved head's sensitive-content check is not read yet";
+  const ends = iso(Date.parse(f.sensitiveSince ?? f.now) + SENSITIVE_HOLD_MS);
+  if (placed && f.now < ends) return githubWait(f, { what: "sensitive", head, ...(failed ? { reason: text } : {}), until: again && again < ends ? again : ends }, why);
+  if (failed && again) {
     const ref = refs.item(f.item);
-    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: sensitive.retryAt, detail: { diff: { head, error: sensitive.diff } } }, [], `${text}; read again at ${sensitive.retryAt}`);
+    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: again, detail: { diff: { head, error: failed.diff } } }, [], why);
   }
-  return githubWait(f, { what: "sensitive", head, reason: `${text}; it is read again` }, `${text}; it is read again`);
+  return githubWait(f, { what: "sensitive", head, ...(failed ? { reason: text } : {}) }, why);
 }
 
 /**
