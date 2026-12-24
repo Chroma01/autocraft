@@ -333,6 +333,22 @@ test("a rate-limited live read before a task's push is a refusal, not an error t
   assert.equal(pushes.length, 0);
 });
 
+/**
+ * The id of the build task that `linted` queues. It polls until the task is there, however long a loaded server takes: a caller that
+ * gave up earlier would never end the task, and `linted` would wait for that end for ever. Throws when `linted` ends with no task queued.
+ */
+const queuedBy = async (db: Db, linted: Promise<unknown>): Promise<number> => {
+  let ended: { with: unknown } | null = null;
+  void linted.then((r) => { ended = { with: r }; }, (e: unknown) => { ended = { with: e }; });
+  for (;;) {
+    const before = ended as { with: unknown } | null;
+    const { id } = await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null };
+    if (id !== null) return id;
+    assert.ok(!before, `the lint ended without queueing a build task: ${String(before?.with)}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+
 test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await trackRepo(db, "app");
@@ -349,13 +365,9 @@ test("a merge's lint task checks out the default-branch parent and gets the chan
   const rs = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
   const sent = async (i: GateInput) => {
     const linted = lintOnPod(db, i, tree).catch(() => []);
-    let id: number | undefined;
-    for (let n = 0; n < 1000 && id === undefined; n++) {
-      await new Promise((r) => setImmediate(r));
-      id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
-    }
-    const t = (await loadTasks(db, [id!], { patch: true })).get(id!)!;
-    await cancelTasks(db, { ids: [id!] }, "mira");
+    const id = await queuedBy(db, linted);
+    const t = (await loadTasks(db, [id], { patch: true })).get(id)!;
+    await cancelTasks(db, { ids: [id] }, "mira");
     await linted;
     return { head: t.headSha, patch: t.patch };
   };
@@ -382,30 +394,22 @@ const freshLintDb = async (): Promise<Db> => {
  */
 const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, only?: Record<string, unknown>[], log?: string): Promise<{ id: number; thrown: unknown }> => {
   const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
-  let id: number | undefined;
-  for (let n = 0; n < 1000 && id === undefined; n++) {
-    await new Promise((r) => setImmediate(r));
-    id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
-  }
+  const id = await queuedBy(db, linted);
   const [fetch, format] = lintPlan(["src/lib.rs"])!.map((s) => s.name);
   const results = only ?? [{ step: fetch, exitCode: 0, durationMs: 1000, timedOut: false }, { step: format, exitCode: 0, durationMs: 1000, timedOut: false }, { step: "clippy", exitCode: null, durationMs: 3_600_000, timedOut: false, ...clippy }];
-  if (log !== undefined) await (db as unknown as RawDb).prepare("INSERT INTO build_task_logs (task_id, seq, step, chunk) VALUES (?, 1, ?, ?)").run(id!, String(results[0]!.step), log);
-  await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id!);
-  await taskEnded(db, [id!]);
-  return { id: id!, thrown: await linted };
+  if (log !== undefined) await (db as unknown as RawDb).prepare("INSERT INTO build_task_logs (task_id, seq, step, chunk) VALUES (?, 1, ?, ?)").run(id, String(results[0]!.step), log);
+  await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id);
+  await taskEnded(db, [id]);
+  return { id, thrown: await linted };
 };
 const isInfra = (e: unknown): boolean => e instanceof InfraError && e.layer === "lint";
 const isLintTimeout = (e: unknown): boolean => e instanceof GateCannot && e.cannot.rule === "lint-timeout";
 /** Runs the lint on `i`, ends its task as failed before any step with `summary` (the pod's refusal), and returns it and what the lint threw. */
 const runLintRefused = async (db: Db, i: GateInput, summary: string): Promise<{ id: number; thrown: unknown }> => {
   const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
-  let id: number | undefined;
-  for (let n = 0; n < 1000 && id === undefined; n++) {
-    await new Promise((r) => setImmediate(r));
-    id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
-  }
-  await failQueuedTasks(db, [{ id: id!, summary }], new Date().toISOString());
-  return { id: id!, thrown: await linted };
+  const id = await queuedBy(db, linted);
+  await failQueuedTasks(db, [{ id, summary }], new Date().toISOString());
+  return { id, thrown: await linted };
 };
 
 test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 20_000 }, async () => {
