@@ -213,6 +213,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "car_fixes", "TEXT"],
   // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
   ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
+  // The car of src/train this row shows (train_cars.id): the core, the queue page and the counts read cars here.
+  ["merge_batches", "train_car", "TEXT"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],

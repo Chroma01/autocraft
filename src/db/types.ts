@@ -2041,6 +2041,7 @@ export interface MergeBatches {
   fix_task: number | null;
   car_fixes: string | null;
   moved: Generated<number>;
+  train_car: string | null;
   alone: string | null;
   rerun_refused_at: string | null;
   pr_retired: Generated<number>;
@@ -3509,6 +3510,109 @@ export interface TrackedRepos {
   enabled_at: string | null;
 }
 
+export interface TrainCars {
+  repo: string;
+  id: string;
+  kind: string;
+  parent: string;
+  members: string;
+  tip_sha: string;
+  tip_tree: string;
+  built_on: string;
+  sync_sha: string | null;
+  sync_tree: string | null;
+  pin: string | null;
+  base_sha: string;
+  base_tree: string;
+  replaces: string | null;
+  created_at: number;
+  state: string;
+  end_cause: string | null;
+  ended_at: number | null;
+}
+
+export interface TrainEntries {
+  id: Generated<number>;
+  repo: string;
+  pr: number;
+  sha: string;
+  admitted_at: number;
+  approved_by: string;
+  approved_at: number;
+  approved_how: string;
+  needs_pin: string | null;
+  after_prs: Generated<string>;
+  state: string;
+  car_id: string | null;
+  last_car: string | null;
+  out_reason: string | null;
+  out_evidence: string | null;
+  out_failure: string | null;
+  cleared: Generated<string>;
+  ended_at: number | null;
+  read: string | null;
+}
+
+export interface TrainJobs {
+  repo: string;
+  key: string;
+  kind: string;
+  input: string;
+  requested_at: number;
+  result: string | null;
+  tip_sha: string | null;
+}
+
+export interface TrainOutbox {
+  repo: string;
+  key: string;
+  pr: number | null;
+  body: string;
+  made_at: number;
+  sent_at: number | null;
+}
+
+export interface TrainState {
+  repo: string;
+  version: number;
+  format: number;
+  losses: Generated<number>;
+  seen_head: string | null;
+  engine: string;
+  started_at: number;
+  violation: string | null;
+}
+
+export interface TrainTips {
+  repo: string;
+  sha: string;
+  tree: string;
+  answers: string;
+  branch: Generated<number>;
+}
+
+export interface TrainVerdicts {
+  repo: string;
+  sha: string;
+  signature: string;
+  source: string;
+  cause: string;
+  entries: string;
+  confidence: number;
+  reason: string;
+  at: number;
+}
+
+export interface TrainWaits {
+  repo: string;
+  what: string;
+  first_at: number;
+  tries: number;
+  next_at: number;
+  told_at: number | null;
+  last: string | null;
+}
+
 export interface TranscriptWaits {
   secret_hash: string;
   run_id: number;
@@ -4000,6 +4104,14 @@ export interface DB {
   tasks: Tasks;
   token_usage: TokenUsage;
   tracked_repos: TrackedRepos;
+  train_cars: TrainCars;
+  train_entries: TrainEntries;
+  train_jobs: TrainJobs;
+  train_outbox: TrainOutbox;
+  train_state: TrainState;
+  train_tips: TrainTips;
+  train_verdicts: TrainVerdicts;
+  train_waits: TrainWaits;
   transcript_waits: TranscriptWaits;
   unpushed_commits: UnpushedCommits;
   user_settings: UserSettings;
@@ -4284,6 +4396,14 @@ export interface DB {
   "main.tasks": Tasks;
   "main.token_usage": TokenUsage;
   "main.tracked_repos": TrackedRepos;
+  "main.train_cars": TrainCars;
+  "main.train_entries": TrainEntries;
+  "main.train_jobs": TrainJobs;
+  "main.train_outbox": TrainOutbox;
+  "main.train_state": TrainState;
+  "main.train_tips": TrainTips;
+  "main.train_verdicts": TrainVerdicts;
+  "main.train_waits": TrainWaits;
   "main.transcript_waits": TranscriptWaits;
   "main.unpushed_commits": UnpushedCommits;
   "main.user_settings": UserSettings;
@@ -4457,7 +4577,7 @@ export const COLUMNS = {
   main_fixes: ["repo", "head_sha", "check", "verdict", "state", "reason", "run_id", "run_url", "excerpt", "decision_id", "issue_number", "pr_number", "pr_url", "created_at", "updated_at", "session", "patch", "files", "lint_task", "lint_round", "lint_state", "tries", "session_turn"],
   mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id", "restricted", "discord_user", "discord_guild", "discord_roles", "discord_user_sealed", "task_runner", "cf_token_id", "cf_client_hash", "cf_offered_at"],
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo", "resolved"],
-  merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of", "rebuild_reason", "fix_at", "fix_task", "car_fixes", "moved", "alone", "rerun_refused_at", "pr_retired", "runs_ended"],
+  merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of", "rebuild_reason", "fix_at", "fix_task", "car_fixes", "moved", "train_car", "alone", "rerun_refused_at", "pr_retired", "runs_ended"],
   merge_car_checks: ["repo", "batch_id", "name", "role", "status", "conclusion", "started_at", "completed_at", "url"],
   merge_car_repins: ["id", "repo", "from_sha", "plan", "task_id", "state", "commit_sha", "reason", "created_at", "updated_at"],
   merge_car_runs: ["repo", "batch_id", "run_id", "workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"],
@@ -4572,6 +4692,14 @@ export const COLUMNS = {
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at", "restricted"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at", "enabled", "enabled_by", "enabled_at"],
+  train_cars: ["repo", "id", "kind", "parent", "members", "tip_sha", "tip_tree", "built_on", "sync_sha", "sync_tree", "pin", "base_sha", "base_tree", "replaces", "created_at", "state", "end_cause", "ended_at"],
+  train_entries: ["id", "repo", "pr", "sha", "admitted_at", "approved_by", "approved_at", "approved_how", "needs_pin", "after_prs", "state", "car_id", "last_car", "out_reason", "out_evidence", "out_failure", "cleared", "ended_at", "read"],
+  train_jobs: ["repo", "key", "kind", "input", "requested_at", "result", "tip_sha"],
+  train_outbox: ["repo", "key", "pr", "body", "made_at", "sent_at"],
+  train_state: ["repo", "version", "format", "losses", "seen_head", "engine", "started_at", "violation"],
+  train_tips: ["repo", "sha", "tree", "answers", "branch"],
+  train_verdicts: ["repo", "sha", "signature", "source", "cause", "entries", "confidence", "reason", "at"],
+  train_waits: ["repo", "what", "first_at", "tries", "next_at", "told_at", "last"],
   transcript_waits: ["secret_hash", "run_id", "call_id", "attempt", "outcome", "root", "until_ms"],
   unpushed_commits: ["repo", "sha", "parents", "pack", "bytes", "kept_at"],
   user_settings: ["login", "key", "value", "updated_at"],
