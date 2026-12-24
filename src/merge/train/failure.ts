@@ -1070,7 +1070,7 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
   const out = resumed ?? after.train;
   const known = after.red ?? await movedInTriage(ctx, out, readings);
   const red = known && out.cars.some((c) => c.id === known.id) && await redHolds(ctx, known) ? known : null;
-  return { train: out, red };
+  return { train: out, red, ...(after.nothingNew ? { nothingNew: after.nothingNew } : {}) };
 }
 
 /**
@@ -1146,9 +1146,11 @@ export async function holdsNewCarsOff(ctx: PassCtx, train: Train, car: Car): Pro
 /**
  * The train after handleFailures, and the car known not to land as it is (`red`): its new failures stay while it waits for its
  * triage or the car below, for at most redHoldMs from its first failed job. No car is stacked on it (pass.ts): a car on top of it
- * could not land either, and its PRs are packed when the red car is resolved.
+ * could not land either, and its PRs are packed when the red car is resolved. `nothingNew`: the lowest red car, when it fails nothing
+ * its base does not: it lands when the default branch's head fails the same (pass.ts greenCars), else it is rebuilt there
+ * (pass.ts rebuildOnFixedHead).
  */
-export type FailureOutcome = { train: Train; red: Car | null };
+export type FailureOutcome = { train: Train; red: Car | null; nothingNew?: Car };
 
 /**
  * The waits of a red car that has new failures, or a failure not read yet while a car below still runs, and no rerun coming: it does
@@ -1202,7 +1204,7 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
       const summary = `${UNREPORTED_NOTE}: ${reading.unreported.join(", ")}`;
       if (car.summary !== summary) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH }]);
     }
-    return { train, red: null };
+    return { train, red: null, nothingNew: car };
   }
   if (facts.failing !== "unread" && !ctx.dryRun) await retireFailedFixes(ctx, car, facts.failing);
   const without = await withoutByHand(ctx, train, car, reading, facts, o);

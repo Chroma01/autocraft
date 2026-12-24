@@ -1815,23 +1815,37 @@ async function conflictWorld() {
   await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
   await w.pushMain(head);
   const { ci, calls } = fakeCi();
-  /** The merge checks onto `head` and the CI calls of the last pass; `green`: the cars whose CI is green, the others still run. */
+  /** The merge checks onto `head` and the CI calls of the last pass. */
   const last = { checks: 0, calls };
   const exec: Exec = async (cmd, args, opts) => {
     if (args.includes("merge-tree") && args.includes(head)) last.checks++;
     return w.exec(cmd, args, opts);
   };
-  const pass = async (queued: number[], green: number[] = []) => {
+  /** One pass; `green`: the cars whose CI is green, `red`: those whose CI ended red with test t1 only; the others still run. */
+  const pass = async (queued: number[], green: number[] = [], red: number[] = []) => {
     last.checks = 0;
     calls.length = 0;
     const { events } = await trainPass(w.db, REPO, waiting.filter((x) => queued.includes(x.item.number)), { log: () => {}, failure: { rebuild: { build: buildCar, who } } }, {
       exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => new Date(Date.parse(T0) + 60 * 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain(),
-      ci: { ...ci, upToDate: async () => false, read: async (c) => (green.includes(c.id) ? { state: "green", runs: [], first: null, at: T0, ended: true } : { state: "pending", runs: [], first: null, at: T0, ended: false }) },
+      ci: {
+        ...ci, upToDate: async () => false, failing: async () => [{ id: "t1", check: "gate" }],
+        read: async (c) => (green.includes(c.id) ? { state: "green", runs: [], first: null, at: T0, ended: true }
+          : red.includes(c.id) ? { state: "failed", runs: [], first: { runId: 1, job: "gate", at: T0 }, at: T0, ended: true }
+            : { state: "pending", runs: [], first: null, at: T0, ended: false }),
+      },
     });
     return events;
   };
   const cars = async () => (await loadTrain(w.db, REPO)).cars.map((c) => ({ id: c.id, base: c.base, prs: c.members.map((m) => m.number) }));
-  return { w, head, one, stack: () => car([2, 3], one.tip, one.id), pass, cars, last };
+  /** The default branch's CI at `sha` as the poll stored it; a red head fails test t1. */
+  const mainCi = async (sha: string, state: "red" | "running" | "green") => {
+    const failed = state === "red";
+    await w.db.prepare(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('app', ?, 'main', ?, ?, '[]', ?, ?, ?, ?)
+      ON CONFLICT (repo, head_sha) DO UPDATE SET state = excluded.state`).run(sha, state, failed ? '[{"name":"gate"}]' : "[]", T0, T0, T0, T0);
+    if (failed) await w.db.prepare("INSERT INTO main_ci_failures (repo, head_sha, state, keys, reason, read_at) VALUES ('app', ?, 'read', ?, NULL, ?)")
+      .run(sha, JSON.stringify({ gate: { steps: [], tests: ["t1"], summary: null, bad: null, runId: 1 } }), T0);
+  };
+  return { w, m0, head, heads, one, stack: () => car([2, 3], one.tip, one.id), pass, cars, last, mainCi };
 }
 
 test("a car above the bottom that conflicts with the default branch waits while the cars below keep their CI and land, then is rebuilt", async () => {
@@ -1872,6 +1886,30 @@ test("a PR that leaves the bottom car while a car above it conflicts with the de
     if (triage) await updateCars(w.db, REPO, [{ id: two.id, at: T0, set: { fixAt: T0, summary: `${CAR_FIX_NOTE}; it waits` } }]);
     await pass([2, 3]);
     assert.deepEqual((await cars()).map((c) => [c.base, c.prs]), [[head, [3]]]);
+    await w.db.close();
+  }
+});
+
+test("a car red only with what the default branch failed when it was built is rebuilt on that branch's head once its CI ended without it, and only once", async () => {
+  for (const above of [false, true]) {
+    const { w, m0, head, one, stack, pass, cars, mainCi } = await conflictWorld();
+    const queued = above ? [1, 2, 3] : [1];
+    if (above) await stack();
+    await mainCi(m0, "red");
+    await mainCi(head, "running");
+    await pass(queued, [], [one.id]);
+    await pass(queued, [], [one.id]);
+    assert.equal((await cars())[0]!.id, one.id, "the head may still fail the same while its CI runs");
+
+    await mainCi(head, "green");
+    await pass(queued, [], [one.id]);
+    const rebuilt = await cars();
+    assert.deepEqual(rebuilt.map((c) => c.prs), above ? [[1], [3]] : [[1]], "the car above without the PR that conflicts with the head");
+    assert.equal(rebuilt[0]!.base, head);
+    const again = rebuilt[0]!.id;
+    await pass(queued, [], [again]);
+    await pass(queued, [], [again]);
+    assert.equal((await cars())[0]!.id, again, "the same failure on the head is the car's own: it is not rebuilt for it again");
     await w.db.close();
   }
 });

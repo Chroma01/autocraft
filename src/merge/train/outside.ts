@@ -603,7 +603,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
 }
 
 /** The head the train accepted, once it is in the git cache; `base` when it cannot be fetched. */
-async function acceptedBase(ctx: PassCtx, train: Train, base: string): Promise<string> {
+export async function acceptedBase(ctx: PassCtx, train: Train, base: string): Promise<string> {
   const head = train.main?.sha;
   if (!head || head === base) return base;
   try {

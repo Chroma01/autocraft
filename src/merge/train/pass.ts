@@ -12,7 +12,7 @@ import { mainHeadOf } from "../../github/fork.ts";
 import { fixupDir } from "../../github/git.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
-import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
+import { mainFailingAt, mainRanWithout, newAgainst } from "../../mainci/no-new.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
 import { codeVersion } from "../../runner/core-health.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
@@ -27,7 +27,7 @@ import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { acceptOutside, conflictAt, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { acceptedBase, acceptOutside, conflictAt, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -209,7 +209,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     red = handled.red;
     // 4. The landing: the highest car that counts green, or a lone PR whose own head is green on the default branch. A car the
     // failure step reran, rebuilt or ended has no reading that describes its runs any more, so it does not land in this pass.
-    const green = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
+    const { green, notOnMain } = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
+    if (handled.nothingNew) train = await rebuildOnFixedHead(ctx, train, handled.nothingNew, notOnMain, mainHead, rebuild);
     // A car whose own CI failed this pass is not carried under a green car above it, also when the failure step reran it.
     const failed = new Set([...read.readings].filter(([, r]) => r.state === "failed").map(([id]) => id));
     // The bottom cars whose PRs were all merged by hand have nothing to land: they go with a car above them that has.
@@ -784,16 +785,18 @@ async function note(ctx: PassCtx, car: Car, summary: string): Promise<void> {
 /**
  * The cars whose run counts green for the landing: green on the tip, or every run ended and the tip's failures are all failures the
  * default branch has at `mainHead` (its accepted failing set), a red-main PR's targets excepted. A car below's failing set never
- * excuses anything: main moves only to a commit that fails nothing main itself does not fail.
+ * excuses anything: main moves only to a commit that fails nothing main itself does not fail. `notOnMain`: the failures of the cars
+ * whose runs ended red that the default branch does not have there, by car.
  */
-async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, mainHead: string): Promise<Set<number>> {
-  const out = new Set<number>();
+async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, mainHead: string): Promise<{ green: Set<number>; notOnMain: Map<number, FailingTest[]> }> {
+  const green = new Set<number>();
+  const notOnMain = new Map<number, FailingTest[]>();
   let mainFailing: FailingTest[] | "unread" | null = null;
   const targets = new Map(ctx.queue.map((w) => [w.item.number, w.redMain ?? []]));
   for (const car of stackOf(train)) {
     const r = readings.get(car.id);
     if (!r) continue;
-    if (r.state === "green") { out.add(car.id); continue; }
+    if (r.state === "green") { green.add(car.id); continue; }
     // Only once everything on the tip ended: no run, check or status still going, none waiting for approval, every required
     // check reported. judgeTip calls a tip failed at its first failure, while the rest may still fail something new.
     if (r.state !== "failed" || !r.ended) continue;
@@ -802,9 +805,29 @@ async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<numbe
     const failing = await ctx.ci.failing(car);
     if (failing === "unread") continue;
     const redMain = car.members.flatMap((m) => targets.get(m.number) ?? []);
-    if (!newAgainst(failing, mainFailing, redMain).length) out.add(car.id);
+    if (!newAgainst(failing, mainFailing, redMain).length) green.add(car.id);
+    const gone = newAgainst(failing, mainFailing);
+    if (gone.length) notOnMain.set(car.id, gone);
   }
-  return out;
+  return { green, notOnMain };
+}
+
+/**
+ * Rebuilds the stack on the default branch's head when red car `car`, which fails nothing its base does not (failure.ts `nothingNew`),
+ * has a failure (`notOnMain`) that head is known not to have: a repair landed there after the car was built, so the car neither lands
+ * nor has a failure of its own to handle. While the head's CI still runs nothing is known to be repaired (no-new.ts mainRanWithout), and
+ * the next passes look again. A car built on the head is never rebuilt here: what it fails there is new against its base, which is
+ * the failure step's to handle. Returns the train after.
+ */
+async function rebuildOnFixedHead(ctx: PassCtx, train: Train, car: Car, notOnMain: ReadonlyMap<number, FailingTest[]>, mainHead: string, rebuild: RebuildOptions): Promise<Train> {
+  const gone = notOnMain.get(car.id);
+  const bottom = stackOf(train)[0];
+  if (!gone || !bottom || bottom.base === mainHead || train.main?.sha !== mainHead) return train;
+  if (!await mainRanWithout(ctx.db, ctx.repo, mainHead, gone, ctx.now.getTime())) return train;
+  if (await acceptedBase(ctx, train, bottom.base) !== mainHead) return train;
+  const text = `${car.branch} fails only what the default branch failed when it was built, and the default branch at ${short(mainHead)} no longer does; rebuilt on it`;
+  ctx.log(`merge ${ctx.repo}: ${text}`);
+  return await rebuildUnder(ctx, train, 0, mainHead, { text, cause: "outside" }, rebuild);
 }
 
 /** The readings that still describe their car after the failure step: same car, same tip, no rerun asked since the read. */

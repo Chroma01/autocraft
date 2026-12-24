@@ -9,8 +9,9 @@ import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type R
 import { crashed, failedTargets, missedTests, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
-import { failureIds, failureKey, loadMainCiView, type MainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
-import { SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
+import { failureIds, failureKey, loadMainCiView, loadMainFailures, type MainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
+import { loadMainCiAt, SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
+import { NONE_GRACE_MS, type MainCheck } from "./classify.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
@@ -599,6 +600,25 @@ export async function isMainHead(db: Db, repo: string, sha: string): Promise<boo
 export async function mainFailingKnown(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<boolean> {
   const set = setAt(await MainView.load(db, repo), sha, now);
   return set !== "unknown" && set !== "late";
+}
+
+/**
+ * Whether default-branch head `sha` is known not to fail `failing`, entries its failing set (mainFailingAt) lacks. The set alone does not
+ * say so: a head counts as failing nothing while its CI runs, and is red at its first failed check. Its CI must have ended, and each
+ * check it failed in a job of `failing` be read. A head no check reported on counts as one without CI after NONE_GRACE_MS. 1 round trip.
+ */
+export async function mainRanWithout(db: Db, repo: string, sha: string, failing: readonly FailingTest[], now: number = Date.now()): Promise<boolean> {
+  const [heads, stored] = await db.together(() => Promise.all([loadMainCiAt(db, [{ repo, sha }]), loadMainFailures(db, repo, sha)]));
+  const head = [...heads.values()][0];
+  if (!head || head.state === "running") return false;
+  if (head.state === "none") return now - Date.parse(head.first_seen_at) >= NONE_GRACE_MS;
+  if (head.state !== "red") return true;
+  let checks: MainCheck[];
+  try { checks = JSON.parse(head.checks) as MainCheck[]; } catch { return false; }
+  if (checks.some((c) => c.state === "pending")) return false;
+  if (stored?.state !== "read") return true;
+  const jobs = new Set(failing.flatMap((f) => (f.check ? [checkFamily(f.check)] : [])));
+  return !checks.some((c) => c.state === "failure" && jobs.has(checkFamily(c.name)) && !(c.name in stored.keys));
 }
 
 /** The failing tests and locations of a car tip (or PR head) as already read and stored, or `unread` when no read is stored. */
