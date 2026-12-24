@@ -15,6 +15,7 @@ import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
 import { codeVersion } from "../../runner/core-health.ts";
+import { JobEndedError } from "../../runner/job-scope.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
 import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
 import { BatchGit } from "../batch-git.ts";
@@ -28,7 +29,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { acceptOutside, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
-import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
+import { defaultBranch, ENDED_RUNS, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
@@ -122,6 +123,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);
+  // Before anything that can end the pass early: a run an ended car left open holds back the CI of the car that took over its PR.
+  const runsLeft = !dryRun && await endRunsQuietly(ctx, reads.withRuns);
   if (!mainHead) {
     log(`merge ${repo}: the default branch head could not be read; the train waits for the next pass`);
     return { events, cars: [] };
@@ -314,9 +317,9 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   if (!left) placeFrom.delete(repo);
   // A value wait ends as the running car's time falls, an unreadable head's at its own time; a repin, a red car and a build that took
   // no PR go on in the next pass, and so do cars not checked against the default branch's head yet (the train's mark is not on it, or
-  // mergeUnchecked: the check failed, or this pass built a car).
+  // mergeUnchecked: the check failed, or this pass built a car), and ended cars whose runs are still to end.
   const unchecked = train.main?.sha !== mainHead || (!upToDate && mergeUnchecked(ctx, train, mainHead));
-  const idle = !left && !landing && !unchecked && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
+  const idle = !left && !landing && !unchecked && !runsLeft && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
   return { events, cars: carChanges(repo, before, last), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}), ...(idle ? { idle: true as const } : {}) };
 }
 
@@ -346,6 +349,19 @@ async function takeUnstarted(ctx: PassCtx, train: Train): Promise<void> {
     } catch (e) {
       ctx.log(`  ${c.branch}: its tip ${short(c.tip)} could not be put into the git cache: ${errorOf(e)}`);
     }
+  }
+}
+
+/** CarCi.endRuns. Cleanup only: a failure never stops the pass; the next one tries again. */
+async function endRunsQuietly(ctx: PassCtx, cars: readonly Car[]): Promise<boolean> {
+  if (!cars.length || !ctx.ci.endRuns) return false;
+  try {
+    // A full read may have left older cars out.
+    return await ctx.ci.endRuns(cars) || cars.length >= ENDED_RUNS;
+  } catch (e) {
+    if (e instanceof JobEndedError) throw e;
+    ctx.log(`merge ${ctx.repo}: the CI runs of ended cars were not all ended: ${errorOf(e)}; tried again next pass`);
+    return true;
   }
 }
 

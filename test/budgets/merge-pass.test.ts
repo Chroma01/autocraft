@@ -31,7 +31,7 @@ const PASS_TRIPS = 9;
 /** Round trips a whole job may need, its lane's claim and the next jobs' queueing included. */
 const JOB_TRIPS = 20;
 /** Statements of the repo's pass today: most go out in its first two waves, where a step's read costs no round trip; nine are the quiet check's one wave. */
-const PASS_STATEMENTS = 62;
+const PASS_STATEMENTS = 63;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 

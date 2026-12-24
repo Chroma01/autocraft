@@ -1,12 +1,16 @@
 // A cancel of a workflow run that ended between the read and the cancel (GitHub: HTTP 409, "... that is completed" or "... that is
 // not in progress"), or that GitHub has not queued yet ("... that has not been queued yet"), counts as done rather than a failed
 // write (src/github/write.ts cancelRun), for a CI restart and for the cleanup of an ended car; every other refusal still fails.
+// A run of an ended car that its cancel does not end is force-cancelled by a later merge pass (src/merge/train/ci.ts endRuns).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { guardCoreRuns, guardRepo } from "../src/github/guard.ts";
 import { ghCancelOwnRuns, ghRestartRuns } from "../src/github/write.ts";
 import type { Exec, ExecResult } from "../src/github/git.ts";
-import { openBurst } from "../src/data/merge/index.ts";
+import { openBurst, updateCars } from "../src/data/merge/index.ts";
+import { githubCarCi, RUN_END_GRACE_MS } from "../src/merge/train/ci.ts";
+import { firstReads } from "../src/merge/train/reads.ts";
+import type { Querier } from "../src/mirror.ts";
 import { ensureItemRow } from "../src/data/item/index.ts";
 import { setCallContext } from "../src/agents/call.ts";
 import { coreOn } from "./helpers/core.ts";
@@ -30,7 +34,7 @@ function fakeGh(head: string, reads: Run[][], cancels: Record<number, ExecResult
     const path = args.find((a) => a.startsWith("repos/")) ?? "";
     calls.push(path);
     if (path.includes("/actions/runs?head_sha=")) return ok({ workflow_runs: reads[Math.min(k++, reads.length - 1)]!.map((r) => ({ head_sha: head, ...r })) });
-    const cancel = /actions\/runs\/(\d+)\/cancel$/.exec(path);
+    const cancel = /actions\/runs\/(\d+)\/(?:force-)?cancel$/.exec(path);
     if (cancel) return cancels[Number(cancel[1])] ?? ok();
     if (/actions\/runs\/\d+\/rerun$/.test(path)) return ok();
     return { code: 1, stdout: "", stderr: `unexpected ${path}` };
@@ -170,4 +174,72 @@ test("a resumed job resends the cancel for an unqueued run instead of replaying 
   } finally {
     setCallContext(null);
   }
+});
+
+/** An app with cars at `tips`, all pushed and running their CI, and merge passes (their reads and endRuns) at a time and with a GitHub given to each. */
+async function trainWorld(tips: string[]) {
+  const w = await (await world()).repo();
+  const T0 = Date.parse("2026-12-01T10:00:00.000Z");
+  const at = new Date(T0).toISOString();
+  const cars = await openBurst(w.db, tips.map((tip, i) => ({ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), state: "open" as const, members: [{ number: 5 + i, head: sha("5"), resolved: false }] })), at, "t");
+  await updateCars(w.db, "app", cars.map((c) => ({ id: c.id, at, set: { fork: "someone/app" } })));
+  const end = (id: number, state: "superseded" | "merged") => updateCars(w.db, "app", [{ id, at, set: { state } }]);
+  const cancel = async (id: number, tip: string, exec: Exec) => {
+    const g = await guardRepo(w.db, "app", "close-own", "pipeline");
+    assert.ok(!("refused" in g));
+    return await ghCancelOwnRuns({ db: w.db, login: "batch", now: () => T0 }, g, exec, { id, repo: "app", commit_sha: tip });
+  };
+  const pass = async (ms: number, exec: Exec, given?: typeof cars) => {
+    const now = new Date(T0 + ms);
+    const ci = githubCarCi(w.db, { exec, querier: {} as Querier, now: () => now, root: "", mainHead: async () => null });
+    return await ci.endRuns!(given ?? (await firstReads(w.db, "app", now)).withRuns);
+  };
+  const forced = async () => (await w.db.prepare("SELECT details FROM audit WHERE action = 'ci-force-cancel' ORDER BY rowid").all() as { details: string }[]).map((r) => JSON.parse(r.details) as Record<string, unknown>);
+  return { db: w.db, cars, end, cancel, pass, forced };
+}
+
+const REFUSED_403: ExecResult = { code: 1, stdout: "", stderr: "gh: Resource not accessible by integration (HTTP 403)" };
+
+test("an ended car's run still open after its cancel is force-cancelled once by a later pass, and a refusal only ends the tries", async () => {
+  for (const refusal of [undefined, COMPLETED_409, REFUSED_403]) {
+    const old = sha("b"), live = sha("c");
+    const w = await trainWorld([old, live]);
+    const open: Run[] = [{ id: 1, status: "in_progress" }];
+    await w.end(w.cars[0]!.id, "superseded");
+    await w.cancel(w.cars[0]!.id, old, fakeGh(old, [open], {}).exec);
+    const gh = fakeGh(old, [open], refusal ? { 1: refusal } : {});
+    assert.equal(await w.pass(RUN_END_GRACE_MS / 2, gh.exec), true, "a pass right after the cancel leaves it time and asks for another");
+    assert.equal(gh.calls.length, 0);
+    for (const n of [2, 4, 6]) await w.pass(RUN_END_GRACE_MS * n, gh.exec);
+    assert.deepEqual(gh.calls.filter((c) => c.endsWith("cancel")).map((c) => c.split("/runs/")[1]), ["1/force-cancel"], refusal?.stderr ?? "accepted");
+    assert.ok(!gh.calls.some((c) => c.includes(live)), "the live car's runs are not even read");
+    assert.deepEqual((await w.forced()).map((d) => [d.run, d.head, d.state]), [[1, old, refusal === REFUSED_403 ? "failed" : "done"]]);
+    const read = gh.calls.length;
+    assert.equal(await w.pass(RUN_END_GRACE_MS * 8, gh.exec), false);
+    assert.equal(gh.calls.length, read, "a car with no run left to end costs no read of GitHub");
+  }
+});
+
+test("a run is never force-cancelled at a tip an active or landed car has, and is cancelled first when no cancel was sent", async () => {
+  const tip = sha("b");
+  const open: Run[] = [{ id: 1, status: "queued" }];
+  const w = await trainWorld([tip, tip]);
+  await w.cancel(w.cars[0]!.id, tip, fakeGh(tip, [open], {}).exec);
+  const gh = fakeGh(tip, [open], {});
+  const sent = () => gh.calls.filter((c) => c.endsWith("cancel")).map((c) => c.split("/runs/")[1]);
+  await w.pass(RUN_END_GRACE_MS * 2, gh.exec);
+  await w.end(w.cars[0]!.id, "superseded");
+  await w.pass(RUN_END_GRACE_MS * 3, gh.exec);
+  await w.end(w.cars[1]!.id, "merged");
+  await w.pass(RUN_END_GRACE_MS * 4, gh.exec);
+  assert.equal(gh.calls.length, 0, "no car of the train, and none that shares its tip, is looked at");
+  await w.pass(RUN_END_GRACE_MS * 5, gh.exec, [w.cars[0]!]);
+  assert.deepEqual(sent(), [], "nor is a run cancelled when the tip became another car's after the read");
+
+  const x = await trainWorld([tip]);
+  await x.end(x.cars[0]!.id, "superseded");
+  assert.equal(await x.pass(RUN_END_GRACE_MS * 2, gh.exec), true);
+  assert.deepEqual(sent(), ["1/cancel"]);
+  await x.pass(RUN_END_GRACE_MS * 4, gh.exec);
+  assert.deepEqual(sent(), ["1/cancel", "1/force-cancel"]);
 });

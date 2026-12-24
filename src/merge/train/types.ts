@@ -388,6 +388,11 @@ export interface CarCi {
   rerunFailed(car: Car, runIds: readonly number[]): Promise<RerunStart>;
   /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
   cancel(car: Car): Promise<boolean>;
+  /**
+   * Ends the workflow runs still open at the tips of ended cars of one repo (reads.ts FirstReads `withRuns`): one its cancel did not end
+   * is force-cancelled. Whether a later pass has to look again. Absent (a stand-in): no run is left open.
+   */
+  endRuns?(cars: readonly Car[]): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */
   close(car: Car, reason: string): Promise<void>;
   /**

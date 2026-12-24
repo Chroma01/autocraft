@@ -34,8 +34,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
-import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
+import { getBatch, loadLeftTips } from "../data/merge/index.ts";
+import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadAuditActions, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 import { retryRows } from "../db/rows.ts";
 
@@ -1693,6 +1693,7 @@ const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
 const NOT_QUEUED: ExecResult = { code: 0, stdout: "not queued", stderr: "" };
 
 const cancelKey = (runId: number): string => onceKey("cancel", runId);
+const forceCancelKey = (runId: number): string => onceKey("force-cancel", runId);
 /** The audit target of the cancels at a car's tip. */
 const tipTarget = (repo: string, head: string): string => `${repo}:${head.slice(0, 8)}`;
 
@@ -1702,12 +1703,13 @@ const tipTarget = (repo: string, head: string): string => `${repo}:${head.slice(
  * two wordings: "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress". A run GitHub
  * has not queued yet ("Cannot cancel a workflow run that has not been queued yet") is also not a failure, recorded with `notQueued: true`,
  * no error, and no `writeKey` so a resumed run of the same job tries cancelling it again rather than replaying `notQueued`; `notQueued`
- * says so. Every other failure is recorded as failed.
+ * says so. Every other failure is recorded as failed. `force`: GitHub's force-cancel (`ci-force-cancel`), which also ends the jobs a cancel
+ * leaves going, those with `if: always()`; its 409 answers are taken the same way.
  */
-async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean; notQueued: boolean }> {
-  const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
+async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string; force?: true }, details: Details): Promise<{ r: ExecResult; completed: boolean; notQueued: boolean }> {
+  const r = await recorded(w, identity, o.force ? "ci-force-cancel" : "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
     async () => {
-      const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
+      const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/${o.force ? "force-cancel" : "cancel"}`], identity === "legacy" ? { inherit: true } : undefined);
       if (x.code !== 0 && httpStatus(x) === 409) {
         const msg = `${x.stderr} ${x.stdout}`;
         if (/completed|not in progress/i.test(msg)) return COMPLETED;
@@ -1717,7 +1719,7 @@ async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: str
     },
     (x) => (x === COMPLETED ? { completed: true } : x === NOT_QUEUED ? { notQueued: true, writeKey: undefined } : {}),
     (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
-    { key: cancelKey(o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
+    { key: o.force ? forceCancelKey(o.runId) : cancelKey(o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
   return { r, completed: r === COMPLETED, notQueued: r === NOT_QUEUED };
 }
 
@@ -1725,7 +1727,8 @@ async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: str
  * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
  * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
  * uses no runner and is left alone. A run that completed before its cancel or has not been queued yet is not a failure and is not in
- * `cancelled` (the retry loop in `src/merge/train/failure.ts` retries unqueued runs on a later pass; one-shot cleanups leave them alone).
+ * `cancelled` (the retry loop in `src/merge/train/failure.ts` retries unqueued runs on a later pass; the runs an ended car still has open
+ * are ended by the next passes, `src/merge/train/ci.ts` endRuns).
  */
 export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
   covers(g, b.repo, undefined, { closeOwn: true });
@@ -1764,6 +1767,54 @@ export async function ghCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: s
   return { cancelled };
 }
 
+/** Cancels and force-cancels sent for one run, the refused and unqueued ones included, after which it is left to end on its own. */
+const RUN_END_TRIES = 20;
+
+/**
+ * What a run still open at the tip of an ended car needs next: `cancel` (none was sent), `force` (one was, and the run is still open), `wait`
+ * (the last one was sent after `since`), or `over`: nothing more is sent, as its force-cancel was accepted or refused for good, its tries
+ * are used, or the commit is no ended car's tip any more (loadLeftTips), so its runs are another car's or the default branch's.
+ */
+export type RunEnding = "cancel" | "force" | "wait" | "over";
+
+/** The RunEnding of each open run at the tips `open`, from the audit rows of the cancels any job sent. One round trip, none without a run. */
+export async function runEndings(w: Writer, repo: string, open: readonly { head: string; runs: readonly number[] }[], since: number): Promise<Map<number, RunEnding>> {
+  const out = new Map<number, RunEnding>();
+  if (!open.length) return out;
+  const [left, sent] = await w.db.together(() => Promise.all([
+    loadLeftTips(w.db, repo, open.map((o) => o.head)), loadAuditActions(w.db, open.map((o) => tipTarget(repo, o.head)), ["ci-cancel", "ci-force-cancel"]),
+  ]));
+  for (const o of open) {
+    for (const run of o.runs) {
+      const tries = (sent.get(tipTarget(repo, o.head)) ?? []).filter((r) => r.details?.run === run && r.details.head === o.head);
+      const reached = tries.filter((r) => r.details?.notQueued !== true && r.details?.sent !== false);
+      const forced = reached.filter((r) => r.action === "ci-force-cancel");
+      const final = forced.some((r) => r.details?.state === "done" || refusedForGood({ code: 1, stdout: "", stderr: String(r.details?.error ?? "") }));
+      out.set(run, !left.has(o.head) || final || tries.length >= RUN_END_TRIES ? "over"
+        : reached.some((r) => Date.parse(r.at) > since) ? "wait" : reached.length ? "force" : "cancel");
+    }
+  }
+  return out;
+}
+
+/**
+ * Force-cancels `runs` at commit `head`, those runEndings gave `force` at the tip of one of AutoCraft's own ended cars. `ended`: accepted, or
+ * completed before it. A refusal is recorded and returned, and holds no other run back; a run GitHub has not queued is in neither.
+ */
+export async function ghForceCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }, runs: readonly number[], details: Details = {}): Promise<{ ended: number[]; refused: { run: number; why: string }[] }> {
+  covers(g, o.repo, undefined, { closeOwn: true });
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g);
+  const ended: number[] = [];
+  const refused: { run: number; why: string }[] = [];
+  for (const run of runs) {
+    const c = await cancelRun(w, identity, exec, { repo: o.repo, target: tipTarget(o.repo, o.head), runId: run, head: o.head, force: true }, details);
+    if (c.r.code !== 0) refused.push({ run, why: oneLine(c.r.stderr || c.r.stdout) || `exit code ${c.r.code}` });
+    else if (!c.notQueued) ended.push(run);
+  }
+  return { ended, refused };
+}
+
 /**
  * The writes of cars' starts and ends as beginGroup takes them, each the row its own write takes in the group (ghCancelRuns,
  * ghEditBatchPr, pushOwnBranch, ghOpenPr, ghClosePr, ghDeleteOwnBranch), and those of a landing: its check (ghCheckRun) and its
@@ -1772,6 +1823,8 @@ export async function ghCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: s
 export const plannedWrite = {
   cancel: async (w: Writer, g: Grant, o: { repo: string; head: string }, run: number, details: Details = {}): Promise<PlannedWrite> =>
     ({ action: "ci-cancel", target: tipTarget(o.repo, o.head), details: { ...details, run, head: o.head, identity: await idOf(w, g), writeKey: cancelKey(run) } }),
+  forceCancel: async (w: Writer, g: Grant, o: { repo: string; head: string }, run: number, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action: "ci-force-cancel", target: tipTarget(o.repo, o.head), details: { ...details, run, head: o.head, identity: await idOf(w, g), writeKey: forceCancelKey(run) } }),
   editBatchPr: async (w: Writer, g: Grant, o: { repo: string; number: number; title: string }, details: Details = {}): Promise<PlannedWrite> =>
     ({ action: "batch-pr-edit", target: refOf(o.repo, o.number), details: { ...details, title: scrub(o.title), identity: await idOf(w, g) } }),
   push: async (w: Writer, g: Grant, action: string, o: { repo: string; remote: string; branch: string; sha: string }, details: Details = {}): Promise<PlannedWrite> =>

@@ -243,15 +243,13 @@ export function carStartsEnded(db: Db, repo: string, o: {
   opened: readonly { car: number; branch: string; fork: string; pr: { number: number; url: string }; at: string; set: CarPatch }[];
   refused: readonly { car: number; summary: string; at: string }[]; cancelled: readonly { car: number; runId: number }[];
 }, ended: (cars: number[]) => void): AlongWrite {
-  const k = queryDb(db).k;
   return {
     statements: [
       ...carUpdates(db, repo, o.opened.map((c) => ({ id: c.car, at: c.at, set: { ...c.set, state: "open", pr: c.pr, fork: c.fork, prAt: c.at }, onlyIf: ["checking"] }))),
       ...o.opened.map((c) => handOver(db, repo, { branch: c.branch, fork: c.fork, pr: c.pr.number }, c.car)
         .where((eb) => eb.exists(eb.selectFrom("merge_batches as now").select(eb.lit(1).as("one")).where("now.id", "=", c.car).where("now.state", "=", "open").where("now.pr_number", "=", c.pr.number)))),
       ...carUpdates(db, repo, o.refused.map((c) => ({ id: c.car, at: c.at, set: { summary: c.summary }, onlyIf: ACTIVE_BATCH }))),
-      ...(o.cancelled.length ? [k.updateTable("merge_car_runs").set({ cancelled: 1 }).where("cancelled", "=", 0)
-        .where((eb) => kx.tupleIn(db, [eb.ref("batch_id"), eb.ref("run_id")], o.cancelled.map((c) => [c.car, c.runId]), ["bigint", "bigint"]))] : []),
+      ...runsCancelled(db, o.cancelled),
     ],
     locks: [mergeDomain(repo)],
     done: (results) => ended(o.opened.filter((_, i) => !results[i]!.rows.length).map((c) => c.car)),
@@ -782,6 +780,45 @@ export async function loadEndedCarBranches(db: Db, repo: string, limit: number):
   const rows = await queryDb(db).all(carViews(db).select(["b.pr_retired"]).where("b.repo", "=", repo)
     .where("b.state", "not in", ACTIVE_BATCH).where("b.fork", "is not", null).where("b.branch_gone", "=", 0).orderBy("b.id").limit(limit), { label: "merge.endedCarBranches" });
   return rows.map((r) => ({ id: Number(r.id), branch: r.branch, fork: r.fork!, prNumber: numOrNull(r.pr_number), state: r.state as BatchState, endedAt: r.updated_at, retired: !!Number(r.pr_retired), car: toCar(r) }));
+}
+
+/**
+ * The repo's ended cars whose CI at the tip decides nothing any more. A landed car is none: its tip can be the default branch's head, whose
+ * own runs are at that commit. Nor is a car whose tip an active or landed car has too: the runs there are that car's. Nor one
+ * that was never pushed (no fork), such as a car of one, whose tip is the PR's own head.
+ */
+const leftCars = (db: Db, repo: string) => carViews(db).where("b.repo", "=", repo).where("b.state", "not in", [...ACTIVE_BATCH, "merged"]).where("b.fork", "is not", null)
+  .where((eb) => eb.not(eb.exists(eb.selectFrom("merge_batches as other").select(eb.lit(1).as("one")).where("other.repo", "=", repo)
+    .whereRef("other.commit_sha", "=", "b.commit_sha").where("other.state", "in", [...ACTIVE_BATCH, "merged"]))));
+
+/** The repo's ended cars (leftCars) that ended at or after `since` and may have workflow runs still open at the tip, newest first, at most `limit`. 1 statement. */
+export async function loadCarsWithRuns(db: Db, repo: string, since: string, limit: number): Promise<Car[]> {
+  const rows = await queryDb(db).all(leftCars(db, repo).where("b.runs_ended", "=", 0).where("b.updated_at", ">=", since).orderBy("b.id", "desc").limit(limit), { label: "merge.carsWithRuns" });
+  return rows.map(toCar);
+}
+
+/** Those of `tips` that are the tip of an ended car of `repo` (leftCars) now. 1 statement. */
+export async function loadLeftTips(db: Db, repo: string, tips: readonly string[]): Promise<Set<string>> {
+  const rows = await queryDb(db).all(leftCars(db, repo).where(kx.inList(db, "b.commit_sha", [...tips])), { label: "merge.leftTips" });
+  return new Set(rows.map((r) => r.commit_sha));
+}
+
+/** The stored runs `cancelled` marked as cancelled. */
+const runsCancelled = (db: Db, cancelled: readonly { car: number; runId: number }[]) => (cancelled.length ? [queryDb(db).k.updateTable("merge_car_runs").set({ cancelled: 1 }).where("cancelled", "=", 0)
+  .where((eb) => kx.tupleIn(db, [eb.ref("batch_id"), eb.ref("run_id")], cancelled.map((c) => [c.car, c.runId]), ["bigint", "bigint"]))] : []);
+
+/** That the ended cars `ids` of `repo` have no workflow run left to end, and that the runs `cancelled` were cancelled, as rows that go with the group of cancels. */
+export const carRunsEnded = (db: Db, repo: string, ids: readonly number[], cancelled: readonly { car: number; runId: number }[] = []): AlongWrite => ({
+  statements: [
+    ...(ids.length ? [queryDb(db).k.updateTable("merge_batches").set({ runs_ended: 1 }).where(kx.inList(db, "id", [...ids], "bigint")).where("repo", "=", repo).where("state", "not in", ACTIVE_BATCH)] : []),
+    ...runsCancelled(db, cancelled),
+  ],
+  locks: [mergeDomain(repo)],
+});
+
+/** carRunsEnded on its own. 1 round trip. */
+export async function markCarRunsEnded(db: Db, repo: string, ids: readonly number[]): Promise<void> {
+  if (ids.length) await queryDb(db).batch(carRunsEnded(db, repo, ids).statements, { locks: [mergeDomain(repo)] });
 }
 
 /** The integration PR an ended car left on its branch: the newest such car of the branch. */
