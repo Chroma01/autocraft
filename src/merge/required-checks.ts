@@ -9,9 +9,9 @@ export const REQUIRED_KEEP_MS = 10 * 60_000;
  * `names`: the required checks, null when GitHub could not be read then. `strict`: the rules require branches to be up to date
  * before merging (a ruleset's strict required-checks policy, classic protection's `strict`, or classic required checks whose
  * `strict` cannot be read), or allow no merge commits; null while it was never read in full: the train then lands as if it were
- * true.
+ * true. `workflows`: a ruleset requires a workflow of another repo, so GitHub runs it on every PR.
  */
-export type RequiredReading = { at: number; names: Set<string> | null; strict: boolean | null };
+export type RequiredReading = { at: number; names: Set<string> | null; strict: boolean | null; workflows?: boolean };
 
 const memo = new Map<string, RequiredReading>();
 
@@ -21,6 +21,6 @@ export function recalledRequired(repo: string): RequiredReading | undefined {
 }
 
 /** Stores a reading; a `strict` that could not be read (null) keeps the one read before. */
-export function rememberRequired(repo: string, at: number, names: Set<string> | null, strict: boolean | null = null): void {
-  memo.set(repo, { at, names, strict: strict ?? memo.get(repo)?.strict ?? null });
+export function rememberRequired(repo: string, at: number, names: Set<string> | null, strict: boolean | null = null, workflows = false): void {
+  memo.set(repo, { at, names, strict: strict ?? memo.get(repo)?.strict ?? null, workflows });
 }

@@ -7,7 +7,7 @@ import { mergeQueueRows } from "../data/item/index.ts";
 import type { BatchState } from "../data/merge/types.ts";
 import type { MergeQueue } from "./adapter.ts";
 import { carFeeds, waitOf, type CarFeedEntry, type CarWait } from "./car-feed.ts";
-import { CAR_FIX_NOTE } from "./train/ci.ts";
+import { CAR_FIX_NOTE, SILENT_NOTE } from "./train/ci.ts";
 import { closeRule } from "./train/close.ts";
 import { loadMetrics } from "./train/metrics.ts";
 import { loadParams } from "./train/params.ts";
@@ -49,7 +49,8 @@ export function carPhase(car: Car, runs: readonly CarRun[]): CarPhase {
   if (car.fixAt !== null && car.summary?.startsWith(CAR_FIX_NOTE)) return "fixing";
   if (car.firstFailedAt !== null || car.buildState === "failed") return "failed";
   if (car.buildState === "passed" || car.buildState === "skipped") return "green";
-  if (runsGreen(runs)) return "green";
+  // Passed runs that are not the car's CI (a skipped workflow, a code scan) make no car green while the note says its CI did not report.
+  if (!car.summary?.startsWith(SILENT_NOTE) && runsGreen(runs)) return "green";
   return car.prAt ? "running" : "building";
 }
 

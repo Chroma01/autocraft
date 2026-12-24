@@ -10,7 +10,7 @@ import type { Car, CarCheck, Ejection } from "./train/types.ts";
 
 /**
  * What a running car waits on, as data the page words: `building` (built, CI not started; `note` says why when it could not start),
- * `no-report` (no check reported yet, or only skipped ones with no workflow run; the report bound ends at `until`, null while the car's
+ * `no-report` (no check reported yet, or only ones that are not the car's CI; the report bound ends at `until`, null while the car's
  * PR conflicts with the default branch, which no bound ends), `checks` (the checks in `pending` have not ended, required
  * ones first), `unreported` (the repo's required checks `names` never report on cars), `landing` (every check ended; the next pass
  * decides), `culprit` (a job failed and the train finds which PR caused it), `fixing` (a job failed with no PR named in the log, and

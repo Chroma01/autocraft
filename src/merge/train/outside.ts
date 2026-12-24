@@ -275,7 +275,9 @@ export type RebuildOptions = {
   build?: typeof buildCar;
   /** The author and committer of the merge commits; the pipeline's actor when absent. */
   who?: { name: string; email: string };
-  /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): the rebuilt cars carry `silentRebuilt`. */
+  /** The first car rebuilt gets a new PR: its old PR may be why no CI ran, or nothing starts the CI of a PR that did not change. */
+  newPr?: boolean;
+  /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): as `newPr`, and the rebuilt cars carry `silentRebuilt`. */
   silent?: boolean;
   /**
    * The rebuild after a red car, or after a member left a car (pass.ts leftQueue, whether its CI started or not): the old cars'
@@ -419,8 +421,8 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
   const superseded = old.map((c) => ({ id: c.id, at, set: { state: "superseded" as const, summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH }));
-  // The silent car's PR is the one thing a silent rebuild does not reuse: the PR itself may be why no check ran.
-  const silentCar = o.silent ? old[0]!.id : null;
+  // The one PR the rebuild does not reuse (`newPr`).
+  const silentCar = o.silent || o.newPr ? old[0]!.id : null;
   const slots = prSlots(await endedCarPrs(ctx, train), old, train.cars).filter((s) => s.car !== silentCar);
   // The old cars whose PR a rebuilt car reuses (reusePrs: true when at the same tip). The others' PRs are spare: their runs are
   // cancelled and the next car to start takes them, or the sweep closes them. Ended once their rows are superseded, before the

@@ -14,6 +14,7 @@ import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.
 import { CI_CHECK_NAME } from "../src/autoci/index.ts";
 import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
 import { approvalText, githubCarCi, judgeTip, MEMBER_LEFT, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
+import { prTriggersIn } from "../src/merge/train/pr-workflows.ts";
 import { recordRuns, STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
@@ -77,17 +78,17 @@ test("a tip is green only when every run and check on that exact commit ended an
   };
   const { db, deps } = await setup(tips, ["test"]);
   const ci = githubCarCi(db, deps);
-  assert.deepEqual(await ci.tipGreen("app", sha("a"), 1), { green: true }, "everything passed");
-  const pending = await ci.tipGreen("app", sha("b"), 1);
+  assert.deepEqual(await ci.tipGreen("app", sha("a")), { green: true }, "everything passed");
+  const pending = await ci.tipGreen("app", sha("b"));
   assert.equal(pending.green, false, "a run still going is not green");
   assert.ok(!pending.green && pending.pending, "and it is still pending");
-  const failed = await ci.tipGreen("app", sha("c"), 1);
+  const failed = await ci.tipGreen("app", sha("c"));
   assert.ok(!failed.green && !failed.pending, "a failed required run is not green and not pending");
-  assert.equal((await ci.tipGreen("app", sha("d"), 1)).green, true, "a required check that was skipped passes, as on GitHub");
-  const unreported = await ci.tipGreen("app", sha("8"), 1);
+  assert.equal((await ci.tipGreen("app", sha("d"))).green, true, "a required check that was skipped passes, as on GitHub");
+  const unreported = await ci.tipGreen("app", sha("8"));
   assert.ok(!unreported.green && unreported.pending, "a required check that never reported holds the tip as pending, not failed");
-  assert.equal((await ci.tipGreen("app", sha("e"), 1)).green, false, "a cancelled run is not green");
-  assert.equal((await ci.tipGreen("app", sha("f"), 1)).green, false, "a commit nothing reported on is not green");
+  assert.equal((await ci.tipGreen("app", sha("e"))).green, false, "a cancelled run is not green");
+  assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");
 });
 
 test("a repo whose optional list holds only a workflow prefix reads its car green while a shard of that workflow runs or failed", async () => {
@@ -228,7 +229,7 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
 test("a run whose jobs were all skipped does not replace the run of the same workflow that runs or failed; a newer run that ran does", () => {
   const rules = { optional: () => false, required: null };
   const at = (min: number) => `2026-12-01T10:0${min}:00Z`;
-  const wf = (id: number, min: number, status: string, conclusion: string | null): TipFacts["runs"][number] => ({ id, name: "CI", key: "1/pull_request", status, conclusion, createdAt: at(min), startedAt: at(min), completedAt: conclusion ? at(min) : null });
+  const wf = (id: number, min: number, status: string, conclusion: string | null): TipFacts["runs"][number] => ({ id, name: "CI", key: "1/pull_request", event: "pull_request", status, conclusion, createdAt: at(min), startedAt: at(min), completedAt: conclusion ? at(min) : null });
   const test = (runId: number, status: string, conclusion: string | null): TipFacts["checks"][number] => ({ name: "test", status, conclusion, at: conclusion ? at(5) : null, runId });
   const other = { name: "lint", status: "completed", conclusion: "success", at: at(1), runId: 9 };
   // A label added at minute 2 starts run 2 of the workflow, whose jobs are all skipped.
@@ -244,28 +245,43 @@ test("a run whose jobs were all skipped does not replace the run of the same wor
   assert.equal(judge(skipped, ["in_progress", null]), "pending");
 });
 
-test("a tip with no workflow run and only a skipped check has no report, with whether its PR conflicts; it is never green, also not by a build", async () => {
-  const [stuck, clean, ran] = [sha("a"), sha("b"), sha("c")];
-  const bot = { name: "Review bot", status: "completed", conclusion: "skipped", completed_at: NOW };
-  const tips: Record<string, Tip> = {
-    [stuck]: { checks: [bot] }, [clean]: { checks: [bot] },
-    [ran]: { checks: [bot, check("test", "completed", "skipped")], runs: [run(1, "completed", "skipped")] },
-  };
+test("a tip no pull request workflow ran on is neither green nor red, whatever other checks and runs say, and reads whether its PR conflicts", async () => {
+  const bot = (conclusion: string) => ({ name: "Review bot", status: "completed", conclusion, completed_at: NOW });
+  const scan = { ...run(2, "completed", "success"), name: "CodeQL", event: "dynamic" };
+  const cases: { tip: string; on: Tip; pr: object; conflicts: boolean | null; failed?: true }[] = [
+    { tip: sha("a"), on: { checks: [bot("skipped")] }, pr: { mergeable: false }, conflicts: true },
+    { tip: sha("b"), on: { checks: [bot("success")] }, pr: { mergeable: true }, conflicts: false },
+    { tip: sha("c"), on: { checks: [bot("success"), check("nightly", "completed", "skipped")], runs: [run(1, "completed", "skipped")] }, pr: { mergeable: true }, conflicts: false },
+    { tip: sha("d"), on: { checks: [bot("success"), check("scan", "completed", "success", 2)], runs: [scan] }, pr: { mergeable: null }, conflicts: null },
+    { tip: sha("e"), on: { checks: [bot("failure")] }, pr: { mergeable: true }, conflicts: null, failed: true },
+  ];
+  const tips = Object.fromEntries(cases.map((c) => [c.tip, c.on]));
   const { db, deps } = await setup(tips);
   // A repo of its own: a repo's required checks are remembered across the tests of this process.
   const repo = "bare";
   await putRepos(db, { name: repo, visibility: "public", default_branch: "main" });
-  deps.exec = fakeGh(tips, [], { 1: { mergeable: false, head: { sha: stuck } }, 2: { mergeable: true, head: { sha: clean } } });
-  const cars = await openBurst(db, [stuck, clean, ran].map((tip, i) => ({ repo, base: sha(String(i)), tip, below: null, root: sha("0"), members: [{ number: 10 + i, head: sha("9"), resolved: false }], state: "open" as const })), NOW, "t");
-  await updateCars(db, repo, cars.map((c, i) => ({ id: c.id, at: NOW, set: { pr: { number: i + 1, url: `https://github.com/o/app/pull/${i + 1}` }, prAt: NOW } })));
+  deps.exec = fakeGh(tips, [], Object.fromEntries(cases.map((c, i) => [i + 1, { ...c.pr, head: { sha: c.tip } }])));
+  const cars = await openBurst(db, cases.map(({ tip }, i) => ({ repo, base: sha(String(i)), tip, below: null, root: sha("0"), members: [{ number: 10 + i, head: sha("9"), resolved: false }], state: "open" as const })), NOW, "t");
+  // As a runner of an earlier version leaves the first car.
+  const red = { firstFailedAt: NOW, failedJob: "no check succeeded (only skipped or neutral)" };
+  await updateCars(db, repo, cars.map((c, i) => ({ id: c.id, at: NOW, set: { pr: { number: i + 1, url: `https://github.com/o/app/pull/${i + 1}` }, prAt: NOW, ...(i ? {} : red) } })));
   const ci = githubCarCi(db, deps);
-  const open = await loadCars(db, cars.map((c) => c.id));
-  const read = async (i: number) => { const r = await ci.read(open.get(cars[i]!.id)!); return [r.state, r.conflicts]; };
-  assert.deepEqual(await read(0), ["none", true]);
-  assert.deepEqual(await read(1), ["none", false]);
-  assert.deepEqual(await read(2), ["failed", undefined], "a workflow that ran and skipped every job tested nothing");
+  const read = await ci.readAll!([...(await loadCars(db, cars.map((c) => c.id))).values()], sha("0"));
+  for (const [i, c] of cases.entries()) {
+    const r = read.get(cars[i]!.id)!;
+    assert.ok(!(r instanceof Error));
+    if (c.failed) { assert.deepEqual([r.state, r.ended], ["failed", false], "a failure the default branch has too does not let it land"); continue; }
+    assert.deepEqual([r.state, r.conflicts], ["none", c.conflicts], `case ${i}`);
+    assert.equal((await ci.tipGreen(repo, c.tip, sha("0"))).green, false, `case ${i}: a lone PR does not land either`);
+  }
   assert.equal((await loadCars(db, [cars[0]!.id])).get(cars[0]!.id)!.firstFailedAt, null, "nothing failed on the car");
-  assert.equal((await ci.tipGreen(repo, stuck, 1)).green, false);
+});
+
+test("a workflow's pull request trigger is found in every YAML form, and other mentions of pull requests are none", () => {
+  const found = (s: string) => [...prTriggersIn(s)].sort();
+  for (const on of ["on: pull_request", "on: [push, pull_request]", "  pull_request:", "  - pull_request", "on: {'pull_request': {branches: [main]}}", '"on": "pull_request"', "  pull_request: # every PR", "  pull_request:\r"]) assert.deepEqual(found(on), ["pull_request"], on);
+  assert.deepEqual(found("  pull_request_target:"), ["pull_request_target"]);
+  assert.deepEqual(found(["# runs on pull_request", "  pull_request_review:", "  n: ${{ github.event.pull_request.number }}", "  if: github.event_name != 'pull_request'"].join("\n")), []);
 });
 
 test("in a repo whose CI AutoCraft runs, the tip waits for its AutoCraft CI check and only its success passes", () => {
@@ -274,7 +290,7 @@ test("in a repo whose CI AutoCraft runs, the tip waits for its AutoCraft CI chec
   const lockfile = { name: "Lockfile is in sync", status: "completed", conclusion: "success", at, runId: null };
   const own = (conclusion: string) => ({ name: CI_CHECK_NAME, status: "completed", conclusion, at, runId: null });
   const ours = { optional: () => false, required: new Set<string>(), expected: [CI_CHECK_NAME] };
-  assert.equal(judgeTip(facts([lockfile]), { ...ours, expected: [] }, NOW).state, "green", "without AutoCraft CI the fast check alone is green");
+  assert.equal(judgeTip(facts([lockfile]), { ...ours, expected: [] }, NOW).state, "none", "without AutoCraft CI the fast check alone says nothing of the CI");
   const early = judgeTip(facts([lockfile]), ours, NOW);
   assert.equal(early.state, "pending", "AutoCraft CI has not been created yet");
   assert.equal(early.unreported, undefined, "a check still to come is not one that never reports");
