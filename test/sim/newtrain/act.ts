@@ -447,7 +447,8 @@ export class Sim {
     if (this.faults.hits("strayentry", key, this.now)) return say("entry", [this.lastEntry + 50], 0.95, "names one that is not here");
     if (chain.length && this.faults.hits("wrongentry", key, this.now)) return say("entry", [chain[Math.floor(this.faults.roll(key) * chain.length)]!.id], 0.9, "a wrong name");
     const guilty = this.world.broken(this.world.get(sha).has).filter((d) => d.check === check && signature.includes(d.test ?? "(build)"))
-      .flatMap((d) => chain.findLast((e) => this.check.guilty(e, d)) ?? []);
+      // Everybody who needs a broken pin is named, otherwise the last one it takes.
+      .flatMap((d) => (this.world.pins.some((pin) => this.world.get(pin).bit === d.needs) ? chain.filter((e) => this.check.guilty(e, d)) : chain.findLast((e) => this.check.guilty(e, d)) ?? []));
     return guilty.length ? say("entry", [...new Set(guilty.map((e) => e.id))], 0.95, "its change broke it") : say("outside", [], 0.9, "no pull request here did it");
   }
 }

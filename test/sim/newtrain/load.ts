@@ -25,13 +25,13 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
   const approve = (pr: Pr, at: number, sha: string) => world.change(pr, at, { approval: { sha, at, stands: "stands" }, changes: null });
   const at = (when: number, run: () => void) => { if (when < until) sim.at(when, run); };
   /** The author pushes what repairs the pull request, and it is approved again. */
-  const repair = (pr: Pr, why: string) => at(sim.now + HOUR + roll(`repair ${why} ${pr.n}`) * 3 * HOUR, () => {
+  const repair = (pr: Pr, entry: Entry) => at(sim.now + HOUR + roll(`repair ${entry.id} ${pr.n}`) * 3 * HOUR, () => {
     const s = world.state(pr);
     if (s.state !== "open") return;
     let has = world.get(s.head).has | world.head().has;
     for (const c of world.clash(world.get(s.head).has, world.head().has)) has |= world.resolutionBit(c.key);
-    const head = world.commit(`pr-${pr.n}-${why}`, has, true);
-    for (const d of defects) if ((d.needs & world.get(s.head).has & ~world.head().has) !== 0n) d.fix |= head.bit;
+    const head = world.commit(`pr-${pr.n}-repair-${entry.id}`, has, true);
+    for (const d of defects) if (sim.check.guilty(entry, d)) d.fix |= head.bit;
     world.change(pr, sim.now, { head: head.sha });
     approve(pr, sim.now + 1, head.sha);
   });
@@ -101,7 +101,6 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
       else if (kind > changes.length) {
         // A force push that throws the approved commit away, and a new approval.
         const head = world.commit(`pr-${pr.n}-rewritten`, base, true);
-        for (const d of defects) if ((d.needs & world.get(s.head).bit) !== 0n) d.fix |= 0n;
         approve(pr, sim.now, world.change(pr, sim.now, { head: head.sha }) ?? head.sha);
       } else world.change(pr, sim.now, changes[kind]![0]);
     });
@@ -154,7 +153,7 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
       if ((why !== "culprit" && why !== "conflict") || repaired.has(e.id)) continue;
       repaired.add(e.id);
       // The author of a pull request that was named wrongly has nothing to repair.
-      if (!sim.check.wronged.includes(e) && roll(`repairs ${e.pr}`) < 0.7) repair(world.prs.get(e.pr)!, `${why}-${e.id}`);
+      if (!sim.check.wronged.includes(e) && roll(`repairs ${e.pr}`) < 0.7) repair(world.prs.get(e.pr)!, e);
     }
   };
   const repaired = new Set<number>();

@@ -25,8 +25,9 @@ export function run(options: RunOptions): RunResult {
   try {
     load(sim, options.prs, options.only ?? Array.from({ length: options.prs }, (_, i) => i));
     sim.run(until);
-    // A job that hangs since the last minute of the faults takes three hours at most to be noticed.
-    bound = (3 + Math.log2(Math.max(2, sim.live.size))) * longestRun + 3 * HOUR;
+    // The design's bound holds for one culprit. A job that hangs since the last minute of the faults takes three hours at most to be noticed.
+    const culprits = sim.world.defects.filter((d) => [...sim.live.values()].some((e) => sim.check.guilty(e, d))).length;
+    bound = (3 + Math.log2(Math.max(2, sim.live.size))) * longestRun * Math.max(1, culprits) + 3 * HOUR;
     let next = 0;
     sim.run(until + bound, () => sim.now >= next && ((next = sim.now + 5 * MIN), sim.now > until + 30 * MIN) && sim.check.pending().length === 0);
     sim.check.end(bound, longestRun);
