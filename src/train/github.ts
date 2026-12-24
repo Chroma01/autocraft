@@ -37,8 +37,8 @@ export class TrainWrites {
     for (let car = this.rows.cars.find((one) => one.tip.sha === sha); car; car = this.rows.cars.find((one) => one.id === car!.parent)) ids.unshift(...car.members);
     return ids.flatMap((id) => this.rows.entries.find((entry) => entry.id === id && entry.state !== "landed") ?? []);
   }
-  private async grant(entries: readonly Entry[]): Promise<Answer<GuardedLand>> {
-    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })), entries.some((entry) => entry.approval.by === AUTO_RULE));
+  private async grant(entries: readonly Entry[], merge = false): Promise<Answer<GuardedLand>> {
+    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })), entries.some((entry) => entry.approval.by === AUTO_RULE), merge);
     return "refused" in got ? refused(got.refused) : known(got);
   }
   private said(result: ExecResult): Answer<null> {
@@ -113,7 +113,7 @@ export class TrainWrites {
     const state = now.value.find((one) => one.number === pull)?.state;
     if (state === "MERGED") return known(null);
     if (state !== "OPEN") return state ? refused(`PR ${pull} is closed`) : unknown(`GitHub's answer does not have PR ${pull} at ${sha}`);
-    const grant = await this.grant(this.chain(sha));
+    const grant = await this.grant(this.chain(sha), true);
     if (grant.is !== "known") return grant;
     const land = () => (over.length ? this.landOver(sha, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
     if (!await mergeCheckOn(db, repo)) return land();

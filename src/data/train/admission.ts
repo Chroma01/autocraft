@@ -2,12 +2,12 @@
 // findings it knows are settled, and sends a read of the others beside that (src/item/next.ts outsideReadEffect). Once a PR is an entry
 // no finding can take it out, so it becomes one only when they are read and the core has judged them.
 import type { Db } from "../../db/index.ts";
-import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Effect } from "../../effects/contract.ts";
 import { itemId } from "../../item/contract.ts";
 import { OUTSIDE_READ_PREFIX } from "../../task/contract.ts";
 import { insertEffects } from "../effects/index.ts";
+import { itemsWithPending } from "../item/index.ts";
 import { loadOutsideReads } from "../task/index.ts";
 import type { Candidate } from "./load.ts";
 
@@ -20,13 +20,13 @@ const SKEW_MS = 2_000;
 export async function cleared(db: Db, repo: string, candidates: readonly Candidate[], now: number, ask: boolean): Promise<Candidate[]> {
   if (!candidates.length) return [];
   const q = queryDb(db), k = q.k as any;
-  const [reads, busy] = await db.together(() => Promise.all([
+  const [reads, pending, busy] = await db.together(() => Promise.all([
     loadOutsideReads(db, candidates.map((c) => ({ repo, number: c.pr }))),
     // A read that is still to come, and an event of the item the core has yet to take, such as a reading's.
-    q.all(k.selectFrom("effects").select("number").where("repo", "=", repo).where("kind", "=", "outside-read").where("state", "=", "pending")
-      .union(k.selectFrom("item_event_inbox").select(kx.jsonNum(db, "event", "$.item.number").as("number")).where("failed_at", "is", null).where(kx.jsonText(db, "event", "$.item.repo"), "=", repo))) as Promise<{ number: number }[]>,
+    itemsWithPending(db, repo),
+    q.all(k.selectFrom("effects").select("number").where("repo", "=", repo).where("kind", "=", "outside-read").where("state", "=", "pending")) as Promise<{ number: number }[]>,
   ]));
-  const later = new Set(busy.map((r) => Number(r.number)));
+  const later = new Set([...pending, ...busy.map((r) => Number(r.number))]);
   const asks: Effect[] = [];
   const clear = candidates.filter((c) => {
     const item = { repo, number: c.pr }, read = reads.get(itemId(item));
