@@ -36,7 +36,7 @@ async function push(w: World): Promise<void> {
 }
 
 /** One merge pass with GitHub showing PR 1 at `head`; its events go to the item core. */
-async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
+async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
   const events: MergeEvent[] = [];
   const { calls } = await asJob(w.db, () => onePass(w.db, {
     green, heads: new Map([[1, head]]), ...o, ...(process.env.LOG ? { log: console.log } : {}),
@@ -171,6 +171,19 @@ test("a release and a new merge command in one message withdraw the approval the
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1]);
   await w.db.close();
 });
+
+const WITHDRAWN: [string, boolean, object[]][] = [["a hold", false, [{ word: "hold" }]], ["a hold on a riding version", true, [{ word: "hold" }]], ["a release and a new approval of a riding version", true, RELEASE_AND_MERGE]];
+for (const [what, rides, commands] of WITHDRAWN) {
+  test(`${what} that comes while the landing reads GitHub, after its guard passed, stops it`, async () => {
+    const w = await carWorld(2);
+    if (rides) await push(w);
+    let sent = false;
+    const during = async (): Promise<void> => { if (!sent) { sent = true; await command(w, 4, ...commands); } };
+    const { writes } = await pass(w, true, rides ? NEW : headOf(1), { during });
+    assert.ok(sent && !writes.some((x) => x.startsWith(`push ${TIP}:`)));
+    await w.db.close();
+  });
+}
 
 test("a person who takes over the automatic rule's approval keeps the version landing, on their own", async () => {
   const w = await carWorld(2);
