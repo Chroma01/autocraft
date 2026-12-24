@@ -97,7 +97,8 @@ export class Faults {
     if (this.hits("hang", key)) return { kind: "hang" };
     if (this.hits("jobcancelled", key)) return { kind: "cancelled" };
     if (this.hits("setupfails", key)) return { kind: "setup" };
-    if (this.hits("absent", key)) return { kind: "absent" };
+    // A check that never appeared has no attempt to count, so each start of it gets its own luck.
+    if (this.hits("absent", this.nth(key))) return { kind: "absent" };
     // A few tests are flaky, not every test a little.
     if (TEST_JOBS.includes(job) && this.hits("flaky", key)) return { kind: "flaky", test: `flaky-${job}-${Math.floor(this.roll(`which ${key}`) * 6)}` };
     return null;
