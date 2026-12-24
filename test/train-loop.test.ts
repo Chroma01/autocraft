@@ -9,12 +9,12 @@ import { AUTO_RULE } from "../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
-import { engineAdapter } from "../src/train/engine.ts";
+import { engineAdapter, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
 import type { Act, Result } from "../src/train/io.ts";
-import { isGone, learned, withRequired, type Ran } from "../src/train/expected.ts";
+import { learned, withRequired, type Ran } from "../src/train/expected.ts";
 import { toldOf } from "../src/train/told.ts";
-import type { Action, Answer, Built, Car, Check, PrRead, Tip } from "../src/train/types.ts";
+import type { Action, Answer, Built, Car, Check, PrRead } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -306,17 +306,19 @@ test("jobs that still say something are loaded: a day of diagnoses, and the test
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE branch = 1"), 1);
 });
 
-test("the learned checks are those the newest landed cars all ran, always with GitHub's required ones, and one that reports nowhere any more is dropped", () => {
+test("no engine but the old one runs a repo without the operator's list of checks, and a proposal sets nothing", async () => {
+  const w = await setup([1], "old");
+  await saveSettings(w.db, [{ key: REPO_SETTINGS.mergeExpected.name, repo: "app", value: null }], "test");
+  const { parts } = outside();
+  for (const engine of ["shadow", "new"] as const) await assert.rejects(setMergeEngine(w.db, "app", engine, "ola", async () => parts), /no list of checks/);
+  await expectedText(w.db, "app", true);
+  await assert.rejects(setMergeEngine(w.db, "app", "new", "ola", async () => parts), /no list of checks/);
+  await setExpected(w.db, "app", '[{"name":"test","app":"github-actions","usualMs":600000}]', "ola");
+  await setMergeEngine(w.db, "app", "new", "ola", async () => parts);
+  assert.equal(await mergeEngineOf(w.db, "app"), "new");
+
   const ran = (...names: string[]): Ran[] => names.map((name) => ({ name, app: "github-actions", ran: true, ms: 10 * MIN }));
-  const names = (checks: { name: string }[]) => checks.map((c) => c.name);
   const all = learned([ran("test", "new", "lint"), ran("test", "new"), ran("test", "lint")], () => false);
-  assert.deepEqual(names(all), ["test", "new"], "one that only some cars ran is not waited for, a new one is");
-  assert.deepEqual(names(withRequired(all, ["gate"], [])), ["test", "new", "gate"]);
-  const tip: Tip = {
-    sha: "t", tree: "t", conflict: known(false), behind: known("nothing"), pull: known({ number: 9, state: "open", openedAt: 0 }),
-    checks: known([{ name: "new", app: "github-actions", attempts: [{ n: 1, state: "success", startedAt: 0, endedAt: MIN, failure: null }] }]),
-  };
-  assert.equal(isGone(all[0]!, all, [tip], [["new"]], 60 * MIN), true);
-  assert.equal(isGone(all[0]!, all, [tip], [["new"], ["test"]], 60 * MIN), false, "a recent PR still has it");
-  assert.equal(isGone(all[0]!, all, [], [["new"]], 60 * MIN), false, "no car ran without it");
+  assert.deepEqual(all.map((c) => c.name), ["test", "new"], "one that only some cars ran is not proposed");
+  assert.deepEqual(withRequired(all, ["gate"], []).map((c) => c.name), ["test", "new", "gate"]);
 });

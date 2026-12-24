@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { addAudit, freshConfig, loadTrackedRepos, REPO_SETTINGS, saveSettings, settingKey, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
 import { wakeMergeLane } from "../data/merge/index.ts";
-import { cleared, deliver, engineState, load, retireAll, setEngine, type Loaded } from "../data/train/index.ts";
+import { cleared, deliver, engineState, load, proposedChecks, retireAll, setEngine, type Loaded } from "../data/train/index.ts";
 import { repoDisabledText } from "../core/scope.ts";
 import { githubReadOnly } from "../github/read-only.ts";
 import { mergeAdapter, queueMark, type ApplyMergeEvent, type MergeAdapter, type MergeEvent, type MergePass } from "../merge/adapter.ts";
@@ -28,7 +28,10 @@ export async function mergeEngineOf(db: Db, repo: string): Promise<Engine> {
 /** Sets the repo's engine, audited as `merge-engine`, and wakes its lane. Setting `new` again ends a stop after a broken invariant. */
 export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: string, parts = serviceParts): Promise<void> {
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
-  if (engine !== "old") await parts(db, repo);
+  if (engine !== "old") {
+    if (!(await freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo)])).repo(repo).mergeExpected.length) throw new Error(`${shownRepo(repo)} has no list of checks its cars must pass: set it first (merge expected --repo ${repo} learn proposes one)`);
+    await parts(db, repo);
+  }
   const [was, state] = [await mergeEngineOf(db, repo), await engineState(db, repo)];
   await saveSettings(db, [{ key: REPO_SETTINGS.mergeEngine.name, repo, value: engine === "old" ? null : engine }], by, { action: "merge-engine", target: repo, details: { was, engine } });
   if (engine === "new" && state.engine === "new") await setEngine(db, repo, "new", Date.now());
@@ -121,29 +124,29 @@ async function shadow(db: Db, repo: string, parts: Parts, log: (line: string) =>
   await addAudit(db, [{ login: "merge", action: "merge-train-shadow", target: repo, details: { approvals: entries.length, actions: lines.slice(0, 50), more: Math.max(0, lines.length - 50) }, at: iso(parts.now()) }]);
 }
 
-/** What the repo's cars must pass, in words: the list, where it comes from, and what was dropped from it. */
-export async function expectedText(db: Db, repo: string): Promise<string> {
+/** What the repo's cars must pass, in words. With `propose`, what the newest landed cars ran, as the command that sets it. */
+export async function expectedText(db: Db, repo: string, propose = false): Promise<string> {
+  if (propose) {
+    const found = await proposedChecks(db, repo);
+    return found.length ? `the newest landed cars ran these checks. Nothing is set; read the list, then: merge expected --repo ${repo} set '${JSON.stringify(found)}'` : "no landed car tells which checks ran: set the list by hand";
+  }
   const rows = await load(db, repo, Date.now());
   if (!rows) return "a newer version of the service runs this repo";
-  const { checks, from, dropped, required } = rows.expected;
-  const has = new Set(checks.map((c) => c.name));
+  const { checks, required } = rows.expected;
   return [
-    `${checks.length} checks, ${from === "operator" ? "set by an operator" : "learned from the newest landed cars"}`,
+    checks.length ? `${checks.length} checks` : "no list is set, so the new merge engine cannot run the repo",
     ...checks.map((c) => `  ${c.name} (${c.app || "commit status"}, about ${Math.round(c.usualMs / 60_000)} min)${required?.includes(c.name) ? ", required by GitHub's rules" : ""}`),
-    ...(required?.filter((name) => !has.has(name)) ?? []).map((name) => `  ${name}: added, GitHub's rules require it`),
-    ...dropped.map((name) => `  ${name}: dropped, it reports on no recent PR`),
+    ...(required?.filter((name) => !checks.some((c) => c.name === name)) ?? []).map((name) => `  ${name}: added, GitHub's rules require it`),
     ...(required ? [] : ["GitHub's rules are not read yet: the first step of the new engine reads them"]),
   ].join("\n");
 }
 
-/** Sets the list as JSON [{name, app, usualMs}]; null: it is learned from then on. */
-export async function setExpected(db: Db, repo: string, text: string | null, by: string): Promise<void> {
+/** Sets the list, as JSON [{name, app, usualMs}]. */
+export async function setExpected(db: Db, repo: string, text: string, by: string): Promise<void> {
   const def = REPO_SETTINGS.mergeExpected;
-  if (text !== null) {
-    let given: unknown = null;
-    try { given = JSON.parse(text); } catch { /* said below */ }
-    if (!Array.isArray(given) || !given.length || def.read(text).length !== given.length) throw new Error('the checks must be JSON like [{"name":"test","app":"github-actions","usualMs":3000000}]');
-  }
-  await saveSettings(db, [{ key: def.name, repo, value: text }], by, { action: "merge-expected", target: repo, details: { checks: text === null ? "learned" : def.read(text) } });
+  let given: unknown = null;
+  try { given = JSON.parse(text); } catch { /* said below */ }
+  if (!Array.isArray(given) || !given.length || def.read(text).length !== given.length) throw new Error('the checks must be JSON like [{"name":"test","app":"github-actions","usualMs":3000000}]');
+  await saveSettings(db, [{ key: def.name, repo, value: text }], by, { action: "merge-expected", target: repo, details: { checks: def.read(text) } });
   await wakeMergeLane(db, repo, iso(Date.now()));
 }

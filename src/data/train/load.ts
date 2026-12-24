@@ -3,7 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { AUTO_RULE, type ItemRow } from "../../item/contract.ts";
-import { isGone, learned, type Expected, type Ran } from "../../train/expected.ts";
+import { learned, type Expected, type Ran } from "../../train/expected.ts";
 import type { Rows } from "../../train/io.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
 import type { Answer, Car, Check, Entry, Job, PrRead, Tip, Train, Verdict } from "../../train/types.ts";
@@ -13,8 +13,8 @@ import { countMerges } from "../merge/index.ts";
 
 /** The newest shape of the rows this code can read. */
 export const FORMAT = 1;
-/** The landings the checks are learned from, and the newest PRs that tell whether a check still exists. */
-const LANDINGS = 5, RECENT_PRS = 10;
+/** The landings a list of checks is proposed from. */
+const LANDINGS = 5;
 const DAY_MS = 24 * 60 * 60_000;
 const NOT_READ: Answer<never> = { is: "unknown", why: "not read yet" };
 const LIVE_CAR = ["testing", "landing"], LIVE_ENTRY = ["waiting", "riding"];
@@ -65,7 +65,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     eb("t.sha", "in", k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit)),
   ]);
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
-  const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, oldRuns, newRuns, prNames, repos, told] = await db.together(() => Promise.all([
+  const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, repos, told] = await db.together(() => Promise.all([
     all(k.selectFrom("train_state").selectAll().where("repo", "=", repo), "state"),
     all(k.selectFrom("train_entries as e").selectAll().where("e.repo", "=", repo).where((eb: any) => eb.or([
       eb("e.state", "in", LIVE_ENTRY), eb("e.last_car", "in", liveCars().select("train_cars.id")),
@@ -92,17 +92,8 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     all(k.selectFrom("train_entries as e").innerJoin("item_state as s", (j: any) => j.onRef("s.repo", "=", "e.repo").onRef("s.number", "=", "e.pr").onRef("s.merge_head", "=", "e.sha"))
       .select(["e.pr", "e.sha", "e.state", "e.out_reason", "e.ended_at"]).where("e.repo", "=", repo).where("e.state", "in", ["out", "landed"]), "ended"),
     trainItemRows(db, repo),
-    freshConfig(db, [REPO_SETTINGS.mergeExpected, REPO_SETTINGS.optionalChecks].map((d) => settingKey(d.name, repo))),
+    freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo)]),
     loadRepoGuards(db, [repo]), loadStageLimits(db, { merge: 2_000 }), countMerges(db, { since: day }),
-    all(k.selectFrom("merge_car_checks as c").innerJoin(k.selectFrom("merge_batches as b").select(["b.id", "b.updated_at"]).where("b.repo", "=", repo).where("b.state", "=", "merged")
-      .where((eb: any) => eb.not(eb.exists(eb.selectFrom("merge_batches as u").select("u.id").whereRef("u.below_id", "=", "b.id").where("u.state", "=", "merged").whereRef("u.updated_at", "=", "b.updated_at"))))
-      .where((eb: any) => eb.exists(eb.selectFrom("merge_car_checks as h").select("h.name").whereRef("h.batch_id", "=", "b.id"))).orderBy("b.id", "desc").limit(LANDINGS).as("n"), "n.id", "c.batch_id")
-      .select(["c.batch_id", "n.updated_at", "c.name", "c.role", "c.conclusion", "c.started_at", "c.completed_at", "c.url"]), "oldRuns"),
-    // Of cars that landed together only the highest was tested to the end.
-    all(k.selectFrom("train_cars as c").innerJoin("train_tips as t", (j: any) => j.onRef("t.repo", "=", "c.repo").onRef("t.sha", "=", "c.tip_sha")).select(["c.ended_at", "t.answers"])
-      .where("c.repo", "=", repo).where("c.state", "=", "landed").where((eb: any) => eb.not(eb.exists(eb.selectFrom("train_cars as u").select("u.id").whereRef("u.repo", "=", "c.repo")
-        .whereRef("u.parent", "=", "c.id").where("u.state", "=", "landed").whereRef("u.ended_at", "=", "c.ended_at")))).orderBy("c.ended_at", "desc").limit(LANDINGS), "newRuns"),
-    all(k.selectFrom("pr_checks").select("checks").where("repo", "=", repo).where("overall", "in", ["success", "failure"]).orderBy("number", "desc").limit(RECENT_PRS), "prNames"),
     all(k.selectFrom("repos").select("default_branch").where("name", "=", repo), "repo"),
     all(k.selectFrom("train_told").select("version").where("repo", "=", repo).limit(1), "told"),
   ]));
@@ -114,12 +105,11 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const isLive = (e: Entry) => e.state === "waiting" || e.state === "riding";
   const live = every.filter(isLive);
   const lastOf = new Map(every.map((e) => [e.pr, e.id]));
-  const cfg = config.repo(repo), guard = guards.get(repo), limit = limits.get("merge");
+  const guard = guards.get(repo), limit = limits.get("merge");
   const counted = limit?.resetAt && limit.resetAt > day ? await countMerges(db, { since: limit.resetAt }) : landed;
   const automaticOff = !(guard?.pipelineOn && guard.merge);
   const stored = new Map<string, Tip>(tips.map((r) => [r.sha, { sha: r.sha, tree: r.tree, ...json<Pick<Tip, "pull" | "checks" | "conflict" | "behind">>(r.answers) }]));
-  const expected = expectedOf(cfg.mergeExpected, [...oldLandings(oldRuns), ...newRuns.map(newLanding)], optionalMatcher(cfg.optionalChecks),
-    lines.filter((c) => c.kind === "train").flatMap((c) => stored.get(c.tip.sha) ?? []), prNames.map((r) => json<{ name: string }[]>(r.checks).map((c) => c.name)), st?.checks ? json<Expected>(st.checks).required : null, now);
+  const expected: Expected = { checks: config.repo(repo).mergeExpected, required: st?.checks ? json<Expected>(st.checks).required : null };
   const train: Train = {
     version: Number(st?.version ?? 0), format: FORMAT, losses: Number(st?.losses ?? 0), branch: repos[0]?.default_branch ?? "main",
     paused: !!st?.violation,
@@ -201,12 +191,23 @@ const newLanding = (r: R): Landing => {
   }) };
 };
 
-/** The operator's list, or what the newest landings of either train ran. It is worked out at every step, so every landing changes it. */
-function expectedOf(set: Train["expected"], landings: Landing[], optional: (name: string) => boolean, tips: Tip[], recent: string[][], required: string[] | null, now: number): Expected {
-  if (set.length) return { checks: set, from: "operator", dropped: [], required };
-  const all = learned(landings.filter((l) => l.checks.length).toSorted((a, b) => b.at - a.at).slice(0, LANDINGS).map((l) => l.checks), optional);
-  const gone = all.filter((c) => !required?.includes(c.name) && isGone(c, all, tips, recent, now));
-  return { checks: all.filter((c) => !gone.includes(c)), from: "learned", dropped: gone.map((c) => c.name), required };
+/** What an operator may set as the list: the checks that the newest landed cars of either train ran. */
+export async function proposedChecks(db: Db, repo: string): Promise<Train["expected"]> {
+  const q = queryDb(db), k = q.k as any;
+  const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
+  const [oldRuns, newRuns, config] = await db.together(() => Promise.all([
+    all(k.selectFrom("merge_car_checks as c").innerJoin(k.selectFrom("merge_batches as b").select(["b.id", "b.updated_at"]).where("b.repo", "=", repo).where("b.state", "=", "merged")
+      .where((eb: any) => eb.not(eb.exists(eb.selectFrom("merge_batches as u").select("u.id").whereRef("u.below_id", "=", "b.id").where("u.state", "=", "merged").whereRef("u.updated_at", "=", "b.updated_at"))))
+      .where((eb: any) => eb.exists(eb.selectFrom("merge_car_checks as h").select("h.name").whereRef("h.batch_id", "=", "b.id"))).orderBy("b.id", "desc").limit(LANDINGS).as("n"), "n.id", "c.batch_id")
+      .select(["c.batch_id", "n.updated_at", "c.name", "c.role", "c.conclusion", "c.started_at", "c.completed_at", "c.url"]), "oldRuns"),
+    // Of cars that landed together only the highest was tested to the end.
+    all(k.selectFrom("train_cars as c").innerJoin("train_tips as t", (j: any) => j.onRef("t.repo", "=", "c.repo").onRef("t.sha", "=", "c.tip_sha")).select(["c.ended_at", "t.answers"])
+      .where("c.repo", "=", repo).where("c.state", "=", "landed").where((eb: any) => eb.not(eb.exists(eb.selectFrom("train_cars as u").select("u.id").whereRef("u.repo", "=", "c.repo")
+        .whereRef("u.parent", "=", "c.id").where("u.state", "=", "landed").whereRef("u.ended_at", "=", "c.ended_at")))).orderBy("c.ended_at", "desc").limit(LANDINGS), "newRuns"),
+    freshConfig(db, [settingKey(REPO_SETTINGS.optionalChecks.name, repo)]),
+  ]));
+  const landings = [...oldLandings(oldRuns), ...newRuns.map(newLanding)].filter((l) => l.checks.length).toSorted((a, b) => b.at - a.at).slice(0, LANDINGS);
+  return learned(landings.map((l) => l.checks), optionalMatcher(config.repo(repo).optionalChecks));
 }
 
 /** The numbers of cars just made (merge_batches.id), by car id. */

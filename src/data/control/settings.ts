@@ -308,7 +308,7 @@ export const REPO_SETTINGS = {
   mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /** What lands the repo's PRs: `old` (src/merge), `new` (src/train), or `shadow`: old, with the new train's decisions only logged. */
   mergeEngine: reg<"old" | "shadow" | "new">("merge_engine", "text", "old", { owner: "merge", scope: "repo" }, (r) => (r === "new" || r === "shadow" ? r : "old")),
-  /** The checks a car of the new train must pass: JSON [{name, app, usualMs}]. Empty: those of the newest landed cars. */
+  /** The checks a car of the new train must pass: JSON [{name, app, usualMs}]. Without a list the new train does not run the repo. */
   mergeExpected: reg<ExpectedCheck[]>("merge_expected", "json", [], { owner: "merge", scope: "repo" }, expectedChecks),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),

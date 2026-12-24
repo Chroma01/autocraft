@@ -2,7 +2,6 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import type { Expected } from "../../train/expected.ts";
 
 export type TrainHealth = {
   repo: string; waiting: number;
@@ -12,15 +11,11 @@ export type TrainHealth = {
   runMs: number;
   /** Of the new train: what it told the maintainers and is not over, and an invariant that did not hold. */
   notices: { key: string; text: string; since: number }[]; violation: string | null;
-  /** Checks its cars no longer wait for, because they report nowhere any more. */
-  dropped: string[];
 };
 
 const WEEK_MS = 7 * 24 * 60 * 60_000;
 /** A car's CI takes 50 minutes with machines and two hours when they are short: the bounds of what a week of landings may say. */
 const RUN_MS = [50 * 60_000, 2 * 60 * 60_000] as const;
-
-const droppedOf = (checks: string | null | undefined): string[] => (checks ? (JSON.parse(checks) as Expected).dropped : []);
 
 /** Repos that are off, or whose Merge train is, are left out: nothing is to land there. One wave. */
 export async function loadTrainHealth(db: Db, nowMs: number): Promise<TrainHealth[]> {
@@ -31,13 +26,13 @@ export async function loadTrainHealth(db: Db, nowMs: number): Promise<TrainHealt
     all(k.selectFrom("train_entries").select((eb: any) => ["repo", eb.fn.countAll().as("n"), eb.fn.min("admitted_at").as("oldest")]).where("state", "in", ["waiting", "riding"]).groupBy("repo"), "healthEntries"),
     all(k.selectFrom("merge_batches").select(["repo", "pr_at", "updated_at"]).where("state", "=", "merged").where("updated_at", ">=", new Date(nowMs - WEEK_MS).toISOString()), "healthLanded"),
     all(k.selectFrom("train_outbox as o").innerJoin("train_state as s", "s.repo", "o.repo").select(["o.repo", "o.key", "o.body", "o.made_at"]).where("o.pr", "is", null).where("o.sent_at", "is", null).where("s.engine", "=", "new").orderBy("o.made_at"), "healthNotices"),
-    all(k.selectFrom("train_state").select(["repo", "violation", "checks"]).where("engine", "=", "new"), "healthBroken"),
+    all(k.selectFrom("train_state").select(["repo", "violation"]).where("violation", "is not", null), "healthBroken"),
     all(k.selectFrom("tracked_repos as t").select("t.name").where((eb: any) => eb.or([eb("t.enabled", "=", 0),
       eb.exists(eb.selectFrom("stage_trips as b").select("b.stage").where("b.stage", "like", "merge:%").where("b.active", "=", 1)
         .where((e: any) => e.or([e("b.expires_at", "is", null), e("b.expires_at", ">", new Date(nowMs).toISOString())])).where((e: any) => e("b.stage", "=", kx.concat(e.val("merge:"), "t.name"))))])), "healthOff"),
   ]));
   const hidden = new Set(off.map((r) => r.name));
-  const repos = new Set([...queued, ...entries, ...notices, ...broken.filter((r) => r.violation !== null || droppedOf(r.checks).length)].map((r) => r.repo as string).filter((repo) => !hidden.has(repo)));
+  const repos = new Set([...queued, ...entries, ...notices, ...broken].map((r) => r.repo as string).filter((repo) => !hidden.has(repo)));
   const of = (rows: Record<string, any>[], repo: string) => rows.filter((r) => r.repo === repo);
   return [...repos].toSorted().map((repo) => {
     const queue = of(queued, repo)[0], live = of(entries, repo)[0], cars = of(landed, repo);
@@ -46,7 +41,7 @@ export async function loadTrainHealth(db: Db, nowMs: number): Promise<TrainHealt
     return {
       repo, waiting: Math.max(Number(queue?.n ?? 0), Number(live?.n ?? 0)), oldest: starts.length ? Math.min(...starts) : null,
       landed: cars.length ? Math.max(...cars.map((r) => Date.parse(r.updated_at))) : null, runMs: Math.min(RUN_MS[1], Math.max(RUN_MS[0], runs[runs.length >> 1] ?? RUN_MS[1])),
-      notices: of(notices, repo).map((r) => ({ key: r.key, text: r.body, since: Number(r.made_at) })), violation: of(broken, repo)[0]?.violation ?? null, dropped: droppedOf(of(broken, repo)[0]?.checks),
+      notices: of(notices, repo).map((r) => ({ key: r.key, text: r.body, since: Number(r.made_at) })), violation: of(broken, repo)[0]?.violation ?? null,
     };
   });
 }
