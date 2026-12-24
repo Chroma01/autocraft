@@ -66,7 +66,7 @@ test("an answer one process read is used by another without a read of GitHub", a
 test("a check that is not read yet leaves the PR in its car, which does not land before the answer", async () => {
   const { w, github, recheck, lands } = await ruleCar();
   const left = async () => (await w.db.prepare("SELECT id FROM effects WHERE kind = 'leave-merge'").all()).length;
-  for (const [min, says] of [[1, LIMITED], [2, { diffError: "HTTP 502" }]] as const) {
+  for (const [min, says] of [[1, LIMITED], [2, { error: "Cargo.toml: HTTP 502" }]] as const) {
     github.says = says;
     const row = await recheck(min);
     assert.equal(row.state, "waiting");
@@ -137,11 +137,10 @@ test("a check GitHub's rate limit keeps unread holds the car for half an hour, w
   assert.equal((await recheck(51)).mergeQueued?.head, HEAD, "it joins the queue again once the check is read");
 });
 
-test("failed reads count across processes, the third asks a person, and a reset of the tries or an answer starts the count again", async () => {
+test("failed reads of the diff count across processes, the third asks a person, and a reset of the tries or an answer starts the count again", async () => {
   const { w, github, recheck } = await ruleCar();
   const unread = async () => (await loadSensitive(w.db, [ITEM])).get("app#1")?.unread;
-  // The reader's own exception counts as any failure.
-  installFactsDeps({ readHead: async () => ({ kind: "skip", why: "not read in this test" }), sensitive: async () => { github.reads++; throw new Error("unexpected token"); } });
+  github.says = { diffError: "HTTP 404" };
   for (const [min, failures, state] of [[1, 1, "waiting"], [3, 2, "waiting"], [4, 2, "waiting"], [9, 3, "asking"]] as const) {
     forgetFactsCaches();
     const row = await recheck(min);
@@ -152,9 +151,24 @@ test("failed reads count across processes, the third asks a person, and a reset 
   await w.db.prepare("UPDATE item_state SET tries_since = ? WHERE repo = 'app' AND number = 1").run(at(10));
   await recheck(11);
   assert.equal((await unread())?.failures, 1);
-  installFactsDeps({ readHead: async () => ({ kind: "skip", why: "not read in this test" }), sensitive: async () => [] });
+  github.says = [];
   await recheck(13);
   assert.equal(await unread(), null);
+});
+
+test("a check that fails beside the diff leaves the car like any other, and asks a person only after two hours", async () => {
+  const { w, github, recheck } = await ruleCar();
+  // The reader's own exception, as a manifest GitHub does not give.
+  installFactsDeps({ readHead: async () => ({ kind: "skip", why: "not read in this test" }), sensitive: async () => { github.reads++; throw new Error("unexpected token"); } });
+  for (let min = 1; min < 121; min += 10) {
+    forgetFactsCaches();
+    const row = await recheck(min);
+    assert.deepEqual([row.state, row.mergePaused?.head === HEAD], ["waiting", min < 31], `after ${min} minutes`);
+  }
+  assert.ok(github.reads > 3, "it is read on");
+  assert.equal((await recheck(125)).state, "asking");
+  const [q] = await w.db.prepare("SELECT text FROM questions WHERE repo = 'app' AND number = 1 AND state = 'open'").all() as { text: string }[];
+  assert.match(q!.text, /unexpected token/);
 });
 
 test("a stored answer that does not read as a list of reasons is none", async () => {

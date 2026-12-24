@@ -506,6 +506,11 @@ function waitDraft(wait: Wait): Draft {
         const head = u.head.slice(0, 7), reason = oneLine(u.error, 160);
         return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }), t("The diff at {head} could not be read", { head }));
       };
+      if ("diff" in wait.detail && wait.detail.diff.beside) {
+        const head = wait.detail.diff.head.slice(0, 7), reason = oneLine(wait.detail.diff.error, 160);
+        return said(t("The automatic merge rule's content check could not be made at {head}: {reason}; tried again at {until}.", { head, reason, until }),
+          t("The automatic merge rule's content check could not be made at {head}: {reason}", { head, reason }), t("The automatic merge rule's content check could not be made at {head}", { head }));
+      }
       if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
       if ("ci" in wait.detail) return said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until }), t("AutoCraft CI could not run"));
       if (wait.detail.unread) return unreadSaid(wait.detail.unread);
@@ -547,7 +552,7 @@ function cannotWhy(rule: string | null): string {
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "ci-undiagnosed": return t("A failing check has no readable log");
     case "ci-unread": return t("The checks at this head could not be read");
-    case "diff-unread": return t("The diff at this head could not be read");
+    case "diff-unread": return t("The change at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");

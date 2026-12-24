@@ -362,11 +362,11 @@ export type PausedWait =
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
 /**
  * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
- * rule's sensitive-content check could not read it.
+ * rule's sensitive-content check could not read it, or (`beside`) what it reads beside it.
  */
 export type BackoffWait =
   | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer; unread?: { head: string; error: string } }> & { ref: `task:${number}`; until: string })
-  | (WaitBase<"backoff", { diff: { head: string; error: string } }> & { ref: `item:${ItemId}`; until: string })
+  | (WaitBase<"backoff", { diff: { head: string; error: string; beside?: true } }> & { ref: `item:${ItemId}`; until: string })
   | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string })
   /** AutoCraft CI could not run at the head (`ci`: why) after its reruns there: it runs again at `until` (next.ts check 17). */
   | (WaitBase<"backoff", { ci: string }> & { ref: `item:${ItemId}`; until: string });
@@ -430,6 +430,12 @@ export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
  * gave none: its car lands nothing meanwhile, nor do the cars above it.
  */
 export const SENSITIVE_HOLD_MS = 30 * 60_000;
+
+/**
+ * How long a PR's sensitive-content check gives no answer before a person is asked, when it is not the diff that cannot be read: a
+ * GitHub outage passes without a question on each PR.
+ */
+export const SENSITIVE_ASK_MS = 2 * 60 * 60_000;
 
 /** The least time CI at a head may take to report a first check before AutoCraft restarts its runs (design 5.1). */
 export const CI_REPORT_MIN_MS = 30 * 60_000;
@@ -1586,10 +1592,11 @@ export type PrFacts = FactsBase & {
    * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it
    * takes up, and this checks every later head before the merge. Empty: none. `unread`: no answer of the check holds for this head and
    * GitHub could not be read yet (read outside the reducer's transaction, `prefetchSensitive`), or its rate limit refused the read.
-   * `diff`: why the diff, or what the check reads beside it, was not read, in `failures` reads by any process; the next is not before `retryAt` (INFRA_BACKOFF_MS), and the DIFF_UNREAD_MAX-th asks `cannot`. Absent for
-   * any other PR.
+   * `error`: why the diff, or (`beside`) what the check reads beside it, was not read, in `failures` reads by any process; the next is
+   * not before `retryAt` (INFRA_BACKOFF_MS). `asks`: a person is asked `cannot`, and no read follows: after DIFF_UNREAD_MAX failures of
+   * the diff, or as many `beside` it over SENSITIVE_ASK_MS. Absent for any other PR.
    */
-  sensitive?: string[] | "unread" | { diff: string; failures: number; retryAt: string };
+  sensitive?: string[] | "unread" | { error: string; failures: number; retryAt: string; beside?: true; asks?: true };
   /**
    * While `sensitive` has no reasons: what the check said of this same head by earlier rules, or too long ago to hold. Reasons go on
    * holding the PR until it is read again; none counts only for a PR that rides in a merge car at the head.

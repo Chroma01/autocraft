@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -248,7 +248,7 @@ export async function keepSensitive(db: Db, read: readonly SensitiveRow[]): Prom
 /**
  * Reads the sensitive-content reasons of a PR's head from GitHub and stores them, before the reducer's transaction, when no answer for
  * it holds: for a rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A read that gives
- * no answer is stored too: it counts toward DIFF_UNREAD_MAX and is made again after its backoff; one GitHub's rate limit refused counts
+ * no answer is stored too: it counts toward the question to a person and is made again after its backoff; one GitHub's rate limit refused counts
  * nothing and is made again by the next step. `save` takes what was read in place of storing it, for a caller of many items.
  */
 export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null; share?: PrefetchShare; save?: (row: SensitiveRow) => void } = {}): Promise<void> {
@@ -267,7 +267,7 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   const { reasons, unread } = sensitiveAt(item, head, base, stored.get(keyOf(item)), row?.triesSince ?? null, now);
   if (reasons) return;
   // A read that failed is made again after its backoff, and no more once the item asks a person (an answer resets the count).
-  if (unread && (unread.failures >= DIFF_UNREAD_MAX || now < unread.retryAt)) return;
+  if (unread && (unread.asks || now < unread.retryAt)) return;
   const read = await readLogged({ ...realDeps(), ...o.deps }.sensitive, item.repo, item.number, head);
   const keep = (x: { answer: SensitiveAnswer } | { unread: SensitiveUnread }): void => {
     if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
@@ -276,12 +276,16 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   let got: { answer: SensitiveAnswer } | { unread: SensitiveUnread };
   if (Array.isArray(read)) got = { answer: { head, base, rules: sensitiveRules(), reasons: read, at: now } };
   else {
-    const limited = rateLimited(read.diffError);
+    const beside = "error" in read, error = beside ? read.error : read.diffError, limited = rateLimited(error);
     // The time of the first read is kept already, and a refused one changes nothing else.
     if (limited && unread) { keep({ unread }); return; }
     const failures = (unread?.failures ?? 0) + (limited ? 0 : 1);
     const backoff = failures ? INFRA_BACKOFF_MS[Math.min(failures, INFRA_BACKOFF_MS.length) - 1]! : 0;
-    got = { unread: { head, base, failures, error: read.diffError, since: unread?.since ?? now, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString() } };
+    const since = unread?.since ?? now;
+    // Whether this failure has a person asked. A diff neither GitHub nor git gives is this PR's own trouble; the other reads fail with
+    // GitHub, for every PR at once, so those must have failed for long.
+    const asks = failures >= DIFF_UNREAD_MAX && (!beside || Date.parse(now) - Date.parse(since) >= SENSITIVE_ASK_MS);
+    got = { unread: { head, base, failures, error, since, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString(), ...(beside ? { beside: true } : {}), ...(asks ? { asks: true } : {}) } };
   }
   keep(got);
   if (o.save) o.save({ item, ...got }); else await keepSensitive(db, [{ item, ...got }]);
@@ -296,7 +300,7 @@ export function sensitiveDue(facts: Facts, now: string): boolean {
   if (facts.kind !== "pr" || facts.sensitive === undefined) return false;
   const s = facts.sensitive;
   if (s === "unread") return true;
-  return !Array.isArray(s) && s.failures < DIFF_UNREAD_MAX && now >= s.retryAt;
+  return !Array.isArray(s) && !s.asks && now >= s.retryAt;
 }
 
 /**
@@ -312,7 +316,7 @@ function sensitiveOf(item: ItemKey, head: string, base: string, triesSince: stri
   const { reasons, earlier, unread } = sensitiveAt(item, head, base, stored, triesSince, now);
   if (reasons) return { sensitive: reasons };
   return {
-    sensitive: unread?.failures ? { diff: unread.error, failures: unread.failures, retryAt: unread.retryAt } : "unread",
+    sensitive: unread?.failures ? { error: unread.error, failures: unread.failures, retryAt: unread.retryAt, ...(unread.beside ? { beside: true } : {}), ...(unread.asks ? { asks: true } : {}) } : "unread",
     ...(earlier ? { sensitiveEarlier: earlier } : {}), ...(unread ? { sensitiveSince: unread.since } : {}),
   };
 }

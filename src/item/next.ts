@@ -624,16 +624,18 @@ function sensitiveSays(f: PrFacts, inCar: boolean): PrFacts["sensitive"] {
 }
 
 /**
- * A head whose sensitive-content check is not read. A read that failed backs off and, at the DIFF_UNREAD_MAX-th failure, asks a person.
- * `placed`: a PR in the merge queue at the head keeps its place while it waits, which the wait's `until` says (mergePauseOf), until
- * SENSITIVE_HOLD_MS after the first read that gave no answer.
+ * A head whose sensitive-content check is not read. A read that failed backs off, and asks a person once it failed too often or too long
+ * (`asks`, src/item/facts.ts prefetchSensitive). `placed`: a PR in the merge queue at the head keeps its place while it waits, which the
+ * wait's `until` says (mergePauseOf), until SENSITIVE_HOLD_MS after the first read that gave no answer.
  */
 function sensitiveUnreadNext(f: PrFacts, sensitive: Exclude<NonNullable<PrFacts["sensitive"]>, string[]>, placed: boolean): Next {
   const head = f.github.head;
   const failed = sensitive === "unread" ? null : sensitive;
-  const text = failed ? unreadText(head, failed.diff) : "";
-  if (failed && failed.failures >= DIFF_UNREAD_MAX) {
-    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${failed.failures} times` };
+  const text = !failed ? "" : failed.beside ? `The content check of the automatic merge rule could not be made at ${short(head)}: ${failed.error}` : unreadText(head, failed.error);
+  if (failed?.asks) {
+    const tried = `tried ${failed.failures} times at this head`;
+    const what = failed.beside ? `The rule merges nothing before that check, and AutoCraft ${tried}` : `The automatic merge rule checks the diff for content a person looks at first and ${tried}`;
+    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. ${what}. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${failed.failures} times` };
   }
   const again = failed && f.now < failed.retryAt ? failed.retryAt : null;
   const why = failed ? `${text}; ${again ? `read again at ${again}` : "it is read again"}` : "The rule-approved head's sensitive-content check is not read yet";
@@ -641,7 +643,7 @@ function sensitiveUnreadNext(f: PrFacts, sensitive: Exclude<NonNullable<PrFacts[
   if (placed && f.now < ends) return githubWait(f, { what: "sensitive", head, ...(failed ? { reason: text } : {}), until: again && again < ends ? again : ends }, why);
   if (failed && again) {
     const ref = refs.item(f.item);
-    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: again, detail: { diff: { head, error: failed.diff } } }, [], why);
+    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: again, detail: { diff: { head, error: failed.error, ...(failed.beside ? { beside: true } : {}) } } }, [], why);
   }
   return githubWait(f, { what: "sensitive", head, ...(failed ? { reason: text } : {}) }, why);
 }

@@ -29,7 +29,7 @@ test("a diff GitHub does not serve is checked from git, and a diff neither gives
   assert.deepEqual(await fromGit("demo", 1, at.head), ["changes the README"]);
   const neither = sensitiveReader({ diff: unserved, git: async () => ({ ok: false, tooLarge: false, error: "commit gone" }) });
   const failed = await neither("demo", 2, at.head);
-  assert.ok(failed !== null && !Array.isArray(failed) && failed.diffError.includes("commit gone"));
+  assert.ok(failed !== null && !Array.isArray(failed) && "diffError" in failed && failed.diffError.includes("commit gone"));
 });
 
 test("an oversize change and a whole-file line-ending rewrite are off the merge rule; whitespace does not count as size", () => {

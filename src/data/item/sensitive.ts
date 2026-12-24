@@ -16,9 +16,11 @@ export type SensitiveAnswer = { head: string; base: string; rules: string; reaso
 
 /**
  * The reads of `head` against `base` that gave no answer since the last one that did: the first at `since`, the last that counts at
- * `at` with `error`, the next not before `retryAt`. `failures`: how many; one GitHub's rate limit refused is none, but starts `since`.
+ * `at` with `error`, the next not before `retryAt`. `failures`: how many; one GitHub's rate limit refused is none, but starts `since`. `beside`:
+ * the last failure was not of the diff, but of what the check reads beside it, or of the check itself. `asks`: it was the one that has a
+ * person asked, and the head is not read again (src/item/facts.ts prefetchSensitive).
  */
-export type SensitiveUnread = { head: string; base: string; failures: number; error: string; since: string; at: string; retryAt: string };
+export type SensitiveUnread = { head: string; base: string; failures: number; error: string; since: string; at: string; retryAt: string; beside?: true; asks?: true };
 
 /** What is stored of a PR's check. */
 export type SensitiveStored = { answer: SensitiveAnswer | null; unread: SensitiveUnread | null };

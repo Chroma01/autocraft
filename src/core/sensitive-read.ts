@@ -14,9 +14,9 @@ import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "./workf
 
 /**
  * The reasons a PR's head stays outside the automatic rule (empty: none); `diffError` when neither GitHub nor git gave the diff at the
- * head, GitHub did not give what the check reads beside it, or the check could not judge it (facts.ts counts and bounds these).
+ * head; `error` when GitHub did not give what the check reads beside it, or the check could not judge it (facts.ts counts and bounds both).
  */
-export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | { diffError: string }>;
+export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | { diffError: string } | { error: string }>;
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PACKAGE_JSON = /(^|\/)package\.json$/;
@@ -116,11 +116,11 @@ export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff 
   const fetch = o.diff ?? ghDiff, fromGit = o.git ?? gitPrDiff;
   return async (repo, number, head) => {
     const org = knownOwner(repo);
-    if (org === null) return { diffError: `the owner of ${repo} is not known` };
+    if (org === null) return { error: `the owner of ${repo} is not known` };
     const d = await cachedOrGit(repo, number, head, fetch, fromGit);
     if (!d.ok) return { diffError: d.error };
     const slug = slugOf(repo);
-    const unread = (what: string, r: { err: string }) => ({ diffError: `${what}: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "GitHub gave no answer"}` });
+    const unread = (what: string, r: { err: string }) => ({ error: `${what}: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "GitHub gave no answer"}` });
     const files: Record<string, string> = {};
     for (const path of wholeFilesOf(d.text).slice(0, MAX_WHOLE_FILES)) {
       const c = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${slug}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${head}`]);
@@ -140,9 +140,9 @@ export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff 
   };
 }
 
-/** `read`, whose exceptions are `diffError` too, and which logs why a head gave no answer. */
+/** `read`, whose exceptions are `error` too, and which logs why a head gave no answer. */
 export async function readLogged(read: SensitiveRead, repo: string, number: number, head: string): ReturnType<SensitiveRead> {
-  const r = await read(repo, number, head).catch((e: unknown) => ({ diffError: `the check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300) }));
-  if (!Array.isArray(r)) console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)} not read: ${r.diffError}`);
+  const r = await read(repo, number, head).catch((e: unknown) => ({ error: `the check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300) }));
+  if (!Array.isArray(r)) console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)} not read: ${"error" in r ? r.error : r.diffError}`);
   return r;
 }
