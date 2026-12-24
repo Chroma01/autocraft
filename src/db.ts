@@ -535,6 +535,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
 const BASE_INDEXES = [
+  // The row of a car of src/train.
+  "CREATE INDEX IF NOT EXISTS main.merge_batches_train_car ON merge_batches(repo, train_car) WHERE train_car IS NOT NULL",
   // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
   // answeredQuestionsSince).
   "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",

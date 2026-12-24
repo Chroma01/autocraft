@@ -64,7 +64,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
       isCulprit(eb),
     ])).orderBy("e.id"), "entries"),
     all(liveCars().selectAll().orderBy("created_at").orderBy("id"), "cars"),
-    all(k.selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where("state", "in", ["checking", "open"]), "numbers"),
+    all(k.selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where((eb: any) => eb.or([eb("state", "in", ["checking", "open"]), eb("train_car", "in", liveCars().select("train_cars.id"))])), "numbers"),
     all(k.selectFrom("train_tips as t").selectAll().where("t.repo", "=", repo).where(answered), "tips"),
     all(verdictsOf().selectAll().orderBy("at"), "verdicts"),
     all(k.selectFrom("train_jobs").selectAll().where("repo", "=", repo).where("requested_at", ">=", since).orderBy("requested_at"), "jobs"),
