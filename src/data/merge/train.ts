@@ -560,7 +560,8 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
  * unreadable heads: `fails` in a row, out of cars until `until`, null past the last period); `single`, the PR head and default branch
  * head of the last car-of-one try. `at`: when each was noted. `merges`: the default branch head and the stack's top tip of the last
  * check of the cars' merge onto that head (src/merge/train/outside.ts mergeUnchecked), with the tip of the lowest car that conflicts
- * and waits for the cars below it to land (`conflict`; absent when every car merges). `version`: the code version that noted them (a
+ * and waits for the cars below it to land (`conflict`; absent when every car merges). `unread`, by car id: since when the car waits for
+ * commits git could not read or fetch, and when that failed last (src/merge/train/commits.ts). `version`: the code version that noted them (a
  * release forgets them).
  */
 export type TrainMarks = {
@@ -568,6 +569,7 @@ export type TrainMarks = {
   unreadable: Record<string, { head: string; why: string; fails: number; until: string | null; at: string }>;
   single: Record<string, { head: string; main: string; at: string }>;
   merges?: { head: string; tip: string; conflict?: string };
+  unread?: Record<string, { since: string; at: string }>;
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */
@@ -576,7 +578,7 @@ export async function loadTrainMarks(db: Db, repo: string): Promise<TrainMarks> 
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["train_marks"]).where("repo", "=", repo));
   try {
     const v = JSON.parse(r?.train_marks ?? "{}") as Partial<TrainMarks>;
-    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {}, ...(v.merges ? { merges: v.merges } : {}) };
+    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {}, ...(v.merges ? { merges: v.merges } : {}), ...(v.unread ? { unread: v.unread } : {}) };
   } catch {
     return { version: null, unreadable: {}, single: {} };
   }

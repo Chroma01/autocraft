@@ -61,7 +61,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED, UNREPORTED_NOTE } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
-import { baseLookup } from "./commits.ts";
+import { baseLookup, rebuildStart } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
@@ -504,6 +504,7 @@ export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
  * the train after.
  * While a car conflicts with the default branch (conflictAt), a rebuild of the whole stack for a cause of its own goes on the accepted
  * head, not on `base`, which would keep the conflict (`o.keepBase`: on `base`), and one of the upper cars takes no PR that waits in no car.
+ * A base that is nowhere to be had any more has the whole stack rebuilt on the accepted head instead (commits.ts rebuildStart).
  * Every car is built before anything is written: the old cars are superseded in the write that records the rebuilt cars (replaceWithRides),
  * and their PRs and runs end after its commit. A rebuild that stops or fails before that write leaves the old cars as they were, and
  * the next pass decides again.
@@ -517,6 +518,10 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   if (!old.length) return train;
   const conflict = conflictAt(ctx, train) >= 0;
   if (conflict && !kept.length && why.cause !== "outside" && !o.keepBase) base = await acceptedBase(ctx, train, base);
+  if (!o.build) {
+    const start = await rebuildStart(ctx, train, old[0]!, base);
+    if (start.whole) return await rebuildFrom(ctx, train, 0, start.base, why, { ...o, keepBase: true, ...(o.onTop ? { onTop: { ...o.onTop, source: o.onTop.source ?? from } } : {}) });
+  }
   const keepWaiting = o.keepWaiting || (conflict && kept.length > 0);
   const repo = ctx.repo;
   const at = ctx.now.toISOString();

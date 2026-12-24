@@ -1,18 +1,16 @@
 // Git side of an integration batch, in the same locked-down bare cache repository as the fix-up step: merges
 // are computed in memory with `git merge-tree`, so no working tree exists and no hook, filter or repo code runs.
-import { stat } from "node:fs/promises";
-import { join } from "node:path";
 import { failReason, Git, GitKilledError } from "../github/git.ts";
 
 export class BatchGit extends Git {
   private ready: Promise<void> | null = null;
 
   /**
-   * Git.git, on a clone that is made first where this process has none: each process may have clones of its own, so any command can be
+   * Git.git, on a clone that is made first where this process has none, or half of one: each process may have clones of its own, so any command can be
    * the first on one. A pass that runs no git makes no clone, and one that finds its clone starts no process for it.
    */
   override async git(...a: Parameters<Git["git"]>): ReturnType<Git["git"]> {
-    this.ready ??= stat(join(this.dir, "HEAD")).then(() => {}, () => this.init());
+    this.ready ??= this.configured().then((whole) => (whole ? undefined : this.init()));
     try {
       await this.ready;
     } catch (e) {
