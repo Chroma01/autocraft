@@ -78,10 +78,32 @@ export class TrainGit {
     }
   }
 
+  /** The commit a branch is at on GitHub by git's own protocol, a second route beside the API; null: there is no such branch. */
+  async remoteHead(branch: string): Promise<Answer<string | null>> {
+    try {
+      const said = await this.git.git(["ls-remote", `https://github.com/${slugOf(this.repo)}.git`, `refs/heads/${branch}`]);
+      if (said.code !== 0 || said.signal) return unknown(`git ls-remote failed: ${failReason(said)}`);
+      const sha = /^([0-9a-f]{40,64})\t/.exec(said.stdout)?.[1];
+      return sha || !said.stdout.trim() ? known(sha ?? null) : unknown("git ls-remote gave an answer that does not parse");
+    } catch (error) {
+      return unknown(error);
+    }
+  }
+
   async commitOf(sha: string): Promise<Answer<Commit>> {
     try {
       const have = (await this.have([sha])).get(sha)!;
       return have.is === "known" ? known({ sha, tree: await this.git.treeOf(sha) }) : have;
+    } catch (error) {
+      return unknown(error);
+    }
+  }
+
+  /** The newest commit time among these. */
+  async dateOf(shas: readonly string[]): Promise<Answer<number>> {
+    try {
+      const times = (await this.git.must(["log", "--no-walk=unsorted", "--format=%ct", ...shas])).split("\n").filter(Boolean).map(Number);
+      return times.length && times.every(Number.isFinite) ? known(1000 * Math.max(...times)) : unknown("the commit times could not be read");
     } catch (error) {
       return unknown(error);
     }
@@ -105,7 +127,7 @@ export class TrainGit {
   }
 
   /** The conflict of merging `sha` into `onto`, and what the tree `resolved` changes to resolve it. */
-  async conflictOf(onto: string, sha: string, resolved: string | null): Promise<Answer<{ key: string; clean: boolean; paths: string[]; changes: Change[] }>> {
+  async conflictOf(onto: string, sha: string, resolved: string | null): Promise<Answer<{ key: string; tree: string; clean: boolean; paths: string[]; changes: Change[] }>> {
     const merger = new Merger(this.git.dir, this.command);
     try {
       for (const answer of (await this.have([onto, sha])).values()) if (answer.is !== "known") return answer;
@@ -119,7 +141,7 @@ export class TrainGit {
         // Conflicting files are named by the key; any other file must be as it was.
         changes.push({ path: raw[i + 1]!, was: paths.includes(raw[i + 1]!) ? "" : none(was), mode, blob: none(blob) });
       }
-      return known({ key: keyOf(merge, onto, sha), clean: merge.clean, paths, changes });
+      return known({ key: keyOf(merge, onto, sha), tree: merge.tree, clean: merge.clean, paths, changes });
     } catch (error) {
       return unknown(error);
     } finally {

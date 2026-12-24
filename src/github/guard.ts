@@ -302,6 +302,21 @@ export async function guardLand(db: Db, repo: string, members: readonly LandMemb
 }
 
 /**
+ * The grant of the merge train of src/train for its cars. The train itself checks each approval against a fresh read of its PR (src/train/eligible.ts),
+ * so this checks what no PR shows: the item core, the repo and its merge train are on, and the switches that a merge nobody approved needs.
+ * `automatic`: the car holds such a merge.
+ */
+export async function guardTrain(db: Db, repo: string, land: readonly LandMember[], automatic: boolean): Promise<GuardedLand | Refused> {
+  const [coreOn, off, gate] = await db.together(() => Promise.all([loadCoreOn(db), trainBreak(db, repo), loadRepoGuards(db, [repo]).then((g) => g.get(repo))]));
+  if (gate?.disabled) return { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" };
+  if (!coreOn) return { refused: `${repo}: the item core is off` };
+  if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
+  if (automatic && !gate?.pipelineOn) return { refused: `${repo}: the pipeline is off`, code: SWITCH_OFF };
+  if (automatic && !gate?.merge) return { refused: `${repo}: ${switchOffText(repo, "merge")}`, code: SWITCH_OFF };
+  return { scope: "repo", need: "merge", repo, as: "app", land: land.map(({ number, head }) => ({ number, head })), moved: new Map() } as unknown as GuardedLand;
+}
+
+/**
  * Why what guardLand let through may not land any more by what the tables say now, or null: read right before the landing's GitHub
  * writes begin, since the live reads between the grant and them take time in which a switch or a PR's place in the queue may change.
  */
