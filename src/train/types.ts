@@ -127,7 +127,7 @@ export type Snapshot = {
   leftovers: string[];
 };
 
-/** `why` names the fact an action rests on. An action with `wait` is one try of it: the wait is written with the intent. */
+/** `why` names the fact an action rests on. An action with `wait` is one try of it, written with the intent; `tell` sets its toldAt instead. */
 export type Action = { why: string } & (
   // Rows, written in one transaction.
   | { do: "out"; entry: number; exit: Exit }

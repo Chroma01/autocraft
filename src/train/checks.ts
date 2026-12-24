@@ -6,7 +6,9 @@ const STAGES = { setup: 0, build: 1, tests: 2, success: 3 } as const;
 
 /** A check whose last finished attempt failed with something the baseline does not have. */
 export type Failed = {
-  check: string; attempt: number; signature: string; stage: "setup" | "build" | "tests"; skipped: boolean;
+  check: string; attempt: number; signature: string; stage: "setup" | "build" | "tests";
+  /** Whether it names failing tests, and whether the job was skipped rather than run. */
+  named: boolean; skipped: boolean;
   /** When this failure was first and last seen, and whether the last two finished attempts share it. */
   firstSeen: number; lastSeen: number; repeated: boolean;
 };
@@ -47,7 +49,8 @@ export function sameFailure(a: string, b: string): boolean {
   return checkA === checkB && failuresA.some((failure) => failuresB.includes(failure));
 }
 
-const expectedCheck = (checks: Check[], want: Train["expected"][number]) => checks.find((check) => check.name === want.name && check.app === want.app);
+const expectedCheck = (checks: Check[], want: Train["expected"][number]) =>
+  checks.find((check) => check.name === want.name && check.app === want.app);
 
 /** Failures, as check and test, of finished runs of these trees in jobs that ran their tests. */
 export function baselineOf(tips: Tip[], trees: string[], train: Train): Set<string> {
@@ -80,19 +83,19 @@ export function readChecks(checks: Check[], pull: Pull | null, train: Train, bas
       if (!lastEnded && !hangs) reading.ended = false;
     }
     if (!lastEnded || lastEnded.state === "success") continue;
-    const now_ = result(lastEnded);
-    if (!now_) {
+    const end = result(lastEnded);
+    if (!end) {
       reading.passes = false;
       reading.unread.push(want.name);
       continue;
     }
-    const fresh = now_.tests.filter((test) => !baseline.has(`${want.name}\n${test}`));
-    if (now_.stage === "tests" && now_.tests.length && !fresh.length) {
+    const fresh = end.tests.filter((test) => !baseline.has(`${want.name}\n${test}`));
+    if (end.stage === "tests" && end.tests.length && !fresh.length) {
       reading.over.push(want.name);
       continue;
     }
     reading.passes = false;
-    const signature = signatureOf(want.name, lastEnded.state === "failed" ? now_.stage : lastEnded.state, fresh);
+    const signature = signatureOf(want.name, lastEnded.state === "failed" ? end.stage : lastEnded.state, fresh);
     const same = attempts.filter(finished).filter((attempt) => {
       const then = result(attempt);
       const stage = attempt.state === "failed" ? then?.stage : attempt.state;
@@ -100,7 +103,8 @@ export function readChecks(checks: Check[], pull: Pull | null, train: Train, bas
     });
     const before = attempts.filter(finished).at(-2);
     reading.failed.push({
-      check: want.name, attempt: lastEnded.n, signature, stage: now_.stage === "success" ? "setup" : now_.stage, skipped: lastEnded.state === "skipped",
+      check: want.name, attempt: lastEnded.n, signature, stage: end.stage === "success" ? "setup" : end.stage,
+      named: fresh.length > 0, skipped: lastEnded.state === "skipped",
       firstSeen: same[0]?.endedAt ?? now, lastSeen: lastEnded.endedAt ?? now, repeated: before !== undefined && same.includes(before),
     });
   }
@@ -124,8 +128,10 @@ export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train
   if (!last || !base) return null;
   const [there, here] = [STAGES[base.stage], STAGES[failed.stage]];
   if (there === STAGES.setup && here > there) return null;
-  // Tests the base fails are in the baseline, so what is left of a car's failed tests passed there.
-  if (there <= here && base.stage !== "tests") return "outside";
+  // Tests the base fails are in the baseline, so what is left of a car's failed tests passed there. Without names on both
+  // sides nobody can compare: then a person has to look at the base's failure.
+  const compared = base.stage === "tests" && (failed.stage !== "tests" || (failed.named && base.tests.length > 0));
+  if (there <= here && !compared) return "outside";
   // A broken machine or mirror comes and goes: only a setup that fails again after the base was fine is the car's own.
   return failed.stage === "setup" && failed.lastSeen <= (last.endedAt ?? 0) ? null : "inside";
 }

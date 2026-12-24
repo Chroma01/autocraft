@@ -363,7 +363,7 @@ function actOnRedCar(v: View): boolean {
   const base = under(at, car);
   for (const { failed, cause } of proven) {
     if (cause !== "outside") continue;
-    const body = `The merge train's commit ${car.tip.sha} fails, and so does the code under it without any PR:\n${failed.signature}\nNo PR goes out for it.`;
+    const body = `The merge train's commit ${car.tip.sha} fails, and so does the code under it without any PR:\n${failed.signature}`;
     tell(v, `outside:${base.tree}:${failed.signature}`, null, body, "the base fails the same way");
   }
   const open = proven.filter(({ cause }) => cause === null).map(({ failed }) => failed.firstSeen);
@@ -496,7 +496,8 @@ const resolutionsFor = (v: View, entries: number[]) => conflictsOf(v, entries, n
 function startRuns(v: View): void {
   const dead = deadCar(v)?.at ?? Infinity;
   const ending = v.acts.flatMap((act) => (act.do === "cars" ? act.retire.map(({ car }) => car) : act.do === "landed" ? act.cars : []));
-  const unstarted = ({ car, tip }: Placed) => tip?.pull.is === "known" && [undefined, "closed"].includes(tip.pull.value?.state) && !ending.includes(car.id);
+  const unstarted = ({ car, tip }: Placed) =>
+    tip?.pull.is === "known" && tip.pull.value?.state !== "open" && tip.pull.value?.state !== "merged" && !ending.includes(car.id);
   const open = ({ car }: Placed) => {
     const wait = `open:${car.tip.sha}`;
     if (mayTry(v, wait)) v.acts.push({ do: "open", car: car.id, sha: car.tip.sha, wait, why: "it has no open pull request" });
