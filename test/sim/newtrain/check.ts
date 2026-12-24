@@ -64,7 +64,8 @@ export class Checker {
       }
       if (action.do === "landed") {
         const cars = action.cars.map((id) => sim.cars.get(id)!);
-        for (const car of cars) if (!world.main.some((m) => world.contains(m.commit, car.tip.sha))) this.fail("7 landed", `car ${car.id} was never merged`);
+        // The lower half of a split lands with the upper one, whose commit holds the same entries and not always the same commits.
+        for (const car of cars) for (const id of car.members) if (!world.main.some((m) => world.contains(m.commit, sim.entries.get(id)!.sha))) this.fail("7 landed", `entry ${id} of car ${car.id} was never merged`);
         const landed = cars.flatMap((c) => c.members).map((id) => sim.entries.get(id)!).filter((e) => e.state === "riding");
         this.landings.push({ at: now, prs: landed.length });
         this.waited.push(...landed.map((e) => now - e.approval.at));
@@ -88,7 +89,7 @@ export class Checker {
       if (!real) this.fail("false exit", `entry ${id} is out for a conflict that has a resolution or does not exist: ${exit.evidence}`);
     } else if (exit.reason === "culprit") {
       const { signature, source } = exit.failure!;
-      const real = world.defects.some((d) => this.guilty(entry, d) && signature.includes(d.check) && signature.includes(d.test ?? "(build)"));
+      const real = world.defects.some((d) => this.guilty(entry, d) && signature.includes(d.check) && signature.includes(d.test));
       if (real) return;
       if (source === "model") this.wronged.push(entry);
       else this.fail("false culprit", `entry ${id} is out by ${source} for ${signature.replaceAll("\n", " ")}, which it does not cause`);

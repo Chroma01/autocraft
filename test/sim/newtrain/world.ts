@@ -24,8 +24,8 @@ export type GitCommit = {
   /** How a car's commit was made: `order` are the second parents of its merge commits. */
   made: { on: string; sync: string | null; order: string[]; pin: string | null } | null;
 };
-/** Something that fails when all of `needs` and nothing of `fix` is present. A build failure hides the tests behind it. */
-export type Defect = { needs: bigint; fix: bigint; check: string; test: string | null };
+/** Something that fails when all of `needs` and nothing of `fix` is present: a test, or an error of the build, which hides the tests behind it. */
+export type Defect = { needs: bigint; fix: bigint; check: string; test: string; build: boolean };
 /** Two commits that do not merge without a resolution. */
 export type Clash = { a: bigint; b: bigint; key: string; resolvable: boolean; personOnly: boolean; resolution: bigint };
 
@@ -271,13 +271,15 @@ export class World {
     const took = job.min * MIN * (0.85 + 0.3 * roll(`${key} took`));
     const real: RealAttempt = { n, at, start, end: start + took, result: "success", failure: null, logLost: this.logLost(key) };
     const broken = this.broken(this.get(run.sha).has).filter((d) => d.check === name);
-    const tests = broken.flatMap((d) => (d.test ? [d.test] : []));
+    const tests = broken.map((d) => d.test);
     if (infra?.kind === "flaky") tests.push(infra.test);
     if (infra?.kind === "setup") Object.assign(real, { end: start + 15 * MIN, result: "failed", failure: { stage: "setup", tests: [] } });
     else if (infra?.kind === "hang") Object.assign(real, { end: start + 6 * HOUR, result: "timed out" });
     else if (infra?.kind === "cancelled") Object.assign(real, { end: start + took / 2, result: "cancelled" });
-    else if (broken.some((d) => d.test === null)) Object.assign(real, { end: start + took * 0.8, result: "failed", failure: { stage: "build", tests: [] } });
-    else if (tests.length) Object.assign(real, { result: "failed", failure: { stage: "tests", tests: [...new Set(tests)].toSorted() } });
+    else if (tests.length) {
+      const stage = broken.some((d) => d.build) ? "build" : "tests";
+      Object.assign(real, { end: start + took * (stage === "build" ? 0.8 : 1), result: "failed", failure: { stage, tests: [...new Set(tests)].toSorted() } });
+    }
     this.free[machine] = real.end;
     if (infra?.kind === "absent") return;
     attempts.push(real);
