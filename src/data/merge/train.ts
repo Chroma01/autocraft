@@ -120,9 +120,10 @@ const NEW_CAR = {
 
 /**
  * openBurst's statements. None needs another's result: under the repo's merge domain the cars the insert added are the repo's newest
- * ones, in the order given, so the later statements find them by that. The last statement returns the cars.
+ * ones, in the order given, so the later statements find them by that. The last statement returns the cars, and the one before it,
+ * when there are `moves`, the numbers of the PRs whose rides moved.
  */
-function burstRows(db: Db, repo: string, cars: readonly NewCar[], at: string, runId: string) {
+function burstRows(db: Db, repo: string, cars: readonly NewCar[], at: string, runId: string, moves: readonly RideMove[] = []) {
   const q = queryDb(db), k = q.k as any;
   const prefix = `integration-${repo}-${at.slice(0, 10).replace(/-/g, "")}-`;
   let fresh = 0;
@@ -162,8 +163,27 @@ function burstRows(db: Db, repo: string, cars: readonly NewCar[], at: string, ru
         eb.val(at).as("at"), eb.val("batch").as("login"), eb.val("batch-start").as("action"), kx.concat(eb.val(`${repo}:`), "a.branch").as("target"),
         (text("s.head", eb.val(',"burst":'), "a.burst_id", eb.val(',"below":'), eb.fn.coalesce(eb.cast("a.below_id", "text"), eb.val("null")), eb.val("}")) as any).as("details"),
       ]).orderBy("a.pos")),
+    ...(moves.length ? [rideMoves(db, repo, moves, added)] : []),
     carViews(db).where("b.id", "in", newest).orderBy("b.id"),
   ];
+}
+
+/** An approved version that may ride in car `from` after a push (ItemRow.mergeRiding), and the place among the new cars of the one that holds it now. */
+export type RideMove = { from: number; to: number; number: number; head: string };
+
+/**
+ * Moves the rides of `moves` to their new cars (`added`: ids by position), each only while the item's row still has it, in the old car
+ * at that head, and the PR is queued at no head. Only the ride's car changes: its JSON begins with `car` and `head` (MergeRiding), and
+ * the rest stays as the item's last step wrote it. The row's version goes up, so a step that read it before does not write it back.
+ */
+function rideMoves(db: Db, repo: string, moves: readonly RideMove[], added: any) {
+  const car = (id: number): string => JSON.stringify({ car: id }).slice(0, -1);
+  const v = kx.valuesTable(db, moves.map((m) => ({ pos: m.to, n: m.number, car: car(m.from), ride: `${JSON.stringify({ car: m.from, head: m.head }).slice(0, -1)},` })), { pos: "bigint", n: "bigint", car: "text", ride: "text" }, "v");
+  return (queryDb(db).k as any).updateTable("main.item_state").from([added.as("a"), v]).set((eb: any) => ({
+    merge_riding: kx.concat(kx.concat(eb.val('{"car":'), eb.cast("a.id", "text")), eb.fn("substr", ["merge_riding", eb(eb.fn("length", ["v.car"]), "+", eb.lit(1))])),
+    version: eb("version", "+", 1),
+  })).whereRef("v.pos", "=", "a.pos").where("repo", "=", repo).whereRef("number", "=", "v.n").where("merge_head", "is", null)
+    .where((eb: any) => eb(eb.fn("substr", ["merge_riding", eb.lit(1), eb.fn("length", ["v.ride"])]), "=", eb.ref("v.ride"))).returning("number");
 }
 
 /**
@@ -259,13 +279,16 @@ export function carStartsEnded(db: Db, repo: string, o: {
 /**
  * Ends cars (`ended`, as updateCars) and opens the layered batch that replaces them (`cars`, as openBurst) in one write, under the
  * repo's merge domain: a stop before the commit leaves the old cars as they were, never ended with no cars in their place. `accepted`:
- * the default branch head they are built on, accepted in the same write. One round trip.
+ * the default branch head they are built on, accepted in the same write. `rides`: the approved versions that ride in the ended cars
+ * move to the new ones in it too, and `moved` is told the PRs whose rides did. One round trip.
  */
-export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdate[], cars: readonly NewCar[], at: string, runId: string, accepted?: MainAccepted): Promise<Car[]> {
+export async function replaceCars(db: Db, repo: string, ended: readonly CarUpdate[], cars: readonly NewCar[], at: string, runId: string, accepted?: MainAccepted, rides?: { moves: readonly RideMove[]; moved: (numbers: ReadonlySet<number>) => void }): Promise<Car[]> {
   if (cars.some((c) => c.repo !== repo)) throw new Error(`replaceCars: cars of more than one repo (${[...new Set([repo, ...cars.map((c) => c.repo)])].join(", ")})`);
-  const rows = [...carUpdates(db, repo, ended), ...(accepted ? [mainAccepted(db, repo, accepted)] : []), ...(cars.length ? burstRows(db, repo, cars, at, runId) : [])];
+  const rows = [...carUpdates(db, repo, ended), ...(accepted ? [mainAccepted(db, repo, accepted)] : []), ...(cars.length ? burstRows(db, repo, cars, at, runId, rides?.moves) : [])];
   if (!rows.length) return [];
-  const out = await queryDb(db).batch(rows, { locks: [mergeDomain(repo)] });
+  const moves = cars.length ? rides?.moves ?? [] : [];
+  const out = await queryDb(db).batch(rows, { locks: [...moves.map((m) => itemDomain({ repo, number: m.number })), mergeDomain(repo)] });
+  if (moves.length) rides!.moved(new Set(out[out.length - 2]!.rows.map((r) => Number(r.number))));
   return cars.length ? out[out.length - 1]!.rows.map(toCar) : [];
 }
 

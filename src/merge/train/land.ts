@@ -8,7 +8,7 @@
 // is rebuilt on it, and a tip the branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
 // train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR does
 // not land when a writer's changes-requested review holds it or its approver has no write access to the repo, both read live right
-// before the push. A member pushed to while its car runs lands at its car head, the version that was approved and tested; its PR stays
+// before the push. A member pushed to while in its car lands at its car head, the version that was approved and tested; its PR stays
 // open with the newer commits (riding.ts). A member merged by hand at its car head (by-hand.ts, repos of the second kind) is on the default branch already: the
 // car lands without a write, event or record for it.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";

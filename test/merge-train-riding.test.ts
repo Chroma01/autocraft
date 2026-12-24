@@ -1,4 +1,4 @@
-// A PR pushed to by its author while its merge car runs, over the real item core, train, guard and writes and a fake GitHub: the car
+// A PR pushed to by its author while it is in a merge car, before or after the car's CI started or while the car is rebuilt, over the real item core, train, guard and writes and a fake GitHub: the car
 // lands the version that was approved and tested, and the PR stays open with the newer commits, which go through their own review.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
@@ -14,7 +14,7 @@ import type { MergeEvent } from "../src/merge/train/events.ts";
 import { statusText } from "../src/prstatus/status.ts";
 import { versionOf, type LivePr } from "../src/task/review/discussion.ts";
 import { asJob } from "./budgets/budget.ts";
-import { carWorld, headOf, leaveQueue, onePass, PASS_AT, TIP } from "./helpers/train-world.ts";
+import { awaitLockfile, carWorld, headOf, leaveQueue, lockfileDone, onePass, PASS_AT, TIP } from "./helpers/train-world.ts";
 import type { World } from "./world-db.ts";
 
 afterEach(() => { installFactsDeps({}); forgetFactsCaches(); forgetTold(); });
@@ -26,7 +26,7 @@ const row = async (w: World) => (await loadItemRow(w.db, PR))!;
 
 /** The mirror shows PR 1 at `head`, green there. */
 async function mirrorAt(w: World, head: string): Promise<void> {
-  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run(head);
+  await w.db.prepare("UPDATE items SET head_oid = ?, maintainer_can_modify = 1 WHERE repo = 'app' AND number = 1").run(head);
   await w.db.prepare("UPDATE pr_checks SET head_oid = ? WHERE repo = 'app' AND number = 1").run(head);
 }
 
@@ -37,7 +37,7 @@ async function push(w: World): Promise<void> {
 }
 
 /** One merge pass with GitHub showing PR 1 at `head`; its events go to the item core. */
-async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; silent?: boolean; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
+async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; silent?: boolean; lost?: ReadonlySet<string>; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
   const events: MergeEvent[] = [];
   const { calls } = await asJob(w.db, () => onePass(w.db, {
     green, heads: new Map([[1, head]]), ...o, ...(process.env.LOG ? { log: console.log } : {}),
@@ -95,7 +95,7 @@ test("a hold after the push takes the riding version out of its car", async () =
   await w.db.close();
 });
 
-test("the reviewed new head waits for the car that holds the old one, and joins the queue once that car ended", async () => {
+test("the reviewed new head waits for the car that holds the old one, also once it is rebuilt, and goes on by itself once that car landed", async () => {
   const w = await carWorld(2);
   await push(w);
   // The delta review accepted the new commits, and the reviews the merge needs cover the new head.
@@ -109,12 +109,109 @@ test("the reviewed new head waits for the car that holds the old one, and joins 
   await pass(w, false);
   assert.deepEqual((await members(w)).flat(), ["1@1a", "2@2a"], "no second car takes the new head");
 
-  // The car is rebuilt for another PR: the old version leaves with it, and the new head is queued.
   await leaveQueue(w.db, 2);
-  const { events } = await pass(w, false);
+  await pass(w, false);
+  assert.deepEqual(await members(w), [["1@1a"]], "the rebuilt car holds the approved version alone");
+  assert.equal((await row(w)).mergeQueued, null, "and the new head still waits");
+  await pass(w, true);
+  // The landing read the checks of the new head again, and GitHub shows none yet.
+  const landed = await row(w);
+  assert.deepEqual([landed.mergeLanded?.head, landed.mergeRiding ?? null, landed.wait?.ref], [headOf(1), null, `head:${NEW}`], "then the new head waits for its own CI alone");
+  await w.db.close();
+});
+
+const REPINNED = "9".repeat(40);
+
+test("a push while a car waits for its lockfile keeps the car, which then tests and lands the approved version", async () => {
+  const w = await carWorld(2);
+  await awaitLockfile(w.db);
+  await push(w);
+  assert.equal((await row(w)).mergeRiding?.head, headOf(1));
+  const waits = await pass(w, false);
+  assert.deepEqual([waits.writes, waits.events.filter((e) => e.kind === "left-car" || e.kind === "joined-car"), await members(w)], [[], [], [["1@1a", "2@2a"]]], "the car waits on as it is");
+  await lockfileDone(w.db, REPINNED);
+  const started = await pass(w, false);
+  assert.ok(started.writes.some((x) => x.startsWith(`push ${REPINNED}:`)), "its CI starts on the repinned tip");
+  assert.deepEqual((await loadTrain(w.db, "app")).cars.map((c) => [c.id, c.state]), [[1, "open"]], "no other car was built");
+  const landed = await pass(w, true);
+  assert.ok(landed.writes.includes(`push ${REPINNED}:refs/heads/main`));
+  assert.deepEqual([(await row(w)).mergeLanded?.head, (await row(w)).mergeRiding ?? null], [headOf(1), null]);
+  await w.db.close();
+});
+
+test("a push the item core has not heard of yet does not keep a car from starting", async () => {
+  const w = await carWorld(2);
+  await awaitLockfile(w.db);
+  await lockfileDone(w.db, REPINNED);
+  assert.ok((await pass(w, false)).writes.some((x) => x.startsWith(`push ${REPINNED}:`)));
+  await push(w);
+  assert.ok((await pass(w, true)).writes.includes(`push ${REPINNED}:refs/heads/main`));
+  await w.db.close();
+});
+
+test("an approval withdrawn while the car waits for its lockfile takes the riding version out, also by a writer that leaves its mark", async () => {
+  const release = (w: World) => command(w, 4, { word: "release" });
+  const old = (set: string) => (w: World) => w.db.prepare(`UPDATE item_state SET ${set} WHERE repo = 'app' AND number = 1`).run();
+  // The last: a process that does not know the ride queued the newer head beside it.
+  for (const ends of [release, old(UNGRANTED["a withdrawn approval"]!), old(`merge_head = '${NEW}', merge_mode = 'direct', merge_queued_at = '${at(3)}'`)]) {
+    const w = await carWorld(2);
+    await awaitLockfile(w.db);
+    await push(w);
+    await ends(w);
+    await lockfileDone(w.db, REPINNED);
+    const { events, writes } = await pass(w, false);
+    assert.ok(!writes.some((x) => x.includes(REPINNED)), "the car that holds it does not start");
+    assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1]);
+    assert.deepEqual(await members(w), [["2@2a"]]);
+    await w.db.close();
+  }
+});
+
+test("a car rebuilt because another PR left it takes the approved version along and lands it", async () => {
+  for (const waits of [false, true]) {
+    const w = await carWorld(3);
+    if (waits) await awaitLockfile(w.db);
+    await push(w);
+    await leaveQueue(w.db, 2);
+    const rebuilt = await pass(w, false);
+    assert.deepEqual(rebuilt.events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [2]);
+    const [car] = (await loadTrain(w.db, "app")).cars;
+    assert.deepEqual([await members(w), car!.state, (await row(w)).mergeRiding?.car], [[["1@1a", "3@3a"]], "open", car!.id], "it rides in the rebuilt car alone, whose CI starts");
+    const landed = await pass(w, true);
+    assert.ok(landed.writes.includes(`push ${car!.tip}:refs/heads/main`));
+    assert.deepEqual([(await row(w)).mergeLanded?.head, (await row(w)).mergeRiding ?? null], [headOf(1), null]);
+    await w.db.close();
+  }
+});
+
+test("what comes while a car is rebuilt counts: a push keeps the approved version in the new car, a hold keeps the new car from starting", async () => {
+  for (const what of ["push", "hold"]) {
+    const w = await carWorld(3);
+    if (what === "hold") await push(w);
+    await leaveQueue(w.db, 2);
+    let sent = false;
+    const during = async (): Promise<void> => {
+      if (sent) return;
+      sent = true;
+      await (what === "push" ? push(w) : command(w, 4, { word: "hold" }));
+    };
+    const { writes } = await pass(w, false, NEW, { during });
+    const [car] = (await loadTrain(w.db, "app")).cars;
+    assert.deepEqual([sent, car!.id === 1, (await row(w)).mergeRiding?.car], [true, false, what === "push" ? car!.id : undefined]);
+    assert.equal(writes.some((x) => x.startsWith("push ")), what === "push");
+    await pass(w, false);
+    assert.deepEqual(await members(w), what === "push" ? [["1@1a", "3@3a"]] : [["3@3a"]]);
+    await w.db.close();
+  }
+});
+
+test("an approved version whose commit is gone from GitHub leaves the car at its rebuild, and the others go on", async () => {
+  const w = await carWorld(3);
+  await push(w);
+  await leaveQueue(w.db, 2);
+  const { events } = await pass(w, false, NEW, { lost: new Set([headOf(1)]) });
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number).sort(), [1, 2]);
-  assert.ok(!(await members(w)).flat().includes("1@1a"), "no rebuilt car tests the old version");
-  assert.deepEqual([(await row(w)).mergeRiding ?? null, (await row(w)).mergeQueued?.head], [null, NEW]);
+  assert.deepEqual([await members(w), (await row(w)).mergeRiding ?? null], [[["3@3a"]], null]);
   await w.db.close();
 });
 

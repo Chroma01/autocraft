@@ -47,7 +47,7 @@ import { approveBatchRuns, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
 import { prTriggersAt, type PrTrigger } from "./pr-workflows.ts";
 import { ENDED_RUNS, takeStoredCi, type FirstReads } from "./reads.ts";
-import { carMembers, carVerdicts } from "./riding.ts";
+import { carMembers, carVerdicts, mayRide } from "./riding.ts";
 import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
@@ -863,7 +863,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   const reads = o.reads;
   /**
    * CarCi.startAll. In order: git and GitHub are read for every car; one wave reads what lets the cars start, straight from the tables
-   * (each member in the merge queue at its car head, the repo's Merge train and AutoCraft Enabled switches, the item core's); one write
+   * (each member in the merge queue at its car head or riding in the car at it, the repo's Merge train and AutoCraft Enabled switches, the item core's); one write
    * stores the start of every GitHub write to come and checks the lane; the writes are made, the cancels first, then each car's bottom
    * first; one write stores what came of them. A car whose start fails does not hold the others back.
    */
@@ -893,7 +893,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         refuse(car, textOf(e));
       }
     }
-    // Time passes between building and pushing: the members must still be open at their car heads.
+    // Time passes between building and pushing: the members must still be open at their car heads, or pushed past the approved
+    // version the car holds and may land (riding.ts), which the items' rows then decide.
     // A read GitHub fails is a start that did not go through: it counts a try (startPending), so a car whose members cannot be read
     // ends after its last try instead of failing the pass again each time. A rate limit counts none: the callers wait it out.
     // Only their state, draft flag and head are read: the members' checks are a heavy query on a repo with many checks per head.
@@ -901,7 +902,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       try {
         const heads = new Map((await readHeads(deps.querier, repo, [...new Set(ready.flatMap((c) => c.members.map((m) => m.number)))])).map((h) => [h.number, h]));
         ready = ready.filter((car) => {
-          const open = car.members.every((m) => { const h = heads.get(m.number); return h?.state === "OPEN" && !h.is_draft && h.head_oid === m.head; });
+          const open = car.members.every((m) => { const h = heads.get(m.number); return h?.state === "OPEN" && !h.is_draft && (h.head_oid === m.head || mayRide(car, m)); });
           if (!open) refuse(car, MEMBER_LEFT);
           return open;
         });
@@ -946,8 +947,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     let g: GuardedRepo | null = null;
     const may: Car[] = [];
     for (const car of ready) {
-      const members = car.members.map((m) => ({ ok: rows.get(`${repo}#${m.number}`)?.mergeQueued?.head === m.head }));
-      if (!members.length || !members.every((m) => m.ok)) {
+      const members = carVerdicts(rows, car);
+      if (!members?.length) {
         refuse(car, NOT_GRANTED, car.members.some((m) => rows.get(`${repo}#${m.number}`)?.mergePaused?.head === m.head) ? "pause" : undefined);
         continue;
       }

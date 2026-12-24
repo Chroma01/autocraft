@@ -37,7 +37,7 @@ import { addCarFix, carFixesAt, carFixesByIds, retireCarFixes } from "../../data
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { endedCarPrs, resolvingNow, TRIAGE_VERDICT_MS, triagesDone, triagesSince } from "./reads.ts";
 import { CAR_FIX_WAIT_MIN_MS } from "../../stages/registry.ts";
-import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, replaceCars, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
+import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
@@ -52,7 +52,7 @@ import { queueAuthors } from "./authors.ts";
 import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { PUSHED_SINCE, rebuildServes, ridesIn } from "./riding.ts";
+import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
@@ -568,17 +568,21 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git, ctx.reads?.resolutions);
   const repin = input.rebuild?.build ? undefined : repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
   const fix = carFixLookup(ctx.db, ctx.repo, ctx.git, ctx.reads?.fixes);
-  const authors = await queueAuthors(ctx.db, ctx.queue, ctx.reads?.access);
+  const ended = input.ends.map((e) => e.car);
+  const rides = new Set(ended.flatMap((c) => c.members.filter((m) => carries(ctx, c, m)).map((m) => m.number)));
+  const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
   const asks = resolutionAsks(ctx.repo, ctx.git, () => resolvingNow(ctx), ctx.queue);
   const news: NewCar[] = [];
   const held = new Set<number>();
   let cur = input.base;
   for (const [i, layer] of layers.entries()) {
     if (!layer.length) continue;
-    const built = await build(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, authors, resolution, fix, log: ctx.log, ...(repin ? { repin } : {}) });
+    const base = cur;
+    const { built, left } = await buildCarrying(layer, rides, { resolution, fix },
+      (prs, look) => build(ctx.git, { repo: ctx.repo, base, prs, who: { name: actor.name, email: actor.email }, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
     const { asks: ask, waits } = await asks.of(built);
     for (const e of ask) await ctx.emit(e);
-    for (const l of [...built.later, ...waits]) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
+    for (const l of [...built.later, ...waits, ...left]) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: whyLeft(rides, l.number, l.why) });
     if (!built.merged.length) continue;
     if (built.held) held.add(news.length);
     news.push({
@@ -588,14 +592,13 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     cur = built.tip;
     if (built.held) {
       // The layers above would be built on a tip the repin replaces: their PRs wait for the next car.
-      for (const p of layers.slice(i + 1).flat()) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: p.number }, car: input.splitOf, reason: REPIN_BELOW });
+      for (const p of layers.slice(i + 1).flat()) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: p.number }, car: input.splitOf, reason: whyLeft(rides, p.number, REPIN_BELOW) });
       break;
     }
   }
-  const ended = input.ends.map((e) => e.car);
   const active = await loadTrain(ctx.db, ctx.repo);
   const taken = reusePrs(prSlots(await endedCarPrs(ctx, active), ended, active.cars).filter((s) => s.car === null || !input.rebuild?.newPr?.has(s.car)), news);
-  const cars = await replaceCars(ctx.db, ctx.repo, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
+  const cars = await replaceWithRides(ctx, ended, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
   const of = input.belowCount + cars.length;
   for (const [i, car] of cars.entries()) {
     for (const m of car.members) {
@@ -655,13 +658,18 @@ const fixRebuildNote = (task: Task, missing: string | null): string => (missing
  * The moved car (moveRed) that waited to start its CI for its triage, started in a rebuild with the triage's fix once the triage made
  * one and its PR is back in the merge queue at its head (outside.ts startPending): the car's CI would otherwise run without the fix.
  * The train after, or null when there is nothing to rebuild (no fix, the PR not back yet, or the fix could not be recorded onto the
- * car: it starts as it is).
+ * car, or gives way to versions that ride there (fixGivesWay): it starts as it is).
  */
 export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: number, car: Car, rebuild: RebuildOptions): Promise<Train | null> {
   const last = car.members[car.members.length - 1];
   if (ctx.dryRun || !car.moved || car.fixTask === null || !last || !queuedAt(ctx, last)) return null;
   const task = await loadTask(ctx.db, car.fixTask);
   if (!task || task.state !== "done" || task.outcome !== "pushed") return null;
+  const riders = ridersOf(ctx, car);
+  if (riders.length) {
+    ctx.log(`  ${car.branch}: ${gaveWay(task, riders)}; the car starts without it`);
+    return null;
+  }
   const missing = await fixOntoMoved(ctx, car, task);
   if (missing) {
     ctx.log(`  ${car.branch}: AutoCraft's CI fix from task #${task.id} could not be recorded onto the moved car (${missing}); the car starts without it`);
@@ -674,14 +682,29 @@ export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: numb
   return after;
 }
 
+/** The PRs of car `car` whose approved versions ride there after a push (riding.ts), last PR included. */
+const ridersOf = (ctx: PassCtx, car: Car): number[] => car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number);
+
+/**
+ * Whether the fix of car `car`'s triage is not taken for the versions that ride there: a car with a fix holds none (riding.ts mayRide),
+ * and the fix was made with their commits, so the car goes on with them and without it. Told once the fixed PR is back in the merge
+ * queue, so whatever becomes of the car finds it there; from then on, whether it is queued or not.
+ */
+const fixGivesWay = (ctx: PassCtx, car: Car, last: CarMember): boolean =>
+  ridersOf(ctx, car).length > 0 && (queuedAt(ctx, last) || !car.summary?.startsWith(CAR_FIX_NOTE));
+
+/** Why the fix of `task` gives way to the versions that ride in the car. */
+const gaveWay = (task: Task, riders: readonly number[]): string =>
+  `AutoCraft's CI fix from task #${task.id} was made with ${list(riders)}, and a car takes no fix while it holds the approved version of a PR that newer commits were pushed to`;
+
 /**
  * Case 5 for a car whose triage was asked: it waits while the session runs, with the cars above it paused (or it moves to the top of
  * the train, when it may: moveRed), and once a fix is made and the fixed PR is back in the merge queue at its head, the car and every
  * car above it are rebuilt, the fix merged in its PR's place (on a moved car, recorded onto it first: fixOntoMoved). The wait ends at
  * carFixWaitMs after the ask: a session still running is cancelled (`car-fix-ended`). Null when no fix is coming (no task started, it
  * ended without one, or the wait ran out) or the fixed PR rides in the car after a push (riding.ts), so it is not queued at that head
- * again: the car is handled as any red car, with the session's verdict when it gave one (triageVerdict). The rebuild drops the other
- * members that ride, whose commits the fix was made with: the car is then rebuilt without it.
+ * again, or the fix gives way to other versions that ride there (fixGivesWay): the car is handled as any red car, with the session's
+ * verdict when it gave one (triageVerdict).
  */
 async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<Train | null> {
   const task = await carFixTask(ctx, car);
@@ -727,12 +750,11 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
   }
   if (ctx.dryRun) return null;
   if (ridesIn(ctx, car, last)) return await ended(`newer commits were pushed to #${last.number}, which AutoCraft's CI fix from task #${task.id} is for`);
+  if (fixGivesWay(ctx, car, last)) return await ended(gaveWay(task, ridersOf(ctx, car)));
   // The rebuild keeps only PRs queued at their car head: the fixed PR comes back to the queue once the core read the task's end.
   if (!ctx.queue.some((w) => w.item.number === last.number && w.head === last.head)) return await wait(`#${last.number} to be back in the merge queue with the fix from task #${task.id}`);
-  const rides = car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number);
-  const lost = !rides.length && car.moved ? await fixOntoMoved(ctx, car, task) : null;
-  const missing = rides.length ? `was made with ${list(rides)}, which ${rides.length === 1 ? "leaves" : "leave"} the car as newer commits were pushed to ${rides.length === 1 ? "it" : "them"}`
-    : lost ? `could not be recorded onto the moved car (${lost})` : null;
+  const lost = car.moved ? await fixOntoMoved(ctx, car, task) : null;
+  const missing = lost ? `could not be recorded onto the moved car (${lost})` : null;
   const reason = fixRebuildNote(task, missing);
   ctx.log(`  ${car.branch}: ${reason}`);
   const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, { ...o.rebuild, ...(missing ? {} : { keepBase: true }) });
@@ -817,7 +839,7 @@ function movable(ctx: PassCtx, train: Train, car: Car): boolean {
  * with its failure read and new against the green car right under it, for a lower car that still runs), so the other PRs do not wait
  * for the diagnosis: the car and every car above it end, and the PRs of the cars above with the PRs that wait in no car are packed on
  * its base and start at once (outside.ts rebuildFrom, as after an ejection).
- * Its own PRs, those still queued at their car heads and the one its running triage took out of the queue, are built as one car on
+ * Its own PRs, those still queued at their car heads, those whose approved version rides there and the one its running triage took out of the queue, are built as one car on
  * top of them, with this car as its parent. That car is `moved` and carries the triage, the culprit call, the reruns and the wait
  * note, so the verdict is read and carried out on it; its PRs do not leave the train, so the triage goes on. The train after
  * and the moved car (null when its PRs could not be built on top: a repin below holds them out, or none is left in the queue), or
@@ -878,13 +900,13 @@ async function pauseAbove(ctx: PassCtx, train: Train, car: Car): Promise<void> {
 
 /**
  * Whether the triage of car `car` still runs, or made a fix the car is about to be rebuilt with. No such rebuild comes when the fixed
- * PR rides in the car after a push (carFixed).
+ * PR rides in the car after a push, or the fix gives way to others that do (carFixed).
  */
 async function triageGoesOn(ctx: PassCtx, car: Car): Promise<boolean> {
   const task = await carFixTask(ctx, car);
   if (!task || isLive(task)) return !!task;
   const last = car.members[car.members.length - 1];
-  return task.state === "done" && task.outcome === "pushed" && !(last && ridesIn(ctx, car, last));
+  return task.state === "done" && task.outcome === "pushed" && !(last && (ridesIn(ctx, car, last) || fixGivesWay(ctx, car, last)));
 }
 
 /** Whether red car `c` holds the cars above it paused: its triage goes on (triageGoesOn), and the wait for it (fixUntil) has not ended. */
@@ -1018,12 +1040,13 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     ...above.map((c) => ({ car: c, state: "superseded" as const, summary: `the car below it (${car.branch}) failed and was split`, rebuildReason: "below" as const })),
   ];
   const byNumber = new Map(ctx.queue.map((w) => [w.item.number, w]));
-  const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head;
+  const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head || carries(ctx, car, m);
   // The cars end with the parts opened in their place (startLayers), so a split stopped before that write is decided again.
   const layers = parts.map((p) => p.filter(still).map((m) => ({ number: m.number, head: m.head }))).filter((l) => l.length);
   const left: MergeEvent[] = [
     ...car.members.filter((m) => !still(m)).map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: ridesIn(ctx, car, m) ? PUSHED_SINCE : "it left the queue or has a new head" })),
-    // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left.
+    // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left. A version that rides in
+    // one of them has no place in the queue, so its PR waits for its review.
     ...above.flatMap((c) => c.members.map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: `the car below it (${car.branch}) failed and was split` }))),
   ];
   if (layers.length) await start(ctx, { below, belowCount: idx, base: car.base, root: car.root, layers, splitOf: car.id, why: `a part of ${car.branch}, which failed with no PR named`, ends, left, ...(o.rebuild ? { rebuild: o.rebuild } : {}) });
