@@ -10,7 +10,7 @@ const APPROVER = { by: "lee", how: "merge command" };
 export function pullRequest(sim: Sim, n: number, base: bigint, needsPin: string | null = null): Pr {
   const head = sim.world.commit(`pr-${n}`, base, true);
   const first: PrState = { at: 0, state: "open", draft: false, base: "main", head: head.sha, hold: false, changes: null, approval: null, gone: false };
-  const pr: Pr = { n, log: [first], after: [], needsPin };
+  const pr: Pr = { n, log: [first], needsPin };
   sim.world.prs.set(n, pr);
   return pr;
 }
@@ -61,11 +61,6 @@ export function load(sim: Sim, total: number, indexes: number[], inBurst?: numbe
     const approved = r("in burst") < burst.share ? burst.from + r("when") * 10 * MIN : r("when") * 0.92 * until;
     const pr = pullRequest(sim, n, base, pin.find((p) => i >= p.from && i < p.from + 3)?.sha ?? null);
     const head = world.get(`pr-${n}`);
-    if (hits("after")) {
-      const other = n - 1 - Math.floor(r("after which") * 5);
-      if (world.prs.has(other)) pr.after.push(other);
-      else { world.issues.set(n + 500_000, approved + r("issue closes") * 5 * HOUR); pr.after.push(n + 500_000); }
-    }
     const partner = world.commits.get(`pr-${n - 1 - Math.floor(r("partner") * 20)}`);
     if (hits("culprit")) breaks(head.bit, `culprit ${n}`);
     if (hits("hidden")) { breaks(head.bit, `hidden ${n}`); if (partner) breaks(partner.bit, `hiding ${n}`, true); }
@@ -162,7 +157,7 @@ export function admission(sim: Sim, repair: (pr: Pr, entry: Entry) => void = () 
       if (same && before.approval.at === s.approval.at && ["conflict", "culprit", "superseded"].includes(before.out!.reason)) continue;
       const approval = { ...APPROVER, at: s.approval.at };
       if (world.reasons(s, { sha: s.approval.sha, approval }).length || world.contains(world.head(), s.approval.sha)) continue;
-      sim.admit({ pr: pr.n, sha: s.approval.sha, approval, needsPin: pr.needsPin, after: pr.after });
+      sim.admit({ pr: pr.n, sha: s.approval.sha, approval, needsPin: pr.needsPin });
     }
     for (const e of sim.entries.values()) {
       const why = e.out?.reason;
