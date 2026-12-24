@@ -52,7 +52,7 @@ test("passes merging at the same moment share the day's merge limit", async () =
 
 test("a car's timed landing refusal shows on its members' wait until its time, then the car is tried again", () => {
   const refused = { reason: "safe-merge: HTTP 502", canClear: true, at: NOW, retryAt: "2026-11-29T10:10:00.000Z", batch: 3 };
-  const inCar = { ...MERGE, batch: { id: 3, ref: "integration-app-3" }, refused };
+  const inCar = { ...MERGE, batch: { id: 3, ref: "integration-app-3", head: "sha9" }, refused };
   const waiting = next(facts({ merge: inCar }));
   assert.ok(waiting.type === "merge" && waiting.hold.kind === "ci" && waiting.hold.ref === "batch:3" && waiting.hold.detail.until === refused.retryAt, JSON.stringify(waiting));
   const due = next(facts({ now: "2026-11-29T10:11:00.000Z", merge: inCar }));

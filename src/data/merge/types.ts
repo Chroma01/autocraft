@@ -76,7 +76,7 @@ export type AttemptInput = {
 };
 export type WaitingRun = { id: number; name: string; event: string };
 export type RunApproval = { head: string; runs: WaitingRun[]; approved: number[]; reread: boolean; failed: Record<string, number>; crossRepo: boolean; checkedAt: string; approvedAt: string | null };
-export type BatchMembership = { batchId: number; state: string; branch: string; prNumber: number | null };
+export type BatchMembership = { batchId: number; head: string; state: string; branch: string; prNumber: number | null };
 export type BatchPageView = { batch: BatchView; parent: BatchState | null; children: { id: number; createdAt: string }[] };
 export type BatchListRow = BatchView & { areas: string[] };
 export type { HiddenRepos };
