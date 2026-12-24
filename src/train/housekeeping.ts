@@ -2,7 +2,7 @@
 import type { Answer, Job, Tip } from "./types.ts";
 import { rerunOf, type Failed } from "./checks.ts";
 import { shouldTell } from "./retry.ts";
-import { ask, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
+import { ask, baseTrees, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
 export function keepHouse(v: View, isStale: (at: number) => boolean): void {
@@ -104,7 +104,9 @@ function unknowns(v: View): Map<string, string> {
     if (read?.newerApproval) need(`newer:${entry.id}`, read.newerApproval.containsThis);
     if (entry.state === "waiting") for (const number of entry.after) need(`after:${number}`, s.afterLanded[number]);
   }
-  for (const sha of new Set([...s.cars.map((car) => car.tip.sha), ...s.leftovers])) {
+  const trees = baseTrees(v.line.map(({ car }) => car));
+  const base = s.tips.filter((tip) => trees.includes(tip.tree)).map((tip) => tip.sha);
+  for (const sha of new Set([...s.cars.map((car) => car.tip.sha), ...s.leftovers, ...base])) {
     const tip = s.tips.find((one) => one.sha === sha);
     need(`checks:${sha}`, tip?.checks);
     for (const { name, attempt } of tip ? failuresOf(tip) : []) need(logWait(sha, name, attempt.n), attempt.failure);
