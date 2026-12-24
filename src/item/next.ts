@@ -25,7 +25,7 @@ export function next(facts: Facts): Next {
   return pacedHold(facts, facts.kind === "pr" ? mergeBesideChat(facts) ?? nextPr(facts) : nextIssue(facts));
 }
 
-/** The head a PR is in the merge queue at, or was queued at when only a merge pause or unread pins hold it out (ItemRow.mergePaused). */
+/** The head a PR is in the merge queue at, or was queued at when only a merge pause, unread pins or an unread sensitive-content check hold it out (ItemRow.mergePaused). */
 export const queuedHead = (row: Pick<ItemRow, "mergeQueued" | "mergePaused">): string | null => (row.mergeQueued ?? row.mergePaused)?.head ?? null;
 
 /**
@@ -42,8 +42,8 @@ function mergeBesideChat(f: PrFacts): Next | null {
 
 /**
  * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
- * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
- * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
+ * or for its head's pins or sensitive-content check not read yet. The daily limit and the reads lift by themselves; a switch and the
+ * merge breaker wait for a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
  */
 export function mergePauseOf(n: Next): boolean {
   if (n.type !== "wait") return false;
@@ -52,7 +52,8 @@ export function mergePauseOf(n: Next): boolean {
     const d = w.detail;
     return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";
   }
-  return w.kind === "github" && w.detail.what === "deps";
+  if (w.kind === "backoff") return "diff" in w.detail;
+  return w.kind === "github" && (w.detail.what === "deps" || w.detail.what === "sensitive");
 }
 
 /**
@@ -390,21 +391,13 @@ export function nextPr(f: PrFacts): Next {
   }
   // The automatic rule merges no head that changes what a person looks at first (README, brand files, CI and build
   // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
-  // A diff neither GitHub nor git gives backs off and, at the DIFF_UNREAD_MAX-th failure at the head, asks a person.
-  const sensitive = f.sensitive;
-  if (sensitive !== undefined && typeof sensitive === "object" && !Array.isArray(sensitive)) {
-    const text = unreadText(head, sensitive.diff);
-    if (sensitive.failures >= DIFF_UNREAD_MAX) {
-      return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${sensitive.failures} times` };
-    }
-    if (f.now < sensitive.retryAt) {
-      const ref = refs.item(f.item);
-      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: sensitive.retryAt, detail: { diff: { head, error: sensitive.diff } } }, [], `${text}; read again at ${sensitive.retryAt}`);
-    }
-    return githubWait(f, { what: "mirror", reason: `${text}; it is read again` }, `${text}; it is read again`);
-  }
-  if (sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
-  if (sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
+  // While the check of the head is not read, a PR in the merge queue at that head keeps its place and its car (mergePauseOf, below),
+  // whose landing is refused until the answer is there; any other PR waits here and does not join.
+  const placed = queuedHead(f.row) === head;
+  const sensitive = sensitiveSays(f, placed && f.merge.batch?.head === head);
+  const sensitiveUnread = sensitive === undefined || Array.isArray(sensitive) ? null : sensitiveUnreadNext(f, sensitive);
+  if (sensitiveUnread && (!placed || sensitiveUnread.type === "ask")) return sensitiveUnread;
+  if (Array.isArray(sensitive) && sensitive.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
   // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
     const undone = f.review.ownPushUndone;
@@ -606,6 +599,8 @@ export function nextPr(f: PrFacts): Next {
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
+  // No head the automatic rule approved goes on to the merge while its sensitive-content check is unread.
+  if (sensitiveUnread) return sensitiveUnread;
   // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
   // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
@@ -617,6 +612,30 @@ export function nextPr(f: PrFacts): Next {
       ? `CI fails only with the default branch's failures at ${short(ci.fromDefault ?? ci.onDefault?.sha ?? head)}, which it has moved past: the next car tests it on the current head`
     : "CI is green: the next car";
   return { type: "merge", head, hold: mergeHold(f), ...(sent.length ? { effects: sent } : {}), why: late ? `${late.why}; ${why}` : why };
+}
+
+/**
+ * What the sensitive-content check says of the head (PrFacts.sensitive). With no answer that holds, an earlier one stands in for it
+ * until the head is read again: its reasons always, no reasons only for a PR in a merge car at the head (`inCar`).
+ */
+function sensitiveSays(f: PrFacts, inCar: boolean): PrFacts["sensitive"] {
+  const earlier = f.sensitiveEarlier;
+  return !Array.isArray(f.sensitive) && earlier && (earlier.length || inCar) ? earlier : f.sensitive;
+}
+
+/** A head whose sensitive-content check is not read: a diff neither GitHub nor git gives backs off and, at the DIFF_UNREAD_MAX-th failure, asks a person. */
+function sensitiveUnreadNext(f: PrFacts, sensitive: Exclude<NonNullable<PrFacts["sensitive"]>, string[]>): Next {
+  const head = f.github.head;
+  if (sensitive === "unread") return githubWait(f, { what: "sensitive", head }, "The rule-approved head's sensitive-content check is not read yet");
+  const text = unreadText(head, sensitive.diff);
+  if (sensitive.failures >= DIFF_UNREAD_MAX) {
+    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${sensitive.failures} times` };
+  }
+  if (f.now < sensitive.retryAt) {
+    const ref = refs.item(f.item);
+    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: sensitive.retryAt, detail: { diff: { head, error: sensitive.diff } } }, [], `${text}; read again at ${sensitive.retryAt}`);
+  }
+  return githubWait(f, { what: "sensitive", head, reason: `${text}; it is read again` }, `${text}; it is read again`);
 }
 
 /**

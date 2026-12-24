@@ -61,7 +61,7 @@ const ALLOWED: Record<string, string> = {
   "classify/run.ts:runner": TEST,
   "classify/run.ts:workspaceOf": TEST,
   "core/sensitive-read.ts:listings": CACHE,
-  "core/sensitive-read.ts:known": CACHE,
+  "core/sensitive-read.ts:rules": CACHE,
   "dash/api/visible.ts:memo": KEYED,
   "dash/api/visible.ts:inputsMemo": KEYED,
   "dash/api/visible.ts:insideMemo": KEYED,

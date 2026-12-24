@@ -4030,6 +4030,20 @@ CREATE TABLE IF NOT EXISTS outside_reads (
   PRIMARY KEY (repo, number)
 );
 
+-- The answer of the automatic merge rule's sensitive-content check of a pull request (src/core/sensitive-read.ts): the newest read, one
+-- row per pull request. head, base: the head and the base branch it was read at; rules: the version of the check's rules it was read by
+-- (sensitiveRules); reasons: JSON string[], empty when the rule may merge the head; at: when it was read.
+CREATE TABLE IF NOT EXISTS sensitive_answers (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  base TEXT NOT NULL,
+  rules TEXT NOT NULL,
+  reasons TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, number)
+);
+
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.
 CREATE TABLE IF NOT EXISTS item_sessions (

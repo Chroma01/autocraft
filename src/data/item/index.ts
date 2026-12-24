@@ -24,6 +24,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
 export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { loadSensitiveAnswers, saveSensitiveAnswers, type SensitiveAnswer } from "./sensitive.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -159,7 +160,7 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
 }
 
 /**
- * The repo's rows held out of the merge queue only by a merge pause or unread pins (merge_paused set, ItemRow.mergePaused), as each
+ * The repo's rows held out of the merge queue only by a merge pause, unread pins or an unread sensitive-content check (merge_paused set, ItemRow.mergePaused), as each
  * PR number with the head it was queued at: the merge pass keeps them in their cars.
  */
 export async function mergePausedRows(db: Db, repo: string): Promise<Map<number, string>> {

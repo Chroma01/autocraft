@@ -309,7 +309,8 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
- * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
+ * are not read yet; the same poll reads them. `what: "sensitive"`: the automatic merge rule's sensitive-content check of `head` could
+ * not be read from GitHub yet (PrFacts.sensitive); every step of the item reads it again, the sweep's at the latest. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
  * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it, and `takeoverAt`, when
  * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue); with `proof`, the
@@ -326,7 +327,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
  * "ci-read" existed is read the same way.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "sensitive" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -821,7 +822,7 @@ export type ItemRow = {
   mergeQueued: MergeQueued | null;
   /**
    * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge
-   * limit) or for its pins not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * limit) or for its pins or its sensitive-content check not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
    * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
    * Any other result clears it. Absent or null: none.
    */
@@ -1575,12 +1576,17 @@ export type PrFacts = FactsBase & {
   /**
    * The sensitive-content reasons of the current head (src/core/sensitive.ts: README, brand files, CI and build configuration,
    * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it
-   * takes up, and this checks every later head before the merge. Empty: none. `unread`: GitHub could not be read for this head
-   * yet (read outside the reducer's transaction, `prefetchSensitive`). `diff`: neither GitHub nor git gave the head's diff, in
+   * takes up, and this checks every later head before the merge. Empty: none. `unread`: no answer of the check holds for this head and
+   * GitHub could not be read yet (read outside the reducer's transaction, `prefetchSensitive`). `diff`: neither GitHub nor git gave the head's diff, in
    * `failures` reads; the next is not before `retryAt` (INFRA_BACKOFF_MS), and the DIFF_UNREAD_MAX-th asks `cannot`. Absent for
    * any other PR.
    */
   sensitive?: string[] | "unread" | { diff: string; failures: number; retryAt: string };
+  /**
+   * While `sensitive` has no reasons: what the check said of this same head by earlier rules, or too long ago to hold. Reasons go on
+   * holding the PR until it is read again; none counts only for a PR that rides in a merge car at the head.
+   */
+  sensitiveEarlier?: string[];
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
   landing: Landing;
   /** The person's work queued after their `update` (TaskTrigger.afterUpdate), by the update's key; absent: none waits. */

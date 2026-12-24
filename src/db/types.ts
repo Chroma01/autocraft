@@ -3290,6 +3290,16 @@ export interface SecurityScans {
   threat_model: string | null;
 }
 
+export interface SensitiveAnswers {
+  repo: string;
+  number: number;
+  head: string;
+  base: string;
+  rules: string;
+  reasons: string;
+  at: string;
+}
+
 export interface Sessions {
   id_hash: string;
   login: string;
@@ -3970,6 +3980,7 @@ export interface DB {
   security_quiet_prs: SecurityQuietPrs;
   security_scan_tests: SecurityScanTests;
   security_scans: SecurityScans;
+  sensitive_answers: SensitiveAnswers;
   sessions: Sessions;
   settings: Settings;
   stage_limits: StageLimits;
@@ -4253,6 +4264,7 @@ export interface DB {
   "main.security_quiet_prs": SecurityQuietPrs;
   "main.security_scan_tests": SecurityScanTests;
   "main.security_scans": SecurityScans;
+  "main.sensitive_answers": SensitiveAnswers;
   "main.sessions": Sessions;
   "main.settings": Settings;
   "main.stage_limits": StageLimits;
@@ -4540,6 +4552,7 @@ export const COLUMNS = {
   security_quiet_prs: ["repo", "pr", "finding"],
   security_scan_tests: ["repo", "number", "test_path", "crate", "test_patch", "test_source", "task_id", "retried", "state", "detail", "created_at", "ended_at"],
   security_scans: ["id", "repo", "commit_sha", "state", "cap_usd", "cost_usd", "estimate_usd", "areas_total", "areas_done", "started_by", "started_at", "ended_at", "error", "job_id", "threat_model"],
+  sensitive_answers: ["repo", "number", "head", "base", "rules", "reasons", "at"],
   sessions: ["id_hash", "login", "csrf", "token_enc", "created_at", "last_seen", "expires_at", "user_agent"],
   settings: ["key", "value"],
   stage_limits: ["step", "per_day", "updated_by", "updated_at", "reset_at", "limit_set"],

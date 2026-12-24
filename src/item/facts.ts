@@ -17,7 +17,7 @@ import { APPROVER_READ_WINDOW_MS, REVIEW_READ_RETRY_MS } from "../stages/registr
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
+import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, loadSensitiveAnswers, openQuestionsOf, questionsOf, saveSensitiveAnswers, workspaceSlotWaiters, type SensitiveAnswer } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
 import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate, type GateRead } from "../data/mirror/index.ts";
@@ -54,7 +54,7 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { isAncestor } from "../deps/history.ts";
 import { sharedName } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
-import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
+import { answerHolds, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
 import { APPROVER_READ_FAILURES, heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
@@ -112,7 +112,7 @@ export type FactsDeps = {
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
    */
   pins: ReadonlyMap<string, string | null>;
-  /** The sensitive-content reasons of a PR head from GitHub (`prefetchSensitive` calls it, outside any transaction). */
+  /** The sensitive-content reasons of a PR head from GitHub (`prefetchSensitive` calls it, outside any transaction, for a head with no stored answer that holds). */
   sensitive: SensitiveRead;
   /** Whether a PR head in a repo with no CI has the build AutoCraft runs, from GitHub (outside any transaction). */
   knownBuild: KnownBuildRead;
@@ -177,15 +177,27 @@ const CACHE_MAX = 5_000;
 const workflowCache = new Map<string, boolean>();
 
 /**
- * Sensitive-content reasons by `<repo>#<n>@<head>`: a head's diff does not change, so its reasons hold. GitHub is never read
- * inside a transaction: `prefetchSensitive` fills this before the reducer's, and the loader reads only this.
+ * The sensitive-content answers this process read, by sensitiveKey. The answers of every process are stored (sensitive_answers), and
+ * the loader reads those with the item's other rows; these serve facts loaded before the answer was stored. GitHub is never read
+ * inside a transaction: `prefetchSensitive` reads it before the reducer's.
  */
-const sensitiveCache = new Map<string, string[]>();
+const sensitiveCache = new Map<string, SensitiveAnswer>();
 const SENSITIVE_CACHE_MAX = 5_000;
-const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
+const sensitiveKey = (item: ItemKey, head: string, base: string): string => `${keyOf(item)}@${head}@${base}`;
+/**
+ * The newest answer for the head and base branch, of this process or stored: `reasons` while it holds (answerHolds), else what it said
+ * (`earlier`), of other rules or too old, until the head is read again. Null: the head was never read.
+ */
+function answerAt(item: ItemKey, head: string, base: string, stored: SensitiveAnswer | undefined, now: string): { reasons: string[] } | { earlier: string[] } | null {
+  const mine = sensitiveCache.get(sensitiveKey(item, head, base));
+  const answers = [mine, stored?.head === head && stored.base === base ? stored : undefined].filter((x) => x !== undefined).sort((x, y) => (x.at < y.at ? 1 : -1));
+  const holds = answers.find((x) => answerHolds(x, now));
+  if (holds) return { reasons: holds.reasons };
+  return answers[0] ? { earlier: answers[0].reasons } : null;
+}
 /**
  * The sensitive-content check's failed reads of a head's diff (neither GitHub nor git gave it), by the same key: how many, the
- * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again. A read
+ * last reason and when it is read again (INFRA_BACKOFF_MS). In memory: a restart reads the head again. A read
  * GitHub's rate limit refused is not counted.
  */
 const diffUnread = new Map<string, { failures: number; error: string; at: string; retryAt: string }>();
@@ -235,22 +247,34 @@ async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: stri
 /** A goal-merge PR whose only approval is the automatic rule's: the merge rule's content limits hold at every head. */
 const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.goal === "merge" && row.approved?.login === AUTO_RULE;
 
+/** An answer prefetchSensitive read from GitHub, to store (saveSensitiveAnswers). */
+export type SensitiveRow = { item: ItemKey; answer: SensitiveAnswer };
+
+/** Stores the answers a step or a round read. Its facts have them from this process's memory, so a failure costs other processes a read, never the step. */
+export async function keepSensitive(db: Db, read: readonly SensitiveRow[]): Promise<void> {
+  if (read.length) await saveSensitiveAnswers(db, read).catch((e: unknown) => console.error(`core: ${read.length} sensitive-content answers not stored: ${e instanceof Error ? e.message : String(e)}`));
+}
+
 /**
- * Reads the sensitive-content reasons of a PR's head into the loader's cache, before the reducer's transaction: for a
- * rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves the head
- * unread, and the next step reads again.
+ * Reads the sensitive-content reasons of a PR's head from GitHub and stores them, before the reducer's transaction, when no answer for
+ * it holds: for a rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves
+ * the head unread, and the next step reads again. `save` takes the answer in place of storing it, for a caller of many items.
  */
-export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null; share?: PrefetchShare } = {}): Promise<void> {
-  // The item's row and PR head from the step's load before its transaction, when it found the item tracked; else read here.
+export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null; share?: PrefetchShare; save?: (row: SensitiveRow) => void } = {}): Promise<void> {
+  // The item's row, PR head and stored answer from the step's load before its transaction, when it found the item tracked; else read here.
   const g = o.pre?.g;
-  const [rows, prs] = g ? [g.rows, g.prs] : o.share ? await prefetchRows(db, item, o.share) : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
+  const [rows, prs, stored] = g ? [g.rows, g.prs, g.sensitive]
+    : o.share ? await prefetchRows(db, item, o.share).then((r) => [r[0], r[1], r[4]] as const)
+    : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item]), loadSensitiveAnswers(db, [item])]));
   const row = rows.get(keyOf(item));
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
   const pr = prs.get(keyOf(item))?.item;
   const head = pr?.head_oid;
-  const key = head ? sensitiveKey(item, head) : null;
-  if (!head || !key || pr.state !== "OPEN" || sensitiveCache.has(key)) return;
+  if (!head || pr.state !== "OPEN") return;
+  const base = pr.base_ref ?? "", key = sensitiveKey(item, head, base);
   const now = o.now ?? new Date().toISOString();
+  const answer = answerAt(item, head, base, stored.get(keyOf(item)), now);
+  if (answer && "reasons" in answer) return;
   const failed = unreadOf(key, row?.triesSince ?? null);
   // A diff that failed is read again after its backoff, and no more once the item asks a person (an answer resets the count).
   if (failed && (failed.failures >= DIFF_UNREAD_MAX || now < failed.retryAt)) return;
@@ -267,7 +291,9 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   }
   diffUnread.delete(key);
   if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
-  sensitiveCache.set(key, reasons);
+  const got: SensitiveAnswer = { head, base, rules: sensitiveRules(), reasons, at: now };
+  sensitiveCache.set(key, got);
+  if (o.save) o.save({ item, answer: got }); else await keepSensitive(db, [{ item, answer: got }]);
 }
 
 /**
@@ -283,20 +309,19 @@ export function sensitiveDue(facts: Facts, now: string): boolean {
 }
 
 /**
- * Brings facts of a page's load up to the sensitive-content cache after a prefetchSensitive of their item: the check's state is the
- * one part of the facts that prefetch fills. In place, as the load knows the facts by their object (itemInputs).
+ * Brings facts of a page's load up to what a prefetchSensitive of their item read since: the check's state is the one part of the facts
+ * that prefetch fills. In place, as the load knows the facts by their object (itemInputs).
  */
-export function readSensitiveAgain(facts: Facts): void {
-  if (facts.kind === "pr" && facts.sensitive !== undefined) facts.sensitive = sensitiveOf(facts.row.item, facts.github.head, facts.row.triesSince);
+export function readSensitiveAgain(facts: Facts, now: string): void {
+  if (facts.kind === "pr" && facts.sensitive !== undefined) Object.assign(facts, sensitiveOf(facts.row.item, facts.github.head, facts.github.base, facts.row.triesSince, undefined, now));
 }
 
-/** The sensitive-content check's state of a rule-approved head: its reasons, a diff it could not read, or unread. */
-function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): NonNullable<PrFacts["sensitive"]> {
-  const key = sensitiveKey(item, head);
-  const reasons = sensitiveCache.get(key);
-  if (reasons) return reasons;
-  const failed = unreadOf(key, triesSince);
-  return failed ? { diff: failed.error, failures: failed.failures, retryAt: failed.retryAt } : "unread";
+/** The sensitive-content check of a rule-approved head (PrFacts.sensitive, sensitiveEarlier): its reasons, a diff it could not read, or unread. */
+function sensitiveOf(item: ItemKey, head: string, base: string, triesSince: string | null, stored: SensitiveAnswer | undefined, now: string): Pick<PrFacts, "sensitive" | "sensitiveEarlier"> {
+  const answer = answerAt(item, head, base, stored, now);
+  if (answer && "reasons" in answer) return { sensitive: answer.reasons };
+  const failed = unreadOf(sensitiveKey(item, head, base), triesSince);
+  return { sensitive: failed ? { diff: failed.error, failures: failed.failures, retryAt: failed.retryAt } : "unread", ...(answer ? { sensitiveEarlier: answer.earlier } : {}) };
 }
 
 /**
@@ -346,7 +371,7 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
 export type PrefetchShare = { read?: ReturnType<typeof readPrefetchRows> };
 
 function readPrefetchRows(db: Db, item: ItemKey) {
-  return db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), shared.repoRows(db, [item.repo])]));
+  return db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), shared.repoRows(db, [item.repo]), loadSensitiveAnswers(db, [item])]));
 }
 
 /** The rows the prefetches read of `item`, once per `share`; a failed read is read again by the next. */
@@ -2123,7 +2148,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // routes by the row's approver and starter.
   // The outside readings of the PRs approved for merge (ReviewFacts.outside).
   const outsideKeys = prKeys.filter((k) => rowOf(k).goal === "merge" && rowOf(k).approved !== null);
-  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, outsideReads, round] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, outsideReads, sensitive, round] = await db.together(() => Promise.all([
     one ? pick(one.prs, prKeys) : loadPrMirror(db, prKeys), one ? pick(one.cards, issueKeys) : loadItems(db, issueKeys, "card"), one ? pick(one.impls, implKeys) : loadItems(db, implKeys, "ref"),
     asks ? Promise.resolve(null) : loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
     one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
@@ -2144,6 +2169,8 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     !issueKeys.length ? Promise.resolve(new Map<string, Settled>()) : one ? pick(one.settled, issueKeys) : classifyRun(db).then((run) => loadSettled(db, issueKeys, run)),
     one ? pick(one.outsideReads, outsideKeys) : outsideKeys.length ? loadOutsideReads(db, outsideKeys) : Promise.resolve(new Map<string, OutsideRead>()),
+    // Of every PR, for prefetchSensitive: the step that has the automatic rule take a PR up reads its answer from this load too.
+    one ? pick(one.sensitive, prKeys) : prKeys.length ? loadSensitiveAnswers(db, prKeys) : Promise.resolve(new Map<string, SensitiveAnswer>()),
     asks && roundAsks(asks) ? loadFactsRound(db, asks) : Promise.resolve(null),
   ]));
   const upstreams = upstreams0 ?? pick(round?.cards ?? new Map(), upKeys);
@@ -2230,7 +2257,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   return {
     now, nowMs, present, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf,
     prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects,
-    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads,
+    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, sensitive,
     redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, triesRows, pool, landings, identity, selfLogins,
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
     /** With `oneQuery`: the rows the rounds read, which answer the conditional reads (not compared by the shadow check). */
@@ -2428,7 +2455,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   const {
     now, nowMs, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf, prs, issues, impls, upstreams,
     checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles,
-    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
+    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, sensitive, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
     landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, batchChecks,
   } = g;
   const out = new Map<string, Facts>();
@@ -2734,7 +2761,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       }),
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
-      ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
+      ...(ruleApprovedMerge(row) ? sensitiveOf(k, head, it.base_ref ?? "", row.triesSince, sensitive.get(key), now) : {}),
       ci,
       review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
         fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),

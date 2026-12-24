@@ -10,6 +10,7 @@ import { itemDomain, RestartUnderWriter } from "../db/domains.ts";
 import { removeInboxMany, type LockedRow } from "../data/item/index.ts";
 import { JobEndedError } from "../runner/job-scope.ts";
 import { itemId, type Event } from "./contract.ts";
+import { keepSensitive, type SensitiveRow } from "./facts.ts";
 import { gathered, type LateReads, type Own, type RoundOutcome } from "./batch.ts";
 import type { EndedReads } from "./ended-reads.ts";
 import { mapLimit } from "../async-seq.ts";
@@ -137,10 +138,12 @@ const withEnded = (d: ReduceDeps, given: EndedReads | undefined): ReduceDeps => 
 async function jointWrite(db: Db, xs: readonly Own[], d: ReduceDeps, o: JointOptions): Promise<Map<string, RoundOutcome>> {
   // What a step reads from git and GitHub before its transaction (src/item/reduce.ts stepNow), where its round did not.
   const kept = new Map<Own, Map<string, Set<string>>>();
+  const answers: SensitiveRow[] = [];
   await mapLimit(xs, PRE_READS_AT_ONCE, async ({ u, load }) => {
     const g = load?.pre.g, ruleMayApprove = u.events.some((e) => e.kind === "auto-eligible");
-    if (!g || ruleMayApprove) await d.prefetchSensitive(db, u.item, { now: u.at, ruleMayApprove, ...(g ? { pre: load!.pre } : {}) }).catch(() => undefined);
+    if (!g || ruleMayApprove) await d.prefetchSensitive(db, u.item, { now: u.at, ruleMayApprove, save: (row) => { answers.push(row); }, ...(g ? { pre: load!.pre } : {}) }).catch(() => undefined);
   });
+  await keepSensitive(db, answers);
   const read = async (x: Own): Promise<void> => {
     const { u, load } = x, g = load?.pre.g;
     // A queued review counts too: it may start before the write has its lock.

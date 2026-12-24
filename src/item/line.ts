@@ -385,6 +385,10 @@ function waitDraft(wait: Wait): Draft {
             ? said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo), or at {until} when a person is asked.", { head, n: CI_READ_PER_REPO, until: when(d.until) }), headline)
             : said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo).", { head, n: CI_READ_PER_REPO }), headline);
         }
+        case "sensitive": {
+          const head = d.head ? short(d.head) : t("the head"), reason = d.reason ? ` (${oneLine(d.reason.replaceAll(";", ","), 120)})` : "";
+          return said(t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; it is read again at the item's next step or sweep, and the pull request does not merge before.", { head, reason }), t("Waiting to read {head} from GitHub for the automatic merge rule's content check", { head }));
+        }
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "dep-default": {
           const commit = d.pin?.commit.slice(0, 7) ?? "";

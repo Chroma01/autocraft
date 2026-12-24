@@ -54,7 +54,7 @@ export type PassOptions = {
   /** Failure handling's seams (the model read, log reads, the rebuild's builder); tests and the simulator replace them. */
   failure?: FailureOptions;
   /**
-   * PRs held out of the queue only by a merge pause or unread pins, with the head each was queued at (ItemRow.mergePaused): their
+   * PRs held out of the queue only by a merge pause or an unread check of their head, with the head each was queued at (ItemRow.mergePaused): their
    * cars keep them (PassCtx.paused).
    */
   paused?: ReadonlyMap<number, string>;
@@ -454,7 +454,7 @@ const START_TRY = /\(start try (\d+)\)/;
 /** The fixed refusals of a car's start, kept whole in its summary. */
 const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === NOT_GRANTED || error === TIP_MISSING ? error : oneLine(error));
 
-/** Whether car member `m` is held out of the queue only by a merge pause or unread pins, at its car head (PassCtx.paused). */
+/** Whether car member `m` is held out of the queue only by a merge pause or an unread check of its head, at its car head (PassCtx.paused). */
 const pausedAt = (ctx: PassCtx, m: CarMember): boolean => ctx.paused?.get(m.number) === m.head;
 
 /**
@@ -469,7 +469,7 @@ function leftOf(ctx: PassCtx, queued: ReadonlyMap<number, string>, car: Car): Ca
  * Members that left the merge queue (held, released, closed, pushed to, or anything else that ends their `merge`): the lowest car
  * holding a member no longer queued at its car head is rebuilt without it, and the cars above are repacked, as after an ejection;
  * each PR that left gets its `left-car`. A car whose CI started is no exception: a held PR never stays in a car that can land.
- * A member held out of the queue only by a merge pause or unread pins at its car head (PassCtx.paused) has not left: its car stays
+ * A member held out of the queue only by a merge pause or an unread check of its head at its car head (PassCtx.paused) has not left: its car stays
  * as it is, and the landing's guard refuses it until the pause lifts and it is queued again.
  * Nor has a member merged by hand at its car head (PassCtx.byHand) left a car whose CI started: the car lands the others. The cars at the
  * top of the stack that hold no other member end, and nothing is rebuilt for them.
@@ -536,7 +536,7 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
  * each CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
  * repin, rebuild the cars one per old car; a moved car among them that waits for its triage is rebuilt in its place with its triage
  * kept (outside.ts rebuildUnder).
- * A car with a member held out of the queue only by a merge pause or unread pins (PassCtx.paused) stays unstarted, with no start
+ * A car with a member held out of the queue only by a merge pause or an unread check of its head (PassCtx.paused) stays unstarted, with no start
  * try counted, until it is queued again. So do a car that conflicts with the default branch and the cars above it, until they are
  * rebuilt (outside.ts conflictAt).
  */

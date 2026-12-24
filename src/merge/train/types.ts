@@ -520,7 +520,7 @@ export type PassCtx = {
   /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
   gone?: ReadonlySet<string>;
   /**
-   * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
+   * PRs held out of the queue only by a merge pause, unread pins or an unread sensitive-content check (ItemRow.mergePaused), each with the head it was queued at: a
    * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
    * unstarted; one whose CI had started keeps running. Absent: none.
    */
