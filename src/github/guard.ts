@@ -193,6 +193,9 @@ export type LandMember = { number: number; head: string; car?: number };
 /** A refusal of a member (`number`), or of the repo whatever its members. */
 type MemberRefused = Refused & { number?: number };
 
+/** The code of a refused push of a PR that still has its place in the merge queue: it leaves it once the item heard of the change. */
+export const STILL_QUEUED = "still-queued";
+
 /** The code of a refused merge of the automatic rule's that a switch pauses: it may land once the switch is on again. */
 export const SWITCH_OFF = "switch-off";
 
@@ -475,8 +478,8 @@ export const TASK_PUSH_ACTION: Partial<Record<TaskKind, string>> = { fix: "fixup
 
 /**
  * The item core's grant for a task's push to a PR's branch (src/task/gate.ts, design 3.2 step 6): the core is on (setting core_v2),
- * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, and it is
- * still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
+ * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, it is out of the
+ * merge queue at `head`, and it is still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
  * conditions (I4, I8) right before; this grant is what write.ts takes. AutoCraft's own push on automatic work also needs the global
  * switch and the repo's Fix switch on.
  */
@@ -493,6 +496,8 @@ export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: stri
   if (!want || !task.pushes) return { refused: `${name}: a ${task.kind} task does not push` };
   if (task.state !== "running") return { refused: `${name}: ${task.kind} task ${taskId} is ${task.state}` };
   if (task.headAtStart !== head) return { refused: `${name}: ${task.kind} task ${taskId} started at ${short(task.headAtStart)}, not ${short(head)}` };
+  // A car may land the approved version of a PR that keeps its place in the merge queue: the PR leaves it before anything is pushed.
+  if ((row.mergeQueued ?? row.mergePaused)?.head === head) return { refused: `${name}: still in the merge queue at ${short(head)}`, code: STILL_QUEUED };
   // AutoCraft's own push on automatic work, which no person asked for, needs the global switch and the repo's Fix switch now: a
   // switch turned off while the task ran stops its push.
   if (automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE)) {

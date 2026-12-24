@@ -133,7 +133,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
       let idle = false;
       try {
         // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
-        // merge pause or an unread check of their head holds out of the queue stay in their cars until it lifts (ItemRow.mergePaused), and so does the
+        // merge pause, an unread check of their head or the judging of findings holds out of the queue stay in their cars until it lifts (ItemRow.mergePaused), and so does the
         // approved version of a PR pushed to while its car runs (ItemRow.mergeRiding). Item steps take no queue lease, so all are read
         // in one snapshot: a PR that changes from one to another meanwhile is in one of them.
         // One wave reads one snapshot (Db.together). The train's own first reads go with it.
@@ -157,7 +157,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           ]));
           const paused = new Map([...kept.paused, ...switchedOff]);
           // The read-only mode (src/github/read-only.ts) writes nothing to GitHub: the pass is a dry run, which pushes, opens and merges nothing.
-          const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, reads: { ...first, ...more }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(riding.length ? { riding } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
+          const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, reads: { ...first, ...more }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused, judged: kept.judged } : {}), ...(riding.length ? { riding } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
           const pass = await trainPass(db, repo, queue.entries, o, deps.train);
           batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
           if (pass.left) left = true;

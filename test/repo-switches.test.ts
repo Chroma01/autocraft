@@ -9,7 +9,7 @@ import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { AUTO_RULE, type ItemKey, type ItemRow } from "../src/item/contract.ts";
 import { pausesOf } from "../src/item/facts.ts";
 import { autoRuleCandidates } from "../src/item/auto-rule.ts";
-import { guardQueuedMerge, guardRepo, guardTaskPush, type Live } from "../src/github/guard.ts";
+import { guardQueuedMerge, guardRepo, guardTaskPush, STILL_QUEUED, type Live } from "../src/github/guard.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { coreOn } from "./helpers/core.ts";
 import { inputDeps } from "../src/task/session.ts";
@@ -105,6 +105,9 @@ test("a switch turned off stops the automatic work under way: a queued merge doe
 
   const fix = await insertTask(w.db, { item: PR, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "sha1" }, T0);
   await moveTask(w.db, fix.id, ["queued"], { state: "running", at: T0 });
+  const early = await guardTaskPush(w.db, PR, fix.id, "sha1", live);
+  assert.ok("refused" in early && early.code === STILL_QUEUED, "nothing is pushed while a car may land the queued version");
+  await ruleItem(w.db, RULE, { mergeQueued: null });
   assert.ok(!("refused" in await guardTaskPush(w.db, PR, fix.id, "sha1", live)), "with Fix on the fix pushes");
   await setRepoSwitches(w.db, [{ repo: "app", on: false, switch: "fix" }], OPERATOR);
   const push = await guardTaskPush(w.db, PR, fix.id, "sha1", live);

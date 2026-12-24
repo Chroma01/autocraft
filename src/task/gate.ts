@@ -24,7 +24,7 @@ import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
-import { guardRepo, guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
+import { guardRepo, guardTaskPush, liveOf, STILL_QUEUED, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
 import { isReadOnlyRefusal } from "../github/read-only.ts";
 import { forkOf } from "../github/fork.ts";
@@ -245,6 +245,8 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   const action = TASK_PUSH_ACTION[input.task.kind];
   if (!action) return { ok: false, detail: `a ${input.task.kind} task pushes no pull request branch` };
   const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  // The item did not hear yet that the PR leaves the merge queue (ItemEvent `outside-fix`, kept in the inbox): tried again after it did.
+  if ("refused" in g && g.code === STILL_QUEUED) throw new InfraError("database", oneLine(g.refused));
   if ("refused" in g) return { ok: false, detail: g.refused };
   const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
   if (!row || row.kind !== "pr" || !row.head_repo || !row.head_ref) return { ok: false, detail: `${repo}#${number} has no head branch AutoCraft knows` };
