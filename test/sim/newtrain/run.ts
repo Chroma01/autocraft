@@ -30,7 +30,7 @@ export function run(options: RunOptions): RunResult {
     bound = (3 + Math.log2(Math.max(2, sim.live.size))) * longestRun + 2 * culprits * longestRun + 3 * HOUR;
     let next = 0;
     sim.run(until + bound, () => sim.now >= next && ((next = sim.now + 5 * MIN), sim.now > until + 30 * MIN) && sim.check.pending().length === 0);
-    sim.check.end(bound, longestRun);
+    sim.check.end(bound);
   } catch (error) {
     sim.check.broken.push({ rule: "threw", at: sim.now, text: error instanceof Error ? (error.stack ?? error.message).split("\n").slice(0, 4).join(" ") : String(error) });
   }

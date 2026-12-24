@@ -68,7 +68,7 @@ export class World {
   neverStarts: (sha: string) => boolean = () => false;
   /** GitHub tells of a change: a pull request's number, or null for anything else. */
   notify: (pr: number | null, at: number) => void = () => {};
-  stats = { runs: 0, reruns: 0, cancelledMs: 0 };
+  stats = { runs: 0, reruns: 0, cancelled: 0, cancelledMs: 0 };
   /** Commits people put on the default branch: no pull request is guilty of them, also when its branch has them merged in. */
   foreigners = 1n;
   private bits = 0n;
@@ -315,7 +315,9 @@ export class World {
       run!.jobs.set(name, list.filter((a) => a.at <= at));
     }
     // The run of a commit that has landed with a car above it was not lost.
-    if (cut && !this.contains(this.head(), sha)) this.stats.cancelledMs += at - run!.at;
+    if (!cut || this.contains(this.head(), sha)) return;
+    this.stats.cancelled++;
+    this.stats.cancelledMs += at - run!.at;
   }
   checks(sha: string, at: number): Check[] {
     const run = this.runs.get(sha);
