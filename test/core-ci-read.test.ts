@@ -16,7 +16,7 @@ import { saveUserSettings } from "../src/data/runners/user-settings.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { CI_READ_MS } from "../src/runner/core-schedule.ts";
-import { CI_READ_PER_REPO, ciReadDue, ciReadIsDue, readCi, readPlan } from "../src/item/ci-poll.ts";
+import { CI_READ_PER_REPO, ciReadDue, ciReadIsDue, readCi, readOrder, readPlan } from "../src/item/ci-poll.ts";
 import { CHECKS_PER_QUERY, checksPerQuery } from "../src/github/pr-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { createEnv } from "../src/build/envs.ts";
@@ -112,6 +112,15 @@ test("a queued PR whose rollup is PENDING only for AutoCraft's own merge check i
   assert.equal(ciReadIsDue(row, later), true, "without our check, PENDING against green is a change");
   assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "failure" }, later), true, "a stored failure would roll up as FAILURE");
   assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "pending" }, later), true, "stored pending checks may have gone green behind our check");
+});
+
+test("queued PRs read again only for checks that never end do not crowd an approved PR that waits on its CI out of the read", () => {
+  const at = new Date(T0).toISOString();
+  const row = { repo: "app", waitKind: "ci", head: HEAD, ciState: "PENDING", checksHead: HEAD, overall: "pending", mergeable: "MERGEABLE", fetchedAt: at, anyChecks: true };
+  const queued = Array.from({ length: CI_READ_PER_REPO + 1 }, (_, i) => ({ ...row, number: i + 1, waitRef: "batch:3", queued: true as const, unsettled: true as const, approved: true as const }));
+  const approved = { ...row, number: 900, waitRef: `head:${HEAD}`, approved: true as const };
+  const changed = { ...queued[0]!, number: 901, ciState: "FAILURE" };
+  assert.deepEqual(readOrder([...queued, approved, changed]).slice(0, 2).map((r) => r.number), [901, 900], "a queued PR whose checks changed first, then the approved one");
 });
 
 test("a PR in a merge car is read again while its own CI is unsettled behind an unchanged FAILURE rollup", async () => {

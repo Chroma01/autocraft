@@ -59,18 +59,22 @@ export function ciReadIsDue(r: CiReadRow, nowMs: number): boolean {
   if (r.head === null) return false;
   if (r.checksHead !== r.head || r.fetchedAt === null) return true;
   if (nowMs - Date.parse(r.fetchedAt) < CI_READ_MS / 2) return false;
-  return rollupDiffers(r)
-    || (r.waitKind === "ci" && (r.waitRef ?? "").startsWith("head:"))
-    || r.unsettled === true
-    || !knownMergeable(r.mergeable);
+  return readElse(r) || r.unsettled === true;
 }
+
+/** Whether a re-read is due for a reason other than a queued item's unsettled checks (ciReadIsDue). */
+const readElse = (r: CiReadRow): boolean =>
+  rollupDiffers(r) || (r.waitKind === "ci" && (r.waitRef ?? "").startsWith("head:")) || !knownMergeable(r.mergeable);
 
 /**
  * Where a PR comes in a repo's read within its group: the items AutoCraft works on first (in the merge queue or a car, then
- * approved, then started), so the per-repo cap never leaves their heads unread behind the repo's other open PRs.
+ * approved, then started), so the per-repo cap never leaves their heads unread behind the repo's other open PRs. A queued item read
+ * again only for its unsettled checks comes after the approved ones: its car decides, and a long queue whose checks never end would
+ * keep the approved PRs from learning that their CI passed.
  */
 function readRank(r: CiReadRow): number {
-  return r.queued ? 0 : r.approved ? 1 : r.started ? 2 : 3;
+  if (r.queued || r.unsettled) return unreadHead(r) || readElse(r) ? 0 : 2;
+  return r.approved ? 1 : r.started ? 3 : 4;
 }
 
 /** Whether a PR has no reading at its head (none stored, or one for an older head): its wait for the read is the longest. */
