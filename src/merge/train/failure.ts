@@ -56,7 +56,7 @@ import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_RE
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
-import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
+import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot, targetsOf } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
@@ -202,12 +202,12 @@ const noCulprit = (v: FailureVerdict): boolean =>
 
 // ---- the facts ----------------------------------------------------------------------
 
-/** A car's new failures against its baseline (redmain.ts), or `unread` while either side's log is not read. */
+/** A car's new failures against its baseline (redmain.ts), the ones its red-main PR is to repair included as the landing counts them, or `unread` while either side's log is not read. */
 async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<FailingTest[] | "unread"> {
   if (o.newFailuresOf) return o.newFailuresOf(ctx, train, car);
   const [tip, base] = await Promise.all([ctx.ci.failing(car), carBaseline(ctx, train, car, o.readings)]);
   if (tip === "unread" || base.failing === "unread") return "unread";
-  return newFailures(tip, base.failing);
+  return newFailures(tip, base.failing, targetsOf(ctx, car));
 }
 
 /**
@@ -1243,7 +1243,8 @@ async function verdictOf(ctx: PassCtx, train: Train, car: Car, reading: CarCiRea
   // A failure whose job passed on the default-branch commit the cars are built on came in with the cars' PRs: it neither points
   // outside nor waits for main's CI.
   const own = await passedOnRoot(ctx, car.root);
-  const open = facts.failing.filter((f) => !own(f));
+  // Nor does one the car's red-main PR is to repair: the default branch is known to fail it.
+  const open = newFailures(facts.failing, targetsOf(ctx, car)).filter((f) => !own(f));
   // A car already sent to the red-main check waits for the run on the default branch's tip before it is split or ejected.
   if (open.length && car.summary?.startsWith(OUTSIDE_NOTE)) {
     if (await mainRerunWaits(ctx, train, car, open, car.updatedAt)) return { kind: "wait", why: "main-rerun" };

@@ -27,6 +27,7 @@ import { allByHand, landingPart, loadMergedByHand, mergedByHand } from "./by-han
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
+import { targetsOf } from "./redmain.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { acceptedBase, acceptOutside, conflictAt, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
@@ -813,7 +814,6 @@ async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<numbe
   const green = new Set<number>();
   const notOnMain = new Map<number, FailingTest[]>();
   let mainFailing: FailingTest[] | "unread" | null = null;
-  const targets = new Map(ctx.queue.map((w) => [w.item.number, w.redMain ?? []]));
   for (const car of stackOf(train)) {
     const r = readings.get(car.id);
     if (!r) continue;
@@ -825,8 +825,7 @@ async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<numbe
     if (mainFailing === "unread") continue;
     const failing = await ctx.ci.failing(car);
     if (failing === "unread") continue;
-    const redMain = car.members.flatMap((m) => targets.get(m.number) ?? []);
-    if (!newAgainst(failing, mainFailing, redMain).length) green.add(car.id);
+    if (!newAgainst(failing, mainFailing, targetsOf(ctx, car)).length) green.add(car.id);
     const gone = newAgainst(failing, mainFailing);
     if (gone.length) notOnMain.set(car.id, gone);
   }
