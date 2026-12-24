@@ -82,7 +82,8 @@ export class Checker {
     if (!this.sim.live.has(id)) this.fail("5 final", `entry ${id} is ${entry.state} and goes out`);
     if (exit.reason === "conflict") {
       const { has } = world.get(entry.sha);
-      const met = [...world.main.map((m) => m.commit), ...[...this.sim.cars.values()].map((c) => world.get(c.tip.sha))].reduce((sum, c) => sum | c.has, 0n);
+      const built = [...this.sim.jobs.values()].flatMap((job) => (job.kind === "build" && job.result ? [world.get(job.result.tip.sha)] : []));
+      const met = [...world.main.map((m) => m.commit), ...built].reduce((sum, c) => sum | c.has, 0n);
       const real = world.clashes.some((c) => (!c.resolvable || c.personOnly) && (((has & c.a) !== 0n && (met & c.b) !== 0n) || ((has & c.b) !== 0n && (met & c.a) !== 0n)));
       if (!real) this.fail("false exit", `entry ${id} is out for a conflict that has a resolution or does not exist: ${exit.evidence}`);
     } else if (exit.reason === "culprit") {

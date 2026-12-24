@@ -52,6 +52,8 @@ export class Sim {
   private readonly seenChecks = new Map<string, number>();
   private readonly seenPull = new Map<string, number>();
   private seenHead: GitCommit;
+  /** Tips of finished builds: a branch that only a running build knows is nobody's leftover yet. */
+  private readonly stored = new Set<string>();
   private readonly mergedBefore = new Set<string>();
   private readonly pods: Pod[];
   private readonly events: Event[] = [];
@@ -342,7 +344,7 @@ export class Sim {
     const newest = new Map([...this.entries.values()].map((e) => [e.pr, e.id]));
     const head = this.readHead();
     const tipShas = new Set(cars.map((c) => c.tip.sha));
-    const leftovers = this.faults.mode("branches", this.now, "read") === "ok" ? [...world.branches].filter((sha) => !tipShas.has(sha)) : [];
+    const leftovers = this.faults.mode("branches", this.now, "read") === "ok" ? [...world.branches].filter((sha) => !tipShas.has(sha) && this.stored.has(sha)) : [];
     const trees = new Set(cars.flatMap((c) => [c.base.tree, ...(c.sync ? [c.sync.tree] : [])]));
     const wanted = new Set([...tipShas, ...leftovers, ...this.verdicts.filter((v) => v.entries.some((id) => ids.has(id))).map((v) => v.sha)]);
     for (const car of this.cars.values()) if (trees.has(car.tip.tree)) wanted.add(car.tip.sha);
@@ -366,7 +368,8 @@ export class Sim {
   }
   landedOrClosed(n: number): boolean {
     const pr = this.world.prs.get(n);
-    return pr ? this.world.state(pr).state === "merged" : (this.world.issues.get(n) ?? Infinity) <= this.now;
+    // A pull request that got commits after its approval stays open when the approved one lands.
+    return pr ? this.world.state(pr).state === "merged" || pr.log.some((s) => s.approval !== null && this.world.contains(this.world.head(), s.approval.sha)) : (this.world.issues.get(n) ?? Infinity) <= this.now;
   }
 
   // Jobs. One without an answer is tried again by the retry rule.
@@ -394,7 +397,7 @@ export class Sim {
       this.at(this.now + took, () => {
         const built = this.build(job.input, nth);
         if (typeof built === "string") again(built);
-        else finish(built);
+        else { this.stored.add(built.tip.sha); finish(built); }
       });
     } else if (job.kind === "resolution") {
       this.at(this.now + 3 * MIN + roll * 7 * MIN, () => {
