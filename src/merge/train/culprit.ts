@@ -110,7 +110,7 @@ export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonl
   const prs: CulpritPr[] = [];
   for (const [i, c] of cars.entries()) {
     for (const m of c.members) {
-      const diff = await git.must(["diff", "--no-renames", `${c.base}...${m.head}`]);
+      const diff = await git.must(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", `${c.base}...${m.head}`]);
       prs.push({ number: m.number, car: i + 1, title: items.get(refKey(c.repo, m.number))?.title ?? "", files: filesOf(diff), diff });
     }
   }
