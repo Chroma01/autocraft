@@ -266,6 +266,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/build-feature", adm.buildFeatureSwitch),
     post("/api/repos/merge-settings", adm.setMergeSettings),
     post("/api/repos/merge-dry-run", adm.setMergeDryRunRoute),
+    { method: "POST", pattern: "/api/repos/merge-engine", operator: true, handler: ok(adm.setMergeEngineRoute) },
     post("/api/repos/merge-check", adm.setMergeCheckRoute),
     get("/api/repos/:repo/trusted", async (db, req) => await adm.trustedUsers(db, req, req.params.repo!)),
     post("/api/repos/:repo/trusted/add", async (db, req) => await adm.trustedAdd(db, req, req.params.repo!, opts.githubUser ?? githubUser)),
