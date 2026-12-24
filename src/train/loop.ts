@@ -15,7 +15,7 @@ import type { Action, Answer, PrRead, Snapshot, Tip } from "./types.ts";
 
 export type StepOptions = Parts & {
   log: (line: string) => void;
-  /** No approval becomes an entry: the repo is run by the old train, and only what is left of ended cars is cleaned up. */
+  /** The old train runs the repo, or is about to: nothing becomes an entry and nothing new lands; a landing under way ends, and what is left of ended cars is cleaned up. */
   cleanOnly?: boolean;
 };
 /** `again`: the next step has something to do at once. `wakeAt`: when it has at the latest, in ms. */
@@ -36,6 +36,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     rows = await load(db, repo, o.now());
     if (!rows) return null;
   }
+  if (o.cleanOnly) rows = { ...rows, culprits: [], train: { ...rows.train, paused: true } };
   const { queue } = rows;
   const started = o.now();
   const { outside, snapshot, expected } = await look(db, rows, o);

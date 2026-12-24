@@ -127,6 +127,12 @@ async function setup() {
   return { w, github, reach, base, main, commit, entry, ride, at };
 }
 
+/** The item core has the PR approved for merge. */
+const approve = async (w: World, pr: number): Promise<void> => {
+  const at = iso(NOW);
+  await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, wait_kind, wait_ref, wait_since, updated_at) VALUES ('app', ?, 'pr', 'waiting', 'merge', 'mira', ?, 'ci', 'queue:app', ?, ?)").run(pr, at, at, at);
+};
+
 test("a complete read is known: the PR, the head, and each attempt of a check with the tests its log names", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
@@ -188,6 +194,7 @@ test("a broken, short or old answer is unknown, and none makes the read throw", 
 test("writes whose answers were lost are found done: one branch, one PR, one merge", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  await approve(s.w, rows.entries[0]!.pr);
   const writes = new TrainWrites(s.reach, rows);
   const open = { do: "open", why: "", car: "c1", sha, wait: "w" } as const;
   s.github.break = (what) => (/^git push|^gh pr create/.test(what) ? "lost" : null);
@@ -226,6 +233,7 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   // A car that fails only as the default branch does lands by a merge onto the head it was made on, and not when that head moved.
   const two = await setup();
   const over = await two.ride([two.entry(1, { "b.txt": "b\n" })]);
+  await approve(two.w, over.rows.entries[0]!.pr);
   const again = new TrainWrites(two.reach, over.rows);
   await again.open({ ...open, sha: over.sha });
   two.github.break = (what) => { if (/^git push/.test(what)) two.commit("refs/heads/main", { "z.txt": "z\n" }, two.base); return null; };

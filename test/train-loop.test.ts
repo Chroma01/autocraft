@@ -8,6 +8,7 @@ import { admit, load, setEngine, store, type Loaded } from "../src/data/train/in
 import { AUTO_RULE } from "../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
+import { guardTrain } from "../src/github/guard.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
 import { engineAdapter, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
@@ -321,4 +322,43 @@ test("no engine but the old one runs a repo without the operator's list of check
   const all = learned([ran("test", "new", "lint"), ran("test", "new"), ran("test", "lint")], () => false);
   assert.deepEqual(all.map((c) => c.name), ["test", "new"], "one that only some cars ran is not proposed");
   assert.deepEqual(withRequired(all, ["gate"], []).map((c) => c.name), ["test", "new", "gate"]);
+});
+
+test("the grant to land reads the items again: a hold, a withdrawn approval or an event not yet taken refuses it", async () => {
+  const w = await setup([1, 2], "new");
+  await w.db.prepare("DELETE FROM item_event_inbox").run();
+  const land = [{ number: 1, head: "sha1" }, { number: 2, head: "sha2" }];
+  const refused = async () => { const g = await guardTrain(w.db, "app", land, false, true); return "refused" in g ? g.refused : null; };
+  assert.equal(await refused(), null);
+  const event = (kind: string) => w.db.prepare("INSERT INTO item_event_inbox (event, event_key, next_at, created_at) VALUES (?, ?, ?, ?)").run(JSON.stringify({ item: { repo: "app", number: 2 }, at: T0, kind }), kind, T0, T0);
+  await event("merge-event");
+  assert.equal(await refused(), null, "the train's own event says nothing of the approval");
+  await event("command");
+  assert.match((await refused())!, /not handled yet/);
+  await w.db.prepare("DELETE FROM item_event_inbox").run();
+  await w.db.prepare("UPDATE item_state SET approved_by = NULL, approved_at = NULL WHERE number = 2").run();
+  assert.match((await refused())!, /not approved/);
+  await w.db.prepare("UPDATE item_state SET state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, parked_kind = 'hold', parked_by = 'ola', parked_at = ? WHERE number = 1").run(T0);
+  assert.match((await refused())!, /held by ola/);
+});
+
+test("switched back while a car lands: what GitHub merged is recorded first, then the other cars end", async () => {
+  const w = await setup([1], "new");
+  const { gh, parts } = outside();
+  // The merge happens, but its answer and the pull request's new state do not arrive.
+  let lost = true;
+  const { read } = parts.world;
+  parts.world = { read: async (rows, now) => { const r = await read(rows, now); return lost && gh.merged.length ? { ...r, tips: r.tips.map((t) => ({ ...t, pull: { is: "unknown" as const, why: "no answer" } })) } : r; } };
+  for (let i = 0; i < 10 && !gh.merged.length; i++) await passes(w, parts, gh, 1);
+  assert.equal((await load(w.db, "app", gh.now))!.cars[0]!.state, "landing");
+  await use(w, "old");
+  let ran = 0;
+  const old: MergeAdapter = { run: async () => { ran++; return { events: [], batches: [] }; } };
+  await passes(w, parts, gh, 1, old);
+  assert.deepEqual([ran, await count(w, "SELECT COUNT(*) AS n FROM merges")], [0, 0], "nobody knows yet, so the old train waits");
+  lost = false;
+  await passes(w, parts, gh, 3, old);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merges WHERE outcome = 'merged'"), 1);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_batches WHERE state = 'merged'"), 1);
+  assert.ok(ran > 0);
 });
