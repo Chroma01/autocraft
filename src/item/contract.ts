@@ -733,11 +733,12 @@ export type MergeQueued = { head: string; at: string };
  * newer commits says nothing of it: `settled`, the findings the item's parts had settled by then (id, and the newest comment that
  * outcome covered); `outside`, the newest reading of the open findings at `head` (when, and their ids), null when there was none;
  * `newer`, the heads the PR was seen at since, whose findings are not that version's. `listed`: the item's listed parts as they stood
- * then, the follow-ups of that version.
+ * then, the follow-ups of that version. `asked`: the parts a person's command or answer since planned for fixing on the newer commits.
+ * `fullReview`: ItemRow.fullReview as the last step that judged the ride left it.
  */
 export type MergeRiding = {
   car: number; head: string; at: string; approved: By; since: string;
-  settled: { id: string; at: string }[]; outside: { at: string; open: string[] } | null; newer: string[]; listed: Part[];
+  settled: { id: string; at: string }[]; outside: { at: string; open: string[] } | null; newer: string[]; listed: Part[]; asked: number[]; fullReview: boolean;
 };
 /**
  * The newest approved version of the open PR a merge car landed (ItemRow.mergeLanded): `head`, on the default branch since its commit
@@ -749,9 +750,12 @@ export type MergeLanded = { head: string; sha: string; base: string; at: string;
 
 /**
  * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
- * merge mechanics can check is still live (`mergeCallLive`, src/merge/adapter.ts): the row alone never proves it.
+ * merge mechanics can check is still live (`mergeCallLive`, src/merge/adapter.ts): the row alone never proves it. `stands`: the PR
+ * would be in the merge queue at that head without the call, as the item's last step found; the value is the row version that step
+ * wrote, so a write that did not judge it (a writer that does not know the mark) ends it. Absent: not known, or something asked or
+ * found takes the PR out of its car once the call ended.
  */
-export type MergeStarted = { head: string; at: string; call: MergeCall };
+export type MergeStarted = { head: string; at: string; call: MergeCall; stands?: number };
 
 /**
  * The last landing the mechanics refused (MergeEvent `refused`), or the train's finding that the head does not merge onto a car's
@@ -1447,14 +1451,15 @@ export const sameApproval = (a: By | null, b: By | null): boolean => !!a && !!b 
  * The row as the merge of the PR at `head` sees it, or null when that version may not land: the row itself while it is queued at
  * `head`, or, for car `car`, the row with the approval that version was given while it rides there (ItemRow.mergeRiding). A row that is
  * held, ended, or no longer approved for merge rides in nothing, nor does one with another approval than the ride's (released and
- * approved again), whatever mark it still has: a writer that does not know the mark leaves it.
+ * approved again) or a full review asked for that the ride was not judged with, whatever mark it still has: a writer that does not know
+ * the mark leaves it.
  */
 export function mergeRowAt(row: ItemRow | null | undefined, head: string, car?: number): ItemRow | null {
   if (!row) return null;
   if (row.mergeQueued?.head === head) return row;
   if (row.parked || row.goal !== "merge" || !row.approved || TERMINAL_STATES.includes(row.state)) return null;
   const r = row.mergeRiding;
-  return r && r.head === head && r.car === car && sameApproval(row.approved, r.approved) ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
+  return r && r.head === head && r.car === car && sameApproval(row.approved, r.approved) && row.fullReview === r.fullReview ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
 }
 
 /**

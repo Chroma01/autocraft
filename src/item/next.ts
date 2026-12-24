@@ -41,6 +41,15 @@ function mergeBesideChat(f: PrFacts): Next | null {
 }
 
 /**
+ * Whether a PR whose merge call at `head` is in flight would be in the merge queue there without it, or held out only by a merge pause:
+ * nothing asked or found since takes it out of its car once the call ended. Pins not read yet are not known to hold nothing.
+ */
+export function placeStands(f: PrFacts, call: { head: string; at: string }, decide: (f: Facts) => Next = next): boolean {
+  const n = decide({ ...f, merge: { ...f.merge, inFlight: null }, row: { ...f.row, mergeStarted: null, mergeQueued: { head: call.head, at: call.at } } });
+  return n.type === "merge" ? n.head === call.head : f.github.head === call.head && mergePauseOf(n) && n.type === "wait" && n.wait.kind === "paused";
+}
+
+/**
  * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
  * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
  * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.

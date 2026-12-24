@@ -142,6 +142,7 @@ const UNGRANTED: Record<string, string> = {
   "a release": "goal = NULL, approved_by = NULL, approved_at = NULL, started_by = NULL, started_at = NULL, state = 'idle', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL",
   "a withdrawn approval": "approved_by = NULL, approved_at = NULL",
   "a release with a new approval after it": "approved_at = '2026-06-01T00:00:00Z'",
+  "a request for a full review": "full_review = 1",
 };
 for (const [what, set] of Object.entries(UNGRANTED)) {
   test(`${what} by a writer that leaves the riding mark in place still keeps the version from landing`, async () => {
@@ -155,8 +156,9 @@ for (const [what, set] of Object.entries(UNGRANTED)) {
   });
 }
 
-const command = (w: World, min: number, ...commands: object[]) =>
-  reduceItem(w.db, { item: PR, at: at(min), key: `comment:${min}`, kind: "command", by: { login: "maint", at: at(min), via: "github" }, commands, text: "x" } as never);
+const say = (w: World, min: number, head: string | null, ...commands: object[]) =>
+  reduceItem(w.db, { item: PR, at: at(min), key: `comment:${min}`, kind: "command", by: { login: "maint", at: at(min), via: "github" }, commands, text: "x", ...(head ? { head } : {}) } as never);
+const command = (w: World, min: number, ...commands: object[]) => say(w, min, null, ...commands);
 const DO = { word: "do", instructions: "rename the flag", form: "push" };
 const REVIEW_AND_MERGE = { word: "merge", fullReview: true };
 const RELEASE_AND_MERGE = [{ word: "release" }, { word: "merge", fullReview: false }];
@@ -211,6 +213,46 @@ test("a force-push back to the approved version leaves it landing, and work or a
     const { events, writes } = await pass(w, !asks, headOf(1));
     assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), !asks);
     assert.deepEqual(events.filter((e) => e.kind === (asks ? "left-car" : "merged")).map((e) => e.item.number), asks ? [1] : [1, 2]);
+    await w.db.close();
+  }
+});
+
+test("a push while the car lands changes nothing of what a maintainer asked for during the landing", async () => {
+  for (const [commands, stays] of [[[], true], [[{ word: "do", instructions: "why?", form: "read-only" }], true], [[DO], false], [[REVIEW_AND_MERGE], false], [RELEASE_AND_MERGE, false]] as [object[], boolean][]) {
+    for (const pushes of [false, true]) {
+      const w = await carWorld(2);
+      const tell = (min: number, event: object) => reduceItem(w.db, { item: PR, at: at(min), kind: "merge-event", event } as never);
+      await tell(1, { kind: "merge-started", item: PR, head: headOf(1), call: { by: "batch", batch: 1 } });
+      if (commands.length) await command(w, 1, ...commands);
+      if (pushes) await push(w);
+      await tell(3, { kind: "refused", item: PR, head: headOf(1), reason: "HTTP 502", canClear: true, batch: 1 });
+      const { writes } = await pass(w, true, pushes ? NEW : headOf(1));
+      assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), stays, `${JSON.stringify(commands)}, pushed: ${pushes}`);
+      await w.db.close();
+    }
+  }
+});
+
+test("work asked for by a maintainer who was shown the approved version takes it out, although newer commits came since", async () => {
+  for (const [shown, rides] of [[NEW, true], [headOf(1), false]] as const) {
+    const w = await carWorld(2);
+    await push(w);
+    await say(w, 4, shown, DO);
+    assert.equal(!!(await row(w)).mergeRiding, rides);
+    await w.db.close();
+  }
+});
+
+test("what a maintainer asked for on the newer commits and is still open keeps the approved version from landing once the branch is back at it", async () => {
+  for (const asks of [DO, REVIEW_AND_MERGE]) {
+    const w = await carWorld(2);
+    await push(w);
+    await command(w, 3, asks);
+    assert.equal((await row(w)).mergeRiding?.head, headOf(1));
+    await mirrorAt(w, headOf(1));
+    await reduceItem(w.db, { item: PR, at: at(4), kind: "head-moved", head: headOf(1), own: false } as never);
+    const { writes } = await pass(w, true, headOf(1));
+    assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), asks.word);
     await w.db.close();
   }
 });

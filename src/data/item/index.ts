@@ -64,8 +64,10 @@ const by = (login: string | null, at: string | null, via: string | null, head?: 
 
 function itemRowOf(r: StateDbRow): ItemRow {
   const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
+  // MergeStarted `stands` is kept beside the call, in the same column.
+  const { stands, ...call } = parse<{ stands?: number }>(r.merge_started_call, {});
   const started: MergeStarted | null = r.merge_started_head === null ? null
-    : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
+    : { head: r.merge_started_head, at: r.merge_started_at as string, call: (r.merge_started_call === null ? null : call) as MergeStarted["call"], ...(stands !== undefined ? { stands } : {}) };
   const wait = r.wait_kind === null ? null : ({
     kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
   } as Wait);
@@ -134,7 +136,7 @@ function stateCols(row: ItemRow) {
     merge_riding: jsonOrNull(row.mergeRiding ?? null),
     merge_landed: jsonOrNull(row.mergeLanded ?? null),
     merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
-    merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
+    merge_started_call: row.mergeStarted ? json(row.mergeStarted.stands === undefined ? row.mergeStarted.call : { ...row.mergeStarted.call, stands: row.mergeStarted.stands }) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
     merge_held: null,
     update_first: jsonOrNull(row.updateFirst ?? null),
