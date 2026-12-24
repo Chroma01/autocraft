@@ -250,13 +250,17 @@ export class Sim {
         check.merging(action);
         return world.pull(action.sha, now)?.number === action.pull ? world.merge(action.sha, now) : "no such pull request";
       });
+      // The commit is in git whatever happened to its branch: both push it first, create-only.
       case "open": return this.write("open", () => {
+        world.branches.add(action.sha);
         const refused = world.open(action.sha, now);
         if (!refused && this.faults.hits("pullclosed", this.faults.nth(`closed ${action.sha}`), now))
           this.at(now + this.faults.roll(`closed ${action.sha}`) * HOUR, () => { world.closePull(action.sha, this.now); this.wake(); });
+        if (!refused && this.faults.hits("branchgone", this.faults.nth(`gone ${action.sha}`), now))
+          this.at(now + this.faults.roll(`gone ${action.sha}`) * HOUR, () => { world.deleteBranch(action.sha, this.now); this.wake(); });
         return refused;
       });
-      case "rerun": return this.write("rerun", () => world.rerun(action.sha, action.checks, now));
+      case "rerun": return this.write("rerun", () => { world.branches.add(action.sha); return world.rerun(action.sha, action.checks, now); });
       case "cancel": return this.write("cancel", () => { check.cancelling(action.sha); world.cancel(action.sha, now); return null; });
       case "delete branch": return this.write("delete", () => { check.deleting(action.sha); world.deleteBranch(action.sha, now); return null; });
       default: return known(null);
