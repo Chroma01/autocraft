@@ -319,7 +319,7 @@ export type CarRun = {
 export type FirstFailure = { runId: number; job: string; at: string };
 
 /**
- * A car's CI as read now. `none`: no check reported yet; `approval`: its runs wait for a maintainer's approval; `pending`: running
+ * A car's CI as read now. `none`: no check reported yet, or only skipped ones with no workflow run; `approval`: its runs wait for a maintainer's approval; `pending`: running
  * with no failed job; `failed`: some required job failed (`first` names the first); `green`: every required check passed on the tip.
  * Whether a failure is new against the car's baseline is redmain.ts's question, not the reading's.
  */
@@ -328,7 +328,9 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `ended`: everything on the tip that counts has ended: no run, check or status still going, none waiting for approval, and every
  * required check reported. A `failed` reading comes at the first failure and may not have ended; landing on no new failures needs it.
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
- * of a PR, so a car that did not fail waits and is never ejected or split for it.
+ * of a PR, so a car that did not fail waits and is never ejected or split for it. `skippedOnly`: a `none` reading on which skipped or
+ * neutral checks did report: such a car is not carried in under a green one. `conflicts`: with no workflow run on the tip, whether GitHub
+ * finds that the car's PR conflicts with the default branch (absent: not known); GitHub starts no CI on such a PR.
  */
 /**
  * In a repo whose CI AutoCraft runs, its AutoCraft CI run at a car's tip while the run's final check is not on GitHub: `running`
@@ -337,7 +339,7 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  */
 export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
 
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; ownCi?: OwnCi };
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; skippedOnly?: true; conflicts?: boolean; ownCi?: OwnCi };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the

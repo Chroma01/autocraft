@@ -18,12 +18,12 @@ import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
 import { handleOutside, isOutsidePush, outsideCap, outsideSettle, stranded, withOutsidePush } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/train/pass.ts";
-import { CAR_FIX_NOTE, NOT_GRANTED, TIP_MISSING } from "../src/merge/train/ci.ts";
+import { CAR_FIX_NOTE, CONFLICT_NOTE, NOT_GRANTED, TIP_MISSING } from "../src/merge/train/ci.ts";
 import { startLayers } from "../src/merge/train/failure.ts";
 import { CAR_PUBLISH_TRIES, OUTSIDE_HISTORY_MAX, OUTSIDE_HOLD_MAX_MS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { buildCar, type BuildInput } from "../src/merge/train/build.ts";
-import type { Car, CarCi, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
+import type { Car, CarCi, CarCiReading, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { createTask } from "../src/build/tasks.ts";
 import { addCarRepin } from "../src/data/merge/index.ts";
@@ -1831,5 +1831,50 @@ test("a car built on the older root that conflicts with the accepted head is reb
   assert.deepEqual(rebuilt.slice(0, 2).map((r) => [r.state, r.rebuild_reason]), [["superseded", "outside"], ["superseded", "outside"]]);
   assert.deepEqual((await loadTrain(w.db, REPO)).cars.map((c) => [c.base, c.members.map((m) => m.number)]), [[head, [1]]], "rebuilt on the accepted head, without the PR that conflicts with it");
   assert.deepEqual(await pass(waiting), rebuilt, "a train on the head is not rebuilt again");
+  await w.db.close();
+});
+
+test("a car whose PR GitHub finds in conflict, so no CI starts, waits for the cars below, and is rebuilt on the default branch's head as the bottom car", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  // AutoCraft's own merge of both cars onto the new head is clean: only GitHub finds a conflict.
+  const head = await w.commit("someone else's push", m0);
+  await w.pushMain(head);
+  const { ci, calls } = fakeCi();
+  const build = async (_git: unknown, input: BuildInput) => {
+    const tip = await w.commit(`car on ${input.base.slice(0, 7)}`, input.base, ...input.prs.map((p) => p.head));
+    return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
+  };
+  const running = { state: "pending" as const, runs: [], first: null, at: T0, ended: false };
+  const stuck = { ...running, state: "none" as const, skippedOnly: true as const, conflicts: true };
+  let reading: (id: number) => CarCiReading = () => running;
+  const pass = async () => {
+    const r = await trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { build: build as never, who: { name: "t", email: "t@example.com" } } } }, {
+      exec: w.exec, querier: querier(heads) as never, now: () => new Date(Date.parse(T0) + 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain(),
+      ci: { ...ci, upToDate: async () => false, read: async (car) => reading(car.id) },
+    });
+    assert.ok(!r.events.some((e) => e.kind === "ejected" || e.kind === "left-car"), "no PR is blamed or leaves");
+    return (await loadTrain(w.db, REPO)).cars;
+  };
+  const [a, b] = cars;
+  reading = (id) => (id === b!.id ? stuck : running);
+  const waits = await pass();
+  assert.deepEqual(waits.map((c) => c.id), [a!.id, b!.id], "the upper car waits and the car below keeps its CI");
+  assert.ok(waits[1]!.summary?.startsWith(CONFLICT_NOTE));
+
+  // The conflict is gone before the cars below landed: the car's CI starts on a new PR, at once.
+  reading = (id) => (id === b!.id ? { ...stuck, conflicts: false } : running);
+  const restarted = await pass();
+  assert.equal(restarted[0]!.id, a!.id);
+  assert.notEqual(restarted[1]!.id, b!.id);
+  assert.ok(calls.some((c) => c.op === "close" && c.car === b!.id), "the PR no CI started on is closed");
+
+  reading = (id) => (id === a!.id ? stuck : running);
+  const rebuilt = await pass();
+  assert.equal(rebuilt[0]!.base, head, "the bottom car is rebuilt on the default branch's head");
+  assert.deepEqual(rebuilt.flatMap((c) => c.members.map((m) => m.number)).sort(), [1, 2]);
+  assert.ok(rebuilt.every((c) => c.state === "open"), "and its CI starts in the same pass");
+  reading = () => stuck;
+  assert.deepEqual((await pass()).map((c) => c.id), rebuilt.map((c) => c.id), "a car on the head cannot conflict with it: it is not rebuilt again");
   await w.db.close();
 });

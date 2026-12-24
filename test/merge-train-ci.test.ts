@@ -29,13 +29,15 @@ const NOW = "2026-12-01T10:10:00.000Z";
 const sha = (c: string) => c.repeat(40);
 type Tip = { runs?: object[]; checks?: object[]; statuses?: object[]; jobs?: Record<number, object[]> };
 
-/** A fake gh: `tips` by commit, the default branch's rules requiring `required`. */
-function fakeGh(tips: Record<string, Tip>, required: string[] = []) {
+/** A fake gh: `tips` by commit, the default branch's rules requiring `required`, `prs` by number (else one GitHub has no merge state for yet). */
+function fakeGh(tips: Record<string, Tip>, required: string[] = [], prs: Record<number, object> = {}) {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
   return async (_cmd: string, args: string[]): Promise<ExecResult> => {
     const path = args[1] ?? "";
     if (path.includes("/rules/branches/")) return ok([{ type: "required_status_checks", parameters: { required_status_checks: required.map((context) => ({ context })) } }]);
     if (path.includes("/protection/")) return { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
+    const pr = /\/pulls\/(\d+)$/.exec(path);
+    if (pr) return ok(prs[Number(pr[1])] ?? { mergeable: null });
     const runs = /actions\/runs\?head_sha=([0-9a-f]{40})/.exec(path);
     const waiting = (r: object) => !path.includes("status=action_required") || Object.values(r).includes("action_required");
     if (runs) return ok({ workflow_runs: (tips[runs[1]!]?.runs ?? []).filter(waiting).map((r) => ({ head_sha: runs[1], ...r })) });
@@ -221,6 +223,49 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
   assert.equal(missing.ended, false, "a required check never reported");
   assert.deepEqual(missing.unreported, ["build"]);
   assert.equal(judge({ checks: [failed, build] }).ended, true);
+});
+
+test("a run whose jobs were all skipped does not replace the run of the same workflow that runs or failed; a newer run that ran does", () => {
+  const rules = { optional: () => false, required: null };
+  const at = (min: number) => `2026-12-01T10:0${min}:00Z`;
+  const wf = (id: number, min: number, status: string, conclusion: string | null): TipFacts["runs"][number] => ({ id, name: "CI", key: "1/pull_request", status, conclusion, createdAt: at(min), startedAt: at(min), completedAt: conclusion ? at(min) : null });
+  const test = (runId: number, status: string, conclusion: string | null): TipFacts["checks"][number] => ({ name: "test", status, conclusion, at: conclusion ? at(5) : null, runId });
+  const other = { name: "lint", status: "completed", conclusion: "success", at: at(1), runId: 9 };
+  // A label added at minute 2 starts run 2 of the workflow, whose jobs are all skipped.
+  const judge = (first: [string, string | null], second: [string, string | null]) => judgeTip({
+    sha: sha("f"), checks: [other, test(1, ...first), test(2, ...second)], statuses: [], runs: [wf(1, 0, ...first), wf(2, 2, ...second)],
+    jobs: new Map([[1, [{ name: "test", status: first[0], conclusion: first[1], at: at(5) }]]]),
+  }, rules, NOW).state;
+  const skipped: [string, string] = ["completed", "skipped"];
+  assert.equal(judge(["in_progress", null], skipped), "pending");
+  assert.equal(judge(["completed", "failure"], skipped), "failed");
+  assert.equal(judge(["completed", "success"], skipped), "green");
+  assert.equal(judge(["completed", "failure"], ["completed", "success"]), "green", "a newer run that ran replaces the older one");
+  assert.equal(judge(skipped, ["in_progress", null]), "pending");
+});
+
+test("a tip with no workflow run and only a skipped check has no report, with whether its PR conflicts; it is never green, also not by a build", async () => {
+  const [stuck, clean, ran] = [sha("a"), sha("b"), sha("c")];
+  const bot = { name: "Review bot", status: "completed", conclusion: "skipped", completed_at: NOW };
+  const tips: Record<string, Tip> = {
+    [stuck]: { checks: [bot] }, [clean]: { checks: [bot] },
+    [ran]: { checks: [bot, check("test", "completed", "skipped")], runs: [run(1, "completed", "skipped")] },
+  };
+  const { db, deps } = await setup(tips);
+  // A repo of its own: a repo's required checks are remembered across the tests of this process.
+  const repo = "bare";
+  await putRepos(db, { name: repo, visibility: "public", default_branch: "main" });
+  deps.exec = fakeGh(tips, [], { 1: { mergeable: false, head: { sha: stuck } }, 2: { mergeable: true, head: { sha: clean } } });
+  const cars = await openBurst(db, [stuck, clean, ran].map((tip, i) => ({ repo, base: sha(String(i)), tip, below: null, root: sha("0"), members: [{ number: 10 + i, head: sha("9"), resolved: false }], state: "open" as const })), NOW, "t");
+  await updateCars(db, repo, cars.map((c, i) => ({ id: c.id, at: NOW, set: { pr: { number: i + 1, url: `https://github.com/o/app/pull/${i + 1}` }, prAt: NOW } })));
+  const ci = githubCarCi(db, deps);
+  const open = await loadCars(db, cars.map((c) => c.id));
+  const read = async (i: number) => { const r = await ci.read(open.get(cars[i]!.id)!); return [r.state, r.conflicts]; };
+  assert.deepEqual(await read(0), ["none", true]);
+  assert.deepEqual(await read(1), ["none", false]);
+  assert.deepEqual(await read(2), ["failed", undefined], "a workflow that ran and skipped every job tested nothing");
+  assert.equal((await loadCars(db, [cars[0]!.id])).get(cars[0]!.id)!.firstFailedAt, null, "nothing failed on the car");
+  assert.equal((await ci.tipGreen(repo, stuck)).green, false);
 });
 
 test("in a repo whose CI AutoCraft runs, the tip waits for its AutoCraft CI check and only its success passes", () => {
