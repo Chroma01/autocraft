@@ -13,9 +13,9 @@ export async function baseRefusal(db: Db, repo: string, liveBase: string): Promi
 }
 
 /**
- * A live read found the PR on another base than the mirror holds: the mirror takes the live base. `keepDiff`: the
- * head's diff facts were just read against the live base (a review's own read), so they stay.
+ * A live read at `head` found the PR on the base branch `to` where the mirror had `from`: the mirror takes it, unless it holds another
+ * than `from` by now (a retarget read since).
  */
-export async function recordLiveBase(db: Db, repo: string, number: number, head: string, liveBase: string, o: { by?: string; keepDiff?: boolean } = {}): Promise<void> {
-  await applyLocal(db, [{ kind: "base", repo, number, baseRef: liveBase, head, keepDiff: o.keepDiff, ...(o.by ? { by: o.by } : {}) }]);
+export async function recordLiveBase(db: Db, item: { repo: string; number: number }, head: string, { from, to }: { from: string; to: string }): Promise<void> {
+  await applyLocal(db, [{ kind: "base", repo: item.repo, number: item.number, baseRef: to, from, head, by: "github" }]);
 }

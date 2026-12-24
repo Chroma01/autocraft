@@ -2,6 +2,8 @@
 // its author can finish.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { cachedOrGit } from "../src/task/review/own-diffs.ts";
 import { reviewPrompt } from "../src/task/review/prompts.ts";
@@ -15,10 +17,13 @@ import { ensureItemRow, insertEventLine } from "../src/data/item/index.ts";
 import { loadTrips, tripStage } from "../src/data/control/index.ts";
 import { redMainBranch, redMainIntentKey } from "../src/item/red-main.ts";
 import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
-import { runTask, TaskStoppedError, type SessionDeps } from "../src/task/session.ts";
+import { inputDeps, runTask, TaskStoppedError, type SessionDeps } from "../src/task/session.ts";
 import { changeOf, findingsOf, reviewKind } from "../src/task/kinds/review.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
+import { SCRATCH } from "./scratch.ts";
+import { seedItems } from "./data/mirror-fixture.ts";
+import { applyLocal, loadItems, refKey } from "../src/data/mirror/index.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
@@ -261,6 +266,39 @@ test("a PR diff read whose head moved since the task started throws HeadMovedErr
   const prDiff = async () => await cachedOrGit(REPO, 7, LATER, "main", ghMoved, async () => { throw new Error("git is not read for a moved head"); });
   // No RunEnd comes back, so nothing adds to tries.unread and no `cannot` question is asked.
   await assert.rejects(reviewBeforeRun({} as Db, task(), deps({ prDiff })), (e: unknown) => e instanceof HeadMovedError && e.from === LATER && e.head === HEAD);
+});
+
+test("a review of a PR GitHub shows on another base than the mirror holds takes the live base and reads the diff again, once a run", async () => {
+  const bin = mkdtempSync(join(SCRATCH, "gh-base-")), reads = join(bin, "reads"), flaps = join(bin, "flaps"), path = process.env.PATH;
+  writeFileSync(reads, "0");
+  writeFileSync(join(bin, "gh"), `#!/bin/sh
+case "$*" in
+  *pulls/7*) n=$(($(cat ${reads}) + 1)); echo $n > ${reads}; if [ -f ${flaps} ]; then b=branch-$n; else b=main; fi; echo "${LATER} ${HEAD} $b 1 1 1";;
+  *) echo "diff --git a/a.ts b/a.ts";;
+esac
+`, { mode: 0o755 });
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const review = task({ item: { repo: "demo", number: 7 } });
+  const base = async () => (await loadItems(db, [review.item], "pr")).get(refKey("demo", 7))?.base_ref;
+  const before = () => reviewKind.beforeRun!(db, review, inputDeps, { begun: false });
+  await seedItems(db, "demo", [7], { kind: "pr", base_ref: "dev", head_oid: LATER });
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    assert.ok("task" in await before(), "the review runs, with no end that counts and no question");
+    assert.equal(await base(), "main");
+
+    // A base that is another one at every read ends the run after its second read, as a github failure the retry rule bounds.
+    writeFileSync(flaps, "");
+    await applyLocal(db, [{ kind: "base", repo: "demo", number: 7, baseRef: "dev", head: LATER }]);
+    const earlier = Number(readFileSync(reads, "utf8"));
+    await assert.rejects(before(), (e: unknown) => e instanceof InfraError && e.layer === "github");
+    assert.equal(Number(readFileSync(reads, "utf8")) - earlier, 2);
+  } finally {
+    process.env.PATH = path;
+    await t.close();
+  }
 });
 
 test("a review whose head moved is stopped with no try when its task was cancelled, and otherwise ends as a github infra failure that cancels it instead of retrying at the stale head", async () => {

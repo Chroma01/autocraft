@@ -232,7 +232,7 @@ function diffFile(dir: string, repo: string, number: number, head: string | null
   // A diff of an older head or against another base branch is better than none; the newest cached one is offered with a note. One whose
   // name has no base branch may be against any.
   const prefix = `${number}-`;
-  const files = readdirSync(base).filter((f) => f.startsWith(prefix) && /^\d+-[0-9a-f]{7,64}(-[0-9a-f]{12})?\.diff$/.test(f))
+  const files = readdirSync(base).filter((f) => f.startsWith(prefix) && /^\d+-[0-9a-f]{7,64}(-[0-9a-f]{64})?\.diff$/.test(f))
     .map((f) => ({ f, t: statSync(join(base, f)).mtimeMs })).sort((x, y) => y.t - x.t);
   return files.length ? { file: join(base, files[0]!.f), exact: false } : null;
 }

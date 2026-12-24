@@ -9,12 +9,12 @@ import { HeadMovedError, isIssueReview, type KindContext, type RunEnd, type Task
 import { issueOfPr } from "../../data/item/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
-import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
 import { mergedVia, splitDiff, type DiffFetcher, type DiffResult, type MergedFetcher } from "./diff.ts";
 import { changedHunks } from "./own-diff.ts";
 import { baseRefOf } from "./base-ref.ts";
+import { recordLiveBase } from "../../merge/base.ts";
 import { carFixDiff, landedVersionDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
 import { CAR_FIX_PATH, DELTA_PATH, INDEX_FILES_MAX } from "./prompts.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
@@ -118,12 +118,27 @@ const mergedOf = (task: Task, deps: ReviewContextDeps): Promise<{ ok: true; text
   (task.trigger.landed && task.headAtStart ? (deps.landedVersion ?? landedVersionDiff)(task.item.repo, task.headAtStart, task.trigger.landed, task.trigger.landedBase) : deps.merged(task.item.repo, task.item.number));
 
 /**
+ * The PR's diff at `head` (ReviewContextDeps.prDiff) against the base branch it merges into. GitHub showing another one than the mirror
+ * holds puts the live one into the mirror, and the diff is read once more. A PR on yet another base at that read is an infra failure of
+ * layer github: the next run does the same, up to the retry rule's bound.
+ */
+async function diffAtLiveBase(db: Db, task: Task, head: string, deps: ReviewContextDeps): Promise<DiffResult | null> {
+  const r = await deps.prDiff(db, task);
+  if (!r || r.ok || !r.retargeted) return r;
+  await recordLiveBase(db, task.item, head, r.retargeted);
+  const again = await deps.prDiff(db, task);
+  if (again && !again.ok && again.retargeted) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${again.error}`);
+  return again;
+}
+
+/**
  * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that
  * neither GitHub nor git gives at the head ends the run as UnreadEnd (the item's named wait, then a `cannot` question). A head that
  * moved since the task started is no unread diff: the read throws HeadMovedError. When the head-moved event cancelled the task,
  * runTask rethrows its stop and no try is counted; otherwise it ends the run as headMovedEnd's github-layer end, on which the
  * reducer cancels a review of a head the PR has left. A read GitHub's rate limit refused is no unread diff either: it is an infra
- * failure of layer github, which counts nothing toward the unread series and asks nobody. For a delta review,
+ * failure of layer github, which counts nothing toward the unread series and asks nobody. Nor is one of a PR GitHub shows on another base
+ * branch than the mirror (diffAtLiveBase). For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
  * 11-26). Every other review runs, whatever the size of its change.
  */
@@ -131,7 +146,7 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
   const head = task.headAtStart;
   // An issue review judges the issue against the default branch at `head`: there is no pull request diff to read.
   if (head && !isIssueReview(task)) {
-    const r = task.scope === "post-merge" ? await mergedOf(task, deps) : await deps.prDiff(db, task);
+    const r = task.scope === "post-merge" ? await mergedOf(task, deps) : await diffAtLiveBase(db, task, head, deps);
     if (r && !r.ok && "moved" in r && typeof r.moved === "string") throw new HeadMovedError(head, r.moved);
     if (r && !r.ok && rateLimited(r.error)) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };

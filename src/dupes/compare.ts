@@ -144,7 +144,7 @@ async function prInput(x: Ctx, repo: string, numbers: number[]): Promise<Compare
     const it = bodyOf(x, repo, n);
     let diff = "", files: string[] = [];
     if (it.head_oid) {
-      const d = await cachedDiff(repo, n, it.head_oid, it.base_ref ?? "", x.deps.fetchDiff);
+      const d = it.base_ref ? await cachedDiff(repo, n, it.head_oid, it.base_ref, x.deps.fetchDiff) : await x.deps.fetchDiff(repo, n, it.head_oid);
       if (d.ok) {
         let cd = codeDiff(d.text);
         if (!cd.files.length && cd.testsOmitted.length) cd = codeDiff(d.text, true);

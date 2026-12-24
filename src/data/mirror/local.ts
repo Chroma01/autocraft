@@ -93,7 +93,7 @@ const keyedCols = ({ repo, number, ...rest }: Parameters<typeof kx.valuesTable>[
  * The one writer for local state after a GitHub write: one `db.write`, one statement per patch kind present (a `comment` patch: its
  * upsert and, for a new comment, the item's count and update time), the audit rows of base changes
  * through `control.addAudit`, the stage rows of label patches (stages stageInserts), and a `diff_facts` delete for a `base` patch
- * without `keepDiff`, and the withdrawal of the queued model calls whose items it merged or closed (runners withdrawGoneItemCalls). Each patch writes only while its guard holds (`merged`, `state`: the item is OPEN; `live`: the PR's head); `changed`
+ * without `keepDiff`, and the withdrawal of the queued model calls whose items it merged or closed (runners withdrawGoneItemCalls). Each patch writes only while its guard holds (`merged`, `state`: the item is OPEN; `live`: the PR's head; `base`: `from`, when given); `changed`
  * lists the items a statement matched. A patch of an item given twice in one kind: the last wins. The items a `state` patch ended
  * and the PRs a `base` patch moved send their item events in the same transaction (src/mirror-events.ts emitLocal). Label and
  * assignee patches alone go out in one message (QueryDb.batch).
@@ -148,7 +148,10 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
         for (const r of await q.all(q.k.selectFrom("main.items as i").select(["i.repo", "i.number", "i.base_ref"]).where(kx.refIn(db, "i", c.map((p) => [p.repo, p.number] as const))), { label: "mirror.applyLocal" }))
           was.set(refKey(r.repo, r.number), r.base_ref);
       }
-      const moved = base.filter((p) => was.has(refKey(p.repo, p.number)) && was.get(refKey(p.repo, p.number)) !== p.baseRef);
+      const moved = base.filter((p) => {
+        const held = was.get(refKey(p.repo, p.number));
+        return held !== undefined && held !== p.baseRef && (p.from === undefined || held === p.from);
+      });
       const dropped = base.filter((p) => !p.keepDiff);
       if (dropped.length) {
         for (const c of kx.chunks(dropped)) await q.run(q.k.deleteFrom("main.diff_facts").where(kx.tupleIn(db, ["repo", "number", "head_oid"], c.map((p) => [p.repo, p.number, p.head] as const), ["text", "bigint", "text"])));

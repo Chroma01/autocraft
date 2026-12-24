@@ -20,9 +20,10 @@ export function diffCacheDir(): string {
 /**
  * `at`: on a diff GitHub does not serve after it read the pull request at the wanted head (over its size limit, `tooLarge`, or a
  * failed compare), the PR's head and base commits it would have compared, for git to diff instead. `moved`: the PR's head when it
- * is no longer the wanted one, which no later read changes.
+ * is no longer the wanted one, which no later read changes. `retargeted`: the wanted base branch and the one the PR merges into, when it is
+ * another.
  */
-export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: { head: string; base: string }; moved?: string };
+export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: { head: string; base: string }; moved?: string; retargeted?: { from: string; to: string } };
 /** `head`, `base`: the commit the diff must be of and the branch it must be against; the fetch fails when the PR is no longer at them. */
 export type DiffFetcher = (repo: string, number: number, head?: string, base?: string) => Promise<DiffResult>;
 
@@ -34,7 +35,7 @@ export const ghDiff: DiffFetcher = async (repo, number, head, base) => {
   const [liveHead, baseSha, baseRef, changedFiles, additions, deletions] = view.out.trim().split(" ");
   if (!liveHead || !baseSha || !baseRef) return { ok: false, tooLarge: false, error: "the pull request could not be read" };
   if (head && liveHead !== head) return { ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}`, moved: liveHead };
-  if (base !== undefined && baseRef !== base) return { ok: false, tooLarge: false, error: `the base branch is ${baseRef}, not ${base}` };
+  if (base !== undefined && baseRef !== base) return { ok: false, tooLarge: false, error: `the base branch is ${baseRef}, not ${base}`, retargeted: { from: base, to: baseRef } };
   // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged from the pull request.
   const files = Number(changedFiles), lines = Number(additions) + Number(deletions);
   const at = { head: liveHead, base: baseSha };
@@ -103,6 +104,7 @@ export async function cachedDiff(repo: string, number: number, head: string, bas
   return r;
 }
 
+/** Diff characters above which a diff is more than one read holds: a review then works through it by its file index (diffIndex). */
 export const MAX_DIFF_CHARS = 120_000;
 
 /**
