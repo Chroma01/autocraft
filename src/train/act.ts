@@ -112,7 +112,7 @@ export const actOf = (deps: ActDeps): Act => {
     let until = held;
     const hold = setInterval(() => {
       const next = Date.now() + holdMs;
-      holdJob(reach.db, repo, job.key, until, next).then((mine) => { if (mine) until = next; }).catch((error: unknown) => reach.log?.(`merge train ${repo}: ${job.kind} ${job.key} is not held: ${String(error)}`));
+      void holdJob(reach.db, repo, job.key, until, next).then((mine) => { if (mine) until = next; }).catch((error: unknown) => reach.log?.(`merge train ${repo}: ${job.kind} ${job.key} is not held: ${String(error)}`));
     }, holdMs / 3);
     const wait = `job:${job.key}`;
     const done = await work(reach, rows, job).catch((error: unknown): Done => unknown(error));
@@ -135,7 +135,7 @@ export const actOf = (deps: ActDeps): Act => {
       const name = nameOf(job.key);
       runs.add(name);
       // The work outlives the pass, and must not end with its job.
-      outsideJob(() => start(rows, job, until, wake)).catch((error: unknown) => reach.log?.(`merge train ${rows.repo}: the end of ${job.kind} ${job.key} was not written: ${String(error)}`)).finally(() => runs.delete(name));
+      void outsideJob(() => start(rows, job, until, wake)).catch((error: unknown) => reach.log?.(`merge train ${rows.repo}: the end of ${job.kind} ${job.key} was not written: ${String(error)}`)).finally(() => runs.delete(name));
     }
     return open.filter((job) => !wanted(rows, job) && waits.has(`job:${job.key}`)).map((job) => ({ is: "wait", wait: `job:${job.key}`, answer: known(null) }));
   }

@@ -82,15 +82,18 @@ const hasEnded = (tip: Tip): boolean =>
 
 const settled = (tip: Tip): boolean => tip.pull.is === "known" && tip.pull.value !== null && tip.pull.value.state !== "open" && hasEnded(tip);
 
+/** The parts of a query that read one car: its PR and its commit's statuses. */
+export const tipParts = (sha: string): [string, string][] => [
+  [`p${sha}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable } }`],
+  [`s${sha}`, `object(oid: "${sha}") { ... on Commit { status { contexts { context state createdAt } } } }`],
+];
+
 async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise<Tip[]> {
   // The commit a culprit went out for is tested once more, also when its car and its PR are gone.
   const live = new Set([...rows.cars.map((car) => car.tip.sha), ...rows.culprits.flatMap((entry) => entry.out?.failure?.sha ?? [])]);
   // The run of any other commit whose PR is closed does not change any more.
   const open = rows.tips.filter((tip) => live.has(tip.sha) || !settled(tip));
-  const said = await graph<object>(reach, new Map(open.flatMap((tip): [string, string][] => [
-    [`p${tip.sha}`, `pullRequests(headRefName: "${carBranch(tip.sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable } }`],
-    [`s${tip.sha}`, `object(oid: "${tip.sha}") { ... on Commit { status { contexts { context state createdAt } } } }`],
-  ])));
+  const said = await graph<object>(reach, new Map(open.flatMap((tip) => tipParts(tip.sha))));
   const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
     const { pull, clashes } = pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);

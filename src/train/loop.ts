@@ -68,7 +68,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     after = { ...rows, train: { ...rows.train, version: rows.train.version + 1 } };
     if (told.events.length || told.cars.length) cars = [...before, ...await deliver(db, repo, o.now())];
   }
-  const wake = () => { wakeMergeLane(db, repo, iso(o.now())).catch((e: unknown) => o.log(`merge train ${repo}: not woken: ${String(e)}`)); };
+  const wake = () => { void wakeMergeLane(db, repo, iso(o.now())).catch((e: unknown) => o.log(`merge train ${repo}: not woken: ${String(e)}`)); };
   const did = await o.act.perform(actions, rows, now, wake);
   const results = [...seen, ...did];
   if (results.length) await store.results(db, after, results, o.now());

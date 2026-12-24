@@ -25,7 +25,9 @@ export class Merger {
 
   private start(): ChildProcessWithoutNullStreams {
     effect("process", "git merge-tree");
-    const child = spawn(this.command, [...HARDENING, "merge-tree", "--stdin", "--no-messages", "-z"], { cwd: this.dir, env: { ...process.env, ...GIT_ENV, ...gitDirEnv(this.dir) } });
+    // git before 2.50 keeps an answer in its buffer until its input ends, so its output is made unbuffered.
+    const [command, ...before] = process.platform === "linux" ? ["stdbuf", "-o0", this.command] : [this.command];
+    const child = spawn(command!, [...before, ...HARDENING, "merge-tree", "--stdin", "--no-messages", "-z"], { cwd: this.dir, env: { ...process.env, ...GIT_ENV, ...gitDirEnv(this.dir) } });
     [this.child, this.out, this.err] = [child, "", ""];
     // An answer ends with an empty field, and no other field is empty.
     child.stdout.setEncoding("utf8").on("data", (text: string) => { this.out += text; if (this.out.endsWith("\0\0")) this.settle?.(null); });

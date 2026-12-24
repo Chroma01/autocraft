@@ -44,6 +44,9 @@ export async function apiAll<T>(reach: Reach, path: string, field: string): Prom
   }
 }
 
+export const partsQuery = (parts: readonly (readonly [string, string])[]): string =>
+  `query($owner: String!, $name: String!) { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { ${parts.map(([alias, part]) => `${alias}: ${part}`).join("\n")} } }`;
+
 /**
  * The parts of one repository, by alias, in queries of `size` parts. A part GitHub leaves out or a query it does not answer is unknown.
  * One part that GitHub cannot find fails its whole query, so the query is then asked in halves.
@@ -52,8 +55,7 @@ export async function graph<T>(reach: Reach, parts: ReadonlyMap<string, string>,
   const answers = new Map<string, Answer<T>>();
   const ask = async (some: [string, string][]): Promise<void> => {
     try {
-      const text = `query($owner: String!, $name: String!) { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { ${some.map(([alias, part]) => `${alias}: ${part}`).join("\n")} } }`;
-      const data = (await reach.querier.query(text, { ...ghRepo(reach.git.repo) })) as { repository?: Record<string, T | null> | null };
+      const data = (await reach.querier.query(partsQuery(some), { ...ghRepo(reach.git.repo) })) as { repository?: Record<string, T | null> | null };
       for (const [alias] of some) {
         const value = data?.repository?.[alias];
         answers.set(alias, value === undefined || value === null ? unknown(`GitHub's answer has no ${alias}`) : known(value));

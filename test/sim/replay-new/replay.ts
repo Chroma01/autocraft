@@ -365,4 +365,4 @@ async function main(): Promise<void> {
 }
 
 // Not awaited: scenarios.ts, which main() loads, imports this module and would wait for it.
-if (process.argv[1] === import.meta.filename) main().catch((e: unknown) => { console.error(e); process.exit(1); });
+if (process.argv[1] === import.meta.filename) void main().catch((e: unknown) => { console.error(e); process.exit(1); });

@@ -10,9 +10,12 @@ type Node = {
   state: string; isDraft: boolean; baseRefName: string; headRefOid: string; updatedAt: string;
   asked: { nodes: ({ state: string; submittedAt: string | null; author: { login: string; __typename: string } | null } | null)[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } | null;
 };
-const reviews = (after: string | null) =>
+/** One page of the reviews of a PR that stand. */
+export const reviews = (after: string | null) =>
   `asked: latestOpinionatedReviews(first: 100, writersOnly: true${after ? `, after: ${JSON.stringify(after)}` : ""}) { nodes { state submittedAt author { login __typename } } pageInfo { hasNextPage endCursor } }`;
 const FIELDS = `{ state isDraft baseRefName headRefOid updatedAt ${reviews(null)} }`;
+/** The part of a query that reads one PR. */
+export const pullPart = (pr: number): string => `pullRequest(number: ${pr}) ${FIELDS}`;
 const STATES: Record<string, PrRead["state"]> = { OPEN: "open", CLOSED: "closed", MERGED: "merged" };
 
 /** The newest update GitHub has shown of each PR, so that an answer from a copy that lags is known to be old. */
@@ -57,7 +60,7 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
   const people = [...new Set(entries.map((entry) => entry.approval.by).filter((login) => login !== AUTO_RULE))];
   const shas = [...new Set(entries.map((entry) => entry.sha))];
   const [nodes, writers, have] = await Promise.all([
-    graph<Node>(reach, new Map(entries.map((entry) => [`p${entry.pr}`, `pullRequest(number: ${entry.pr}) ${FIELDS}`]))),
+    graph<Node>(reach, new Map(entries.map((entry) => [`p${entry.pr}`, pullPart(entry.pr)]))),
     freshWrites(reach.db, people, git.repo, reach.permission).catch((error: unknown) => String(error)),
     git.have(shas),
   ]);
