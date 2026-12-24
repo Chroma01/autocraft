@@ -83,7 +83,7 @@ const parts = async (): Promise<Parts> => {
         return did;
       } finally { working--; }
     } }),
-    strict: (at, name) => githubCarCi(at, deps as never).upToDate!(name).catch(() => true),
+    strict: (at, name) => githubCarCi(at, deps as never).upToDate!(name).then((value) => ({ is: "known" as const, value }), (error: unknown) => ({ is: "unknown" as const, why: String(error) })),
   };
 };
 const runs = new Set<string>();
