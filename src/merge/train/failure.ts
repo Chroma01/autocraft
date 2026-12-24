@@ -1146,7 +1146,7 @@ export async function holdsNewCarsOff(ctx: PassCtx, train: Train, car: Car): Pro
  * triage or the car below, for at most redHoldMs from its first failed job. No car is stacked on it (pass.ts): a car on top of it
  * could not land either, and its PRs are packed when the red car is resolved. `nothingNew`: the lowest red car, when it fails nothing
  * its base does not: it lands when the default branch's head fails the same (pass.ts greenCars), else it is rebuilt there
- * (pass.ts rebuildOnFixedHead).
+ * (pass.ts rebuildOnRepairedHead).
  */
 export type FailureOutcome = { train: Train; red: Car | null; nothingNew?: Car };
 
