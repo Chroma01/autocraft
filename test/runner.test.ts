@@ -252,11 +252,13 @@ describe("runner", () => {
     const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
     const job = await enqueue(db, "test-writes", { n: 5 }, "boss");
     const states = async () => (await db.all(db.k.selectFrom("audit").select("details").orderBy(rowid("audit")))).map((r) => JSON.parse(r.details || "{}") as { jobId?: number; state?: string }).filter((d) => d.jobId === job.id).map((d) => d.state!);
-    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !(await states()).includes("started"); i++) {
+    // One read decides: the write may end before a second one.
+    let writing = false;
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && !writing; writing = (await states()).includes("started")) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
-    assert.ok((await states()).includes("started"), "a comment is being written");
+    assert.ok(writing, "a comment is being written");
     await stopper.stop();
     const j = await jobDetail(db, job.id);
     assert.equal(j.state, "queued", j.log ?? "");

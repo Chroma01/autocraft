@@ -93,7 +93,7 @@ function landable(train: Train, mainHead: string, strict: boolean): Car[] {
 
 /**
  * The next landing: the highest car in `green` (ids whose run counts green) with no car in `failed` (ids whose own latest reading
- * failed and does not count green) below it and no car in `paused` (ids with a member held by a merge pause or an unread check of its head) at or
+ * failed and does not count green) below it and no car in `paused` (ids with a member held by a merge pause, an unread check of its head or findings being judged) at or
  * below it, or none. A failed car is ejected or rebuilt, never carried in under a green car; a paused car stays in the train while
  * green cars below it still land. `strict`: the repo requires up-to-date branches (landable). Pure.
  */
@@ -308,7 +308,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder),
     // as when the next pass finds the member gone (pass.ts leftQueue). Under any other car above the landing that waits for its
     // triage, or is paused for one, its car is left as it is until the triage ends (keptForTriage).
-    // One held out of the queue only by a merge pause, a switch among them, or an unread check of its head, at its car head (pausedMembers) stays: its car waits for it,
+    // One held out of the queue only by a merge pause, a switch among them, an unread check of its head or findings being judged, at its car head (pausedMembers) stays: its car waits for it,
     // and any green car below it lands instead (when `green` is given).
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
@@ -340,10 +340,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       const lower = green ? lowerGreen(cars, from, green) : -1;
       if (lower >= 0) {
         const c = cars[lower]!;
-        ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause or an unread check; landing ${c.branch} below it while it waits`);
+        ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause, an unread check or findings being judged; landing ${c.branch} below it while it waits`);
         return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
       }
-      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause or an unread check; the landing waits until it is back in the merge queue`);
+      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause, an unread check or findings being judged; the landing waits until it is back in the merge queue`);
       return train;
     }
     if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return train;
