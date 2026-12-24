@@ -3,9 +3,9 @@
 // default branch moves only by fast-forward to the tip of a car built on its head, with a compare-and-swap on the expected head.
 // Any other repo lands a car whose base the default branch has moved past without a new run: a merge commit of the default
 // branch's head and the car's tip (in that order), built in the cache from their clean merge, is pushed with the same
-// compare-and-swap. A car that does not merge cleanly lets the highest green car below it that does land first, then the cars left
-// are rebuilt on the new head; a car whose base the default branch no longer holds (a rewind) is rebuilt on it, and a tip the
-// branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
+// compare-and-swap. A car that does not merge cleanly lets the highest green car below it that does land first; it is rebuilt on the new
+// head once no car below it is left to land (outside.ts acceptOutside). A car whose base the default branch no longer holds (a rewind)
+// is rebuilt on it, and a tip the branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
 // train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR does
 // not land when a writer's changes-requested review holds it or its approver has no write access to the repo, both read live right
 // before the push. A member pushed to while its car runs lands at its car head, the version that was approved and tested; its PR stays
@@ -47,7 +47,7 @@ import { t } from "../../i18n/index.ts";
 import { landingTree, mayStay, mergedByHand, mergedInMirror, movedOffHead } from "./by-hand.ts";
 import { heldForTriage } from "./ci.ts";
 import { carMembers, rideOf, ridesIn } from "./riding.ts";
-import { pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
+import { acceptOutside, conflictAt, pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
 const ACTOR = "merge";
@@ -288,7 +288,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   // unstarted moved car whose triage still runs (outside.ts triageMoved), which rebuildUnder rebuilds on top with its triage kept.
   // A car the landing would carry does not count: it is green, or under a green car, so it waits for no verdict any more, and a green
   // car keeps its wait note (only a red car's triage ends it, failure.ts carFixed). `from` indexes `cars`, the bottom of the stack.
-  const held = stack.findIndex((c, i) => i > top && heldForTriage(c));
+  // Nor does one that conflicts with the default branch, or is above one that does: it is rebuilt whatever its triage says (outside.ts conflictAt).
+  const conflict = conflictAt(ctx, train);
+  const held = stack.slice(0, conflict < 0 ? undefined : conflict).findIndex((c, i) => i > top && heldForTriage(c));
   const keptForTriage = async (from: number, text: string): Promise<boolean> => {
     if (held < 0 || (await triageMoved(ctx, stack[held]!))) return false;
     ctx.log(`  ${cars[from]!.branch}: ${text}; left in its car until the triage of ${stack[held]!.branch} ends`);
@@ -330,6 +332,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         return await land(ctx, train, plan, green);
       }
     }
+    // The item of an approved version that rides marks no pause of it: from here on the pass knows it as paused.
+    const rider = cars[from]!.members.find((m) => m.number === g.number && ridesIn(ctx, cars[from]!, m));
+    if (g.code === SWITCH_OFF && rider) ctx.paused = new Map([...(ctx.paused ?? []), [rider.number, rider.head]]);
     if (g.code === SWITCH_OFF || (await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
       const lower = green ? lowerGreen(cars, from, green) : -1;
       if (lower >= 0) {
@@ -543,10 +548,11 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
 
 /**
  * The landing of car `cars[top]` (the bottom of the stack up to it) whose tip does not merge onto the default branch at `expected`, in
- * a repo that does not require up-to-date branches: the highest green car below it whose tip still lands (landingKind) lands first,
- * then the cars left are rebuilt on the head it landed; with no such car, or with none in `green`, the train is rebuilt on
- * `expected` from its bottom car. A car's tip holds every car below it, so only a base that holds the new head resolves the car. A
- * lower landing that does not go through rebuilds nothing: the next pass plans again.
+ * a repo that does not require up-to-date branches, when the pass's own check did not find it (it could not tell, or a PR was merged by
+ * hand since): the highest green car below it whose tip still lands (landingKind) lands first. The cars left, or with no such car
+ * the whole stack, are then checked as after an outside push (acceptOutside): the cars below the conflict keep their CI, and the
+ * train is rebuilt when none of them has anything to land. A lower landing that does not go through changes nothing: the next pass
+ * plans again.
  */
 async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[], top: number, expected: string, green?: ReadonlySet<number>): Promise<Train> {
   const why = `${cars[top]!.branch} no longer merges onto the default branch at ${short(expected)}`;
@@ -559,10 +565,10 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
     ctx.log(`  ${why}; ${c.branch} below it lands first`);
     const after = await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected, carried: cars.slice(0, i).map((x) => x.id) }, green);
     if (!after.main || after.main.sha === train.main?.sha) return after;
-    return await rebuildUnder(ctx, after, 0, after.main.sha, { text: `${why}; rebuilt on ${short(after.main.sha)}`, cause: "outside" });
+    return await acceptOutside(ctx, after, after.main.sha);
   }
-  ctx.log(`  ${why}; rebuilt on it`);
-  return await rebuildUnder(ctx, train, 0, expected, { text: `${why}; rebuilt on it`, cause: "outside" });
+  ctx.log(`  ${why}`);
+  return await acceptOutside(ctx, train, expected);
 }
 
 /** The members that leave the train and why (`out`), and those one of whose reads failed, so their cars wait for the next pass (`unread`). */

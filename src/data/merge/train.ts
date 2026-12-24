@@ -536,14 +536,15 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
  * What the train remembers of the repo's PRs from pass to pass, by PR number: `unreadable`, a head its clone could not read (src/merge/train/pass.ts
  * unreadable heads: `fails` in a row, out of cars until `until`, null past the last period); `single`, the PR head and default branch
  * head of the last car-of-one try. `at`: when each was noted. `merges`: the default branch head and the stack's top tip of the last
- * check that found every car to merge onto that head (src/merge/train/outside.ts mergeUnchecked). `version`: the code version that
- * noted them (a release forgets them).
+ * check of the cars' merge onto that head (src/merge/train/outside.ts mergeUnchecked), with the tip of the lowest car that conflicts
+ * and waits for the cars below it to land (`conflict`; absent when every car merges). `version`: the code version that noted them (a
+ * release forgets them).
  */
 export type TrainMarks = {
   version: string | null;
   unreadable: Record<string, { head: string; why: string; fails: number; until: string | null; at: string }>;
   single: Record<string, { head: string; main: string; at: string }>;
-  merges?: { head: string; tip: string };
+  merges?: { head: string; tip: string; conflict?: string };
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */

@@ -51,10 +51,14 @@ export async function carBaseline(ctx: PassCtx, train: Train, car: Car, readings
   return { sha: car.base, failing: await mainFailingAt(ctx.db, ctx.repo, car.base, ctx.now.getTime()) };
 }
 
-/** The tip's failures that are not in the baseline. Pure. */
-export function newFailures(tip: readonly FailingTest[], baseline: readonly FailingTest[]): FailingTest[] {
-  return newAgainst(tip, baseline);
+/** The tip's failures that are not in the baseline, and those of `targets` (targetsOf) whether they are or not. Pure. */
+export function newFailures(tip: readonly FailingTest[], baseline: readonly FailingTest[], targets: readonly FailingTest[] = []): FailingTest[] {
+  return newAgainst(tip, baseline, targets);
 }
+
+/** What the red-main PRs of `car` are to repair (Waiting.redMain), queued or riding there after a push (PassCtx.riding): new when the car still fails it, though the default branch fails it too. */
+export const targetsOf = (ctx: Pick<PassCtx, "queue" | "riding">, car: Pick<Car, "members">): FailingTest[] =>
+  car.members.flatMap((m) => [...ctx.queue, ...(ctx.riding?.values() ?? [])].find((w) => w.item.number === m.number && w.head === m.head)?.redMain ?? []);
 
 const keyOf = (f: FailingTest): string => failureKey(f).join("\0");
 

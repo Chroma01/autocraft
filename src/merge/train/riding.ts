@@ -16,6 +16,13 @@ export const ridesIn = (ctx: Pick<PassCtx, "riding">, car: Pick<Car, "id">, m: P
 };
 
 /**
+ * Whether a rebuild of the train does more than end its cars: a PR is queued, or an approved version no merge pause holds rides in a
+ * car, whose newer commits join the queue only once that car ended. While a merge pause holds every PR it starts nothing.
+ */
+export const rebuildServes = (ctx: Pick<PassCtx, "queue" | "riding" | "paused">): boolean =>
+  ctx.queue.length > 0 || [...(ctx.riding?.values() ?? [])].some((r) => ctx.paused?.get(r.item.number) !== r.head);
+
+/**
  * The members of `car` as its landing and its CI writes are granted for them: `car` names the car on each member it may land although
  * newer commits were pushed: its CI started, and it holds no work of AutoCraft's for that PR's landing (mayStay; the stored
  * membership's `keeps` says the same, src/data/merge/facts.ts).

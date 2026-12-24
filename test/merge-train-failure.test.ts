@@ -12,6 +12,7 @@ import { queryDb } from "../src/db/query-db.ts";
 import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
+import { saveMainFailures } from "../src/data/merge/index.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
 import { carBaseline } from "../src/merge/train/redmain.ts";
 import { applyVerdict, decideFailure, endRows, handleFailures, rebuildWithTriageFix, splitParts, startLayers, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
@@ -837,6 +838,26 @@ test("a red car built on a car that landed is read against that car, also once r
     assert.deepEqual(await baseline(), [FLAKY], "it landed with a failure the default branch had");
     await queryDb(db).run(queryDb(db).k.insertInto("main_ci").values({ repo: REPO, head_sha: t.below.tip, branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: AT, headline: null, first_seen_at: AT, state_changed_at: AT, updated_at: AT }));
     assert.deepEqual(await baseline(), [], "the branch's own reading of the commit comes first");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a red-main PR whose car still fails what it is to repair is ejected after one rerun, though the default branch fails the same", async () => {
+  const db = await migrated();
+  try {
+    const target: FailingTest = { id: "t1", check: "gate", location: "src/other.ts:3" };
+    const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tip1", below: null, root: "main1", members: [member(1)], state: "open" }], AT, "test");
+    await queryDb(db).run(queryDb(db).k.insertInto("main_ci").values({ repo: REPO, head_sha: "main1", branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: AT, headline: null, first_seen_at: AT, state_changed_at: AT, updated_at: AT }));
+    await saveMainFailures(db, { repo: REPO, headSha: "main1", state: "read", keys: { gate: { steps: [], tests: ["t1"], summary: null, bad: null, runId: 1 } }, reason: null, readAt: AT });
+    const w = worldOf(db, [{ ...waiting(1), redMain: [target] }]);
+    w.failing.set("tip1", [target]);
+    const pass = async (reading: CarCiReading) => handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[car!.id, reading]]), { culprit: null, readLog: async () => null, start: startInto(w), rebuild: REBUILD });
+    await pass(failed());
+    assert.deepEqual([w.reran.length, w.events.filter((e) => e.kind === "ejected").length], [1, 0]);
+    await pass(failed("2026-12-01T10:40:00.000Z"));
+    assert.deepEqual(w.events.flatMap((e) => (e.kind === "ejected" ? [e.item.number] : [])), [1]);
+    assert.deepEqual([w.reran.length, (await loadTrain(db, REPO)).cars.length], [1, 0]);
   } finally {
     await db.close();
   }
