@@ -53,7 +53,7 @@ import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { PUSHED_SINCE, rebuildServes, ridesIn } from "./riding.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
@@ -859,8 +859,6 @@ async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string 
   return null;
 }
 
-const isPaused = (c: Car): boolean => c.summary?.startsWith(PAUSED_NOTE) === true;
-
 /**
  * Cancels the CI of every car above red car `car` whose CI started and that is not paused yet, and marks it paused, while the car's
  * triage session runs: a fix, an ejection or a split rebuilds or ends the cars above, and otherwise they are rebuilt as they were
@@ -899,11 +897,12 @@ async function holdsPause(ctx: PassCtx, c: Car, readings: ReadonlyMap<number, Ca
  * The paused cars come back once no car below the lowest of them holds them (holdsPause: the triage ended with no fix, or its wait
  * ran out), and every car below has a reading (a read that failed waits for the next pass): that car and every car above it are
  * rebuilt on the same base, which starts their CI again. Cars that wait because one of them conflicts with the default branch
- * (outside.ts conflictAt) stay paused: that wait ends in a rebuild. The train after, or null when nothing came back. Cars the red car's verdict
+ * (outside.ts conflictAt) stay paused: that wait ends in a rebuild. So do all while a merge pause holds every PR (riding.ts
+ * rebuildServes): a rebuild would end them and start none. The train after, or null when nothing came back. Cars the red car's verdict
  * ended or rebuilt are no longer in the train.
  */
 async function resumePaused(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions): Promise<Train | null> {
-  if (ctx.dryRun) return null;
+  if (ctx.dryRun || !rebuildServes(ctx)) return null;
   const stack = stackOf(train);
   const from = stack.findIndex(isPaused);
   const conflict = conflictAt(ctx, train);
@@ -1226,18 +1225,22 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     const fixing = await carFixed(ctx, train, car, o);
     if (fixing) return { train: fixing, red: fixing.cars.find((c) => c.id === car.id) ?? null };
   }
+  // A car whose CI never ran waits while every PR is paused (pass.ts readCars): only a triage it already had goes on.
+  if (neverRan(reading) && !rebuildServes(ctx) && !ctx.dryRun) return { train, red: null };
   let facts = await failureFacts(ctx, train, car, reading, { ...o, readings });
   if (!(facts.failing !== "unread" && facts.failing.length) && reading.untested && !ctx.dryRun) {
-    // Only other checks failed, with nothing known to be new, and the car's CI did not run: it is under the report bound (pass.ts readCars).
+    // Only other checks failed, with nothing known to be new, and the car's CI did not run: it is under the report bound (pass.ts readCars),
+    // unless the car is paused: resumePaused brings it back.
+    if (isPaused(car)) return { train, red: null };
     const at = ctx.now.toISOString();
     const v = silentCar(car, ctx.params.ciMs, ctx.now, true);
     if (v.kind === "wait") {
       if (car.summary !== v.note) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: v.note }, onlyIf: ACTIVE_BATCH }]);
       return { train, red: null };
     }
+    // With every PR paused a rebuild would end the cars and start none, and a failure would be acted on with no PR to go on with.
+    if (!rebuildServes(ctx)) return { train, red: null };
     if (v.kind === "rebuild") {
-      // With every PR paused a rebuild would end the cars and start none.
-      if (!rebuildServes(ctx)) return { train, red: null };
       return { train: await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: v.note, cause: "silent" }, { ...o.rebuild, silent: new Set([...o.silent ?? [], car.id]) }), red: null };
     }
     if (!car.failedJob?.startsWith(SILENT_NOTE)) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: v.note, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);

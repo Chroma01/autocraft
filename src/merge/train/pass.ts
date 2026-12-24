@@ -22,7 +22,7 @@ import { BatchGit } from "../batch-git.ts";
 import { mergeCheckOn } from "../check.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
-import { CONFLICT_NOTE, githubCarCi, heldForTriage, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
+import { CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
@@ -773,7 +773,10 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
  * they are (a conflict was seen, or the bound is over): a rebuild gives them a new PR, but one made because the default branch moved, or
  * to end a conflict with it, reuses every PR, since it pushes a new commit to each. `silent`: those of them the bound is over for.
  * `asks`: GitHub had no answer yet, so the next pass asks again. While a merge pause holds every PR (riding.ts rebuildServes) nothing is
- * rebuilt here: that would end the cars and start none. The pass after the pause does it.
+ * rebuilt or failed here: a rebuild would end the cars and start none. The pass after the pause does it.
+ *
+ * The report bound does not count for a car paused for a red car below it (failure.ts pauseAbove), whose note took the place of the one
+ * that said why no CI ran: failure.ts resumePaused brings it back, on a new PR since no CI ran on this one.
  */
 async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: RebuildOptions): Promise<{ train: Train; readings: Map<number, CarCiReading>; newPr: Set<number>; silent: Set<number>; asks: boolean }> {
   const readings = new Map<number, CarCiReading>();
@@ -787,7 +790,7 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
   for (const car of stack) {
     const r = read.get(car.id);
     if (!r || r instanceof Error || !(r.untested || r.state === "none")) continue;
-    if (r.conflicts || car.summary?.startsWith(CONFLICT_NOTE)) newPr.add(car.id);
+    if (r.conflicts || car.summary?.startsWith(CONFLICT_NOTE) || isPaused(car)) newPr.add(car.id);
     else if (silentCar(car, ctx.params.ciMs, ctx.now).kind !== "wait") { newPr.add(car.id); silent.add(car.id); }
   }
   // What the cars wait for, stored in one write once every car was looked at.
@@ -846,10 +849,12 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
       continue;
     }
     if (r.state === "none" || (r.untested && r.state !== "failed")) {
+      if (isPaused(car)) continue;
       const v = silentCar(car, ctx.params.ciMs, ctx.now, r.untested);
       // Right after its start no check has reported yet, which says nothing.
       if (v.kind === "wait") { if (!startedNow(car) && !heldForTriage(car)) wait(car, v.note); continue; }
-      if (v.kind === "rebuild" && !rebuildServes(ctx)) continue;
+      // A failed car whose triage was asked goes on to the failure step, which follows that triage.
+      if (!rebuildServes(ctx) && (v.kind === "rebuild" || !heldForTriage(car))) continue;
       // A moved car above it that waits for its triage is rebuilt in its place with its triage kept (outside.ts rebuildUnder).
       if (v.kind === "rebuild") { await noted(); return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, newPr, silent: new Set([...silent, car.id]) }), readings, newPr, silent, asks }; }
       const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
