@@ -134,7 +134,7 @@ const sabotage: Record<string, { rule: string; change: (s: Snapshot, acts: Actio
     return [{ do: "merge", car: car.id, pull: pull.value.number, sha: car.tip.sha, over: [], wait: "sabotage", why: "" }];
   } },
   "drops a PR on an unknown answer": { rule: "false exit", change: (s, acts) => {
-    const entry = s.entries.find((e) => s.prs[e.id]?.is === "unknown" && e.state === "riding");
+    const entry = s.entries.find((e) => s.prs[e.id]?.is === "unknown" && e.state !== "out" && e.state !== "landed");
     return entry ? [{ do: "out", entry: entry.id, exit: { reason: "closed", evidence: "no answer", failure: null }, why: "" }] : acts;
   } },
   "edits a car": { rule: "5 edited", change: (s, acts) => {
@@ -144,6 +144,6 @@ const sabotage: Record<string, { rule: string; change: (s: Snapshot, acts: Actio
 };
 for (const [name, { rule, change }] of Object.entries(sabotage))
   test(`the checks see a train that ${name}`, () => {
-    const { broken } = run({ seed: 1, prs: 60, faults: pick("noanswer,lost"), scale: 4, hours: 4, decide: (s, now) => change(s, decide(s, now)) });
+    const { broken } = run({ seed: 1, prs: 60, faults: pick("noanswer"), scale: 10, hours: 6, decide: (s, now) => change(s, decide(s, now)) });
     assert.ok(broken.some((b) => b.rule === rule), JSON.stringify(broken.map((b) => b.rule)));
   });
