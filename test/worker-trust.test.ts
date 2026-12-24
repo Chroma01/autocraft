@@ -7,6 +7,7 @@ import { claim, createTask } from "../src/build/tasks.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
 import { setFeature } from "../src/build/features.ts";
 import { rustPlan } from "../src/worker/rust.ts";
+import { REPO_FILE_RETRY_MS } from "../src/core/repo-file-retry.ts";
 import { checkoutRefs, resolveGate } from "../src/worker/gate.ts";
 import { gateStepEnv } from "../src/worker/environment.ts";
 import { parseExtCheckouts } from "../src/worker/ext-checkouts.ts";
@@ -80,8 +81,8 @@ test("a build reads its workflow file again after a passing GitHub error, and en
       return new Response("", { status: a });
     }) as unknown as typeof fetch;
     let done = false;
-    const run = resolveGate("app", sha("b"), (r) => `acme/${r}`, { workflow, checkouts: [] }, fake).finally(() => { done = true; });
-    run.catch(() => {});
+    const run = resolveGate("app", sha("b"), (r) => `acme/${r}`, { workflow, checkouts: [] }, fake, REPO_FILE_RETRY_MS).finally(() => { done = true; });
+    void run.catch(() => {});
     while (!done) {
       await new Promise((r) => setImmediate(r));
       t.mock.timers.tick(60_000);

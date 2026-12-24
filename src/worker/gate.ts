@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { REPO_FILE_RETRY_MS } from "../core/repo-file-retry.ts";
 import { noCheckouts, parseGateWorkflow, reservedEnv, type CheckoutRef, type ExtCheckout, type GateConfig } from "./ext-checkouts.ts";
 // The CI gate of a repo, read from its default branch so a task's environment matches upstream CI
 // on Linux: apt packages, the configured extra checkouts (ext-checkouts.ts), and the gate's extra env.
@@ -193,8 +192,8 @@ const RAW = "https://raw.githubusercontent.com";
 /** An answer another try may change: a rate limit, a timeout or a server error. */
 const passing = (status: number): boolean => status === 408 || status === 429 || status >= 500;
 
-/** The file at `url`, or null when there is none. A read that failed for a passing reason is tried again (REPO_FILE_RETRY_MS). */
-async function getText(url: string, fetchImpl: typeof fetch): Promise<string | null> {
+/** The file at `url`, or null when there is none. A read that failed for a passing reason is tried again after each of `waits`. */
+async function getText(url: string, fetchImpl: typeof fetch, waits: readonly number[]): Promise<string | null> {
   const name = url.replace(RAW, "");
   for (let failed = 0; ; failed++) {
     let error: Error;
@@ -205,15 +204,15 @@ async function getText(url: string, fetchImpl: typeof fetch): Promise<string | n
         const text = await res.text();
         if (text.length <= MAX_YAML_BYTES) return text;
         error = new Error(`${name}: file is too large`);
-        failed = REPO_FILE_RETRY_MS.length;
+        failed = waits.length;
       } else {
         error = new Error(`${name}: HTTP ${res.status}`);
-        if (!passing(res.status)) failed = REPO_FILE_RETRY_MS.length;
+        if (!passing(res.status)) failed = waits.length;
       }
     } catch (e) {
       error = new Error(`${name}: ${(e as Error).message}`, { cause: e });
     }
-    const wait = REPO_FILE_RETRY_MS[failed];
+    const wait = waits[failed];
     if (wait === undefined) throw error;
     await new Promise((r) => setTimeout(r, wait));
   }
@@ -222,26 +221,26 @@ async function getText(url: string, fetchImpl: typeof fetch): Promise<string | n
 /**
  * The gate environment of `repo` at `sha` (the task's base commit), with every configured checkout's commit, or null when no
  * gate workflow is configured, the repo has no `.github/workflows/ci.yml` or it does not call the gate. A network or HTTP
- * error that lasts through the retries throws, so a task never runs in a stock environment by accident.
+ * error that lasts through `waits` (none for a caller with a backoff of its own) throws, so a task never runs in a stock environment by accident.
  */
-export async function resolveGate(repo: string, sha: string, slugOf: (repo: string) => string, config: GateConfig, fetchImpl: typeof fetch = fetch): Promise<GateEnv | null> {
+export async function resolveGate(repo: string, sha: string, slugOf: (repo: string) => string, config: GateConfig, fetchImpl: typeof fetch = fetch, waits: readonly number[] = []): Promise<GateEnv | null> {
   const workflow = config.workflow === null ? null : parseGateWorkflow(config.workflow);
   if (!workflow || !/^[A-Za-z0-9._-]{1,100}$/.test(repo) || !SHA.test(sha)) return null;
-  const ci = await getText(`${RAW}/${slugOf(repo)}/${sha}/.github/workflows/ci.yml`, fetchImpl);
+  const ci = await getText(`${RAW}/${slugOf(repo)}/${sha}/.github/workflows/ci.yml`, fetchImpl, waits);
   const call = ci === null ? null : parseGateCall(ci, config.workflow!);
   if (!call) return null;
-  const gate = await getText(`${RAW}/${workflow.owner}/${workflow.repo}/${call.ref}/${workflow.path}`, fetchImpl);
+  const gate = await getText(`${RAW}/${workflow.owner}/${workflow.repo}/${call.ref}/${workflow.path}`, fetchImpl, waits);
   if (gate === null) throw new Error(`the gate workflow ${workflow.owner}/${workflow.repo}/${workflow.path} was not found at ${call.ref}`);
   const g = gateEnv(call, parseGateDefaults(gate), repo, config.checkouts);
   // A commit named in a file comes from the base commit, so a PR cannot make the host download a commit of its choosing.
-  for (const c of g.checkouts) if (c.entry.refFile !== undefined) c.ref = await resolveRefFile(repo, sha, c.entry.refFile, slugOf, fetchImpl);
+  for (const c of g.checkouts) if (c.entry.refFile !== undefined) c.ref = await resolveRefFile(repo, sha, c.entry.refFile, slugOf, fetchImpl, waits);
   return { ...g, gateSha256: createHash("sha256").update(gate).digest("hex") };
 }
 
 /** The commit in `file` at `sha` (the task's base commit), or null when the repo has no such file or it is not one commit id. */
-export async function resolveRefFile(repo: string, sha: string, file: string, slugOf: (repo: string) => string, fetchImpl: typeof fetch = fetch): Promise<string | null> {
+export async function resolveRefFile(repo: string, sha: string, file: string, slugOf: (repo: string) => string, fetchImpl: typeof fetch = fetch, waits: readonly number[] = []): Promise<string | null> {
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(repo) || !SHA.test(sha)) return null;
-  const text = await getText(`${RAW}/${slugOf(repo)}/${sha}/${file}`, fetchImpl);
+  const text = await getText(`${RAW}/${slugOf(repo)}/${sha}/${file}`, fetchImpl, waits);
   const rev = text === null ? "" : text.replace(/\s+/g, "");
   return SHA.test(rev) ? rev : null;
 }
