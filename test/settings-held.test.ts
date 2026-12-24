@@ -109,11 +109,15 @@ test("a pulse's marks let a job read the switches from memory, and end the readi
     mock.timers.tick(CONFIRMED_MS);
     assert.equal(await on(), true, "without a pulse the switch comes from the table");
 
-    // The process's own write of a known key is read back without another read of the table.
+    // The process's own write of a known key is read back without another read of the table, once the re-read the pulse started is
+    // over: one that ends during the write has read the table as it was before, so the write is not added to it.
     await pulse();
-    await soon(async () => (await a.meter(() => Promise.all([settingsReading(a), loadTrackedRepos(a)]))).stats.statements === 0, "the re-read the pulse started is over");
-    const own = await a.meter(async () => { await writeSetting(a, "core_due_at", "x"); return await setting(a, "core_due_at"); });
-    assert.deepEqual([own.value, own.stats.statements], ["x", 1]);
+    await soon(async () => {
+      await Promise.all([settingsReading(a), loadTrackedRepos(a)]);
+      const own = await a.meter(async () => { await writeSetting(a, "core_due_at", "x"); return await setting(a, "core_due_at"); });
+      assert.equal(own.value, "x");
+      return own.stats.statements === 1;
+    }, "the process's own write is read back from memory");
 
     await a.write(async () => {
       await writeSetting(a, "core_due_at", "y");
