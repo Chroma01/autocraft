@@ -79,7 +79,8 @@ function cleanUp(v: View): void {
     // The rerun tells whether an entry that went out by the model's word was named rightly.
     const failures = v.s.culprits.flatMap(({ out }) => (out?.failure?.source === "model" && out.failure.sha === sha ? [out.failure] : []));
     const checks = checksOf(tip);
-    if (failures.some(({ signature }) => !mayTry(v, `rerun:${sha}`) || rerunOf(signature, checks, v.s.train, v.now) === "running")) continue;
+    const reruns = failures.map(({ signature }) => rerunOf(signature, checks, v.s.train, v.now));
+    if (reruns.some((rerun) => rerun === "running" || rerun === "to start" || !mayTry(v, `rerun:${sha}`))) continue;
     const givenUp = logsGivenUp(v.s, sha, v.now);
     if (failuresOf(tip).some(({ name, attempt }) => attempt.failure?.is !== "known" && !givenUp(name, attempt.n))) continue;
     const act = isRunning(tip) ? ({ do: "cancel", wait: `cancel:${sha}` } as const) : ({ do: "delete branch", wait: `delete:${sha}` } as const);
@@ -142,6 +143,7 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
   const unknown = unknowns(v);
   for (const [what, why] of unknown) if (mayTry(v, what)) v.acts.push({ do: "wait", wait: what, why });
   for (const wait of v.s.waits) {
+    if (v.acts.some((act) => "wait" in act && act.wait === wait.what)) continue;
     const open = READS.includes(wait.what.split(":")[0] ?? "") ? unknown.has(wait.what) : stillOpen(v, wait.what, isStale);
     if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });
     if (open === false || !shouldTell(wait, v.now)) continue;

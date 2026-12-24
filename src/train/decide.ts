@@ -1,12 +1,12 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
-import { baselineOf, provesFailure, readChecks, rerunOf, sameFailure, type Failed } from "./checks.ts";
+import { baselineOf, failedOnce, provesFailure, readChecks, rerunOf, sameFailure, type Failed } from "./checks.ts";
 import { conflictExit, culpritExit, exitOf, landingBar, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { overdue, settled } from "./retry.ts";
 import {
-  ask, baseTrees, baseUnknown, causes, entryOf, failsFromOutside, isLive, isOut, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
+  DAY_MS, ask, baseTrees, baseUnknown, causes, entryOf, failsFromOutside, isLive, isOut, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   readOf, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
@@ -327,7 +327,7 @@ function actOn(v: View, at: number, car: Car): boolean {
 /** The default branch is red. A person hears of each such failure once a day, whether or not cars can land over it. */
 function tellOutside(v: View, car: Car, signature: string): void {
   const body = `The merge train's commit ${car.tip.sha} fails, and so does the code under it without any PR:\n${signature}`;
-  tell(v, `outside:${Math.floor(v.now / 86_400_000)}:${signature}`, null, body, "the base fails too");
+  tell(v, `outside:${Math.floor(v.now / DAY_MS)}:${signature}`, null, body, "the base fails too");
 }
 
 function modelMayStillAnswer(v: View, car: Car, failed: Failed): boolean {
@@ -386,13 +386,15 @@ function clearByBaseline(v: View): void {
   }
 }
 
-/** The model named them for a failure that then passed on the same commit: it was flaky. */
+/** The model named them for a failure that then passed on the same commit: it was flaky. So the failed jobs always run once more. */
 function clearByRerun(v: View): void {
   for (const culprit of v.s.culprits) {
     const failure = culprit.out?.failure;
     const tip = v.s.tips.find((one) => one.sha === failure?.sha);
     if (failure?.source !== "model" || tip?.checks.is !== "known") continue;
-    if (rerunOf(failure.signature, tip.checks.value, v.s.train, v.now) !== "passed") continue;
+    const again = rerunOf(failure.signature, tip.checks.value, v.s.train, v.now);
+    if (again === "to start") rerun(v, tip.sha, failedOnce(tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
+    if (again !== "passed") continue;
     admitAgain(v, culprit, failure.signature, "the check it went out for passed when it ran again on the same commit");
   }
 }
