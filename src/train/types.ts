@@ -123,7 +123,10 @@ export type Snapshot = {
   /** Whether the bottom car's `on` and every `sync` of the line are in the default branch. "No" needs two reads by different routes. */
   rooted: Answer<boolean>;
   landedToday: number;
-  /** Commits whose car branch still exists although no live car has them as tip. */
+  /**
+   * Commits whose car branch still exists, that are the tip of a retired or landed car or of a finished build, and that no live
+   * car has as tip. Never a branch that only a running build knows. decide spares a build that can still become a car.
+   */
   leftovers: string[];
 };
 

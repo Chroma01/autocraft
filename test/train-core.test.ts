@@ -247,13 +247,9 @@ test("a green car does not land while one of the five conditions is missing or u
     change(s);
     assert.deepEqual(landings(step(s)), [], why);
   }
-});
-
-test("reads older than a minute are read again before a landing", () => {
-  const s = oneCar(2, ["ok"]);
-  s.prs[2] = known(read(2, { at: NOW - 5 * MIN }));
-  const acts = step(s);
-  assert.deepEqual([landings(acts), pick(acts, "read").map((act) => act.entries)], [[], [[2]]]);
+  const old = oneCar(2, ["ok"]);
+  old.prs[2] = known(read(2, { at: NOW - 5 * MIN }));
+  assert.deepEqual([landings(step(old)), pick(step(old), "read").map((act) => act.entries)], [[], [[2]]]);
 });
 
 test("a landing without an answer is settled by the pull request itself", () => {
@@ -409,6 +405,21 @@ test("a repository that wants branches up to date gets a sync car on top of a gr
   s.tips = [tip("car1", check("test", "ok"), { behind: known("commits") })];
   assert.deepEqual(landings(step(s)), []);
   assert.deepEqual(untilCars(s).insert.map((one) => [one.on, one.sync?.sha, one.members]), [["car1", "main1", []]]);
+});
+
+test("the branch of a build stays until it is a car, and goes when it can no longer become one", () => {
+  const waiting = snapshot({ entries: [entry(1, { state: "waiting", carId: null })] });
+  const branches = (s: Snapshot): Snapshot => {
+    const shas = s.jobs.flatMap((job) => (job.kind === "build" && job.result ? [job.result.tip.sha] : []));
+    return { ...s, leftovers: shas, tips: [...s.tips, ...shas.map((sha) => tip(sha, [], { pull: known(null) }))] };
+  };
+  const built = branches(finishJobs(apply(waiting, step(waiting))));
+  assert.deepEqual(step(built).map((act) => act.do), ["cars"]);
+  const paused = structuredClone(built);
+  paused.train.paused = true;
+  assert.deepEqual(step(paused), []);
+  paused.prs[1] = known(read(1, { state: "closed" }));
+  assert.deepEqual(pick(step(paused), "delete branch").map((act) => act.sha), built.leftovers);
 });
 
 test("a run nobody needs is cancelled only when its failures are read", () => {

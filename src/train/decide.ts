@@ -543,11 +543,31 @@ const failuresOf = (tip: Tip) =>
     return attempt ? [{ name, attempt }] : [];
   });
 
-/** Cancel the runs of commits no car has any more, once their failures are read; then delete the branches. */
+/** Commits that are the tip of a car, or of a finished build that can still become one: its entries live and it stands on the line. */
+function wantedTips(v: View): Set<string> {
+  const cars = [...v.s.cars, ...v.acts.flatMap((act) => (act.do === "cars" ? act.insert : []))];
+  const wanted = new Set(cars.map((car) => car.tip.sha));
+  const ground = new Set([...wanted, ...cars.flatMap((car) => [car.on, car.base.sha, ...(car.sync ? [car.sync.sha] : [])])]);
+  if (v.s.head.is === "known") ground.add(v.s.head.value.sha);
+  // In the order they were asked for, so a build on another build's tip comes after it.
+  for (const job of v.s.jobs.toSorted((a, b) => a.requestedAt - b.requestedAt)) {
+    if (job.kind !== "build" || !job.result || !ground.has(job.input.on)) continue;
+    const { sha } = job.result.tip;
+    // A probe that had a pull request was a car already.
+    const wasCar = job.input.probe !== null && pullOf(v.s.tips.find((tip) => tip.sha === sha));
+    if (!wasCar && job.result.placed.every((id) => isLive(entryOf(v, id)) && !v.leaving.has(id))) [wanted, ground].forEach((set) => set.add(sha));
+  }
+  return wanted;
+}
+
+/** Cancel the runs of commits nobody wants any more, once their failures are read; then delete the branches. */
 function cleanUp(v: View): void {
+  const wanted = wantedTips(v);
+  // A build pushes before it has a result, and may make a commit again that an old car had.
+  const building = v.s.jobs.some((job) => job.kind === "build" && !job.result);
   for (const sha of v.s.leftovers) {
     const tip = v.s.tips.find((one) => one.sha === sha);
-    if (tip?.checks.is !== "known" || v.s.cars.some((car) => car.tip.sha === sha)) continue;
+    if (tip?.checks.is !== "known" || wanted.has(sha) || (building && !isRunning(tip))) continue;
     if (failuresOf(tip).some(({ attempt }) => attempt.failure?.is !== "known")) continue;
     const act = isRunning(tip) ? ({ do: "cancel", wait: `cancel:${sha}` } as const) : ({ do: "delete branch", wait: `delete:${sha}` } as const);
     if (mayTry(v, act.wait)) v.acts.push({ ...act, sha, why: "no live car has this commit" });
