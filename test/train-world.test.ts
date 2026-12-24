@@ -54,6 +54,8 @@ async function setup() {
     if (/check-runs/.test(what)) return ok({ total_count: github.runs.length, check_runs: github.runs.map((run) => ({ id: run.id, name: run.name, status: run.conclusion ? "completed" : "in_progress", conclusion: run.conclusion, started_at: iso(run.started), completed_at: run.conclusion ? iso(run.started + 60_000) : null, details_url: `https://github.com/x/y/actions/runs/${run.id}/job/${run.id}`, app: { slug: "github-actions" }, check_suite: { id: 1 } })) });
     if (/\/logs --allow-escape-sequences$/.test(what)) return ok(github.log);
     if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
+    if (/^run rerun/.test(what)) return ok("");
+    if (/actions\/runs\/\d+( |$)/.test(what)) return ok({ head_sha: github.pulls[0]!.head, status: "completed", conclusion: "failure", run_attempt: 1 });
     if (/^pr create/.test(what)) {
       const ref = args[args.indexOf("--head") + 1]!;
       if (github.pulls.some((pull) => pull.ref === ref && pull.state === "OPEN")) return no(422, "a pull request already exists");
@@ -152,6 +154,10 @@ test("a broken, short or old answer is unknown, and none makes the read throw", 
   const later = { ...rows, tips: whole.tips };
   assert.deepEqual((await read((what) => (what.includes("check-runs") ? no(502) : null), later)).tips[0]!.checks, whole.tips[0]!.checks, "a run that has ended keeps its result");
   s.github.runs.push({ id: 9, name: "test", conclusion: null, started: NOW + 90_000 });
+  const gone = { ...rows, cars: [], tips: [{ ...whole.tips[0]!, pull: { is: "known", value: { number: 900, state: "closed", openedAt: NOW } } } satisfies Tip] };
+  const attempts = async (from: Rows) => value((await read(() => null, from)).tips[0]!.checks)[0]!.attempts.length;
+  const culprit: Entry = { ...rows.entries[0]!, state: "out", out: { reason: "culprit", evidence: "", failure: { sha, signature: "test", source: "model" } } };
+  assert.deepEqual([await attempts(gone), await attempts({ ...gone, culprits: [culprit] })], [1, 2], "the commit a culprit went out for is read on");
   const running = { ...rows, tips: (await read(() => null, later)).tips };
   s.github.runs = [];
   assert.equal((await read(() => null, running)).tips[0]!.checks.is, "unknown", "checks we saw are gone from the answer");
@@ -179,6 +185,12 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal((await writes.merge(merge)).is, "known");
   assert.equal(s.main(), landed);
   assert.equal(s.github.calls.filter((what) => /\/merge /.test(what)).length, 1);
+  s.at(["update-ref", "-d", `refs/heads/${carBranch(sha)}`]);
+  s.github.runs.push({ id: 5, name: "test", conclusion: "failure", started: NOW });
+  const rerun = { do: "rerun" as const, why: "", sha, checks: [{ name: "test", attempt: 1 }], wait: "w" };
+  assert.equal((await new TrainWrites(s.reach, { ...rows, cars: [] }).rerun(rerun)).is, "known", "a commit whose car is retired runs again");
+  assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha, "its branch is pushed again first");
+  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --failed/.test(what)).length, 1);
   s.at(["update-ref", `refs/heads/${carBranch(sha)}`, s.base]);
   assert.equal((await writes.push(sha)).is, "refused", "the branch is at another commit");
 
