@@ -108,16 +108,16 @@ export function askedOf(before: ItemRow, o: { row: ItemRow; tasks: readonly Task
  * Whether `ride` goes on once next() gave `n`: until the PR is queued at the riding head again, whose queue mark then takes over, or a
  * person asks for work or for a full review before the merge (`said`) on that version: at the head they were shown, else the PR's own.
  * What they ask for on a newer head the item knows is on the newer commits. With the PR's own head back at the riding one, what is
- * still open of it ends the ride too (openAsks), and so does a new failure of its own CI there (`ciFailed`, next.ts newOwnFailure), as
- * for any PR in a car. The author putting the branch back to the riding head ends nothing by itself, nor does a review AutoCraft
- * starts there.
+ * still open of it ends the ride too (openAsks), and so do a new failure of its own CI there (`ciFailed`, next.ts newOwnFailure) and
+ * content there that the automatic rule leaves to a person (PrFacts.sensitive), as for any PR in a car. The author putting the branch
+ * back to the riding head ends nothing by itself, nor does a review AutoCraft starts there.
  */
 export function ridesOn(ride: MergeRiding, f: Facts, n: Next, o: { said: PersonAsk | null; ciFailed: boolean }): boolean {
   if (n.type === "merge" || f.kind !== "pr") return false;
   const { said } = o;
   const at = said?.head ?? f.github.head;
   if (said && (said.review || said.work) && (at === ride.head || !ride.newer.includes(at))) return false;
-  return f.github.head !== ride.head || !(o.ciFailed || openAsks(ride, f));
+  return f.github.head !== ride.head || !(o.ciFailed || (Array.isArray(f.sensitive) && f.sensitive.length > 0) || openAsks(ride, f));
 }
 
 /**

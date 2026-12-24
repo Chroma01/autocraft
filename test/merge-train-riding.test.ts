@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { countMerges, loadTrain, savePrHeadFailures } from "../src/data/merge/index.ts";
-import { installFactsDeps } from "../src/item/facts.ts";
+import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
 import { views } from "../src/item/view.ts";
@@ -16,7 +16,7 @@ import { asJob } from "./budgets/budget.ts";
 import { carWorld, headOf, leaveQueue, onePass, PASS_AT, TIP } from "./helpers/train-world.ts";
 import type { World } from "./world-db.ts";
 
-afterEach(() => { installFactsDeps({}); forgetTold(); });
+afterEach(() => { installFactsDeps({}); forgetFactsCaches(); forgetTold(); });
 
 const PR = { repo: "app", number: 1 };
 const NEW = "f".repeat(40);
@@ -367,6 +367,25 @@ test("the PR's own CI failing at the newer commits leaves the approved version l
     await savePrHeadFailures(w.db, { repo: "app", headSha: head, state: "read", keys: { test: { steps: [], tests: ["parses_flag"], summary: null, bad: null, runId: null, run: null } }, reason: null, readAt: at(4) });
     await recheckItem(w.db, PR, at(5), "recheck");
     if (head === NEW) assert.equal((await w.rows("SELECT id FROM tasks WHERE number = 1 AND kind = 'ci-fix' AND state = 'queued'")).length, 1, "the newer commits get their CI fix meanwhile");
+    const { writes } = await pass(w, true, head);
+    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), head === NEW);
+    await w.db.close();
+  }
+});
+
+test("content the automatic rule leaves to a person keeps the approved version from landing only once the branch is back at it", async () => {
+  for (const head of [NEW, headOf(1)]) {
+    const w = await carWorld(2);
+    await w.db.prepare("UPDATE item_state SET approved_by = ?, started_by = ? WHERE number = 1").run(AUTO_RULE, AUTO_RULE);
+    forgetFactsCaches();
+    await push(w);
+    assert.equal((await row(w)).mergeRiding?.head, headOf(1));
+    // The check reads the heads again, with rules or workflows that now find something.
+    forgetFactsCaches();
+    installFactsDeps({ sensitive: async () => ["changes the README"] });
+    await mirrorAt(w, head);
+    await w.db.prepare("UPDATE item_state SET accepted_head = ? WHERE number = 1").run(head);
+    await recheckItem(w.db, PR, at(5), "recheck");
     const { writes } = await pass(w, true, head);
     assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), head === NEW);
     await w.db.close();
