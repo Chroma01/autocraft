@@ -116,8 +116,11 @@ export function checkLabel(name: string): string {
   return /\(([^()]*)\)\s*$/.exec(name)?.[1]?.trim() ?? "";
 }
 
-/** Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer serves one. */
-async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
+/**
+ * Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer
+ * serves one. `lateUnread`: the kept ones lack a check that failed after they were read, whose log cannot be read yet.
+ */
+async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures; lateUnread?: true } | { why: string; permanent: boolean }> {
   const view = await MainView.load(db, repo);
   const stored = view.failures(sha);
   // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
@@ -126,7 +129,14 @@ async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional:
   if (stored?.state === "read" && !late.length) return { keys: stored.keys };
   if (stored?.state === "gone") return { why: `main's failure log: ${stored.reason ?? "gone"}`, permanent: true };
   const reading = await readFailure(gh, repo, sha, optional, compareRead(db, repo, sha));
-  if (reading.kind === "unread" && stored?.state === "read") return { keys: stored.keys };
+  if (reading.kind === "unread" && stored?.state === "read") {
+    if (!reading.permanent) return { keys: stored.keys, lateUnread: true };
+    // A log GitHub no longer serves is not asked for again: its check stands by its name, as one that cannot be compared.
+    const readable = headFailures({ head: sha, checks: reading.failure.checks.filter((c) => c.steps.length) });
+    const keys = { ...stored.keys, ...Object.fromEntries(late.map((n) => [n, readable[n] ?? { ...NO_RUN, bad: oneLine(reading.why) }])) };
+    await saveMainFailures(db, { repo, headSha: sha, state: "read", keys, reason: null, readAt: at });
+    return { keys };
+  }
   if (reading.kind === "unread") {
     const why = oneLine(reading.why);
     await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
@@ -211,11 +221,12 @@ export const UNREAD_BOUND_MS = 24 * 3600_000;
 /**
  * Core v2 (design 4.3): reads the failing tests and locations of the default-branch head `sha` once and stores them (keyed by test id
  * or location, whatever check reported them). The emitter calls it when a head settles red; a log that cannot be read is stored
- * unread and read again when this runs again.
+ * unread and read again when this runs again. `unread` also while the log of a check that failed after the stored read cannot be
+ * read: what is stored stays as it is until then.
  */
 export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date()): Promise<"read" | "unread" | "gone"> {
   const r = await mainFailures(db, gh, repo, sha, await optionalChecks(db, repo), now.toISOString());
-  if ("keys" in r) return "read";
+  if ("keys" in r) return r.lateUnread ? "unread" : "read";
   return r.permanent ? "gone" : "unread";
 }
 
