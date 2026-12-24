@@ -40,6 +40,8 @@ export class Sim {
   train: Train;
   readonly entries = new Map<number, Entry>();
   readonly live = new Map<number, Entry>();
+  /** The last entry of each pull request. */
+  readonly newest = new Map<number, number>();
   readonly cars = new Map<string, Car>();
   readonly verdicts: Verdict[] = [];
   readonly jobs = new Map<string, Job>();
@@ -186,6 +188,7 @@ export class Sim {
   }
   admit(entry: Pick<Entry, "pr" | "sha" | "approval" | "needsPin" | "after">, cleared: string[] = []): void {
     const id = ++this.lastEntry;
+    this.newest.set(entry.pr, id);
     // Whoever admits it read the pull request, so an answer from before that is known to be old.
     this.dirty.set(entry.pr, Math.max(this.dirty.get(entry.pr) ?? 0, this.world.state(this.world.prs.get(entry.pr)!).at));
     this.setEntry({ ...entry, id, seq: id, admittedAt: this.now, state: "waiting", carId: null, out: null, cleared });
@@ -346,8 +349,7 @@ export class Sim {
       return !last || last.read.is !== "known" || (this.dirty.get(e.pr) ?? 0) > last.seen || last.read.value.at < this.now - 10 * MIN;
     });
     if (due.length) this.readPrs(due);
-    const newest = new Map([...this.entries.values()].map((e) => [e.pr, e.id]));
-    const culprits = [...this.entries.values()].filter((e) => e.out?.reason === "culprit" && newest.get(e.pr) === e.id);
+    const culprits = [...this.newest.values()].map((id) => this.entries.get(id)!).filter((e) => e.out?.reason === "culprit");
     const head = this.readHead();
     const tipShas = new Set(cars.map((c) => c.tip.sha));
     const leftovers = this.faults.mode("branches", this.now, "read") === "ok" ? [...world.branches].filter((sha) => !tipShas.has(sha) && this.stored.has(sha)) : [];
@@ -356,11 +358,14 @@ export class Sim {
     for (const car of this.cars.values()) if (trees.has(car.tip.tree)) wanted.add(car.tip.sha);
     const bottom = cars.find((c) => c.kind === "train" && !cars.some((b) => b.id === c.parent));
     const clone = this.faults.hits("clone", this.faults.nth("clone"), this.now);
+    /** Work for entries that are gone is not read again. */
+    const matters = (job: Job) => job.result === null || (job.kind === "build" ? !job.input.entries.length || job.input.entries.some((id) => ids.has(id))
+      : job.kind === "resolution" ? ids.has(job.input.entry) : wanted.has(job.input.sha));
     const after = [...new Set(entries.flatMap((e) => e.after))];
     const day = Math.floor(this.now / (24 * HOUR));
     return Object.freeze({
       train: Object.freeze(this.train), entries, culprits, cars,
-      tips: [...wanted].map((sha) => this.readTip(world.get(sha), head)), verdicts: [...this.verdicts], jobs: [...this.jobs.values()], waits: [...this.waits.values()],
+      tips: [...wanted].map((sha) => this.readTip(world.get(sha), head)), verdicts: [...this.verdicts], jobs: [...this.jobs.values()].filter(matters), waits: [...this.waits.values()],
       told: [...this.outbox.keys()],
       prs: Object.fromEntries(entries.map((e) => [e.id, this.reads.get(e.id)?.read ?? unknown("not read")])),
       afterLanded: Object.fromEntries(after.map((n) => [n, this.faults.mode("after", this.now, "read") === "ok" ? known(this.landedOrClosed(n)) : unknown("no answer")])),

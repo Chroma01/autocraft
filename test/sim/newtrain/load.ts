@@ -132,15 +132,13 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
     at(sim.now + (2 + roll("rewind after") * 40) * MIN, () => { if (world.head() === commit) world.moveMain(before, sim.now); });
   });
 
-  // Admission: the webhook of an approval, and a look at everything each five minutes.
+  // Admission: the webhook of an approval, and a look at everything each minute.
 
-  const last = new Map<number, Entry>();
   const admit = () => {
-    for (const e of sim.entries.values()) last.set(e.pr, e);
     for (const pr of world.prs.values()) {
       const s = world.state(pr);
       if (!s.approval || s.state !== "open") continue;
-      const before = last.get(pr.n);
+      const before = sim.entries.get(sim.newest.get(pr.n) ?? 0);
       const same = before?.sha === s.approval.sha;
       if (same && (sim.live.has(before.id) || before.state === "landed")) continue;
       if (same && before.approval.at === s.approval.at && ["conflict", "culprit", "superseded"].includes(before.out!.reason)) continue;
@@ -157,6 +155,6 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
     }
   };
   const repaired = new Set<number>();
-  const every = () => { admit(); sim.at(sim.now + 30_000, every); };
+  const every = () => { admit(); sim.at(sim.now + MIN, every); };
   sim.at(10_000, every);
 }

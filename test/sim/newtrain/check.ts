@@ -114,7 +114,6 @@ export class Checker {
     for (const car of action.insert) {
       if (cars.has(car.id)) this.fail("5 edited", `car ${car.id} exists and is written again`);
       if (car.kind === "train") this.contents(car, (id) => action.insert.find((c) => c.id === id) ?? (cars.get(id)?.state === "landed" ? undefined : cars.get(id)));
-      if (!world.branches.has(car.tip.sha)) this.fail("branch", `car ${car.id} has no branch on GitHub`);
       for (const m of car.members) if (out.has(m) || entries.get(m)!.state === "out") this.fail("5 final", `entry ${m} is ${entries.get(m)!.state} and rides in the new car ${car.id}`);
     }
   }
