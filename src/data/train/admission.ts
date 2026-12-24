@@ -6,6 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import type { Effect } from "../../effects/contract.ts";
 import { itemId } from "../../item/contract.ts";
 import { OUTSIDE_READ_PREFIX } from "../../task/contract.ts";
+import { loadPrDeps, loadRepoDeps } from "../deps/index.ts";
 import { insertEffects } from "../effects/index.ts";
 import { itemsWithPending } from "../item/index.ts";
 import { loadOutsideReads } from "../task/index.ts";
@@ -20,10 +21,10 @@ const SKEW_MS = 2_000;
 export async function cleared(db: Db, repo: string, candidates: readonly Candidate[], now: number, ask: boolean): Promise<Candidate[]> {
   if (!candidates.length) return [];
   const q = queryDb(db), k = q.k as any;
-  const [reads, pending, busy] = await db.together(() => Promise.all([
+  const [reads, pending, prDeps, repoDeps, busy] = await db.together(() => Promise.all([
     loadOutsideReads(db, candidates.map((c) => ({ repo, number: c.pr }))),
     // A read that is still to come, and an event of the item the core has yet to take, such as a reading's.
-    itemsWithPending(db, repo),
+    itemsWithPending(db, repo), loadPrDeps(db, candidates.map((c) => ({ repo, number: c.pr }))), loadRepoDeps(db, { repos: [repo] }),
     q.all(k.selectFrom("effects").select("number").where("repo", "=", repo).where("kind", "=", "outside-read").where("state", "=", "pending")) as Promise<{ number: number }[]>,
   ]));
   const later = new Set([...pending, ...busy.map((r) => Number(r.number))]);
@@ -38,6 +39,13 @@ export async function cleared(db: Db, repo: string, candidates: readonly Candida
     asks.push({ item, as: null, key: `${OUTSIDE_READ_PREFIX}${itemId(item)}:${c.sha}:train:${failures}:${newest ?? ""}`, kind: "outside-read", head: c.sha, ...(read?.open && read.head === c.sha && newest !== undefined ? { after: newest } : {}) });
     return false;
   });
+  // The commit of a tracked repo it pins that the default branch does not: what a failure of a car with that pin may come from.
+  const pinned = new Set(repoDeps.flatMap((d) => d.pins.map((p) => `${p.repo} ${p.commit ?? p.ref}`)));
+  const needs = (c: Candidate): string | null => {
+    const deps = prDeps.get(itemId({ repo, number: c.pr }));
+    const pin = deps?.head === c.sha ? deps.pins.find((p) => !pinned.has(`${p.repo} ${p.commit ?? p.ref}`)) : undefined;
+    return pin ? pin.commit ?? pin.ref : null;
+  };
   if (ask) await insertEffects(db, asks, new Date(now).toISOString());
-  return clear;
+  return clear.map((c) => ({ ...c, needsPin: needs(c) }));
 }

@@ -4337,7 +4337,6 @@ CREATE TABLE IF NOT EXISTS train_entries (
   approved_at INTEGER NOT NULL,
   approved_how TEXT NOT NULL,         -- person | rule
   needs_pin TEXT,
-  after_prs TEXT NOT NULL DEFAULT '[]', -- JSON [number]: what must land first
   state TEXT NOT NULL CHECK (state IN ('waiting', 'riding', 'landed', 'out')),
   car_id TEXT,                        -- the car it rides in
   last_car TEXT,                      -- the newest car that has it as a member, whatever its state
@@ -4439,7 +4438,7 @@ CREATE TABLE IF NOT EXISTS train_outbox (
 CREATE TABLE IF NOT EXISTS train_told (
   repo TEXT NOT NULL,
   version INTEGER NOT NULL,           -- the version the step wrote on
-  body TEXT NOT NULL,                 -- JSON src/train/told.ts Told
+  body TEXT NOT NULL,                 -- JSON src/train/told.ts Told, with the time of the step
   PRIMARY KEY (repo, version)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS train_outbox_made ON train_outbox(repo, made_at);

@@ -22,7 +22,7 @@ const those = <I extends Result["is"]>(results: readonly Result[], kind: I) => r
 async function write(db: Db, repo: string, version: number | null, qs: Query[], prs: readonly number[] = [], losses: number | null = null): Promise<BatchResult[] | null> {
   const { k } = queryDb(db) as any;
   const next = (eb: any) => (version === null ? eb("version", "+", 1) : eb.case().when("version", "=", version).then(eb("version", "+", 1)).else(-1).end());
-  const guard = k.updateTable("train_state").set((eb: any) => ({ version: next(eb), ...(losses === null ? {} : { losses }) })).where("repo", "=", repo);
+  const guard = k.updateTable("train_state").set((eb: any) => ({ version: next(eb), format: FORMAT, ...(losses === null ? {} : { losses }) })).where("repo", "=", repo);
   try {
     return (await queryDb(db).batch([guard, ...qs], { locks: [mergeDomain(repo), ...prs.map((number) => itemDomain({ repo, number }))] })).slice(1);
   } catch (e) {
@@ -35,15 +35,15 @@ async function write(db: Db, repo: string, version: number | null, qs: Query[], 
 export async function setEngine(db: Db, repo: string, engine: "old" | "shadow" | "new", now: number): Promise<void> {
   const { k } = queryDb(db) as any;
   await queryDb(db).batch([k.insertInto("train_state").values({ repo, version: 1, format: FORMAT, losses: 0, engine, started_at: now })
-    .onConflict((oc: any) => oc.column("repo").doUpdateSet((eb: any) => ({ engine, started_at: now, violation: null, version: eb("train_state.version", "+", 1) })))], { locks: [mergeDomain(repo)] });
+    .onConflict((oc: any) => oc.column("repo").doUpdateSet((eb: any) => ({ engine, format: FORMAT, started_at: now, violation: null, version: eb("train_state.version", "+", 1) })))], { locks: [mergeDomain(repo)] });
 }
 
 /** Approvals become entries, in the given order. The next load has them. */
 export async function admit(db: Db, rows: Rows, candidates: readonly Candidate[], now: number): Promise<boolean> {
   const { insert } = maker(db, rows.repo);
   return await write(db, rows.repo, rows.train.version, candidates.flatMap((c) => insert("train_entries", [{
-    pr: c.pr, sha: c.sha, admitted_at: now, approved_by: c.approval.by, approved_at: c.approval.at, approved_how: c.approval.how, needs_pin: c.needsPin, after_prs: JSON.stringify(c.after), state: "waiting",
-  }], { pr: "bigint", sha: "text", admitted_at: "bigint", approved_by: "text", approved_at: "bigint", approved_how: "text", needs_pin: "text", after_prs: "text", state: "text" }))) !== null;
+    pr: c.pr, sha: c.sha, admitted_at: now, approved_by: c.approval.by, approved_at: c.approval.at, approved_how: c.approval.how, needs_pin: c.needsPin, state: "waiting",
+  }], { pr: "bigint", sha: "text", admitted_at: "bigint", approved_by: "text", approved_at: "bigint", approved_how: "text", needs_pin: "text", state: "text" }))) !== null;
 }
 
 /** The new train no longer runs the repo: its cars end, and its approvals go back to being approvals, which the core still has. */
@@ -53,14 +53,14 @@ export async function retireAll(db: Db, rows: Rows, now: number, told: Told): Pr
     k.updateTable("train_cars").set({ state: "retired", end_cause: "switched off", ended_at: now }).where("repo", "=", rows.repo).where("state", "in", ["testing", "landing"]),
     k.deleteFrom("train_entries").where("repo", "=", rows.repo).where("state", "in", LIVE),
     k.updateTable("merge_batches").set({ state: "superseded", summary: "The merge engine was switched", rebuild_reason: "cutover", updated_at: iso(now) }).where("repo", "=", rows.repo).where("train_car", "is not", null).where("state", "in", ACTIVE),
-    ...toldRow(db, rows, told),
+    ...toldRow(db, rows, told, now),
   ], [], 0) !== null;
 }
 
 
 /** What the item core is to hear, written with what it tells. */
-const toldRow = (db: Db, rows: Rows, told: Told | undefined): Query[] => (told && (told.events.length || told.cars.length)
-  ? [(queryDb(db).k as any).insertInto("train_told").values({ repo: rows.repo, version: rows.train.version, body: JSON.stringify(told) })] : []);
+const toldRow = (db: Db, rows: Rows, told: Told | undefined, at: number): Query[] => (told && (told.events.length || told.cars.length)
+  ? [(queryDb(db).k as any).insertInto("train_told").values({ repo: rows.repo, version: rows.train.version, body: JSON.stringify({ ...told, at }) })] : []);
 
 /**
  * Puts what earlier writes tell into the item core's inbox, which tries each event until the reducer took it. The rows leave in the same
@@ -68,16 +68,17 @@ const toldRow = (db: Db, rows: Rows, told: Told | undefined): Query[] => (told &
  */
 export async function deliver(db: Db, repo: string, now: number): Promise<Told["cars"]> {
   const q = queryDb(db), k = q.k as any;
-  const rows = await q.all(k.selectFrom("train_told").select(["version", "body"]).where("repo", "=", repo).orderBy("version")) as { version: number; body: string }[];
-  if (!rows.length) return [];
-  const all = rows.map((r) => JSON.parse(r.body) as Told), made = all.flatMap((t) => t.made);
-  const numbers = made.length ? await carNumbers(db, repo, made) : {};
-  const told = all.map((t) => numbered(t, numbers));
-  await db.write(async () => {
-    await addInbox(db, told.flatMap((t) => t.events).map((event) => ({ item: event.item, at: iso(now), kind: "merge-event" as const, event })), iso(now), iso(now));
+  return await db.write(async () => {
+    const rows = await q.all(k.selectFrom("train_told").select(["version", "body"]).where("repo", "=", repo).orderBy("version")) as { version: number; body: string }[];
+    if (!rows.length) return [];
+    const all = rows.map((r) => JSON.parse(r.body) as Told & { at: number }), made = all.flatMap((t) => t.made);
+    const numbers = made.length ? await carNumbers(db, repo, made) : {};
+    const told = all.map((t) => ({ ...numbered(t, numbers), at: iso(t.at) }));
+    // With the time of the step, an event told twice is one to the inbox.
+    await addInbox(db, told.flatMap((t) => t.events.map((event) => ({ item: event.item, at: t.at, kind: "merge-event" as const, event }))), iso(now), iso(now));
     await q.run(k.deleteFrom("train_told").where("repo", "=", repo).where("version", "in", rows.map((r) => Number(r.version))));
+    return told.flatMap((t) => t.cars);
   }, { locks: [mergeDomain(repo)] });
-  return told.flatMap((t) => t.cars);
 }
 
 const EJECTED_BY = { model: "model", elimination: "split", probe: "split" } as const;
@@ -116,8 +117,8 @@ async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>
     ...insert("merge_ejections", outs.flatMap((a) => { const e = entry.get(a.entry); return e && a.exit.failure ? [{ number: e.pr, head: e.sha, batch_id: rows.numbers[e.carId ?? ""] ?? null, at: iso(now), source: EJECTED_BY[a.exit.failure.source], reason: a.exit.evidence.split("\n").at(-1)!.slice(0, 300) }] : []; }),
       { number: "bigint", head: "text", batch_id: "bigint", at: "text", source: "text", reason: "text" }),
     ...again.flatMap(({ e, cleared }) => [
-      ...insert("train_entries", [{ pr: e.pr, sha: e.sha, admitted_at: now, approved_by: e.approval.by, approved_at: e.approval.at, approved_how: e.approval.how, needs_pin: e.needsPin, after_prs: JSON.stringify(e.after), state: "waiting", cleared: JSON.stringify(cleared) }],
-        { pr: "bigint", sha: "text", admitted_at: "bigint", approved_by: "text", approved_at: "bigint", approved_how: "text", needs_pin: "text", after_prs: "text", state: "text", cleared: "text" }),
+      ...insert("train_entries", [{ pr: e.pr, sha: e.sha, admitted_at: now, approved_by: e.approval.by, approved_at: e.approval.at, approved_how: e.approval.how, needs_pin: e.needsPin, state: "waiting", cleared: JSON.stringify(cleared) }],
+        { pr: "bigint", sha: "text", admitted_at: "bigint", approved_by: "text", approved_at: "bigint", approved_how: "text", needs_pin: "text", state: "text", cleared: "text" }),
       k.updateTable("merge_ejections").set({ outcome: "wrong" }).where("repo", "=", repo).where("number", "=", e.pr).where("head", "=", e.sha).where("outcome", "is", null),
     ]),
     ...insert("train_jobs", the(actions, "job").map(({ job }) => ({ key: job.key, kind: job.kind, input: JSON.stringify(job.input), requested_at: job.requestedAt })), { key: "text", kind: "text", input: "text", requested_at: "bigint" },
@@ -127,7 +128,7 @@ async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>
     ...waitRows(m, tries),
     ...update("train_waits", "what", tells.flatMap((a) => (a.wait === null ? [] : [{ key: a.wait }])), { key: "text" }, () => ({ told_at: now })),
     ...waitsEnded(m, the(actions, "answered").map((a) => a.wait)),
-    ...toldRow(db, rows, told),
+    ...toldRow(db, rows, told, now),
   ];
   const done = await write(db, repo, rows.train.version, [...own, ...(landing?.write.statements ?? [])], numbered.flatMap((r) => r.members.map((e) => e.pr)), landed.length ? 0 : rows.train.losses + losses);
   if (!done) return false;

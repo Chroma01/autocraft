@@ -2,7 +2,7 @@
 // that a later one needs, so it may die anywhere. It runs under the repo's merge lane (src/data/merge/lanes.ts), which only saves work:
 // what makes two steps safe is the version each write names.
 import type { Db } from "../db/index.ts";
-import { admit, cleared, deliver, load, store, type Loaded } from "../data/train/index.ts";
+import { admit, cleared, MERGE_OFF, deliver, load, store, type Loaded } from "../data/train/index.ts";
 import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { decide } from "./decide.ts";
@@ -47,7 +47,9 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     ...(outside.head.is === "known" && outside.head.value.sha !== rows.seenHead ? [{ is: "head", sha: outside.head.value.sha } as const] : []),
   ];
   const now = o.now();
-  const actions = decide(snapshot, now);
+  // Whom the Merge switch takes out gets no comment: Health says it once for the repo.
+  const switched = new Set(Object.entries(rows.standing).flatMap(([id, now]) => (now.hold?.note === MERGE_OFF.note ? [`out:${id}`] : [])));
+  const actions = decide(snapshot, now).filter((a) => a.do !== "tell" || !switched.has(a.row.key));
   const broken = rows.violation === null ? brokenBy(snapshot, actions, now) : null;
   if (broken) {
     o.log(`merge train ${repo}: ${broken}; nothing lands here until an operator sets the engine again`);
