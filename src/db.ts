@@ -814,6 +814,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // 1: the car's integration PR is closed or merged, or is being closed (a silent car's, a sweep's close): no new car reuses it as a
   // spare PR (src/merge/train/outside.ts prSlots), and the sweep closes it whatever waits. Set on every car row with that PR number.
   ["merge_batches", "pr_retired", "INTEGER NOT NULL DEFAULT 0"],
+  // 1: no workflow run at the ended car's tip is left to end (src/merge/train/ci.ts endRuns), so no later pass reads its runs again.
+  ["merge_batches", "runs_ended", "INTEGER NOT NULL DEFAULT 0"],
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],

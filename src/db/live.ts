@@ -28,6 +28,7 @@ export const BOOKKEEPING_COLUMNS: Record<string, string[]> = {
   item_workflows: ["updated_at", "version"],
   classify_state: ["at"],
   item_state: ["version", "updated_at"],
+  merge_batches: ["runs_ended"],
 };
 
 /** Settings the runner, the sync and the planner write for their own use; the dashboard shows none of them. */
