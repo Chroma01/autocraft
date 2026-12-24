@@ -60,7 +60,7 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
         log(`merge ${repo}: ${why}; its queue waits`);
         return { events: [], batches: [], off: true, ...(off?.expiresAt && tracked.get(repo)?.enabled !== false ? { wakeAt: off.expiresAt } : {}) };
       }
-      if (engine === "new" && !dry.repo(repo).mergeDryRun && !githubReadOnly()) return await runNew(db, repo, job, o, tell);
+      if (engine === "new" && !dry.repo(repo).mergeDryRun && !githubReadOnly()) return await runNew(db, repo, job, o, tell, state.engine);
       const pass = engine === "new" ? { events: [], batches: [] } : await old.run(db, repo, job, apply, o);
       if (why !== null || githubReadOnly()) return pass;
       // Beside the old train nothing here may disturb it.
@@ -72,17 +72,17 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
     },
   };
 
-  async function runNew(db: Db, repo: string, job: Parameters<MergeAdapter["run"]>[2], o: NonNullable<Parameters<MergeAdapter["run"]>[4]>, tell: Parameters<typeof step>[2]["tell"]): Promise<MergePass> {
+  async function runNew(db: Db, repo: string, job: Parameters<MergeAdapter["run"]>[2], o: NonNullable<Parameters<MergeAdapter["run"]>[4]>, tell: Parameters<typeof step>[2]["tell"], was: string | null): Promise<MergePass> {
     const outside = await parts(db, repo);
-    const rows = await load(db, repo, outside.now());
-    if (rows && rows.engine !== "new") {
-      if (rows.oldCars) {
+    if (was !== "new") {
+      const rows = await load(db, repo, outside.now());
+      if (rows?.oldCars) {
         // The old train lands within one pass, so none of its cars is landing between passes. Without a queue it ends them and closes their PRs.
         log(`merge ${repo}: ${rows.oldCars} cars of the old train end before the new one starts`);
         await drain(db, repo, { emit: async (e) => { await tell([e]); }, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, ...(o.held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(o.timeUp ? { timeUp: o.timeUp } : {}) });
         return { events: [], batches: [], wakeAt: iso(outside.now() + 5_000) };
       }
-      await setEngine(db, repo, "new", outside.now());
+      if (rows) await setEngine(db, repo, "new", outside.now());
     }
     const batches: MergePass["batches"] = [];
     for (let n = 1; ; n++) {

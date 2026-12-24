@@ -146,8 +146,9 @@ async function results(db: Db, rows: Rows, all: readonly Result[], now: number):
   ];
   const read: Query[] = [
     ...insert("train_tips", facts(changed), TIP, (oc) => oc.columns(["repo", "sha"]).doUpdateSet((eb: any) => ({ tree: eb.ref("excluded.tree"), answers: eb.ref("excluded.answers") }))),
-    ...update("merge_batches", "commit_sha", pulls, { key: "text", number: "bigint", opened: "text" }, (eb) => ({ state: "open", pr_number: eb.ref("v.number"), pr_at: eb.ref("v.opened"), updated_at: iso(now) }),
-      (q) => q.where("merge_batches.train_car", "is not", null).where("merge_batches.state", "in", ACTIVE)),
+    ...update("merge_batches", "commit_sha", pulls, { key: "text", number: "bigint", opened: "text" }, (eb) => ({ state: eb.case().when("merge_batches.state", "=", "checking").then("open").else(eb.ref("merge_batches.state")).end(), pr_number: eb.ref("v.number"), pr_at: eb.ref("v.opened") }),
+      // Also of a car that ended meanwhile: the intake knows a car's pull request by this row.
+      (q) => q.where("merge_batches.train_car", "is not", null).where("merge_batches.pr_number", "is", null)),
     ...update("train_entries", "id", those(all, "read").map((r) => ({ key: r.entry, read: JSON.stringify(r.read) })), { key: "bigint", read: "text" }, (eb) => ({ read: eb.ref("v.read") })),
     ...(head ? [k.updateTable("train_state").set({ seen_head: head.sha }).where("repo", "=", repo)] : []),
     ...waitRows(m, failed.filter((f) => own(f.what)).map((f) => unanswered(tried(waits.get(f.what), f.what, now), f.last, now, f.retryAfter))),
