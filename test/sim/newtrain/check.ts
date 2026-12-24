@@ -39,7 +39,7 @@ export class Checker {
     const { has } = world.get(entry.sha);
     const pin = entry.needsPin === null ? 0n : world.get(entry.needsPin).has;
     const resolved = world.clashes.filter((c) => (has & (c.a | c.b)) !== 0n).reduce((sum, c) => sum | c.resolution, 0n);
-    return (has & defect.fix) === 0n && ((has | pin | resolved) & defect.needs & ~world.main[0]!.commit.has) !== 0n;
+    return (has & defect.fix) === 0n && ((has | pin | resolved) & defect.needs & ~world.foreigners) !== 0n;
   }
 
   /** Every step, before its actions are applied. */

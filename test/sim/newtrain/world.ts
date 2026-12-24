@@ -69,6 +69,8 @@ export class World {
   /** GitHub tells of a change: a pull request's number, or null for anything else. */
   notify: (pr: number | null, at: number) => void = () => {};
   stats = { runs: 0, reruns: 0, cancelledMs: 0 };
+  /** Commits people put on the default branch: no pull request is guilty of them, also when its branch has them merged in. */
+  foreigners = 1n;
   private bits = 0n;
   private content = 0n;
   private readonly trees = new Map<bigint, string>();
@@ -171,6 +173,7 @@ export class World {
   }
   outside(name: string, at: number, brings = 0n, content = true): GitCommit {
     const commit = this.commit(name, this.head().has | brings, content);
+    if (content) this.foreigners |= commit.bit;
     this.moveMain(commit, at);
     return commit;
   }
@@ -302,16 +305,15 @@ export class World {
     for (const job of JOBS) if (names.has(job.name) && !(job.needs && names.has(job.needs))) this.schedule(run, job.name, at);
     return null;
   }
-  /** Says how long the run had gone on, 0 if it had ended. */
-  cancel(sha: string, at: number): number {
+  cancel(sha: string, at: number): void {
     const run = this.runs.get(sha);
     let cut = false;
     for (const [name, list] of run?.jobs ?? []) {
       for (const a of list) if (a.at <= at && a.end > at) { Object.assign(a, { end: at, result: "cancelled", failure: null }); cut = true; }
       run!.jobs.set(name, list.filter((a) => a.at <= at));
     }
-    if (cut) this.stats.cancelledMs += at - run!.at;
-    return cut ? at - run!.at : 0;
+    // The run of a commit that has landed with a car above it was not lost.
+    if (cut && !this.contains(this.head(), sha)) this.stats.cancelledMs += at - run!.at;
   }
   checks(sha: string, at: number): Check[] {
     const run = this.runs.get(sha);

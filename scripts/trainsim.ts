@@ -1,5 +1,5 @@
 // Simulated days of the merge train: node scripts/trainsim.ts --seeds 1-1000 --jobs 4 --prs 600 --faults all|none|bare|<names>|only:<names> --scale 1
-// --decide: a file with another decide. --each: every fault alone, a line each. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it.
+// --decide: a file with another decide. --each: every fault alone, a line each. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it, or --rule.
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -11,7 +11,7 @@ import { HOUR } from "../test/sim/newtrain/world.ts";
 const { values: args } = parseArgs({ options: {
   seeds: { type: "string", default: "1-20" }, jobs: { type: "string", default: "4" }, prs: { type: "string", default: "600" }, faults: { type: "string", default: "all" },
   scale: { type: "string", default: "1" }, only: { type: "string" }, part: { type: "string" }, each: { type: "boolean" }, shrink: { type: "boolean" }, log: { type: "boolean" },
-  decide: { type: "string" },
+  decide: { type: "string" }, rule: { type: "string" },
 } });
 const [first, last = first] = args.seeds.split("-").map(Number) as [number, number?];
 const prs = Number(args.prs);
@@ -25,7 +25,12 @@ if (args.part !== undefined) {
 else if (args.log) {
   const result = run({ ...options(first, args.faults), log: (line) => console.log(line) });
   report(args.faults, [result]);
-} else for (const faults of args.each ? ["bare", "none", ...Object.keys(FAULTS), "all"] : [args.faults]) report(faults, await spread(faults));
+} else for (const faults of args.each ? ["bare", "none", ...Object.keys(FAULTS).map(alone), "all"] : [args.faults]) report(faults, await spread(faults));
+
+/** The model is asked only when something fails, so its faults need failures to show. */
+function alone(fault: string): string {
+  return ["slow", "silent", "unsure", "wrongentry", "wrongoutside", "strayentry"].includes(fault) ? `culprit,flaky,${fault}` : fault;
+}
 
 async function spread(faults: string): Promise<RunResult[]> {
   const results: RunResult[] = [];
@@ -57,7 +62,7 @@ function report(name: string, results: RunResult[]): void {
 
 /** Takes away halves, then quarters, and so on, as long as the first rule that broke still breaks. */
 function shrink(from: RunOptions): void {
-  const rule = run(from).broken[0]?.rule;
+  const rule = run(from).broken.find((b) => args.rule === undefined || b.rule.startsWith(args.rule))?.rule;
   if (!rule) { console.log("nothing is broken"); return; }
   const breaks = (o: RunOptions) => run(o).broken.some((b) => b.rule === rule);
   const fewest = <T>(all: T[], still: (some: T[]) => boolean): T[] => {
@@ -73,9 +78,10 @@ function shrink(from: RunOptions): void {
     return kept;
   };
   const all = Array.from({ length: prs }, (_, i) => i);
-  let faults = fewest(from.faults, (some) => breaks({ ...from, faults: some }));
-  const kept = fewest(from.only ?? all, (some) => breaks({ ...from, faults, only: some }));
-  faults = fewest(faults, (some) => breaks({ ...from, faults: some, only: kept }));
+  // Few pull requests first: they make the rest quick.
+  let kept = fewest(from.only ?? all, (some) => breaks({ ...from, only: some }));
+  const faults = fewest(from.faults, (some) => breaks({ ...from, faults: some, only: kept }));
+  kept = fewest(kept, (some) => breaks({ ...from, faults, only: some }));
   const result = run({ ...from, faults, only: kept });
   console.log(`${rule}, seed ${from.seed}: ${kept.length} PRs, faults ${faults.join(",") || "none"}\n  ${result.broken.find((b) => b.rule === rule)!.text}`);
   console.log(`  node scripts/trainsim.ts --seeds ${from.seed} --prs ${prs} --faults only:${faults.join(",")} --only ${kept.join(",")} --log`);
