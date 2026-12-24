@@ -2240,7 +2240,7 @@ test("a triage's fix of the bottom car is in its rebuild while a car above confl
   await w.db.close();
 });
 
-test("a triage's fix does not go with a car whose approved version was pushed to since: the car is rebuilt without that version and the fix, or, when the fix is that PR's, does not wait for it", async () => {
+test("a triage's fix does not go with a car whose approved version was pushed to since: the version stays in its car, and the car does not wait for the fix", async () => {
   for (const pushed of [3, 4]) {
     const { w, files, base, heads, one, car, pass, cars, ride } = await conflictWorld();
     const two = await car([3, 4], one.tip, one.id);
@@ -2253,18 +2253,14 @@ test("a triage's fix does not go with a car whose approved version was pushed to
     await updateCars(w.db, REPO, [{ id: two.id, at, set: { fixAt: at, fixTask: task.id, summary: `${CAR_FIX_NOTE}; it waits` } }]);
 
     const events = await pass([1, 3, 4].filter((n) => n !== pushed), [], [two.id], undefined, [await ride({ number: pushed, car: two.id })]);
+    const train = (await loadTrain(w.db, REPO)).cars;
     if (pushed === 3) {
-      assert.deepEqual((await cars()).map((c) => c.prs), [[1], [4]]);
-      assert.ok(events.some((e) => e.kind === "left-car" && e.item.number === 3));
-      const rebuilt = (await loadTrain(w.db, REPO)).cars[1]!;
-      assert.equal(await w.git.must(["show", `${rebuilt.tip}:d`]), "PR 4\n", "built without the fix");
-      assert.ok(!rebuilt.summary?.startsWith(CAR_FIX_NOTE), "and not waiting for it");
-      const old = await w.db.k.selectFrom("merge_batches").select("summary").where("id", "=", two.id).executeTakeFirstOrThrow();
-      assert.match(old.summary!, /without it/);
-    } else {
-      const still = (await loadTrain(w.db, REPO)).cars.find((c) => c.id === two.id);
-      assert.ok(!still?.summary?.startsWith(CAR_FIX_NOTE), `it does not wait for the fixed PR: ${still?.summary}`);
+      assert.deepEqual((await cars()).map((c) => c.prs), [[1], [3, 4]]);
+      assert.ok(!events.some((e) => e.kind === "left-car"), "no PR leaves");
+      assert.equal(await w.git.must(["show", `${train[1]!.tip}:d`]), "PR 4\n", "without the fix");
     }
+    const holds = train.find((c) => c.members.some((m) => m.number === 4)) ?? train.find((c) => c.id === two.id);
+    assert.ok(!holds?.summary?.startsWith(CAR_FIX_NOTE), `it does not wait for the fix: ${holds?.summary}`);
     await w.db.close();
   }
 });
