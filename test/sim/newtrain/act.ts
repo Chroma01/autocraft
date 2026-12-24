@@ -347,18 +347,19 @@ export class Sim {
     });
     if (due.length) this.readPrs(due);
     const newest = new Map([...this.entries.values()].map((e) => [e.pr, e.id]));
+    const culprits = [...this.entries.values()].filter((e) => e.out?.reason === "culprit" && newest.get(e.pr) === e.id);
     const head = this.readHead();
     const tipShas = new Set(cars.map((c) => c.tip.sha));
     const leftovers = this.faults.mode("branches", this.now, "read") === "ok" ? [...world.branches].filter((sha) => !tipShas.has(sha) && this.stored.has(sha)) : [];
     const trees = new Set(cars.flatMap((c) => [c.base.tree, ...(c.sync ? [c.sync.tree] : [])]));
-    const wanted = new Set([...tipShas, ...leftovers, ...this.verdicts.filter((v) => v.entries.some((id) => ids.has(id))).map((v) => v.sha)]);
+    const wanted = new Set([...tipShas, ...leftovers, ...this.verdicts.filter((v) => v.entries.some((id) => ids.has(id))).map((v) => v.sha), ...culprits.flatMap((e) => e.out?.failure?.sha ?? [])]);
     for (const car of this.cars.values()) if (trees.has(car.tip.tree)) wanted.add(car.tip.sha);
     const bottom = cars.find((c) => c.kind === "train" && !cars.some((b) => b.id === c.parent));
     const clone = this.faults.hits("clone", this.faults.nth("clone"), this.now);
     const after = [...new Set(entries.flatMap((e) => e.after))];
     const day = Math.floor(this.now / (24 * HOUR));
     return Object.freeze({
-      train: Object.freeze(this.train), entries, culprits: [...this.entries.values()].filter((e) => e.out?.reason === "culprit" && newest.get(e.pr) === e.id), cars,
+      train: Object.freeze(this.train), entries, culprits, cars,
       tips: [...wanted].map((sha) => this.readTip(world.get(sha), head)), verdicts: [...this.verdicts], jobs: [...this.jobs.values()], waits: [...this.waits.values()],
       told: [...this.outbox.keys()],
       prs: Object.fromEntries(entries.map((e) => [e.id, this.reads.get(e.id)?.read ?? unknown("not read")])),
