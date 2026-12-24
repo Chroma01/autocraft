@@ -1935,7 +1935,11 @@ test("a car that conflicts with the default branch does not wait for a car below
       unreported.add(one.id);
       await pass([1, 2, 3]);
     }
-    if (why === "hold") await updateCars(w.db, REPO, [{ id: one.id, at: T0, set: { firstFailedAt: "2026-12-01T09:00:00.000Z" } }]);
+    if (why === "hold") {
+      await updateCars(w.db, REPO, [{ id: one.id, at: T0, set: { firstFailedAt: "2026-12-01T09:00:00.000Z" } }]);
+      await pass([], [], [], heads);
+      assert.deepEqual((await cars()).map((c) => c.id), [one.id, two.id], "with every PR paused a rebuild would start nothing");
+    }
     await pass(paused ? [2, 3] : [1, 2, 3], paused ? [one.id] : [], [], paused);
     assert.deepEqual((await cars()).map((c) => c.prs), paused ? [[3]] : [[1], [3]], why);
     assert.equal((await cars())[0]!.base, head);
@@ -1967,6 +1971,11 @@ test("a default branch repaired and then moved at every pass, faster than its CI
     main = await files({ ...base, a: "pushed\n", d: `move ${i}\n` }, main);
     await w.pushMain(main);
     await mainCi(main, "running");
+    if (i === 0) {
+      // Red with another failure while its other checks still run: it says nothing of the repair, and the repaired head below it does.
+      await w.db.prepare("UPDATE main_ci SET state = 'red', checks = ? WHERE head_sha = ?").run(JSON.stringify([{ name: "lint", state: "failure", url: null }, { name: "gate", state: "pending", url: null }]), main);
+      await w.db.prepare("INSERT INTO main_ci_failures (repo, head_sha, state, keys, reason, read_at) VALUES (?, ?, 'read', ?, NULL, ?)").run(REPO, main, JSON.stringify({ lint: { steps: [], tests: ["t9"], summary: null, bad: null, runId: 2 } }), T0);
+    }
     await pass([1], [], [one.id]);
     const [car, ...rest] = await cars();
     assert.deepEqual([car!.prs, rest.length], [[1], 0]);
