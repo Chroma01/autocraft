@@ -267,7 +267,7 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   // A read that failed is made again after its backoff, and one of the diff no more once the item asks a person (an answer resets the
   // count). What fails beside the diff comes back with GitHub, so it is read on beside the question.
   if (unread && ((unread.asks && !unread.beside) || now < unread.retryAt)) return;
-  const read = await readLogged({ ...realDeps(), ...o.deps }.sensitive, item.repo, item.number, head);
+  const read = await readLogged({ ...realDeps(), ...o.deps }.sensitive, item.repo, item.number, head, base);
   const keep = (x: { answer: SensitiveAnswer } | { unread: SensitiveUnread }): void => {
     if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
     sensitiveCache.set(key, { answer: sensitiveCache.get(key)?.answer ?? null, unread: null, ...x });

@@ -1,5 +1,4 @@
 // What may merge into which base: the default branch only.
-import { dropCachedDiff } from "../task/review/diff.ts";
 import { applyLocal, loadRepos } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -14,10 +13,9 @@ export async function baseRefusal(db: Db, repo: string, liveBase: string): Promi
 }
 
 /**
- * A live read found the PR on another base than the mirror holds: the mirror takes the live base and the cached diff of the
- * old base is dropped. `keepDiff`: the cached diff was just read against the live base (a review's own read), so it stays.
+ * A live read found the PR on another base than the mirror holds: the mirror takes the live base. `keepDiff`: the
+ * head's diff facts were just read against the live base (a review's own read), so they stay.
  */
 export async function recordLiveBase(db: Db, repo: string, number: number, head: string, liveBase: string, o: { by?: string; keepDiff?: boolean } = {}): Promise<void> {
-  if (!o.keepDiff) dropCachedDiff(repo, number, head);
   await applyLocal(db, [{ kind: "base", repo, number, baseRef: liveBase, head, keepDiff: o.keepDiff, ...(o.by ? { by: o.by } : {}) }]);
 }

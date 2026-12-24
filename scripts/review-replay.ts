@@ -414,7 +414,7 @@ const task: Task = {
 };
 const run: TaskRun = { id: 1, taskId: 1, try: 1, runner: { login: "replay", helper: helper.HELPER_VERSION }, callId: null, workspaceId: null, claimedAt: at, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null };
 // A head that is no longer the PR's: its diff against the base the PR has now (production reads it only at the live head).
-const prDiff = head === live.head ? undefined : async () => await cachedDiff(name, number, head, async () => {
+const prDiff = head === live.head ? undefined : async () => await cachedDiff(name, number, head, a.base ?? live.baseRef, async () => {
   const base = a.base ?? live.base;
   const r = sh("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${owner}/${name}/compare/${base}...${head}`], { timeoutMs: 120_000 });
   return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: /too_large|406/.test(r.err), error: r.err.trim().slice(0, 300) };

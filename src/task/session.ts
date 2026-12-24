@@ -48,6 +48,7 @@ import { relatedStatements } from "../memory/retrieve.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
+import { baseRefOf } from "./review/base-ref.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { eitherSourceSetting } from "../worker/tarball.ts";
@@ -396,9 +397,13 @@ export const inputDeps: InputDeps = {
     return (kept !== undefined ? kept : (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number)))?.kind === "pr";
   },
   // Only a review reads from git what GitHub does not serve: it must judge the whole change. Other kinds go on without it.
-  prDiff: async (_db, task) => !task.headAtStart ? null
-    : task.kind === "review" ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart)
-    : await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff),
+  prDiff: async (db, task) => {
+    const { item: { repo, number }, headAtStart: head } = task;
+    if (!head) return null;
+    const base = await baseRefOf(db, task);
+    if (task.kind === "review") return await prDiffOrGit(repo, number, head, base ?? undefined);
+    return base ? await cachedDiff(repo, number, head, base, ghDiff) : await ghDiff(repo, number, head);
+  },
   async reviewedDiff(db, taskId) {
     const review = await loadTask(db, taskId);
     if (!review || review.kind !== "review" || !review.headAtStart) return null;

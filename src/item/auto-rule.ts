@@ -107,7 +107,7 @@ export async function sensitiveReasonsOf(prs: readonly CheckedPr[], stored: Read
   for (const { item, head, base } of prs) {
     const id = itemId(item), kept = stored.get(id)?.answer;
     if (kept?.head === head && kept.base === base && answerHolds(kept, now)) { out.set(id, kept.reasons); continue; }
-    const reasons = await readLogged(read, item.repo, item.number, head);
+    const reasons = await readLogged(read, item.repo, item.number, head, base);
     if (!Array.isArray(reasons)) continue;
     out.set(id, reasons);
     fresh.push({ item, answer: { head, base, rules: sensitiveRules(), reasons, at: now } });

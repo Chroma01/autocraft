@@ -17,7 +17,7 @@ import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "./workf
  * and neither it nor git gave the diff; `error` when GitHub did not give the pull request at that head or what the check reads beside the
  * diff, or the check could not judge it (facts.ts counts and bounds both).
  */
-export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | { diffError: string } | { error: string }>;
+export type SensitiveRead = (repo: string, number: number, head: string, base: string) => Promise<string[] | { diffError: string } | { error: string }>;
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PACKAGE_JSON = /(^|\/)package\.json$/;
@@ -110,15 +110,15 @@ async function workflowStepsAt(repo: string, slug: string, ref: string): Promise
 }
 
 /**
- * The real reader: the diff at `head` (cached by head), the head's text of the files read whole and the workflow steps of the
+ * The real reader: the diff at `head` against the branch `base` (cached by both), the head's text of the files read whole and the workflow steps of the
  * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit).
  */
 export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff } = {}): SensitiveRead {
   const fetch = o.diff ?? ghDiff, fromGit = o.git ?? gitPrDiff;
-  return async (repo, number, head) => {
+  return async (repo, number, head, base) => {
     const org = knownOwner(repo);
     if (org === null) return { error: `the owner of ${repo} is not known` };
-    const d = await cachedOrGit(repo, number, head, fetch, fromGit);
+    const d = await cachedOrGit(repo, number, head, base, fetch, fromGit);
     if (!d.ok) return d.at ? { diffError: d.error } : { error: d.error };
     const slug = slugOf(repo);
     const unread = (what: string, r: { err: string }) => ({ error: `${what}: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "GitHub gave no answer"}` });
@@ -142,8 +142,8 @@ export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff 
 }
 
 /** `read`, whose exceptions are `error` too, and which logs why a head gave no answer. */
-export async function readLogged(read: SensitiveRead, repo: string, number: number, head: string): ReturnType<SensitiveRead> {
-  const r = await read(repo, number, head).catch((e: unknown) => ({ error: `the check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300) }));
+export async function readLogged(read: SensitiveRead, repo: string, number: number, head: string, base: string): ReturnType<SensitiveRead> {
+  const r = await read(repo, number, head, base).catch((e: unknown) => ({ error: `the check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300) }));
   if (!Array.isArray(r)) console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)} not read: ${"error" in r ? r.error : r.diffError}`);
   return r;
 }

@@ -12,8 +12,9 @@ import { investigationLines, latestInvestigation } from "../investigate.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
-import { mergedVia, splitDiff, type DiffResult, type MergedFetcher } from "./diff.ts";
+import { mergedVia, splitDiff, type DiffFetcher, type DiffResult, type MergedFetcher } from "./diff.ts";
 import { changedHunks } from "./own-diff.ts";
+import { baseRefOf } from "./base-ref.ts";
 import { carFixDiff, landedVersionDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
 import { CAR_FIX_PATH, DELTA_PATH, INDEX_FILES_MAX } from "./prompts.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
@@ -42,7 +43,7 @@ export type ReviewContextDeps = {
   /** The confirmed investigation of the bug the PR implements, as text (bugInvestigation when absent); null when there is none. */
   investigation?: (db: Db, task: Task) => Promise<string | null>;
   /** The PR's diff at `head` from GitHub or git (prDiffOrGit when absent): a post-merge review's reviewed head (TaskTrigger.reviewed). */
-  prDiffAt?: (repo: string, number: number, head: string) => Promise<DiffResult>;
+  prDiffAt?: DiffFetcher;
   /** A task by id (loadTask when absent): the fix a fix-check reads (TaskTrigger.fixTask). */
   loadTask?: (db: Db, id: number) => Promise<Task | null>;
 };
@@ -75,11 +76,8 @@ export async function guidedUpstreams(db: Db, repo: string): Promise<string[]> {
 export const reviewContextDeps: ReviewContextDeps = {
   ownDiffs: roundOwnDiffs,
   merged: mergedVia(prDiffOrGit),
-  async baseRef(db, task) {
-    const row = (await loadItems(db, [task.item], "pr")).get(refKey(task.item.repo, task.item.number));
-    return row?.base_ref ?? null;
-  },
-  prDiff: async (_db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart) : null,
+  baseRef: baseRefOf,
+  prDiff: async (db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart, await baseRefOf(db, task) ?? undefined) : null,
   upstreams: guidedUpstreams,
 };
 
@@ -141,7 +139,7 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
   // A post-merge review of a head a pre-merge review covered, whose merge landed nothing beyond it and no car fix, has nothing to read.
   if (task.scope === "post-merge" && task.trigger.reviewed && !task.trigger.carFixes?.length) {
     const m = await deps.merged(task.item.repo, task.item.number);
-    if (m.ok && (await landedBeyond(task, deps, m.text)) === "") {
+    if (m.ok && (await landedBeyond(db, task, deps, m.text)) === "") {
       const summary = `The merge landed the pull request's diff as the review before the merge read it at ${short(task.trigger.reviewed)}; nothing beyond it to review.`;
       return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary } } };
     }
@@ -158,10 +156,10 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
  * reviewed diff does not have, and those it had that did not land. Empty when the merge landed that diff as it was; null when the
  * reviewed head's diff cannot be read, so the whole merged change is reviewed.
  */
-export async function landedBeyond(task: Task, deps: ReviewContextDeps, merged: string): Promise<string | null> {
+export async function landedBeyond(db: Db, task: Task, deps: ReviewContextDeps, merged: string): Promise<string | null> {
   const reviewed = task.trigger.reviewed;
   if (!reviewed) return null;
-  const at = await (deps.prDiffAt ?? prDiffOrGit)(task.item.repo, task.item.number, reviewed);
+  const at = await (deps.prDiffAt ?? prDiffOrGit)(task.item.repo, task.item.number, reviewed, await deps.baseRef(db, task) ?? undefined);
   return at.ok ? changedHunks(at.text, merged) : null;
 }
 
@@ -197,7 +195,7 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
     if (!m.ok) throw new InfraError("github", `what ${ref} landed could not be read: ${m.error}`);
     const fixes = await carFixesLanded(task, deps);
     const reviewed = task.trigger.reviewed;
-    const beyond = reviewed ? await landedBeyond(task, deps, m.text) : null;
+    const beyond = reviewed ? await landedBeyond(db, task, deps, m.text) : null;
     if (!reviewed || beyond === null) {
       const unread = reviewed ? `The pull request's diff at ${short(reviewed)}, which the review before the merge read, could not be read, so check all of what the merge landed.` : null;
       return { ...fixes, text: [unread, fixes.text].filter(Boolean).join(" ") || null, diff: m.text, ...(reviewed && { whole: true as const }) };

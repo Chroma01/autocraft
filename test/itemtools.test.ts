@@ -90,6 +90,7 @@ describe("tools", () => {
     const one = callTool(db, cfg, "pr_diff", { repo: "photocraft", number: 7, file: "src/b.rs" }).text;
     assert.ok(one.includes("let y") && !one.includes("let x"));
     assert.match(callTool(db, cfg, "pr_diff", { repo: "photocraft", number: 8 }).text, /is an issue/);
+    assert.match(callTool(db, cfg, "pr_diff", { repo: "photocraft", number: 7 }).text, /or against another base branch/, "a cached diff that names no base branch is offered with a note");
     writeFileSync(join(diffs, "photocraft", "7-abc1234.diff"), `diff --git a/big b/big\n${"+x\n".repeat(40_000)}`);
     assert.match(callTool(db, cfg, "pr_diff", { repo: "photocraft", number: 7 }).text, /Cut at character 30000/);
   });

@@ -1,13 +1,14 @@
 // PR diffs: GitHub's compare at a head, cached by head commit, and cut down to
 // the code a reviewer reads (tests and lockfiles are listed, not shown).
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { envVar } from "../../env.ts";
 import { slugOf } from "../../owners.ts";
 import { readEnv, readEnvFor } from "../../github/read.ts";
+import { diffName } from "../../itemtools/server/diff-name.ts";
 
 // gh picks its account from the working directory, so it runs in this repo.
 const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
@@ -22,17 +23,18 @@ export function diffCacheDir(): string {
  * is no longer the wanted one, which no later read changes.
  */
 export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: { head: string; base: string }; moved?: string };
-/** `head`: the commit the diff must be of; the fetch fails when the PR is no longer at it. */
-export type DiffFetcher = (repo: string, number: number, head?: string) => Promise<DiffResult>;
+/** `head`, `base`: the commit the diff must be of and the branch it must be against; the fetch fails when the PR is no longer at them. */
+export type DiffFetcher = (repo: string, number: number, head?: string, base?: string) => Promise<DiffResult>;
 
 /** The diff of a PR at one commit: GitHub's comparison of the PR's base commit with that commit, so a push after the read cannot change it. */
-export const ghDiff: DiffFetcher = async (repo, number, head) => {
+export const ghDiff: DiffFetcher = async (repo, number, head, base) => {
   const slug = slugOf(repo);
   const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.sha, .base.ref, .changed_files, .additions, .deletions] | join(" ")']);
   if (view.code !== 0) return { ok: false, tooLarge: false, error: `the pull request: ${view.err.trim()}`.slice(0, 300) };
   const [liveHead, baseSha, baseRef, changedFiles, additions, deletions] = view.out.trim().split(" ");
   if (!liveHead || !baseSha || !baseRef) return { ok: false, tooLarge: false, error: "the pull request could not be read" };
   if (head && liveHead !== head) return { ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}`, moved: liveHead };
+  if (base !== undefined && baseRef !== base) return { ok: false, tooLarge: false, error: `the base branch is ${baseRef}, not ${base}` };
   // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged from the pull request.
   const files = Number(changedFiles), lines = Number(additions) + Number(deletions);
   const at = { head: liveHead, base: baseSha };
@@ -82,16 +84,16 @@ export function wholeInDiff(f: FileDiff, side: "before" | "after"): string | nul
   return f.body.filter((l) => l.startsWith(mark)).map((l) => l.slice(1)).join("\n");
 }
 
-/** The diff of `repo#number` at `head`, from the cache when present. The fetch is of that commit, and a diff is stored only under it. */
 /**
- * `from`: `git` caches a diff read from git (src/task/review/own-diffs.ts cachedOrGit) apart from GitHub's, so a kind that reads
- * only GitHub's never gets it.
+ * The diff of `repo#number` at `head` against the branch `base`, from the cache when present. The fetch is of that commit and branch,
+ * and a diff is stored only under them. `from`: `git` caches a diff read from git (src/task/review/own-diffs.ts cachedOrGit) apart from
+ * GitHub's, so a kind that reads only GitHub's never gets it.
  */
-export async function cachedDiff(repo: string, number: number, head: string, fetch: DiffFetcher, from: "github" | "git" = "github"): Promise<DiffResult> {
+export async function cachedDiff(repo: string, number: number, head: string, base: string, fetch: DiffFetcher, from: "github" | "git" = "github"): Promise<DiffResult> {
   const dir = join(diffCacheDir(), repo);
-  const file = join(dir, `${number}-${head}${from === "git" ? ".git" : ""}.diff`);
+  const file = join(dir, `${diffName(number, head, base)}${from === "git" ? ".git" : ""}.diff`);
   if (existsSync(file)) return { ok: true, text: readFileSync(file, "utf8") };
-  const r = await fetch(repo, number, head);
+  const r = await fetch(repo, number, head, base);
   if (r.ok) {
     mkdirSync(dir, { recursive: true });
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
@@ -101,12 +103,6 @@ export async function cachedDiff(repo: string, number: number, head: string, fet
   return r;
 }
 
-/** Forgets the cached diff of a head, so the next read fetches it against the PR's current base. */
-export function dropCachedDiff(repo: string, number: number, head: string): void {
-  for (const name of [`${number}-${head}.diff`, `${number}-${head}.git.diff`]) rmSync(join(diffCacheDir(), repo, name), { force: true });
-}
-
-/** Diff characters above which a diff is more than one read holds: a review then works through it by its file index (diffIndex). */
 export const MAX_DIFF_CHARS = 120_000;
 
 /**

@@ -258,7 +258,7 @@ test("a diff read GitHub's rate limit refused is a github infra failure, not an 
 test("a PR diff read whose head moved since the task started throws HeadMovedError instead of ending as unread", async () => {
   // GitHub's read at a head the PR has left, through the cached git fallback the review reads with: no git read, and the move stays marked.
   const ghMoved = async () => ({ ok: false as const, tooLarge: false, error: `head moved to ${HEAD.slice(0, 7)} since ${LATER.slice(0, 7)}`, moved: HEAD });
-  const prDiff = async () => await cachedOrGit(REPO, 7, LATER, ghMoved, async () => { throw new Error("git is not read for a moved head"); });
+  const prDiff = async () => await cachedOrGit(REPO, 7, LATER, "main", ghMoved, async () => { throw new Error("git is not read for a moved head"); });
   // No RunEnd comes back, so nothing adds to tries.unread and no `cannot` question is asked.
   await assert.rejects(reviewBeforeRun({} as Db, task(), deps({ prDiff })), (e: unknown) => e instanceof HeadMovedError && e.from === LATER && e.head === HEAD);
 });

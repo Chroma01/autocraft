@@ -87,8 +87,8 @@ export async function gitPrDiff(repo: string, number: number, at: { head: string
  * keeps `at`, which tells it from a pull request GitHub did not give at that head.
  * A head that moved stays marked (`moved`), so the caller does not take it for an unreadable diff.
  */
-export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head) => {
-  const r = await fetch(repo, number, head);
+export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head, base) => {
+  const r = await fetch(repo, number, head, base);
   if (r.ok) return r;
   if (!r.at) return { ok: false, tooLarge: false, error: r.error, ...(r.moved !== undefined && { moved: r.moved }) };
   const g = await fromGit(repo, number, r.at);
@@ -96,17 +96,18 @@ export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff)
 };
 
 /**
- * The PR's diff at `head`, GitHub's or git's (orGit) when GitHub read the pull request but did not serve its diff, each cached by
- * head in its own file.
+ * The PR's diff at `head` against the branch `base`, GitHub's or git's (orGit) when GitHub read the pull request but did not serve its
+ * diff, each cached by both in its own file.
  */
-export async function cachedOrGit(repo: string, number: number, head: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
-  const r = await cachedDiff(repo, number, head, fetch);
+export async function cachedOrGit(repo: string, number: number, head: string, base: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
+  const r = await cachedDiff(repo, number, head, base, fetch);
   if (r.ok || (!r.tooLarge && !r.at)) return r;
-  return await cachedDiff(repo, number, head, orGit(async () => r, fromGit), "git");
+  return await cachedDiff(repo, number, head, base, orGit(async () => r, fromGit), "git");
 }
 
-/** The PR's diff at `head` (the live head when none), GitHub's or git's (orGit), cached by head. */
-export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? await cachedOrGit(repo, number, head) : await orGit(ghDiff)(repo, number));
+/** The PR's diff at `head` (the live head when none) against `base` (the live one when none), GitHub's or git's (orGit), cached when both are given. */
+export const prDiffOrGit: DiffFetcher = async (repo, number, head, base) =>
+  head && base ? await cachedOrGit(repo, number, head, base) : await orGit(ghDiff)(repo, number, head, base);
 
 /**
  * The diff of AutoCraft's CI fix of a merge train car: `commit` against the car tip it was made on, from git (each commit fetched by

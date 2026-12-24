@@ -25,7 +25,7 @@ export const keyChunks = (keys: KeySource): KeySource[] => (Array.isArray(keys) 
 
 const CARD = ["repo", "number", "kind", "state", "title", "url", "author", "author_type", "labels", "assignees", "comments_count", "is_draft", "created_at", "updated_at", "closed_at", "merged_at", "merged_by", "state_reason"];
 const PR = ["repo", "number", "kind", "state", "author", "author_id", "author_type", "assignees", "is_draft", "created_at", "updated_at", "additions", "deletions", "changed_files", "head_oid", "head_ref", "head_repo", "base_ref", "mergeable", "maintainer_can_modify", "review_decision", "ci_state", "closing_issues", "closed_at", "merged_at"];
-const TEXT = [...CARD, "body", "author_id", "author_association", "additions", "deletions", "changed_files", "closing_issues", "text_refs", "head_oid", "embed_hash", "class_hash", "class_scheme"];
+const TEXT = [...CARD, "body", "author_id", "author_association", "additions", "deletions", "changed_files", "closing_issues", "text_refs", "head_oid", "base_ref", "embed_hash", "class_hash", "class_scheme"];
 
 /** The columns of a preset (a plain list, no repeats). `full` is every column of `items` but the full-text one and `jev_failed_hash`. */
 export function presetColumns(preset: ItemPreset): string[] {
