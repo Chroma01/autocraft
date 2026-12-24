@@ -4033,9 +4033,9 @@ CREATE TABLE IF NOT EXISTS outside_reads (
 -- The automatic merge rule's sensitive-content check of a pull request (src/core/sensitive-read.ts), one row per pull request: the newest
 -- answer, and the reads since that gave none. head, base: the head and the base branch the answer was read at; rules: the version of the
 -- check's rules it was read by (sensitiveRules); reasons: JSON string[], empty when the rule may merge the head; at: when it was read;
--- all five NULL before the first answer. unread: JSON {head, base, failures, error, since, at, retryAt, beside?, asks?} (src/data/item/sensitive.ts),
--- NULL after an answer. barred: the newest head whose answer had reasons, kept while the row answers for another head, until an answer for
--- it has none: a merge car may still hold that head after a push.
+-- all five NULL before the first answer. unread: JSON {head, base, diffs, others, error, since, at, retryAt, beside?, asks?} (src/data/item/sensitive.ts),
+-- NULL after an answer. barred: the heads whose answer had reasons, newest last, each followed by a space, kept while the row answers for
+-- another head, until an answer for the head has none: a merge car may still hold it after a push.
 CREATE TABLE IF NOT EXISTS sensitive_answers (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,

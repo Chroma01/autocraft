@@ -443,6 +443,26 @@ test("an approved version whose content is known to need a person never lands af
   await w.db.close();
 });
 
+test("the reasons known of a riding version stay known whatever later heads are found to have", async () => {
+  const w = await ruleWorld(() => []);
+  await push(w);
+  const next = "e".repeat(40), readme = ["changes the README"];
+  const barred = async () => (await loadSensitive(w.db, [PR])).get("app#1")?.barred;
+  for (const a of [answerOf(NEW, readme, 2), answerOf(headOf(1), readme, 2), answerOf(NEW, readme, 3)]) await saveSensitive(w.db, [a]);
+  assert.deepEqual(await barred(), [headOf(1), NEW]);
+  assert.equal((await pass(w, true)).writes.some((x) => x.startsWith(`push ${TIP}:`)), false, "the landing refuses it");
+  await saveSensitive(w.db, [answerOf(next, [], 4)]);
+  assert.deepEqual(await barred(), [headOf(1), NEW], "an answer about another head clears none");
+  await mirrorAt(w, NEW);
+  await saveSensitive(w.db, [answerOf(NEW, [], 5)]);
+  assert.deepEqual(await barred(), [headOf(1)], "one with no reasons clears its own head");
+  // The list is bounded, and the newest stay.
+  const many = Array.from({ length: 25 }, (_, i) => `${i + 10}`.padEnd(40, "0"));
+  for (const [i, h] of many.entries()) await saveSensitive(w.db, [answerOf(h, readme, 6 + i)]);
+  assert.deepEqual(await barred(), many.slice(-20));
+  await w.db.close();
+});
+
 test("only a read of the checks newer than the mirror's shows a push", async () => {
   for (const [read, rides] of [[at(-10), false], [at(10), true]] as const) {
     const w = await carWorld(2);

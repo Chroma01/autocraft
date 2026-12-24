@@ -1653,8 +1653,8 @@ export type PrFacts = FactsBase & {
    * takes up, and this checks every later head before the merge. Empty: none. `unread`: no answer of the check holds for this head and
    * GitHub could not be read yet (read outside the reducer's transaction, `prefetchSensitive`), or its rate limit refused the read.
    * `error`: why the diff, or (`beside`) what the check reads beside it, was not read, in `failures` reads by any process; the next is
-   * not before `retryAt` (INFRA_BACKOFF_MS). `asks`: a person is asked `cannot`, and no read follows: after DIFF_UNREAD_MAX failures of
-   * the diff, or as many `beside` it over SENSITIVE_ASK_MS. Absent for any other PR.
+   * not before `retryAt` (INFRA_BACKOFF_MS). `asks`: a person is asked `cannot`: after DIFF_UNREAD_MAX failures of the diff, and no read
+   * follows; or after as many `beside` it over SENSITIVE_ASK_MS, and the reads go on: an answer ends the question. Absent for any other PR.
    */
   sensitive?: string[] | "unread" | { error: string; failures: number; retryAt: string; beside?: true; asks?: true };
   /**
@@ -1664,8 +1664,8 @@ export type PrFacts = FactsBase & {
   sensitiveEarlier?: string[];
   /** While `sensitive` has no answer: when the first read since the last answer gave none (SENSITIVE_HOLD_MS counts from it); absent before one. */
   sensitiveSince?: string;
-  /** The newest head of the PR at which the check found reasons, also when the PR has another head now (sensitive_answers `barred`). */
-  sensitiveBarred?: string;
+  /** The heads of the PR at which the check found reasons, also when the PR has another head now (sensitive_answers `barred`). */
+  sensitiveBarred?: readonly string[];
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
   landing: Landing;
   /** The person's work queued after their `update` (TaskTrigger.afterUpdate), by the update's key; absent: none waits. */

@@ -224,7 +224,7 @@ async function storedMerges(db: Db, repo: string, members: readonly LandMember[]
     }
     // Nor does it land a head whose content check found what a person looks at first, before the item's own step heard of it too, and
     // also when the head rides in its car after a push.
-    if (row.approved?.login === AUTO_RULE && sensitive.get(itemId({ repo, number: m.number }))?.barred === m.head) return { refused: `${name}: ${short(m.head)} changes what a person looks at first` };
+    if (row.approved?.login === AUTO_RULE && sensitive.get(itemId({ repo, number: m.number }))?.barred.includes(m.head)) return { refused: `${name}: ${short(m.head)} changes what a person looks at first` };
     // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
     // later ejection at the same head holds it again.
     const key = `${name}@${m.head}` as const;

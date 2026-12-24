@@ -181,7 +181,7 @@ const workflowCache = new Map<string, boolean>();
  * process's is stored (sensitive_answers), and the loader reads that with the item's other rows; these serve facts loaded before it
  * was stored. GitHub is never read inside a transaction: `prefetchSensitive` reads it before the reducer's.
  */
-const sensitiveCache = new Map<string, SensitiveStored>();
+const sensitiveCache = new Map<string, Omit<SensitiveStored, "barred">>();
 const SENSITIVE_CACHE_MAX = 5_000;
 const sensitiveKey = (item: ItemKey, head: string, base: string): string => `${keyOf(item)}@${head}@${base}`;
 /**
@@ -189,7 +189,7 @@ const sensitiveKey = (item: ItemKey, head: string, base: string): string => `${k
  * (answerHolds). Without one, `earlier`: what an answer of other rules, or too old, said; and `unread`: the reads since it that gave no
  * answer, which count until the item's tries are reset after them (an answer, new permissions): then the head is read afresh.
  */
-function sensitiveAt(item: ItemKey, head: string, base: string, stored: SensitiveStored | undefined, triesSince: string | null, now: string): { reasons?: string[]; earlier?: string[]; unread?: SensitiveUnread } {
+function sensitiveAt(item: ItemKey, head: string, base: string, stored: Omit<SensitiveStored, "barred"> | undefined, triesSince: string | null, now: string): { reasons?: string[]; earlier?: string[]; unread?: SensitiveUnread } {
   const both = [sensitiveCache.get(sensitiveKey(item, head, base)), stored];
   const newest = <T extends { head: string; base: string; at: string }>(xs: (T | null | undefined)[]): T | undefined =>
     xs.filter((x): x is T => x?.head === head && x.base === base).sort((x, y) => (x.at < y.at ? 1 : -1))[0];
@@ -266,8 +266,9 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   const now = o.now ?? new Date().toISOString();
   const { reasons, unread } = sensitiveAt(item, head, base, stored.get(keyOf(item)), row?.triesSince ?? null, now);
   if (reasons) return;
-  // A read that failed is made again after its backoff, and no more once the item asks a person (an answer resets the count).
-  if (unread && (unread.asks || now < unread.retryAt)) return;
+  // A read that failed is made again after its backoff, and one of the diff no more once the item asks a person (an answer resets the
+  // count). What fails beside the diff comes back with GitHub, so it is read on beside the question.
+  if (unread && ((unread.asks && !unread.beside) || now < unread.retryAt)) return;
   const read = await readLogged({ ...realDeps(), ...o.deps }.sensitive, item.repo, item.number, head);
   const keep = (x: { answer: SensitiveAnswer } | { unread: SensitiveUnread }): void => {
     if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
@@ -279,13 +280,13 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
     const beside = "error" in read, error = beside ? read.error : read.diffError, limited = rateLimited(error);
     // The time of the first read is kept already, and a refused one changes nothing else.
     if (limited && unread) { keep({ unread }); return; }
-    const failures = (unread?.failures ?? 0) + (limited ? 0 : 1);
-    const backoff = failures ? INFRA_BACKOFF_MS[Math.min(failures, INFRA_BACKOFF_MS.length) - 1]! : 0;
+    const diffs = (unread?.diffs ?? 0) + (limited || beside ? 0 : 1), others = (unread?.others ?? 0) + (!limited && beside ? 1 : 0);
+    const backoff = limited ? 0 : INFRA_BACKOFF_MS[Math.min(diffs + others, INFRA_BACKOFF_MS.length) - 1]!;
     const since = unread?.since ?? now;
     // Whether this failure has a person asked. A diff neither GitHub nor git gives is this PR's own trouble; the other reads fail with
     // GitHub, for every PR at once, so those must have failed for long.
-    const asks = failures >= DIFF_UNREAD_MAX && (!beside || Date.parse(now) - Date.parse(since) >= SENSITIVE_ASK_MS);
-    got = { unread: { head, base, failures, error, since, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString(), ...(beside ? { beside: true } : {}), ...(asks ? { asks: true } : {}) } };
+    const asks = beside ? others >= DIFF_UNREAD_MAX && Date.parse(now) - Date.parse(since) >= SENSITIVE_ASK_MS : diffs >= DIFF_UNREAD_MAX;
+    got = { unread: { head, base, diffs, others, error, since, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString(), ...(beside ? { beside: true } : {}), ...(asks ? { asks: true } : {}) } };
   }
   keep(got);
   if (o.save) o.save({ item, ...got }); else await keepSensitive(db, [{ item, ...got }]);
@@ -300,7 +301,7 @@ export function sensitiveDue(facts: Facts, now: string): boolean {
   if (facts.kind !== "pr" || facts.sensitive === undefined) return false;
   const s = facts.sensitive;
   if (s === "unread") return true;
-  return !Array.isArray(s) && !s.asks && now >= s.retryAt;
+  return !Array.isArray(s) && !(s.asks && !s.beside) && now >= s.retryAt;
 }
 
 /**
@@ -316,7 +317,7 @@ function sensitiveOf(item: ItemKey, head: string, base: string, triesSince: stri
   const { reasons, earlier, unread } = sensitiveAt(item, head, base, stored, triesSince, now);
   if (reasons) return { sensitive: reasons };
   return {
-    sensitive: unread?.failures ? { error: unread.error, failures: unread.failures, retryAt: unread.retryAt, ...(unread.beside ? { beside: true } : {}), ...(unread.asks ? { asks: true } : {}) } : "unread",
+    sensitive: unread && unread.diffs + unread.others ? { error: unread.error, failures: unread.beside ? unread.others : unread.diffs, retryAt: unread.retryAt, ...(unread.beside ? { beside: true } : {}), ...(unread.asks ? { asks: true } : {}) } : "unread",
     ...(earlier ? { sensitiveEarlier: earlier } : {}), ...(unread ? { sensitiveSince: unread.since } : {}),
   };
 }
@@ -2764,7 +2765,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? sensitiveOf(k, head, it.base_ref ?? "", row.triesSince, sensitive.get(key), now) : {}),
-      ...(sensitive.get(key)?.barred ? { sensitiveBarred: sensitive.get(key)!.barred! } : {}),
+      ...(sensitive.get(key)?.barred.length ? { sensitiveBarred: sensitive.get(key)!.barred } : {}),
       ci,
       review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...outsideReadingOf(outsideReads.get(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
         fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),

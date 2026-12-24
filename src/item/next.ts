@@ -654,7 +654,7 @@ function sensitiveUnreadNext(f: PrFacts, sensitive: Exclude<NonNullable<PrFacts[
   if (failed?.asks) {
     const tried = `tried ${failed.failures} times at this head`;
     const what = failed.beside ? `The rule merges nothing before that check, and AutoCraft ${tried}` : `The automatic merge rule checks the diff for content a person looks at first and ${tried}`;
-    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. ${what}. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${failed.failures} times` };
+    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. ${what}. ${failed.beside ? "AutoCraft goes on trying every 15 minutes, and this question ends by itself once the check is made." : "Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head."}`, [], text), why: `${text}, ${failed.failures} times` };
   }
   const again = failed && f.now < failed.retryAt ? failed.retryAt : null;
   const why = failed ? `${text}; ${again ? `read again at ${again}` : "it is read again"}` : "The rule-approved head's sensitive-content check is not read yet";
@@ -1344,8 +1344,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "ci-unread": return f.github.head === c.head && f.ci.state === "unread";
         // Until the stuck checks end or start again (CiFacts.stuck), or the head moves.
         case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;
-        // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
-        case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until the head moves, or an answer reset the tries after it was asked (the read is tried again). One of the automatic rule's
+        // content check (no task's) also until that check has an answer: its reads may go on beside the question.
+        case "diff-unread": return f.github.head === c.head && (c.taskId !== undefined || !Array.isArray(f.sensitive)) && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // As diff-unread, and until new code or the layer's recovery (not for a `retried` question) gives the task one more try (infraRepeatsCleared).
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
         // Until the head moves (the check above), or a yes or new code after it was asked tries the lint again (lintTimeoutCleared).

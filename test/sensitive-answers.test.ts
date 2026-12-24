@@ -140,17 +140,18 @@ test("a check GitHub's rate limit keeps unread holds the car for half an hour, w
 test("failed reads of the diff count across processes, the third asks a person, and a reset of the tries or an answer starts the count again", async () => {
   const { w, github, recheck } = await ruleCar();
   const unread = async () => (await loadSensitive(w.db, [ITEM])).get("app#1")?.unread;
+  const failures = async () => { const u = await unread(); return u ? u.diffs + u.others : undefined; };
   github.says = { diffError: "HTTP 404" };
-  for (const [min, failures, state] of [[1, 1, "waiting"], [3, 2, "waiting"], [4, 2, "waiting"], [9, 3, "asking"]] as const) {
+  for (const [min, count, state] of [[1, 1, "waiting"], [3, 2, "waiting"], [4, 2, "waiting"], [9, 3, "asking"]] as const) {
     forgetFactsCaches();
     const row = await recheck(min);
-    assert.deepEqual([row.state, (await unread())?.failures], [state, failures], `after ${min} minutes`);
+    assert.deepEqual([row.state, await failures()], [state, count], `after ${min} minutes`);
     assert.equal(row.mergePaused?.head === HEAD, state === "waiting", "it stays in its car until a person is asked");
   }
   assert.equal(github.reads, 3, "no read during a backoff");
   await w.db.prepare("UPDATE item_state SET tries_since = ? WHERE repo = 'app' AND number = 1").run(at(10));
   await recheck(11);
-  assert.equal((await unread())?.failures, 1);
+  assert.equal(await failures(), 1);
   github.says = [];
   await recheck(13);
   assert.equal(await unread(), null);
@@ -169,6 +170,24 @@ test("a check that fails beside the diff leaves the car like any other, and asks
   assert.equal((await recheck(125)).state, "asking");
   const [q] = await w.db.prepare("SELECT text FROM questions WHERE repo = 'app' AND number = 1 AND state = 'open'").all() as { text: string }[];
   assert.match(q!.text, /unexpected token/);
+
+  // The read goes on beside the question, and an answer ends it: nobody has to.
+  const reads = github.reads;
+  assert.equal((await recheck(141)).state, "asking");
+  assert.equal(github.reads, reads + 1);
+  installFactsDeps({ readHead: async () => ({ kind: "skip", why: "not read in this test" }), sensitive: async () => [] });
+  forgetFactsCaches();
+  const row = await recheck(157);
+  assert.equal(row.mergeQueued?.head, HEAD, "it is back in the queue");
+  assert.deepEqual(await w.db.prepare("SELECT state FROM questions WHERE repo = 'app' AND number = 1").all(), [{ state: "withdrawn" }]);
+});
+
+test("only failures of the diff itself count toward its question", async () => {
+  const { github, recheck } = await ruleCar();
+  for (const [min, says, state] of [[1, { error: "HTTP 502" }, "waiting"], [3, { error: "HTTP 502" }, "waiting"], [9, { diffError: "too large" }, "waiting"], [25, { diffError: "too large" }, "waiting"], [41, { diffError: "too large" }, "asking"]] as const) {
+    github.says = says;
+    assert.equal((await recheck(min)).state, state, `after ${min} minutes`);
+  }
 });
 
 test("a stored answer that does not read as a list of reasons is none", async () => {

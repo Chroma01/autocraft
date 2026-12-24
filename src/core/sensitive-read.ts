@@ -13,8 +13,9 @@ import { cachedOrGit, gitPrDiff } from "../task/review/own-diffs.ts";
 import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "./workflow-runs.ts";
 
 /**
- * The reasons a PR's head stays outside the automatic rule (empty: none); `diffError` when neither GitHub nor git gave the diff at the
- * head; `error` when GitHub did not give what the check reads beside it, or the check could not judge it (facts.ts counts and bounds both).
+ * The reasons a PR's head stays outside the automatic rule (empty: none); `diffError` when GitHub gave the pull request at the head,
+ * and neither it nor git gave the diff; `error` when GitHub did not give the pull request at that head or what the check reads beside the
+ * diff, or the check could not judge it (facts.ts counts and bounds both).
  */
 export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | { diffError: string } | { error: string }>;
 
@@ -118,7 +119,7 @@ export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff 
     const org = knownOwner(repo);
     if (org === null) return { error: `the owner of ${repo} is not known` };
     const d = await cachedOrGit(repo, number, head, fetch, fromGit);
-    if (!d.ok) return { diffError: d.error };
+    if (!d.ok) return d.at ? { diffError: d.error } : { error: d.error };
     const slug = slugOf(repo);
     const unread = (what: string, r: { err: string }) => ({ error: `${what}: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "GitHub gave no answer"}` });
     const files: Record<string, string> = {};
