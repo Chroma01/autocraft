@@ -51,6 +51,9 @@ export type Result =
   | { is: "head"; sha: string }
   | { is: "violation"; text: string };
 
+/** How the refusal of a rerun begins: asking again would get the same answer, so the check cannot be run again. Any other failure of a rerun is unknown. */
+export const FOR_GOOD = "for good: ";
+
 /** The branch of a car, named after its tip, so that pushing it twice changes nothing. */
 export const carBranch = (sha: string): string => `autocraft-train/${sha}`;
 

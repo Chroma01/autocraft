@@ -8,14 +8,32 @@ import type { Answer, Entry, PrRead } from "./types.ts";
 
 type Node = {
   state: string; isDraft: boolean; baseRefName: string; headRefOid: string; updatedAt: string;
-  asked: { nodes: ({ state: string; submittedAt: string | null; author: { login: string; __typename: string } | null } | null)[]; pageInfo: { hasNextPage: boolean } } | null;
+  asked: { nodes: ({ state: string; submittedAt: string | null; author: { login: string; __typename: string } | null } | null)[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } | null;
 };
-const FIELDS = `{ state isDraft baseRefName headRefOid updatedAt
-  asked: latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state submittedAt author { login __typename } } pageInfo { hasNextPage } } }`;
+const reviews = (after: string | null) =>
+  `asked: latestOpinionatedReviews(first: 100, writersOnly: true${after ? `, after: ${JSON.stringify(after)}` : ""}) { nodes { state submittedAt author { login __typename } } pageInfo { hasNextPage endCursor } }`;
+const FIELDS = `{ state isDraft baseRefName headRefOid updatedAt ${reviews(null)} }`;
 const STATES: Record<string, PrRead["state"]> = { OPEN: "open", CLOSED: "closed", MERGED: "merged" };
 
 /** The newest update GitHub has shown of each PR, so that an answer from a copy that lags is known to be old. */
 const newest = new Map<string, number>();
+
+/** Reads the further pages of reviews of the PRs that have more than one, all PRs together. */
+async function restOfReviews(reach: Reach, nodes: Map<string, Answer<Node>>): Promise<void> {
+  for (;;) {
+    const more = [...nodes].flatMap(([alias, got]): [string, string][] => {
+      const page = got.is === "known" ? got.value.asked?.pageInfo : undefined;
+      return page?.hasNextPage && page.endCursor ? [[alias, `pullRequest(number: ${alias.slice(1)}) { ${reviews(page.endCursor)} }`]] : [];
+    });
+    if (!more.length) return;
+    for (const [alias, page] of await graph<Pick<Node, "asked">>(reach, new Map(more))) {
+      const before = nodes.get(alias)!;
+      if (before.is !== "known") continue;
+      nodes.set(alias, page.is !== "known" ? page : !page.value.asked ? unknown("a page of its reviews is missing in GitHub's answer")
+        : known({ ...before.value, asked: { nodes: [...before.value.asked!.nodes, ...page.value.asked.nodes], pageInfo: page.value.asked.pageInfo } }));
+    }
+  }
+}
 
 function changesRequested(node: Node): PrRead["changesRequested"] | undefined {
   if (!node.asked || node.asked.pageInfo.hasNextPage) return undefined;
@@ -43,6 +61,7 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
     freshWrites(reach.db, people, git.repo, reach.permission).catch((error: unknown) => String(error)),
     git.have(shas),
   ]);
+  await restOfReviews(reach, nodes);
   const landed = head.is === "known" ? await git.among(head.value.sha, shas.filter((sha) => have.get(sha)?.is === "known")) : head;
   for (const entry of entries) {
     const got = nodes.get(`p${entry.pr}`) ?? unknown("not read");
@@ -53,7 +72,8 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
     const [state, changes, standing] = [STATES[node.state], changesRequested(node), rows.standing[entry.id]];
     const access = typeof writers === "string" ? { kind: "unknown", why: writers } as const : writers.get(entry.approval.by);
     const exists = have.get(entry.sha)!;
-    if (!state || changes === undefined || Number.isNaN(updated) || typeof node.isDraft !== "boolean" || !node.baseRefName || !node.headRefOid) answers.set(entry.id, unknown(`GitHub's answer on PR ${entry.pr} is not complete`));
+    const missing = Object.entries({ state: !state, reviews: changes === undefined, "update time": Number.isNaN(updated), "draft mark": typeof node.isDraft !== "boolean", base: !node.baseRefName, head: !node.headRefOid }).flatMap(([part, gone]) => (gone ? [part] : []));
+    if (!state || changes === undefined || missing.length) answers.set(entry.id, unknown(`GitHub's answer on PR ${entry.pr} lacks its ${missing.join(", ")}`));
     else if (updated < (newest.get(key) ?? 0)) answers.set(entry.id, unknown(`GitHub's answer on PR ${entry.pr} is older than what we know`));
     else if (!standing) answers.set(entry.id, unknown(`AutoCraft's own state of PR ${entry.pr} is not known`));
     else if (entry.approval.by !== AUTO_RULE && access?.kind !== "yes" && access?.kind !== "no") answers.set(entry.id, unknown(`whether ${entry.approval.by} may write is not known: ${access?.why ?? "no answer"}`));
