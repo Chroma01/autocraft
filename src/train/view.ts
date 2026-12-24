@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip } from "./types.ts";
 import { baselineOf, provenBy, readChecks, sameFailure, type Cause, type Failed, type Reading } from "./checks.ts";
-import { due, isLong } from "./retry.ts";
+import { FOR_GOOD, due, isLong } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
 
@@ -13,6 +13,8 @@ export type View = {
   line: Placed[]; probes: Placed[];
   /** Entries that go out, or are found merged, in this step. */
   leaving: Set<number>;
+  /** Commits whose checks should run again, whether or not the wait for it is over. */
+  reruns: Set<string>;
   /** Counts the cars made in this step. */
   made: number;
 };
@@ -35,10 +37,13 @@ export function look(s: Snapshot, now: number): View {
     const tip = s.tips.find((one) => one.sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return { car, tip, reading: null };
     const baseline = baselineOf(s.tips, trees, s.train);
-    return { car, tip, reading: readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now)) };
+    const reading = readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now));
+    // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be.
+    const final = s.waits.some((wait) => wait.what === `rerun:${tip.sha}` && wait.last?.is === "refused" && wait.last.text.startsWith(FOR_GOOD));
+    return { car, tip, reading: final ? { ...reading, failed: reading.failed.map((one) => ({ ...one, repeated: true, final })) } : reading };
   };
   return {
-    s, now, acts: [], leaving: new Set(), made: 0,
+    s, now, acts: [], leaving: new Set(), reruns: new Set(), made: 0,
     line: cars.map((car, i) => read(car, baseTrees(cars.slice(0, i + 1)))),
     probes: s.cars.filter((car) => car.kind === "probe").map((car) => read(car, [])),
   };
@@ -81,11 +86,17 @@ export function baseUnknown(v: View, at: number): boolean {
 }
 
 /** A failure with a name was often seen on an earlier car of the last day: a run of the base since then tells enough. */
-function firstSeen(v: View, failed: Failed): Failed {
+export function firstSeen(v: View, failed: Failed): Failed {
   if (!failed.named) return failed;
   const same = v.s.jobs.filter((job) => job.kind === "diagnosis" && sameFailure(job.input.signature, failed.signature));
   const asked = same.map((job) => job.requestedAt).filter((at) => v.now - at <= DAY_MS);
   return { ...failed, seen: [Math.min(...asked, ...failed.seen), ...failed.seen] };
+}
+
+/** Where a failure comes from, by the runs of this tree alone. */
+export function proofOn(v: View, tree: string, failed: Failed): Cause {
+  if (v.s.tips.some((tip) => tip.checks.is !== "known" && tip.tree === tree)) return "unknown";
+  return provenBy(firstSeen(v, failed), v.s.tips, tree, v.s.train);
 }
 
 /** Where a failure of the car at this place comes from. What a car below has from outside, this one has too. */
@@ -122,6 +133,7 @@ export function ask(v: View, job: Job, why: string): void {
 
 export function rerun(v: View, sha: string, checks: { check: string; attempt: number }[], why: string): void {
   const wait = `rerun:${sha}`;
+  if (checks.length) v.reruns.add(sha);
   if (!checks.length || !mayTry(v, wait) || v.acts.some((act) => act.do === "rerun" && act.sha === sha)) return;
   v.acts.push({ do: "rerun", sha, checks: checks.map(({ check, attempt }) => ({ name: check, attempt })), wait, why });
 }

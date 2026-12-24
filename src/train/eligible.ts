@@ -7,18 +7,18 @@ const FRESH_MS = 60_000;
 const exit = (reason: ExitReason, evidence: string): Exit => ({ reason, evidence, failure: null });
 
 /** The PR was merged by somebody else, or its approved commit is in the default branch. */
-export function mergedOutside(read: PrRead): boolean {
-  return read.state === "merged" || (read.inDefault.is === "known" && read.inDefault.value);
+export function mergedOutside(read: PrRead, branch: string): boolean {
+  return (read.state === "merged" && read.base === branch) || (read.inDefault.is === "known" && read.inDefault.value);
 }
 
 /** Reasons 1 to 7, from a known read. Null: it may land. */
 export function exitOf(entry: Entry, read: PrRead, branch: string): Exit | null {
-  if (mergedOutside(read)) return null;
+  if (mergedOutside(read, branch)) return null;
   if (read.hold) return exit("held", `held by ${read.hold.by}: ${read.hold.note}`);
   if (read.state === "closed") return exit("closed", "closed without being merged");
   if (read.draft) return exit("draft", "converted to draft");
   const changes = read.changesRequested;
-  if (changes && changes.at > entry.approval.at) return exit("changes requested", `changes requested by ${changes.by} after the approval`);
+  if (changes && changes.at >= entry.approval.at) return exit("changes requested", `changes requested by ${changes.by} after the approval`);
   if (read.approval !== "stands") return exit("approval gone", `the approval by ${entry.approval.by}: ${read.approval}`);
   if (read.base !== branch) return exit("base changed", `it now targets ${read.base}`);
   const newer = read.newerApproval;
@@ -46,7 +46,7 @@ export function landingBar(entry: Entry, answer: Answer<PrRead> | undefined, bra
   const read = answer.value;
   if (exitOf(entry, read, branch)) return "exit";
   if (now - read.at >= FRESH_MS) return "stale";
-  if (mergedOutside(read)) return "none";
+  if (mergedOutside(read, branch)) return "none";
   const whole = read.commitExists.is === "known" && (!read.newerApproval || read.newerApproval.containsThis.is === "known");
   return whole ? "none" : "unknown";
 }
