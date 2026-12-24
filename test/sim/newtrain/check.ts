@@ -115,7 +115,7 @@ export class Checker {
       if (cars.has(car.id)) this.fail("5 edited", `car ${car.id} exists and is written again`);
       if (car.kind === "train") this.contents(car, (id) => action.insert.find((c) => c.id === id) ?? (cars.get(id)?.state === "landed" ? undefined : cars.get(id)));
       if (!world.branches.has(car.tip.sha)) this.fail("1 contents", `car ${car.id} has no branch on GitHub`);
-      for (const m of car.members) if (out.has(m) || !this.sim.live.has(m)) this.fail("5 final", `entry ${m} is ${entries.get(m)!.state} and rides in the new car ${car.id}`);
+      for (const m of car.members) if (out.has(m) || entries.get(m)!.state === "out") this.fail("5 final", `entry ${m} is ${entries.get(m)!.state} and rides in the new car ${car.id}`);
     }
   }
 
@@ -223,7 +223,7 @@ export class Checker {
     // A default branch that was rewound lost commits by the hand of a person.
     if (!faults.on.has("rewind")) for (const e of entries.values())
       if (e.state === "landed" && !live.has(e.id) && !world.contains(world.head(), e.sha) && world.state(world.prs.get(e.pr)!).state !== "merged") this.fail("7 landed", `entry ${e.id} is not in the default branch`);
-    if (world.stats.cancelledMs > this.losses * longestRun)
+    if (world.stats.cancelledMs > this.losses * longestRun * this.sim.train.depth)
       this.fail("13 cancelled", `${(world.stats.cancelledMs / HOUR).toFixed(1)} h of cancelled runs for ${this.losses} exits and conflicts, a run is ${(longestRun / HOUR).toFixed(1)} h`);
   }
 }

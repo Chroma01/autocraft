@@ -206,7 +206,8 @@ export class Sim {
       for (const { car, cause } of action.retire) this.setCar(car, { state: "retired", endCause: cause });
       for (const car of action.insert) {
         this.cars.set(car.id, freeze(structuredClone(car)));
-        for (const id of car.members) this.setEntry({ ...entry(id), state: "riding", carId: car.id });
+        // An upper half keeps its commit, also with a member that was merged by hand meanwhile.
+        for (const id of car.members) if (entry(id).state !== "landed") this.setEntry({ ...entry(id), state: "riding", carId: car.id });
       }
       for (const id of action.waiting) this.setEntry({ ...entry(id), state: "waiting", carId: null });
       this.train = { ...this.train, losses: this.train.losses + action.losses };
@@ -251,7 +252,7 @@ export class Sim {
       });
       case "open": return this.write("open", () => {
         const refused = world.open(action.sha, now);
-        if (!refused && this.faults.hits("pullclosed", action.sha, now))
+        if (!refused && this.faults.hits("pullclosed", this.faults.nth(`closed ${action.sha}`), now))
           this.at(now + this.faults.roll(`closed ${action.sha}`) * HOUR, () => { world.closePull(action.sha, this.now); this.wake(); });
         return refused;
       });
