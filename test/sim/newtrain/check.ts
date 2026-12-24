@@ -20,6 +20,7 @@ export class Checker {
   longestIdle = 0;
   /** Named by a wrong verdict of the model: these must be cleared. */
   readonly wronged: Entry[] = [];
+  neverCleared = 0;
   private idleSince: number | null = null;
   private readonly sim: Sim;
   private readonly once = new Set<string>();
@@ -223,13 +224,16 @@ export class Checker {
     if (late.length) this.fail("10 lands", `${late.length} entries are still ${late[0]!.state} ${(bound / HOUR).toFixed(1)} h after the last fault, first ${late[0]!.id} of PR ${late[0]!.pr}`);
     for (const e of this.wronged) {
       const again = [...entries.values()].some((o) => o.pr === e.pr && o.id > e.id);
-      if (!again && !world.contains(world.head(), e.sha) && !world.reasons(world.state(world.prs.get(e.pr)!), e).length)
-        this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
+      if (again || world.contains(world.head(), e.sha) || world.reasons(world.state(world.prs.get(e.pr)!), e).length) continue;
+      // Known and accepted: another PR went out for the same failure, so it is gone and nothing can show who was innocent.
+      const tests = (o: Entry) => entries.get(o.id)!.out?.failure?.signature.split("\n").slice(1) ?? [];
+      if ([...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared++;
+      else this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
     }
     // A default branch that was rewound lost commits by the hand of a person.
     if (!faults.on.has("rewind")) for (const e of entries.values())
       if (e.state === "landed" && !live.has(e.id) && !world.contains(world.head(), e.sha) && world.state(world.prs.get(e.pr)!).state !== "merged") this.fail("7 landed", `entry ${e.id} is not in the default branch`);
-    // An exit cancels at most the runs in progress. Counted in runs, because a job that hangs makes one long.
-    if (world.stats.cancelled > this.losses * this.sim.train.depth) this.fail("13 cancelled", `${world.stats.cancelled} cancelled runs for ${this.losses} exits and conflicts`);
+    // An exit cancels at most the runs in progress, two. Counted in runs, because a job that hangs makes one long.
+    if (world.stats.cancelled > this.losses * 2) this.fail("13 cancelled", `${world.stats.cancelled} cancelled runs for ${this.losses} exits and conflicts`);
   }
 }

@@ -15,6 +15,9 @@ export type SimOptions = {
   until: number; log?: (line: string) => void;
   /** What the model says instead of the right answer; null: it never answers. */
   model?: (right: Verdict) => Verdict | null;
+  depth?: number;
+  /** The one boundary, counted over all pods, at which the pod is killed. */
+  killAt?: number;
 };
 type Pod = { name: string; next: number; busy: boolean; token: number };
 type Event = { at: number; seq: number; run: () => void };
@@ -34,6 +37,7 @@ export function freeze<T>(value: T): T {
 export class Sim {
   now = 0;
   steps = 0;
+  boundaries = 0;
   readonly options: SimOptions;
   readonly world: World;
   readonly faults: Faults;
@@ -70,7 +74,7 @@ export class Sim {
     this.faults = new Faults(options.seed, options.faults, options.scale, options.until);
     this.seenHead = this.world.head();
     this.train = {
-      version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: EXPECTED, strict: options.world.strict, dailyLimit: null,
+      version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: options.depth ?? 2, expected: EXPECTED, strict: options.world.strict, dailyLimit: null,
     };
     this.world.infra = this.faults.infra;
     this.world.foreign = this.faults.foreign;
@@ -132,7 +136,7 @@ export class Sim {
   private advance(pod: Pod, step: Generator<number, boolean>): void {
     pod.busy = true;
     const key = this.faults.nth(`boundary ${pod.name}`);
-    const killed = this.faults.hits("kill", key, this.now);
+    const killed = ++this.boundaries === this.options.killAt || this.faults.hits("kill", key, this.now);
     if (killed || this.faults.hits("cut", key, this.now)) {
       pod.busy = false;
       this.log(() => `pod ${pod.name} ${killed ? "killed" : "cut"}`);

@@ -1,5 +1,5 @@
 // Simulated days of the merge train: node scripts/trainsim.ts --seeds 1-1000 --jobs 4 --prs 600 --faults all|none|bare|<names>|only:<names> --scale 1
-// --decide: a file with another decide. --each: every fault alone, a line each. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it, or --rule.
+// --killeach: one run for each action boundary of each seed, killed there. --decide: a file with another decide. --each: every fault alone, a line each. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it, or --rule.
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,15 +12,20 @@ const { values: args } = parseArgs({ options: {
   seeds: { type: "string", default: "1-20" }, jobs: { type: "string", default: "4" }, prs: { type: "string", default: "600" }, faults: { type: "string", default: "all" },
   scale: { type: "string", default: "1" }, only: { type: "string" }, part: { type: "string" }, each: { type: "boolean" }, shrink: { type: "boolean" }, log: { type: "boolean" },
   decide: { type: "string" }, rule: { type: "string" },
+  depth: { type: "string" }, burst: { type: "string" }, hours: { type: "string" }, killeach: { type: "boolean" },
 } });
 const [first, last = first] = args.seeds.split("-").map(Number) as [number, number?];
 const prs = Number(args.prs);
 const only = args.only?.split(",").map(Number);
 const other = args.decide ? ((await import(resolve(args.decide))) as { decide: RunOptions["decide"] }).decide : undefined;
-const options = (seed: number, faults: string): RunOptions => ({ seed, prs, faults: pick(faults), scale: Number(args.scale), only, decide: other });
+const options = (seed: number, faults: string): RunOptions => ({ seed, prs, faults: pick(faults), scale: Number(args.scale), only, decide: other,
+  depth: args.depth ? Number(args.depth) : undefined, burst: args.burst ? Number(args.burst) : undefined, hours: args.hours ? Number(args.hours) : undefined });
 
 if (args.part !== undefined) {
-  for (let seed = first + Number(args.part); seed <= last; seed += Number(args.jobs)) console.log(JSON.stringify(run(options(seed, args.faults))));
+  if (args.killeach) for (let seed = first; seed <= last; seed++) {
+    const { boundaries } = run(options(seed, args.faults));
+    for (let killAt = 1 + Number(args.part); killAt <= boundaries; killAt += Number(args.jobs)) console.log(JSON.stringify(run({ ...options(seed, args.faults), killAt })));
+  } else for (let seed = first + Number(args.part); seed <= last; seed += Number(args.jobs)) console.log(JSON.stringify(run(options(seed, args.faults))));
 } else if (args.shrink) shrink(options(first, args.faults));
 else if (args.log) {
   const result = run({ ...options(first, args.faults), log: (line) => console.log(line) });
@@ -34,7 +39,7 @@ function alone(fault: string): string {
 
 async function spread(faults: string): Promise<RunResult[]> {
   const results: RunResult[] = [];
-  const passed = ["--seeds", args.seeds, "--jobs", args.jobs, "--prs", args.prs, "--scale", args.scale, "--faults", faults, ...(args.only ? ["--only", args.only] : []), ...(args.decide ? ["--decide", args.decide] : [])];
+  const passed = ["--seeds", args.seeds, "--jobs", args.jobs, "--prs", args.prs, "--scale", args.scale, "--faults", faults, ...(args.only ? ["--only", args.only] : []), ...(["decide", "depth", "burst", "hours"] as const).flatMap((name) => (args[name] ? [`--${name}`, args[name]] : [])), ...(args.killeach ? ["--killeach"] : [])];
   await Promise.all(Array.from({ length: Number(args.jobs) }, async (_, part) => {
     const child = spawn(process.execPath, ["--no-warnings", import.meta.filename, ...passed, "--part", String(part)], { stdio: ["ignore", "pipe", "inherit"] });
     for await (const line of createInterface({ input: child.stdout })) results.push(JSON.parse(line) as RunResult);
@@ -48,12 +53,12 @@ function report(name: string, results: RunResult[]): void {
   const hours = (ms: number | undefined) => ((ms ?? 0) / HOUR).toFixed(1);
   const outs: Record<string, number> = {};
   for (const r of results) for (const [reason, n] of Object.entries(r.outs)) outs[reason] = (outs[reason] ?? 0) + n;
-  const missing = last - first + 1 - results.length;
-  console.log(`${name}: ${results.length} seeds${missing && !args.log ? `, ${missing} DID NOT FINISH` : ""}, ${results.filter((r) => r.broken.length).length} broke a rule; `
+  const missing = args.killeach ? 0 : last - first + 1 - results.length;
+  console.log(`${name}: ${results.length} ${args.killeach ? "kills" : "seeds"}${missing && !args.log ? `, ${missing} DID NOT FINISH` : ""}, ${results.filter((r) => r.broken.length).length} broke a rule; `
     + `landed ${Math.round(sum((r) => r.perDay) / results.length)}/day, ${(sum((r) => r.runs) / sum((r) => r.landed)).toFixed(3)} runs per PR, `
     + `to landing ${hours(waited[Math.floor(waited.length / 2)])} h median ${hours(waited[Math.floor(waited.length * 0.95)])} h 95%, `
     + `longest without a landing ${hours(Math.max(...results.map((r) => r.longestIdle)))} h, cancelled ${hours(sum((r) => r.cancelledMs) / results.length)} h/seed, `
-    + `${Math.round(sum((r) => r.ms) / results.length)} ms/seed; out ${JSON.stringify(outs)}`);
+    + `${Math.round(sum((r) => r.ms) / results.length)} ms/seed, ${(1000 * sum((r) => r.neverCleared) / sum((r) => r.landed)).toFixed(2)} wrongly out per 1000; out ${JSON.stringify(outs)}`);
   const rules = new Map<string, RunResult[]>();
   for (const r of results) for (const b of r.broken) rules.set(b.rule, [...(rules.get(b.rule) ?? []), r]);
   for (const [rule, seeds] of [...rules].toSorted((a, b) => b[1].length - a[1].length))

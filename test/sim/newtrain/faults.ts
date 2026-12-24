@@ -22,8 +22,8 @@ export const FAULTS: Record<string, number> = {
   culprit: 0.01, pair: 0.004, hidden: 0.003, badresolution: 0.2,
   // Per day; strict: per seed.
   pinbreaks: 1, redmain: 0.7, rewind: 0.5, strict: 0.3,
-  // Per action boundary, per step or per build; pods: a second pod runs.
-  kill: 0.01, cut: 0.02, pods: 1, clone: 0.05, gitkilled: 0.1, shortbuild: 0.05,
+  // Per action boundary, per step or per build; pods: a second pod runs; depth: changes a day.
+  kill: 0.01, cut: 0.02, pods: 1, clone: 0.05, gitkilled: 0.1, shortbuild: 0.05, depth: 6,
   // Per question to the model.
   slow: 0.15, silent: 0.1, unsure: 0.15, wrongentry: 0.07, wrongoutside: 0.07, strayentry: 0.05,
 };
