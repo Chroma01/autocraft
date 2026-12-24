@@ -2,8 +2,8 @@
 // conflict task. An answer that does not fit the question is no answer.
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { resolutionsOfHeads } from "../data/landing/index.ts";
+import { loadBlames } from "../data/train/index.ts";
 import { tasksOf } from "../data/task/index.ts";
-import { queryDb } from "../db/query-db.ts";
 import { isTrustPath } from "../core/trust-paths.ts";
 import { emit } from "../item/events.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
@@ -101,16 +101,8 @@ async function resolutionOf(reach: Reach, entry: Entry, key: string, blamedAt: n
   return null;
 }
 
-/** How often each PR went out as the culprit of a car, and when last. */
-async function blames(reach: Reach, prs: readonly number[]): Promise<Map<number, { times: number; last: number }>> {
-  if (!prs.length) return new Map();
-  const q = queryDb(reach.db);
-  const rows = await q.all(q.k.selectFrom("train_entries").select(["pr", "ended_at"]).where("repo", "=", reach.git.repo).where("out_reason", "=", "culprit").where("pr", "in", [...new Set(prs)]), { label: "train.blames" });
-  return new Map([...Map.groupBy(rows, (row) => Number(row.pr))].map(([pr, all]) => [pr, { times: all.length, last: Math.max(...all.map((row) => Number(row.ended_at ?? 0))) }]));
-}
-
 export async function helpFor(reach: Reach, entries: readonly Entry[]): Promise<BuildHelp> {
-  const blamed = await blames(reach, entries.map((entry) => entry.pr));
+  const blamed = await loadBlames(reach.db, reach.git.repo, entries.map((entry) => entry.pr));
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
     resolution: (entry, key) => resolutionOf(reach, entry, key, blamed.get(entry.pr)?.last ?? 0),
@@ -128,7 +120,7 @@ export async function resolve(reach: Reach, rows: Rows, { key, input, requestedA
   const entry = rows.entries.find((one) => one.id === input.entry);
   if (!entry) return unknown(`entry ${input.entry} is not in the train any more`);
   const base = rows.jobs.flatMap((job) => (job.kind === "build" && job.result?.conflicts.some((one) => one.entry === entry.id && one.key === input.key) ? [job.result.tip.sha] : [])).at(-1);
-  const blamedAt = (await blames(reach, [entry.pr])).get(entry.pr)?.last ?? 0;
+  const blamedAt = (await loadBlames(reach.db, reach.git.repo, [entry.pr])).get(entry.pr)?.last ?? 0;
   const item = { repo: rows.repo, number: entry.pr };
   for (const stop = Date.now() + RESOLUTION_MS; ; await pause(LOOK_EVERY_MS)) {
     if (await resolutionOf(reach, entry, input.key, blamedAt)) return done(true, "resolved by a session");

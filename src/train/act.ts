@@ -25,7 +25,7 @@ export type Runs = Map<string, Run>;
 const FORGET_MS = 10 * 60_000;
 
 /** `runs`: the work under way in this process. `notice`: how a text reaches the maintainers when it belongs to no PR. */
-export type ActDeps = { reachOf(rows: Rows): Promise<Reach>; runs?: Runs; notice?: (repo: string, row: OutboxRow) => Promise<Answer<null>>; work?: typeof workOn };
+export type ActDeps = { reach: Reach; runs?: Runs; notice?: (repo: string, row: OutboxRow) => Promise<Answer<null>>; work?: typeof workOn };
 
 /** Builds a car and pushes it, before any row names it. */
 async function buildJob(reach: Reach, rows: Rows, job: Extract<Job, { kind: "build" }>): Promise<Done> {
@@ -47,8 +47,8 @@ export async function workOn(reach: Reach, rows: Rows, job: Job): Promise<Done> 
   return said.is === "known" ? known([...said.value, { is: "job", key: job.key, result: "verdict written" }]) : said;
 }
 
-async function send(deps: ActDeps, reach: Reach, rows: Rows, row: OutboxRow): Promise<Answer<null>> {
-  if (row.pr === null) return deps.notice ? deps.notice(rows.repo, row) : unknown("no way to reach the maintainers is connected");
+async function send({ reach, notice }: ActDeps, rows: Rows, row: OutboxRow): Promise<Answer<null>> {
+  if (row.pr === null) return notice ? notice(rows.repo, row) : unknown("no way to reach the maintainers is connected");
   // What a person approved is told also in a repo whose automatic work is off.
   const person = [...rows.entries, ...rows.culprits].some((entry) => entry.pr === row.pr && entry.approval.by !== AUTO_RULE);
   const grant = await guardRepo(reach.db, rows.repo, "comment", "pipeline", undefined, { members: person ? [{ ok: true }] : [] });
@@ -66,9 +66,10 @@ const retryAfter = (answer: Answer<null>): { retryAfter?: number } => {
 export const actOf = (deps: ActDeps): Act => {
   const runs: Runs = deps.runs ?? new Map();
   const work = deps.work ?? workOn;
+  const { reach } = deps;
 
   /** One action, with the results it has beside its answer. */
-  async function carryOut(reach: Reach, rows: Rows, writes: TrainWrites, action: Outside, now: number): Promise<{ answer: Answer<null>; results: Result[] }> {
+  async function carryOut(rows: Rows, writes: TrainWrites, action: Outside, now: number): Promise<{ answer: Answer<null>; results: Result[] }> {
     if (action.do === "read") {
       const entries = rows.entries.filter((entry) => action.entries.includes(entry.id));
       const read = await readPulls(reach, rows, entries, await readHead(reach, rows), now);
@@ -84,7 +85,7 @@ export const actOf = (deps: ActDeps): Act => {
   }
 
   /** The results of ended jobs, and a start for each job that is wanted, due and not under way. */
-  function jobs(reach: Reach, rows: Rows, asked: readonly Job[], now: number, wake: () => void): Result[] {
+  function jobs(rows: Rows, asked: readonly Job[], now: number, wake: () => void): Result[] {
     const results: Result[] = [];
     const [mine, waits] = [`${rows.repo}\n`, new Map(rows.waits.map((wait) => [wait.what, wait]))];
     const stored = new Map(rows.jobs.map((job) => [job.key, job]));
@@ -117,24 +118,18 @@ export const actOf = (deps: ActDeps): Act => {
       const rows: Rows = { ...before, cars: [...before.cars, ...actions.flatMap((action) => (action.do === "cars" ? action.insert : []))] };
       const results: Result[] = [];
       const outside = actions.filter(isOutside).toSorted((a, b) => ORDER.indexOf(a.do) - ORDER.indexOf(b.do));
-      let reach: Reach;
-      try {
-        reach = await deps.reachOf(rows);
-      } catch (error) {
-        return outside.map((action) => ({ is: "wait", wait: action.wait, answer: unknown(error) }));
-      }
       const writes = new TrainWrites(reach, rows);
       for (const action of outside) {
-        const { answer, results: more } = await carryOut(reach, rows, writes, action, now).catch((error: unknown) => ({ answer: unknown(error), results: [] }));
+        const { answer, results: more } = await carryOut(rows, writes, action, now).catch((error: unknown) => ({ answer: unknown(error), results: [] }));
         if (answer.is !== "known") reach.log?.(`merge train ${rows.repo}: ${action.do}: ${answer.is === "refused" ? answer.reason : answer.why}`);
         results.push(...more, { is: "wait", wait: action.wait, answer, ...retryAfter(answer) });
       }
-      results.push(...jobs(reach, rows, actions.flatMap((action) => (action.do === "job" ? [action.job] : [])), now, wake));
+      results.push(...jobs(rows, actions.flatMap((action) => (action.do === "job" ? [action.job] : [])), now, wake));
       const waits = new Map(rows.waits.map((wait) => [wait.what, wait]));
       const told = actions.flatMap((action) => (action.do === "tell" && !rows.told.includes(action.row.key) ? [action.row] : []));
       for (const row of [...rows.unsent, ...told]) {
         if (!due(waits.get(`send:${row.key}`), now)) continue;
-        const answer = await send(deps, reach, rows, row).catch((error: unknown) => unknown(error));
+        const answer = await send(deps, rows, row).catch((error: unknown) => unknown(error));
         if (answer.is === "known") results.push({ is: "sent", key: row.key });
         if (answer.is !== "known" || waits.has(`send:${row.key}`)) results.push({ is: "wait", wait: `send:${row.key}`, answer, ...retryAfter(answer) });
       }

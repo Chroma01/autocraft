@@ -15,7 +15,7 @@ import { TrainWrites } from "../src/train/github.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
 import { verdictOf } from "../src/train/judge.ts";
 import { pinsOf } from "../src/train/pins.ts";
-import type { Answer, Car, Entry, Tip } from "../src/train/types.ts";
+import type { Action, Answer, Car, Entry, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
 
@@ -95,7 +95,7 @@ async function setup() {
   const { slugOf } = await import("../src/owners.ts");
   const slug = slugOf("app");
   const git = new BatchGit(run, join(dir, "clones"), "app");
-  const reach: Reach = { db: w.db, exec: run, querier, git: new TrainGit(git, "app", { name: "A", email: "a@example.com" }), permission: async () => ({ kind: "level", level: "write", role: "write" }) as never };
+  const reach: Reach = { db: w.db, exec: run, querier, git: new TrainGit(git, "app", { name: "A", email: "a@example.com" }), permission: async () => ({ kind: "ok", permission: "write" }) };
   const base = commit("refs/heads/main", { "a.txt": "a\n" });
   const entry = (id: number, files: Record<string, string>, pr = 100 + id): Entry => ({ id, pr, sha: commit(`refs/pull/${id}/head`, files, base), seq: id, admittedAt: 0, approval: { by: "mira", at: 1000, how: "person" }, needsPin: null, after: [], state: "riding", carId: "c1", out: null, cleared: [] });
   const rowsOf = (entries: Entry[], tips: Tip[] = [], cars: Car[] = []): Rows => ({
@@ -163,7 +163,7 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal((await writes.open(open)).is, "known");
   assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha);
   assert.equal(s.github.pulls.length, 1);
-  const merge = { do: "merge", why: "", car: "c1", pull: 900, sha, over: [], wait: "w" } as const;
+  const merge = { do: "merge" as const, why: "", car: "c1", pull: 900, sha, over: [] as string[], wait: "w" } satisfies Action;
   s.github.break = (what) => (/\/merge /.test(what) ? "lost" : null);
   assert.equal((await writes.merge(merge)).is, "unknown");
   const landed = s.main();
@@ -179,7 +179,7 @@ test("a car that fails only as the default branch does lands by a merge onto the
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
   const writes = new TrainWrites(s.reach, rows);
   await writes.open({ do: "open", why: "", car: "c1", sha, wait: "w" });
-  const merge = { do: "merge", why: "", car: "c1", pull: 900, sha, over: ["test"], wait: "w" } as const;
+  const merge = { do: "merge" as const, why: "", car: "c1", pull: 900, sha, over: ["test"], wait: "w" } satisfies Action;
   s.github.break = (what) => { if (/^git push/.test(what)) s.commit("refs/heads/main", { "z.txt": "z\n" }, s.base); return null; };
   assert.notEqual((await writes.merge(merge)).is, "known");
   const moved = s.main();
