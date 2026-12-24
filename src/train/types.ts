@@ -5,8 +5,8 @@ export type Answer<T> = { is: "known"; value: T } | { is: "refused"; reason: str
 
 /** The only nine reasons that take an entry out. */
 export type ExitReason = "held" | "closed" | "draft" | "changes requested" | "approval gone" | "base changed" | "superseded" | "conflict" | "culprit";
-/** `failure` is set for a culprit: the signature it went out for, and who named it. */
-export type Exit = { reason: ExitReason; evidence: string; failure: { signature: string; source: Verdict["source"] } | null };
+/** `failure` is set for a culprit: the commit and the signature it went out for, and who named it. */
+export type Exit = { reason: ExitReason; evidence: string; failure: { sha: string; signature: string; source: Verdict["source"] } | null };
 
 /** One approval of one PR at one commit. Only state, carId, out and cleared ever change; "landed" and "out" are final. */
 export type Entry = {
@@ -112,7 +112,10 @@ export type Snapshot = {
   culprits: Entry[];
   /** Cars that are testing or landing. */
   cars: Car[];
-  /** Tips of the live cars, of `leftovers`, of verdicts on live entries, and every tip with the tree of a live car's base or sync. */
+  /**
+   * Tips of the live cars, of `leftovers`, of verdicts on live entries, of the failures of `culprits`, and every tip with the tree
+   * of a live car's base or sync.
+   */
   tips: Tip[];
   verdicts: Verdict[]; jobs: Job[]; waits: Wait[];
   /** Keys of the outbox. */
@@ -135,7 +138,10 @@ export type Action = { why: string } & (
   // Rows, written in one transaction.
   | { do: "out"; entry: number; exit: Exit }
   | { do: "landed outside"; entry: number }
-  /** Retire and insert together. Members of an inserted car ride in it; `waiting` go back to waiting; `losses` is added to the train's. */
+  /**
+   * Retire and insert together. Members of an inserted car ride in it, except one that has landed: it stays landed. `waiting` go
+   * back to waiting; `losses` is added to the train's.
+   */
   | { do: "cars"; retire: { car: string; cause: RetireCause }[]; insert: Car[]; waiting: number[]; losses: 0 | 1 }
   | { do: "car state"; car: string; to: "testing" | "landing" }
   /** The cars and their riding entries landed; losses go to 0. */

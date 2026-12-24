@@ -1,6 +1,6 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
 import type { Answer, Job, Tip } from "./types.ts";
-import type { Failed } from "./checks.ts";
+import { rerunOf, type Failed } from "./checks.ts";
 import { shouldTell } from "./retry.ts";
 import { ask, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
 
@@ -68,12 +68,18 @@ function wantedTips(v: View): Set<string> {
 
 /** Cancel the runs of commits nobody wants any more, once their failures are read or given up; then delete the branches. */
 function cleanUp(v: View): void {
+  // Without the head nobody can say which builds may still become a car.
+  if (v.s.head.is !== "known") return;
   const wanted = wantedTips(v);
   // A build pushes before it has a result, and may make a commit again that an old car had.
   const building = v.s.jobs.some((job) => job.kind === "build" && !job.result);
   for (const sha of v.s.leftovers) {
     const tip = v.s.tips.find((one) => one.sha === sha);
     if (tip?.checks.is !== "known" || wanted.has(sha) || (building && !isRunning(tip))) continue;
+    // The rerun tells whether an entry that went out by the model's word was named rightly.
+    const failures = v.s.culprits.flatMap(({ out }) => (out?.failure?.source === "model" && out.failure.sha === sha ? [out.failure] : []));
+    const checks = checksOf(tip);
+    if (failures.some(({ signature }) => !mayTry(v, `rerun:${sha}`) || rerunOf(signature, checks, v.s.train, v.now) === "running")) continue;
     const givenUp = logsGivenUp(v.s, sha, v.now);
     if (failuresOf(tip).some(({ name, attempt }) => attempt.failure?.is !== "known" && !givenUp(name, attempt.n))) continue;
     const act = isRunning(tip) ? ({ do: "cancel", wait: `cancel:${sha}` } as const) : ({ do: "delete branch", wait: `delete:${sha}` } as const);
@@ -121,7 +127,8 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
   if (kind === "cancel") return leftover !== undefined && (leftover.checks.is !== "known" || isRunning(leftover));
   if (kind === "delete") return leftover !== undefined;
   if (kind !== "rerun") return null;
-  if (!one?.reading) return one !== undefined;
+  if (!one) return leftover !== undefined && !mayTry(v, what);
+  if (!one.reading) return true;
   const { stuck, failed, running } = one.reading;
   return stuck.length > 0 || failed.some(({ stage, repeated }) => stage === "setup" || (!repeated && !running));
 }
