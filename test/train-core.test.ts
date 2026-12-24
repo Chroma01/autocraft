@@ -144,6 +144,8 @@ function step(s: Snapshot): Action[] {
   // A conflict nobody can resolve is the answer of a job, and still known.
   const blindActs = decide(blind(s), NOW).filter((act) => !(act.do === "out" && act.exit.reason === "conflict"));
   assert.deepEqual(blindActs.filter((act) => !["wait", "tell", "answered", "job"].includes(act.do)), []);
+  const answered = pick(acts, "answered").map((act) => act.wait);
+  assert.deepEqual(acts.filter((act) => act.do !== "answered" && "wait" in act && answered.includes(act.wait ?? "")), []);
   const name = (act: Action) => JSON.stringify({ ...act, why: "", insert: "insert" in act ? act.insert.map((one) => one.tip) : [] });
   const again = decide(apply(s, acts), NOW).map(name);
   assert.deepEqual(acts.map(name).filter((act) => again.includes(act)), []);
@@ -371,6 +373,8 @@ test("a base result from before the failure proves nothing, nor does a setup tha
   const input = { sha: "earlier", signature: "test\nt1", check: "test" };
   const jobs = [{ kind: "diagnosis", key: "d", requestedAt: NOW - 200 * MIN, input, result: "verdict written" } as const];
   assert.deepEqual(outs(step(oneCar(1, [["t1"], ["t1"]], { jobs, verdicts: [unsure("car1")], tips: [old] }))), [[1, "culprit"]]);
+  const longAgo = jobs.map((job) => ({ ...job, requestedAt: NOW - 25 * 60 * MIN }));
+  assert.deepEqual(outs(step(oneCar(1, [["t1"], ["t1"]], { jobs: longAgo, verdicts: [unsure("car1")], tips: [old] }))), []);
 });
 
 test("a setup that fails is tried again by the retry rule and takes nobody out", () => {
@@ -451,8 +455,11 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(acts(NOW, ["t1"], "runs"), []);
   assert.deepEqual(acts(NOW, ["t1"], "ok"), ["admit again", "tell", "delete branch"]);
   assert.deepEqual(acts(NOW, ["t1"], ["t1"]), ["delete branch"]);
-  assert.deepEqual(acts(NOW, ["t1"]), ["delete branch"]);
+  assert.deepEqual(acts(NOW, ["t1"]), ["rerun"]);
   assert.deepEqual(acts(NOW - 200 * MIN, ["t1"], "runs"), ["cancel"]);
+  const refused = snapshot({ culprits: [entry(9, { state: "out", carId: null, out })], leftovers: ["old"], tips: [tip("old", check("test", ["t1"]))] });
+  refused.waits = [tried(undefined, "rerun:old", NOW - 5 * MIN)];
+  assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
 });
 
 test("a wrongly named PR comes back when the failure happens without it", () => {
