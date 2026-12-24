@@ -734,7 +734,8 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
  * left the queue meanwhile is sent out of the car by the rebuild): the ask is
  * recorded on the moved car, for the failure of this car's tip. The train after once the core started the task, or null when it did
  * not (the PR is held): the ask ends (`car-fix-ended`), and the car is handled as one with no triage; a moved car is handled so once it
- * fails again.
+ * fails again. A car whose last PR rides there after a push (riding.ts) is handled as one with no triage at once: the item works at its
+ * newer head, and a fix kept for another PR of the car would hold that version's changes, which a rebuilt car no longer has.
  */
 async function askCarFix(ctx: PassCtx, train: Train, car: Car, facts: RedFacts, o: FailureOptions): Promise<Train | null> {
   const last = car.members[car.members.length - 1]!;
@@ -743,6 +744,12 @@ async function askCarFix(ctx: PassCtx, train: Train, car: Car, facts: RedFacts, 
   const parent = await ctx.git.git(["rev-parse", "--verify", "--quiet", `${car.tip}^1`]);
   const base = parent.code === 0 ? parent.stdout.trim() : "";
   if (!base) { ctx.log(`  ${car.branch}: the car's tip ${car.tip.slice(0, 7)} is not in the cache; no triage of the car`); return null; }
+  if (ridesIn(ctx, car, last)) {
+    const reason = `newer commits were pushed to #${last.number}, its last PR`;
+    ctx.log(`  ${car.branch}: no triage of the car: ${reason}`);
+    if (!ctx.dryRun) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { fixAt: ctx.now.toISOString(), summary: `${NO_CAR_FIX}: ${reason}` }, onlyIf: ACTIVE_BATCH }]);
+    return null;
+  }
   if (ctx.dryRun) {
     await ctx.emit({ kind: "dry-run", item: { repo: ctx.repo, number: last.number }, head: last.head, would: `get the triage of car ${car.branch}: ${CAR_FIX_NOTE}` });
     return train;

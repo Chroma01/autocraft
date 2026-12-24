@@ -732,14 +732,20 @@ export type MergeQueued = { head: string; at: string };
  * The landing judges other reviewers' findings on that version by how things stood when it began to ride (`since`), as work on the
  * newer commits says nothing of it: `settled`, the findings the item's parts had settled by then (id, and the newest comment that
  * outcome covered); `outside`, the newest reading of the open findings at `head` (when, and their ids), null when there was none;
- * `newer`, the heads the PR was seen at since, whose findings are not that version's.
+ * `newer`, the heads the PR was seen at since, whose findings are not that version's. `listed`: the item's listed parts as they stood
+ * then, the follow-ups of that version.
  */
 export type MergeRiding = {
   car: number; head: string; at: string; approved: By; since: string;
-  settled: { id: string; at: string }[]; outside: { at: string; open: string[] } | null; newer: string[];
+  settled: { id: string; at: string }[]; outside: { at: string; open: string[] } | null; newer: string[]; listed: Part[];
 };
-/** The newest approved version of the open PR a merge car landed (ItemRow.mergeLanded): `head`, on the default branch since its commit `sha`. */
-export type MergeLanded = { head: string; sha: string; at: string };
+/**
+ * The newest approved version of the open PR a merge car landed (ItemRow.mergeLanded): `head`, on the default branch since its commit
+ * `sha`; `base`, the default branch's commit the landing's cars were built on. The rest is what its follow-ups and post-merge review
+ * go by, as the version rode (MergeRiding), whatever became of the PR since: its approval, null when none is known, its listed
+ * parts, and what tells its tasks from those of the newer commits (src/item/riding.ts ofLanded).
+ */
+export type MergeLanded = { head: string; sha: string; base: string; at: string; approved: By | null } & Pick<MergeRiding, "since" | "newer" | "listed">;
 
 /**
  * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
@@ -1432,17 +1438,21 @@ export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: read
 
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
 
+/** Whether two approvals are one: the head it names (By.head) may move with a repeated command. */
+export const sameApproval = (a: By | null, b: By | null): boolean => !!a && !!b && a.login === b.login && a.at === b.at;
+
 /**
  * The row as the merge of the PR at `head` sees it, or null when that version may not land: the row itself while it is queued at
  * `head`, or, for car `car`, the row with the approval that version was given while it rides there (ItemRow.mergeRiding). A row that is
- * held, ended, or no longer approved for merge rides in nothing, whatever mark it still has: a writer that does not know the mark leaves it.
+ * held, ended, or no longer approved for merge rides in nothing, nor does one with another approval than the ride's (released and
+ * approved again), whatever mark it still has: a writer that does not know the mark leaves it.
  */
 export function mergeRowAt(row: ItemRow | null | undefined, head: string, car?: number): ItemRow | null {
   if (!row) return null;
   if (row.mergeQueued?.head === head) return row;
   if (row.parked || row.goal !== "merge" || !row.approved || TERMINAL_STATES.includes(row.state)) return null;
   const r = row.mergeRiding;
-  return r && r.head === head && r.car === car ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
+  return r && r.head === head && r.car === car && sameApproval(row.approved, r.approved) ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
 }
 
 /**
@@ -1932,7 +1942,7 @@ export type View = {
   /** Open outside findings at the head no fix-up works through before the merge (ItemRow.outsideLeft); absent for none. */
   outsideLeft?: NonNullable<ItemRow["outsideLeft"]>;
   /** The approved version that landed while the PR's newer commits did not (ItemRow.mergeLanded); absent for none. */
-  landed?: MergeLanded;
+  landed?: Pick<MergeLanded, "head" | "sha" | "at">;
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).

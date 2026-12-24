@@ -67,9 +67,11 @@ test("what one version of a pull request landed is its own merge's change, witho
   const [one, two] = [await commit(await tree("base", "one"), main), await commit(await tree("base", "two"), main)];
   const first = await commit(await tree("base", "one"), main, one);
   const car = await commit(await tree("base", "one", "two"), first, two);
-  const r = await landedVersionDiff("app", car, one, git);
+  const r = await landedVersionDiff("app", car, one, undefined, git);
   assert.ok(r.ok, r.ok ? "" : r.error);
   assert.match(r.text, /b\/one/);
   assert.doesNotMatch(r.text, /b\/two/);
-  assert.equal((await landedVersionDiff("app", main, one, git)).ok, false, "a commit without that merge gives no diff");
+  const ff = await landedVersionDiff("app", one, one, main, git);
+  assert.ok(ff.ok && /b\/one/.test(ff.text), "a version the default branch fast-forwarded to is read against where it left the branch");
+  assert.equal((await landedVersionDiff("app", main, one, undefined, git)).ok, false, "a commit without that merge gives no diff");
 });

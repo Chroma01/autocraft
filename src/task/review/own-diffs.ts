@@ -127,15 +127,20 @@ export async function carFixDiff(repo: string, tip: string, commit: string, git 
 
 /**
  * What the merge of version `head` of a PR landed: the diff of its merge commit against that commit's first parent, from git. The merge
- * commit is the one in the history of `sha`, the default branch's commit the landing made, whose second parent is `head`.
+ * commit is the one in the history of `sha`, the default branch's commit the landing made, whose second parent is `head`. A landing that
+ * fast-forwarded to `head` made none: the version's diff is then against where it left `base`, the default branch before the landing.
  */
-export async function landedVersionDiff(repo: string, sha: string, head: string, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
+export async function landedVersionDiff(repo: string, sha: string, head: string, base?: string, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
   if (!sharedName(repo) || !SHA.test(sha) || !SHA.test(head)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
   try {
     const { owner: org, name: ghName } = ghRepo(repo);
     if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
     const merges = (await git.must(["rev-list", "--merges", "--parents", `${head}..${sha}`])).split("\n").map((l) => l.trim().split(" "));
     const merge = merges.find(([, , second]) => second === head);
+    if (!merge && base && SHA.test(base) && (await git.git(["merge-base", "--is-ancestor", head, sha])).code === 0) {
+      const from = (await git.must(["merge-base", base, head])).trim();
+      if (from !== head) return { ok: true, text: await git.diffText(from, head) };
+    }
     if (!merge) return { ok: false, tooLarge: false, error: `${sha.slice(0, 7)} holds no merge of ${head.slice(0, 7)}` };
     return { ok: true, text: await git.diffText(merge[1]!, merge[0]!) };
   } catch (e) { return { ok: false, tooLarge: false, error: errorOf(e) }; }

@@ -5,6 +5,7 @@ import { afterEach, test } from "node:test";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { countMerges, loadTrain } from "../src/data/merge/index.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
+import { AUTO_RULE } from "../src/item/contract.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
 import { views } from "../src/item/view.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
@@ -140,6 +141,7 @@ const UNGRANTED: Record<string, string> = {
   "a hold": "parked_kind = 'hold', parked_by = 'maint', parked_at = '2026-01-01T00:00:00Z', state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL",
   "a release": "goal = NULL, approved_by = NULL, approved_at = NULL, started_by = NULL, started_at = NULL, state = 'idle', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL",
   "a withdrawn approval": "approved_by = NULL, approved_at = NULL",
+  "a release with a new approval after it": "approved_at = '2026-06-01T00:00:00Z'",
 };
 for (const [what, set] of Object.entries(UNGRANTED)) {
   test(`${what} by a writer that leaves the riding mark in place still keeps the version from landing`, async () => {
@@ -153,12 +155,38 @@ for (const [what, set] of Object.entries(UNGRANTED)) {
   });
 }
 
-const command = (w: World, min: number, c: object) =>
-  reduceItem(w.db, { item: PR, at: at(min), key: `comment:${min}`, kind: "command", by: { login: "maint", at: at(min), via: "github" }, commands: [c], text: "x" } as never);
+const command = (w: World, min: number, ...commands: object[]) =>
+  reduceItem(w.db, { item: PR, at: at(min), key: `comment:${min}`, kind: "command", by: { login: "maint", at: at(min), via: "github" }, commands, text: "x" } as never);
 const DO = { word: "do", instructions: "rename the flag", form: "push" };
+const REVIEW_AND_MERGE = { word: "merge", fullReview: true };
+const RELEASE_AND_MERGE = [{ word: "release" }, { word: "merge", fullReview: false }];
 
-test("a force-push back to the approved version leaves it landing, and work a maintainer asks for on it takes it out", async () => {
-  for (const asks of [false, true]) {
+test("a release and a new merge command in one message withdraw the approval the version rides on", async () => {
+  const w = await carWorld(2);
+  await push(w);
+  await command(w, 4, ...RELEASE_AND_MERGE);
+  assert.deepEqual([(await row(w)).approved?.at, (await row(w)).mergeRiding ?? null], [at(4), null]);
+  const { events, writes } = await pass(w, true);
+  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), "the new approval is of the newer commits");
+  assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1]);
+  await w.db.close();
+});
+
+test("a person who takes over the automatic rule's approval keeps the version landing, on their own", async () => {
+  const w = await carWorld(2);
+  await w.db.prepare("UPDATE item_state SET approved_by = ?, started_by = ? WHERE number = 1").run(AUTO_RULE, AUTO_RULE);
+  await push(w);
+  assert.equal((await row(w)).mergeRiding?.approved.login, AUTO_RULE);
+  await command(w, 4, { word: "merge", fullReview: false });
+  assert.deepEqual([(await row(w)).mergeRiding?.head, (await row(w)).mergeRiding?.approved.login], [headOf(1), "maint"]);
+  const { writes } = await pass(w, true);
+  assert.ok(writes.some((x) => x.startsWith(`push ${TIP}:`)));
+  assert.equal((await row(w)).mergeLanded?.head, headOf(1));
+  await w.db.close();
+});
+
+test("a force-push back to the approved version leaves it landing, and work or a full review a maintainer asks for on it takes it out", async () => {
+  for (const asks of [null, DO, REVIEW_AND_MERGE]) {
     const w = await carWorld(2);
     await push(w);
     // The newer head was accepted, so the approved one owes a review again: the branch going back starts AutoCraft's own work.
@@ -166,7 +194,7 @@ test("a force-push back to the approved version leaves it landing, and work a ma
     await mirrorAt(w, headOf(1));
     await reduceItem(w.db, { item: PR, at: at(3), kind: "head-moved", head: headOf(1), own: false } as never);
     assert.equal((await row(w)).mergeRiding?.head ?? (await row(w)).mergeQueued?.head, headOf(1));
-    if (asks) await command(w, 4, DO);
+    if (asks) await command(w, 4, asks);
     const { events, writes } = await pass(w, !asks, headOf(1));
     assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), !asks);
     assert.deepEqual(events.filter((e) => e.kind === (asks ? "left-car" : "merged")).map((e) => e.item.number), asks ? [1] : [1, 2]);
@@ -174,10 +202,11 @@ test("a force-push back to the approved version leaves it landing, and work a ma
   }
 });
 
-test("work asked for on the newer commits leaves the approved version in its car", async () => {
+test("work and a full review asked for on the newer commits leave the approved version in its car", async () => {
   const w = await carWorld(2);
   await push(w);
-  await command(w, 4, DO);
+  await command(w, 4, REVIEW_AND_MERGE);
+  await command(w, 5, DO);
   assert.equal((await row(w)).mergeRiding?.head, headOf(1));
   await w.db.close();
 });
@@ -215,6 +244,29 @@ test("a PR closed after its approved version landed gets the post-merge review o
   await reduceItem(w.db, { item: PR, at: at(20), kind: "closed" } as never);
   const landed = (await row(w)).mergeLanded!;
   assert.deepEqual((await w.rows("SELECT head_at_start, trigger FROM tasks WHERE number = 1 AND scope = 'post-merge'")).map((t) => [t.head_at_start, JSON.parse(t.trigger as string).landed]), [[landed.sha, headOf(1)]]);
+  await w.db.close();
+});
+
+test("a PR closed with a command after its approved version landed has that version's post-merge review and follow-ups, none of the newer commits", async () => {
+  const w = await carWorld(2);
+  const part = (n: number, title: string, state: string, more: object = {}) => ({ n, title, detail: title, source: "review", blocking: false, severity: "medium", file: `${n}.rs`, line: 1, state, ...more });
+  const setParts = (parts: object[]) => w.db.prepare("UPDATE item_state SET parts = ? WHERE number = 1").run(JSON.stringify(parts));
+  const task = (kind: string, head: string, pushed: string | null, min: number, title: string) =>
+    w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, result, pushed_head, created_at, ended_at) VALUES ('app', 1, ?, NULL, 1, '{}', ?, 'done', 'pushed', ?, ?, ?, ?)")
+      .run(kind, head, JSON.stringify({ summary: "x", followUps: [{ title, body: title }] }), pushed, at(min), at(min));
+  await setParts([part(1, "Cache the parsed theme", "listed")]);
+  await task("fix", "h0", headOf(1), -5, "Split the loader module");
+  await push(w);
+  await setParts([part(1, "Cache the parsed theme", "fixed", { fixedAt: NEW }), part(2, "Bound the retry queue", "listed")]);
+  await task("fix", NEW, "9".repeat(40), 3, "Document the retry queue");
+  await pass(w, true);
+  await command(w, 19, { word: "close" });
+  assert.equal((await row(w)).approved, null);
+  await w.db.prepare("UPDATE items SET state = 'CLOSED' WHERE number = 1").run();
+  await reduceItem(w.db, { item: PR, at: at(20), kind: "closed" } as never);
+  assert.equal((await w.rows("SELECT id FROM tasks WHERE number = 1 AND scope = 'post-merge'")).length, 1);
+  const filed = (await w.rows("SELECT payload FROM effects WHERE kind = 'open-issue'")).map((e) => JSON.parse(e.payload as string).title as string);
+  assert.deepEqual(filed.sort(), ["Cache the parsed theme", "Split the loader module"]);
   await w.db.close();
 });
 

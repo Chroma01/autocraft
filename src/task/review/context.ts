@@ -30,7 +30,7 @@ export type ReviewContextDeps = {
   ownDiffs: OwnDiffReader;
   merged: MergedFetcher;
   /** What the merge of version `head` landed with the default branch's commit `sha` (own-diffs.ts landedVersionDiff when absent). */
-  landedVersion?: (repo: string, sha: string, head: string) => Promise<DiffResult>;
+  landedVersion?: (repo: string, sha: string, head: string, base?: string) => Promise<DiffResult>;
   /** The PR's base branch, as the mirror has it. */
   baseRef(db: Db, task: Task): Promise<string | null>;
   /** The PR's diff at the task's head, from GitHub or git: the session's own read (InputDeps.prDiff), null when the task names no head. */
@@ -117,7 +117,7 @@ async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Del
 
 /** What the merge a post-merge review reads landed: the PR's, or that of the one version that landed (TaskTrigger.landed). */
 const mergedOf = (task: Task, deps: ReviewContextDeps): Promise<{ ok: true; text: string } | { ok: false; error: string }> =>
-  (task.trigger.landed && task.headAtStart ? (deps.landedVersion ?? landedVersionDiff)(task.item.repo, task.headAtStart, task.trigger.landed) : deps.merged(task.item.repo, task.item.number));
+  (task.trigger.landed && task.headAtStart ? (deps.landedVersion ?? landedVersionDiff)(task.item.repo, task.headAtStart, task.trigger.landed, task.trigger.landedBase) : deps.merged(task.item.repo, task.item.number));
 
 /**
  * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that

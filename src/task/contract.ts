@@ -177,8 +177,10 @@ export type TaskTrigger = {
   /**
    * `review` post-merge of a PR that closed after a merge train car had landed an approved version of it: that version's head. The
    * review reads what its merge landed (own-diffs.ts landedVersionDiff); the PR's newer commits did not land.
+   * `landedBase`: the default branch's commit that landing was built on, for a version it fast-forwarded to with no merge commit.
    */
   landed?: string;
+  landedBase?: string;
   /** `review` fix-check: the fix task whose own diff it reads; `parts` are the parts that fix targeted. */
   fixTask?: number;
   /**

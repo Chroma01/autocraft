@@ -247,7 +247,7 @@ async function ridingEntries(db: Db, rows: readonly ItemRow[]): Promise<Riding[]
   return rows.flatMap((r): Riding[] => {
     const ride = r.mergeRiding;
     const row = ride ? mergeRowAt(r, ride.head, ride.car) : null;
-    return row ? [{ ...entryOf(row, null, instructions.get(refOf(r.item.repo, r.item.number))), car: ride!.car }] : [];
+    return row ? [{ ...entryOf(row, null, instructions.get(refOf(r.item.repo, r.item.number))), car: ride!.car, ride: ride! }] : [];
   });
 }
 

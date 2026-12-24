@@ -31,7 +31,7 @@ import type { Db } from "../../db/index.ts";
 import type { Exec } from "../../github/exec.ts";
 import type { BotDeps } from "../../github/pipeline-account.ts";
 import type { Writer } from "../../github/write.ts";
-import type { FailingTest, ItemEvent, ItemKey } from "../../item/contract.ts";
+import type { FailingTest, ItemEvent, ItemKey, MergeRiding } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { PermissionFn } from "../../remote/permission.ts";
@@ -73,7 +73,7 @@ export type Waiting = {
 };
 
 /** The approved version of a PR that rides in car `car` after a push to the PR (riding.ts), as its queue entry was. */
-export type Riding = Waiting & { car: number };
+export type Riding = Waiting & { car: number; ride: MergeRiding };
 
 /**
  * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;

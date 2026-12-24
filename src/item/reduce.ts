@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -20,7 +20,7 @@ import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
-import { ridesOn, ridingOf } from "./riding.ts";
+import { landedOf, ridesOn, ridingOf } from "./riding.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { commentPieces } from "../github/note.ts";
@@ -522,6 +522,8 @@ export type Intent = {
   dropWhy?: string;
   /** Someone else's push to `head` kept these running reviews: after the commit their calls are steered to it (ReduceDeps.steerReviews). */
   steer?: { taskIds: number[]; head: string };
+  /** Of a person's commands: whether the approval stands, and whether they ask for a full review before the merge (Applied). */
+  said?: { approvalStands?: boolean | undefined; asksReview?: boolean | undefined };
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -994,8 +996,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         // ejection holds the PR (an `ejected` in the same pass wins). With `landed`, the car landed the approved version of the PR,
         // whose newer commits stay open: nothing of the PR ends, and it goes on at its head.
         case "left-car":
+          if (m.landed) row.mergeLanded = landedOf(row, m.car, m.landed, event.at);
           if (row.mergeRiding?.car === m.car) row.mergeRiding = null;
-          if (m.landed) row.mergeLanded = { ...m.landed, at: event.at };
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           if (f?.kind === "pr" && !f.merge.ejected) {
             for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.failedBatch) it.moves.push(cancelMove(t.id, event.at));
@@ -1046,7 +1048,7 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
-  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, said: { approvalStands: applied.approvalStands, asksReview: applied.asksReview } };
 }
 
 /**
@@ -2674,12 +2676,19 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       const own = keptAt.get(head);
       return own && pushed.length > 1 ? new Set([...own].filter((start) => pushed.every((h) => keptAt.get(h)?.has(start)))) : own;
     };
+    // The approval the item had before the step, as it stands after it: null once an event withdrew it or gave another in its place.
+    let approval = original.approved;
+    let asksReview = false;
     for (const [i, e] of evs.entries()) {
+      const before = it.row.approved;
       // For someone else's push: the heads of our own pushes it dropped, read on the row as the events before it left it.
       const dropped = e.kind === "head-moved" && !e.own && original.kind === "pr" ? await d.droppedPushes(db, it.row, e.head) : null;
       const kept = e.kind === "head-moved" && !e.own ? keptBy(e.head) : undefined;
       const one = applyIntent(it.row, e, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, ...(kept?.size ? { kept } : {}), fns: d, ...(tracked ? { tracked } : {}) });
       if (i < evs.length - 1) earlier.push({ event: e, line: one.line, refused: one.refused });
+      if (!(one.said?.approvalStands ?? sameApproval(before, one.row.approved))) approval = null;
+      approval = approval && one.row.approved;
+      asksReview ||= one.said?.asksReview ?? false;
       it = i === 0 ? one : foldIntents(it, one);
     }
     let wrote = false;
@@ -2806,7 +2815,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
 
     // 3. next().
     // The approved version a running car keeps after someone else's push: next() reads whether the newer head waits for that car.
-    const rides = ridingOf(original, facts, evs.some((e) => e.kind === "head-moved" && !e.own));
+    const rides = ridingOf(original, facts, evs.some((e) => e.kind === "head-moved" && !e.own), approval);
     if (JSON.stringify(rides) !== JSON.stringify(row1.mergeRiding ?? null)) {
       row1 = { ...row1, mergeRiding: rides };
       facts = { ...facts, row: { ...facts.row, mergeRiding: rides } } as Facts;
@@ -2924,7 +2933,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
     // neither does a merge pause or a version that rides on, which keep the PR in its car.
     const ride = row2.mergeRiding ?? null;
-    const riding = ride && !TERMINAL_STATES.includes(state) && state !== "parked" && ridesOn(ride, facts, n, { before: original, row: it.row, asked: it.tasks, said: evs.some((e) => e.kind === "command" || e.kind === "answer") }) ? ride : null;
+    const riding = ride && !TERMINAL_STATES.includes(state) && state !== "parked" && ridesOn(ride, facts, n, { before: original, row: it.row, asked: it.tasks, asksReview, said: evs.some((e) => e.kind === "command" || e.kind === "answer") }) ? ride : null;
     const left = was ?? original.mergeRiding ?? null;
     if (left && !queued && !paused && !riding && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
       effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
@@ -2985,9 +2994,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // now, as nothing more of the PR merges. The landing's own event may come after the close.
     const landed = state === "closed" && facts.kind === "pr" && (entering("closed") || !original.mergeLanded) ? row2.mergeLanded : null;
     if (landed) {
-      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
-      if (await d.postMergeReviewDue(db, original, landed.sha, { landed: landed.head })) {
-        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: { landed: landed.head }, requestedBy: null, headAtStart: landed.sha }, at);
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored, landed })));
+      if (await d.postMergeReviewDue(db, original, landed.sha, { landed })) {
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: { landed: landed.head, landedBase: landed.base }, requestedBy: null, headAtStart: landed.sha }, at);
         started = true;
       }
     }
