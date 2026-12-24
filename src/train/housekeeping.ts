@@ -13,7 +13,7 @@ export function keepHouse(v: View, isStale: (at: number) => boolean): void {
 }
 
 /** Whether there is something to read about it. */
-export const isForModel = (failed: Failed) => !failed.skipped && !failed.opaque;
+export const isForModel = (failed: Failed) => !failed.skipped && !failed.opaque && !failed.inBase;
 
 export function diagnosis(v: View, sha: string, { signature, check }: Failed): Job {
   const input = { sha, signature, check };
