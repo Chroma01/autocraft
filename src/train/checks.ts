@@ -54,6 +54,14 @@ export function sameFailure(a: string, b: string): boolean {
   return checkA === checkB && failuresA.some((failure) => failuresB.includes(failure));
 }
 
+/** The expected checks of this commit that failed and never ran again. */
+export function failedOnce(checks: Check[], train: Train): { check: string; attempt: number }[] {
+  return train.expected.flatMap((want) => {
+    const [only, second] = expectedCheck(checks, want)?.attempts ?? [];
+    return only && !second && finished(only) && only.state !== "success" ? [{ check: want.name, attempt: only.n }] : [];
+  });
+}
+
 const expectedCheck = (checks: Check[], want: Train["expected"][number]) =>
   checks.find((check) => check.name === want.name && check.app === want.app);
 
@@ -179,13 +187,15 @@ export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train
   return rounds >= 2 ? "inside" : null;
 }
 
-/** What became of the rerun of a failed check. Null: none was started, it failed again, or it hangs. */
-export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | null {
+/** What became of the rerun of a failed check. Null: it failed again, hangs, or could not be started for as long as a hang takes. */
+export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | "to start" | null {
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const attempts = (want && expectedCheck(checks, want)?.attempts) ?? [];
   const last = attempts.at(-1);
   const before = attempts.at(-2);
-  if (!want || !last || !before) return null;
+  if (!want || !last || (!before && !finished(last))) return null;
+  const recent = (since: number | null | undefined) => now - (since ?? 0) < 3 * want.usualMs;
+  if (!before) return last.state !== "success" && recent(last.endedAt) ? "to start" : null;
   if (last.state === "success") return "passed";
-  return !finished(last) && now - (last.startedAt ?? before.endedAt ?? 0) < 3 * want.usualMs ? "running" : null;
+  return !finished(last) && recent(last.startedAt ?? before.endedAt) ? "running" : null;
 }
