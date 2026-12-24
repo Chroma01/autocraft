@@ -17,7 +17,7 @@ import { APPROVER_READ_WINDOW_MS, REVIEW_READ_RETRY_MS } from "../stages/registr
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, loadSensitive, openQuestionsOf, questionsOf, saveSensitive, workspaceSlotWaiters, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "../data/item/index.ts";
+import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, saveSensitive, workspaceSlotWaiters, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
 import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate, type GateRead } from "../data/mirror/index.ts";
@@ -254,17 +254,15 @@ export async function keepSensitive(db: Db, read: readonly SensitiveRow[]): Prom
 export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null; share?: PrefetchShare; save?: (row: SensitiveRow) => void } = {}): Promise<void> {
   // The item's row, PR head and stored check from the step's load before its transaction, when it found the item tracked; else read here.
   const g = o.pre?.g;
-  const [rows, prs, stored] = g ? [g.rows, g.prs, g.sensitive]
-    : o.share ? await prefetchRows(db, item, o.share).then((r) => [r[0], r[1], r[4]] as const)
-    : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item]), loadSensitive(db, [item])]));
+  const [rows, prs] = g ? [g.rows, g.prs] : o.share ? await prefetchRows(db, item, o.share) : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
   const row = rows.get(keyOf(item));
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
-  const pr = prs.get(keyOf(item))?.item;
+  const mirror = prs.get(keyOf(item)), pr = mirror?.item;
   const head = pr?.head_oid;
   if (!head || pr.state !== "OPEN") return;
   const base = pr.base_ref ?? "", key = sensitiveKey(item, head, base);
   const now = o.now ?? new Date().toISOString();
-  const { reasons, unread } = sensitiveAt(item, head, base, stored.get(keyOf(item)), row?.triesSince ?? null, now);
+  const { reasons, unread } = sensitiveAt(item, head, base, mirror?.sensitive, row?.triesSince ?? null, now);
   if (reasons) return;
   // A read that failed is made again after its backoff, and one of the diff no more once the item asks a person (an answer resets the
   // count). What fails beside the diff comes back with GitHub, so it is read on beside the question.
@@ -369,7 +367,7 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
 export type PrefetchShare = { read?: ReturnType<typeof readPrefetchRows> };
 
 function readPrefetchRows(db: Db, item: ItemKey) {
-  return db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), shared.repoRows(db, [item.repo]), loadSensitive(db, [item])]));
+  return db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), shared.repoRows(db, [item.repo])]));
 }
 
 /** The rows the prefetches read of `item`, once per `share`; a failed read is read again by the next. */
@@ -2150,7 +2148,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // routes by the row's approver and starter.
   // The outside readings of the PRs approved for merge (ReviewFacts.outside).
   const outsideKeys = prKeys.filter((k) => rowOf(k).goal === "merge" && rowOf(k).approved !== null);
-  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, outsideReads, sensitive, round] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, outsideReads, round] = await db.together(() => Promise.all([
     one ? pick(one.prs, prKeys) : loadPrMirror(db, prKeys), one ? pick(one.cards, issueKeys) : loadItems(db, issueKeys, "card"), one ? pick(one.impls, implKeys) : loadItems(db, implKeys, "ref"),
     asks ? Promise.resolve(null) : loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
     one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
@@ -2171,8 +2169,6 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     !issueKeys.length ? Promise.resolve(new Map<string, Settled>()) : one ? pick(one.settled, issueKeys) : classifyRun(db).then((run) => loadSettled(db, issueKeys, run)),
     one ? pick(one.outsideReads, outsideKeys) : outsideKeys.length ? loadOutsideReads(db, outsideKeys) : Promise.resolve(new Map<string, OutsideRead>()),
-    // Of every PR, for prefetchSensitive: the step that has the automatic rule take a PR up reads its answer from this load too.
-    one ? pick(one.sensitive, prKeys) : prKeys.length ? loadSensitive(db, prKeys) : Promise.resolve(new Map<string, SensitiveStored>()),
     asks && roundAsks(asks) ? loadFactsRound(db, asks) : Promise.resolve(null),
   ]));
   const upstreams = upstreams0 ?? pick(round?.cards ?? new Map(), upKeys);
@@ -2259,7 +2255,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   return {
     now, nowMs, present, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf,
     prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects,
-    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, sensitive,
+    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads,
     redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, triesRows, pool, landings, identity, selfLogins,
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
     /** With `oneQuery`: the rows the rounds read, which answer the conditional reads (not compared by the shadow check). */
@@ -2457,7 +2453,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   const {
     now, nowMs, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf, prs, issues, impls, upstreams,
     checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles,
-    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, sensitive, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
+    dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
     landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, batchChecks,
   } = g;
   const out = new Map<string, Facts>();
@@ -2764,8 +2760,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       }),
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
-      ...(ruleApprovedMerge(row) ? sensitiveOf(k, head, it.base_ref ?? "", row.triesSince, sensitive.get(key), now) : {}),
-      ...(sensitive.get(key)?.barred.length ? { sensitiveBarred: sensitive.get(key)!.barred } : {}),
+      ...(ruleApprovedMerge(row) ? sensitiveOf(k, head, it.base_ref ?? "", row.triesSince, prs.get(key)?.sensitive, now) : {}),
+      ...(prs.get(key)?.sensitive.barred.length ? { sensitiveBarred: prs.get(key)!.sensitive.barred } : {}),
       ci,
       review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...outsideReadingOf(outsideReads.get(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
         fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),

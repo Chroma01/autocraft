@@ -7,8 +7,6 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import type { ItemKey } from "../../item/contract.ts";
 
-type Pairs = readonly (readonly [string, number])[];
-
 /**
  * An answer of the check: the `reasons` (none: empty) of the PR's diff at `head` against its base branch `base`, read at `at` by the
  * rules `rules` (src/core/sensitive-read.ts sensitiveRules).
@@ -38,10 +36,6 @@ const BARRED_CHARS = BARRED_MAX * 41;
 /** What a read of a PR's head gives to store: an answer, or the reads that gave none. */
 export type SensitiveRow = { item: ItemKey } & ({ answer: SensitiveAnswer } | { unread: SensitiveUnread });
 
-/** loadSensitive's statement for the PRs `pairs`. */
-export const sensitiveQuery = (db: Db, pairs: Pairs) =>
-  queryDb(db).k.selectFrom("sensitive_answers as a").select(["a.repo", "a.number", "a.head", "a.base", "a.rules", "a.reasons", "a.at", "a.unread", "a.barred"]).where(kx.refIn(db, "a", pairs));
-
 const parsed = (text: unknown): unknown => {
   try { return typeof text === "string" ? JSON.parse(text) : null; } catch { return null; }
 };
@@ -57,18 +51,15 @@ function unreadOf(r: Record<string, any>): SensitiveUnread | null {
   return u && typeof u === "object" && typeof u.diffs === "number" && typeof u.others === "number" && [u.head, u.base, u.error, u.since, u.at, u.retryAt].every((x) => typeof x === "string") ? u as SensitiveUnread : null;
 }
 
-/** Adds sensitiveQuery's rows to `out`, by item id. */
-export function sensitiveFrom(rows: readonly Record<string, any>[], out = new Map<string, SensitiveStored>()): Map<string, SensitiveStored> {
-  for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { answer: answerOf(r), unread: unreadOf(r), barred: String(r.barred ?? "").split(" ").filter(Boolean) });
-  return out;
-}
+/** What a row of sensitive_answers holds; one of NULLs (a join that found none) holds nothing. */
+export const storedOf = (r: Record<string, any>): SensitiveStored => ({ answer: answerOf(r), unread: unreadOf(r), barred: String(r.barred ?? "").split(" ").filter(Boolean) });
 
-/** What is stored of each of the PRs `keys`, at whatever head, by item id. 1 statement per chunk. */
+/** What is stored of each of the PRs `keys`, at whatever head, by item id. 1 statement per chunk. The PR's mirror read has it too (PrMirror.sensitive). */
 export async function loadSensitive(db: Db, keys: readonly ItemKey[]): Promise<Map<string, SensitiveStored>> {
   const out = new Map<string, SensitiveStored>();
   const q = queryDb(db);
-  const parts = await Promise.all(kx.chunks(keys).map((part) => q.all(sensitiveQuery(db, part.map((k) => [k.repo, k.number] as const)), { label: "item.sensitive" })));
-  for (const rows of parts) sensitiveFrom(rows, out);
+  const parts = await Promise.all(kx.chunks(keys).map((part) => q.all(q.k.selectFrom("sensitive_answers as a").selectAll().where(kx.refIn(db, "a", part.map((k) => [k.repo, k.number] as const))), { label: "item.sensitive" })));
+  for (const rows of parts) for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, storedOf(r));
   return out;
 }
 
