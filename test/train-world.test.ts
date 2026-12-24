@@ -8,14 +8,15 @@ import { afterEach, test } from "node:test";
 import { exec, HARDENING, type Exec, type ExecResult } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Querier } from "../src/mirror.ts";
+import { actOf } from "../src/train/act.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { build, type BuildHelp } from "../src/train/build.ts";
 import { TrainGit } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
-import { verdictOf } from "../src/train/judge.ts";
+import { verdictOf, type Done } from "../src/train/judge.ts";
 import { pinsOf } from "../src/train/pins.ts";
-import type { Action, Answer, Car, Entry, Tip } from "../src/train/types.ts";
+import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
 
@@ -172,20 +173,18 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal(s.github.calls.filter((what) => /\/merge /.test(what)).length, 1);
   s.at(["update-ref", `refs/heads/${carBranch(sha)}`, s.base]);
   assert.equal((await writes.push(sha)).is, "refused", "the branch is at another commit");
-});
 
-test("a car that fails only as the default branch does lands by a merge onto the head it was made on, and not when that head moved", async () => {
-  const s = await setup();
-  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
-  const writes = new TrainWrites(s.reach, rows);
-  await writes.open({ do: "open", why: "", car: "c1", sha, wait: "w" });
-  const merge = { do: "merge" as const, why: "", car: "c1", pull: 900, sha, over: ["test"], wait: "w" } satisfies Action;
-  s.github.break = (what) => { if (/^git push/.test(what)) s.commit("refs/heads/main", { "z.txt": "z\n" }, s.base); return null; };
-  assert.notEqual((await writes.merge(merge)).is, "known");
-  const moved = s.main();
-  s.github.break = () => null;
-  assert.equal((await writes.merge(merge)).is, "known");
-  assert.equal(s.at(["log", "-1", "--format=%P", "refs/heads/main"]), `${moved} ${sha}`);
+  // A car that fails only as the default branch does lands by a merge onto the head it was made on, and not when that head moved.
+  const two = await setup();
+  const over = await two.ride([two.entry(1, { "b.txt": "b\n" })]);
+  const again = new TrainWrites(two.reach, over.rows);
+  await again.open({ ...open, sha: over.sha });
+  two.github.break = (what) => { if (/^git push/.test(what)) two.commit("refs/heads/main", { "z.txt": "z\n" }, two.base); return null; };
+  assert.notEqual((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
+  const moved = two.main();
+  two.github.break = () => null;
+  assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
+  assert.equal(two.at(["log", "-1", "--format=%P", "refs/heads/main"]), `${moved} ${over.sha}`);
 });
 
 test("the lockfile is made again when a manifest changed, and the entry whose manifests allow none is named", async () => {
@@ -213,4 +212,29 @@ test("a model names only entries of the car, and only those it is sure of", () =
   const say = (...suspects: [number, number][]) => verdictOf({ suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: null }, entries, { sha: "s", signature: "g", check: "c" }, 0);
   assert.deepEqual([say([101, 0.9], [102, 0.3]).entries, say([101, 0.9], [102, 0.3]).confidence], [[1], 0.9]);
   assert.deepEqual([say([999, 0.95]).cause, say().cause, verdictOf(null, entries, { sha: "s", signature: "g", check: "c" }, 0).cause], ["unknown", "unknown", "unknown"]);
+});
+
+test("a job runs beside the steps, once: its result comes until the rows have it, a failed try is told once and made again when it is due", async () => {
+  const s = await setup();
+  const entry = s.entry(1, {});
+  const { rows } = await s.ride([entry]);
+  const job: Job = { key: "k", requestedAt: NOW, kind: "build", input: { on: s.base, sync: null, entries: [1], probe: null, resolutions: [] }, result: null };
+  const ends: ((done: Done) => void)[] = [];
+  let woken = 0;
+  const act = actOf({ reach: s.reach, work: () => new Promise((end) => { ends.push(end); }) });
+  const step = (jobs: Job[], waits: Rows["waits"] = [], some: Partial<Rows> = {}) => act.perform([], { ...rows, jobs, waits, ...some }, NOW, () => { woken++; });
+  const end = async (done: Done) => { ends.at(-1)!(done); await new Promise(setImmediate); };
+  assert.deepEqual([await step([job]), await step([job]), ends.length], [[], [], 1]);
+  await end({ is: "unknown", why: "killed" });
+  assert.deepEqual([await step([job]), woken, ends.length], [[{ is: "wait", wait: "job:k", answer: { is: "unknown", why: "killed" } }], 1, 1]);
+  const wait = { what: "job:k", firstAt: 0, tries: 1, nextAt: NOW + 1, toldAt: null, last: null };
+  await step([job], [wait]);
+  assert.equal(ends.length, 1, "not due yet");
+  await step([job], [{ ...wait, nextAt: NOW }]);
+  assert.equal(ends.length, 2);
+  const result = { is: "job", key: "k", result: { resolved: true, why: "" } } as const;
+  await end({ is: "known", value: [result] });
+  assert.deepEqual([await step([job]), await step([job])], [[result], [result]]);
+  assert.deepEqual([await step([{ ...job, result: {} } as Job]), ends.length], [[], 2]);
+  assert.deepEqual(await step([job], [wait], { entries: [{ ...entry, state: "out" }] }), [{ is: "wait", wait: "job:k", answer: { is: "known", value: null } }], "nobody waits for it");
 });

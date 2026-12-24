@@ -8,12 +8,17 @@ import { loadMergeCheck } from "../data/merge/index.ts";
 import { landingCheck, mergeCheckOn, reopenMergeCheck } from "../merge/check.ts";
 import { slugOf } from "../owners.ts";
 import { apiAll, graph, repoPath, saidNo, type Reach } from "./ask.ts";
+import { build } from "./build.ts";
 import { attemptsOf, finished } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
 import { carBranch, type Rows } from "./io.ts";
+import { helpFor } from "./judge.ts";
 import type { CheckRun } from "./logs.ts";
 import type { Action, Answer, Entry } from "./types.ts";
 import { readHead } from "./world.ts";
+
+/** A build that takes longer goes on beside the step, and the next try finds the commit here. */
+const REBUILD_MS = 60_000;
 
 type Of<D extends Action["do"]> = Extract<Action, { do: D }>;
 type Pull = { number: number; state: string; headRefOid: string; isCrossRepository: boolean };
@@ -56,8 +61,10 @@ export class TrainWrites {
     const there = await git.remoteHead(carBranch(sha));
     if (there.is !== "known") return there;
     if (there.value) return there.value === sha ? known(null) : refused(`the branch of ${sha} is at ${there.value}`);
-    const have = (await git.have([sha])).get(sha)!;
-    if (have.is !== "known") return unknown(`${sha} is neither here nor on GitHub`);
+    if ((await git.have([sha])).get(sha)!.is !== "known") {
+      const made = await Promise.race([this.buildAgain(sha), new Promise<Answer<null>>((late) => setTimeout(late, REBUILD_MS, unknown(`${sha} is being built again`)).unref())]);
+      if (made.is !== "known") return made;
+    }
     const grant = await this.grant(entries);
     if (grant.is !== "known") return grant;
     const pushed = await pushTrainBranch(this.w, grant.value, git.git, { repo: this.rows.repo, branch: carBranch(sha), sha });
@@ -65,6 +72,20 @@ export class TrainWrites {
     const after = await git.remoteHead(carBranch(sha));
     if (after.is !== "known") return after;
     return after.value === sha ? known(null) : unknown(`the push of ${sha} did not arrive: ${failReason(pushed)}`);
+  }
+
+  /** Builds the commit of a car that is neither here nor on GitHub. The same input gives the same commit. */
+  private async buildAgain(sha: string): Promise<Answer<null>> {
+    const { cars, entries, jobs } = this.rows;
+    const job = jobs.find((one) => one.kind === "build" && one.result?.tip.sha === sha);
+    const car = cars.find((one) => one.tip.sha === sha);
+    const input = job?.kind === "build" ? job.input : car?.kind === "train" ? { on: car.on, sync: car.sync?.sha ?? null, entries: car.members, probe: null, resolutions: jobs.flatMap((one) => (one.kind === "resolution" && one.result?.resolved ? [one.input.key] : [])) } : null;
+    if (!input) return unknown(`${sha} is neither here nor on GitHub, and nothing says how it was built`);
+    const some = input.entries.flatMap((id) => entries.find((entry) => entry.id === id) ?? []);
+    if (some.length < input.entries.length) return unknown(`${sha} is neither here nor on GitHub, and an entry of it is gone`);
+    const built = await build(this.reach.git, input, some, await helpFor(this.reach, some));
+    if (built.is !== "known") return built;
+    return built.value.tip.sha === sha ? known(null) : unknown(`building ${sha} again gave ${built.value.tip.sha}`);
   }
 
   async open({ sha }: Of<"open">): Promise<Answer<null>> {

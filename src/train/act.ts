@@ -58,6 +58,12 @@ async function send({ reach, notice }: ActDeps, rows: Rows, row: OutboxRow): Pro
   return sent.code === 0 && !sent.signal ? known(null) : saidNo(sent);
 }
 
+/** Whether anybody still waits for a job: one about an entry or a car that is gone is not started again. */
+function wanted(rows: Rows, job: Job): boolean {
+  const live = (id: number) => rows.entries.some((entry) => entry.id === id && (entry.state === "waiting" || entry.state === "riding"));
+  return job.kind === "build" ? job.input.entries.every(live) : job.kind === "resolution" ? live(job.input.entry) : rows.cars.some((car) => car.tip.sha === job.input.sha);
+}
+
 const retryAfter = (answer: Answer<null>): { retryAfter?: number } => {
   const seconds = Number(/retry[- ]after:? *(\d+)/i.exec(answer.is === "unknown" ? answer.why : "")?.[1]);
   return seconds ? { retryAfter: seconds * 1000 } : {};
@@ -103,6 +109,10 @@ export const actOf = (deps: ActDeps): Act => {
     const failedNow = new Set(results.flatMap((result) => (result.is === "wait" ? [result.wait] : [])));
     for (const job of [...rows.jobs, ...asked.filter((one) => !stored.has(one.key))]) {
       const [name, what] = [mine + job.key, `job:${job.key}`];
+      if (!job.result && !wanted(rows, job)) {
+        if (waits.has(what) && !failedNow.has(what)) results.push({ is: "wait", wait: what, answer: known(null) });
+        continue;
+      }
       if (job.result || runs.has(name) || failedNow.has(what) || !due(waits.get(what), now)) continue;
       const run: Run = { done: null, endedAt: 0 };
       runs.set(name, run);
