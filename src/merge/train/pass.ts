@@ -29,7 +29,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { acceptOutside, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
-import { defaultBranch, ENDED_RUNS, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
+import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
@@ -353,11 +353,10 @@ async function takeUnstarted(ctx: PassCtx, train: Train): Promise<void> {
 }
 
 /** CarCi.endRuns. Cleanup only: a failure never stops the pass; the next one tries again. */
-async function endRunsQuietly(ctx: PassCtx, cars: readonly Car[]): Promise<boolean> {
+async function endRunsQuietly(ctx: PassCtx, cars: PassReads["withRuns"]): Promise<boolean> {
   if (!cars.length || !ctx.ci.endRuns) return false;
   try {
-    // A full read may have left older cars out.
-    return await ctx.ci.endRuns(cars) || cars.length >= ENDED_RUNS;
+    return await ctx.ci.endRuns(cars);
   } catch (e) {
     if (e instanceof JobEndedError) throw e;
     ctx.log(`merge ${ctx.repo}: the CI runs of ended cars were not all ended: ${errorOf(e)}; tried again next pass`);

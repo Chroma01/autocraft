@@ -24,7 +24,7 @@
 // - Steps of a pass take a `PassCtx` and the train as it stands and return the train after the step; they emit item events through
 //   `ctx.emit` and write their own rows. Pure deciders (closeRule, orderLayers, decideFailure, planLanding) take plain values.
 import type { AlongWrite } from "../../data/control/index.ts";
-import type { LaneHolder, TrainMarks } from "../../data/merge/index.ts";
+import type { CarWithRuns, LaneHolder, TrainMarks } from "../../data/merge/index.ts";
 import type { BatchState } from "../../data/merge/types.ts";
 import type { Resolution } from "../../data/landing/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -390,9 +390,9 @@ export interface CarCi {
   cancel(car: Car): Promise<boolean>;
   /**
    * Ends the workflow runs still open at the tips of ended cars of one repo (reads.ts FirstReads `withRuns`): one its cancel did not end
-   * is force-cancelled. Whether a later pass has to look again. Absent (a stand-in): no run is left open.
+   * is force-cancelled. Whether the next pass is to look again at once. Absent (a stand-in): no run is left open.
    */
-  endRuns?(cars: readonly Car[]): Promise<boolean>;
+  endRuns?(cars: readonly CarWithRuns[]): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */
   close(car: Car, reason: string): Promise<void>;
   /**

@@ -5,6 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { itemDomain, mergeDomain } from "../../db/domains.ts";
+import { sql } from "../../db/sql.ts";
 import { AUTO_RULE } from "../../item/contract.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Car, CarCheck, CarMember, CarRun, Ejection, EjectSource, MainMark, NewCar, Train } from "../../merge/train/types.ts";
@@ -791,17 +792,30 @@ const leftCars = (db: Db, repo: string) => carViews(db).where("b.repo", "=", rep
   .where((eb) => eb.not(eb.exists(eb.selectFrom("merge_batches as other").select(eb.lit(1).as("one")).where("other.repo", "=", repo)
     .whereRef("other.commit_sha", "=", "b.commit_sha").where("other.state", "in", [...ACTIVE_BATCH, "merged"]))));
 
-/** The repo's ended cars (leftCars) that ended at or after `since` and may have workflow runs still open at the tip, newest first, at most `limit`. 1 statement. */
-export async function loadCarsWithRuns(db: Db, repo: string, since: string, limit: number): Promise<Car[]> {
-  const rows = await queryDb(db).all(leftCars(db, repo).where("b.runs_ended", "=", 0).where("b.updated_at", ">=", since).orderBy("b.id", "desc").limit(limit), { label: "merge.carsWithRuns" });
-  return rows.map(toCar);
+/** A cancel (`ci-cancel`) or force-cancel (`ci-force-cancel`) of a workflow run as its audit row has it. */
+export type RunCancel = { at: string; action: string; details: Record<string, unknown> };
+/** An ended car whose workflow runs may still be open at its tip, with the cancels any job sent for runs there. */
+export type CarWithRuns = { car: Car; cancels: RunCancel[] };
+
+/**
+ * The repo's ended cars (leftCars) that ended at or after `since` and may have workflow runs still open at the tip, newest first, at most
+ * `limit`, with the cancels at their tips, whose audit target is `<repo>:<first 8 of the tip>`. 1 statement.
+ */
+export async function loadCarsWithRuns(db: Db, repo: string, since: string, limit: number): Promise<CarWithRuns[]> {
+  const rows = await queryDb(db).all(leftCars(db, repo).select((eb) => kx.jsonRows(db, eb.selectFrom("main.audit as a").select(["a.at", "a.action", "a.details"])
+    .where("a.target", "=", sql<string>`b.repo || ':' || substr(b.commit_sha, 1, 8)`).where("a.action", "in", ["ci-cancel", "ci-force-cancel"])).as("cancels"))
+    .where("b.runs_ended", "=", 0).where("b.updated_at", ">=", since).orderBy("b.id", "desc").limit(limit), { label: "merge.carsWithRuns" });
+  return rows.map((r) => {
+    const cancels = kx.parseJsonRows<{ at: string; action: string; details: string | null }>(r.cancels).map((c) => ({ ...c, details: JSON.parse(c.details ?? "{}") as Record<string, unknown> }));
+    return { car: toCar(r), cancels: cancels.filter((c) => c.details.head === r.commit_sha) };
+  });
 }
 
-/** Those of `tips` that are the tip of an ended car of `repo` (leftCars) now. 1 statement. */
-export async function loadLeftTips(db: Db, repo: string, tips: readonly string[]): Promise<Set<string>> {
-  const rows = await queryDb(db).all(leftCars(db, repo).where(kx.inList(db, "b.commit_sha", [...tips])), { label: "merge.leftTips" });
-  return new Set(rows.map((r) => r.commit_sha));
-}
+/** Reads which of `tips` are the tip of an ended car of `repo` (leftCars) now, as a statement that goes with a group of cancels before they are sent. */
+export const leftTipsRead = (db: Db, repo: string, tips: readonly string[], got: (left: Set<string>) => void): AlongWrite => ({
+  statements: [leftCars(db, repo).where(kx.inList(db, "b.commit_sha", [...tips]))], locks: [mergeDomain(repo)],
+  done: (results) => got(new Set(results[0]!.rows.map((r) => String(r.commit_sha)))),
+});
 
 /** The stored runs `cancelled` marked as cancelled. */
 const runsCancelled = (db: Db, cancelled: readonly { car: number; runId: number }[]) => (cancelled.length ? [queryDb(db).k.updateTable("merge_car_runs").set({ cancelled: 1 }).where("cancelled", "=", 0)

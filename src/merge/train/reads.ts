@@ -8,7 +8,7 @@ import { loadAccess, type AccessRow } from "../../data/access/index.ts";
 import { carFixesOf, resolutionsOfHeads, type CarFix, type Resolution } from "../../data/landing/index.ts";
 import {
   loadActiveCarCi, loadCarRepinTips, loadCars, loadCarsWithRuns, loadEndedCarBranches, loadEndedCarPrs, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openSuccessMergeChecks,
-  type EndedCarBranch, type EndedCarPr, type MergeCheckRow, type OutsidePush, type OutsideSeen, type OutsideState, type PublishFailures, type StoredCarCi, type TrainMarks,
+  type CarWithRuns, type EndedCarBranch, type EndedCarPr, type MergeCheckRow, type OutsidePush, type OutsideSeen, type OutsideState, type PublishFailures, type StoredCarCi, type TrainMarks,
 } from "../../data/merge/index.ts";
 import { carTriagesDone, liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -48,7 +48,7 @@ export type FirstReads = {
   endedBranches: EndedCarBranch[];
   endedPrs: EndedCarPr[];
   /** The ended cars whose workflow runs may still be open, newest first. */
-  withRuns: Car[];
+  withRuns: CarWithRuns[];
   publish: PublishFailures;
   releasedAt: string | null;
   triages: Task[];

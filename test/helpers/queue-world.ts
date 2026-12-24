@@ -3,8 +3,11 @@
 import { createEnv } from "../../src/build/envs.ts";
 import { AUTO_RULE } from "../../src/item/contract.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
+import type { Db } from "../../src/db/index.ts";
+import type { Exec } from "../../src/github/exec.ts";
+import { githubCarCi } from "../../src/merge/train/ci.ts";
 import { runQueue, type ApplyMergeEvent, type MergeAdapter } from "../../src/merge/adapter.ts";
-import { setRepoSwitches } from "../../src/data/control/index.ts";
+import { addAudit, setRepoSwitches } from "../../src/data/control/index.ts";
 import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
 import type { RebuildOptions } from "../../src/merge/train/outside.ts";
 import { quietText } from "../../src/merge/train/quiet.ts";
@@ -68,15 +71,41 @@ export function trainDeps(): TrainDeps {
   };
 }
 
-/** The real merge pass as mergeStep's merge dep; `told` counts the `car-place` events it applies, by PR number. */
-export function trainMerge(): MergeAdapter & { told: Map<number, number> } {
-  const train = trainDeps();
+/**
+ * queuedSetup of one PR, and `k` cars that ended ten minutes before the pass, each with its branch and PR handed over to a car that
+ * landed since and a run at its tip that was sent a cancel then:
+ * `exec` is a GitHub on which every one of those runs is still open, and `sent` the force-cancels it got.
+ */
+export async function endedRunsSetup(k: number): Promise<World & { exec: Exec; sent: string[] }> {
+  const w = await queuedSetup(1);
+  const at = new Date(Date.parse(T0) - 10 * 60_000).toISOString();
+  const tips = Array.from({ length: k }, (_, i) => `${i + 1}`.padStart(8, "0").padEnd(40, "c"));
+  const cars = await openBurst(w.db, tips.map((tip) => ({ repo: "app", base: MAIN, tip, below: null, root: MAIN, members: [{ number: 1, head: "1".padEnd(40, "a"), resolved: false }] })), at, "test");
+  await updateCars(w.db, "app", cars.map((c) => ({ id: c.id, at, set: { fork: "org/app", state: "superseded" as const, branchGone: true } })));
+  await addAudit(w.db, tips.map((head, i) => ({ login: "batch", action: "ci-cancel", target: `app:${head.slice(0, 8)}`, at, details: { run: i + 1, head, state: "done" } })));
+  const sent: string[] = [];
+  const exec: Exec = async (_cmd, args) => {
+    const path = args.find((a) => a.startsWith("repos/")) ?? "";
+    const head = /head_sha=([0-9a-f]{40})/.exec(path)?.[1];
+    if (!head) sent.push(path);
+    return { code: 0, stdout: head ? JSON.stringify({ workflow_runs: [{ id: tips.indexOf(head) + 1, head_sha: head, status: "queued" }] }) : "{}", stderr: "" };
+  };
+  return Object.assign(w, { exec, sent });
+}
+
+/**
+ * The real merge pass as mergeStep's merge dep; `told` counts the `car-place` events it applies, by PR number. With `exec`, the runs of
+ * ended cars are ended on that GitHub.
+ */
+export function trainMerge(exec?: Exec): MergeAdapter & { told: Map<number, number> } {
+  const base = trainDeps();
+  const trainOn = (db: Db): TrainDeps => (exec ? { ...base, ci: { ...base.ci!, endRuns: githubCarCi(db, { ...base, exec }).endRuns! } } : base);
   const told = new Map<number, number>();
   const counted = (apply: ApplyMergeEvent): ApplyMergeEvent => async (e) => {
     if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
     await apply(e);
   };
-  return { told, quiet: (db, repo) => quietText(db, repo, train.querier), run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
+  return { told, quiet: (db, repo) => quietText(db, repo, base.querier), run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train: trainOn(db), log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
 }
 
 /** The clock of the rebuild world's pass: a while after its PRs were approved and its car started. */
