@@ -3,7 +3,8 @@
 // with the newer commits, which are reviewed at once and land through a car of their own.
 import { settledFindings } from "../task/outside.ts";
 import type { Task, TaskSpec } from "../task/contract.ts";
-import { askedByPerson, sameApproval, type By, type Facts, type ItemRow, type MergeLanded, type MergeRiding, type Next, type Part } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, sameApproval, type By, type Facts, type ItemRow, type MergeLanded, type MergeRiding, type Next, type Part } from "./contract.ts";
+import { sensitiveSays } from "./next.ts";
 
 type PrFacts = Extract<Facts, { kind: "pr" }>;
 
@@ -20,7 +21,7 @@ const NEWER_MAX = 50;
  * holds; the landing's guard refuses the merge while it does; or that its car is landing), in a car that may keep it (MergeFacts.batch `keeps`). It ends once the
  * car landed or ended, and with whatever takes a PR out of its car at an unmoved head: a hold, release or close, the approval gone or
  * its giver's write access lost, an approval other than the one it rides on, a draft, another base branch, a writer's
- * changes-requested review, an item it waits for. What the reviews of the newer commits say does not end it: they judge another
+ * changes-requested review, an item it waits for, content at the riding head that the automatic rule leaves to a person. What the reviews of the newer commits say does not end it: they judge another
  * version, and no verdict on them, malicious ones too, changes what was approved. A person who takes over the automatic rule's
  * approval takes over the ride's with it. A question a runner answers and the PR's own CI at a newer head do not end it either.
  * ridesOn has what is left: work or a full review a person asks for on the riding version, and a new failure of its own CI.
@@ -39,6 +40,7 @@ export function ridingOf(original: ItemRow, f: Facts, pushed: boolean, approval:
   if (row.parked || row.goal !== "merge" || !row.approved) return null;
   if (merge.changesRequested || merge.reviewsUnread || !merge.approverCanWrite || merge.approverUnread) return null;
   if ((f.links?.waitsOn ?? []).some((l) => l.hold && l.state !== "merged")) return null;
+  if (ride.approved?.login === AUTO_RULE && f.sensitiveBarred?.includes(ride.head)) return null;
   const newer = [gh.head, gh.checksHead, f.review.headLeft].filter((h): h is string => !!h && h !== ride.head && !ride.newer.includes(h));
   const asked = said?.parts.filter((n) => !ride.asked.includes(n)) ?? [];
   if (!newer.length && !asked.length && ride.fullReview === row.fullReview) return ride;
@@ -46,7 +48,8 @@ export function ridingOf(original: ItemRow, f: Facts, pushed: boolean, approval:
 }
 
 function rideStart(original: ItemRow, f: PrFacts, pushed: boolean): MergeRiding | null {
-  // A PR held at unread pins alone never starts: whether that head's pins hold its merge is not known.
+  // A PR held only by an unread check of its head (its pins, or the automatic rule's content check) never starts: whether that check
+  // holds its merge is not known.
   // While its car lands, the merge call holds the queue mark. What was asked or found during the call may take the PR out of its car,
   // and the push changes nothing of that (MergeStarted `stands`).
   const call = original.state === "working" ? original.mergeStarted : null;
@@ -109,7 +112,9 @@ export function askedOf(before: ItemRow, o: { row: ItemRow; tasks: readonly Task
  * person asks for work or for a full review before the merge (`said`) on that version: at the head they were shown, else the PR's own.
  * What they ask for on a newer head the item knows is on the newer commits. With the PR's own head back at the riding one, what is
  * still open of it ends the ride too (openAsks), and so do a new failure of its own CI there (`ciFailed`, next.ts newOwnFailure) and
- * content there that the automatic rule leaves to a person (PrFacts.sensitive), as for any PR in a car. The author putting the branch
+ * content there that the automatic rule leaves to a person (sensitiveSays), as for any PR in a car. A content check of that head that is
+ * not read ends nothing and holds nothing: the head was queued on an answer with no reasons, and the newer commits' answer has only
+ * taken its place in the store. The author putting the branch
  * back to the riding head ends nothing by itself, nor does a review AutoCraft starts there.
  */
 export function ridesOn(ride: MergeRiding, f: Facts, n: Next, o: { said: PersonAsk | null; ciFailed: boolean }): boolean {
@@ -117,7 +122,9 @@ export function ridesOn(ride: MergeRiding, f: Facts, n: Next, o: { said: PersonA
   const { said } = o;
   const at = said?.head ?? f.github.head;
   if (said && (said.review || said.work) && (at === ride.head || !ride.newer.includes(at))) return false;
-  return f.github.head !== ride.head || !(o.ciFailed || (Array.isArray(f.sensitive) && f.sensitive.length > 0) || openAsks(ride, f));
+  if (f.github.head !== ride.head) return true;
+  const content = sensitiveSays(f, true);
+  return !(o.ciFailed || (Array.isArray(content) && content.length > 0) || openAsks(ride, f));
 }
 
 /**

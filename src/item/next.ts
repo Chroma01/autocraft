@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -25,7 +25,7 @@ export function next(facts: Facts): Next {
   return pacedHold(facts, facts.kind === "pr" ? mergeBesideChat(facts) ?? nextPr(facts) : nextIssue(facts));
 }
 
-/** The head a PR is in the merge queue at, or was queued at when only a merge pause or unread pins hold it out (ItemRow.mergePaused). */
+/** The head a PR is in the merge queue at, or was queued at when only a merge pause, unread pins or an unread sensitive-content check hold it out (ItemRow.mergePaused). */
 export const queuedHead = (row: Pick<ItemRow, "mergeQueued" | "mergePaused">): string | null => (row.mergeQueued ?? row.mergePaused)?.head ?? null;
 
 /**
@@ -51,8 +51,8 @@ export function placeStands(f: PrFacts, call: { head: string; at: string }, deci
 
 /**
  * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
- * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
- * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
+ * or for its head's pins or sensitive-content check not read yet (the check for SENSITIVE_HOLD_MS at most: then the wait has no `until`). The daily limit and the reads lift by themselves; a switch and the
+ * merge breaker wait for a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
  */
 export function mergePauseOf(n: Next): boolean {
   if (n.type !== "wait") return false;
@@ -61,7 +61,7 @@ export function mergePauseOf(n: Next): boolean {
     const d = w.detail;
     return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";
   }
-  return w.kind === "github" && w.detail.what === "deps";
+  return w.kind === "github" && (w.detail.what === "deps" || (w.detail.what === "sensitive" && w.detail.until !== undefined));
 }
 
 /**
@@ -399,21 +399,14 @@ export function nextPr(f: PrFacts): Next {
   }
   // The automatic rule merges no head that changes what a person looks at first (README, brand files, CI and build
   // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
-  // A diff neither GitHub nor git gives backs off and, at the DIFF_UNREAD_MAX-th failure at the head, asks a person.
-  const sensitive = f.sensitive;
-  if (sensitive !== undefined && typeof sensitive === "object" && !Array.isArray(sensitive)) {
-    const text = unreadText(head, sensitive.diff);
-    if (sensitive.failures >= DIFF_UNREAD_MAX) {
-      return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${sensitive.failures} times` };
-    }
-    if (f.now < sensitive.retryAt) {
-      const ref = refs.item(f.item);
-      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: sensitive.retryAt, detail: { diff: { head, error: sensitive.diff } } }, [], `${text}; read again at ${sensitive.retryAt}`);
-    }
-    return githubWait(f, { what: "mirror", reason: `${text}; it is read again` }, `${text}; it is read again`);
-  }
-  if (sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
-  if (sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
+  // While the check of the head is not read, a PR in the merge queue at that head keeps its place and its car (mergePauseOf, below),
+  // whose landing is refused until the answer is there, for SENSITIVE_HOLD_MS at most, since the cars above wait with it. Any other PR
+  // waits here and does not join.
+  const placed = queuedHead(f.row) === head;
+  const sensitive = sensitiveSays(f, placed && f.merge.batch?.head === head);
+  const sensitiveUnread = sensitive === undefined || Array.isArray(sensitive) ? null : sensitiveUnreadNext(f, sensitive, placed);
+  if (sensitiveUnread && !mergePauseOf(sensitiveUnread)) return sensitiveUnread;
+  if (Array.isArray(sensitive) && sensitive.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
   // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
     const undone = f.review.ownPushUndone;
@@ -616,6 +609,8 @@ export function nextPr(f: PrFacts): Next {
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
+  // No head the automatic rule approved goes on to the merge while its sensitive-content check is unread.
+  if (sensitiveUnread) return sensitiveUnread;
   // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
   // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
@@ -635,6 +630,41 @@ export function nextPr(f: PrFacts): Next {
       ? `CI fails only with the default branch's failures at ${short(ci.fromDefault ?? ci.onDefault?.sha ?? head)}, which it has moved past: the next car tests it on the current head`
     : "CI is green: the next car";
   return { type: "merge", head, hold: mergeHold(f), ...(sent.length ? { effects: sent } : {}), why: late ? `${late.why}; ${why}` : why };
+}
+
+/**
+ * What the sensitive-content check says of the head (PrFacts.sensitive). With no answer that holds, an earlier one stands in for it
+ * until the head is read again: its reasons always, no reasons only for a PR in a merge car at the head (`inCar`). A version that rides
+ * asks the same (src/item/riding.ts ridesOn).
+ */
+export function sensitiveSays(f: PrFacts, inCar: boolean): PrFacts["sensitive"] {
+  const earlier = f.sensitiveEarlier;
+  return !Array.isArray(f.sensitive) && earlier && (earlier.length || inCar) ? earlier : f.sensitive;
+}
+
+/**
+ * A head whose sensitive-content check is not read. A read that failed backs off, and asks a person once it failed too often or too long
+ * (`asks`, src/item/facts.ts prefetchSensitive). `placed`: a PR in the merge queue at the head keeps its place while it waits, which the
+ * wait's `until` says (mergePauseOf), until SENSITIVE_HOLD_MS after the first read that gave no answer.
+ */
+function sensitiveUnreadNext(f: PrFacts, sensitive: Exclude<NonNullable<PrFacts["sensitive"]>, string[]>, placed: boolean): Next {
+  const head = f.github.head;
+  const failed = sensitive === "unread" ? null : sensitive;
+  const text = !failed ? "" : failed.beside ? `The content check of the automatic merge rule could not be made at ${short(head)}: ${failed.error}` : unreadText(head, failed.error);
+  if (failed?.asks) {
+    const tried = `tried ${failed.failures} times at this head`;
+    const what = failed.beside ? `The rule merges nothing before that check, and AutoCraft ${tried}` : `The automatic merge rule checks the diff for content a person looks at first and ${tried}`;
+    return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. ${what}. ${failed.beside ? "AutoCraft goes on trying every 15 minutes, and this question ends by itself once the check is made." : "Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head."}`, [], text), why: `${text}, ${failed.failures} times` };
+  }
+  const again = failed && f.now < failed.retryAt ? failed.retryAt : null;
+  const why = failed ? `${text}; ${again ? `read again at ${again}` : "it is read again"}` : "The rule-approved head's sensitive-content check is not read yet";
+  const ends = iso(Date.parse(f.sensitiveSince ?? f.now) + SENSITIVE_HOLD_MS);
+  if (placed && f.now < ends) return githubWait(f, { what: "sensitive", head, ...(failed ? { reason: text } : {}), until: again && again < ends ? again : ends }, why);
+  if (failed && again) {
+    const ref = refs.item(f.item);
+    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: again, detail: { diff: { head, error: failed.error, ...(failed.beside ? { beside: true } : {}) } } }, [], why);
+  }
+  return githubWait(f, { what: "sensitive", head, ...(failed ? { reason: text } : {}) }, why);
 }
 
 /**
@@ -1314,8 +1344,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "ci-unread": return f.github.head === c.head && f.ci.state === "unread";
         // Until the stuck checks end or start again (CiFacts.stuck), or the head moves.
         case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;
-        // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
-        case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until the head moves, or an answer reset the tries after it was asked (the read is tried again). One of the automatic rule's
+        // content check (no task's) also until that check has an answer: its reads may go on beside the question.
+        case "diff-unread": return f.github.head === c.head && (c.taskId !== undefined || !Array.isArray(f.sensitive)) && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // As diff-unread, and until new code or the layer's recovery (not for a `retried` question) gives the task one more try (infraRepeatsCleared).
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
         // Until the head moves (the check above), or a yes or new code after it was asked tries the lint again (lintTimeoutCleared).

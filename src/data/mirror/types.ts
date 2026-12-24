@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { HiddenRepos } from "../control/types.ts";
+import type { SensitiveStored } from "../item/sensitive.ts";
 import type { DB } from "../../db/types.ts";
 import type { ItemShown } from "../../../web/src/api/types.ts";
 
@@ -43,7 +44,8 @@ export type ItemFilter = {
 export type PrChecksRow = Omit<Selectable<DB["pr_checks"]>, "merge_state" | "rerun_at" | "ci_started_at"> & { merge_state?: string | null; rerun_at?: string | null; ci_started_at?: string | null };
 /** A checks row whose `checks` text is null when the loader was asked to read it only for a failing PR and `overall` is not "failure". */
 export type PrChecksView = Omit<PrChecksRow, "checks"> & { checks: string | null };
-export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null };
+/** `sensitive`: what is stored of the PR's sensitive-content check (sensitive_answers), read in the same statement. */
+export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null; sensitive: SensitiveStored };
 export type OpenPrRow = { repo: string; number: number; author: string | null; closing_issues: string | null; text_refs: string | null; title?: string | null; body?: string | null };
 /**
  * PR counts of one account under a login (`author_id` null for rows mirrored before ids were stored); `repos` are the repos of those

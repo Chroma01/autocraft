@@ -958,7 +958,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     // counts as used nor runs out of time while the pause holds.
     const held = await pausedMembers(ctx, car.members);
     if (held.length) {
-      await note(`its CI failed (${why}); its failed jobs are rerun once ${list(held.map((m) => m.number))} ${held.length === 1 ? "is" : "are"} back in the merge queue after the merge pause`);
+      await note(`its CI failed (${why}); its failed jobs are rerun once ${list(held.map((m) => m.number))} ${held.length === 1 ? "is" : "are"} back in the merge queue`);
       return train;
     }
     const started = await ctx.ci.rerunFailed(car, verdict.runIds);

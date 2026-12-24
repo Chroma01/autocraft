@@ -2935,13 +2935,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         break;
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
-    // Held out of the queue only by a merge pause or unread pins, at the head it was queued at: the PR stays in its car, whose
+    // Held out of the queue only by a merge pause or an unread check of its head (mergePauseOf), at the head it was queued at: the PR stays in its car, whose
     // landing the guard refuses until next() queues it again (ItemRow.mergePaused). Every other result clears the mark.
     const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
     const paused = !queued && was && facts.kind === "pr" && was.head === facts.github.head && mergePauseOf(n) ? was : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
-    // neither does a merge pause or a version that rides on, which keep the PR in its car.
+    // neither does what only holds it out of the queue (`paused`) or a version that rides on, which keep the PR in its car.
     const ride = row2.mergeRiding ?? null;
     const riding = ride && !TERMINAL_STATES.includes(state) && state !== "parked" && ridesOn(ride, facts, n, { said, ciFailed: facts.kind === "pr" && newOwnFailure(facts) }) ? ride : null;
     const left = was ?? original.mergeRiding ?? null;
@@ -3079,7 +3079,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       // The last event of a fold that is not the one that moved the item words no state change (the mover's line has it).
       const quiet = !lastMover && earlier.length > 0, after = quiet ? before ?? state : state;
       const base = refused ?? it.line ?? (event ? eventLine(event, quiet ? after : before, after) : recheckLine(lineKind, before, state, wait));
-      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
+      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind, ...(wait ? { wait: { kind: wait.kind, ref: wait.ref, detail: wait.detail } } : {}) }, before, after, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
     }
     let line: string | null = null;
     const lastLine = lines.at(-1);

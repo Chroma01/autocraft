@@ -9,7 +9,7 @@ import type { TripRow } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
-import { loadItemRow, loadItemRows } from "../data/item/index.ts";
+import { loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -204,9 +204,9 @@ export const SWITCH_OFF = "switch-off";
  */
 async function storedMerges(db: Db, repo: string, members: readonly LandMember[]): Promise<{ as: Identity[]; passed: (LandMember & { rides: boolean })[]; refusal: MemberRefused | null }> {
   const refs = members.map((m) => ({ repo, number: m.number }));
-  const [coreOn, off, rows, gate, ejections, released] = await db.together(() => Promise.all([
+  const [coreOn, off, rows, gate, ejections, released, sensitive] = await db.together(() => Promise.all([
     loadCoreOn(db), trainBreak(db, repo), loadItemRows(db, refs), loadRepoGuards(db, [repo]).then((g) => g.get(repo)),
-    loadEjectionsAt(db, members.map((m) => ({ repo, number: m.number, head: m.head }))), loadReleasedHeads(db, refs),
+    loadEjectionsAt(db, members.map((m) => ({ repo, number: m.number, head: m.head }))), loadReleasedHeads(db, refs), loadSensitive(db, refs),
   ]));
   const as: Identity[] = [];
   if (gate?.disabled) return { as, passed: [], refusal: { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" } };
@@ -222,6 +222,9 @@ async function storedMerges(db: Db, repo: string, members: readonly LandMember[]
       if (!gate?.pipelineOn) return { refused: `${name}: the pipeline is off`, code: SWITCH_OFF };
       if (!gate.merge) return { refused: `${name}: ${switchOffText(repo, "merge")}`, code: SWITCH_OFF };
     }
+    // Nor does it land a head whose content check found what a person looks at first, before the item's own step heard of it too, and
+    // also when the head rides in its car after a push.
+    if (row.approved?.login === AUTO_RULE && sensitive.get(itemId({ repo, number: m.number }))?.barred.includes(m.head)) return { refused: `${name}: ${short(m.head)} changes what a person looks at first` };
     // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
     // later ejection at the same head holds it again.
     const key = `${name}@${m.head}` as const;

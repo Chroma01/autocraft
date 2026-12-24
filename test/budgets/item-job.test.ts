@@ -1,5 +1,5 @@
 // The round trips of whole item and sweep jobs (src/runner/core-steps.ts itemStep, src/item/sweep.ts), over worlds that hold the
-// cases that cost most: pull requests the automatic rule approved whose sensitive content no process has read, inbox rows of every
+// cases that cost most: pull requests the automatic rule approved whose sensitive content this or no process has read, inbox rows of every
 // kind beside due waits, and steps that stop tasks. A job makes the same round trips whatever the number of its items.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
@@ -27,26 +27,30 @@ afterEach(() => { installFactsDeps({}); });
 /** `most`: what the path takes today. A whole job may make 20 (the owner's limit), of which its heartbeats, claim and end take a few outside these paths. */
 const holds = (name: string, trips: number, most: number): void => { if (trips) assert.ok(trips <= most, `${name}: ${trips} round trips at ${K} items, at most ${most}`); };
 
-test("a sweep in a new process of pull requests the automatic rule approved reads their content and takes no step of its own for each", async () => {
-  const { many } = await expectBudget("sweep, unread content", async (k) => {
+// Answers read from GitHub go with the round's write. This sweep has none, so storing them is the one round trip it makes more.
+for (const stored of [true, false]) test(`a sweep in a new process of pull requests the automatic rule approved ${stored ? "uses the stored answers about" : "reads"} their content and takes no step of its own for each`, async () => {
+  const { many } = await expectBudget(`sweep, ${stored ? "stored" : "unread"} content`, async (k) => {
     const w = await settled(k);
     await w.db.prepare("UPDATE item_state SET approved_by = ? WHERE repo = 'app'").run(AUTO_RULE);
     let read = 0;
     installFactsDeps({ sensitive: async () => { read++; return []; }, readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
     return {
       db: w.db, file: w.file,
-      warm: async (on) => { for (let i = 0; i < 3; i++) await sweep(on, T1); },
+      warm: async (on) => {
+        for (let i = 0; i < 3; i++) await sweep(on, T1);
+        if (!stored) await w.db.prepare("DELETE FROM sensitive_answers").run();
+      },
       run: async (on) => {
         forgetFactsCaches();
         read = 0;
         const report = await sweep(on, T1);
-        assert.equal(read, k, "each head's content is read");
+        assert.equal(read, stored ? 0 : k, "a head is read once for all processes");
         assert.equal(report.checked, k, "the sweep re-runs every item");
         assert.deepEqual(report.corrected, [], "and corrects none");
       },
     };
   }, { perUnit: 0, chunk: FACTS_CHUNK });
-  holds("sweep", many.roundTrips, 5);
+  holds("sweep", many.roundTrips, stored ? 5 : 6);
 });
 
 /**

@@ -267,7 +267,7 @@ function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolea
   if (r ? r.unreported?.length && !r.untested : c.summary?.startsWith(UNREPORTED_NOTE)) return "a required check never reports on it";
   if (!green && c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs)) return "it failed longer ago than a red car holds the cars above it";
   const idle = c.state === "checking" || !!r?.ended;
-  return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause holds a PR of it" : null;
+  return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause or an unread check holds a PR of it" : null;
 }
 
 /**
@@ -472,7 +472,7 @@ export async function rebuildUnder(ctx: PassCtx, train: Train, from: number, bas
 }
 
 /**
- * The members held out of the queue only by a merge pause or unread pins at their car heads, in the pass's snapshot (PassCtx.paused)
+ * The members held out of the queue only by a merge pause or an unread check of their head, at their car heads, in the pass's snapshot (PassCtx.paused)
  * or as read now: a pause may start during the pass.
  */
 export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
@@ -481,7 +481,7 @@ export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[])
 }
 
 /**
- * The cars of `train` holding a member paused out of the queue only by a merge pause or unread pins at its car head, in the pass's
+ * The cars of `train` holding a member held out of the queue only by a merge pause or an unread check of its head, at its car head, in the pass's
  * snapshot (PassCtx.paused). A pause that started since is found by the landing's guard, which then lands the cars below (land.ts).
  */
 export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
@@ -755,7 +755,7 @@ export async function startCars(ctx: PassCtx, cars: readonly Car[], o: Pick<Star
     if (r.ok) return { ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, ...o.started };
     if (!r.waits && pausedAtRead(c, r.error)) results.set(c.id, { ...r, waits: "pause" });
     const now = results.get(c.id) as Extract<CarStart, { ok: false }>;
-    if (now.waits === "pause") ctx.log(`  ${c.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
+    if (now.waits === "pause") ctx.log(`  ${c.branch}: its CI starts once its PRs are back in the merge queue`);
     else if (now.waits === "limit") ctx.log(`  ${c.branch}: its CI start waits for GitHub's rate limit: ${r.error}`);
     if (now.waits) return c;
     const summary = refused(c, r.error);
