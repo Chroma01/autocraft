@@ -47,11 +47,16 @@ function signatureOf(check: string, attempt: Attempt, tests: string[]): string {
   return [check, ...(tests.length ? tests.toSorted() : [`(${end})`])].join("\n");
 }
 
+/** The single failures in a signature, each as check and test: the form a baseline has too. */
+export function failuresIn(signature: string): string[] {
+  const [check, ...failures] = signature.split("\n");
+  return failures.map((failure) => `${check}\n${failure}`);
+}
+
 /** The same check failed with at least one failure in common. */
 export function sameFailure(a: string, b: string): boolean {
-  const [checkA, ...failuresA] = a.split("\n");
-  const [checkB, ...failuresB] = b.split("\n");
-  return checkA === checkB && failuresA.some((failure) => failuresB.includes(failure));
+  const others = failuresIn(b);
+  return failuresIn(a).some((failure) => others.includes(failure));
 }
 
 /** The expected checks of this commit that failed and never ran again. */
