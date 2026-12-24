@@ -97,7 +97,7 @@ async function setup() {
       if (broken) throw new Error("502");
       const parts: Record<string, unknown> = {};
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
-        if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { totalCount: github.reopened } };
+        if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { nodes: Array(github.reopened).fill({ __typename: "ReopenedEvent" }) } };
         else if (kind === "object") parts[alias!] = { status: null };
         else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE" })) };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };

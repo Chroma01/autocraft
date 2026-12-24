@@ -207,11 +207,12 @@ export class TrainWrites {
     if (pulls.is !== "known") return pulls;
     const number = pulls.value.find((pull) => pull.state === "OPEN")?.number ?? pulls.value[0]?.number;
     if (!number) return unknown("it has no PR yet");
-    const past = (await graph<{ timelineItems?: { totalCount?: number } }>(this.reach, new Map([["past", `pullRequest(number: ${number}) { timelineItems(itemTypes: [REOPENED_EVENT]) { totalCount } }`]]))).get("past")!;
+    // The total count of a timeline counts every event, whatever type was asked for.
+    const past = (await graph<{ timelineItems?: { nodes?: unknown[] } }>(this.reach, new Map([["past", `pullRequest(number: ${number}) { timelineItems(itemTypes: [REOPENED_EVENT], first: 1) { nodes { __typename } } }`]]))).get("past")!;
     if (past.is !== "known") return past;
-    const reopened = past.value.timelineItems?.totalCount;
-    if (reopened === undefined) return unknown("GitHub's answer has no history of the PR");
-    if (reopened > 0) return refused(`${FOR_GOOD}GitHub started no workflow, also when the PR was opened again`);
+    const reopened = past.value.timelineItems?.nodes;
+    if (!Array.isArray(reopened)) return unknown("GitHub's answer has no history of the PR");
+    if (reopened.length) return refused(`${FOR_GOOD}GitHub started no workflow, also when the PR was opened again`);
     for (const state of ["closed", "open"] as const) {
       const result = await ghTrainPrState(this.w, grant, this.reach.exec, { repo, number, state });
       if (state === "open" && (result.code !== 0 || result.signal)) return this.said(result);
