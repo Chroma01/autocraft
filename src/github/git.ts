@@ -211,6 +211,11 @@ export class Git {
   private async made(): Promise<boolean> {
     if ((await this.command(["rev-parse", "--git-dir"])).code !== 0) return false;
     if (!await stat(join(this.dir, "HEAD")).then(() => true, () => false)) return true;
+    return await this.configured();
+  }
+
+  /** Whether the directory has the config a whole init writes last. Starts no process. */
+  protected async configured(): Promise<boolean> {
     try {
       return /^\s*bare\s*=\s*true\s*$/m.test(await readFile(join(this.dir, "config"), "utf8"));
     } catch {

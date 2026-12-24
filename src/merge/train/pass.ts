@@ -19,7 +19,7 @@ import { JobEndedError } from "../../runner/job-scope.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
 import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
 import { BatchGit } from "../batch-git.ts";
-import { baseLookup } from "./commits.ts";
+import { baseLookup, CarUnreadError } from "./commits.ts";
 import { mergeCheckOn } from "../check.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
@@ -355,9 +355,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   if (!left) placeFrom.delete(repo);
   // A value wait ends as the running car's time falls, an unreadable head's at its own time; a repin, a red car and a build that took
   // no PR go on in the next pass, and so do a car GitHub had no answer for yet, cars not checked against the default branch's head yet (the train's mark is not on it, or
-  // mergeUnchecked: the check failed, or this pass built a car), and ended cars whose runs are still to end.
+  // mergeUnchecked: the check failed, or this pass built a car), a car whose commits could not be read (commits.ts), and ended cars whose runs are still to end.
   const unchecked = train.main?.sha !== mainHead || (!upToDate && mergeUnchecked(ctx, train, mainHead));
-  const idle = !left && !landing && !asks && !unchecked && !runsLeft && red === null && (wait === null || wait.kind === "slots" || wait.kind === "conflict" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
+  const unread = train.cars.some((c) => ctx.marks?.unread?.[c.id]);
+  const idle = !left && !landing && !unread && !asks && !unchecked && !runsLeft && red === null && (wait === null || wait.kind === "slots" || wait.kind === "conflict" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
   return { events, cars: carChanges(repo, before, last), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}), ...(idle ? { idle: true as const } : {}) };
 }
 
@@ -626,8 +627,14 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     if (car.moved && car.fixTask !== null) {
       const over = await startDue();
       if (over) return over;
-      const fixed = await rebuildWithTriageFix(ctx, train, idx, car, rebuild);
-      if (fixed) return fixed;
+      try {
+        const fixed = await rebuildWithTriageFix(ctx, train, idx, car, rebuild);
+        if (fixed) return fixed;
+      } catch (e) {
+        if (!(e instanceof CarUnreadError)) throw e;
+        ctx.log(`  ${car.branch}: its commits could not be read, so it does not start yet: ${e.message}`);
+        continue;
+      }
     }
     // A car built with a repin waiting starts once the repin commit is its tip. The repin commit is written on the tip from before
     // it, so a tip this clone lacks is built again first: it is no failure of the repin. While its base cannot be had (`noBase`),

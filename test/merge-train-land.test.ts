@@ -202,7 +202,7 @@ test("a green upper car fast-forwards the default branch to its tip and lands ev
 });
 
 /** The pass of a process with no clone of the repo: GitHub has the PRs' heads and the cars' branches. */
-async function elsewhere(w: W, cars: readonly Car[], waiting: Waiting[], ci: CarCi, events: MergeEvent[], exec: Exec = w.exec) {
+async function elsewhere(w: W, cars: readonly Pick<Car, "tip" | "branch">[], waiting: Waiting[], ci: CarCi, events: MergeEvent[], exec: Exec = w.exec) {
   for (const [sha, ref] of [...waiting.map((x) => [x.head, `refs/pull/${x.item.number}/head`]), ...cars.map((c) => [c.tip, `refs/heads/${c.branch}`])]) {
     await w.git.must(["push", "--quiet", "--force", "https://github.com/home-org/app.git", `${sha}:${ref}`]);
   }
@@ -256,6 +256,36 @@ test("a failed car is traced on a clone without its commits once they are fetche
   const after = await pass();
   assert.deepEqual(events.flatMap((e) => (e.kind === "ejected" ? [[e.item.number, e.source]] : [])), [[2, "trace"]]);
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[1]]);
+  await w.db.close();
+});
+
+test("a red car whose commits git keeps failing to read waits for a bounded time and is then judged without a trace", async () => {
+  const w = await world();
+  const { cars, waiting } = await twoCars(w);
+  await updateCars(w.db, REPO, [{ id: cars[1]!.id, at: T0, set: { ciReruns: 1, firstFailedAt: T0 } }]);
+  const events: MergeEvent[] = [];
+  const exec: Exec = async (cmd, args, opts) => (args.includes("diff") ? { code: 1, stdout: "", stderr: "", signal: "SIGTERM" } : w.exec(cmd, args, opts));
+  const ctx: PassCtx = { ...await elsewhere(w, cars, waiting, fakeCi().ci, events, exec), marks: { version: null, unreadable: {}, single: {} } };
+  const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "test", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail: "error[E0308]: mismatched types\n --> b.rs:1:1" }] }] });
+  const passAt = async (hours: number) => (await handleFailures({ ...ctx, now: new Date(Date.parse(T0) + hours * 3_600_000) }, await loadTrain(w.db, REPO), new Map([[cars[1]!.id, redReading]]), { culprit: null, readLog, newFailuresOf })).train;
+  for (const hours of [5, 5.1]) assert.deepEqual((await passAt(hours)).cars.map((c) => c.id), cars.map((c) => c.id), "the car waits, however long ago it failed");
+  assert.equal(events.length, 0);
+  const after = await passAt(24);
+  assert.deepEqual(events.flatMap((e) => (e.kind === "ejected" ? [[e.item.number, e.source]] : [])), [[2, "split"]]);
+  assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[1]]);
+  await w.db.close();
+});
+
+test("an ejection from a car whose base is nowhere to be had any more rebuilds the whole stack on the default branch", async () => {
+  const w = await world();
+  const { m0, cars, waiting } = await twoCars(w);
+  await updateCars(w.db, REPO, [{ id: cars[1]!.id, at: T0, set: { ciReruns: 1, firstFailedAt: T0 } }]);
+  const events: MergeEvent[] = [];
+  const ctx = await elsewhere(w, [], waiting, fakeCi().ci, events);
+  const { train: after } = await handleFailures(ctx, await loadTrain(w.db, REPO), new Map([[cars[1]!.id, redReading]]), { culprit: null, readLog: async () => null, newFailuresOf });
+  assert.deepEqual(events.filter((e) => e.kind === "ejected").map((e) => e.item.number), [2]);
+  assert.deepEqual(after.cars.map((c) => ({ base: c.base, members: c.members.map((m) => m.number) })), [{ base: m0, members: [1] }]);
+  assert.ok(!after.cars.some((c) => cars.some((x) => x.id === c.id)), "the car below, whose tip is gone too, is rebuilt");
   await w.db.close();
 });
 

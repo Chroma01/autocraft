@@ -54,7 +54,7 @@ function worldOf(db: Db, queue: Waiting[]): World {
     close: async () => {},
     start: async () => ({ ok: true, pr: { number: 900, url: "https://example.test/pr/900" }, fork: `org/${REPO}`, at: LATER }),
   } as unknown as CarCi;
-  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }), keepCar: async () => {}, missing: async () => [] } as unknown as BatchGit;
+  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }), keepCar: async () => {}, missing: async () => [], must: async () => "" } as unknown as BatchGit;
   const ctx: PassCtx = {
     db, repo: REPO, ci, git, params: PARAMS, queue, now: new Date(LATER), dryRun: false,
     deps: { exec: async () => ({ code: 1, stdout: "", stderr: "" }), querier: {} as PassCtx["deps"]["querier"], now: () => new Date(LATER), root: "", mainHead: async () => null },
@@ -525,6 +525,24 @@ test("a red car with a paused member asks no rerun, which could count as used, u
   }
 });
 
+test("a paused car whose commits cannot be read stays marked as paused, so its CI is started again", async () => {
+  const db = await migrated();
+  try {
+    const [, paused] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open", summary: `${PAUSED_NOTE} (car)` },
+    ], AT, "test");
+    const w = worldOf(db, [waiting(1), waiting(2)]);
+    w.ctx.git = { ...w.ctx.git, missing: async () => { throw new Error("git cat-file failed: killed by SIGTERM"); } } as unknown as BatchGit;
+    const readLog = async () => ({ head: "tipB", checks: [{ name: "ci", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail: "thread 'a' panicked at src/a.rs:3:5:" }] }] });
+    await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[paused!.id, failed()]]), { culprit: null, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async () => [{ id: "test a", check: "ci" }] });
+    assert.ok((await loadCars(db, [paused!.id])).get(paused!.id)!.summary?.startsWith(PAUSED_NOTE));
+    assert.deepEqual(w.events, [], "nothing is judged");
+  } finally {
+    await db.close();
+  }
+});
+
 /** A red car of one (#2) on a car of #1, under a car of #3; the car below has a reading, so the red car's failure is read. */
 async function aloneWorld(db: Db, failing: FailingTest[], log: string | null, rerun: RerunStart = "started") {
   const [below, red, above] = await openBurst(db, [
@@ -538,8 +556,8 @@ async function aloneWorld(db: Db, failing: FailingTest[], log: string | null, re
   // The car above fails the same way, which is nothing new against the car below it.
   w.failing.set("tipB", failing);
   // #2 adds the test file the panic names; blame is not available, so the trace goes by the file only it changed.
-  w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "diff" && args.includes("--name-only") && args.some((a) => a.endsWith("head2"))
-    ? { code: 0, stdout: "crates/paint/src/dissolve_tests.rs\n", stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  w.ctx.git = { ...w.ctx.git, must: async (args: string[]) => (args[0] === "diff" && args.includes("--name-only") && args.some((a) => a.endsWith("head2"))
+    ? "crates/paint/src/dissolve_tests.rs\n" : "") } as unknown as BatchGit;
   const asked: number[] = [];
   const culprit = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
   const readLog = async (_c: PassCtx, c: Car) => (log === null ? null : { head: c.tip, checks: [{ name: "gate / test 4/4", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail: log }] }] });

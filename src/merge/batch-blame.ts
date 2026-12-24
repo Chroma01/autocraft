@@ -6,7 +6,6 @@
 // The log is the PR's own CI output, so it is untrusted: only paths that look like plain repo paths are used
 // (failureLocations in src/core/failure-locations.ts), always after `--`, and nothing of the text goes anywhere but these git calls and a short reason line.
 import type { BatchGit } from "./batch-git.ts";
-import { failReason, GitKilledError } from "../github/git.ts";
 import type { Location } from "../core/failure-locations.ts";
 
 /** Locations read from a failure; more than this many are not followed. */
@@ -17,27 +16,26 @@ export const MAX_SUSPECTS = 3;
 /**
  * The members of the batch the failure points at, each with the reason in one line. A location blamed to a commit
  * of exactly one member counts for it; failing that, a located file changed by exactly one member does. A git
- * error for one location (a file not in the tree, a line past its end) just skips that location; a git command that was killed throws.
+ * error for one location (a file not in the tree, a line past its end) just skips that location; one for a member's commits throws,
+ * since a member read as changing nothing would leave another as the only one that changed a file. `gone`: commits that are nowhere any
+ * more; with a member's changes unknown for that, no file counts for another member.
  */
-export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha: string }, members: readonly { number: number; head_oid: string }[], locations: readonly Location[]): Promise<Map<number, string>> {
+export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha: string }, members: readonly { number: number; head_oid: string }[], locations: readonly Location[], gone: ReadonlySet<string> = new Set()): Promise<Map<number, string>> {
   const out = new Map<number, string>();
   if (!members.length || !locations.length) return out;
-  const read = async (args: string[]) => {
-    const r = await git.git(args);
-    if (r.signal) throw new GitKilledError(`git ${args[0]} failed: ${failReason(r)}`);
-    return r;
-  };
+  const read = async (args: string[]): Promise<Set<string>> => new Set((await git.must(args)).split("\n").map((s) => s.trim()).filter(Boolean));
   const commits = new Map<number, Set<string>>();
   const files = new Map<number, Set<string>>();
+  let unknown = false;
   for (const m of members) {
-    const revs = await read(["rev-list", `${b.base_sha}..${m.head_oid}`]);
-    commits.set(m.number, new Set(revs.code === 0 ? revs.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : []));
-    const diff = await read(["diff", "--name-only", "--no-renames", `${b.base_sha}...${m.head_oid}`]);
-    files.set(m.number, new Set(diff.code === 0 ? diff.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : []));
+    const lost = gone.has(b.base_sha) || gone.has(m.head_oid);
+    if (lost) unknown = true;
+    commits.set(m.number, lost ? new Set() : await read(["rev-list", `${b.base_sha}..${m.head_oid}`]));
+    files.set(m.number, lost ? new Set() : await read(["diff", "--name-only", "--no-renames", `${b.base_sha}...${m.head_oid}`]));
   }
   for (const l of locations) {
     const where = `${l.file}:${l.line}`;
-    const blame = await read(["blame", "--porcelain", "-L", `${l.line},${l.line}`, b.commit_sha, "--", l.file]);
+    const blame = await git.git(["blame", "--porcelain", "-L", `${l.line},${l.line}`, b.commit_sha, "--", l.file]);
     const sha = blame.code === 0 ? /^([0-9a-f]{40})\s/.exec(blame.stdout)?.[1] : undefined;
     const byCommit = sha ? members.filter((m) => commits.get(m.number)!.has(sha)) : [];
     if (byCommit.length === 1) {
@@ -45,6 +43,7 @@ export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha:
       if (!out.has(n)) out.set(n, `the ${l.what} at ${where} is in its commit ${sha!.slice(0, 7)}`);
       continue;
     }
+    if (unknown) continue;
     const byFile = members.filter((m) => files.get(m.number)!.has(l.file));
     if (byFile.length === 1) {
       const n = byFile[0]!.number;

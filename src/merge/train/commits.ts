@@ -1,54 +1,110 @@
 // The commits a pass reads in its clone. Each process may have clones of its own, so the clone may be new, or another process built the
 // car: what is missing is brought in before a car is judged or rebuilt on it. git shows a missing commit only as a command that failed,
 // which a trace would read as a PR that changed nothing.
+//
+// When git, the network or the store of kept commits fails on a car's commits, that says nothing about the car: it waits for the next
+// pass (CarUnreadError), at most redHoldMs from the first such pass (TrainMarks `unread`). After that it is handled without what
+// could not be read.
 import { haveCommit, haveGithubCommit } from "../../build/clone-commit.ts";
+import { loadUnpushedAll } from "../../data/build/index.ts";
+import { saveTrainMarks } from "../../data/merge/train.ts";
 import { JobEndedError } from "../../runner/job-scope.ts";
-import type { Car, PassCtx } from "./types.ts";
+import { redHoldMs } from "./outside.ts";
+import type { Car, PassCtx, Train } from "./types.ts";
 
-/** git, the network or the store of kept commits failed on a red car's commits. That says nothing about the car: it waits for the next pass. */
+/** The commits of car `car` (its id) could not be read or fetched: it waits for the next pass. */
 export class CarUnreadError extends Error {
-  constructor(cause: unknown) {
-    super(String((cause as Error)?.message ?? cause).replace(/\s+/g, " ").slice(0, 200), { cause });
+  readonly car: number;
+  constructor(car: number, cause: unknown) {
+    super(textOf(cause), { cause });
     this.name = "CarUnreadError";
+    this.car = car;
   }
 }
+const textOf = (e: unknown): string => String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 200);
+const short = (sha: string): string => sha.slice(0, 7);
 
-/** `work`, a red car's git reads, its failure thrown as CarUnreadError. */
-export async function readingCar<T>(work: () => Promise<T>): Promise<T> {
+/** `work`, git reads car `car` waits for. A failure throws CarUnreadError while the car may wait, and gives `otherwise` after. */
+export async function readingCar<T>(ctx: PassCtx, car: Car, otherwise: T, work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (e) {
-    if (e instanceof JobEndedError || e instanceof CarUnreadError) throw e;
-    throw new CarUnreadError(e);
+    if (e instanceof JobEndedError) throw e;
+    if (!await waitedLong(ctx, car)) throw new CarUnreadError(car.id, e);
+    ctx.log(`  ${car.branch}: its commits could not be read for too long; it is handled without: ${textOf(e)}`);
+    return otherwise;
   }
+}
+
+/** Notes that car `car` could not be read in this pass: whether it waited as long as it may. */
+async function waitedLong(ctx: PassCtx, car: Car): Promise<boolean> {
+  if (!ctx.marks) return false;
+  const unread = (ctx.marks.unread ??= {}), now = ctx.now.toISOString();
+  const had = unread[car.id];
+  unread[car.id] = { since: had?.since ?? now, at: now };
+  if (had) return ctx.now.getTime() - Date.parse(had.since) >= redHoldMs(ctx.params.ciMs);
+  if (!ctx.dryRun) await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, now);
+  return false;
+}
+
+/** Ends the waits of the cars that left the train, and of `red`, whose turn this pass was, when nothing failed to read for it. */
+export async function forgetUnread(ctx: PassCtx, train: Train, red: Car | undefined): Promise<void> {
+  const unread = ctx.marks?.unread, now = ctx.now.toISOString();
+  if (!unread) return;
+  const over = Object.entries(unread).filter(([id, u]) => (Number(id) === red?.id ? u.at !== now : !train.cars.some((c) => c.id === Number(id))));
+  if (!over.length) return;
+  for (const [id] of over) delete unread[id];
+  if (!ctx.dryRun) await saveTrainMarks(ctx.db, ctx.repo, ctx.marks!, now);
 }
 
 /** The build's `haveBase` (build.ts): a base the clone lacks may be a car's tip that only the database or a branch on GitHub holds. */
 export const baseLookup = (ctx: PassCtx) => (sha: string): Promise<boolean> => haveCommit(ctx.db, ctx.git, ctx.repo, sha);
 
 /**
- * Brings the tip, base and members' heads of each of `cars` into the clone where it lacks them. The tip comes first, from the branch it
- * was pushed to: its history holds the others. A clone that has them all costs one git process, and the database is asked only for a tip
- * or a base GitHub's branch did not bring. A commit that is nowhere any more is logged and left out. Throws CarUnreadError when a
- * commit could not be read or fetched.
+ * Brings the tip, base and members' heads of each of `cars` into the clone where it lacks them, for car `car` (readingCar). The tip
+ * comes first, from the branch it was pushed to: its history holds the others. A clone that has them all costs one git process, and the
+ * database is read, once for all cars, only for tips and bases no branch brought. Returns the commits that are nowhere any more.
  */
-export async function haveCars(ctx: PassCtx, cars: readonly Car[]): Promise<void> {
-  await readingCar(async () => {
-    const lacks = new Set(await ctx.git.missing(cars.flatMap((c) => [c.tip, c.base, ...c.members.map((m) => m.head)])));
-    if (!lacks.size) return;
+export async function haveCars(ctx: PassCtx, car: Car, cars: readonly Car[] = [car]): Promise<ReadonlySet<string>> {
+  return await readingCar(ctx, car, new Set<string>(), async () => {
+    const all = cars.flatMap((c) => [c.tip, c.base, ...c.members.map((m) => m.head)]);
     const gone = new Set<string>();
+    let lacks = new Set(await ctx.git.missing(all));
+    if (!lacks.size) return gone;
+    for (const c of cars) if (lacks.has(c.tip)) await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork });
+    lacks = new Set(await ctx.git.missing(all));
+    if (!lacks.size) return gone;
+    const own = cars.flatMap((c) => [c.tip, c.base]).filter((s) => lacks.has(s));
+    const known = own.length ? await loadUnpushedAll(ctx.db, ctx.repo, own) : new Map<string, null>();
     for (const c of cars) {
-      if (lacks.has(c.tip) && !await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork }) && !await baseLookup(ctx)(c.tip)) gone.add(c.tip);
-      if (lacks.has(c.base) && !await baseLookup(ctx)(c.base)) gone.add(c.base);
+      if (lacks.has(c.tip) && !await haveCommit(ctx.db, ctx.git, ctx.repo, c.tip, known)) {
+        const kept = await ctx.git.keptCommit(c.tip, c.fork ?? undefined, c.branch);
+        if (kept === "unknown") throw new Error(`the tip ${short(c.tip)} of ${c.branch} could not be fetched`);
+        if (kept === "gone") gone.add(c.tip);
+      }
+      if (lacks.has(c.base) && !await haveCommit(ctx.db, ctx.git, ctx.repo, c.base, known)) gone.add(c.base);
       for (const m of c.members) if (lacks.has(m.head) && !await haveGithubCommit(ctx.git, ctx.repo, m.head)) gone.add(m.head);
     }
-    if (gone.size) ctx.log(`merge ${ctx.repo}: ${[...gone].map((s) => s.slice(0, 7)).join(", ")} of ${cars.map((c) => c.branch).join(", ")} can be fetched from nowhere any more; the cars are read without`);
+    if (gone.size) ctx.log(`  ${car.branch}: ${[...gone].map(short).join(", ")} can be fetched from nowhere any more; the cars are read without`);
+    return gone;
   });
 }
 
-/** Brings the commit a red car's rebuild starts from into the clone, before the car's verdict is recorded. Throws CarUnreadError when it cannot. */
-export async function haveRebuildBase(ctx: PassCtx, base: string): Promise<void> {
-  await readingCar(async () => {
-    if ((await ctx.git.missing([base])).length && !await baseLookup(ctx)(base)) throw new Error(`the car base ${base.slice(0, 7)} can be fetched from nowhere any more`);
-  });
+/**
+ * Where a rebuild from car `car` up starts, brought into the clone: `base`, or, when that is gone or could not be fetched for too long,
+ * the default branch's accepted head, on which the whole stack is rebuilt (`whole`). Throws CarUnreadError when neither is to be had.
+ */
+export async function rebuildStart(ctx: PassCtx, train: Train, car: Car, base: string): Promise<{ base: string; whole: boolean }> {
+  const have = async (sha: string): Promise<boolean> => !(await ctx.git.missing([sha])).length || await baseLookup(ctx)(sha);
+  if (await readingCar(ctx, car, false, () => have(base))) return { base, whole: false };
+  const head = train.main?.sha;
+  if (!head || head === base) throw new CarUnreadError(car.id, `the base ${short(base)} could not be fetched`);
+  try {
+    if (!await have(head)) throw new Error(`the default branch's head ${short(head)} could not be fetched`);
+  } catch (e) {
+    if (e instanceof JobEndedError) throw e;
+    throw new CarUnreadError(car.id, e);
+  }
+  ctx.log(`  ${car.branch}: its base ${short(base)} can not be had any more; the cars are rebuilt on the default branch at ${short(head)}`);
+  return { base: head, whole: true };
 }
