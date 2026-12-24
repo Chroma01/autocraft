@@ -1,5 +1,6 @@
 // What the merge train knows from its rows, read in one wave (src/train/io.ts Rows), and the approvals that wait to become entries.
 import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { AUTO_RULE, type ItemRow } from "../../item/contract.ts";
 import type { Rows } from "../../train/io.ts";
@@ -45,18 +46,22 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const since = (eb: any) => eb.selectFrom(k.selectFrom("train_entries").select("admitted_at as at").where("repo", "=", repo).where("state", "in", LIVE_ENTRY)
     .unionAll(liveCars().select("created_at as at")).as("o")).select((e: any) => e.fn.coalesce(e.fn.min("o.at"), e.val(now)).as("at"));
   const verdictsOf = () => k.selectFrom("train_verdicts").where("train_verdicts.repo", "=", repo).where("train_verdicts.at", ">=", since);
+  // Those thrown out as culprits whose PR has no later entry.
+  const isCulprit = (eb: any) => eb.and([eb("e.out_reason", "=", "culprit"), eb.not(eb.exists(eb.selectFrom("train_entries as n").select("n.id").whereRef("n.repo", "=", "e.repo").whereRef("n.pr", "=", "e.pr").whereRef("n.id", ">", "e.id")))]);
   const answered = (eb: any) => eb.or([
     eb("t.branch", "=", 1),
     eb("t.sha", "in", liveCars().select("tip_sha")),
     eb("t.tree", "in", liveCars().select("base_tree")), eb("t.tree", "in", liveCars().select("sync_tree").where("sync_tree", "is not", null)),
     eb("t.sha", "in", verdictsOf().select("train_verdicts.sha")),
+    // The commit a culprit went out for: its rerun may still pass.
+    eb("t.sha", "in", k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit)),
   ]);
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
   const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, learned, repos] = await db.together(() => Promise.all([
     all(k.selectFrom("train_state").selectAll().where("repo", "=", repo), "state"),
     all(k.selectFrom("train_entries as e").selectAll().where("e.repo", "=", repo).where((eb: any) => eb.or([
       eb("e.state", "in", LIVE_ENTRY), eb("e.last_car", "in", liveCars().select("train_cars.id")),
-      eb.and([eb("e.out_reason", "=", "culprit"), eb.not(eb.exists(eb.selectFrom("train_entries as n").select("n.id").whereRef("n.repo", "=", "e.repo").whereRef("n.pr", "=", "e.pr").whereRef("n.id", ">", "e.id")))]),
+      isCulprit(eb),
     ])).orderBy("e.id"), "entries"),
     all(liveCars().selectAll().orderBy("created_at").orderBy("id"), "cars"),
     all(k.selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where("state", "in", ["checking", "open"]), "numbers"),

@@ -81,8 +81,8 @@ async function setup(numbers: number[], engine: "old" | "shadow" | "new") {
   const w = (current = await (await world()).repo());
   for (const n of numbers) {
     await w.pr(n);
-    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
-      VALUES ('app', ?, 'pr', 'waiting', 'merge', 'mira', ?, ?, 'ci', 'queue:app', ?, ?, 'batch', ?, ?)`).run(n, T0, `sha${n}`, T0, `sha${n}`, T0, T0);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, wait_detail, merge_head, merge_mode, merge_queued_at, updated_at)
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', 'mira', ?, ?, 'ci', 'queue:app', ?, ?, ?, 'batch', ?, ?)`).run(n, T0, `sha${n}`, T0, JSON.stringify({ head: `sha${n}`, running: [], failed: [] }), `sha${n}`, T0, T0);
   }
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   await use(w, engine);
@@ -154,7 +154,7 @@ test("a hold takes the PR out with a reason and rebuilds its car without it; rel
   const { gh, parts } = outside({ red: () => false });
   parts.world = { read: ((read) => async (rows, now) => { const r = await read(rows, now); return { ...r, tips: r.tips.map((t) => ({ ...t, checks: known([]) })) }; })(parts.world.read) };
   await passes(w, parts, gh, 5);
-  await w.db.prepare("UPDATE item_state SET state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, parked_kind = 'hold', parked_by = 'ola', parked_at = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE number = 1").run(new Date(gh.now).toISOString());
+  await w.db.prepare("UPDATE item_state SET state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, parked_kind = 'hold', parked_by = 'ola', parked_at = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE number = 1").run(new Date(gh.now).toISOString());
   const told = await passes(w, parts, gh, 5);
   assert.ok(told.some((e) => e.kind === "left-car" && e.item.number === 1 && e.reason.includes("ola")));
   const rows = (await load(w.db, "app", gh.now))!;
@@ -171,8 +171,10 @@ test("a culprit goes out with an ejection the item core reads, and does not come
   const rows = (await load(w.db, "app", gh.now))!;
   const entry = rows.entries[0]!;
   assert.equal(entry.state, "riding");
-  assert.equal(await store.intents(w.db, rows, [{ do: "out", why: "", entry: entry.id, exit: { reason: "culprit", evidence: "test\nt1\nit broke it", failure: { signature: "test\nt1", source: "model" } } }], gh.now), true);
+  assert.equal(await store.intents(w.db, rows, [{ do: "out", why: "", entry: entry.id, exit: { reason: "culprit", evidence: "test\nt1\nit broke it", failure: { sha: rows.cars[0]!.tip.sha, signature: "test\nt1", source: "model" } } }], gh.now), true);
   await passes(w, parts, gh, 3);
+  const later = (await load(w.db, "app", gh.now))!;
+  assert.deepEqual([later.cars.length, later.culprits.length, later.tips.some((t) => t.sha === rows.cars[0]!.tip.sha)], [0, 1, true], "the commit it went out for is still read");
   assert.equal(await count(w, `SELECT COUNT(*) AS n FROM train_entries WHERE state ${ENTRY}`), 0);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_ejections e JOIN merge_batches b ON b.id = e.batch_id WHERE e.number = 1 AND e.head = 'sha1' AND b.train_car IS NOT NULL"), 1);
 });
