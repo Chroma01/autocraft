@@ -18,6 +18,7 @@ import { planLabels } from "../src/labels/plan.ts";
 import { build, type BuildHelp } from "../src/train/build.ts";
 import { known, TrainGit, unknown } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
+import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll } from "../src/train/logs.ts";
 import { verdictOf, type Done } from "../src/train/judge.ts";
@@ -51,7 +52,7 @@ async function setup() {
     at(["fast-import", "--quiet", "--force"], `commit ${ref}\ncommitter A <a@example.com> ${1_700_000_000 + ++mark} +0000\n${data(`c${mark}`)}${parent ? `from ${parent}\n` : ""}${Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("")}\n`);
     return at(["rev-parse", ref]);
   };
-  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, break: (_what: string): ExecResult | "lost" | null => null };
+  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
   const main = () => at(["rev-parse", "refs/heads/main"]);
   const answer = (args: string[]): ExecResult => {
     const what = args.join(" ");
@@ -60,6 +61,8 @@ async function setup() {
     if (/\/logs --allow-escape-sequences$/.test(what)) return ok(github.log);
     if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
     if (/^run rerun/.test(what)) return ok("");
+    if (/actions\/runs\?head_sha/.test(what)) return ok({ total_count: github.workflows.length, workflow_runs: github.workflows });
+    if (/PATCH .*pulls\/\d+ -f state=/.test(what)) return ok({});
     if (/actions\/runs\/\d+( |$)/.test(what)) return ok({ head_sha: github.pulls[0]!.head, status: "completed", conclusion: "failure", run_attempt: 1 });
     if (/^pr create/.test(what)) {
       const ref = args[args.indexOf("--head") + 1]!;
@@ -94,7 +97,8 @@ async function setup() {
       if (broken) throw new Error("502");
       const parts: Record<string, unknown> = {};
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
-        if (kind === "object") parts[alias!] = { status: null };
+        if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { totalCount: github.reopened } };
+        else if (kind === "object") parts[alias!] = { status: null };
         else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE" })) };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
       }
@@ -139,6 +143,9 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   const [check] = value(tip!.checks);
   assert.deepEqual(check!.attempts.map((one) => [one.n, one.state]), [[1, "failed"], [2, "running"]], "the copy that a rerun of other jobs makes is no attempt");
   assert.deepEqual(value(check!.attempts[0]!.failure!), { stage: "tests", tests: ["parse::empty"], complete: false });
+  // The run for the push and the one for the pull request are both needed; one that is started again replaces the one before it.
+  const state = (...given: [suite: number, conclusion: string][]) => attemptsOf(given.map(([suite, conclusion], id) => ({ id, name: "test", status: "completed", conclusion, started_at: iso(id), completed_at: iso(id + 1), app: { slug: "github-actions" }, check_suite: { id: suite } })), (suite) => (suite === 3 ? "2" : `${suite}`))[0]!.attempts.at(-1)!.attempt.state;
+  assert.deepEqual([state([1, "failure"], [2, "success"]), state([2, "success"], [1, "failure"]), state([1, "success"], [2, "failure"], [3, "success"])], ["failed", "failed", "success"]);
   const nextest = (summary: string) => `     Starting 5502 tests across 52 binaries (27721 tests skipped)\n        FAIL [   0.246s] ( 731/5502) app a::b\n     Summary [ 803.081s] ${summary}\nerror: test run failed`;
   const whole = (tail: string) => failureOf("test", { steps: [{ job: "test", step: "Run tests", tail }] });
   assert.deepEqual(whole(nextest("5502 tests run: 5501 passed, 1 failed, 27721 skipped")), { stage: "tests", tests: ["a::b"], complete: true });
@@ -201,6 +208,18 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal((await new TrainWrites(s.reach, { ...rows, cars: [] }).rerun(rerun)).is, "known", "a commit whose car is retired runs again");
   assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha, "its branch is pushed again first");
   assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --failed/.test(what)).length, 1);
+  // A check that never appears: all workflows run again once, and then nothing helps.
+  const start = { ...rerun, checks: [{ name: "lint", attempt: 0 }] };
+  s.github.workflows = [{ id: 5, status: "completed", head_sha: sha, run_attempt: 1 }];
+  assert.equal((await writes.rerun(start)).is, "known");
+  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 1);
+  s.github.workflows[0]!.run_attempt = 2;
+  assert.match(JSON.stringify(await writes.rerun(start)), /"refused","reason":"for good: /);
+  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 1);
+  s.github.workflows = [];
+  assert.equal((await writes.rerun(start)).is, "known", "GitHub started no workflow, so the PR is opened again");
+  s.github.reopened = 1;
+  assert.equal((await writes.rerun(start)).is, "refused");
   s.at(["update-ref", `refs/heads/${carBranch(sha)}`, s.base]);
   assert.equal((await writes.push(sha)).is, "refused", "the branch is at another commit");
 
@@ -215,6 +234,10 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   two.github.break = () => null;
   assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
   assert.equal(two.at(["log", "-1", "--format=%P", "refs/heads/main"]), `${moved} ${over.sha}`);
+  const landedOnce = two.main();
+  assert.equal(two.github.pulls[0]!.state, "OPEN", "GitHub has not noticed the merge yet");
+  assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
+  assert.equal(two.main(), landedOnce, "what the default branch has is not merged again");
 });
 
 test("the lockfile is made again when a manifest changed, and the entry whose manifests allow none is named", async () => {

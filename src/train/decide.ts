@@ -456,8 +456,9 @@ function formCar(v: View): boolean {
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
     if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null) continue;
-    if (job.input.entries.some((id) => entryOf(v, id)?.state === "riding")) continue;
     const built = job.result;
+    // A build of an entry that rides or went out meanwhile is of no use, and may never end.
+    if (job.input.entries.some((id) => entryOf(v, id)?.state === "riding") || (!built && !stillWait(v, job.input.entries))) continue;
     if (!built) return false;
     if (!built.placed.every((id) => ready.some((entry) => entry.id === id)) || !(built.placed.length || (built.sync && syncAlone))) continue;
     const why = `${built.placed.length} entries could be placed`;
@@ -474,6 +475,8 @@ function unexplained(v: View, at: number): boolean {
   const reading = v.line[at]?.reading;
   return !reading || reading.unread.length > 0 || causes(v, at).some(({ cause }) => cause !== "outside" && cause !== "not reached");
 }
+
+const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));
 
 function mayRide(v: View, entry: Entry, on: string): boolean {
   if (entry.state !== "waiting" || v.leaving.has(entry.id) || !readOf(v, entry.id)) return false;
