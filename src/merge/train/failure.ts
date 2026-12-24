@@ -57,7 +57,7 @@ import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot, targetsOf } from "./redmain.ts";
-import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, madeWithOthers, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, FirstFailure, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
 
@@ -824,8 +824,9 @@ async function moveRed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions):
 /**
  * Before moved car `car` is rebuilt with the fix of its triage `task`: the fix is recorded again onto the commit before its last PR's
  * merge in this car. The triage made it on the tip of the red car the car moved from, whose commit before that merge the rebuild on
- * this car's base does not have, so the car builder would not find it (resolve.ts carFixLookup). Null when it is recorded there; else
- * why it could not be, and the rebuild would not find the fix.
+ * this car's base does not have, so the car builder would not find it (resolve.ts carFixLookup). A fix that does not apply to
+ * this car (resolve.ts madeWithOthers) is not recorded. Null when it is recorded there; else why it could not be, and the rebuild
+ * would not find the fix.
  */
 async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string | null> {
   const last = car.members[car.members.length - 1];
@@ -836,6 +837,8 @@ async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string 
   const parent = await ctx.git.git(["rev-parse", "--verify", "--quiet", `${car.tip}^1`]);
   const base = parent.code === 0 ? parent.stdout.trim() : "";
   if (!base) return `the car's tip ${car.tip.slice(0, 7)} is not in the cache`;
+  const others = await madeWithOthers(ctx.git, fix, base);
+  if (others) return others;
   if (fix.base === base) return null;
   await addCarFix(ctx.db, ctx.repo, { number: fix.number, head: fix.head, base, tip: car.tip, commit: fix.commit, jobs: fix.jobs, remote: fix.remote, branch: fix.branch, car: car.id, at: ctx.now.toISOString(), taskId: null });
   delete ctx.reads?.fixes;
