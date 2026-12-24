@@ -34,8 +34,9 @@ export type Car = {
 /**
  * `stage` is how far the job came: a setup failure proves nothing, and only "tests" (it ran its tests) can be in a baseline. For a
  * failed build, `tests` holds the errors it names, worded so that the same error reads the same in every run; empty if unknown.
+ * `complete`: the log proves that every test ran. Without it more may be broken than is named, so no baseline covers it.
  */
-export type Failure = { stage: "setup" | "build" | "tests"; tests: string[] };
+export type Failure = { stage: "setup" | "build" | "tests"; tests: string[]; complete: boolean };
 export type Attempt = {
   n: number; state: "queued" | "running" | "success" | "failed" | "cancelled" | "timed out" | "skipped";
   startedAt: number | null; endedAt: number | null;
