@@ -103,7 +103,7 @@ async function setup() {
   const rowsOf = (entries: Entry[], tips: Tip[] = [], cars: Car[] = []): Rows => ({
     repo: "app", train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: [{ name: "test", app: "github-actions", usualMs: 60_000 }], strict: false, dailyLimit: null },
     entries, culprits: [], cars, tips, verdicts: [], jobs: [], waits: [], told: [], landedToday: 0, leftovers: [], reads: {}, changed: {},
-    standing: Object.fromEntries(entries.map((one) => [one.id, { hold: null, approval: "stands", newer: null }])), numbers: {}, violation: null, seenHead: base, unsent: [],
+    standing: Object.fromEntries(entries.map((one) => [one.id, { hold: null, approval: "stands", newer: null }])), numbers: {}, violation: null, expected: { checks: [], required: null } as unknown as Rows["expected"], seenHead: base, unsent: [],
   });
   /** A car of these entries, built and with its rows. */
   const ride = async (entries: Entry[]) => {
