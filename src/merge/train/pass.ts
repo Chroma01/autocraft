@@ -726,7 +726,7 @@ async function buildAgain(ctx: PassCtx, car: Car, rebuild: RebuildOptions, repin
     const resolution = resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions);
     const fix = carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes);
     const authors = await queueAuthors(ctx.db, ctx.queue, ctx.reads?.access);
-    const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
+    const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
     return built.tip === car.tip && !built.later.length && !built.unresolved.length && !built.held && built.merged.length === car.members.length;
   } catch (e) {
     ctx.log(`  ${car.branch}: could not be built again on ${short(car.base)}: ${errorOf(e)}`);
@@ -1041,7 +1041,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     let cur = base;
     for (const g of groups) {
       if (!g.length) continue;
-      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution, fix, repin });
+      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution, fix, repin, log: ctx.log });
       const { asks: ask, waits } = await asks.of({ merged: b.cars.flatMap((c) => c.merged), unresolved: b.unresolved });
       for (const e of ask) await ctx.emit(e);
       for (const l of [...b.later, ...waits]) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);

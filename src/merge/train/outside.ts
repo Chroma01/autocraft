@@ -611,7 +611,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const heldTips = new Set<string>();
     let tip = base;
     for (const [i, l] of layers.entries()) {
-      const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, ...(repin ? { repin } : {}) });
+      const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, log: ctx.log, ...(repin ? { repin } : {}) });
       const { asks: ask, waits } = await asks.of(built);
       for (const e of ask) await ctx.emit(e);
       // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache), or one whose

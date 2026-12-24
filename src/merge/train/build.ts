@@ -42,6 +42,8 @@ export type BuildInput = {
   fix?: CarFixLookup;
   /** How a repair of the clone fetches a PR head it cannot read (src/build/clone-repair.ts); absent: from GitHub. */
   repairFetch?: RepairFetch;
+  /** Gets one line per build: how long it took, where the time went and how many git processes it ran. */
+  log?: (line: string) => void;
 };
 
 /**
@@ -99,15 +101,43 @@ export async function buildCar(git: BatchGit, input: BuildInput): Promise<BuiltC
 /** Why a PR waits when the car below it waits for its repin. */
 export const REPIN_BELOW = "waits for the repin of the car below it";
 
+/** The parts of a build's time measured on their own, in ms: the repin hook, and finding (or repairing) the PR heads. The rest is the merges. */
+type Spent = { repin: number; heads: number };
+
+async function timed<T>(spent: Spent, part: keyof Spent, work: () => Promise<T>): Promise<T> {
+  const from = performance.now();
+  try {
+    return await work();
+  } finally {
+    spent[part] += performance.now() - from;
+  }
+}
+
 /** Builds the cars of a layered batch on `input.base`. Writes nothing but the cache. */
 export async function buildBurst(git: BatchGit, input: BurstInput): Promise<BuiltBurst> {
+  const spent: Spent = { repin: 0, heads: 0 };
+  const from = performance.now(), processes = git.processes;
+  try {
+    return await buildLayers(git, input, spent);
+  } finally {
+    const all = performance.now() - from;
+    const s = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;
+    input.log?.(`  car build of ${input.layers.flat().length} PRs on ${short(input.base)}: ${s(all)} (repin ${s(spent.repin)}, head checks ${s(spent.heads)}, merges ${s(all - spent.repin - spent.heads)}), ${git.processes - processes} git processes in the clone`);
+  }
+}
+
+async function buildLayers(git: BatchGit, input: BurstInput, spent: Spent): Promise<BuiltBurst> {
   if (!await git.hasCommit(input.base)) throw new Error(`the car base ${short(input.base)} is not in the cache`);
   const cars: BurstCar[] = [];
   const later: LaterPr[] = [];
   const unresolved: BuiltCar["unresolved"] = [];
   /** PRs that did not merge cleanly where their layer put them. */
   const deferred: BuildPr[] = [];
-  const repin = input.repin;
+  const hook = input.repin;
+  const repin: CarRepinHook | undefined = hook && {
+    pinOnly: (onto, head) => timed(spent, "repin", () => hook.pinOnly(onto, head)),
+    after: (car) => timed(spent, "repin", () => hook.after(car)),
+  };
   let cur = input.base;
 
   const take = async (into: BurstCar["merged"], pr: BuildPr, merged: string, via: string | null, carSide = false): Promise<void> => {
@@ -132,14 +162,14 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
    */
   const readable = async (pr: BuildPr, step: () => Promise<void>): Promise<LaterPr | null> => {
     const aside = (why: string, unreadable: boolean): LaterPr => ({ number: pr.number, head: pr.head, why, ...(unreadable ? { unreadable: true as const } : {}) });
-    const missing = await headMissing(git, input.repo, pr.head, input.repairFetch);
+    const missing = await timed(spent, "heads", () => headMissing(git, input.repo, pr.head, input.repairFetch));
     if (missing) return aside(missing.why, missing.unreadable);
     try {
       await step();
       return null;
     } catch (e) {
       if (!readError(errorText(e))) throw e;
-      const r = await repairHead(git, input.repo, pr.head, input.repairFetch);
+      const r = await timed(spent, "heads", () => repairHead(git, input.repo, pr.head, input.repairFetch));
       if (r === "whole") throw e;
       if (r !== "restored") return aside(r.why, true);
     }
