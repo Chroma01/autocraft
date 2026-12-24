@@ -543,6 +543,52 @@ test("a paused car whose commits cannot be read stays marked as paused, so its C
   }
 });
 
+/** A red car of `members` whose log names no place, judged `hours` after LATER by a pass whose git `git` stands in for. */
+async function unreadWorld(db: Db, members: CarMember[], git: object, tail = "docs are stale") {
+  const [red] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members, state: "open" }], AT, "test");
+  await updateCars(db, REPO, [{ id: red!.id, at: AT, set: { fixAt: AT, firstFailedAt: AT } }]);
+  loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+  const w = worldOf(db, members.map((m) => waiting(m.number)));
+  const asked: number[] = [];
+  const culprit: CulpritCalls = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
+  const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "ci", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail }] }] });
+  const marks = { version: null, unreadable: {}, single: {} };
+  const pass = async (hours: number, reading: CarCiReading = failed()) => (await handleFailures(
+    { ...w.ctx, git: { ...w.ctx.git, ...git } as unknown as BatchGit, marks, now: new Date(Date.parse(LATER) + hours * 3_600_000) }, await loadTrain(db, REPO), new Map([[red!.id, reading]]),
+    { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async () => [{ id: "test a", check: "ci" }] })).train.cars.map((c) => c.id);
+  return { red: red!, w, asked, pass };
+}
+
+test("a car whose commits could not be read, whose CI then went on, waits again when it fails later", async () => {
+  const db = await migrated();
+  try {
+    const t = await unreadWorld(db, [member(1), member(2)], { missing: async (shas: string[]) => { if (shas.includes("head2")) throw new Error("git cat-file failed"); return []; } });
+    assert.deepEqual(await t.pass(0), [t.red.id]);
+    await t.pass(1, { state: "pending", runs: [], first: null, at: LATER, ended: false });
+    assert.deepEqual(await t.pass(20), [t.red.id], "the earlier wait does not count");
+  } finally {
+    await db.close();
+  }
+});
+
+test("no model is asked who broke a car while a PR's changes cannot be read: the car is split", async () => {
+  for (const git of [
+    { missing: async (shas: string[]) => { if (shas.includes("head2")) throw new Error("git cat-file failed"); return []; } },
+    { missing: async (shas: string[]) => shas.filter((s) => s === "head2"), fetchCommitChecked: async () => ({ have: false, failed: null }) },
+  ]) {
+    const db = await migrated();
+    try {
+      const t = await unreadWorld(db, [member(1), member(2)], git);
+      await t.pass(0);
+      await t.pass(20);
+      assert.equal(t.asked.length, 0);
+      assert.deepEqual(t.w.started.map((s) => s.layers.map((l) => l.map((p) => p.number))), [[[1], [2]]]);
+    } finally {
+      await db.close();
+    }
+  }
+});
+
 /** A red car of one (#2) on a car of #1, under a car of #3; the car below has a reading, so the red car's failure is read. */
 async function aloneWorld(db: Db, failing: FailingTest[], log: string | null, rerun: RerunStart = "started") {
   const [below, red, above] = await openBurst(db, [

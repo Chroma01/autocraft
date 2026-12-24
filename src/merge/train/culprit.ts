@@ -96,8 +96,8 @@ const filesOf = (diff: string): string[] => [...new Set([...diff.matchAll(/^diff
 /**
  * The read's input for red car `car` and the cars stacked above it that failed too (`above`, bottom first), or null when the red car's
  * failure has no log to read (only check names): the read would have nothing to compare. `failures` holds each car's failure by id; a
- * car above with none adds its PRs and no checks. Each PR's diff is its change against its own car's base (`base...head`); one git
- * cannot give is sent empty.
+ * car above with none adds its PRs and no checks. Each PR's diff is its change against its own car's base (`base...head`); throws
+ * when git cannot give one, since a PR sent with no changes would leave another to be named.
  */
 export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonly Car[], failures: ReadonlyMap<number, CiFailure>): Promise<CulpritAsk | null> {
   const cars = [car, ...above];
@@ -110,8 +110,7 @@ export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonl
   const prs: CulpritPr[] = [];
   for (const [i, c] of cars.entries()) {
     for (const m of c.members) {
-      const r = await git.git(["diff", "--no-renames", `${c.base}...${m.head}`]);
-      const diff = r.code === 0 ? r.stdout : "";
+      const diff = await git.must(["diff", "--no-renames", `${c.base}...${m.head}`]);
       prs.push({ number: m.number, car: i + 1, title: items.get(refKey(c.repo, m.number))?.title ?? "", files: filesOf(diff), diff });
     }
   }

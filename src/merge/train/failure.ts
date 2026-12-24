@@ -513,6 +513,7 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
     const f = await logOf(c);
     if (!f || !traceable(f)) return [];
     const gone = await haveCars(ctx, car, [c]);
+    if (!gone) return [];
     return await readingCar(ctx, car, [], () => traceCulprits(ctx.git, c, f, gone));
   };
   const alone = car.members.length === 1;
@@ -550,8 +551,13 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   if (!calls || belowRunning || ctx.dryRun) return facts;
   for (const c of aboveCars) await logOf(c);
   await logOf(car);
-  if (logs.has(car.id)) await haveCars(ctx, car, cars);
-  const ask = await culpritAsk(ctx.db, ctx.git, car, aboveCars, logs);
+  if (!logs.has(car.id)) return facts;
+  const gone = await haveCars(ctx, car, cars);
+  if (!gone || gone.size) {
+    ctx.log(`  ${car.branch}: no model read of the failure: not every PR's changes can be read, and it could name another PR for them`);
+    return facts;
+  }
+  const ask = await readingCar(ctx, car, null, () => culpritAsk(ctx.db, ctx.git, car, aboveCars, logs));
   if (!ask) return facts;
   const id = await calls.ask(ctx.db, ask);
   await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { culpritCall: id, summary: "its CI failed and the log traces to no PR; a model read of the failure is asked" }, onlyIf: ACTIVE_BATCH }]);
@@ -1107,6 +1113,7 @@ async function outsideOf(ctx: PassCtx, car: Car, facts: RedFacts): Promise<Faili
   if (facts.failing === "unread" || car.summary?.startsWith(OUTSIDE_NOTE)) return [];
   const cars = [{ car, failing: facts.failing }, ...facts.above.filter((a) => a.failing.length)];
   const gone = await haveCars(ctx, car, cars.map((c) => c.car));
+  if (!gone) return [];
   return await readingCar(ctx, car, [], async () => {
     const rows = [];
     for (const c of cars) {
@@ -1154,10 +1161,11 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
   const isRed = (c: Car): boolean => c.burstId !== null && readings.get(c.id)?.state === "failed";
   try {
     const out = await handleRed(ctx, train, readings, o);
-    await forgetUnread(ctx, out.train, train.cars.find(isRed));
+    await forgetUnread(ctx, out.train, readings, train.cars.find(isRed));
     return out;
   } catch (e) {
     if (!(e instanceof CarUnreadError)) throw e;
+    await forgetUnread(ctx, train, readings, undefined);
     const car = train.cars.find((c) => c.id === e.car);
     ctx.log(`  ${car?.branch ?? `merge ${ctx.repo}`}: ${UNREAD_NOTE}: ${e.message}`);
     if (ctx.dryRun) return { train, red: null };

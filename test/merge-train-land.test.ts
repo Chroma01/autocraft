@@ -286,6 +286,24 @@ test("an ejection from a car whose base is nowhere to be had any more rebuilds t
   assert.deepEqual(events.filter((e) => e.kind === "ejected").map((e) => e.item.number), [2]);
   assert.deepEqual(after.cars.map((c) => ({ base: c.base, members: c.members.map((m) => m.number) })), [{ base: m0, members: [1] }]);
   assert.ok(!after.cars.some((c) => cars.some((x) => x.id === c.id)), "the car below, whose tip is gone too, is rebuilt");
+  assert.equal((await loadCars(w.db, after.cars.map((c) => c.id))).get(after.cars[0]!.id)!.parentId, cars[1]!.id, "it is traced back to the ejection by the car the PR was in");
+  await w.db.close();
+});
+
+test("a base that only the fork branch of the car below holds is fetched from there, and that car keeps its CI", async () => {
+  const w = await world();
+  const { c1, cars, waiting } = await twoCars(w);
+  await updateCars(w.db, REPO, [{ id: cars[0]!.id, at: T0, set: { fork: "fork-org/app" } }, { id: cars[1]!.id, at: T0, set: { ciReruns: 1, firstFailedAt: T0 } }]);
+  const [home, fork, dir] = ["https://github.com/home-org/app.git", "https://github.com/fork-org/app.git", join(dirname(w.dbPath), "fork.git")];
+  assert.equal((await realExec("git", ["init", "--bare", "--quiet", dir])).code, 0);
+  const toFork = remoteExec(dir);
+  const exec: Exec = (cmd, args, opts) => (args.includes(fork) ? toFork(cmd, args.map((a) => (a === fork ? home : a)), opts) : w.exec(cmd, args, opts));
+  await new BatchGit(exec, dirname(w.git.dir), REPO).must(["push", "--quiet", fork, `${c1}:refs/heads/${cars[0]!.branch}`]);
+  const events: MergeEvent[] = [];
+  const ctx = await elsewhere(w, [], waiting, fakeCi().ci, events, exec);
+  const { train: after } = await handleFailures(ctx, await loadTrain(w.db, REPO), new Map([[cars[1]!.id, redReading]]), { culprit: null, readLog: async () => null, newFailuresOf });
+  assert.deepEqual(events.filter((e) => e.kind === "ejected").map((e) => e.item.number), [2]);
+  assert.deepEqual(after.cars.map((c) => c.id), [cars[0]!.id]);
   await w.db.close();
 });
 

@@ -381,6 +381,8 @@ export type RebuildOptions = {
    * parent, so the ejections made from it are settled by the rebuilt cars.
    */
   pack?: boolean;
+  /** With `pack`: the old car (its id) the packed cars name as their parent instead of the first. */
+  packParent?: number;
   /**
    * With `pack`: only the old cars' PRs are packed; the queued PRs in no car stay waiting, for the pass's close rule. A rebuild above
    * a red car that keeps new cars off it (failure.ts holdsNewCarsOff) stacks no waiting PR on it.
@@ -520,7 +522,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   if (conflict && !kept.length && why.cause !== "outside" && !o.keepBase) base = await acceptedBase(ctx, train, base);
   if (!o.build) {
     const start = await rebuildStart(ctx, train, old[0]!, base);
-    if (start.whole) return await rebuildFrom(ctx, train, 0, start.base, why, { ...o, keepBase: true, ...(o.onTop ? { onTop: { ...o.onTop, source: o.onTop.source ?? from } } : {}) });
+    if (start.whole) return await rebuildFrom(ctx, train, 0, start.base, why, { ...o, keepBase: true, packParent: old[0]!.id, ...(o.onTop ? { onTop: { ...o.onTop, source: o.onTop.source ?? from } } : {}) });
   }
   const keepWaiting = o.keepWaiting || (conflict && kept.length > 0);
   const repo = ctx.repo;
@@ -613,7 +615,8 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
         for (const m of l.members) if (!inPack.has(m.number)) await leave(m, l.parent, carried.has(m.number) ? whyLeft(carried, m.number, "the rebuilt cars had no room for it") : "the rebuild's cars had no room for it; it waits for the next car");
       }
       layers.length = 0;
-      for (const l of packed) layers.push({ parent: old[0]!, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
+      const parent = old.find((c) => c.id === o.packParent) ?? old[0]!;
+      for (const l of packed) layers.push({ parent, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
     }
     if (top && o.pack) layers.push(top);
     if (!layers.length) {
