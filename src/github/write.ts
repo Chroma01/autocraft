@@ -1432,6 +1432,9 @@ export async function ghCloseCarried(w: Writer, g: GuardedRepo, exec: Exec, live
 
 /** The merge train's integration branches (src/data/merge/train.ts openBurst): `integration-<repo>-<yyyymmdd>-<n>`. */
 const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
+/** A car's branch, named after its commit (src/train/io.ts carBranch). */
+const TRAIN_BRANCH = /^autocraft-train\/[0-9a-f]{40,64}$/;
+const isCarBranch = (branch: string): boolean => INTEGRATION_BRANCH.test(branch) || TRAIN_BRANCH.test(branch);
 
 /**
  * Deletes one of the pipeline's own branches (`autocraft/…`, or a merge train car's integration branch) of `remote`: the base
@@ -1439,8 +1442,8 @@ const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
  */
 export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}, action = "branch-delete"): Promise<ExecResult> {
   // An ended car's branch is cleanup of AutoCraft's own, as closing the car's PR is: a close-own grant covers it.
-  covers(g, o.repo, undefined, INTEGRATION_BRANCH.test(o.branch) ? { closeOwn: true } : {});
-  if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || INTEGRATION_BRANCH.test(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
+  covers(g, o.repo, undefined, isCarBranch(o.branch) ? { closeOwn: true } : {});
+  if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || isCarBranch(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote)) throw new Error("the branch's repository is not owner/name");
   exec = await laneExec(w, g, exec);
   const gone: ExecResult = { code: 0, stdout: "gone", stderr: "" };
@@ -2047,6 +2050,33 @@ export async function ghMergeLanding(w: Writer, g: GuardedLand, git: Pick<Git, "
   if (parents.length !== 2 || parents[0] !== o.expected || parents[1] !== o.tip) return refused(`${o.merge.slice(0, 8)} is not a merge of ${o.expected.slice(0, 8)} and ${o.tip.slice(0, 8)}`);
   const p = landPush(g, o, details);
   return pushed(w, g, git, p.action, p.target, p.to, p.lease, p.details, { repo: o.repo, number: null });
+}
+
+/** Pushes a car's commit to the branch named after it. GitHub refuses the push when the branch exists at another commit; at this one it changes nothing. */
+export function pushTrainBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">, o: { repo: string; branch: string; sha: string }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!TRAIN_BRANCH.test(o.branch) || !o.branch.endsWith(`/${o.sha}`)) throw new Error("not the branch of this car");
+  return pushed(w, g, git, "train-push", `${o.repo}:${o.branch}`, { ...o, remote: slugOf(o.repo) }, `--force-with-lease=refs/heads/${o.branch}:`, details, { repo: o.repo, number: null });
+}
+
+/**
+ * Merges a car's PR with a merge commit through GitHub, which refuses when the PR is not at `sha` or its own rules are not met. Only a
+ * land grant makes it, and the audit row names the PRs it lands.
+ */
+export async function ghMergeTrain(w: Writer, g: GuardedLand, exec: Exec, o: { repo: string; number: number; sha: string }, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo);
+  if (!("land" in g) || g.need !== "merge") throw new Error("a merge onto the default branch needs a land grant");
+  if (!SHA_TEXT.test(o.sha)) throw new Error("not a commit id");
+  exec = await laneExec(w, g, exec);
+  return viaGh(w, idOf(w, g), exec, "train-merge", refOf(o.repo, o.number), { ...details, head: o.sha, prs: g.land.map((m) => m.number) },
+    ["api", "-X", "PUT", `repos/${slugOf(o.repo)}/pulls/${o.number}/merge`, "-f", "merge_method=merge", "-f", `sha=${o.sha}`]);
+}
+
+/** Opens or closes a car's own PR: closing and opening it again starts the workflows that never started. */
+export async function ghTrainPrState(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; number: number; state: "open" | "closed" }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  exec = await laneExec(w, g, exec);
+  return viaGh(w, idOf(w, g), exec, "train-pr-state", refOf(o.repo, o.number), { ...details, state: o.state }, ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/pulls/${o.number}`, "-f", `state=${o.state}`]);
 }
 
 /** The HTTP status in gh's error text, or null. */

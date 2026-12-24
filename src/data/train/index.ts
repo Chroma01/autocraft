@@ -3,3 +3,4 @@ export { carNumbers, engineState, load, type Candidate, type Loaded } from "./lo
 export { cleared } from "./admission.ts";
 export { admit, deliver, retireAll, setEngine, store } from "./store.ts";
 export { loadTrainHealth, type TrainHealth } from "./health.ts";
+export { loadBlames } from "./blames.ts";
