@@ -7,7 +7,7 @@
 // could not be read.
 import { haveCommit, haveGithubCommit } from "../../build/clone-commit.ts";
 import { loadUnpushedAll } from "../../data/build/index.ts";
-import { saveTrainMarks } from "../../data/merge/train.ts";
+import { saveTrainMarks } from "../../data/merge/index.ts";
 import { JobEndedError } from "../../runner/job-scope.ts";
 import { redHoldMs } from "./outside.ts";
 import type { Car, CarCiReading, PassCtx, Train } from "./types.ts";
