@@ -17,7 +17,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -2692,10 +2692,17 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const counted = countedParts(it.row.parts, at);
     let row1 = counted === it.row.parts ? it.row : { ...it.row, parts: counted };
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
+    let callEnded = evs.some((e) => e.kind === "merge-event" && e.event.kind === "refused" && e.event.head === original.mergeStarted?.head);
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
       row1 = { ...row1, mergeStarted: null };
+      callEnded = true;
       notes.push("the merge call was lost; back in the merge queue");
     }
+    // The queue mark of a merge call that ended without landing the PR: the call's `working` cleared it, and next() reads it back
+    // (queuedHead), so what takes no PR out of its car takes none out through the call either. Only while the item still worked at the
+    // call's head: a hold, a question or a push during the call took the PR out.
+    const wasQueued = callEnded && facts0.kind === "pr" && original.state === "working" && original.mergeStarted?.head === facts0.github.head
+      && !row1.mergeStarted && !row1.parked && it.merged === null ? { head: original.mergeStarted.head, at: original.mergeStarted.at } : null;
 
     // A fix-up for outside findings alone that nobody claimed does not wait for a switch that pauses fix-ups: it is cancelled, and its
     // findings are left while the switch is off (src/task/outside.ts outsideLeft).
@@ -2784,6 +2791,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const facts1 = !wrote ? facts0 : planned ?? (await d.loadFacts(db, item, at, factsDeps));
     // next() reads the event's row: the stored row's state and wait may be provisional.
     let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, evs);
+    if (wasQueued && !facts.row.mergeQueued) facts = { ...facts, row: { ...facts.row, mergeQueued: wasQueued } } as Facts;
     // Work asked for after an update whose merge the head will not hold: next() leaves it out, and the step drops it below. On an
     // approved item it is recorded first, so this next() already holds the merge for it.
     const gone = afterUpdateDropped(facts);
@@ -2902,7 +2910,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
     // Held out of the queue only by a merge pause or unread pins, at the head it was queued at: the PR stays in its car, whose
     // landing the guard refuses until next() queues it again (ItemRow.mergePaused). Every other result clears the mark.
-    const was = original.mergeQueued ?? original.mergePaused ?? null;
+    const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
     const paused = !queued && was && facts.kind === "pr" && was.head === facts.github.head && mergePauseOf(n) ? was : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
@@ -2929,7 +2937,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const entering = (s: State) => state === s && original.state !== s;
     if (entering("merged") || entering("closed")) {
       for (const t of liveList(facts)) {
-        if (t.kind === "review" && t.scope === "post-merge") continue;
+        // A chat a runner works on goes on: whoever asked gets the answer.
+        if ((t.kind === "review" && t.scope === "post-merge") || (isChat(t) && t.state === "running")) continue;
         if (await d.moveTask(db, t.id, LIVE, { state: "cancelled", at })) cancelled.push(t.id);
       }
       row2 = { ...row2, requests: [] };

@@ -52,7 +52,8 @@ function rollupDiffers(r: CiReadRow): boolean {
 /**
  * Whether a PR's checks are due for the next read: none stored at the mirror's head, or, at least half CI_READ_MS after the last
  * read (the jobs run CI_READ_MS apart, and a reading is stored late in its job), the mirror's CI state differs from the stored one (a check event the mirror saw; rollupDiffers), the item waits `ci` on its head,
- * or GitHub had not computed the mergeable state (reading the PR again asks GitHub for it).
+ * a queued item's stored checks are unsettled (a PR in a car waits on the car while its own CI goes on, and a failure among checks
+ * that still run keeps the rollup at FAILURE to the end), or GitHub had not computed the mergeable state (reading the PR again asks GitHub for it).
  */
 export function ciReadIsDue(r: CiReadRow, nowMs: number): boolean {
   if (r.head === null) return false;
@@ -60,6 +61,7 @@ export function ciReadIsDue(r: CiReadRow, nowMs: number): boolean {
   if (nowMs - Date.parse(r.fetchedAt) < CI_READ_MS / 2) return false;
   return rollupDiffers(r)
     || (r.waitKind === "ci" && (r.waitRef ?? "").startsWith("head:"))
+    || r.unsettled === true
     || !knownMergeable(r.mergeable);
 }
 
