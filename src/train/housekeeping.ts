@@ -72,7 +72,8 @@ function cleanUp(v: View): void {
   if (v.s.head.is !== "known") return;
   const wanted = wantedTips(v);
   // A build pushes before it has a result, and may make a commit again that an old car had.
-  const building = v.s.jobs.some((job) => job.kind === "build" && !job.result);
+  const live = (id: number) => isLive(entryOf(v, id)) && !v.leaving.has(id);
+  const building = v.s.jobs.some((job) => job.kind === "build" && !job.result && job.input.entries.every(live));
   for (const sha of v.s.leftovers) {
     const tip = v.s.tips.find((one) => one.sha === sha);
     if (tip?.checks.is !== "known" || wanted.has(sha) || (building && !isRunning(tip))) continue;
