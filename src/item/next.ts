@@ -22,7 +22,37 @@ import { TRAIN_NAME } from "../core/scope.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
-  return pacedHold(facts, facts.kind === "pr" ? nextPr(facts) : nextIssue(facts));
+  return pacedHold(facts, facts.kind === "pr" ? mergeBesideChat(facts) ?? nextPr(facts) : nextIssue(facts));
+}
+
+/** The head a PR is in the merge queue at, or was queued at when only a merge pause or unread pins hold it out (ItemRow.mergePaused). */
+export const queuedHead = (row: Pick<ItemRow, "mergeQueued" | "mergePaused">): string | null => (row.mergeQueued ?? row.mergePaused)?.head ?? null;
+
+/**
+ * A chat (a read-only `do`) a runner works on takes no PR out of the merge queue at an unchanged head: it changes nothing and its
+ * answer decides nothing, so the PR keeps its place, or its car, while the answer is written. Only what keeps that place stands beside
+ * the chat: the merge, or a pause of it. Null for anything else, and nextPr then gives working for the running chat.
+ */
+function mergeBesideChat(f: PrFacts): Next | null {
+  const running = (t: LiveTask): boolean => t.claimed && isChat(t.task);
+  if (queuedHead(f.row) !== f.github.head || !f.live.readOnly.some(running)) return null;
+  const n = nextPr({ ...f, live: { ...f.live, readOnly: f.live.readOnly.filter((t) => !running(t)) } });
+  return n.type === "merge" || mergePauseOf(n) ? n : null;
+}
+
+/**
+ * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
+ * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
+ * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
+ */
+export function mergePauseOf(n: Next): boolean {
+  if (n.type !== "wait") return false;
+  const w = n.wait;
+  if (w.kind === "paused") {
+    const d = w.detail;
+    return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";
+  }
+  return w.kind === "github" && w.detail.what === "deps";
 }
 
 /**
@@ -249,7 +279,8 @@ export function afterUpdateDropped(f: Facts): { request: TaskSpec; why: string }
  * a claimed read-only task. Only then does a queued pushing task's wait show, and last the oldest queued read-only task's
  * hold. A read-only task runs beside a queued pushing one, which a Task Runner can still claim while the row is working.
  * A queued chat (a read-only `do`) decides nothing: it waits for its asker's runner, which may be offline for hours, and an
- * approved item goes on to merge while the answer arrives on its own.
+ * approved item goes on to merge while the answer arrives on its own. A claimed one keeps the item working, except a PR in the merge
+ * queue (mergeBesideChat).
  */
 function liveDecision(f: Facts): Next | null {
   const { pushing, readOnly } = f.live;
@@ -269,7 +300,8 @@ const aheadOfMirror = (f: PrFacts): boolean => f.review.aheadOfMirror === true;
 const runningWork = (f: Facts): boolean =>
   !!f.live.pushing?.claimed || f.live.readOnly.some((t) => t.claimed) || (f.kind === "pr" && f.merge.inFlight !== null);
 
-const isChat = (task: Task): boolean => task.kind === "do" && !task.pushes;
+/** A read-only `do`: a person's question a model answers, which changes nothing. */
+export const isChat = (task: Pick<Task, "kind" | "pushes">): boolean => task.kind === "do" && !task.pushes;
 
 function queuedChat(f: Facts): Task | null {
   return oldestQueued(f.live.readOnly.filter((t) => !t.claimed && isChat(t.task)));
@@ -500,7 +532,12 @@ export function nextPr(f: PrFacts): Next {
   // commit that lands.
   const forkUnrun = resolved && f.github.fork && noCheckReported(ci);
   const own = forkUnrun ? null : ownCi(f, ownSide);
-  if (own) return late ? { ...own, why: `${late.why}; ${own.why}` } : own;
+  // In a car at this head, a CI of its own that shows no new failure of the PR's (OwnCi `open`) does not take the PR out: the car
+  // tests the head on the current default branch, and its run decides. The reruns that CI needs are sent all the same. Checks read at a
+  // newer head than the mirror's say the PR was pushed to: its approved version then rides (src/item/riding.ts), and is queued no more.
+  const rides = own?.open === true && f.github.checksHead === undefined && f.merge.batch?.head === head && queuedHead(f.row) === head;
+  if (own && !rides) return late ? { ...own.next, why: `${late.why}; ${own.next.why}` } : own.next;
+  const sent = own?.next.type === "wait" ? own.next.effects : [];
   // 18c. The PR's car failed with no culprit in its log, and the train asked its triage on this PR (MergeFacts.carFix): a ci-fix of
   // the car's tip that judges the failure, and whose clear fix is kept on AutoCraft's side for this head onto the commit before its
   // merge in the car, which the rebuilt car merges in its place. Nothing is pushed to the branch, so the approval and the accepted
@@ -581,14 +618,14 @@ export function nextPr(f: PrFacts): Next {
     return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { ...carDetail(head, batch, {}, f.merge.place), approvedHead: ride.head } }, [],
       `The approved version at ${short(ride.head)} rides in merge car ${batch.id}: ${short(head)} joins the queue once that car landed or ended`);
   }
-  const why = batch ? `In merge car ${batch.id}`
+  const why = batch ? `In merge car ${batch.id}${own ? `, whose CI decides: ${own.next.why}` : ""}`
     : unbuildable ? `The merge queue's base ${short(unbuildable.base)} takes no conflict resolution (conflict task ${unbuildable.taskId}): the PR waits in the queue until its base or the head moves`
     : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"
     : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next car tests it on the current one"
     : ci.state === "red" && (ci.fromDefault || ci.onDefault?.newer)
       ? `CI fails only with the default branch's failures at ${short(ci.fromDefault ?? ci.onDefault?.sha ?? head)}, which it has moved past: the next car tests it on the current head`
     : "CI is green: the next car";
-  return { type: "merge", head, hold: mergeHold(f), why: late ? `${late.why}; ${why}` : why };
+  return { type: "merge", head, hold: mergeHold(f), ...(sent.length ? { effects: sent } : {}), why: late ? `${late.why}; ${why}` : why };
 }
 
 /**
@@ -617,33 +654,50 @@ function settledLate(f: PrFacts): { facts: PrFacts; why: string } | null {
   return { facts: { ...f, ci: { ...f.ci, state: h.state, forkRunsAwaiting: false, held: undefined } }, why: out ? `${out}; ${why}` : why };
 }
 
+/**
+ * What the PR's own CI asks for (ownCi). `open`: it shows no new failure of the PR's own at the head: checks not read, not reported or
+ * still running, a run without a verdict, a failure that is rerun or not compared yet, or only failures of the default branch.
+ */
+type OwnCi = { next: Next; open?: true };
+
+/**
+ * Whether the PR's own CI ended red at its head with a new failure of the PR's, which takes the head out of a car that holds it (OwnCi
+ * `open` says what does not).
+ */
+export function newOwnFailure(f: PrFacts): boolean {
+  if (f.ci.state !== "red" || f.ci.forkRunsAwaiting) return false;
+  const own = ownCi(f, f.landing.to === "own-side");
+  return own !== null && !own.open;
+}
+
 /** Checks 14–18: the PR's own CI at its head. `ownSide`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
-function ownCi(f: PrFacts, ownSide: boolean): Next | null {
+function ownCi(f: PrFacts, ownSide: boolean): OwnCi | null {
+  const open = (n: Next): OwnCi => ({ next: n, open: true });
   const ci = f.ci;
   const head = f.github.head;
   // 14
   if (ci.forkRunsAwaiting) {
-    if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", subject: "fork-runs", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
-    if (ci.touchesWorkflows) return githubWait(f, { what: "refused", subject: "fork-runs", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
+    if (ci.forkApprovalRefused) return { next: githubWait(f, { what: "refused", subject: "fork-runs", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head") };
+    if (ci.touchesWorkflows) return { next: githubWait(f, { what: "refused", subject: "fork-runs", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/") };
     const approve: Effect = { item: f.item, as: runsAs(f.row), key: forkApprovalKey(f.item, head, ci.forkRunsSig), kind: "approve-runs", head };
-    return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
+    return { next: wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head") };
   }
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
-  if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
-  if (ci.build?.state === "none") return requestBuild(f, ci.build);
+  if (ci.build?.state === "unread") return open(githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet"));
+  if (ci.build?.state === "none") return open(requestBuild(f, ci.build));
   // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted; the item waits for the CI read, and
   // asks a person only once the report bound passed with none (unreadCi).
-  if (ci.state === "unread") return unreadCi(f);
+  if (ci.state === "unread") return open(unreadCi(f));
   if (ci.state === "pending" || ci.state === "unreported") {
-    if (noCheckReported(ci)) return unreported(f);
-    return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
+    if (noCheckReported(ci)) return open(unreported(f));
+    return open(wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`));
   }
   // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
   // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
-  if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
+  if (ci.state === "red" && ci.running > 0) return open(wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`));
   // A job stuck past the settle bound in a workflow run where another job failed: GitHub reruns no run in progress, but a restart
   // cancels it first.
-  if (ci.state === "red" && ci.stuck?.inFailedRun?.length) return stuckRequired(f, ci.stuck.inFailedRun.join(", "));
+  if (ci.state === "red" && ci.stuck?.inFailedRun?.length) return open(stuckRequired(f, ci.stuck.inFailedRun.join(", ")));
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
@@ -659,44 +713,47 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       // below takes them all (a rerun of the failed runs reruns it too); a CI fix leaves it out and gives a new head, where it
       // runs again.
       const unrun = ci.ownCiUnrun;
-      if (unrun && ci.failingChecks.every((c) => c === CI_CHECK_NAME)) return ownCiAgain(f, unrun);
+      if (unrun && ci.failingChecks.every((c) => c === CI_CHECK_NAME)) return open(ownCiAgain(f, unrun));
       const unrunCheck = unrun ? CI_CHECK_NAME : null;
       if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
-        return wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs");
+        return open(wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs"));
       }
       // Failures that are all the repo's known flakes (src/merge/flakes.ts) are rerun at once, up to their limit at a head.
       if (ci.knownFlakes && ci.rerunsAtHead < ci.knownFlakes.reruns && ci.failingRunIds.length > 0) {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
         const shown = ci.knownFlakes.entries.slice(0, 3).join(", ") + (ci.knownFlakes.entries.length > 3 ? ", …" : "");
-        return wait(ciWait(f, reruns), [rerun], `Only known flakes of the repo failed (${shown}): rerun the failed jobs (${reruns} of ${ci.knownFlakes.reruns} at this head)`);
+        return open(wait(ciWait(f, reruns), [rerun], `Only known flakes of the repo failed (${shown}): rerun the failed jobs (${reruns} of ${ci.knownFlakes.reruns} at this head)`));
       }
       // Failed tests nothing in the log ties to the PR's changes look flaky: the failed jobs are rerun once before a CI fix.
       if (ci.flakyTests?.length && ci.rerunsAtHead === 0 && ci.failingRunIds.length > 0) {
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:1`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
         const shown = ci.flakyTests.slice(0, 3).join(", ") + (ci.flakyTests.length > 3 ? ", …" : "");
-        return wait(ciWait(f, 1), [rerun], `The failing tests (${shown}) are outside the PR's changes: rerun the failed jobs once`);
+        return open(wait(ciWait(f, 1), [rerun], `The failing tests (${shown}) are outside the PR's changes: rerun the failed jobs once`));
       }
       // Whether the failures are new is unknown while a log is unread (design 4.3).
-      if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
+      if (ci.noNewFailures === "unknown" && !targetsFail) return open(githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet"));
       // The failures are the default branch's, which is still red at its current head: no CI fix of this PR clears them (its
       // red-main PR does).
-      if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
+      if (ci.onDefault) {
+        const main = wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
+        return targetsFail ? { next: main } : open(main);
+      }
       // 18
       const held = reviewHold(f);
-      if (held) return held;
+      if (held) return { next: held };
       const undiagnosed = afterUndiagnosed(f, ci.failingChecks.filter((c) => c !== unrunCheck));
-      if (undiagnosed) return undiagnosed;
+      if (undiagnosed) return { next: undiagnosed };
       const notOurs = afterNotOurs(f, ownSide);
-      if (notOurs) return notOurs;
-      return start(f, "ci-fix", null, {
+      if (notOurs) return { next: notOurs };
+      return { next: start(f, "ci-fix", null, {
         failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck),
         failingTests: (ci.tests ?? ci.failing).filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
         ...(f.redMain ? { redMain: true as const } : {}),
         ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
-      }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
+      }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`) };
     }
   }
   return null;
@@ -1075,7 +1132,7 @@ export function mergeHold(facts: PrFacts): Wait {
 }
 
 /** What a car's `ci` wait reads from the car (MergeFacts.batch). */
-export type CarFacts = Omit<NonNullable<PrFacts["merge"]["batch"]>, "ref">;
+export type CarFacts = Omit<NonNullable<PrFacts["merge"]["batch"]>, "ref" | "head" | "keeps">;
 
 /**
  * The `ci` wait detail of a PR in car `batch`: the car's checks, `held` while its landing waits for a retry, its rerun once made,

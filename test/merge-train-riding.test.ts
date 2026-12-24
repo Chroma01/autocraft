@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { loadItemRow } from "../src/data/item/index.ts";
-import { countMerges, loadTrain } from "../src/data/merge/index.ts";
+import { countMerges, loadTrain, savePrHeadFailures } from "../src/data/merge/index.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
@@ -222,6 +222,37 @@ test("work and a full review asked for on the newer commits leave the approved v
   await command(w, 5, DO);
   assert.equal((await row(w)).mergeRiding?.head, headOf(1));
   await w.db.close();
+});
+
+test("a question a runner answers leaves the approved version landing, and is answered to the end", async () => {
+  const w = await carWorld(2);
+  await push(w);
+  await command(w, 4, { word: "do", instructions: "why this flag?", form: "read-only" });
+  await w.db.prepare("UPDATE tasks SET state = 'running' WHERE number = 1 AND kind = 'do'").run();
+  await recheckItem(w.db, PR, at(5), "recheck");
+  assert.deepEqual([(await row(w)).state, (await row(w)).mergeRiding?.head], ["working", headOf(1)]);
+  const { writes } = await pass(w, true);
+  assert.ok(writes.some((x) => x.startsWith(`push ${TIP}:`)));
+  assert.deepEqual([(await row(w)).mergeLanded?.head, await w.rows("SELECT state FROM tasks WHERE number = 1 AND kind = 'do'")], [headOf(1), [{ state: "running" }]]);
+  await w.db.close();
+});
+
+test("the PR's own CI failing at the newer commits leaves the approved version landing; failing at that version again takes it out", async () => {
+  for (const head of [NEW, headOf(1)]) {
+    const w = await carWorld(2);
+    await push(w);
+    if (head !== NEW) await mirrorAt(w, head);
+    await w.db.prepare("UPDATE item_state SET accepted_head = ? WHERE number = 1").run(head);
+    await w.db.prepare("UPDATE pr_checks SET overall = 'failure', checks = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify([{ name: "test", state: "failure" }]));
+    await w.db.prepare("UPDATE tasks SET state = 'done', outcome = 'replied', result = '{\"accepted\":true}', ended_at = ? WHERE number = 1 AND scope = 'delta'").run(at(2));
+    // The log names a test, and its run is no pull request run: the failure is the PR's own.
+    await savePrHeadFailures(w.db, { repo: "app", headSha: head, state: "read", keys: { test: { steps: [], tests: ["parses_flag"], summary: null, bad: null, runId: null, run: null } }, reason: null, readAt: at(4) });
+    await recheckItem(w.db, PR, at(5), "recheck");
+    if (head === NEW) assert.equal((await w.rows("SELECT id FROM tasks WHERE number = 1 AND kind = 'ci-fix' AND state = 'queued'")).length, 1, "the newer commits get their CI fix meanwhile");
+    const { writes } = await pass(w, true, head);
+    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), head === NEW);
+    await w.db.close();
+  }
 });
 
 test("only a read of the checks newer than the mirror's shows a push", async () => {

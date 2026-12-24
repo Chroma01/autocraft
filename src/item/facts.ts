@@ -2696,7 +2696,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
-        id: membership.batchId, ref: membership.branch, ...(membership.keeps ? { keeps: membership.keeps } : {}), ...carReading(batchRow, batchChecks, optionalOf(k.repo)),
+        id: membership.batchId, ref: membership.branch, head: membership.head, ...(membership.keeps ? { keeps: true } : {}), ...carReading(batchRow, batchChecks, optionalOf(k.repo)),
       } : null,
       place: placeOf(row, head, membership?.batchId ?? null),
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",

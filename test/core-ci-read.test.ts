@@ -16,7 +16,7 @@ import { saveUserSettings } from "../src/data/runners/user-settings.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { CI_READ_MS } from "../src/runner/core-schedule.ts";
-import { CI_READ_PER_REPO, ciReadDue, ciReadIsDue, readCi, readPlan } from "../src/item/ci-poll.ts";
+import { CI_READ_PER_REPO, ciReadDue, ciReadIsDue, readCi, readOrder, readPlan } from "../src/item/ci-poll.ts";
 import { CHECKS_PER_QUERY, checksPerQuery } from "../src/github/pr-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { createEnv } from "../src/build/envs.ts";
@@ -112,6 +112,42 @@ test("a queued PR whose rollup is PENDING only for AutoCraft's own merge check i
   assert.equal(ciReadIsDue(row, later), true, "without our check, PENDING against green is a change");
   assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "failure" }, later), true, "a stored failure would roll up as FAILURE");
   assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "pending" }, later), true, "stored pending checks may have gone green behind our check");
+});
+
+test("queued PRs read again only for checks that never end do not crowd an approved PR that waits on its CI out of the read", () => {
+  const at = new Date(T0).toISOString();
+  const row = { repo: "app", waitKind: "ci", head: HEAD, ciState: "PENDING", checksHead: HEAD, overall: "pending", mergeable: "MERGEABLE", fetchedAt: at, anyChecks: true };
+  const queued = Array.from({ length: CI_READ_PER_REPO + 1 }, (_, i) => ({ ...row, number: i + 1, waitRef: "batch:3", queued: true as const, unsettled: true as const, approved: true as const }));
+  const approved = { ...row, number: 900, waitRef: `head:${HEAD}`, approved: true as const };
+  const changed = { ...queued[0]!, number: 901, ciState: "FAILURE" };
+  assert.deepEqual(readOrder([...queued, approved, changed]).slice(0, 2).map((r) => r.number), [901, 900], "a queued PR whose checks changed first, then the approved one");
+});
+
+test("a PR in a merge car is read again while its own CI is unsettled behind an unchanged FAILURE rollup", async () => {
+  const w = await (await world()).repo();
+  const now = Date.now(), fetchedAt = new Date(now - 2 * CI_READ_MS).toISOString();
+  await w.pr(1, { ci: "failure" });
+  await w.db.prepare("UPDATE items SET ci_state = 'FAILURE' WHERE repo = 'app' AND number = 1").run();
+  await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, accepted_head, seen_head, merge_head, merge_mode, merge_queued_at, wait_kind, wait_ref, wait_since, wait_detail, updated_at)
+    VALUES ('app', 1, 'pr', 'waiting', 'merge', ?, ?, ?, 'batch', ?, 'ci', 'batch:4', ?, ?, ?)`).run(HEAD, HEAD, HEAD, fetchedAt, fetchedAt, JSON.stringify({ head: HEAD, running: 1, total: 4, batch: 4 }), fetchedAt);
+  const stored = async (checks: object[]) => { await w.db.prepare("UPDATE pr_checks SET checks = ?, fetched_at = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify(checks), fetchedAt); };
+  const due = async () => (await ciReadDue(w.db as unknown as Db, new Date(now).toISOString())).has("app");
+  const failed = { name: "test", state: "failure" };
+
+  await stored([failed, { name: "build", state: "pending", status: "running" }]);
+  assert.equal(await due(), true, "a job still runs beside the failed one");
+  await stored([failed, { name: "build", state: "success" }]);
+  assert.equal(await due(), false, "every check ended");
+
+  // A rerun of an earlier head says nothing of this one; one sent at the head after the reading does.
+  const rerun = async (head: string) => await w.db.prepare("INSERT INTO effects (repo, number, kind, effect_key, payload, state, next_at, created_at, done_at) VALUES ('app', 1, 'rerun-failed', ?, ?, 'done', ?, ?, ?)")
+    .run(`rerun-failed:app#1:${head}:1`, JSON.stringify({ kind: "rerun-failed", head, runIds: ["7"] }), fetchedAt, fetchedAt, new Date(now - CI_READ_MS).toISOString());
+  await rerun("old0000");
+  assert.equal(await due(), false, "a rerun at another head");
+  await rerun(HEAD);
+  assert.equal(await due(), true, "a rerun went out after the reading");
+  await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, wait_kind = 'author', wait_ref = 'login:lee' WHERE repo = 'app' AND number = 1").run();
+  assert.equal(await due(), false, "out of the queue only the rollup and its own CI wait count");
 });
 
 /** PRs of "app" the CI read may pick: `unread` ones have no stored checks, the others have a reading old enough to be due. */

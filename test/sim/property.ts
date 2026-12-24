@@ -76,9 +76,9 @@ const REF_FORMS: Record<WaitKind, RegExp> = {
 type Row = {
   repo: string; number: number; kind: string; state: string; goal: string | null; wait_kind: string | null; wait_ref: string | null;
   wait_since: string | null; wait_until: string | null; wait_detail: string | null; parked_kind: string | null; parked_by: string | null;
-  parked_at: string | null; merge_started_head: string | null; red_main: string | null; updated_at: string;
+  parked_at: string | null; merge_started_head: string | null; merge_head: string | null; merge_paused: string | null; red_main: string | null; updated_at: string;
 };
-const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "red_main", "updated_at"] as const;
+const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "merge_head", "merge_paused", "red_main", "updated_at"] as const;
 
 /** The checks on one committed row: the state set, I3 (the wait's kind and ref form), I5 (parked, idle's goal) and I7. */
 export function rowViolations(r: Row): { invariant: string; detail: string }[] {
@@ -197,7 +197,7 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
       const quiet = busy + tasking.filter((p) => p === s.state.process).length <= 1;
       const rows = rdb.prepare(`SELECT ${ROW_COLS.join(", ")} FROM item_state`).all() as Row[];
       const byId = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
-      const live = rdb.prepare("SELECT id, repo, number, pushes, requested_by FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; pushes: number; requested_by: string | null }[];
+      const live = rdb.prepare("SELECT id, repo, number, kind, pushes, requested_by FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; kind: string; pushes: number; requested_by: string | null }[];
       const claimed = new Set((rdb.prepare("SELECT task_id FROM task_runs WHERE ended_at IS NULL").all() as { task_id: number }[]).map((r) => r.task_id));
       // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
       const open = (rdb.prepare("SELECT repo, number, cause FROM questions WHERE state = 'open'").all() as { repo: string; number: number; cause: string }[])
@@ -207,7 +207,9 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
         for (const x of xs) if (p(x)) m.set(`${x.repo}#${x.number}`, (m.get(`${x.repo}#${x.number}`) ?? 0) + 1);
         return m;
       };
-      const liveBy = per(live), pushingBy = per(live, (x) => x.pushes === 1), claimedBy = per(live, (x) => claimed.has(x.id)), openBy = per(open);
+      // A claimed chat runs beside the merge of a PR in the merge queue, so it makes no queued item working (I2).
+      const queued = new Set(rows.filter((r) => (r.merge_head ?? r.merge_paused) !== null).map((r) => itemId(r)));
+      const liveBy = per(live), pushingBy = per(live, (x) => x.pushes === 1), claimedBy = per(live, (x) => claimed.has(x.id) && !(x.kind === "do" && x.pushes === 0 && queued.has(itemId(x)))), openBy = per(open);
       // A pushing task a person asked for runs beside the item's open question: the item works or waits with it (I4).
       const askedBy = per(live, (x) => x.pushes === 1 && x.requested_by !== null && x.requested_by !== AUTO_RULE);
       for (const it of s.state.items.values()) {
