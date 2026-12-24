@@ -75,7 +75,14 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     all(k.selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where((eb: any) => eb.or([eb("state", "in", ["checking", "open"]), eb("train_car", "in", liveCars().select("train_cars.id"))])), "numbers"),
     all(k.selectFrom("train_tips as t").selectAll().where("t.repo", "=", repo).where(answered), "tips"),
     all(verdictsOf().selectAll().orderBy("at"), "verdicts"),
-    all(k.selectFrom("train_jobs").selectAll().where("repo", "=", repo).where("requested_at", ">=", since).orderBy("requested_at"), "jobs"),
+    all(k.selectFrom("train_jobs").selectAll().where("repo", "=", repo).where((eb: any) => eb.or([
+      // Every job about a live entry or a live car was asked for after it. Older ones count too: when a failure was first seen in the
+      // last day, and what a commit that a live car stands on came to when it was tested alone.
+      eb("requested_at", ">=", since(eb)), eb.and([eb("kind", "=", "diagnosis"), eb("requested_at", ">=", now - DAY_MS)]),
+      eb.and([eb("kind", "=", "build"), eb("result", "is not", null), eb(kx.jsonNum(db, "input", "$.probe"), "is not", null), eb.or([
+        eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("base_sha")), eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("sync_sha").where("sync_sha", "is not", null)),
+      ])]),
+    ])).orderBy("requested_at"), "jobs"),
     all(k.selectFrom("train_waits").selectAll().where("repo", "=", repo), "waits"),
     // A notice older than a month is not told again: its row still stands, and the insert leaves it.
     all(k.selectFrom("train_outbox").selectAll().where("repo", "=", repo).where((eb: any) => eb.or([eb("made_at", ">=", now - 30 * DAY_MS), eb("made_at", ">=", since(eb)), eb("sent_at", "is", null)])).orderBy("made_at"), "outbox"),

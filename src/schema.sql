@@ -4411,11 +4411,9 @@ CREATE TABLE IF NOT EXISTS train_jobs (
   input TEXT NOT NULL,
   requested_at INTEGER NOT NULL,
   result TEXT,
-  tip_sha TEXT,                       -- of a build that made a commit
   PRIMARY KEY (repo, key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS train_jobs_at ON train_jobs(repo, requested_at);
-CREATE INDEX IF NOT EXISTS train_jobs_tip ON train_jobs(repo, tip_sha);
 CREATE TABLE IF NOT EXISTS train_waits (
   repo TEXT NOT NULL,
   what TEXT NOT NULL,
