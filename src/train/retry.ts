@@ -1,6 +1,9 @@
 // The one retry rule, for everything we wait on from outside: try again after 30 s, doubling to 10 min, for ever.
 import type { Entry, Job, Wait } from "./types.ts";
 
+/** How a refusal begins that no later try can change. Any other refusal may be over the next time. */
+export const FOR_GOOD = "for good: ";
+
 const FIRST_MS = 30_000;
 const LONGEST_MS = 10 * 60_000;
 const TELL_AFTER_MS = 30 * 60_000;

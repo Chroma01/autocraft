@@ -2,7 +2,7 @@
 import type { Answer, Job, Tip } from "./types.ts";
 import { rerunOf, type Failed } from "./checks.ts";
 import { shouldTell } from "./retry.ts";
-import { ask, baseTrees, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
+import { ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
 export function keepHouse(v: View, isStale: (at: number) => boolean): void {
@@ -99,12 +99,12 @@ function unknowns(v: View): Map<string, string> {
   };
   need("head", s.head);
   if (v.line.length) need("rooted", s.rooted);
+  if (v.line.length) need("strict", s.train.strict);
   for (const entry of s.entries.filter(isLive)) {
     const read = readOf(v, entry.id);
     need(`pr:${entry.id}`, s.prs[entry.id]);
     if (read) need(`commit:${entry.id}`, read.commitExists);
     if (read?.newerApproval) need(`newer:${entry.id}`, read.newerApproval.containsThis);
-    if (entry.state === "waiting") for (const number of entry.after) need(`after:${number}`, s.afterLanded[number]);
   }
   const trees = baseTrees(v.line.map(({ car }) => car));
   const base = s.tips.filter((tip) => trees.includes(tip.tree)).map((tip) => tip.sha);
@@ -131,13 +131,16 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
   if (kind === "cancel") return leftover !== undefined && (leftover.checks.is !== "known" || isRunning(leftover));
   if (kind === "delete") return leftover !== undefined;
   if (kind !== "rerun") return null;
+  if (v.reruns.has(key)) return true;
   if (!one) return leftover !== undefined && !mayTry(v, what);
   if (!one.reading) return true;
+  // The pauses between reruns grow only while the wait stays open, so also while one of them runs.
   const { stuck, failed, running } = one.reading;
-  return stuck.length > 0 || failed.some(({ stage, repeated }) => stage === "setup" || (!repeated && !running));
+  const unproven = failed.some(({ stage }) => stage === "setup") || causes(v, v.line.indexOf(one)).some(({ cause }) => cause === "not reached");
+  return stuck.length > 0 || failed.some(({ final }) => final) || (running && unproven);
 }
 
-const READS = ["head", "rooted", "pr", "commit", "newer", "after", "checks", "log", "pull", "conflict", "behind"];
+const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind"];
 
 /** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
 function keepWaits(v: View, isStale: (at: number) => boolean): void {
