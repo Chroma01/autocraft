@@ -68,6 +68,16 @@ export class TrainGit {
     return new Set(shas.filter((one) => !outside.has(one)));
   }
 
+  /** containedIn as an answer, for any commit `sha`. */
+  async among(sha: string, shas: readonly string[]): Promise<Answer<Set<string>>> {
+    try {
+      const have = (await this.have([sha])).get(sha)!;
+      return have.is === "known" ? known(await this.containedIn(sha, shas)) : have;
+    } catch (error) {
+      return unknown(error);
+    }
+  }
+
   async commitOf(sha: string): Promise<Answer<Commit>> {
     try {
       const have = (await this.have([sha])).get(sha)!;
