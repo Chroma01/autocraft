@@ -69,6 +69,34 @@ test("the configured checkouts come from the gate's inputs and from files at the
   assert.throws(() => parseExtCheckouts([{ repo: "x", refFile: "b", mount: "/x", dirEnv: "CARGO_HOME", requiredEnv: "X_REQ" }]), /tools read/);
 });
 
+test("a build reads its workflow file again after a passing GitHub error, and ends at once on a lasting one", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const workflow = "acme/shared/.github/workflows/gate.yml";
+  const read = async (answers: (number | Error)[]) => {
+    let reads = 0;
+    const fake = (async () => {
+      const a = answers[Math.min(reads++, answers.length - 1)]!;
+      if (a instanceof Error) throw a;
+      return new Response("", { status: a });
+    }) as unknown as typeof fetch;
+    let done = false;
+    const run = resolveGate("app", sha("b"), (r) => `acme/${r}`, { workflow, checkouts: [] }, fake).finally(() => { done = true; });
+    run.catch(() => {});
+    while (!done) {
+      await new Promise((r) => setImmediate(r));
+      t.mock.timers.tick(60_000);
+    }
+    return { run, reads: () => reads };
+  };
+  const passing = await read([503, 429, new Error("socket closed"), 404]);
+  assert.equal(await passing.run, null, "the repo has no workflow file, which the fourth read says");
+  assert.equal(passing.reads(), 4);
+  await assert.rejects((await read([503])).run, /ci\.yml: HTTP 503/, "an outage that lasts ends the build");
+  const refused = await read([403]);
+  await assert.rejects(refused.run, /HTTP 403/);
+  assert.equal(refused.reads(), 1);
+});
+
 test("a checkout names its repo as owner/name or a bare home name, and a task gets that repo's key", async () => {
   const db = await connectDb(":memory:");
   await setHomeOwner(db, "op", "home");
