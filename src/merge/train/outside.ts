@@ -43,7 +43,8 @@
 // reuse, as far as its PRs and the free runs allow. A PR no rebuilt car takes is spare: its runs are cancelled, the next car to
 // start (pass.ts buildAndStart, failure.ts startLayers, a rebuild) takes it, and the sweep closes it only while no queued PR waits
 // for a car (sweep.ts SPARE_PR_KEEP_MS). A rebuild for a car whose CI did not start on its PR (`newPr`) closes that PR and opens a new
-// one: the PR itself may be why nothing ran. One on a newer default-branch head pushes a new commit to every PR, which starts the CI.
+// one: the PR itself may be why nothing ran. One made because the default branch moved, or to end a conflict with it,
+// reuses every PR: it pushes a new commit to each, which starts the CI.
 //
 // `rebuildUnder` is the rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";

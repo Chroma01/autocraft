@@ -1213,6 +1213,8 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
       return { train, red: null };
     }
     if (v.kind === "rebuild") {
+      // With every PR paused a rebuild would end the cars and start none.
+      if (!ctx.queue.length) return { train, red: null };
       return { train: await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: v.note, cause: "silent" }, { ...o.rebuild, silent: new Set([...o.silent ?? [], car.id]) }), red: null };
     }
     if (!car.failedJob?.startsWith(SILENT_NOTE)) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: v.note, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);

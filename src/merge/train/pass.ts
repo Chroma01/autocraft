@@ -748,7 +748,9 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
  * counts as failed with no culprit. A required check that never reports on the car is a setup problem of the repo, not a PR's: the
  * car waits with that named and is never ejected or split for it. A car whose read failed waits for the next pass. The cars from one
  * that conflicts with the default branch up (outside.ts conflictAt) are not read: they are rebuilt whatever their CI says, and GitHub
- * may run none on them.
+ * may run none on them. Those with no CI at their last read get CONFLICT_NOTE: when a later head ends the conflict instead, they are
+ * rebuilt at once on new PRs (below), where the report bound, which ran on meanwhile, would fail them. A read that finds their CI takes
+ * the note off (ci.ts).
  *
  * A car no pull request workflow ran on and whose PR GitHub finds to conflict with the default branch (CarCiReading `conflicts`) gets no CI
  * where it is, however long it waits. The bottom car is rebuilt on the default branch's head, which its tip then holds. A car above it
@@ -760,9 +762,10 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
  *
  * Whatever other checks say, a car whose CI did not run is under the report bound, so it always gets on: its CI starts, it is rebuilt, or
  * it fails. Of those that other checks failed, failure.ts first handles the new failures. `newPr`: the cars no CI will start on where
- * they are (a conflict was seen, or the bound is over): a rebuild gives them a new PR, but one on a newer default-branch head, which
- * pushes a new commit to theirs. `silent`: those of them the
- * bound is over for. `asks`: GitHub had no answer yet, so the next pass asks again.
+ * they are (a conflict was seen, or the bound is over): a rebuild gives them a new PR, but one made because the default branch moved, or
+ * to end a conflict with it, reuses every PR, since it pushes a new commit to each. `silent`: those of them the bound is over for.
+ * `asks`: GitHub had no answer yet, so the next pass asks again. With no PR in the queue (a merge pause holds them all) nothing is
+ * rebuilt here: that would end the cars and start none. The pass after the pause does it.
  */
 async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: RebuildOptions): Promise<{ train: Train; readings: Map<number, CarCiReading>; newPr: Set<number>; silent: Set<number>; asks: boolean }> {
   const readings = new Map<number, CarCiReading>();
@@ -788,6 +791,11 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
     notes.push({ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH });
     ctx.log(`  ${car.branch}: ${summary}`);
   };
+  // Only over no note or one of the same wait: any other names what the car waits for. A failure at the report bound stands.
+  for (const car of conflict > 0 && !ctx.reads?.noCi ? stackOf(train).slice(conflict) : []) {
+    const silentYet = car.summary === null ? !car.runIds.length : car.summary.startsWith(SILENT_NOTE) && !car.summary.startsWith(CONFLICT_NOTE);
+    if (car.state === "open" && car.pr && silentYet && !car.failedJob?.startsWith(SILENT_NOTE)) wait(car, `${CONFLICT_NOTE}; it waits for the cars below`);
+  }
   for (const [idx, car] of stack.entries()) {
     const got = read.get(car.id);
     if (!got) continue;
@@ -804,7 +812,7 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
       await noted();
       const text = `GitHub finds that ${car.branch} conflicts with the default branch at ${short(mainHead)} and starts no CI on it; rebuilt on that head`;
       // Not while the head is not the accepted one or moved on since the pass read it: the next pass tries again.
-      const stays = train.main?.sha !== mainHead || await movedOffHead(ctx, mainHead);
+      const stays = !ctx.queue.length || train.main?.sha !== mainHead || await movedOffHead(ctx, mainHead);
       return { train: stays ? train : await rebuildOnHead(ctx, train, mainHead, text, rebuild), readings, newPr, silent, asks };
     }
     if (r.conflicts !== undefined && car.summary?.startsWith(CONFLICT_NOTE)) {
@@ -816,6 +824,7 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
         wait(car, again);
         continue;
       }
+      if (!ctx.queue.length) continue;
       await noted();
       const text = r.conflicts === false ? "its PR no longer conflicts with the default branch; rebuilt to start its CI"
         : "GitHub did not say again whether its PR conflicts with the default branch; rebuilt to start its CI";
@@ -832,6 +841,7 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
       const v = silentCar(car, ctx.params.ciMs, ctx.now, r.untested);
       // Right after its start no check has reported yet, which says nothing.
       if (v.kind === "wait") { if (!startedNow(car) && !heldForTriage(car)) wait(car, v.note); continue; }
+      if (v.kind === "rebuild" && !ctx.queue.length) continue;
       // A moved car above it that waits for its triage is rebuilt in its place with its triage kept (outside.ts rebuildUnder).
       if (v.kind === "rebuild") { await noted(); return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, newPr, silent: new Set([...silent, car.id]) }), readings, newPr, silent, asks }; }
       const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
