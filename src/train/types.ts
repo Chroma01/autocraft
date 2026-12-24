@@ -66,10 +66,16 @@ export type Train = {
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
-export type Wait = { what: string; firstAt: number; tries: number; nextAt: number; toldAt: number | null; last: { is: "refused" | "unknown"; text: string } | null };
+export type Wait = {
+  what: string; firstAt: number; tries: number; nextAt: number; toldAt: number | null;
+  last: { is: "refused" | "unknown"; text: string } | null;
+};
 
-/** Build one car locally and push its branch, before any row names it. `probe` adds an empty commit instead of entries. */
-export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: boolean; resolutions: string[] };
+/**
+ * Build one car locally and push its branch, before any row names it. `probe` adds an empty commit instead of entries: the time
+ * the failure in question was first seen, written into the commit so that each question gets a run of its own.
+ */
+export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[] };
 /** Entries in none of the lists were left for a later car. A build that could place nothing for a passing reason is not done. */
 export type Built = {
   tip: Commit; base: Commit; sync: Commit | null; pin: string | null; placed: number[]; contained: number[];
@@ -114,7 +120,7 @@ export type Snapshot = {
   /** By entry id, and by PR or issue number of `after`: whether it has landed (an issue: is closed). */
   prs: Record<number, Answer<PrRead>>; afterLanded: Record<number, Answer<boolean>>;
   head: Answer<Commit>;
-  /** Whether the bottom car's `on` is in the default branch. "No" needs two reads by different routes. */
+  /** Whether the bottom car's `on` and every `sync` of the line are in the default branch. "No" needs two reads by different routes. */
   rooted: Answer<boolean>;
   landedToday: number;
   /** Commits whose car branch still exists although no live car has them as tip. */
@@ -126,8 +132,8 @@ export type Action = { why: string } & (
   // Rows, written in one transaction.
   | { do: "out"; entry: number; exit: Exit }
   | { do: "landed outside"; entry: number }
-  /** Retire and insert together. Members of an inserted car ride in it; `waiting` go back to waiting. */
-  | { do: "cars"; retire: { car: string; cause: RetireCause }[]; insert: Car[]; waiting: number[]; losses: number }
+  /** Retire and insert together. Members of an inserted car ride in it; `waiting` go back to waiting; `losses` is added to the train's. */
+  | { do: "cars"; retire: { car: string; cause: RetireCause }[]; insert: Car[]; waiting: number[]; losses: 0 | 1 }
   | { do: "car state"; car: string; to: "testing" | "landing" }
   /** The cars and their riding entries landed; losses go to 0. */
   | { do: "landed"; cars: string[] }
