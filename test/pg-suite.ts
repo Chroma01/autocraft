@@ -12,6 +12,8 @@
  *   test/pg-drop-run.ts with spawnSync. Not on 'beforeExit': that also fires whenever the event loop empties for a moment
  *   while a test waits (an unref'd timer beside a promise that holds no handle), and the test then goes on without them.
  * - The process's database role becomes "dashboard" (8 connections per handle), not the CLI's single connection.
+ * - The server ends no session for a transaction left idle: a loaded machine can stop a test process for longer than
+ *   production's limit of 10 s. A test of the limit sets its own (ConnectOptions.idleInTransactionMs).
  *
  * Tests that need SQLite itself skip here with `sqliteOnly(reason)` from test/test-db.ts. Code that opens SQLite without
  * connectDb (`connect()`, `new DatabaseSync`, `dbFor`) still gets SQLite.
@@ -19,7 +21,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
-import { setDbRole, setTestDbRedirect } from "../src/db/role.ts";
+import { setDbRole, setTestDbRedirect, setTestIdleInTransactionMs } from "../src/db/role.ts";
 import { TEST_OWNER } from "./helpers/test-owner.ts";
 
 const SERVER = process.env.AUTOCRAFT_TEST_PG_URL || undefined;
@@ -147,4 +149,5 @@ export function install(): void {
   pgSuite = true;
   setDbRole("dashboard");
   setTestDbRedirect(redirect);
+  setTestIdleInTransactionMs(0);
 }
