@@ -323,16 +323,19 @@ export type CarRun = {
 export type FirstFailure = { runId: number; job: string; at: string };
 
 /**
- * A car's CI as read now. `none`: no check reported yet; `approval`: its runs wait for a maintainer's approval; `pending`: running
+ * A car's CI as read now. `none`: no check of its CI reported yet; `approval`: its runs wait for a maintainer's approval; `pending`: running
  * with no failed job; `failed`: some required job failed (`first` names the first); `green`: every required check passed on the tip.
  * Whether a failure is new against the car's baseline is redmain.ts's question, not the reading's.
  */
 export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
 /**
- * `ended`: everything on the tip that counts has ended: no run, check or status still going, none waiting for approval, and every
- * required check reported. A `failed` reading comes at the first failure and may not have ended; landing on no new failures needs it.
+ * `ended`: everything on the tip that counts has ended: no run, check or status still going, none waiting for approval, every
+ * required check reported and its pull request CI ran. A `failed` reading comes at the first failure and may not have ended; landing on no new failures needs it.
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
- * of a PR, so a car that did not fail waits and is never ejected or split for it.
+ * of a PR, so a car that did not fail waits and is never ejected or split for it. `untested`: other checks reported on the tip,
+ * with whatever `state` they give, but its pull request CI did not run, in a repo not known to have none: the car lands only once it
+ * did. `conflicts`: with no pull request workflow run on the tip, whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
+ * not asked, or the PR is not open at the tip).
  */
 /**
  * In a repo whose CI AutoCraft runs, its AutoCraft CI run at a car's tip while the run's final check is not on GitHub: `running`
@@ -341,7 +344,7 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  */
 export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
 
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; ownCi?: OwnCi };
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
@@ -379,13 +382,16 @@ export interface CarCi {
    * for one car and for many, one write before the GitHub calls and one after. Absent (a stand-in): the pass starts them one by one.
    */
   startAll?(cars: readonly Car[], o?: StartAllOptions): Promise<Map<number, CarStart>>;
-  /** Reads the car's runs and jobs at its tip, and records them (merge_car_runs). */
-  read(car: Car): Promise<CarCiReading>;
+  /**
+   * Reads the car's runs and jobs at its tip, and records them (merge_car_runs). `mainHead`: the default branch's head, whose workflows
+   * count beside the tip's; without it the repo counts as one with pull request CI.
+   */
+  read(car: Car, mainHead?: string): Promise<CarCiReading>;
   /**
    * `read` of several cars of one repo, by id, stored in one write: the error in place of a reading for a car GitHub could not be read
    * for. Absent (a stand-in): the pass reads the cars one by one.
    */
-  readAll?(cars: readonly Car[]): Promise<Map<number, CarCiReading | Error>>;
+  readAll?(cars: readonly Car[], mainHead?: string): Promise<Map<number, CarCiReading | Error>>;
   /** The failing tests and locations of the car's tip (stored in pr_head_failures); `unread` while a log is not read yet. */
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
@@ -404,8 +410,11 @@ export interface CarCi {
    * first. Absent (a stand-in): the sweep closes them one by one.
    */
   closeAll?(cars: readonly { car: Car; reason: string }[], along?: AlongWrite): Promise<void>;
-  /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
-  tipGreen(repo: string, sha: string): Promise<TipGreen>;
+  /**
+   * Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. With no pull request workflow
+   * run on it, only in a repo that has none, there or at the default branch's head `mainHead`.
+   */
+  tipGreen(repo: string, sha: string, mainHead?: string): Promise<TipGreen>;
   /**
    * Whether the repo's rules require a branch up to date with the default branch before it merges (src/merge/required-checks.ts):
    * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Absent: true.
