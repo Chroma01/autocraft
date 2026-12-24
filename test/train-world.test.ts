@@ -51,7 +51,7 @@ async function setup() {
     at(["fast-import", "--quiet", "--force"], `commit ${ref}\ncommitter A <a@example.com> ${1_700_000_000 + ++mark} +0000\n${data(`c${mark}`)}${parent ? `from ${parent}\n` : ""}${Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("")}\n`);
     return at(["rev-parse", ref]);
   };
-  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, break: (_what: string): ExecResult | "lost" | null => null };
+  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
   const main = () => at(["rev-parse", "refs/heads/main"]);
   const answer = (args: string[]): ExecResult => {
     const what = args.join(" ");
@@ -60,6 +60,8 @@ async function setup() {
     if (/\/logs --allow-escape-sequences$/.test(what)) return ok(github.log);
     if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
     if (/^run rerun/.test(what)) return ok("");
+    if (/actions\/runs\?head_sha/.test(what)) return ok({ total_count: github.workflows.length, workflow_runs: github.workflows });
+    if (/PATCH .*pulls\/\d+ -f state=/.test(what)) return ok({});
     if (/actions\/runs\/\d+( |$)/.test(what)) return ok({ head_sha: github.pulls[0]!.head, status: "completed", conclusion: "failure", run_attempt: 1 });
     if (/^pr create/.test(what)) {
       const ref = args[args.indexOf("--head") + 1]!;
@@ -94,7 +96,8 @@ async function setup() {
       if (broken) throw new Error("502");
       const parts: Record<string, unknown> = {};
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
-        if (kind === "object") parts[alias!] = { status: null };
+        if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { totalCount: github.reopened } };
+        else if (kind === "object") parts[alias!] = { status: null };
         else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE" })) };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
       }
@@ -201,6 +204,18 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal((await new TrainWrites(s.reach, { ...rows, cars: [] }).rerun(rerun)).is, "known", "a commit whose car is retired runs again");
   assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha, "its branch is pushed again first");
   assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --failed/.test(what)).length, 1);
+  // A check that never appears: all workflows run again once, and then nothing helps.
+  const start = { ...rerun, checks: [{ name: "lint", attempt: 0 }] };
+  s.github.workflows = [{ id: 5, status: "completed", head_sha: sha, run_attempt: 1 }];
+  assert.equal((await writes.rerun(start)).is, "known");
+  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 1);
+  s.github.workflows[0]!.run_attempt = 2;
+  assert.match(JSON.stringify(await writes.rerun(start)), /"refused","reason":"for good: /);
+  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 1);
+  s.github.workflows = [];
+  assert.equal((await writes.rerun(start)).is, "known", "GitHub started no workflow, so the PR is opened again");
+  s.github.reopened = 1;
+  assert.equal((await writes.rerun(start)).is, "refused");
   s.at(["update-ref", `refs/heads/${carBranch(sha)}`, s.base]);
   assert.equal((await writes.push(sha)).is, "refused", "the branch is at another commit");
 

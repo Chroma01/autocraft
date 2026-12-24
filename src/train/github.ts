@@ -5,13 +5,14 @@ import { failReason, type ExecResult } from "../github/exec.ts";
 import { beginGroup, endGroup, ghCancelRuns, ghClosePr, ghDeleteOwnBranch, ghMergeLanding, ghMergeTrain, ghOpenPr, ghRerunMainFailed, ghTrainPrState, inGroup, openRunsAt, pushTrainBranch, type Writer } from "../github/write.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadMergeCheck } from "../data/merge/index.ts";
+import { FINAL_RERUN_REFUSAL } from "../merge/train/ci.ts";
 import { landingCheck, mergeCheckOn, reopenMergeCheck } from "../merge/check.ts";
 import { slugOf } from "../owners.ts";
 import { apiAll, graph, repoPath, saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { attemptsOf, finished } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
-import { carBranch, type Rows } from "./io.ts";
+import { carBranch, FOR_GOOD, type Rows } from "./io.ts";
 import { helpFor } from "./judge.ts";
 import type { CheckRun } from "./logs.ts";
 import type { Action, Answer, Entry } from "./types.ts";
@@ -149,8 +150,13 @@ export class TrainWrites {
     return !pushed.signal && /\[(remote )?rejected\]|stale info|protected branch|GH\d{3}/i.test(pushed.stderr) ? refused(failReason(pushed)) : unknown(failReason(pushed));
   }
 
-  /** Runs these checks again, each only if the attempt named is still its last. */
-  async rerun({ sha, checks }: Of<"rerun">): Promise<Answer<null>> {
+  /** Runs these checks again, each only if the attempt named is still its last. Refused only when that can never be done (FOR_GOOD). */
+  async rerun(action: Of<"rerun">): Promise<Answer<null>> {
+    const answer = await this.runAgain(action);
+    if (answer.is !== "refused" || answer.reason.startsWith(FOR_GOOD)) return answer;
+    return FINAL_RERUN_REFUSAL.test(answer.reason) ? refused(`${FOR_GOOD}${answer.reason}`) : unknown(answer.reason);
+  }
+  private async runAgain({ sha, checks }: Of<"rerun">): Promise<Answer<null>> {
     const { repo } = this.rows;
     const pushed = await this.push(sha);
     if (pushed.is !== "known") return pushed;
@@ -159,13 +165,14 @@ export class TrainWrites {
     if (grant.is !== "known") return grant;
     const read = [...attemptsOf(runs.value).values()];
     const again = new Set<number>(), hung = new Set<number>();
+    const never: string[] = [];
     let missing = false;
     for (const { name, attempt } of checks) {
       const last = (read.find((check) => check.name === name && check.app === "github-actions") ?? read.find((check) => check.name === name))?.attempts.at(-1);
       if (!last) { missing = true; continue; }
       if (last.attempt.n !== attempt) continue;
       const run = Number(/\/actions\/runs\/(\d+)/.exec(last.run.details_url ?? "")?.[1]);
-      if (!run) return refused(`the check ${name} is not a job of GitHub Actions, so it cannot be run again from here`);
+      if (!run) { never.push(name); continue; }
       (finished(last.attempt) ? again : hung).add(run);
     }
     if (hung.size) {
@@ -176,17 +183,23 @@ export class TrainWrites {
       const result = await ghRerunMainFailed(this.w, grant.value, this.reach.exec, { repo, head: sha, runId });
       if (result.code !== 0 || result.signal) return this.said(result);
     }
-    return missing && !again.size ? this.start(sha, grant.value) : known(null);
+    if (missing && !again.size) return this.start(sha, grant.value);
+    return never.length && !again.size ? refused(`${FOR_GOOD}${never.join(", ")} is no job of GitHub Actions, so it cannot be run again from here`) : known(null);
   }
 
-  /** Starts a check that never appeared: its workflow again, or, when GitHub started none, the PR closed and opened again. */
+  /**
+   * Starts a check that never appeared, once: its workflows again, or, when GitHub started none, the PR closed and opened again. GitHub
+   * itself says whether that was done before: by the attempts of the runs, and by the PR's history.
+   */
   private async start(sha: string, grant: GuardedLand): Promise<Answer<null>> {
     const { repo } = this.rows;
-    const runs = await apiAll<{ id: number; status: string; head_sha: string }>(this.reach, repoPath(this.reach, `actions/runs?head_sha=${sha}`), "workflow_runs");
+    const runs = await apiAll<{ id: number; status: string; head_sha: string; run_attempt?: number }>(this.reach, repoPath(this.reach, `actions/runs?head_sha=${sha}`), "workflow_runs");
     if (runs.is !== "known") return runs;
     const here = runs.value.filter((run) => run.head_sha === sha);
     if (here.some((run) => run.status !== "completed")) return unknown("its workflows still run");
-    for (const { id } of here) {
+    const once = here.filter((run) => (run.run_attempt ?? 1) === 1);
+    if (here.length && !once.length) return refused(`${FOR_GOOD}the check did not appear when all workflows ran again`);
+    for (const { id } of once) {
       const result = await ghRerunMainFailed(this.w, grant, this.reach.exec, { repo, head: sha, runId: id, all: true });
       if (result.code !== 0 || result.signal) return this.said(result);
     }
@@ -195,6 +208,11 @@ export class TrainWrites {
     if (pulls.is !== "known") return pulls;
     const number = pulls.value.find((pull) => pull.state === "OPEN")?.number ?? pulls.value[0]?.number;
     if (!number) return unknown("it has no PR yet");
+    const past = (await graph<{ timelineItems?: { totalCount?: number } }>(this.reach, new Map([["past", `pullRequest(number: ${number}) { timelineItems(itemTypes: [REOPENED_EVENT]) { totalCount } }`]]))).get("past")!;
+    if (past.is !== "known") return past;
+    const reopened = past.value.timelineItems?.totalCount;
+    if (reopened === undefined) return unknown("GitHub's answer has no history of the PR");
+    if (reopened > 0) return refused(`${FOR_GOOD}GitHub started no workflow, also when the PR was opened again`);
     for (const state of ["closed", "open"] as const) {
       const result = await ghTrainPrState(this.w, grant, this.reach.exec, { repo, number, state });
       if (state === "open" && (result.code !== 0 || result.signal)) return this.said(result);

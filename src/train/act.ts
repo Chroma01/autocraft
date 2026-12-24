@@ -4,6 +4,7 @@ import { claimJobs, holdJob, keepResults } from "../data/train/index.ts";
 import { ghComment } from "../github/write.ts";
 import { guardRepo } from "../github/guard.ts";
 import { AUTO_RULE } from "../item/contract.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 import { saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { known, refused, unknown } from "./git.ts";
@@ -24,6 +25,8 @@ const isOutside = (action: Action): action is Outside => (ORDER as readonly stri
 export type Runs = Set<string>;
 /** A process that runs a job holds it for this long at a time, so that one that dies leaves it to the next soon. */
 const HOLD_MS = 60_000;
+/** Comments of one step. Many PRs may go out at once, and the step must end; the others follow with the next ones. */
+const COMMENTS = 10;
 const DAY_MS = 24 * 60 * 60_000;
 
 export type ActDeps = { reach: Reach; runs?: Runs; work?: typeof workOn; holdMs?: number };
@@ -129,7 +132,8 @@ export const actOf = (deps: ActDeps): Act => {
     for (const job of ready.filter((one) => mine.has(one.key))) {
       const name = nameOf(job.key);
       runs.add(name);
-      start(rows, job, until, wake).catch((error: unknown) => reach.log?.(`merge train ${rows.repo}: the end of ${job.kind} ${job.key} was not written: ${String(error)}`)).finally(() => runs.delete(name));
+      // The work outlives the pass, and must not end with its job.
+      outsideJob(() => start(rows, job, until, wake)).catch((error: unknown) => reach.log?.(`merge train ${rows.repo}: the end of ${job.kind} ${job.key} was not written: ${String(error)}`)).finally(() => runs.delete(name));
     }
     return open.filter((job) => !wanted(rows, job) && waits.has(`job:${job.key}`)).map((job) => ({ is: "wait", wait: `job:${job.key}`, answer: known(null) }));
   }
@@ -149,13 +153,15 @@ export const actOf = (deps: ActDeps): Act => {
       results.push(...await startJobs(rows, actions.flatMap((action) => (action.do === "job" ? [action.job] : [])), now, wake).catch((error: unknown): Result[] => { reach.log?.(`merge train ${rows.repo}: no job was started: ${String(error)}`); return []; }));
       const waits = new Map(rows.waits.map((wait) => [wait.what, wait]));
       const told = actions.flatMap((action) => (action.do === "tell" && !rows.told.includes(action.row.key) ? [action.row] : []));
+      let sent = 0;
       for (const row of [...rows.unsent, ...told]) {
         const { pr } = row;
         if (pr === null) {
           if (isOver(rows, row, now)) results.push({ is: "sent", key: row.key });
           continue;
         }
-        if (!due(waits.get(`send:${row.key}`), now)) continue;
+        if (sent >= COMMENTS || !due(waits.get(`send:${row.key}`), now)) continue;
+        sent++;
         const answer = await send(reach, rows, { ...row, pr }).catch((error: unknown) => unknown(error));
         if (answer.is === "known") results.push({ is: "sent", key: row.key });
         if (answer.is !== "known" || waits.has(`send:${row.key}`)) results.push({ is: "wait", wait: `send:${row.key}`, answer, ...retryAfter(answer) });
