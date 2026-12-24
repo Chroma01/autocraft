@@ -286,16 +286,18 @@ test("a workflow's pull request trigger is found in every YAML form, and other m
 
 test("in a repo whose CI AutoCraft runs, the tip waits for its AutoCraft CI check and only its success passes", () => {
   const at = "2026-12-01T10:05:00Z";
-  const facts = (checks: TipFacts["checks"]): TipFacts => ({ sha: sha("f"), checks, statuses: [], runs: [], jobs: new Map() });
+  const ran = (conclusion: string) => ({ id: 1, name: "Lockfile", key: "1/pull_request", event: "pull_request", status: "completed", conclusion, createdAt: at, startedAt: at, completedAt: at });
+  const facts = (checks: TipFacts["checks"], runs = [ran("success")]): TipFacts => ({ sha: sha("f"), checks, statuses: [], runs, jobs: new Map() });
   const lockfile = { name: "Lockfile is in sync", status: "completed", conclusion: "success", at, runId: null };
   const own = (conclusion: string) => ({ name: CI_CHECK_NAME, status: "completed", conclusion, at, runId: null });
   const ours = { optional: () => false, required: new Set<string>(), expected: [CI_CHECK_NAME] };
-  assert.equal(judgeTip(facts([lockfile]), { ...ours, expected: [] }, NOW).state, "none", "without AutoCraft CI the fast check alone says nothing of the CI");
+  assert.equal(judgeTip(facts([lockfile]), { ...ours, expected: [] }, NOW).state, "green", "without AutoCraft CI the fast check alone is green");
   const early = judgeTip(facts([lockfile]), ours, NOW);
   assert.equal(early.state, "pending", "AutoCraft CI has not been created yet");
   assert.equal(early.unreported, undefined, "a check still to come is not one that never reports");
   assert.notEqual(judgeTip(facts([lockfile, own("neutral")]), ours, NOW).state, "green");
   assert.equal(judgeTip(facts([lockfile, own("success")]), ours, NOW).state, "green");
+  assert.equal(judgeTip(facts([own("success")], [ran("skipped")]), ours, NOW).state, "none", "the repo's pull request workflows did not run");
 });
 
 test("the line a car waits on follows its checks: the first check that reports replaces the note that none had", async () => {

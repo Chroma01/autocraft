@@ -52,13 +52,13 @@ import { queueAuthors } from "./authors.ts";
 import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
-import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
+import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, FirstFailure, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
 
 /** A PR of a layer to build, at its head. */
@@ -85,7 +85,7 @@ export type StartInput = {
   /** What the PRs no part takes are told, once the cars ended. */
   left?: readonly MergeEvent[];
   /** The car builder and merge identity (FailureOptions.rebuild); with a builder of its own, no repin is checked. */
-  rebuild?: Pick<RebuildOptions, "build" | "who">;
+  rebuild?: Pick<RebuildOptions, "build" | "who" | "newPr">;
 };
 
 /** A car a split ends, with the state and summary it ends with. */
@@ -106,6 +106,8 @@ export type FailureOptions = {
   start?: StartLayers;
   /** The car builder and merge identity of the rebuild after an ejection (outside.ts rebuildFrom). */
   rebuild?: Omit<RebuildOptions, "drop">;
+  /** The cars the CI report bound is over for (pass.ts readCars). */
+  silent?: ReadonlySet<number>;
   /** Every car's reading by id; failureFacts reads the cars below and above from it. */
   readings?: ReadonlyMap<number, CarCiReading>;
   /** A car's new failures against its baseline (default: its tip's failing set against redmain.ts carBaseline). */
@@ -202,8 +204,13 @@ const noCulprit = (v: FailureVerdict): boolean =>
 
 // ---- the facts ----------------------------------------------------------------------
 
+/** Whether the car failed because its CI never reported (ci.ts silentCar): that is the failure, whatever other checks say. */
+const neverRan = (r: CarCiReading | undefined): r is CarCiReading & { first: FirstFailure } => !!r?.first?.job.startsWith(SILENT_NOTE);
+
 /** A car's new failures against its baseline (redmain.ts), or `unread` while either side's log is not read. */
 async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<FailingTest[] | "unread"> {
+  const r = o.readings?.get(car.id);
+  if (neverRan(r)) return [uncomparable(r.first.job)];
   if (o.newFailuresOf) return o.newFailuresOf(ctx, train, car);
   const [tip, base] = await Promise.all([ctx.ci.failing(car), carBaseline(ctx, train, car, o.readings)]);
   if (tip === "unread" || base.failing === "unread") return "unread";
@@ -471,6 +478,7 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   const readLog = o.readLog ?? readCarFailure;
   const logs = new Map<number, CiFailure>();
   const logOf = async (c: Car): Promise<CiFailure | null> => {
+    if (neverRan(readings.get(c.id))) return null;
     if (!logs.has(c.id)) { const f = await readLog(ctx, c); if (f) logs.set(c.id, f); }
     return logs.get(c.id) ?? null;
   };
@@ -584,7 +592,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   }
   const ended = input.ends.map((e) => e.car);
   const active = await loadTrain(ctx.db, ctx.repo);
-  const taken = reusePrs(prSlots(await endedCarPrs(ctx, active), ended, active.cars), news);
+  const taken = reusePrs(prSlots(await endedCarPrs(ctx, active), ended, active.cars).filter((s) => s.car === null || !input.rebuild?.newPr?.has(s.car)), news);
   const cars = await replaceCars(ctx.db, ctx.repo, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
   const of = input.belowCount + cars.length;
   for (const [i, car] of cars.entries()) {
@@ -1186,7 +1194,7 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
   const idx = train.cars.findIndex((c) => c.burstId !== null && readings.get(c.id)?.state === "failed");
   if (idx < 0) return { train, red: null };
   let car = train.cars[idx]!;
-  const reading = readings.get(car.id)!;
+  let reading = readings.get(car.id)!;
   // The triage works on the car's last PR: one merged by hand never comes back to the queue for its fix.
   const last = car.members[car.members.length - 1];
   if (car.fixAt !== null && !(last && mergedByHand(ctx, last))) {
@@ -1194,6 +1202,23 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     if (fixing) return { train: fixing, red: fixing.cars.find((c) => c.id === car.id) ?? null };
   }
   let facts = await failureFacts(ctx, train, car, reading, { ...o, readings });
+  if (!(facts.failing !== "unread" && facts.failing.length) && reading.untested && !ctx.dryRun) {
+    // Only other checks failed, with nothing known to be new, and the car's CI did not run: it is under the report bound (pass.ts readCars).
+    const at = ctx.now.toISOString();
+    const v = silentCar(car, ctx.params.ciMs, ctx.now, true);
+    if (v.kind === "wait") {
+      if (car.summary !== v.note) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: v.note }, onlyIf: ACTIVE_BATCH }]);
+      return { train, red: null };
+    }
+    if (v.kind === "rebuild") {
+      return { train: await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: v.note, cause: "silent" }, { ...o.rebuild, silent: new Set([...o.silent ?? [], car.id]) }), red: null };
+    }
+    if (!car.failedJob?.startsWith(SILENT_NOTE)) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: v.note, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
+    car = { ...car, failedJob: v.note };
+    reading = { ...reading, first: { runId: 0, job: v.note, at } };
+    readings = new Map(readings).set(car.id, reading);
+    facts = await failureFacts(ctx, train, car, reading, { ...o, readings });
+  }
   if (facts.failing !== "unread" && !facts.failing.length) {
     // Nothing new: the landing decides once everything ended, which a required check that never reports keeps from happening.
     if (reading.unreported?.length && !ctx.dryRun) {

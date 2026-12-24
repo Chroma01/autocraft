@@ -328,9 +328,9 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `ended`: everything on the tip that counts has ended: no run, check or status still going, none waiting for approval, every
  * required check reported and its pull request CI ran. A `failed` reading comes at the first failure and may not have ended; landing on no new failures needs it.
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
- * of a PR, so a car that did not fail waits and is never ejected or split for it. `untested`: checks reported on a `none` tip, but no
- * pull request workflow ran: such a car is not carried in under a green one. `conflicts`: with no pull request workflow run on the tip,
- * whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
+ * of a PR, so a car that did not fail waits and is never ejected or split for it. `untested`: other checks reported on the tip,
+ * with whatever `state` they give, but its pull request CI did not run, in a repo not known to have none: the car lands only once it
+ * did. `conflicts`: with no pull request workflow run on the tip, whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
  * not asked, or the PR is not open at the tip).
  */
 /**

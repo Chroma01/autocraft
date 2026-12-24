@@ -128,10 +128,10 @@ export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[];
 /**
  * `optional`: whether a check is on the repo's optional list (optionalMatcher: exact names and `*` prefixes); `required`: checks the
  * default branch's rules require (null: the rules could not be read); `expected`: checks that must end in success on the tip whatever
- * the other lists say (AutoCraft CI in a repo whose CI AutoCraft runs): one not created yet keeps the tip pending; `workflows`: the
- * rules require a workflow of another repo to pass, which GitHub then runs on every PR.
+ * the other lists say (AutoCraft CI in a repo whose CI AutoCraft runs): one not created yet keeps the tip pending; `workflows`: whether
+ * the rules require a workflow of another repo to pass, which GitHub then runs on every PR (null: the rules could not be read).
  */
-export type TipRules = { optional: (name: string) => boolean; required: ReadonlySet<string> | null; expected?: readonly string[]; workflows?: boolean };
+export type TipRules = { optional: (name: string) => boolean; required: ReadonlySet<string> | null; expected?: readonly string[]; workflows?: boolean | null };
 /**
  * The tip as judged: its state, its first failed job, and why it is not green (null when it is). `ended`: everything that counts has
  * ended (no check, status or run still going, none waiting for approval, every required check reported); a failed tip may not have.
@@ -170,7 +170,7 @@ const NONE_SUCCEEDED = "no check succeeded (only skipped or neutral)";
 /**
  * Judges the tip from what GitHub reports on that exact commit. `failed` as soon as one job or check failed (also while its run goes
  * on), with the earliest failure as `first`; `approval` while runs wait for a maintainer's approval; `none` while nothing reported,
- * or everything ended well but no pull request workflow ran (`untested`; an expected check that passed is the repo's CI, so it ran);
+ * or everything ended well but no pull request workflow ran (`untested`);
  * `pending` while anything that counts has not ended; `green` only when everything that counts passed. A check the rules require
  * that ended skipped or neutral passes, as on GitHub. One that never reported once everything else ended stays `pending` and is named
  * in `unreported`: the repo's checks do not run on merge cars, which no PR causes. An expected check keeps the tip `pending` until it
@@ -239,7 +239,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   if (!any) return { state: "none", first: null, why: "no check has reported", ended };
   if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}`, ended };
   if (missing.length) return { state: "pending", first: null, why: `a required check never reported: ${missing.join(", ")}`, ended, ...unreported };
-  if (!expected.size && !ranFor(f.runs, "pull_request")) return { state: "none", first: null, why: "no pull request workflow has run", ended: false, untested: succeeded ? "passed" : "skipped" };
+  if (!ranFor(f.runs, "pull_request")) return { state: "none", first: null, why: "no pull request workflow has run", ended: false, untested: succeeded ? "passed" : "skipped" };
   if (!succeeded) return { state: "failed", first: { runId: 0, job: NONE_SUCCEEDED, at: now }, why: NONE_SUCCEEDED, ended };
   return { state: "green", first: null, why: null, ended };
 }
@@ -266,7 +266,7 @@ export function carChecksOf(f: TipFacts, rules: TipRules): CarCheck[] {
 // ---- failing sets -----------------------------------------------------------------
 
 /** A failing check whose log names nothing to compare: it is identified by its name and always counts as new. */
-const uncomparable = (check: string): FailingTest => ({ id: `check:${check}`, check });
+export const uncomparable = (check: string): FailingTest => ({ id: `check:${check}`, check });
 const bare = (k: string): string => (k.startsWith("test ") ? k.slice(5) : k);
 
 /** The failing tests and locations of a head's parsed failed logs, per check; a check that cannot be compared stands as itself. */
@@ -292,7 +292,7 @@ export const CONFLICT_NOTE = `${SILENT_NOTE}: GitHub starts no CI on a PR that c
 export type SilentVerdict = { kind: "wait"; until: string; note: string } | { kind: "rebuild"; note: string } | { kind: "fail"; note: string };
 
 /**
- * A car whose reading is `none` (no check reported, no run waits for approval; `untested`: only checks that are not its CI did): it waits until twice the repo's CI time, at least
+ * A car whose CI did not report (no check did; `untested`: only checks that are not its CI): it waits until twice the repo's CI time, at least
  * 30 minutes, after its PR opened; then it is rebuilt once, which opens a new PR and starts its CI again; a rebuilt car still silent
  * at its own bound fails as a failure with no culprit. Pure.
  */
@@ -349,7 +349,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo;
     const branch = o.reads?.branch ?? await branchOf(db, repo);
     let names: Set<string> | null = null;
-    let workflows = false;
+    let workflows: boolean | null = null;
     // Each side: true or false once read, null when it could not be read.
     let ruleStrict: boolean | null = null;
     let classicStrict: boolean | null = null;
@@ -361,6 +361,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         if (Array.isArray(list)) {
           names = new Set();
           ruleStrict = false;
+          workflows = false;
           for (const x of list) {
             if (x.type === "workflows") workflows = true;
             if (x.type !== "required_status_checks") continue;
@@ -422,7 +423,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   /** What a tip of the repo is judged by; one reading serves every car of a pass. */
   async function tipRules(repo: string): Promise<TipRules> {
     const [optional, rules, ours] = await Promise.all([optionalChecks(db, repo), rulesOf(repo), ciRepos(db)]);
-    return { optional: optionalMatcher(optional), required: rules.names, expected: ours.has(repo) ? [CI_CHECK_NAME] : [], workflows: !!rules.workflows };
+    return { optional: optionalMatcher(optional), required: rules.names, expected: ours.has(repo) ? [CI_CHECK_NAME] : [], workflows: rules.workflows };
   }
 
   /** Whether GitHub finds that PR `number` conflicts with its base; null while it has not worked that out, undefined when the PR is not open at `sha`, so it never will. */
@@ -433,12 +434,12 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   }
 
   /**
-   * Whether an `untested` tip has no pull request CI to wait for: neither the tip nor the default branch at `mainHead` holds a workflow
+   * Whether a tip no pull request workflow ran on has no pull request CI to wait for: neither the tip nor the default branch at `mainHead` holds a workflow
    * for pull requests, and the rules require none. A repo whose only ones are for `pull_request_target` has its CI once such a run ran.
-   * False whenever that is not known: no `mainHead`, or a clone that lacks a commit and cannot fetch it (`have`: whether it has the tip).
+   * False whenever that is not known: no `mainHead`, rules that could not be read, or a clone that lacks a commit and cannot fetch it (`have`: whether it has the tip).
    */
   async function noPrCi(repo: string, facts: TipFacts, rules: TipRules, mainHead: string | undefined, have: (git: BatchGit) => Promise<boolean>): Promise<boolean> {
-    if (rules.workflows || mainHead === undefined) return false;
+    if (rules.workflows !== false || mainHead === undefined) return false;
     let triggers: Set<PrTrigger> | null = null;
     try {
       const git = new BatchGit(deps.exec, deps.root, repo);
@@ -620,7 +621,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     }
     if (!read.length) return out;
     const rules = await tipRules(repo);
-    const all = read.map((r) => ({ ...r, judged: judgeTip(r.facts, rules, at()) }));
+    const all = read.map((r) => ({ ...r, judged: judgeTip(r.facts, rules, at()), untested: false }));
     // Runners of an earlier version take a tip on which every check was skipped for a red one: nothing failed on the car.
     const cleared = all.filter((r) => r.judged.untested && r.car.failedJob === NONE_SUCCEEDED);
     if (cleared.length) await updateCars(db, repo, cleared.map(({ car }) => ({ id: car.id, at: at(), set: { firstFailedAt: null, failedJob: null } })));
@@ -628,14 +629,13 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const build: typeof all = [];
     for (const r of all) {
       const { car, facts, judged } = r;
-      const failed = judged.state === "failed" && judged.ended && !rules.expected?.length && !ranFor(facts.runs, "pull_request");
-      if (!judged.untested && !failed) continue;
+      if (ranFor(facts.runs, "pull_request") || (judged.state === "none" && !judged.untested)) continue;
       const noneToRun = await noPrCi(repo, facts, rules, mainHead, (git) => git.haveCar({ id: car.id, commit_sha: car.tip, branch: car.branch, fork: car.fork }));
-      // A tip that failed by other checks has not ended while its CI did not run: failures the default branch has too do not let it land.
-      if (failed && !noneToRun) r.judged = { ...judged, ended: false };
-      if (failed || !noneToRun) continue;
-      if (judged.untested === "passed") r.judged = { state: "green", first: null, why: null, ended: true };
-      else build.push(r);
+      // Whatever the other checks came to, the tip has not ended while its CI did not run: failures the default branch has too do not
+      // let it land.
+      if (!noneToRun) { r.untested = true; r.judged = { ...judged, ended: false }; }
+      else if (judged.untested === "passed") r.judged = { state: "green", first: null, why: null, ended: true };
+      else if (judged.untested) build.push(r);
     }
     const silent = all.filter((r) => r.judged.state === "none" && !r.judged.untested);
     if (silent.length && (o.reads?.noCi ?? await repoHasNoCi(db, repo))) build.push(...silent);
@@ -650,10 +650,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       }
     }
     const reported = all.filter((r) => !build.includes(r));
-    // Read only for a tip whose CI did not start and whose other checks ended with no failure: a conflict is why none starts.
+    // Read only for a tip whose CI did not start: a conflict is why none starts.
     const conflicts = new Map<number, boolean | null>();
-    for (const { car, facts, judged: j } of reported) {
-      if (!car.pr || ranFor(facts.runs, "pull_request") || (j.state !== "none" && !(j.state === "pending" && j.unreported))) continue;
+    for (const { car, judged: j, untested } of reported) {
+      if (!car.pr || !(untested || j.state === "none")) continue;
       try {
         const c = await conflictsAt(repo, car.pr.number, car.tip);
         if (c !== undefined) conflicts.set(car.id, c);
@@ -668,7 +668,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (did instanceof Error) out.set(car.id, did);
       return !(out.get(car.id) instanceof Error);
     });
-    const records = judged.map(({ car, facts, judged: j }): CarRecord & { runs: CarRun[] } => {
+    const records = judged.map(({ car, facts, judged: j, untested }): CarRecord & { runs: CarRun[] } => {
       const runs = facts.runs.map((r): CarRun => ({
         runId: r.id, workflow: r.name, createdAt: r.createdAt, startedAt: r.startedAt, completedAt: r.completedAt,
         conclusion: r.status === "completed" ? r.conclusion : null, cancelled: r.conclusion === "cancelled",
@@ -677,10 +677,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       const set: CarPatch = {};
       if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
       if (j.first && car.firstFailedAt === null) { set.firstFailedAt = j.first.at; set.failedJob = j.first.job; }
-      // A note about a check that did not report is true until one does: the first check that reports takes it off. The note of a
-      // conflict stays until the car's CI runs: with the conflict gone, it tells that the CI was never started (pass.ts readCars).
-      const stuck = j.state !== "green" && !ranFor(facts.runs, "pull_request") && !!car.summary?.startsWith(CONFLICT_NOTE);
-      if (j.state !== "none" && !j.unreported && !stuck && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
+      // A note about CI that did not report is true until it does. The note of a conflict tells, with the conflict gone, that the CI was
+      // never started (pass.ts readCars).
+      if (j.state !== "none" && !j.unreported && !untested && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
       // Runs GitHub keeps at action_required after it stopped accepting their approval: a person acts, and the note says so until
       // the tip leaves `approval`.
       if (approved.get(car.id) === STALE_RUNS_NOTE) { if (car.summary !== STALE_RUNS_NOTE) set.summary = STALE_RUNS_NOTE; }
@@ -690,9 +689,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     // A failed car's AutoCraft CI run, in a repo whose CI AutoCraft runs (ownCiRun), is read in the wave that reads what is stored.
     const own = rules.expected?.length ? judged.flatMap(({ car, judged: j }) => (j.state === "failed" && car.pr ? [{ repo, number: car.pr.number, head: car.tip }] : [])) : [];
     const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
-    for (const [i, { car, judged: j }] of judged.entries()) {
+    for (const [i, { car, judged: j, untested }] of judged.entries()) {
       const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
-      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(j.untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}) });
+      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}) });
     }
     return out;
   }
