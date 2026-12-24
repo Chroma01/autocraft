@@ -1081,7 +1081,7 @@ async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
       ...(stalled !== null && nowMs - stalled >= 2 * t.runMs ? [check("stalled", "fail", stalled, `no car landed for ${minutes(nowMs - stalled)} while ${t.waiting} approved PR${t.waiting === 1 ? " waits" : "s wait"}`, "nothing lands")] : []),
       ...(t.waiting && t.oldest !== null && nowMs - t.oldest >= 4 * t.runMs ? [check("oldest", "fail", t.oldest, `the oldest approved PR has waited ${minutes(nowMs - t.oldest)} to land`, "an approved PR waits too long")] : []),
       ...(t.notices.length ? [check("waits", "warn", t.notices[0]!.since, `the merge train gets no answer about ${clip(t.notices.map((n) => n.what).join(", "), 200)}`, "the merge train waits for an answer")] : []),
-      ...(t.dropped.length ? [check("checks", "warn", null, `merge cars no longer wait for ${clip(t.dropped.join(", "), 200)}, which report on no recent PR. Set the list if that is wrong: autocraft merge expected`, "a CI check is gone")] : []),
+      ...(t.dropped.length ? [check("checks", "warn", null, `merge cars no longer wait for ${clip(t.dropped.join(", "), 200)}, which report on no recent PR. Set the list if that is wrong: autocraft-server merge expected`, "a CI check is gone")] : []),
     ];
   });
   return out.length ? out : [ok("merge-trains", "/merge-train", { group: "merge-trains" })];
