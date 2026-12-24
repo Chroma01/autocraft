@@ -533,10 +533,12 @@ export type PassCtx = {
   /** Of `paused`, the PRs whose outside findings are being judged, which a car waits for up to a bound (pass.ts judgedTooLong). */
   judged?: ReadonlySet<number>;
   /**
-   * PRs whose approved version rides in a running car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its
-   * car. They are not in `queue`: their car keeps them and lands them at that head, and no other car takes them meanwhile. Absent: none.
+   * PRs whose approved version rides in a car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its car. They
+   * are not in `queue`: their car, or the car it is rebuilt as, keeps them and lands them at that head, and no other car takes them
+   * meanwhile. The pass takes out each one whose ride it ended, and gives the others the car they moved to (riding.ts
+   * replaceWithRides). Absent: none.
    */
-  riding?: ReadonlyMap<number, Riding>;
+  riding?: Map<number, Riding>;
   /**
    * Car members merged by hand on GitHub at their car heads, by number with that head (by-hand.ts): a car whose CI started keeps
    * them, and its landing leaves them out. The landing adds one its live read finds. Absent: none, or the repo requires up-to-date branches.

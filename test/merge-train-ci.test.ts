@@ -195,14 +195,14 @@ test("a large car's start reads its members' heads in one or two light queries, 
   const members = Array.from({ length: 175 }, (_, i) => ({ number: i + 1, head: sha("5"), resolved: false }));
   const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members }], NOW, "t");
   const reads: string[] = [];
-  // Every member is open at its car head but the last, which moved on: the start stops before anything reaches GitHub.
+  // Every member is open at its car head but the last, a draft now: the start stops before anything reaches GitHub.
   const querier = { query: async (q: string) => {
     reads.push(q);
     const nums = [...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => Number(m[1]));
-    return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: n === 175 ? sha("6") : sha("5") }])) };
+    return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: n === 175, headRefOid: sha("5") }])) };
   } } as unknown as Querier;
   const r = await githubCarCi(db, { ...deps, exec: git, querier, root }).start(car!);
-  assert.deepEqual(r, { ok: false, error: MEMBER_LEFT }, "a member that moved on stops the start");
+  assert.deepEqual(r, { ok: false, error: MEMBER_LEFT }, "a member that is a draft stops the start");
   assert.ok(reads.length > 0 && reads.length <= 2, "one or two queries");
   assert.ok(reads.every((q) => !/statusCheckRollup|checkSuites|mergeable/.test(q)), "no checks or merge state are asked for");
 });

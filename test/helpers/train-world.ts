@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { setCallContext } from "../../src/agents/call.ts";
 import { savePermissions } from "../../src/data/access/index.ts";
 import { claimMergeLane, MERGE_LANE_LEASE_MS, wakeMergeLane } from "../../src/data/merge/lanes.ts";
+import { addCarRepin } from "../../src/data/merge/repins.ts";
 import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
 import type { Db } from "../../src/db/index.ts";
 import type { ExecResult } from "../../src/github/exec.ts";
@@ -52,6 +53,24 @@ export async function carWorld(n: number, cars = 1): Promise<World> {
   return w;
 }
 
+/** The one car of `w` waits for the lockfile of its repin (build task 900): its CI has not started, and it has no integration PR yet. */
+export async function awaitLockfile(db: World["db"]): Promise<void> {
+  await db.prepare("UPDATE merge_batches SET state = 'checking', pr_number = NULL, pr_url = NULL, pr_at = NULL, fork = NULL").run();
+  await db.prepare("INSERT INTO build_tasks (id, step, repo, head_sha, requires, plan, state, queued_at) VALUES (900, 'repin', 'app', ?, '{}', '[]', 'running', ?)").run(TIP, PASS_AT.toISOString());
+  await addCarRepin(db, { repo: "app", from: TIP, plan: { targets: [], movers: [] }, taskId: 900, state: "pending", at: PASS_AT.toISOString() });
+}
+
+/** The lockfile is there: the repin commit `tip` is the car's new tip. */
+export async function lockfileDone(db: World["db"], tip: string): Promise<void> {
+  await db.prepare("UPDATE merge_car_repins SET state = 'done', commit_sha = ?").run(tip);
+}
+
+/** PR `n`, in car 1, was pushed to: its approved version rides there, out of the queue. */
+export async function rideOn(db: World["db"], n: number): Promise<void> {
+  const ride = { car: 1, head: headOf(n), at: T0, approved: { login: "maint", at: T0, via: "github" }, since: T0, settled: [], outside: null, newer: [], listed: [], asked: [], fullReview: false };
+  await db.prepare("UPDATE item_state SET merge_riding = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = ?").run(JSON.stringify(ride), n);
+}
+
 /** PR `n` leaves the merge queue. */
 export async function leaveQueue(db: World["db"], n: number): Promise<void> {
   await db.prepare("UPDATE item_state SET state = 'idle', goal = NULL, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = ?").run(n);
@@ -61,10 +80,10 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
  * `green`: the cars' CI is green, else it runs. `silent`: no CI ever runs on the cars. `during`: run while the pass works, once a rebuild builds its cars and once a landing
  * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
  * `heads`: the PRs GitHub shows at another head than headOf. `back`: what lands holds those heads (commits were taken back). `threads`: the review threads of a PR. `apply`: takes each event the pass tells.
- * `ended`: when the green CI ended (T0).
+ * `ended`: when the green CI ended (T0). `lost`: PR heads GitHub no longer has, which a rebuild cannot build.
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; silent?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
@@ -140,7 +159,11 @@ export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<strin
     build: async (_git, i) => {
       await o.during?.();
       for (const p of i.prs) { await i.resolution(p.number, p.head, i.base); await i.fix?.(p.number, p.head, i.base); }
-      return { tip: tipOn(i.prs[0]!.number), merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [] };
+      const prs = i.prs.filter((p) => !o.lost?.has(p.head));
+      return {
+        tip: prs.length ? tipOn(prs[0]!.number) : i.base, merged: prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [],
+        later: i.prs.filter((p) => o.lost?.has(p.head)).map((p) => ({ ...p, why: "its head is not on GitHub any more" })),
+      };
     },
   };
   await new JobScope(JOB, () => {}).run(async () => {

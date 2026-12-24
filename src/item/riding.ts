@@ -1,5 +1,5 @@
-// The approved version of a PR that stays in its merge car after someone pushed newer commits (ItemRow.mergeRiding). The car's CI
-// tests exactly that version, so the push takes nothing from what was approved: the car goes on and lands it, and the PR stays open
+// The approved version of a PR that stays in its merge car after someone pushed newer commits (ItemRow.mergeRiding). The car is built
+// with exactly that version and tests it, so the push takes nothing from what was approved: the car goes on and lands it, and the PR stays open
 // with the newer commits, which are reviewed at once and land through a car of their own.
 import { settledFindings } from "../task/outside.ts";
 import type { Task, TaskSpec } from "../task/contract.ts";

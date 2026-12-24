@@ -754,9 +754,10 @@ export type MergeQueued = { head: string; at: string };
 export type MergePaused = MergeQueued & { judging?: string };
 
 /**
- * The approved version of a PR that stays in a merge car after someone pushed newer commits (ItemRow.mergeRiding): car `car`, whose
- * CI had started, holds the PR at `head`, which was queued at `at` under the approval `approved`. The car lands that version, and the
- * newer commits stay in the open PR, which goes through its reviews at its new head meanwhile.
+ * The approved version of a PR that stays in a merge car after someone pushed newer commits (ItemRow.mergeRiding): car `car` holds the
+ * PR at `head`, which was queued at `at` under the approval `approved`. The car lands that version, and the newer commits stay in the
+ * open PR, which goes through its reviews at its new head meanwhile. When the car is rebuilt, the write that ends it gives `car` the
+ * new one's id in the stored text, which begins with `car` and `head` (src/data/merge/train.ts rideMoves).
  *
  * The landing judges other reviewers' findings on that version by how things stood when it began to ride (`since`), as work on the
  * newer commits says nothing of it: `settled`, the findings the item's parts had settled by then (id, and the newest comment that
@@ -887,7 +888,7 @@ export type ItemRow = {
    */
   mergePaused?: MergePaused | null;
   /**
-   * Set while a merge car whose CI started keeps the PR at the head it was approved at, after someone else's push moved the PR's head
+   * Set while a merge car keeps the PR at the head it was approved at, after someone else's push moved the PR's head
    * (src/item/riding.ts ridingOf): the train and its guards take that version as queued (mergeRowAt), and next() queues no newer head
    * until the car landed or ended. Absent or null: none.
    */

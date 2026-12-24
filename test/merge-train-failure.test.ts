@@ -386,6 +386,40 @@ test("a triage's fix for a PR pushed to since brings no rebuild, so the paused c
   }
 });
 
+test("a split and a rebuild take an approved version along that rides in the car, but into no car that needs a resolution of it or a CI fix", async () => {
+  type In = Parameters<typeof REBUILD.build>[1];
+  const conflicts = async (git: BatchGit, i: In) => ({ ...await REBUILD.build(git, { ...i, prs: i.prs.filter((p) => p.number !== 1) }), unresolved: i.prs.filter((p) => p.number === 1).map((p) => ({ ...p, base: i.base })) });
+  // The fix was made with the commits of #1.
+  const fixed = async (git: BatchGit, i: In) => {
+    const r = await REBUILD.build(git, i);
+    return { ...r, merged: r.merged.map((m) => ({ ...m, ...(m.number === 2 && i.prs.length === 2 ? { fix: 5 } : {}) })) };
+  };
+  for (const [how, build, stays] of [["split", REBUILD.build, true], ["rebuild", REBUILD.build, true], ["rebuild", conflicts, false], ["rebuild", fixed, false]] as const) {
+    const db = await migrated();
+    try {
+      const [red] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1), member(2)], state: "open" }], AT, "test");
+      const ride = { car: red!.id, head: "head1", at: AT, approved: { login: "ann", at: AT, via: "github" }, since: AT, settled: [], outside: null, newer: ["new1"], listed: [], asked: [], fullReview: false } as Riding["ride"];
+      const q = queryDb(db);
+      await q.run(q.k.insertInto("main.item_state").values({ repo: REPO, number: 1, kind: "pr", state: "waiting", wait_kind: "ci", wait_ref: "batch:1", wait_since: AT, wait_detail: "{}", goal: "merge", merge_riding: JSON.stringify(ride), updated_at: AT }));
+      const w = worldOf(db, [waiting(2)]);
+      w.ctx.riding = new Map([[1, { ...waiting(1), car: red!.id, ride }]]);
+      const train = await loadTrain(db, REPO);
+      if (how === "split") await applyVerdict(w.ctx, train, red!, failed(), noFacts(), { kind: "split", parts: splitParts(red!.members, 2) }, { start: startLayers, rebuild: { ...REBUILD, build } });
+      else await rebuildFrom(w.ctx, train, 0, "main2", { text: "the default branch moved", cause: "outside" }, { ...REBUILD, build });
+      const { cars } = await loadTrain(db, REPO);
+      const holds = cars.find((c) => c.members.some((m) => m.number === 1));
+      const stored = JSON.parse((await q.get(q.k.selectFrom("main.item_state").select("merge_riding").where("number", "=", 1)))!.merge_riding!) as Riding["ride"];
+      assert.deepEqual(stored, { ...ride, car: stays ? holds!.id : red!.id }, "only its car changes, in the write that ends the old one");
+      assert.equal(!!holds, stays);
+      assert.deepEqual(cars.flatMap((c) => c.members.map((m) => m.number)).sort(), stays ? [1, 2] : [2]);
+      assert.deepEqual(w.events.flatMap((e) => (e.kind === "left-car" ? [[e.item.number, e.car]] : e.kind === "needs-resolution" ? [[e.item.number, 0]] : [])), stays ? [] : [[1, red!.id]], "it leaves its car, and no resolution is asked for a head the PR moved past");
+      assert.equal(w.ctx.riding!.get(1)?.car, holds?.id, "later steps of the pass find it there");
+    } finally {
+      await db.close();
+    }
+  }
+});
+
 test("a car whose runs could not be cancelled does not say they are cancelled", async () => {
   const db = await migrated();
   try {

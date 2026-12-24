@@ -2823,7 +2823,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
 
     // 3. next().
-    // The approved version a running car keeps after someone else's push: next() reads whether the newer head waits for that car.
+    // The approved version a car keeps after someone else's push: next() reads whether the newer head waits for that car.
     const rides = ridingOf(original, facts, evs.some((e) => e.kind === "head-moved" && !e.own), approval, said);
     if (JSON.stringify(rides) !== JSON.stringify(row1.mergeRiding ?? null)) {
       row1 = { ...row1, mergeRiding: rides };

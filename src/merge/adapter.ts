@@ -134,7 +134,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
       try {
         // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
         // merge pause, an unread check of their head or the judging of findings holds out of the queue stay in their cars until it lifts (ItemRow.mergePaused), and so does the
-        // approved version of a PR pushed to while its car runs (ItemRow.mergeRiding). Item steps take no queue lease, so all are read
+        // approved version of a PR pushed to while in a car (ItemRow.mergeRiding). Item steps take no queue lease, so all are read
         // in one snapshot: a PR that changes from one to another meanwhile is in one of them.
         // One wave reads one snapshot (Db.together). The train's own first reads go with it.
         const now = deps.train?.now() ?? new Date();
@@ -153,7 +153,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         } else {
           rows = queued;
           const [queue, more, { riding, held: switchedOff }] = await db.together(() => Promise.all([
-            rankedQueue(db, repo, rows), rows.length ? queueReads(db, repo, rows.map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), first.train, now) : {}, ridingEntries(db, repo, kept.riding),
+            rankedQueue(db, repo, rows), rows.length || kept.riding.length ? queueReads(db, repo, [...rows.map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), ...kept.riding.map((r) => ({ number: r.item.number, head: r.mergeRiding!.head, approver: runsAs(r) }))], first.train, now) : {}, ridingEntries(db, repo, kept.riding),
           ]));
           const paused = new Map([...kept.paused, ...switchedOff]);
           // The read-only mode (src/github/read-only.ts) writes nothing to GitHub: the pass is a dry run, which pushes, opens and merges nothing.
@@ -244,7 +244,8 @@ async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Prom
 /**
  * The approved versions of `rows` (`mergeKeptRows`) that ride in a car, each as its queue entry was. `held`: those a switch holds, by
  * number with their head: the automatic rule's, while the global switch or the repo's Merge switch is off (the landing's own rule,
- * src/github/guard.ts). Their items mark no pause, as next() decides on the newer commits. One wave.
+ * src/github/guard.ts). Their items mark no pause, as next() decides on the newer commits. Each has its reasons to ride in a car of
+ * its own at that version, for a rebuild that takes it along. One wave, as the queue's ranking.
  */
 async function ridingEntries(db: Db, repo: string, rows: readonly ItemRow[]): Promise<{ riding: Riding[]; held: [number, string][] }> {
   const rides = rows.flatMap((r) => {
@@ -253,13 +254,14 @@ async function ridingEntries(db: Db, repo: string, rows: readonly ItemRow[]): Pr
     return ride && row ? [{ row, ride }] : [];
   });
   if (!rides.length) return { riding: [], held: [] };
-  const [instructions, guard] = await db.together(() => Promise.all([
+  const [instructions, guard, risked] = await db.together(() => Promise.all([
     latestInstructions(db, rides.map(({ row }) => row.item), instructs, { reviewed: true }),
     rides.some(({ row }) => automatic(row)) ? loadRepoGuards(db, [repo]).then((g) => g.get(repo)) : undefined,
+    queueRisk(db, repo, rides.map(({ row }) => entryOf(row, null, undefined))),
   ]));
   const off = !(guard?.pipelineOn && guard.merge);
   return {
-    riding: rides.map(({ row, ride }) => ({ ...entryOf(row, null, instructions.get(refOf(repo, row.item.number))), car: ride.car, ride })),
+    riding: rides.map(({ row, ride }, i) => ({ ...entryOf(row, null, instructions.get(refOf(repo, row.item.number))), ...(risked[i]!.alone ? { alone: risked[i]!.alone } : {}), car: ride.car, ride })),
     held: off ? rides.flatMap(({ row, ride }) => (automatic(row) ? [[row.item.number, ride.head]] : [])) : [],
   };
 }

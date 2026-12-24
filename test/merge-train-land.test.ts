@@ -1991,14 +1991,15 @@ test("a car that holds only an approved version pushed to since holds nothing up
       if (why === "switch") await w.db.prepare("UPDATE tracked_repos SET merge_on = 0 WHERE name = ?").run(REPO);
       events = why === "switch" ? await pass([2, 3], [one.id], [], undefined, riding) : await pass([], [], [], others, riding);
     }
-    assert.ok(events.some((e) => e.kind === "left-car" && e.item.number === 1 && !e.landed), `${why}: its newer commits can join the queue`);
-    assert.deepEqual((await cars()).map((c) => [c.base, c.prs]), why === "switch" ? [[head, [3]]] : [], why);
+    // The rebuild leaves out a version a switch holds, as it leaves out a paused PR; any other goes along onto the new head.
+    assert.equal(events.some((e) => e.kind === "left-car" && e.item.number === 1), why === "switch", why);
+    assert.deepEqual((await cars()).map((c) => [c.base, c.prs]), [[head, [why === "switch" ? 3 : 1]]], why);
     assert.equal(await w.remoteMain(), head);
     await w.db.close();
   }
 });
 
-test("a car that holds only an approved version pushed to since, and whose CI does not run, does not land it and does not hold up its newer commits", async () => {
+test("a car that holds only an approved version pushed to since, and whose CI does not run, does not land it and is rebuilt with it", async () => {
   for (const why of ["conflict", "conflict over", "bound", "other checks"] as const) {
     const { w, m0, head, one, pass, cars, mainCi, untested, noRun, ride } = await conflictWorld();
     const riding = [await ride()];
@@ -2016,8 +2017,9 @@ test("a car that holds only an approved version pushed to since, and whose CI do
     } else noRun.set(one.id, why === "conflict");
     if (why === "conflict over") await updateCars(w.db, REPO, [{ id: one.id, at: T0, set: { summary: CONFLICT_NOTE } }]);
     const events = await pass([], [], [], undefined, riding);
-    assert.ok(events.some((e) => e.kind === "left-car" && e.item.number === 1 && !e.landed), `${why}: the version leaves its car`);
-    assert.deepEqual([(await cars()).length, await w.remoteMain()], [0, head], why);
+    assert.ok(!events.some((e) => e.kind === "left-car"), why);
+    const [car, ...more] = await cars();
+    assert.deepEqual([car!.id === one.id, car!.prs, more, await w.remoteMain()], [false, [1], [], head], why);
     await w.db.close();
   }
 });
@@ -2060,8 +2062,8 @@ test("a car whose CI does not start is not rebuilt while a switch holds its appr
   for (let i = 0; i < 2; i++) await queuePass([two.id]);
   assert.deepEqual((await cars()).map((c) => c.id), [one.id, two.id]);
   await flip(w.db, "repo", true);
-  const events = await queuePass([two.id]);
-  assert.ok(events.some((e) => e.kind === "left-car" && e.item.number === 1), "its newer commits go on");
+  await queuePass([two.id]);
+  assert.deepEqual((await cars()).map((c) => [c.id === one.id, c.prs]), [[false, [1]]], "the version goes along into the rebuilt car");
   await w.db.close();
 });
 

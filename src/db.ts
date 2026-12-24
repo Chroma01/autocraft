@@ -794,7 +794,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // JSON MergePaused: the head a PR held out of the merge queue only by a merge pause, an unread check of its head or findings being judged was queued at
   // (src/item/contract.ts ItemRow.mergePaused).
   ["item_state", "merge_paused", "TEXT"],
-  // JSON MergeRiding: the approved version of the PR that stays in a running merge car after a push (src/item/contract.ts ItemRow.mergeRiding).
+  // JSON MergeRiding: the approved version of the PR that stays in its merge car after a push (src/item/contract.ts ItemRow.mergeRiding).
   ["item_state", "merge_riding", "TEXT"],
   // JSON MergeLanded: the approved version of a PR that is still open which a merge car landed (src/item/contract.ts ItemRow.mergeLanded).
   ["item_state", "merge_landed", "TEXT"],

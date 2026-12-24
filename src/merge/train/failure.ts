@@ -37,7 +37,7 @@ import { addCarFix, carFixesAt, carFixesByIds, retireCarFixes } from "../../data
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { endedCarPrs, resolvingNow, TRIAGE_VERDICT_MS, triagesDone, triagesSince } from "./reads.ts";
 import { CAR_FIX_WAIT_MIN_MS } from "../../stages/registry.ts";
-import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, replaceCars, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
+import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
@@ -52,7 +52,7 @@ import { queueAuthors } from "./authors.ts";
 import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { PUSHED_SINCE, rebuildServes, ridesIn } from "./riding.ts";
+import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn } from "./riding.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
@@ -568,17 +568,21 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git, ctx.reads?.resolutions);
   const repin = input.rebuild?.build ? undefined : repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
   const fix = carFixLookup(ctx.db, ctx.repo, ctx.git, ctx.reads?.fixes);
-  const authors = await queueAuthors(ctx.db, ctx.queue, ctx.reads?.access);
+  const ended = input.ends.map((e) => e.car);
+  const rides = new Set(ended.flatMap((c) => c.members.filter((m) => carries(ctx, c, m)).map((m) => m.number)));
+  const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
   const asks = resolutionAsks(ctx.repo, ctx.git, () => resolvingNow(ctx), ctx.queue);
   const news: NewCar[] = [];
   const held = new Set<number>();
   let cur = input.base;
   for (const [i, layer] of layers.entries()) {
     if (!layer.length) continue;
-    const built = await build(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, authors, resolution, fix, log: ctx.log, ...(repin ? { repin } : {}) });
+    const base = cur;
+    const { built, left } = await buildCarrying(layer, rides, base, resolution,
+      (prs, resolution) => build(ctx.git, { repo: ctx.repo, base, prs, who: { name: actor.name, email: actor.email }, authors, resolution, fix, log: ctx.log, ...(repin ? { repin } : {}) }));
     const { asks: ask, waits } = await asks.of(built);
     for (const e of ask) await ctx.emit(e);
-    for (const l of [...built.later, ...waits]) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
+    for (const l of [...built.later, ...waits, ...left]) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
     if (!built.merged.length) continue;
     if (built.held) held.add(news.length);
     news.push({
@@ -592,10 +596,9 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
       break;
     }
   }
-  const ended = input.ends.map((e) => e.car);
   const active = await loadTrain(ctx.db, ctx.repo);
   const taken = reusePrs(prSlots(await endedCarPrs(ctx, active), ended, active.cars).filter((s) => s.car === null || !input.rebuild?.newPr?.has(s.car)), news);
-  const cars = await replaceCars(ctx.db, ctx.repo, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
+  const cars = await replaceWithRides(ctx, ended, endRows(input.ends, at), news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
   const of = input.belowCount + cars.length;
   for (const [i, car] of cars.entries()) {
     for (const m of car.members) {
@@ -680,8 +683,9 @@ export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: numb
  * car above it are rebuilt, the fix merged in its PR's place (on a moved car, recorded onto it first: fixOntoMoved). The wait ends at
  * carFixWaitMs after the ask: a session still running is cancelled (`car-fix-ended`). Null when no fix is coming (no task started, it
  * ended without one, or the wait ran out) or the fixed PR rides in the car after a push (riding.ts), so it is not queued at that head
- * again: the car is handled as any red car, with the session's verdict when it gave one (triageVerdict). The rebuild drops the other
- * members that ride, whose commits the fix was made with: the car is then rebuilt without it.
+ * again: the car is handled as any red car, with the session's verdict when it gave one (triageVerdict). A car with a fix holds no
+ * version that rides (riding.ts mayRide), and the fix was made with the commits of the other members that ride: they leave, and the
+ * car is then rebuilt without it.
  */
 async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<Train | null> {
   const task = await carFixTask(ctx, car);
@@ -735,7 +739,7 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
     : lost ? `could not be recorded onto the moved car (${lost})` : null;
   const reason = fixRebuildNote(task, missing);
   ctx.log(`  ${car.branch}: ${reason}`);
-  const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, { ...o.rebuild, ...(missing ? {} : { keepBase: true }) });
+  const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, { ...o.rebuild, drop: new Set(rides), ...(missing ? {} : { keepBase: true }) });
   await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixTask: task.id, summary: reason } }]);
   return after;
 }
@@ -1018,12 +1022,13 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     ...above.map((c) => ({ car: c, state: "superseded" as const, summary: `the car below it (${car.branch}) failed and was split`, rebuildReason: "below" as const })),
   ];
   const byNumber = new Map(ctx.queue.map((w) => [w.item.number, w]));
-  const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head;
+  const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head || carries(ctx, car, m);
   // The cars end with the parts opened in their place (startLayers), so a split stopped before that write is decided again.
   const layers = parts.map((p) => p.filter(still).map((m) => ({ number: m.number, head: m.head }))).filter((l) => l.length);
   const left: MergeEvent[] = [
     ...car.members.filter((m) => !still(m)).map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: ridesIn(ctx, car, m) ? PUSHED_SINCE : "it left the queue or has a new head" })),
-    // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left.
+    // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left. A version that rides in
+    // one of them has no place in the queue, so its PR waits for its review.
     ...above.flatMap((c) => c.members.map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: `the car below it (${car.branch}) failed and was split` }))),
   ];
   if (layers.length) await start(ctx, { below, belowCount: idx, base: car.base, root: car.root, layers, splitOf: car.id, why: `a part of ${car.branch}, which failed with no PR named`, ends, left, ...(o.rebuild ? { rebuild: o.rebuild } : {}) });
