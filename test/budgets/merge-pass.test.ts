@@ -14,8 +14,9 @@ import { forgetFactsCaches, installFactsDeps } from "../../src/item/facts.ts";
 import { withSharedReads } from "../../src/item/pass-reads.ts";
 import { mergeTeller } from "../../src/item/merge-tell.ts";
 import { forgetTold } from "../../src/merge/train/pass.ts";
+import { ENDED_RUNS } from "../../src/merge/train/reads.ts";
 import { mergeStep } from "../../src/runner/core-steps.ts";
-import { LAND_JOB, landMerge, landSetup, queuedSetup, rebuildMerge, rebuildSetup, trainMerge } from "../helpers/queue-world.ts";
+import { endedRunsSetup, LAND_JOB, landMerge, landSetup, queuedSetup, rebuildMerge, rebuildSetup, trainMerge } from "../helpers/queue-world.ts";
 import { T1 } from "../world-db.ts";
 import { asJob, expectBudget } from "./budget.ts";
 
@@ -31,7 +32,7 @@ const PASS_TRIPS = 9;
 /** Round trips a whole job may need, its lane's claim and the next jobs' queueing included. */
 const JOB_TRIPS = 20;
 /** Statements of the repo's pass today: most go out in its first two waves, where a step's read costs no round trip; nine are the quiet check's one wave. */
-const PASS_STATEMENTS = 62;
+const PASS_STATEMENTS = 63;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 
@@ -61,6 +62,35 @@ test("one repo's merge pass costs a fixed amount per queued PR it tells its plac
     assert.ok(p.statements <= PASS_STATEMENTS, `one repo's pass: ${p.statements} statements, budget ${PASS_STATEMENTS}`);
     // Round trips are counted on Postgres only.
     assert.ok(p.round_trips <= Math.min(PASS_TRIPS, MERGE_PASS_TRIPS), `one repo's pass: ${p.round_trips} round trips, budget ${PASS_TRIPS}`);
+  }
+});
+
+/**
+ * Round trips of a pass that force-cancels runs of ended cars: PASS_TRIPS, the ejection share of the ended cars, which any repo that had
+ * cars reads, and the two writes around the force-cancels, one before the first and one after the last.
+ */
+const ENDED_RUNS_TRIPS = PASS_TRIPS + 3;
+
+test("a merge pass that force-cancels the runs of ended cars costs the same round trips for one car and for many", async () => {
+  const passes: StatRow[] = [];
+  const { many } = await expectBudget("merge pass, runs of ended cars", async (k) => {
+    forgetTold();
+    const w = await endedRunsSetup(k);
+    const merge = trainMerge(w.exec);
+    return {
+      db: w.db, file: w.file,
+      run: async (on) => {
+        resetPathsForTests();
+        await asJob(on, () => mergeStep(on, AT, { querier: null, merge, send: noWrites }));
+        assert.equal(w.sent.filter((p) => p.endsWith("/force-cancel")).length, Math.min(k, ENDED_RUNS));
+        passes.push(takePaths().find((r) => r.scope === "merge:app")!);
+      },
+    };
+  }, { perUnit: PER_PR });
+  assert.ok(many.roundTrips <= JOB_TRIPS, `the merge job: ${many.roundTrips} round trips, budget ${JOB_TRIPS}`);
+  for (const p of passes) {
+    console.log(`merge pass with runs of ended cars: ${p.statements} statements, ${p.round_trips} round trips; job ${many.roundTrips}`);
+    assert.ok(p.round_trips <= ENDED_RUNS_TRIPS, `one repo's pass: ${p.round_trips} round trips, budget ${ENDED_RUNS_TRIPS}`);
   }
 });
 

@@ -7,8 +7,8 @@
 import { loadAccess, type AccessRow } from "../../data/access/index.ts";
 import { carFixesOf, resolutionsOfHeads, type CarFix, type Resolution } from "../../data/landing/index.ts";
 import {
-  loadActiveCarCi, loadCarRepinTips, loadCars, loadEndedCarBranches, loadEndedCarPrs, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openSuccessMergeChecks,
-  type EndedCarBranch, type EndedCarPr, type MergeCheckRow, type OutsidePush, type OutsideSeen, type OutsideState, type PublishFailures, type StoredCarCi, type TrainMarks,
+  loadActiveCarCi, loadCarRepinTips, loadCars, loadCarsWithRuns, loadEndedCarBranches, loadEndedCarPrs, loadOutsideSeries, loadOutsideState, loadPublishFailures, loadTrain, loadTrainMarks, openSuccessMergeChecks,
+  type CarWithRuns, type EndedCarBranch, type EndedCarPr, type MergeCheckRow, type OutsidePush, type OutsideSeen, type OutsideState, type PublishFailures, type StoredCarCi, type TrainMarks,
 } from "../../data/merge/index.ts";
 import { carTriagesDone, liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -28,6 +28,10 @@ export const TRIAGE_VERDICT_MS = 24 * 3_600_000;
 const PUBLISH_WINDOW_MS = 24 * 3_600_000;
 /** Most ended cars whose branches one pass looks at (sweep.ts). */
 export const ENDED_BRANCHES = 50;
+/** Most ended cars whose workflow runs one pass ends (ci.ts endRuns); the rest go in the next passes. */
+export const ENDED_RUNS = 10;
+/** How long after a car ended its workflow runs are looked at. */
+export const ENDED_RUNS_MS = 24 * 3_600_000;
 
 export type FirstReads = {
   /** The pass's clock: when these reads were made. */
@@ -43,6 +47,8 @@ export type FirstReads = {
   openChecks: MergeCheckRow[];
   endedBranches: EndedCarBranch[];
   endedPrs: EndedCarPr[];
+  /** The ended cars whose workflow runs may still be open, newest first. */
+  withRuns: CarWithRuns[];
   publish: PublishFailures;
   releasedAt: string | null;
   triages: Task[];
@@ -67,12 +73,12 @@ export type PassReads = FirstReads & Partial<QueueReads>;
 
 /** The pass's reads that need only the repo. One wave. */
 export async function firstReads(db: Db, repo: string, now: Date): Promise<FirstReads> {
-  const [params, train, branch, own, series, outside, marks, openChecks, endedBranches, endedPrs, publish, health, triages, noCi, carCi] = await db.together(() => Promise.all([
+  const [params, train, branch, own, series, outside, marks, openChecks, endedBranches, endedPrs, withRuns, publish, health, triages, noCi, carCi] = await db.together(() => Promise.all([
     loadParams(db, repo, now), loadTrain(db, repo), branchOf(db, repo), ownLogins(db, repo), loadOutsideSeries(db, repo), loadOutsideState(db, repo), loadTrainMarks(db, repo), openSuccessMergeChecks(db, repo),
-    loadEndedCarBranches(db, repo, ENDED_BRANCHES), loadEndedCarPrs(db, repo), publishFailures(db, repo, now), loadCoreHealth(db), carTriagesDone(db, repo, triagesSince(now)), repoHasNoCi(db, repo),
+    loadEndedCarBranches(db, repo, ENDED_BRANCHES), loadEndedCarPrs(db, repo), loadCarsWithRuns(db, repo, new Date(now.getTime() - ENDED_RUNS_MS).toISOString(), ENDED_RUNS), publishFailures(db, repo, now), loadCoreHealth(db), carTriagesDone(db, repo, triagesSince(now)), repoHasNoCi(db, repo),
     loadActiveCarCi(db, repo),
   ]));
-  return { now, params, train, branch, own, series, outside, marks, openChecks, endedBranches, endedPrs, publish, releasedAt: health.releasedAt ?? null, triages, noCi, carCi, ciUsed: new Set() };
+  return { now, params, train, branch, own, series, outside, marks, openChecks, endedBranches, endedPrs, withRuns, publish, releasedAt: health.releasedAt ?? null, triages, noCi, carCi, ciUsed: new Set() };
 }
 
 /** The pass's reads that need its queue (`queued`: each PR's head and approver). One wave, which the queue's ranking shares. */
