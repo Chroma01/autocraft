@@ -11,6 +11,8 @@
 // A tip with no workflow run whose other checks were all skipped (a review bot's) is one nothing reported on (`none`), not a red one:
 // GitHub starts no pull request CI on a PR that conflicts with its base, and every car's PR has the default branch as its base. Such a
 // reading says whether GitHub finds that conflict (`conflicts`), and the pass rebuilds the car or lets it wait (pass.ts readCars).
+// For the same reason a tip with no workflow run that would be green by other checks (a review bot's success, another CI's) is green only
+// once GitHub says that its PR merges.
 import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, type RequiredReading } from "../required-checks.ts";
 import { cancelTasks, ciRunKey, loadCiRunsAt, loadTasks, type CiConclusion, type CiRunRow, type TaskRecord } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
@@ -279,6 +281,10 @@ export const SILENT_NOTE = "no check reported on the car's PR";
 /** Summary prefix of a car whose CI GitHub does not start because its PR conflicts with the default branch (pass.ts readCars). */
 export const CONFLICT_NOTE = `${SILENT_NOTE}: GitHub starts no CI on a PR that conflicts with the default branch`;
 
+/** Why a tip other checks make green is not, with no workflow run on it: its PR conflicts, or GitHub does not say yet that it merges. */
+const noRunWhy = (conflicts: boolean | undefined): string =>
+  `no workflow run has started and ${conflicts ? "the PR conflicts with the default branch" : "GitHub has not said yet whether the PR merges"}`;
+
 export type SilentVerdict = { kind: "wait"; until: string; note: string } | { kind: "rebuild"; note: string } | { kind: "fail"; note: string };
 
 /**
@@ -412,15 +418,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return { optional: optionalMatcher(optional), required, expected: ours.has(repo) ? [CI_CHECK_NAME] : [] };
   }
 
-  async function judgeAt(repo: string, sha: string): Promise<TipJudgement> {
-    const facts = await factsAt(repo, sha);
-    return judgeTip(facts, await tipRules(repo), at());
-  }
-
-  /** Whether GitHub finds that the car's PR conflicts with the default branch; undefined while it has not worked that out for the tip. */
-  async function conflictsAt(car: Car): Promise<boolean | undefined> {
-    const pr = await json<{ mergeable?: boolean | null; head?: { sha?: string } }>(["api", `repos/${slugOf(car.repo)}/pulls/${car.pr!.number}`]);
-    return pr.head?.sha === car.tip && typeof pr.mergeable === "boolean" ? !pr.mergeable : undefined;
+  /** Whether GitHub finds that PR `number` conflicts with its base; undefined while it has not worked that out for head `sha`. */
+  async function conflictsAt(repo: string, number: number, sha: string): Promise<boolean | undefined> {
+    const pr = await json<{ mergeable?: boolean | null; head?: { sha?: string } }>(["api", `repos/${slugOf(repo)}/pulls/${number}`]);
+    return pr.head?.sha === sha && typeof pr.mergeable === "boolean" ? !pr.mergeable : undefined;
   }
 
   /** The repo-level grant for a rerun of the car's jobs: every member is in the merge queue at its car head (a person approved its merge). */
@@ -604,13 +605,16 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       }
     }
     const reported = noCi ? all.filter((r) => !silent.includes(r)) : all;
-    // Read only for a tip no workflow run started on and nothing but a run could settle: a conflict is why none starts.
+    // Read only for a tip no workflow run started on whose other checks ended with no failure: a conflict is why none starts. A tip
+    // they make green waits (`pending`) unless GitHub says that its PR merges.
     const conflicts = new Map<number, boolean>();
-    for (const { car, facts, judged: j } of reported) {
-      if (!car.pr || facts.runs.length || (j.state !== "none" && !(j.state === "pending" && j.unreported))) continue;
+    for (const r of reported) {
+      const { car, facts, judged: j } = r;
+      if (facts.runs.length || (j.state !== "none" && j.state !== "green" && !(j.state === "pending" && j.unreported))) continue;
       try {
-        const c = await conflictsAt(car);
+        const c = car.pr ? await conflictsAt(repo, car.pr.number, car.tip) : undefined;
         if (c !== undefined) conflicts.set(car.id, c);
+        if (j.state === "green" && c !== false) r.judged = { state: "pending", first: null, why: noRunWhy(c), ended: false };
       } catch (e) {
         out.set(car.id, e instanceof Error ? e : new Error(String(e)));
       }
@@ -631,8 +635,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       const set: CarPatch = {};
       if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
       if (j.first && car.firstFailedAt === null) { set.firstFailedAt = j.first.at; set.failedJob = j.first.job; }
-      // A note about a check that did not report is true until one does: the first check that reports takes it off.
-      if (j.state !== "none" && !j.unreported && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
+      // A note about a check that did not report is true until one does: the first check that reports takes it off. The note of a
+      // conflict stays until a workflow run starts: with the conflict gone, it tells that the car's CI was never started (pass.ts readCars).
+      const stuck = !facts.runs.length && !!car.summary?.startsWith(CONFLICT_NOTE);
+      if (j.state !== "none" && !j.unreported && !stuck && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
       // Runs GitHub keeps at action_required after it stopped accepting their approval: a person acts, and the note says so until
       // the tip leaves `approval`.
       if (approved.get(car.id) === STALE_RUNS_NOTE) { if (car.summary !== STALE_RUNS_NOTE) set.summary = STALE_RUNS_NOTE; }
@@ -644,7 +650,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
     for (const [i, { car, judged: j }] of judged.entries()) {
       const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
-      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(j.skippedOnly ? { skippedOnly: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}) });
+      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(j.skippedOnly || (j.state === "pending" && !j.unreported && conflicts.get(car.id)) ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}) });
     }
     return out;
   }
@@ -1104,9 +1110,18 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       return (await rulesOf(repo)).strict ?? true;
     },
 
-    async tipGreen(repo, sha): Promise<TipGreen> {
-      const judged = await judgeAt(repo, sha);
-      if (judged.state === "green") return { green: true };
+    async tipGreen(repo, sha, pr): Promise<TipGreen> {
+      const facts = await factsAt(repo, sha);
+      const judged = judgeTip(facts, await tipRules(repo), at());
+      if (judged.state === "green") {
+        if (facts.runs.length) return { green: true };
+        const conflicts = await conflictsAt(repo, pr, sha).catch((e: unknown) => {
+          log(`  ${repo}#${pr}: whether it merges could not be read: ${textOf(e)}`);
+          return undefined;
+        });
+        if (conflicts === false) return { green: true };
+        return { green: false, why: noRunWhy(conflicts), pending: true, ...(conflicts === undefined ? { again: true as const } : {}) };
+      }
       if (judged.state === "none" && !judged.skippedOnly && await repoHasNoCi(db, repo)) {
         // A repo with no CI: only a car tip whose build passed (or that has no build AutoCraft runs) is green.
         if (await tipBuildPassed(db, repo, sha)) return { green: true };

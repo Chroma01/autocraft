@@ -328,8 +328,9 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `ended`: everything on the tip that counts has ended: no run, check or status still going, none waiting for approval, and every
  * required check reported. A `failed` reading comes at the first failure and may not have ended; landing on no new failures needs it.
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
- * of a PR, so a car that did not fail waits and is never ejected or split for it. `skippedOnly`: a `none` reading on which skipped or
- * neutral checks did report: such a car is not carried in under a green one. `conflicts`: with no workflow run on the tip, whether GitHub
+ * of a PR, so a car that did not fail waits and is never ejected or split for it. `untested`: with no workflow run on the
+ * tip, only skipped or neutral checks reported, or the others passed on a PR that conflicts: such a car is not carried in under a green
+ * one. `conflicts`: with no workflow run on the tip, whether GitHub
  * finds that the car's PR conflicts with the default branch (absent: not known); GitHub starts no CI on such a PR.
  */
 /**
@@ -339,7 +340,7 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  */
 export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
 
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; skippedOnly?: true; conflicts?: boolean; ownCi?: OwnCi };
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean; ownCi?: OwnCi };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
@@ -348,8 +349,8 @@ export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFail
  */
 export type RerunStart = "started" | "again" | "used";
 
-/** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
-export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
+/** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). `again`: GitHub could not say yet; the next pass asks again. */
+export type TipGreen = { green: true } | { green: false; why: string; pending: boolean; again?: true };
 
 /**
  * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
@@ -402,8 +403,11 @@ export interface CarCi {
    * first. Absent (a stand-in): the sweep closes them one by one.
    */
   closeAll?(cars: readonly { car: Car; reason: string }[], along?: AlongWrite): Promise<void>;
-  /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
-  tipGreen(repo: string, sha: string): Promise<TipGreen>;
+  /**
+   * Whether `sha`, the head of PR `pr` (a car's integration PR, or a lone PR), has every required check green, read on that exact commit;
+   * with no workflow run on it, only while GitHub says that the PR merges.
+   */
+  tipGreen(repo: string, sha: string, pr: number): Promise<TipGreen>;
   /**
    * Whether the repo's rules require a branch up to date with the default branch before it merges (src/merge/required-checks.ts):
    * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Absent: true.
@@ -469,7 +473,8 @@ export type FailureVerdict =
  * moves to `head` with no new run: by fast-forward when the head descends from main's tip, else by a merge commit (same repos).
  */
 export type LandPlan =
-  | { kind: "none" }
+  /** `again`: a lone PR GitHub could not answer for yet; the next pass tries it again at the same heads. */
+  | { kind: "none"; again?: true }
   | { kind: "car"; car: number; tip: string; expected: string; carried: number[] }
   | { kind: "single"; item: ItemKey; head: string; expected: string };
 

@@ -18,7 +18,7 @@ import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
 import { handleOutside, isOutsidePush, outsideCap, outsideSettle, stranded, withOutsidePush } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/train/pass.ts";
-import { CAR_FIX_NOTE, CONFLICT_NOTE, NOT_GRANTED, TIP_MISSING } from "../src/merge/train/ci.ts";
+import { CAR_FIX_NOTE, CONFLICT_NOTE, githubCarCi, NOT_GRANTED, TIP_MISSING } from "../src/merge/train/ci.ts";
 import { startLayers } from "../src/merge/train/failure.ts";
 import { CAR_PUBLISH_TRIES, OUTSIDE_HISTORY_MAX, OUTSIDE_HOLD_MAX_MS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
@@ -1846,7 +1846,7 @@ test("a car whose PR GitHub finds in conflict, so no CI starts, waits for the ca
     return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
   };
   const running = { state: "pending" as const, runs: [], first: null, at: T0, ended: false };
-  const stuck = { ...running, state: "none" as const, skippedOnly: true as const, conflicts: true };
+  const stuck = { ...running, state: "none" as const, untested: true as const, conflicts: true };
   let reading: (id: number) => CarCiReading = () => running;
   const pass = async () => {
     const r = await trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { build: build as never, who: { name: "t", email: "t@example.com" } } } }, {
@@ -1876,5 +1876,49 @@ test("a car whose PR GitHub finds in conflict, so no CI starts, waits for the ca
   assert.ok(rebuilt.every((c) => c.state === "open"), "and its CI starts in the same pass");
   reading = () => stuck;
   assert.deepEqual((await pass()).map((c) => c.id), rebuilt.map((c) => c.id), "a car on the head cannot conflict with it: it is not rebuilt again");
+  await w.db.close();
+});
+
+test("a tip a review bot alone passed, with no workflow run, lands only once GitHub says its PR merges; one that conflicts is rebuilt", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  const head = await w.commit("someone else's push", m0);
+  await w.pushMain(head);
+  let mergeable: boolean | null = null;
+  const ok = (v: unknown) => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
+  const exec: Exec = async (cmd, args, opts) => {
+    if (cmd !== "gh") return w.exec(cmd, args, opts);
+    const path = args[1] ?? "";
+    if (path.includes("/actions/runs?")) return ok({ workflow_runs: [] });
+    if (path.includes("/check-runs?")) return ok({ check_runs: [{ name: "Review bot", status: "completed", conclusion: "success", completed_at: T0 }] });
+    if (path.endsWith("/status")) return ok({ statuses: [] });
+    if (path.includes("/rules/branches/")) return ok([]);
+    const pr = Number(/\/pulls\/(\d+)$/.exec(path)?.[1]);
+    if (pr) return ok({ mergeable, head: { sha: (await loadTrain(w.db, REPO)).cars.find((c) => c.pr?.number === pr)?.tip ?? heads.get(pr) } });
+    return { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
+  };
+  const build = async (_git: unknown, input: BuildInput) => {
+    const tip = await w.commit(`car on ${input.base.slice(0, 7)}`, input.base, ...input.prs.map((p) => p.head));
+    return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
+  };
+  const deps = { exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => new Date(Date.parse(T0) + 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain() };
+  const real = githubCarCi(w.db, deps, { log: () => {} });
+  const { ci } = fakeCi();
+  const pass = async (answer: boolean | null) => {
+    mergeable = answer;
+    // A lone PR's head is judged by the same rule.
+    assert.equal((await real.tipGreen(REPO, heads.get(1)!, 1)).green, answer === true);
+    const r = await trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { build: build as never, who: { name: "t", email: "t@example.com" } } } }, {
+      ...deps, ci: { ...ci, upToDate: async () => false, read: real.read, readAll: real.readAll!, tipGreen: real.tipGreen },
+    });
+    return { merged: r.events.flatMap((e) => (e.kind === "merged" ? [e.item.number] : [])).sort(), cars: (await loadTrain(w.db, REPO)).cars };
+  };
+  const unknown = await pass(null);
+  assert.deepEqual([unknown.merged, unknown.cars.map((c) => c.id)], [[], cars.map((c) => c.id)], "with no answer yet the cars wait as they are");
+  const conflicting = await pass(false);
+  assert.deepEqual(conflicting.merged, []);
+  assert.equal(await w.remoteMain(), head, "nothing lands");
+  assert.equal(conflicting.cars[0]!.base, head, "the cars are rebuilt on the default branch's head");
+  assert.deepEqual((await pass(true)).merged, [1, 2], "a PR that merges lands with no workflow run");
   await w.db.close();
 });

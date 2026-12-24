@@ -214,8 +214,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     // failure step reran, rebuilt or ended has no reading that describes its runs any more, so it does not land in this pass.
     const green = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
     // A car whose own CI failed this pass is not carried under a green car above it, also when the failure step reran it. Nor is one
-    // whose checks were all skipped with no workflow run.
-    const failed = new Set([...read.skippedOnly, ...[...read.readings].filter(([, r]) => r.state === "failed").map(([id]) => id)]);
+    // no workflow run started on whose other checks were all skipped, or passed on a PR that conflicts.
+    const failed = new Set([...read.untested, ...[...read.readings].filter(([, r]) => r.state === "failed").map(([id]) => id)]);
     // The bottom cars whose PRs were all merged by hand have nothing to land: they go with a car above them that has.
     for (const c of stackOf(train)) {
       if (!allByHand(ctx, c)) break;
@@ -227,6 +227,11 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       // PRs ejected or landed in this pass are still in the queue snapshot: none of them lands as a car of one.
       const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
       if (await singleDue(ctx, first, mainHead)) plan = await singleLanding(ctx, train, mainHead, gone);
+      if (plan.kind === "none" && plan.again) {
+        landing = true;
+        delete ctx.marks?.single[first!.item.number];
+        await saveMarks(ctx);
+      }
     }
     if (plan.kind !== "none") {
       landing = true;
@@ -727,11 +732,12 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
  * waits for the cars below: each car's PR is compared with the default branch, which does not hold those cars yet. GitHub's answer
  * counts beside AutoCraft's own check of the cars (outside.ts acceptOutside): the two differ where the histories have several merge
  * bases (a car's PR branched off a newer default branch than the car's root). Once the conflict is gone, nothing starts the CI of a PR
- * that did not change, so the car is rebuilt at once on a new PR. `skippedOnly`: the cars with such a reading.
+ * that did not change, so the car is rebuilt at once on a new PR, also when other checks make its tip green by then. `untested`: the
+ * cars with such a reading.
  */
-async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: RebuildOptions): Promise<{ train: Train; readings: Map<number, CarCiReading>; skippedOnly: Set<number> }> {
+async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: RebuildOptions): Promise<{ train: Train; readings: Map<number, CarCiReading>; untested: Set<number> }> {
   const readings = new Map<number, CarCiReading>();
-  const skippedOnly = new Set<number>();
+  const untested = new Set<number>();
   const stack = stackOf(train);
   // Held runs are approved for the PRs a car still lands: one merged by hand is in no queue.
   const read = await readEach(ctx, stack.filter((c) => c.state === "open").map((c) => landingPart(ctx, c)));
@@ -752,19 +758,19 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
       continue;
     }
     let r: CarCiReading = got;
-    if (r.skippedOnly) skippedOnly.add(car.id);
+    if (r.untested) untested.add(car.id);
     // On a stack built on the head no tip conflicts: GitHub's answer is from before the branch or the PR moved.
     if (r.conflicts && stack[0]!.base !== mainHead) {
       if (stack.slice(0, idx).some((c) => c.tip !== c.base && !allByHand(ctx, c))) { wait(car, `${CONFLICT_NOTE}; it waits for the cars below`); continue; }
       wait(car, `${CONFLICT_NOTE}; it is rebuilt on its head`);
       await noted();
-      return { train: await rebuildOnHead(ctx, train, car, mainHead, rebuild), readings, skippedOnly };
+      return { train: await rebuildOnHead(ctx, train, car, mainHead, rebuild), readings, untested };
     }
     if (r.conflicts === false && car.summary?.startsWith(CONFLICT_NOTE)) {
       await noted();
       const text = "its PR no longer conflicts with the default branch; rebuilt to start its CI";
       ctx.log(`  ${car.branch}: ${text}`);
-      return { train: await rebuildUnder(ctx, train, idx, car.base, { text, cause: "silent" }, { ...rebuild, silent: true }), readings, skippedOnly };
+      return { train: await rebuildUnder(ctx, train, idx, car.base, { text, cause: "silent" }, { ...rebuild, silent: true }), readings, untested };
     }
     // A failed car goes on to failure handling (a PR that breaks a workflow file also leaves its checks unreported); it cannot land
     // while the check is missing, and failure.ts names this wait when nothing new failed.
@@ -777,7 +783,7 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
       // Right after its start no check has reported yet, which says nothing.
       if (v.kind === "wait") { if (!startedNow(car)) wait(car, v.note); continue; }
       // A moved car above it that waits for its triage is rebuilt in its place with its triage kept (outside.ts rebuildUnder).
-      if (v.kind === "rebuild") { await noted(); return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, silent: true }), readings, skippedOnly }; }
+      if (v.kind === "rebuild") { await noted(); return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, silent: true }), readings, untested }; }
       const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
       notes.push({ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH });
       r = { ...r, state: "failed", first, ended: true };
@@ -786,7 +792,7 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
     readings.set(car.id, r);
   }
   await noted();
-  return { train, readings, skippedOnly };
+  return { train, readings, untested };
 }
 
 /**

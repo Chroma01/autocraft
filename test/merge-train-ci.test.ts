@@ -77,17 +77,17 @@ test("a tip is green only when every run and check on that exact commit ended an
   };
   const { db, deps } = await setup(tips, ["test"]);
   const ci = githubCarCi(db, deps);
-  assert.deepEqual(await ci.tipGreen("app", sha("a")), { green: true }, "everything passed");
-  const pending = await ci.tipGreen("app", sha("b"));
+  assert.deepEqual(await ci.tipGreen("app", sha("a"), 1), { green: true }, "everything passed");
+  const pending = await ci.tipGreen("app", sha("b"), 1);
   assert.equal(pending.green, false, "a run still going is not green");
   assert.ok(!pending.green && pending.pending, "and it is still pending");
-  const failed = await ci.tipGreen("app", sha("c"));
+  const failed = await ci.tipGreen("app", sha("c"), 1);
   assert.ok(!failed.green && !failed.pending, "a failed required run is not green and not pending");
-  assert.equal((await ci.tipGreen("app", sha("d"))).green, true, "a required check that was skipped passes, as on GitHub");
-  const unreported = await ci.tipGreen("app", sha("8"));
+  assert.equal((await ci.tipGreen("app", sha("d"), 1)).green, true, "a required check that was skipped passes, as on GitHub");
+  const unreported = await ci.tipGreen("app", sha("8"), 1);
   assert.ok(!unreported.green && unreported.pending, "a required check that never reported holds the tip as pending, not failed");
-  assert.equal((await ci.tipGreen("app", sha("e"))).green, false, "a cancelled run is not green");
-  assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");
+  assert.equal((await ci.tipGreen("app", sha("e"), 1)).green, false, "a cancelled run is not green");
+  assert.equal((await ci.tipGreen("app", sha("f"), 1)).green, false, "a commit nothing reported on is not green");
 });
 
 test("a repo whose optional list holds only a workflow prefix reads its car green while a shard of that workflow runs or failed", async () => {
@@ -265,7 +265,7 @@ test("a tip with no workflow run and only a skipped check has no report, with wh
   assert.deepEqual(await read(1), ["none", false]);
   assert.deepEqual(await read(2), ["failed", undefined], "a workflow that ran and skipped every job tested nothing");
   assert.equal((await loadCars(db, [cars[0]!.id])).get(cars[0]!.id)!.firstFailedAt, null, "nothing failed on the car");
-  assert.equal((await ci.tipGreen(repo, stuck)).green, false);
+  assert.equal((await ci.tipGreen(repo, stuck, 1)).green, false);
 });
 
 test("in a repo whose CI AutoCraft runs, the tip waits for its AutoCraft CI check and only its success passes", () => {
