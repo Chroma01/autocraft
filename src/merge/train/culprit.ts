@@ -77,6 +77,9 @@ export const modelCulpritCalls: CulpritCalls = {
 /** The log tails of a failure as one text, for the trace. */
 const tailsOf = (f: CiFailure): string => f.checks.flatMap((c) => c.steps.map((s) => s.tail)).join("\n");
 
+/** Whether the failure names a location, without which the trace reads no commit. */
+export const traceable = (f: CiFailure): boolean => failureLocations(tailsOf(f), 1).length > 0;
+
 /**
  * The PRs the failure's locations trace to in red car `car` (no model): a blamed line in exactly one member's commits, or a located
  * file only one member changed. None when the trace names none, all of the members of a car of several, or more than MAX_SUSPECTS:

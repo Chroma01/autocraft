@@ -158,15 +158,17 @@ async function restoreOrGet(db: Db, g: Git, repo: string, sha: string, get: () =
  * for a reason other than GitHub lacking the commit (false is only that).
  */
 export async function haveCommit(db: Db, g: Git, repo: string, sha: string): Promise<boolean> {
-  const get = async (): Promise<boolean> => {
-    const r = await g.fetchCommitChecked(ownerOf(repo), ghNameOf(repo), sha);
-    if (r.have) return true;
-    if (r.failed === null) return false;
-    const e = new Error(r.failed);
-    if (commitGone(e)) return false;
-    throw fetchFailure(e);
-  };
-  return await holds(g, sha) || await restoreOrGet(db, g, repo, sha, get);
+  return await holds(g, sha) || await restoreOrGet(db, g, repo, sha, () => haveGithubCommit(g, repo, sha));
+}
+
+/** haveCommit for a commit GitHub has, such as a PR's head: the database is not asked for it. */
+export async function haveGithubCommit(g: Git, repo: string, sha: string): Promise<boolean> {
+  const r = await g.fetchCommitChecked(ownerOf(repo), ghNameOf(repo), sha);
+  if (r.have) return true;
+  if (r.failed === null) return false;
+  const e = new Error(r.failed);
+  if (commitGone(e)) return false;
+  throw fetchFailure(e);
 }
 
 /**

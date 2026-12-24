@@ -19,6 +19,7 @@ import { JobEndedError } from "../../runner/job-scope.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX } from "../../stages/registry.ts";
 import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
 import { BatchGit } from "../batch-git.ts";
+import { baseLookup } from "./commits.ts";
 import { mergeCheckOn } from "../check.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
@@ -303,7 +304,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     const main = train.main?.sha ?? mainHead;
     // One asker for both builds: a PR the second build leaves out waits for a resolution the first asked for.
     const asks = resolutionAsks(repo, ctx.git, () => resolvingNow(ctx), ctx.queue);
-    let built = await buildAndStart(ctx, train, decision.layers, main, branch, asks, rebuild.who);
+    let built = await buildAndStart(ctx, train, decision.layers, main, asks, rebuild.who);
     let again: CloseDecision | null = null;
     if (built.empty) {
       // The build left out every PR the car took, each for a reason of its own (a resolution asked or waited for, a head it could not
@@ -311,7 +312,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       // not a pass later. Once only: a pass builds at most twice.
       const tried = new Set(decision.layers.flat().map((w) => w.item.number));
       again = closeOf(train, waitingOf(train).filter((w) => !tried.has(w.item.number)), params, now);
-      if (again.close) built = await buildAndStart(ctx, train, again.layers, main, branch, asks, rebuild.who);
+      if (again.close) built = await buildAndStart(ctx, train, again.layers, main, asks, rebuild.who);
     }
     train = built.train;
     const after = closeOf(train, waitingOf(train), params, now);
@@ -381,7 +382,6 @@ async function keepUnstarted(ctx: PassCtx, train: Train): Promise<void> {
 async function takeUnstarted(ctx: PassCtx, train: Train): Promise<void> {
   for (const c of unstarted(train)) {
     try {
-      await ctx.git.init();
       if (!await ctx.git.hasCommit(c.tip)) await restoreUnpushed(ctx.db, ctx.git, ctx.repo, c.tip);
     } catch (e) {
       ctx.log(`  ${c.branch}: its tip ${short(c.tip)} could not be put into the git cache: ${errorOf(e)}`);
@@ -741,18 +741,20 @@ async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], 
  */
 async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Promise<string | null> {
   const car = stack[idx]!;
-  const below = idx > 0 ? stack[idx - 1]! : null;
   try {
-    await ctx.git.init();
-    if (!await ctx.git.hasCommit(car.base)) {
-      if (below) await ctx.git.haveCar({ id: below.id, commit_sha: below.tip, branch: below.branch, fork: below.fork });
-      else await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await defaultBranch(ctx));
-    }
-    if (await ctx.git.hasCommit(car.base)) return null;
+    if (await haveBase(ctx, car.base, idx > 0 ? stack[idx - 1]! : null)) return null;
     return `its base ${short(car.base)} could not be fetched`;
   } catch (e) {
     return `its base ${short(car.base)} could not be fetched: ${errorOf(e)}`;
   }
+}
+
+/** Whether the clone has `base`, fetched when it lacks it: with the default branch, or with the branch the car `below` was pushed to. */
+async function haveBase(ctx: PassCtx, base: string, below: Car | null): Promise<boolean> {
+  if (await ctx.git.hasCommit(base)) return true;
+  if (below) await ctx.git.haveCar({ id: below.id, commit_sha: below.tip, branch: below.branch, fork: below.fork });
+  else await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await defaultBranch(ctx));
+  return await baseLookup(ctx)(base);
 }
 
 /**
@@ -768,7 +770,7 @@ async function buildAgain(ctx: PassCtx, car: Car, rebuild: RebuildOptions, repin
     // A car that holds a version that rides took no CI fix (riding.ts buildCarrying).
     const look = lookupsBut(rides, { resolution: resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions), fix: rides.size ? async () => null : carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes) });
     const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
-    const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, ...look, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
+    const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, haveBase: baseLookup(ctx), prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, ...look, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
     return built.tip === car.tip && !built.later.length && !built.unresolved.length && !built.held && built.merged.length === car.members.length;
   } catch (e) {
     ctx.log(`  ${car.branch}: could not be built again on ${short(car.base)}: ${errorOf(e)}`);
@@ -1055,7 +1057,7 @@ async function saveMarks(ctx: PassCtx): Promise<void> {
  * resolution ask for one (`asks`); PRs the builder put off stay queued. `retry`: nothing was built because git failed; the next pass
  * tries again. `empty`: the build left out every PR of the layers.
  */
-async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], main: string, branch: string, asks: ResolutionAsks, author?: { name: string; email: string }): Promise<{ train: Train; retry: boolean; repin?: true; empty?: true }> {
+async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], main: string, asks: ResolutionAsks, author?: { name: string; email: string }): Promise<{ train: Train; retry: boolean; repin?: true; empty?: true }> {
   const repo = ctx.repo;
   const stack = stackOf(train);
   const top = stack.length ? stack[stack.length - 1]! : null;
@@ -1066,9 +1068,9 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     if (r && r.from === top.tip && r.state !== "done") return { train, retry: false, repin: true };
   }
   try {
-    if (!await ctx.git.hasCommit(base)) await ctx.git.fetchMain(ownerOf(repo), ghNameOf(repo), branch);
+    if (!await haveBase(ctx, base, top)) throw new Error("GitHub does not have it any more");
   } catch (e) {
-    ctx.log(`merge ${repo}: the default branch could not be fetched: ${errorOf(e)}; waits`);
+    ctx.log(`merge ${repo}: the car's base ${short(base)} could not be fetched: ${errorOf(e)}; waits`);
     return { train, retry: true };
   }
   const red = layers[0]?.length === 1 && layers[0][0]!.redMain !== null ? layers[0] : null;
@@ -1083,7 +1085,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     let cur = base;
     for (const g of groups) {
       if (!g.length) continue;
-      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution, fix, repin, log: ctx.log });
+      const b = await buildBurst(ctx.git, { repo, base: cur, haveBase: baseLookup(ctx), layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution, fix, repin, log: ctx.log });
       const { asks: ask, waits } = await asks.of({ merged: b.cars.flatMap((c) => c.merged), unresolved: b.unresolved });
       for (const e of ask) await ctx.emit(e);
       for (const l of [...b.later, ...waits]) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);

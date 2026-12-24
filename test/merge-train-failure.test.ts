@@ -54,7 +54,7 @@ function worldOf(db: Db, queue: Waiting[]): World {
     close: async () => {},
     start: async () => ({ ok: true, pr: { number: 900, url: "https://example.test/pr/900" }, fork: `org/${REPO}`, at: LATER }),
   } as unknown as CarCi;
-  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }), keepCar: async () => {} } as unknown as BatchGit;
+  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }), keepCar: async () => {}, missing: async () => [] } as unknown as BatchGit;
   const ctx: PassCtx = {
     db, repo: REPO, ci, git, params: PARAMS, queue, now: new Date(LATER), dryRun: false,
     deps: { exec: async () => ({ code: 1, stdout: "", stderr: "" }), querier: {} as PassCtx["deps"]["querier"], now: () => new Date(LATER), root: "", mainHead: async () => null },

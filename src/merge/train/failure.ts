@@ -39,6 +39,7 @@ import { endedCarPrs, resolvingNow, TRIAGE_VERDICT_MS, triagesDone, triagesSince
 import { CAR_FIX_WAIT_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
+import { failReason, GitKilledError } from "../../github/git.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { ciReportBoundMs, type FailingTest } from "../../item/contract.ts";
@@ -55,7 +56,8 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
-import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
+import { baseLookup, CarUnreadError, haveCars, haveRebuildBase, readingCar } from "./commits.ts";
+import { culpritAsk, culpritsOf, modelCulpritCalls, traceable, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot, targetsOf } from "./redmain.ts";
 import { carFixLookup, madeWithOthers, resolutionAsks, resolutionLookup } from "./resolve.ts";
@@ -409,6 +411,8 @@ export async function carryOutTriages(ctx: PassCtx, train: Train, readings: Read
     if (out.length) ctx.log(`merge ${ctx.repo}: the triage in task #${t.task.id} names culprits not ejected now: ${out.join("; ")}`);
   }
   if (!culprits.length) return train;
+  const from = stack.findIndex((c) => culprits.some(({ culprit: x }) => x.car === c.id));
+  if (from >= 0) await haveRebuildBase(ctx, stack[from]!.base);
   const at = ctx.now.toISOString();
   await recordEjections(ctx.db, culprits.map(({ culprit: c }) => ({ repo: ctx.repo, number: c.number, head: c.head, car: c.car, at, source: c.source, reason: c.reason })));
   for (const { culprit: c, failing } of culprits) {
@@ -417,7 +421,6 @@ export async function carryOutTriages(ctx: PassCtx, train: Train, readings: Read
   await ctx.kept?.();
   ctx.log(`merge ${ctx.repo}: ejected ${culprits.map(({ culprit: c }) => `#${c.number} (${c.reason})`).join("; ")}`);
   const names = culprits.map(({ culprit: c }) => c.number);
-  const from = stack.findIndex((c) => culprits.some(({ culprit: x }) => x.car === c.id));
   if (from < 0) return train;
   const drop = new Set(names);
   const summary = `${list(names)} ${names.length === 1 ? "is" : "are"} ejected on the model triage of the failure, and the cars from here up are rebuilt without ${names.length === 1 ? "it" : "them"}`;
@@ -486,13 +489,9 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   };
   const traced = async (c: Car): Promise<Culprit[]> => {
     const f = await logOf(c);
-    if (!f) return [];
-    try {
-      return await traceCulprits(ctx.git, c, f);
-    } catch (e) {
-      ctx.log(`  ${c.branch}: the failure could not be traced: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 120)}`);
-      return [];
-    }
+    if (!f || !traceable(f)) return [];
+    await haveCars(ctx, [c]);
+    return await readingCar(() => traceCulprits(ctx.git, c, f));
   };
   const alone = car.members.length === 1;
   // A car of one built on the default branch whose failing set there is not read: its trace could name a failure the branch has too,
@@ -529,6 +528,7 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   if (!calls || belowRunning || ctx.dryRun) return facts;
   for (const c of aboveCars) await logOf(c);
   await logOf(car);
+  if (logs.has(car.id)) await haveCars(ctx, cars);
   const ask = await culpritAsk(ctx.db, ctx.git, car, aboveCars, logs);
   if (!ask) return facts;
   const id = await calls.ask(ctx.db, ask);
@@ -579,7 +579,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     if (!layer.length) continue;
     const base = cur;
     const { built, left } = await buildCarrying(layer, rides, { resolution, fix },
-      (prs, look) => build(ctx.git, { repo: ctx.repo, base, prs, who: { name: actor.name, email: actor.email }, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
+      (prs, look) => build(ctx.git, { repo: ctx.repo, base, prs, haveBase: baseLookup(ctx), who: { name: actor.name, email: actor.email }, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
     const { asks: ask, waits } = await asks.of(built);
     for (const e of ask) await ctx.emit(e);
     for (const l of [...built.later, ...waits, ...left]) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: whyLeft(rides, l.number, l.why) });
@@ -775,6 +775,7 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
 async function askCarFix(ctx: PassCtx, train: Train, car: Car, facts: RedFacts, o: FailureOptions): Promise<Train | null> {
   const last = car.members[car.members.length - 1]!;
   const failing = facts.failing === "unread" ? [] : facts.failing;
+  await haveCars(ctx, [car]);
   // The commit before the last PR's merge: the car's tip is that merge, and the fix is kept onto what it merges onto.
   const parent = await ctx.git.git(["rev-parse", "--verify", "--quiet", `${car.tip}^1`]);
   const base = parent.code === 0 ? parent.stdout.trim() : "";
@@ -870,6 +871,7 @@ async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string 
   if (!last || !commit) return "the triage's result names no fix commit";
   const fix = (await carFixesAt(ctx.db, { repo: ctx.repo, number: last.number }, last.head)).find((f) => f.commit === commit);
   if (!fix) return `no car fix of #${last.number} is recorded for commit ${commit.slice(0, 7)}`;
+  await haveCars(ctx, [car]);
   const parent = await ctx.git.git(["rev-parse", "--verify", "--quiet", `${car.tip}^1`]);
   const base = parent.code === 0 ? parent.stdout.trim() : "";
   if (!base) return `the car's tip ${car.tip.slice(0, 7)} is not in the cache`;
@@ -1013,6 +1015,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
       for (const c of verdict.culprits) await ctx.emit({ kind: "dry-run", item: { repo: ctx.repo, number: c.number }, head: c.head, would: `eject from car ${car.branch}: ${c.reason}` });
       return train;
     }
+    await haveRebuildBase(ctx, car.base);
     await requeue(ctx, facts.wrong);
     await recordEjections(ctx.db, verdict.culprits.map((c) => ({ repo: ctx.repo, number: c.number, head: c.head, car: c.car, at, source: c.source, reason: c.reason })));
     const failingOf = (id: number): FailingTest[] => (id === car.id ? (facts.failing === "unread" ? [] : facts.failing) : facts.above.find((a) => a.car.id === id)?.failing ?? []);
@@ -1033,6 +1036,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   // split
   const parts = verdict.parts;
   if (ctx.dryRun) return dry(`split car ${car.branch} into ${parts.length} stacked parts`);
+  await haveRebuildBase(ctx, car.base);
   await requeue(ctx, facts.wrong);
   const summary = `its CI failed and no PR was named; split into ${parts.length} stacked parts`;
   const ends: CarEnd[] = [
@@ -1071,21 +1075,20 @@ const fileOf = (location: string): string => location.replace(/:\d+(?::\d+)?$/, 
 async function outsideOf(ctx: PassCtx, car: Car, facts: RedFacts): Promise<FailingTest[]> {
   if (facts.failing === "unread" || car.summary?.startsWith(OUTSIDE_NOTE)) return [];
   const cars = [{ car, failing: facts.failing }, ...facts.above.filter((a) => a.failing.length)];
-  try {
+  await haveCars(ctx, cars.map((c) => c.car));
+  return await readingCar(async () => {
     const rows = [];
     for (const c of cars) {
       const files = new Set<string>();
       for (const m of c.car.members) {
         const r = await ctx.git.git(["diff", "--name-only", "--no-renames", `${c.car.base}...${m.head}`]);
+        if (r.signal) throw new GitKilledError(`git diff failed: ${failReason(r)}`);
         if (r.code === 0) for (const f of r.stdout.split("\n")) if (f.trim()) files.add(f.trim());
       }
       rows.push({ car: c.car, failing: c.failing, explained: c.failing.filter((t) => !t.location || files.has(fileOf(t.location))) });
     }
     return outsideFailures(rows);
-  } catch (e) {
-    ctx.log(`  ${car.branch}: the outside check failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 120)}`);
-    return [];
-  }
+  });
 }
 
 /**
@@ -1116,6 +1119,25 @@ async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<num
  */
 export async function handleFailures(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions = {}): Promise<FailureOutcome> {
   await settleGreen(ctx, train, readings);
+  try {
+    return await handleRed(ctx, train, readings, o);
+  } catch (e) {
+    if (!(e instanceof CarUnreadError)) throw e;
+    const car = train.cars.find((c) => c.burstId !== null && readings.get(c.id)?.state === "failed");
+    ctx.log(`  ${car?.branch ?? `merge ${ctx.repo}`}: ${UNREAD_NOTE}: ${e.message}`);
+    if (ctx.dryRun) return { train, red: null };
+    // A note other steps go by stays (the triage's wait, the red-main check).
+    if (car && car.summary !== UNREAD_NOTE && ![CAR_FIX_NOTE, NO_CAR_FIX, OUTSIDE_NOTE].some((n) => car.summary?.startsWith(n))) {
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { summary: UNREAD_NOTE }, onlyIf: ACTIVE_BATCH }]);
+    }
+    return { train: await loadTrain(ctx.db, ctx.repo), red: null };
+  }
+}
+
+/** A red car waits with this while its commits cannot be read or fetched (commits.ts CarUnreadError): the next pass tries again. */
+const UNREAD_NOTE = "its CI failed; it waits until its commits can be read";
+
+async function handleRed(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions): Promise<FailureOutcome> {
   // A triage's culprits leave first: the cars they ride in may still run, and a red car they rode in is gone after.
   train = await carryOutTriages(ctx, train, readings, o);
   // After the red car's turn: a verdict that ends or rebuilds the paused cars leaves nothing to resume.

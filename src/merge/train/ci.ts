@@ -883,10 +883,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     // The push runs git in the cache: a cache that lost the tip (or was removed) can never push it, so nothing reaches GitHub.
     const git = new BatchGit(deps.exec, deps.root, repo);
     let ready: Car[] = [];
-    let inited: Promise<unknown> | null = null;
     for (const car of cars) {
       try {
-        await (inited ??= git.init());
         if (await git.hasCommit(car.tip)) ready.push(car);
         else refuse(car, TIP_MISSING);
       } catch (e) {

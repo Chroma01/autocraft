@@ -61,6 +61,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED, UNREPORTED_NOTE } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
+import { baseLookup } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
@@ -211,9 +212,13 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
   const stack = stackOf(train);
   if (!stack.length) return -1;
   if (stack[0]!.base !== mainHead) {
-    const anc = await ctx.git.git(["merge-base", "--is-ancestor", stack[0]!.base, mainHead]);
+    const base = stack[0]!.base;
+    const holds = () => ctx.git.git(["merge-base", "--is-ancestor", base, mainHead]);
+    let anc = await holds();
+    // A base the default branch lost did not come with its fetch.
+    if (anc.code > 1 && !await ctx.git.hasCommit(base) && await baseLookup(ctx)(base)) anc = await holds();
     if (anc.code === 1) return 0;
-    if (anc.code !== 0) throw new Error(`the ancestry of ${short(stack[0]!.base)} could not be read: ${anc.stderr.replace(/\s+/g, " ").trim().slice(0, 160)}`);
+    if (anc.code !== 0) throw new Error(`the ancestry of ${short(base)} could not be read: ${anc.stderr.replace(/\s+/g, " ").trim().slice(0, 160)}`);
   }
   for (const [i, c] of stack.entries()) {
     if (c.tip === c.base) continue;
@@ -629,7 +634,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     for (const [i, l] of layers.entries()) {
       const base = tip;
       const { built, left } = await buildCarrying(l.members.map((m) => ({ number: m.number, head: m.head })), new Set(carried.keys()), { resolution, fix },
-        (prs, look) => build(ctx.git, { repo, base, prs, who, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
+        (prs, look) => build(ctx.git, { repo, base, haveBase: baseLookup(ctx), prs, who, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
       const { asks: ask, waits } = await asks.of(built);
       for (const e of ask) await ctx.emit(e);
       // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache), or one whose

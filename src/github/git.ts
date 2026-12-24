@@ -92,6 +92,8 @@ export class GitKilledError extends Error {
   }
 }
 
+type GitOpts = { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number };
+
 export class Git {
   readonly dir: string;
   /** How many git processes this instance has started, retries included. */
@@ -102,12 +104,17 @@ export class Git {
     this.dir = join(root, repo);
   }
 
+  /** command(): a subclass may prepare the directory first. */
+  async git(args: string[], opts: GitOpts = {}): Promise<ExecResult> {
+    return this.command(args, opts);
+  }
+
   /**
    * git in the bare repository; `env` adds to the locked-down environment. With `app` the credentials are
    * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` replaces the
    * command's time limit.
    */
-  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number } = {}): Promise<ExecResult> {
+  private async command(args: string[], opts: GitOpts = {}): Promise<ExecResult> {
     const app = opts.app;
     const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
     const start: Exec = (...a) => { this.processes++; return this.run(...a); };
@@ -176,7 +183,10 @@ export class Git {
 
   /** Like git(), failing on a non-zero exit; a command ended by a signal throws GitKilledError. */
   async must(args: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
-    const r = await this.git(args, opts);
+    return this.outputOf(args, await this.git(args, opts));
+  }
+
+  private outputOf(args: string[], r: ExecResult): string {
     if (r.signal) throw new GitKilledError(`git ${args[0]} failed: ${failReason(r)}`);
     if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${failReason(r)}`);
     return r.stdout;
@@ -185,19 +195,21 @@ export class Git {
   /**
    * Makes the directory a bare repository. A first `git init` cut short (the clone directory outlives the process) leaves a
    * directory git may already take for a repository but without its config; running init again completes it. A missing
-   * repository is made under the fetch lock, so two processes never initialise one clone at once.
+   * repository is made under the fetch lock, so two processes never initialise one clone at once. Its commands run through
+   * command(), not git(), which may call it.
    */
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     if (await this.made()) return;
     await withFileLock(join(this.dir, FETCH_LOCK), async () => {
-      if (!(await this.made())) await this.must(["init", "--bare", "--quiet", "."]);
+      const args = ["init", "--bare", "--quiet", "."];
+      if (!(await this.made())) this.outputOf(args, await this.command(args));
     });
   }
 
   /** Whether the directory holds a whole repository: GIT_DIR names it, so rev-parse succeeds only for one, and a whole init wrote `bare = true` beside HEAD. */
   private async made(): Promise<boolean> {
-    if ((await this.git(["rev-parse", "--git-dir"])).code !== 0) return false;
+    if ((await this.command(["rev-parse", "--git-dir"])).code !== 0) return false;
     if (!await stat(join(this.dir, "HEAD")).then(() => true, () => false)) return true;
     try {
       return /^\s*bare\s*=\s*true\s*$/m.test(await readFile(join(this.dir, "config"), "utf8"));

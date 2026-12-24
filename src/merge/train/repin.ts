@@ -412,7 +412,6 @@ export async function advanceRepin(env: RepinEnv, tip: string): Promise<RepinPro
 async function repinHeld(env: Pick<RepinEnv, "db" | "repo" | "git">, commit: string): Promise<boolean> {
   if (await env.git.hasCommit(commit)) return true;
   try {
-    await env.git.init();
     return await restoreUnpushed(env.db, env.git, env.repo, commit) && await env.git.hasCommit(commit);
   } catch {
     return false;
