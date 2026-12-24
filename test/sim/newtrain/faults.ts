@@ -5,7 +5,7 @@ import type { Check } from "../../../src/train/types.ts";
 
 /** Share of the pull requests, except where a comment says otherwise. */
 export const LOAD: Record<string, number> = {
-  exits: 0.015, pushes: 0.3, comments: 1.5, conflicts: 0.02, after: 0.02, mergedbyhand: 0.004,
+  exits: 0.015, pushes: 0.3, comments: 1.5, conflicts: 0.02, mergedbyhand: 0.004,
   /** Commits a day on the default branch, and pins a day. */
   outside: 6, pin: 0.5,
 };

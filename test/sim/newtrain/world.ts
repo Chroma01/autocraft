@@ -33,7 +33,7 @@ export type PrState = {
   at: number; state: "open" | "closed" | "merged"; draft: boolean; base: string; head: string; hold: boolean; changes: number | null;
   approval: { sha: string; at: number; stands: PrRead["approval"] } | null; gone: boolean;
 };
-export type Pr = { n: number; log: PrState[]; needsPin: string | null; after: number[] };
+export type Pr = { n: number; log: PrState[]; needsPin: string | null };
 type RealAttempt = { n: number; at: number; start: number | null; end: number; result: Attempt["state"]; failure: Failure | null; logLost: boolean;
   /** Every test it would have failed, also those it did not get to. */
   all: string[];
@@ -59,7 +59,6 @@ export class World {
   readonly defects: Defect[] = [];
   readonly clashes: Clash[] = [];
   readonly prs = new Map<number, Pr>();
-  readonly issues = new Map<number, number>();
   readonly runs = new Map<string, Run>();
   readonly pulls: CarPull[] = [];
   readonly main: { at: number; commit: GitCommit }[] = [];

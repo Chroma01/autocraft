@@ -173,14 +173,12 @@ export class Checker {
     this.contents(car, (id) => (sim.cars.get(id)?.state === "landed" ? undefined : sim.cars.get(id)));
     if (chain.some((c) => c.state === "retired")) this.fail("1 contents", `the merge of car ${car.id} brings a retired car`);
     const inside = new Set(chain.flatMap((c) => c.members));
-    const prs = new Set([...inside].map((id) => entries.get(id)!.pr));
     for (const id of inside) {
       const entry = entries.get(id)!;
       if (world.contains(world.head(), entry.sha)) continue;
       const { log } = world.prs.get(entry.pr)!;
       const allowed = log.some((s, i) => (log[i + 1]?.at ?? Infinity) >= now - (sim.faults.on.has("stale") ? LAG : 1.5 * MIN) && s.at <= now && world.reasons(s, entry).length === 0);
       if (!allowed || entry.state === "out") this.fail("2 eligible", `entry ${id} is merged and may not land: ${world.reasons(world.state(world.prs.get(entry.pr)!), entry).join()} ${entry.state}`);
-      for (const n of entry.after) if (!prs.has(n) && !sim.landedOrClosed(n)) this.fail("2 eligible", `entry ${id} is merged before #${n}, which it must follow`);
     }
     const root = new Set(chain.flatMap((c) => [c.base.tree, world.get(c.on).tree, ...(c.sync ? [c.sync.tree] : [])]));
     const checks = world.checks(car.tip.sha, now);
@@ -208,16 +206,8 @@ export class Checker {
     if (this.sim.liveCars().some((c) => c.tip.sha === sha)) this.fail("branch", `the branch of a live car is deleted: ${sha}`);
   }
 
-  /** Live entries that nothing in the world keeps from landing. */
   pending(): Entry[] {
-    const { live, world } = this.sim;
-    const prs = new Set([...live.values()].map((e) => e.pr));
-    const free = (e: Entry, depth = 0): boolean => e.after.every((n) => {
-      if (this.sim.landedOrClosed(n)) return true;
-      const next = [...live.values()].find((o) => o.pr === n);
-      return depth < 9 && prs.has(n) && next !== undefined && free(next, depth + 1);
-    });
-    return [...live.values()].filter((e) => world.reasons(world.state(world.prs.get(e.pr)!), e).length > 0 || free(e));
+    return [...this.sim.live.values()];
   }
   end(bound: number): void {
     const { world, entries, live, faults } = this.sim;
