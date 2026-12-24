@@ -420,8 +420,8 @@ type Row = Parameters<typeof rowViolations>[0];
 /** The item invariants (test/sim/property.ts): the row's own, and I2, I4, I5, I10 and one open run per running task across tables. */
 async function violations(db: Db): Promise<string[]> {
   const out: string[] = [];
-  const rows = await db.prepare("SELECT repo, number, kind, state, goal, wait_kind, wait_ref, wait_since, wait_until, wait_detail, parked_kind, parked_by, parked_at, merge_started_head, red_main, updated_at FROM item_state").all() as Row[];
-  const live = await db.prepare("SELECT id, repo, number, pushes, state FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; pushes: number; state: string }[];
+  const rows = await db.prepare("SELECT repo, number, kind, state, goal, wait_kind, wait_ref, wait_since, wait_until, wait_detail, parked_kind, parked_by, parked_at, merge_started_head, merge_head, merge_paused, red_main, updated_at FROM item_state").all() as Row[];
+  const live = await db.prepare("SELECT id, repo, number, kind, pushes, state FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; kind: string; pushes: number; state: string }[];
   const open = await db.prepare("SELECT task_id, count(*) AS n FROM task_runs WHERE ended_at IS NULL GROUP BY task_id").all() as { task_id: number; n: number }[];
   const openRuns = new Map(open.map((r) => [Number(r.task_id), Number(r.n)]));
   const questions = (await db.prepare("SELECT repo, number, cause FROM questions WHERE state = 'open'").all() as { repo: string; number: number; cause: string }[])
@@ -430,7 +430,9 @@ async function violations(db: Db): Promise<string[]> {
     const id = `${r.repo}#${r.number}`;
     for (const v of rowViolations(r)) out.push(`${id} ${v.invariant}: ${v.detail}`);
     const mine = live.filter((x) => x.repo === r.repo && Number(x.number) === Number(r.number));
-    const claimed = mine.filter((x) => (openRuns.get(Number(x.id)) ?? 0) > 0).length;
+    // A claimed chat runs beside the merge of a PR in the merge queue, so it makes no queued item working (I2).
+    const queued = (r.merge_head ?? r.merge_paused) !== null;
+    const claimed = mine.filter((x) => (openRuns.get(Number(x.id)) ?? 0) > 0 && !(queued && x.kind === "do" && Number(x.pushes) === 0)).length;
     const qs = questions.filter((x) => x.repo === r.repo && Number(x.number) === Number(r.number)).length;
     if (r.state === "merged" || r.state === "closed") continue;
     if ((r.state === "working") !== (claimed > 0 || r.merge_started_head !== null)) out.push(`${id} I2: ${r.state} with ${claimed} claimed runs`);

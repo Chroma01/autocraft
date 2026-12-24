@@ -1279,11 +1279,13 @@ export type ReviewFacts = {
  */
 export type MergeFacts = {
   /**
-   * From the merge train's car tables: the car the item is in; null when it is in none. `rerun`: the car's CI failed and its failed
-   * runs were rerun; the car waits for that rerun's result. `ci`: from the car's integration PR's stored checks at the car's tip,
-   * with the repo's optional checks left out, how many still run of how many; absent while none are stored there.
+   * From the merge train's car tables: the car in flight the item is in; null when it is in none, so once its car landed or ended.
+   * `head`: the PR's head the car holds; after a push it is behind the PR's head until the next merge pass. `rerun`: the car's CI
+   * failed and its failed runs were rerun; the car waits for that rerun's result. `ci`: from the car's integration PR's stored
+   * checks at the car's tip, with the repo's optional checks left out, how many still run of how many; absent while none are stored
+   * there.
    */
-  batch: { id: number; ref: string; pr?: { number: number; url: string }; rerun?: boolean; ci?: { running: number; total: number } } | null;
+  batch: { id: number; ref: string; head: string; pr?: { number: number; url: string }; rerun?: boolean; ci?: { running: number; total: number } } | null;
   /**
    * Where the train last placed the PR at its head (MergeEvent `car-place`), as the item's `ci` wait keeps it: the close rule's wait
    * in the queue, or its car's place in the train while it is still in that car. Null: no place told yet.
@@ -1651,12 +1653,12 @@ export type Facts = PrFacts | IssueFacts;
 
 /**
  * The one decision, five variants (I6). `start-task` `hold` is `queuedHold()` (`"harness"`: a harness kind the reducer claims
- * at once); `merge` `hold` is `mergeHold()` until the adapter reports `merge-started`; `wait` sends `effects` first; `done`
- * names the state the item is in.
+ * at once); `merge` `hold` is `mergeHold()` until the adapter reports `merge-started`; `wait` sends `effects` first, and so does `merge`
+ * (the reruns of the PR's own CI while its car's run decides); `done` names the state the item is in.
  */
 export type Next =
   | { type: "start-task"; task: TaskSpec; hold: Wait | "harness"; why: string }
-  | { type: "merge"; head: string; hold: Wait; why: string }
+  | { type: "merge"; head: string; hold: Wait; effects?: Effect[]; why: string }
   | { type: "wait"; wait: Wait; effects: Effect[]; why: string }
   | { type: "ask"; ask: Ask; why: string }
   | { type: "done"; state: "idle" | "working" | "asking" | "parked" | "merged" | "closed"; why: string };

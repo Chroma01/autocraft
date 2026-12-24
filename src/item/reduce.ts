@@ -17,7 +17,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -2870,6 +2870,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         break;
       }
       case "merge": {
+        effects.push(...n.effects ?? []);
         if (!queued || queued.head !== n.head) {
           queued = { head: n.head, at };
           effects.push({ item, as: null, key: `request-merge:${itemId(item)}:${n.head}:${at}`, kind: "request-merge", head: n.head });
@@ -3108,21 +3109,6 @@ function withOneMergeEvent(f: Facts, event: ItemEvent): Facts {
     if (fits) return { ...f, merge: { ...f.merge, place: m.place } };
   }
   return f;
-}
-
-/**
- * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
- * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
- * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
- */
-function mergePauseOf(n: Next): boolean {
-  if (n.type !== "wait") return false;
-  const w = n.wait;
-  if (w.kind === "paused") {
-    const d = w.detail;
-    return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";
-  }
-  return w.kind === "github" && w.detail.what === "deps";
 }
 
 /**
