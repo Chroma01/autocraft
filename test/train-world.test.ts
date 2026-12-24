@@ -10,13 +10,18 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { actOf } from "../src/train/act.ts";
 import type { Reach } from "../src/train/ask.ts";
+import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
+import { loadOwnIntegration } from "../src/data/merge/index.ts";
+import { admit, load, setEngine, store } from "../src/data/train/index.ts";
+import { idlePrs } from "../src/item/auto-rule.ts";
+import { planLabels } from "../src/labels/plan.ts";
 import { build, type BuildHelp } from "../src/train/build.ts";
-import { TrainGit } from "../src/train/git.ts";
+import { known, TrainGit, unknown } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
-import { failureOf } from "../src/train/logs.ts";
+import { failureOf, ranAll } from "../src/train/logs.ts";
 import { verdictOf, type Done } from "../src/train/judge.ts";
-import { pinsOf } from "../src/train/pins.ts";
+import { PATIENCE_MS, pinsOf } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
@@ -115,7 +120,7 @@ async function setup() {
     const unread = { is: "unknown", why: "not read" } as const;
     return { sha: built.tip.sha, rows: rowsOf(entries, [{ ...built.tip, pull: unread, checks: unread, conflict: unread, behind: unread }], [car]) };
   };
-  return { github, reach, base, main, commit, entry, ride, at };
+  return { w, github, reach, base, main, commit, entry, ride, at };
 }
 
 test("a complete read is known: the PR, the head, and each attempt of a check with the tests its log names", async () => {
@@ -133,9 +138,14 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   assert.deepEqual([value(tip!.conflict), value(tip!.behind), value(tip!.pull)?.number], [false, "nothing", 900]);
   const [check] = value(tip!.checks);
   assert.deepEqual(check!.attempts.map((one) => [one.n, one.state]), [[1, "failed"], [2, "running"]], "the copy that a rerun of other jobs makes is no attempt");
-  assert.deepEqual(value(check!.attempts[0]!.failure!), { stage: "tests", tests: ["parse::empty"] });
+  assert.deepEqual(value(check!.attempts[0]!.failure!), { stage: "tests", tests: ["parse::empty"], complete: false });
+  const nextest = (summary: string) => `     Starting 5502 tests across 52 binaries (27721 tests skipped)\n        FAIL [   0.246s] ( 731/5502) app a::b\n     Summary [ 803.081s] ${summary}\nerror: test run failed`;
+  const whole = (tail: string) => failureOf("test", { steps: [{ job: "test", step: "Run tests", tail }] });
+  assert.deepEqual(whole(nextest("5502 tests run: 5501 passed, 1 failed, 27721 skipped")), { stage: "tests", tests: ["a::b"], complete: true });
+  assert.equal(whole(nextest("731/5502 tests run: 730 passed, 1 failed, 27721 skipped\nwarning: 4771/5502 tests were not run due to test failure")).complete, false);
+  assert.deepEqual([ranAll("error: 1 target failed:"), ranAll("error: test failed, to rerun pass `--lib`")], [true, false]);
   const broken = (line: number, dir: string) => failureOf("build", { steps: [{ job: "build", step: "Build", tail: `error[E0308]: mismatched types\n  --> ${dir}crates/a/src/lib.rs:${line}:5\nerror: could not compile \`a\` (lib) due to 1 previous error` }] });
-  assert.deepEqual(broken(3, ""), { stage: "build", tests: ["crates/a/src/lib.rs: error[E0308]: mismatched types"] });
+  assert.deepEqual(broken(3, ""), { stage: "build", tests: ["crates/a/src/lib.rs: error[E0308]: mismatched types"], complete: false });
   assert.deepEqual(broken(90, "/home/runner/work/x/x/"), broken(3, ""), "the same error reads the same on another line and machine");
 });
 
@@ -212,8 +222,8 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const lock = (text: string) => ({ locks: new Map([["Cargo.lock", text]]) });
   const base = s.commit("refs/heads/main", { "Cargo.toml": "[workspace]\n", "Cargo.lock": "0\n" }, s.base);
   const entries = [1, 2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/head`, id === 1 ? { "x.txt": "x\n" } : { [`crates/c${id}/Cargo.toml`]: `[package]\nname = "c${id}"\n` }, base) }));
-  const made = async (run: Parameters<typeof pinsOf>[1], some = entries) => {
-    const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, run) };
+  const made = async (run: Parameters<typeof pinsOf>[2], some = entries, asked = Date.now()) => {
+    const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, asked, run) };
     return build(s.reach.git, { on: base, sync: null, entries: some.map((one) => one.id), probe: null, resolutions: [] }, some, help);
   };
   const same = value(await made(async () => lock("0\n")));
@@ -222,6 +232,10 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   assert.equal(value(await made(async () => lock("1\n"))).tip.sha, other.tip.sha);
   assert.equal((await made(async () => ({ unknown: "the sandbox was lost" }))).is, "unknown");
   assert.equal(value(await made(async () => { throw new Error("not asked"); }, entries.slice(0, 1))).placed.length, 1);
+  const late = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, Date.now() - PATIENCE_MS));
+  assert.deepEqual([late.placed, late.conflicts], [[1], []], "after 15 minutes the car goes without the entries that need a lockfile");
+  assert.equal((await made(async () => ({ unknown: "the sandbox was lost" }), entries.slice(1), Date.now() - PATIENCE_MS)).is, "unknown", "and those alone wait on");
+  assert.equal(value(await made(async () => lock("0\n"), entries.slice(1))).placed.length, 3);
   const has3 = async (tip: string) => (await s.reach.git.git.must(["ls-tree", "-r", "--name-only", tip])).includes("crates/c3/");
   const broken = value(await made(async (_env, tip) => (await has3(tip) ? { broken: "failed to select a version" } : lock("0\n"))));
   assert.deepEqual([broken.placed, broken.conflicts.map((one) => one.entry)], [[1, 2, 4], [3]]);
@@ -234,27 +248,45 @@ test("a model names only entries of the car, and only those it is sure of", () =
   assert.deepEqual([say([999, 0.95]).cause, say().cause, verdictOf(null, entries, { sha: "s", signature: "g", check: "c" }, 0).cause], ["unknown", "unknown", "unknown"]);
 });
 
-test("a job runs beside the steps, once: its result comes until the rows have it, a failed try is told once and made again when it is due", async () => {
+test("a job runs in one of the processes: another one waits for it, reads its result from the rows, and takes over when it dies", async () => {
   const s = await setup();
-  const entry = s.entry(1, {});
-  const { rows } = await s.ride([entry]);
-  const job: Job = { key: "k", requestedAt: NOW, kind: "build", input: { on: s.base, sync: null, entries: [1], probe: null, resolutions: [] }, result: null };
-  const ends: ((done: Done) => void)[] = [];
-  let woken = 0;
-  const act = actOf({ reach: s.reach, work: () => new Promise((end) => { ends.push(end); }) });
-  const step = (jobs: Job[], waits: Rows["waits"] = [], some: Partial<Rows> = {}) => act.perform([], { ...rows, jobs, waits, ...some }, NOW, () => { woken++; });
-  const end = async (done: Done) => { ends.at(-1)!(done); await new Promise(setImmediate); };
-  assert.deepEqual([await step([job]), await step([job]), ends.length], [[], [], 1]);
-  await end({ is: "unknown", why: "killed" });
-  assert.deepEqual([await step([job]), woken, ends.length], [[{ is: "wait", wait: "job:k", answer: { is: "unknown", why: "killed" } }], 1, 1]);
-  const wait = { what: "job:k", firstAt: 0, tries: 1, nextAt: NOW + 1, toldAt: null, last: null };
-  await step([job], [wait]);
-  assert.equal(ends.length, 1, "not due yet");
-  await step([job], [{ ...wait, nextAt: NOW }]);
-  assert.equal(ends.length, 2);
-  const result = { is: "job", key: "k", result: { resolved: true, why: "" } } as const;
-  await end({ is: "known", value: [result] });
-  assert.deepEqual([await step([job]), await step([job])], [[result], [result]]);
-  assert.deepEqual([await step([{ ...job, result: {} } as Job]), ends.length], [[], 2]);
-  assert.deepEqual(await step([job], [wait], { entries: [{ ...entry, state: "out" }] }), [{ is: "wait", wait: "job:k", answer: { is: "known", value: null } }], "nobody waits for it");
+  await saveSettings(s.reach.db, [{ key: REPO_SETTINGS.mergeEngine.name, repo: "app", value: "new" }], "test");
+  await setEngine(s.reach.db, "app", "new", NOW);
+  const job: Job = { key: "k", requestedAt: Date.now(), kind: "build", input: { on: s.base, sync: null, entries: [], probe: null, resolutions: [] }, result: null };
+  const rows = async () => (await load(s.reach.db, "app", Date.now()))!;
+  await admit(s.reach.db, await rows(), [{ pr: 1, sha: s.base, approval: { by: "mira", at: 1000, how: "person" }, after: [], needsPin: null }], NOW);
+  const first = await rows();
+  assert.equal(await store.intents(s.reach.db, first, [{ do: "job", why: "", job }], Date.now()), true);
+  let started = 0;
+  const process = (work: () => Promise<Done>) => {
+    const act = actOf({ reach: s.reach, holdMs: 300, work: () => { started++; return work(); } });
+    return async () => { let wake = () => {}; const woken = new Promise<void>((done) => { wake = done; }); await act.perform([], await rows(), Date.now(), wake); return woken; };
+  };
+  const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  let end: (done: Done) => void = () => {};
+  const [one, two] = [process(() => new Promise((done) => { end = done; })), process(async () => known([{ is: "job", key: "k", result }]))];
+  const result = { tip: { sha: s.base, tree: "t" }, base: { sha: s.base, tree: "t" }, sync: null, pin: null, placed: [], contained: [], conflicts: [] };
+  const woken = await Promise.race([one().then(() => "ended"), later(700).then(() => "runs")]);
+  await Promise.race([two(), later(50)]);
+  assert.deepEqual([woken, started], ["runs", 1], "it is held for as long as it runs");
+  end(unknown("killed"));
+  await later(200);
+  const failed = (await rows()).waits.find((wait) => wait.what === "job:k")!;
+  assert.deepEqual([failed.tries, failed.last?.text, failed.nextAt > Date.now() + 10_000], [1, "killed", true], "its try is written by itself");
+  await s.w.db.prepare("UPDATE train_waits SET next_at = 0").run();
+  await two();
+  const done = await rows();
+  assert.deepEqual([started, done.jobs[0]!.result, done.waits], [2, result, []]);
+});
+
+test("a car's own PR is reviewed, labelled, triaged and queued by nobody, also before the train has read its number", async () => {
+  const s = await setup();
+  const own = (await loadOwnIntegration(s.reach.db, ["app"])).size;
+  await s.w.pr(77);
+  const label = async () => (await planLabels(s.reach.db, "app")).some((row) => row.number === 77);
+  const idle = async () => (await idlePrs(s.reach.db, "app", [{ repo: "app", number: 77 }])).length;
+  await s.w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 77, 'pr', 'idle', ?)").run(iso(NOW));
+  assert.deepEqual([own, await idle()], [0, 1]);
+  await s.w.db.prepare("UPDATE items SET head_ref = ? WHERE number = 77").run(carBranch(s.base));
+  assert.deepEqual([[...await loadOwnIntegration(s.reach.db, ["app"])], await label(), await idle()], [["app#77"], false, 0]);
 });

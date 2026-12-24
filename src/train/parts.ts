@@ -18,7 +18,7 @@ export type Parts = {
 };
 
 /** The builds and model calls under way in this process, which outlive the pass that started them. */
-const runs: Runs = new Map();
+const runs: Runs = new Set();
 /** Every commit of the train carries this name: it is read once, since another name would make other commits. */
 const people = new Map<string, { name: string; email: string }>();
 

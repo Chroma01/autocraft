@@ -37,7 +37,7 @@ function outside(o: { red?: (sha: string) => boolean } = {}) {
     const pull = pulls.get(sha);
     if (!pull) return [];
     const red = o.red?.(sha) ?? false;
-    return [{ name: "test", app: "github-actions", attempts: [{ n: 1, state: red ? "failed" : "success", startedAt: pull.openedAt, endedAt: pull.openedAt + 1, failure: red ? known({ stage: "tests", tests: ["t1"] }) : null }] }];
+    return [{ name: "test", app: "github-actions", attempts: [{ n: 1, state: red ? "failed" : "success", startedAt: pull.openedAt, endedAt: pull.openedAt + 1, failure: red ? known({ stage: "tests", tests: ["t1"], complete: true }) : null }] }];
   };
   const act: Act = {
     async perform(actions, rows) {

@@ -10,8 +10,8 @@ export type TrainHealth = {
   oldest: number | null; landed: number | null;
   /** How long a car's CI usually takes here, in ms. */
   runMs: number;
-  /** Of the new train: what it has waited for so long that a person was told, and an invariant that did not hold. */
-  notices: { what: string; since: number }[]; violation: string | null;
+  /** Of the new train: what it told the maintainers and is not over, and an invariant that did not hold. */
+  notices: { key: string; text: string; since: number }[]; violation: string | null;
   /** Checks its cars no longer wait for, because they report nowhere any more. */
   dropped: string[];
 };
@@ -30,7 +30,7 @@ export async function loadTrainHealth(db: Db, nowMs: number): Promise<TrainHealt
     all(k.selectFrom("item_state").select((eb: any) => ["repo", eb.fn.countAll().as("n"), eb.fn.min("merge_queued_at").as("oldest")]).where("merge_head", "is not", null).groupBy("repo"), "healthQueue"),
     all(k.selectFrom("train_entries").select((eb: any) => ["repo", eb.fn.countAll().as("n"), eb.fn.min("admitted_at").as("oldest")]).where("state", "in", ["waiting", "riding"]).groupBy("repo"), "healthEntries"),
     all(k.selectFrom("merge_batches").select(["repo", "pr_at", "updated_at"]).where("state", "=", "merged").where("updated_at", ">=", new Date(nowMs - WEEK_MS).toISOString()), "healthLanded"),
-    all(k.selectFrom("train_waits as w").innerJoin("train_state as s", "s.repo", "w.repo").select(["w.repo", "w.what", "w.first_at"]).where("w.told_at", "is not", null).where("s.engine", "=", "new").orderBy("w.first_at"), "healthNotices"),
+    all(k.selectFrom("train_outbox as o").innerJoin("train_state as s", "s.repo", "o.repo").select(["o.repo", "o.key", "o.body", "o.made_at"]).where("o.pr", "is", null).where("o.sent_at", "is", null).where("s.engine", "=", "new").orderBy("o.made_at"), "healthNotices"),
     all(k.selectFrom("train_state").select(["repo", "violation", "checks"]).where("engine", "=", "new"), "healthBroken"),
     all(k.selectFrom("tracked_repos as t").select("t.name").where((eb: any) => eb.or([eb("t.enabled", "=", 0),
       eb.exists(eb.selectFrom("stage_trips as b").select("b.stage").where("b.stage", "like", "merge:%").where("b.active", "=", 1)
@@ -46,7 +46,7 @@ export async function loadTrainHealth(db: Db, nowMs: number): Promise<TrainHealt
     return {
       repo, waiting: Math.max(Number(queue?.n ?? 0), Number(live?.n ?? 0)), oldest: starts.length ? Math.min(...starts) : null,
       landed: cars.length ? Math.max(...cars.map((r) => Date.parse(r.updated_at))) : null, runMs: Math.min(RUN_MS[1], Math.max(RUN_MS[0], runs[runs.length >> 1] ?? RUN_MS[1])),
-      notices: of(notices, repo).map((r) => ({ what: r.what, since: Number(r.first_at) })), violation: of(broken, repo)[0]?.violation ?? null, dropped: droppedOf(of(broken, repo)[0]?.checks),
+      notices: of(notices, repo).map((r) => ({ key: r.key, text: r.body, since: Number(r.made_at) })), violation: of(broken, repo)[0]?.violation ?? null, dropped: droppedOf(of(broken, repo)[0]?.checks),
     };
   });
 }

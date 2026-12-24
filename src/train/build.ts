@@ -14,7 +14,9 @@ export type Line = { on: string; base: string; tip: string; placed: (Placed & { 
  */
 export type PinStep =
   | { is: "none" } | { is: "commit"; tree: string; pin: string | null; message: string } | { is: "conflict"; entries: number[] }
-  | { is: "broken"; entry: number; key: string } | { is: "unknown"; why: string };
+  | { is: "broken"; entry: number; key: string } | { is: "unknown"; why: string }
+  /** The lockfile job gives no answer for so long that the car goes without these entries. */
+  | { is: "wait"; entries: number[]; why: string };
 export type BuildHelp = {
   /** Added to the names of an entry's conflicts: a resolution that broke a car is not used again, and the conflict is a new one. */
   mark(entry: Entry): string;
@@ -24,6 +26,8 @@ export type BuildHelp = {
   /** The tree of a merge that conflicts only in pins, with the car's side of them; null for any other conflict. */
   pinOnly(onto: string, sha: string): Promise<string | null>;
   pins(car: Line): Promise<PinStep>;
+  /** Is told of each entry that the build leaves for a later car, with the reason. */
+  log?(line: string): void;
 };
 
 const BUILD_MS = 4 * 60_000;
@@ -68,10 +72,11 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
   }
   const contained = await git.containedIn(base.sha, entries.map((entry) => entry.sha).filter((sha) => have.get(sha)!.is === "known"));
   built.contained = entries.filter((entry) => contained.has(entry.sha)).map((entry) => entry.id);
-  let wait = "";
+  /** Why an entry is left for a later car. */
+  const left = new Map<number, string>();
   const open = entries.filter((entry) => {
     const got = have.get(entry.sha)!;
-    if (got.is !== "known") wait = got.is === "unknown" ? got.why : got.reason;
+    if (got.is !== "known") left.set(entry.id, got.is === "unknown" ? got.why : got.reason);
     return got.is === "known" && !contained.has(entry.sha);
   });
   // Each pass leaves an entry out or turns a pin into a conflict, so there are at most as many as there are entries.
@@ -86,6 +91,12 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
       if (out.has(step.entry)) return unknown(`no lockfile can be made without entry ${step.entry} either`);
       out.add(step.entry);
       built.conflicts.push({ entry: step.entry, key: step.key, personOnly: false });
+      continue;
+    }
+    if (step.is === "wait") {
+      const fresh = step.entries.filter((id) => !out.has(id));
+      if (!fresh.length) return unknown(step.why);
+      for (const id of fresh) { out.add(id); left.set(id, step.why); }
       continue;
     }
     if (step.is === "conflict") {
@@ -103,20 +114,27 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
     }
     await git.git.git(["update-ref", "-d", state]);
     Object.assign(built, { tip, placed: line.placed.map(({ entry }) => entry.id) });
+    for (const [id, why] of line.left) left.set(id, why);
+    const inside = await git.containedIn(tip.sha, line.skipped.map((entry) => entry.sha));
     for (const entry of line.skipped) {
+      // A later entry's branch had merged it, with its conflict resolved.
+      if (inside.has(entry.sha)) { built.contained.push(entry.id); continue; }
       const merge = await merger.merge(tip.sha, entry.sha);
-      const paths = pathsOf(merge);
-      // One that merges here after all rides the next car.
-      if (!merge.clean) built.conflicts.push({ entry: entry.id, key: keyOf(merge, tip.sha, entry.sha) + help.mark(entry), personOnly: help.personOnly(paths) });
+      if (merge.clean) left.set(entry.id, "it conflicted where it came, and merges onto the finished car");
+      else built.conflicts.push({ entry: entry.id, key: keyOf(merge, tip.sha, entry.sha) + help.mark(entry), personOnly: help.personOnly(pathsOf(merge)) });
     }
+    const listed = [...built.placed, ...built.contained, ...built.conflicts.map((one) => one.entry), ...left.keys()].toSorted((x, y) => x - y);
+    const given = entries.map((entry) => entry.id).toSorted((x, y) => x - y);
+    if (listed.join() !== given.join()) return unknown(`the build lost count of its entries: given ${given.join(", ")}; listed ${listed.join(", ")}`);
+    for (const [id, why] of left) help.log?.(`the build on ${input.on.slice(0, 8)} leaves entry ${id} for a later car: ${why}`);
     const nothing = !built.placed.length && !built.sync && !built.conflicts.length && !built.contained.length;
-    return nothing ? unknown(wait || line.wait || "nothing could be placed in time") : known(built);
+    return nothing ? unknown([...left.values()][0] ?? "nothing could be placed") : known(built);
   }
 }
 
-/** Merges the entries in order on `base`. `skipped`: those that conflict. */
+/** Merges the entries in order on `base`. `skipped`: those that conflict. `left`: those it did not come to, with the reason. */
 async function place(git: TrainGit, merger: Merger, state: string, base: Commit, entries: Entry[], resolutions: string[], plain: Set<number>, help: BuildHelp, stopAt: number) {
-  const line = { tip: base, placed: [] as Placed[], skipped: [] as Entry[], wait: "" };
+  const line = { tip: base, placed: [] as Placed[], skipped: [] as Entry[], left: new Map<number, string>() };
   let from = 0;
   const saved = await git.git.git(["log", "-z", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B", state, `^${base.sha}`]);
   if (saved.code === 0 && !saved.signal) {
@@ -133,9 +151,9 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
   }
   const save = () => git.git.git(["update-ref", state, line.tip.sha]);
   for (const entry of entries.slice(from)) {
-    if (Date.now() >= stopAt) { line.wait = "the build ran out of time"; break; }
+    if (Date.now() >= stopAt) { line.left.set(entry.id, "the build ran out of time"); continue; }
     const merge = await readable(git, merger, line.tip.sha, entry);
-    if (typeof merge === "string") { line.wait = merge; continue; }
+    if (typeof merge === "string") { line.left.set(entry.id, merge); continue; }
     let tree = merge.clean ? merge.tree : null;
     let carSide = false;
     let note = "";
