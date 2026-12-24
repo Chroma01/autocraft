@@ -351,6 +351,13 @@ const ALLOWED: Record<string, string> = {
   "whitelist.ts:commands": TABLE,
   "worker/node.ts:refused": SCRIPT,
   "worker/node.ts:out": SCRIPT,
+  "data/train/store.ts:store": "the store's functions, never written",
+  "train/engine.ts:shadowReads": "per repo: the PR reads of the last shadow step, a cache; a shadow writes nothing",
+  "train/parts.ts:people": "per repo: the name and address the train's commits carry, the same for every job",
+  "train/parts.ts:runs": "the train jobs this process runs now, by job key: one run per key in a process",
+  "train/pins.ts:reasons": "by lockfile job key: why no lockfile can be made, a text for the comment",
+  "train/pins.ts:silent": "per repo: since when the lockfile job gives no answer; lost with the process, the wait begins again",
+  "train/pulls.ts:newest": "by repo and PR: the newest update GitHub has shown, which only grows",
 };
 
 /** The src files reachable from `entries` by static and literal dynamic imports (type-only imports left out). */

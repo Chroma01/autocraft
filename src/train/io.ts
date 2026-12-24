@@ -29,7 +29,7 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
 };
 
 /** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was. */
-export type Outside = Pick<Snapshot, "prs" | "afterLanded" | "head" | "rooted" | "tips">;
+export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips">;
 
 /** What an act came to. */
 export type Result =
@@ -50,9 +50,6 @@ export type Result =
   | { is: "checks"; expected: Expected }
   | { is: "head"; sha: string }
   | { is: "violation"; text: string };
-
-/** How the refusal of a rerun begins: asking again would get the same answer, so the check cannot be run again. Any other failure of a rerun is unknown. */
-export const FOR_GOOD = "for good: ";
 
 /** The branch of a car, named after its tip, so that pushing it twice changes nothing. */
 export const carBranch = (sha: string): string => `autocraft-train/${sha}`;

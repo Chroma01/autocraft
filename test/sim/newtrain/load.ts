@@ -10,22 +10,23 @@ const APPROVER = { by: "lee", how: "merge command" };
 export function pullRequest(sim: Sim, n: number, base: bigint, needsPin: string | null = null): Pr {
   const head = sim.world.commit(`pr-${n}`, base, true);
   const first: PrState = { at: 0, state: "open", draft: false, base: "main", head: head.sha, hold: false, changes: null, approval: null, gone: false };
-  const pr: Pr = { n, log: [first], after: [], needsPin };
+  const pr: Pr = { n, log: [first], needsPin };
   sim.world.prs.set(n, pr);
   return pr;
 }
 
 /** `prs` by index, so that a smaller set keeps the times and the troubles of the ones that stay. */
-export function load(sim: Sim, total: number, indexes: number[]): void {
+export function load(sim: Sim, total: number, indexes: number[], inBurst?: number): void {
   const { world, faults, options } = sim;
   const { until } = options;
   const roll = (key: string) => faults.roll(key);
   const some = (name: string) => Math.floor(faults.rate(name) * (until / (24 * HOUR)) + roll(`how many ${name}`));
   const burst = roll("burst") < 0.4 ? { from: roll("burst from") * 0.4 * until, share: 5 / 6 } : { from: roll("burst from") * 0.8 * until, share: 0.15 };
+  if (inBurst !== undefined) burst.share = inBurst / total;
   const defects: Defect[] = [];
   const breaks = (needs: bigint, key: string, build = false): Defect => {
     const check = build ? "build" : TEST_JOBS[Math.floor(roll(`where ${key}`) * TEST_JOBS.length)]!;
-    const defect = { needs, fix: 0n, check, test: build ? null : `breaks-${key.replaceAll(" ", "-")}.` };
+    const defect = { needs, fix: 0n, check, test: `breaks-${key.replaceAll(" ", "-")}.`, build };
     defects.push(defect);
     world.defects.push(defect);
     return defect;
@@ -60,11 +61,6 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
     const approved = r("in burst") < burst.share ? burst.from + r("when") * 10 * MIN : r("when") * 0.92 * until;
     const pr = pullRequest(sim, n, base, pin.find((p) => i >= p.from && i < p.from + 3)?.sha ?? null);
     const head = world.get(`pr-${n}`);
-    if (hits("after")) {
-      const other = n - 1 - Math.floor(r("after which") * 5);
-      if (world.prs.has(other)) pr.after.push(other);
-      else { world.issues.set(n + 500_000, approved + r("issue closes") * 5 * HOUR); pr.after.push(n + 500_000); }
-    }
     const partner = world.commits.get(`pr-${n - 1 - Math.floor(r("partner") * 20)}`);
     if (hits("culprit")) breaks(head.bit, `culprit ${n}`);
     if (hits("hidden")) { breaks(head.bit, `hidden ${n}`); if (partner) breaks(partner.bit, `hiding ${n}`, true); }
@@ -82,7 +78,10 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
     if (hits("exits")) exit(pr, approved + r("exit") * 4 * HOUR);
     if (hits("mergedbyhand")) at(approved + r("by hand") * 2 * HOUR, () => {
       const s = world.state(pr);
-      if (s.state === "open" && !world.clash(world.head().has, world.get(s.head).has).length) world.outside(`by-hand-${n}`, sim.now, world.get(s.head).has, false);
+      if (s.state !== "open" || world.clash(world.head().has, world.get(s.head).has).length) return;
+      const merged = world.outside(`by-hand-${n}`, sim.now, world.get(s.head).has, false);
+      const broke = world.broken(merged.has).filter((d) => (d.needs & head.bit) !== 0n);
+      if (broke.length) at(sim.now + (1 + r("mended") * 4) * HOUR, () => { const { bit } = world.outside(`mends-${n}`, sim.now); for (const d of broke) d.fix |= bit; });
     });
   }
 
@@ -138,6 +137,9 @@ export function load(sim: Sim, total: number, indexes: number[]): void {
     at(sim.now + (2 + roll("rewind after") * 40) * MIN, () => { if (world.head() === commit) world.moveMain(before, sim.now); });
   });
 
+  // Somebody changes the setting of how many cars run at once.
+  for (let i = 0; i < some("depth"); i++) at(roll(`depth ${i}`) * until, () => { sim.train = { ...sim.train, version: sim.train.version + 1, depth: 3 - sim.train.depth }; });
+
   admission(sim, repair);
 }
 
@@ -155,7 +157,7 @@ export function admission(sim: Sim, repair: (pr: Pr, entry: Entry) => void = () 
       if (same && before.approval.at === s.approval.at && ["conflict", "culprit", "superseded"].includes(before.out!.reason)) continue;
       const approval = { ...APPROVER, at: s.approval.at };
       if (world.reasons(s, { sha: s.approval.sha, approval }).length || world.contains(world.head(), s.approval.sha)) continue;
-      sim.admit({ pr: pr.n, sha: s.approval.sha, approval, needsPin: pr.needsPin, after: pr.after });
+      sim.admit({ pr: pr.n, sha: s.approval.sha, approval, needsPin: pr.needsPin });
     }
     for (const e of sim.entries.values()) {
       const why = e.out?.reason;

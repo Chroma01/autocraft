@@ -15,6 +15,9 @@ export type SimOptions = {
   until: number; log?: (line: string) => void;
   /** What the model says instead of the right answer; null: it never answers. */
   model?: (right: Verdict) => Verdict | null;
+  depth?: number;
+  /** The one boundary, counted over all pods, at which the pod is killed. */
+  killAt?: number;
 };
 type Pod = { name: string; next: number; busy: boolean; token: number };
 type Event = { at: number; seq: number; run: () => void };
@@ -34,6 +37,7 @@ export function freeze<T>(value: T): T {
 export class Sim {
   now = 0;
   steps = 0;
+  boundaries = 0;
   readonly options: SimOptions;
   readonly world: World;
   readonly faults: Faults;
@@ -70,12 +74,13 @@ export class Sim {
     this.faults = new Faults(options.seed, options.faults, options.scale, options.until);
     this.seenHead = this.world.head();
     this.train = {
-      version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: EXPECTED, strict: options.world.strict, dailyLimit: null,
+      version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: options.depth ?? 2, expected: EXPECTED, strict: known(options.world.strict), dailyLimit: null,
     };
     this.world.infra = this.faults.infra;
     this.world.foreign = this.faults.foreign;
     this.world.neverStarts = (sha) => this.faults.hits("norun", this.faults.nth(`run ${sha}`), this.now);
     this.world.logLost = (key) => this.faults.hits("loglost", key);
+    this.world.stopsEarly = (key) => this.faults.hits("stopsearly", key);
     this.world.notify = (pr, at) => {
       for (const when of this.faults.hooks(String(pr), at)) {
         this.at(when, () => {
@@ -132,7 +137,7 @@ export class Sim {
   private advance(pod: Pod, step: Generator<number, boolean>): void {
     pod.busy = true;
     const key = this.faults.nth(`boundary ${pod.name}`);
-    const killed = this.faults.hits("kill", key, this.now);
+    const killed = ++this.boundaries === this.options.killAt || this.faults.hits("kill", key, this.now);
     if (killed || this.faults.hits("cut", key, this.now)) {
       pod.busy = false;
       this.log(() => `pod ${pod.name} ${killed ? "killed" : "cut"}`);
@@ -188,7 +193,7 @@ export class Sim {
     if (entry.state === "waiting" || entry.state === "riding") this.live.set(entry.id, entry);
     else this.live.delete(entry.id);
   }
-  admit(entry: Pick<Entry, "pr" | "sha" | "approval" | "needsPin" | "after">, cleared: string[] = []): void {
+  admit(entry: Pick<Entry, "pr" | "sha" | "approval" | "needsPin">, cleared: string[] = []): void {
     const id = ++this.lastEntry;
     this.newest.set(entry.pr, id);
     // Whoever admits it read the pull request, so an answer from before that is known to be old.
@@ -363,14 +368,12 @@ export class Sim {
     /** Work for entries that are gone is not read again. */
     const matters = (job: Job) => job.result === null || (job.kind === "build" ? !job.input.entries.length || job.input.entries.some((id) => ids.has(id))
       : job.kind === "resolution" ? ids.has(job.input.entry) : wanted.has(job.input.sha));
-    const after = [...new Set(entries.flatMap((e) => e.after))];
     const day = Math.floor(this.now / (24 * HOUR));
     return Object.freeze({
       train: Object.freeze(this.train), entries, culprits, cars,
       tips: [...wanted].map((sha) => this.readTip(world.get(sha), head)), verdicts: [...this.verdicts], jobs: [...this.jobs.values()].filter(matters), waits: [...this.waits.values()],
       told: [...this.outbox.keys()],
       prs: Object.fromEntries(entries.map((e) => [e.id, this.reads.get(e.id)?.read ?? unknown("not read")])),
-      afterLanded: Object.fromEntries(after.map((n) => [n, this.faults.mode("after", this.now, "read") === "ok" ? known(this.landedOrClosed(n)) : unknown("no answer")])),
       head: head.is === "known" ? known({ sha: head.value.sha, tree: head.value.tree }) : head,
       rooted: !bottom ? known(true) : head.is !== "known" ? head : clone ? unknown("not in this clone") : known([bottom.on, ...cars.flatMap((c) => c.sync?.sha ?? [])].every((sha) => world.contains(head.value, sha))),
       landedToday: this.check.landings.filter((l) => Math.floor(l.at / (24 * HOUR)) === day).reduce((sum, l) => sum + l.prs, 0), leftovers,
@@ -378,11 +381,6 @@ export class Sim {
   }
   liveCars(): Car[] {
     return [...this.cars.values()].filter((c) => c.state === "testing" || c.state === "landing");
-  }
-  landedOrClosed(n: number): boolean {
-    const pr = this.world.prs.get(n);
-    // A pull request that got commits after its approval stays open when the approved one lands.
-    return pr ? this.world.state(pr).state === "merged" || pr.log.some((s) => s.approval !== null && this.world.contains(this.world.head(), s.approval.sha)) : (this.world.issues.get(n) ?? Infinity) <= this.now;
   }
 
   // Jobs. One without an answer is tried again by the retry rule.
@@ -457,7 +455,7 @@ export class Sim {
     if (this.faults.hits("wrongoutside", key, this.now)) return say("outside", [], 0.9, "looks like the machine");
     if (this.faults.hits("strayentry", key, this.now)) return say("entry", [this.lastEntry + 50], 0.95, "names one that is not here");
     if (chain.length && this.faults.hits("wrongentry", key, this.now)) return say("entry", [chain[Math.floor(this.faults.roll(key) * chain.length)]!.id], 0.9, "a wrong name");
-    const guilty = this.world.broken(this.world.get(sha).has).filter((d) => d.check === check && signature.includes(d.test ?? "(build)"))
+    const guilty = this.world.broken(this.world.get(sha).has).filter((d) => d.check === check && signature.includes(d.test))
       // Everybody who needs a broken pin is named, otherwise the last one it takes.
       .flatMap((d) => (this.world.pins.some((pin) => this.world.get(pin).bit === d.needs) ? chain.filter((e) => this.check.guilty(e, d)) : chain.findLast((e) => this.check.guilty(e, d)) ?? []));
     return guilty.length ? say("entry", [...new Set(guilty.map((e) => e.id))], 0.95, "its change broke it") : say("outside", [], 0.9, "no pull request here did it");

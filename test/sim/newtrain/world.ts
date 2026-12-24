@@ -24,8 +24,8 @@ export type GitCommit = {
   /** How a car's commit was made: `order` are the second parents of its merge commits. */
   made: { on: string; sync: string | null; order: string[]; pin: string | null } | null;
 };
-/** Something that fails when all of `needs` and nothing of `fix` is present. A build failure hides the tests behind it. */
-export type Defect = { needs: bigint; fix: bigint; check: string; test: string | null };
+/** Something that fails when all of `needs` and nothing of `fix` is present: a test, or an error of the build, which hides the tests behind it. */
+export type Defect = { needs: bigint; fix: bigint; check: string; test: string; build: boolean };
 /** Two commits that do not merge without a resolution. */
 export type Clash = { a: bigint; b: bigint; key: string; resolvable: boolean; personOnly: boolean; resolution: bigint };
 
@@ -33,8 +33,11 @@ export type PrState = {
   at: number; state: "open" | "closed" | "merged"; draft: boolean; base: string; head: string; hold: boolean; changes: number | null;
   approval: { sha: string; at: number; stands: PrRead["approval"] } | null; gone: boolean;
 };
-export type Pr = { n: number; log: PrState[]; needsPin: string | null; after: number[] };
-type RealAttempt = { n: number; at: number; start: number | null; end: number; result: Attempt["state"]; failure: Failure | null; logLost: boolean };
+export type Pr = { n: number; log: PrState[]; needsPin: string | null };
+type RealAttempt = { n: number; at: number; start: number | null; end: number; result: Attempt["state"]; failure: Failure | null; logLost: boolean;
+  /** Every test it would have failed, also those it did not get to. */
+  all: string[];
+};
 type Run = { sha: string; at: number; jobs: Map<string, RealAttempt[]>; foreign: Check[] };
 export type CarPull = { number: number; sha: string; openedAt: number; closedAt: number; merged: boolean };
 
@@ -56,7 +59,6 @@ export class World {
   readonly defects: Defect[] = [];
   readonly clashes: Clash[] = [];
   readonly prs = new Map<number, Pr>();
-  readonly issues = new Map<number, number>();
   readonly runs = new Map<string, Run>();
   readonly pulls: CarPull[] = [];
   readonly main: { at: number; commit: GitCommit }[] = [];
@@ -65,10 +67,12 @@ export class World {
   infra: Infra = () => null;
   logLost: (key: string) => boolean = () => false;
   foreign: (sha: string) => Check[] = () => [];
+  /** The job ends at its first failing test, and its log does not show the others. */
+  stopsEarly: (key: string) => boolean = () => false;
   neverStarts: (sha: string) => boolean = () => false;
   /** GitHub tells of a change: a pull request's number, or null for anything else. */
   notify: (pr: number | null, at: number) => void = () => {};
-  stats = { runs: 0, reruns: 0, cancelledMs: 0 };
+  stats = { runs: 0, reruns: 0, cancelled: 0, cancelledMs: 0 };
   /** Commits people put on the default branch: no pull request is guilty of them, also when its branch has them merged in. */
   foreigners = 1n;
   private bits = 0n;
@@ -269,15 +273,21 @@ export class World {
     const start = Math.max(at + roll(`${key} wait`) * this.options.waitMs, this.free[machine]!);
     const infra = this.infra(run.sha, name, n, start);
     const took = job.min * MIN * (0.85 + 0.3 * roll(`${key} took`));
-    const real: RealAttempt = { n, at, start, end: start + took, result: "success", failure: null, logLost: this.logLost(key) };
+    const real: RealAttempt = { n, at, start, end: start + took, result: "success", failure: null, logLost: this.logLost(key), all: [] };
     const broken = this.broken(this.get(run.sha).has).filter((d) => d.check === name);
-    const tests = broken.flatMap((d) => (d.test ? [d.test] : []));
+    const tests = broken.map((d) => d.test);
     if (infra?.kind === "flaky") tests.push(infra.test);
-    if (infra?.kind === "setup") Object.assign(real, { end: start + 15 * MIN, result: "failed", failure: { stage: "setup", tests: [] } });
+    if (infra?.kind === "setup") Object.assign(real, { end: start + 15 * MIN, result: "failed", failure: { stage: "setup", tests: [], complete: false } });
     else if (infra?.kind === "hang") Object.assign(real, { end: start + 6 * HOUR, result: "timed out" });
     else if (infra?.kind === "cancelled") Object.assign(real, { end: start + took / 2, result: "cancelled" });
-    else if (broken.some((d) => d.test === null)) Object.assign(real, { end: start + took * 0.8, result: "failed", failure: { stage: "build", tests: [] } });
-    else if (tests.length) Object.assign(real, { result: "failed", failure: { stage: "tests", tests: [...new Set(tests)].toSorted() } });
+    else if (tests.length) {
+      const stage = broken.some((d) => d.build) ? "build" : "tests";
+      const all = [...new Set(tests)].toSorted();
+      const early = this.stopsEarly(key);
+      const place = (test: string) => roll(`${this.options.seed} runs ${test}`);
+      const failure: Failure = { stage, tests: early ? all.toSorted((a, b) => place(a) - place(b)).slice(0, 1) : all, complete: stage === "tests" && !early };
+      Object.assign(real, { end: start + took * (stage === "build" ? 0.8 : 1), result: "failed", failure, all });
+    }
     this.free[machine] = real.end;
     if (infra?.kind === "absent") return;
     attempts.push(real);
@@ -287,7 +297,7 @@ export class World {
       if (real.result === "success") this.schedule(run, next.name, real.end);
       else {
         const list = run.jobs.get(next.name) ?? [];
-        list.push({ n: list.length + 1, at: real.end, start: null, end: real.end, result: "skipped", failure: null, logLost: false });
+        list.push({ n: list.length + 1, at: real.end, start: null, end: real.end, result: "skipped", failure: null, logLost: false, all: [] });
         run.jobs.set(next.name, list);
       }
     }
@@ -313,7 +323,9 @@ export class World {
       run!.jobs.set(name, list.filter((a) => a.at <= at));
     }
     // The run of a commit that has landed with a car above it was not lost.
-    if (cut && !this.contains(this.head(), sha)) this.stats.cancelledMs += at - run!.at;
+    if (!cut || this.contains(this.head(), sha)) return;
+    this.stats.cancelled++;
+    this.stats.cancelledMs += at - run!.at;
   }
   checks(sha: string, at: number): Check[] {
     const run = this.runs.get(sha);

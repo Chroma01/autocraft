@@ -5,7 +5,7 @@ import type { Check } from "../../../src/train/types.ts";
 
 /** Share of the pull requests, except where a comment says otherwise. */
 export const LOAD: Record<string, number> = {
-  exits: 0.015, pushes: 0.3, comments: 1.5, conflicts: 0.02, after: 0.02, mergedbyhand: 0.004,
+  exits: 0.015, pushes: 0.3, comments: 1.5, conflicts: 0.02, mergedbyhand: 0.004,
   /** Commits a day on the default branch, and pins a day. */
   outside: 6, pin: 0.5,
 };
@@ -17,13 +17,13 @@ export const FAULTS: Record<string, number> = {
   // Per webhook.
   late: 0.1, doubled: 0.1, lost: 0.1,
   // Per run, or per job of it.
-  norun: 0.05, hang: 0.005, jobcancelled: 0.01, setupfails: 0.01, absent: 0.005, flaky: 0.02, foreign: 0.3, loglost: 0.05, pullclosed: 0.02, branchgone: 0.02,
+  norun: 0.05, hang: 0.005, jobcancelled: 0.01, setupfails: 0.01, absent: 0.005, flaky: 0.02, foreign: 0.3, loglost: 0.05, stopsearly: 0.2, pullclosed: 0.02, branchgone: 0.02,
   // Per pull request.
   culprit: 0.01, pair: 0.004, hidden: 0.003, badresolution: 0.2,
   // Per day; strict: per seed.
   pinbreaks: 1, redmain: 0.7, rewind: 0.5, strict: 0.3,
-  // Per action boundary, per step or per build; pods: a second pod runs.
-  kill: 0.01, cut: 0.02, pods: 1, clone: 0.05, gitkilled: 0.1, shortbuild: 0.05,
+  // Per action boundary, per step or per build; pods: a second pod runs; depth: changes a day.
+  kill: 0.01, cut: 0.02, pods: 1, clone: 0.05, gitkilled: 0.1, shortbuild: 0.05, depth: 6,
   // Per question to the model.
   slow: 0.15, silent: 0.1, unsure: 0.15, wrongentry: 0.07, wrongoutside: 0.07, strayentry: 0.05,
 };
@@ -97,7 +97,8 @@ export class Faults {
     if (this.hits("hang", key)) return { kind: "hang" };
     if (this.hits("jobcancelled", key)) return { kind: "cancelled" };
     if (this.hits("setupfails", key)) return { kind: "setup" };
-    if (this.hits("absent", key)) return { kind: "absent" };
+    // A check that never appeared has no attempt to count, so each start of it gets its own luck.
+    if (this.hits("absent", this.nth(key))) return { kind: "absent" };
     // A few tests are flaky, not every test a little.
     if (TEST_JOBS.includes(job) && this.hits("flaky", key)) return { kind: "flaky", test: `flaky-${job}-${Math.floor(this.roll(`which ${key}`) * 6)}` };
     return null;

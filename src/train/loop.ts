@@ -2,7 +2,7 @@
 // that a later one needs, so it may die anywhere. It runs under the repo's merge lane (src/data/merge/lanes.ts), which only saves work:
 // what makes two steps safe is the version each write names.
 import type { Db } from "../db/index.ts";
-import { admit, cleared, deliver, load, store, type Loaded } from "../data/train/index.ts";
+import { admit, cleared, MERGE_OFF, deliver, load, store, type Loaded } from "../data/train/index.ts";
 import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { decide } from "./decide.ts";
@@ -15,7 +15,7 @@ import type { Action, Answer, PrRead, Snapshot, Tip } from "./types.ts";
 
 export type StepOptions = Parts & {
   log: (line: string) => void;
-  /** No approval becomes an entry: the repo is run by the old train, and only what is left of ended cars is cleaned up. */
+  /** The old train runs the repo, or is about to: nothing becomes an entry and nothing new lands; a landing under way ends, and what is left of ended cars is cleaned up. */
   cleanOnly?: boolean;
 };
 /** `again`: the next step has something to do at once. `wakeAt`: when it has at the latest, in ms. */
@@ -36,6 +36,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     rows = await load(db, repo, o.now());
     if (!rows) return null;
   }
+  if (o.cleanOnly) rows = { ...rows, culprits: [], train: { ...rows.train, paused: true } };
   const { queue } = rows;
   const started = o.now();
   const { outside, snapshot, expected } = await look(db, rows, o);
@@ -46,7 +47,9 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     ...(outside.head.is === "known" && outside.head.value.sha !== rows.seenHead ? [{ is: "head", sha: outside.head.value.sha } as const] : []),
   ];
   const now = o.now();
-  const actions = decide(snapshot, now);
+  // Whom the Merge switch takes out gets no comment: Health says it once for the repo.
+  const switched = new Set(Object.entries(rows.standing).flatMap(([id, now]) => (now.hold?.note === MERGE_OFF.note ? [`out:${id}`] : [])));
+  const actions = decide(snapshot, now).filter((a) => a.do !== "tell" || !switched.has(a.row.key));
   const broken = rows.violation === null ? brokenBy(snapshot, actions, now) : null;
   if (broken) {
     o.log(`merge train ${repo}: ${broken}; nothing lands here until an operator sets the engine again`);
@@ -75,7 +78,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
 
 /** The snapshot decide reads: the rows, with what the outside says now. */
 export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict" | "now">): Promise<{ outside: Outside; snapshot: Snapshot; expected: Expected }> {
-  const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo).catch(() => true) : false]);
+  const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo).catch((e: unknown): Answer<boolean> => ({ is: "unknown", why: String(e) })) : { is: "unknown" as const, why: "nothing needs it" }]);
   // The rules are read with whether they want branches up to date. Until they were read once, no list is whole, so nothing passes.
   const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
   const required = names && [...names].toSorted();

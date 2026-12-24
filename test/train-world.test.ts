@@ -97,7 +97,7 @@ async function setup() {
       if (broken) throw new Error("502");
       const parts: Record<string, unknown> = {};
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
-        if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { totalCount: github.reopened } };
+        if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({ __typename: "ReopenedEvent" })) } };
         else if (kind === "object") parts[alias!] = { status: null };
         else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE" })) };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
@@ -110,9 +110,9 @@ async function setup() {
   const git = new BatchGit(run, join(dir, "clones"), "app");
   const reach: Reach = { db: w.db, exec: run, querier, git: new TrainGit(git, "app", { name: "A", email: "a@example.com" }), permission: async () => ({ kind: "ok", permission: "write" }) };
   const base = commit("refs/heads/main", { "a.txt": "a\n" });
-  const entry = (id: number, files: Record<string, string>, pr = 100 + id): Entry => ({ id, pr, sha: commit(`refs/pull/${id}/head`, files, base), seq: id, admittedAt: 0, approval: { by: "mira", at: 1000, how: "person" }, needsPin: null, after: [], state: "riding", carId: "c1", out: null, cleared: [] });
+  const entry = (id: number, files: Record<string, string>, pr = 100 + id): Entry => ({ id, pr, sha: commit(`refs/pull/${id}/head`, files, base), seq: id, admittedAt: 0, approval: { by: "mira", at: 1000, how: "person" }, needsPin: null, state: "riding", carId: "c1", out: null, cleared: [] });
   const rowsOf = (entries: Entry[], tips: Tip[] = [], cars: Car[] = []): Rows => ({
-    repo: "app", train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: [{ name: "test", app: "github-actions", usualMs: 60_000 }], strict: false, dailyLimit: null },
+    repo: "app", train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: [{ name: "test", app: "github-actions", usualMs: 60_000 }], strict: { is: "known", value: false }, dailyLimit: null },
     entries, culprits: [], cars, tips, verdicts: [], jobs: [], waits: [], told: [], landedToday: 0, leftovers: [], reads: {}, changed: {},
     standing: Object.fromEntries(entries.map((one) => [one.id, { hold: null, approval: "stands", newer: null }])), numbers: {}, violation: null, expected: { checks: [], required: null } as unknown as Rows["expected"], seenHead: base, unsent: [],
   });
@@ -126,6 +126,12 @@ async function setup() {
   };
   return { w, github, reach, base, main, commit, entry, ride, at };
 }
+
+/** The item core has the PR approved for merge. */
+const approve = async (w: World, pr: number): Promise<void> => {
+  const at = iso(NOW);
+  await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, wait_kind, wait_ref, wait_since, updated_at) VALUES ('app', ?, 'pr', 'waiting', 'merge', 'mira', ?, 'ci', 'queue:app', ?, ?)").run(pr, at, at, at);
+};
 
 test("a complete read is known: the PR, the head, and each attempt of a check with the tests its log names", async () => {
   const s = await setup();
@@ -188,6 +194,7 @@ test("a broken, short or old answer is unknown, and none makes the read throw", 
 test("writes whose answers were lost are found done: one branch, one PR, one merge", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  await approve(s.w, rows.entries[0]!.pr);
   const writes = new TrainWrites(s.reach, rows);
   const open = { do: "open", why: "", car: "c1", sha, wait: "w" } as const;
   s.github.break = (what) => (/^git push|^gh pr create/.test(what) ? "lost" : null);
@@ -226,6 +233,7 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   // A car that fails only as the default branch does lands by a merge onto the head it was made on, and not when that head moved.
   const two = await setup();
   const over = await two.ride([two.entry(1, { "b.txt": "b\n" })]);
+  await approve(two.w, over.rows.entries[0]!.pr);
   const again = new TrainWrites(two.reach, over.rows);
   await again.open({ ...open, sha: over.sha });
   two.github.break = (what) => { if (/^git push/.test(what)) two.commit("refs/heads/main", { "z.txt": "z\n" }, two.base); return null; };
@@ -277,7 +285,7 @@ test("a job runs in one of the processes: another one waits for it, reads its re
   await setEngine(s.reach.db, "app", "new", NOW);
   const job: Job = { key: "k", requestedAt: Date.now(), kind: "build", input: { on: s.base, sync: null, entries: [], probe: null, resolutions: [] }, result: null };
   const rows = async () => (await load(s.reach.db, "app", Date.now()))!;
-  await admit(s.reach.db, await rows(), [{ pr: 1, sha: s.base, approval: { by: "mira", at: 1000, how: "person" }, after: [], needsPin: null }], NOW);
+  await admit(s.reach.db, await rows(), [{ pr: 1, sha: s.base, approval: { by: "mira", at: 1000, how: "person" }, needsPin: null }], NOW);
   const first = await rows();
   assert.equal(await store.intents(s.reach.db, first, [{ do: "job", why: "", job }], Date.now()), true);
   let started = 0;

@@ -12,7 +12,8 @@ import { apiAll, graph, repoPath, saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { finished, readAttempts } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
-import { carBranch, FOR_GOOD, type Rows } from "./io.ts";
+import { carBranch, type Rows } from "./io.ts";
+import { FOR_GOOD } from "./retry.ts";
 import { helpFor } from "./judge.ts";
 import type { Action, Answer, Entry } from "./types.ts";
 import { readHead } from "./world.ts";
@@ -37,8 +38,8 @@ export class TrainWrites {
     for (let car = this.rows.cars.find((one) => one.tip.sha === sha); car; car = this.rows.cars.find((one) => one.id === car!.parent)) ids.unshift(...car.members);
     return ids.flatMap((id) => this.rows.entries.find((entry) => entry.id === id && entry.state !== "landed") ?? []);
   }
-  private async grant(entries: readonly Entry[]): Promise<Answer<GuardedLand>> {
-    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })), entries.some((entry) => entry.approval.by === AUTO_RULE));
+  private async grant(entries: readonly Entry[], merge = false): Promise<Answer<GuardedLand>> {
+    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })), entries.some((entry) => entry.approval.by === AUTO_RULE), merge);
     return "refused" in got ? refused(got.refused) : known(got);
   }
   private said(result: ExecResult): Answer<null> {
@@ -113,7 +114,7 @@ export class TrainWrites {
     const state = now.value.find((one) => one.number === pull)?.state;
     if (state === "MERGED") return known(null);
     if (state !== "OPEN") return state ? refused(`PR ${pull} is closed`) : unknown(`GitHub's answer does not have PR ${pull} at ${sha}`);
-    const grant = await this.grant(this.chain(sha));
+    const grant = await this.grant(this.chain(sha), true);
     if (grant.is !== "known") return grant;
     const land = () => (over.length ? this.landOver(sha, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
     if (!await mergeCheckOn(db, repo)) return land();
@@ -207,11 +208,12 @@ export class TrainWrites {
     if (pulls.is !== "known") return pulls;
     const number = pulls.value.find((pull) => pull.state === "OPEN")?.number ?? pulls.value[0]?.number;
     if (!number) return unknown("it has no PR yet");
-    const past = (await graph<{ timelineItems?: { totalCount?: number } }>(this.reach, new Map([["past", `pullRequest(number: ${number}) { timelineItems(itemTypes: [REOPENED_EVENT]) { totalCount } }`]]))).get("past")!;
+    // The total count of a timeline counts every event, whatever type was asked for.
+    const past = (await graph<{ timelineItems?: { nodes?: unknown[] } }>(this.reach, new Map([["past", `pullRequest(number: ${number}) { timelineItems(itemTypes: [REOPENED_EVENT], first: 1) { nodes { __typename } } }`]]))).get("past")!;
     if (past.is !== "known") return past;
-    const reopened = past.value.timelineItems?.totalCount;
-    if (reopened === undefined) return unknown("GitHub's answer has no history of the PR");
-    if (reopened > 0) return refused(`${FOR_GOOD}GitHub started no workflow, also when the PR was opened again`);
+    const reopened = past.value.timelineItems?.nodes;
+    if (!Array.isArray(reopened)) return unknown("GitHub's answer has no history of the PR");
+    if (reopened.length) return refused(`${FOR_GOOD}GitHub started no workflow, also when the PR was opened again`);
     for (const state of ["closed", "open"] as const) {
       const result = await ghTrainPrState(this.w, grant, this.reach.exec, { repo, number, state });
       if (state === "open" && (result.code !== 0 || result.signal)) return this.said(result);

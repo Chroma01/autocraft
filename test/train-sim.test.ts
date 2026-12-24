@@ -33,7 +33,7 @@ function scene(prs: number, options: { within?: number; model?: (right: Verdict)
   };
 }
 const breaks = (world: World, commit: string, name: string, check = "test-2") =>
-  world.defects.push({ needs: world.get(commit).bit, fix: 0n, check, test: check === "build" ? null : `${name}.` });
+  world.defects.push({ needs: world.get(commit).bit, fix: 0n, check, test: `${name}.`, build: check === "build" });
 const notices = (sim: Sim, prefix: string) => [...sim.outbox.keys()].filter((key) => key.startsWith(prefix));
 
 test("7.1 one culprit among 242 costs the others one run", () => {

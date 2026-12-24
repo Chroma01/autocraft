@@ -11,12 +11,17 @@ const jobWait = (key: string): string => `job:${key}`;
 
 /** Takes the jobs nobody runs until `until`; returns the keys it got. 1 statement. */
 export async function claimJobs(db: Db, repo: string, keys: readonly string[], now: number, until: number): Promise<Set<string>> {
-  if (!keys.length) return new Set();
+  return new Set([...await claimWaits(db, repo, keys.map(jobWait), now, until)].map((what) => what.slice(4)));
+}
+
+/** Takes the waits that are due, so that one process at a time does what they stand for; returns those it got. 1 statement. */
+export async function claimWaits(db: Db, repo: string, whats: readonly string[], now: number, until: number): Promise<Set<string>> {
+  if (!whats.length) return new Set();
   const { insert } = maker(db, repo);
-  const [take] = insert("train_waits", keys.map((key) => ({ what: jobWait(key), first_at: now, tries: 0, next_at: until })), { what: "text", first_at: "bigint", tries: "bigint", next_at: "bigint" },
+  const [take] = insert("train_waits", whats.map((what) => ({ what, first_at: now, tries: 0, next_at: until })), { what: "text", first_at: "bigint", tries: "bigint", next_at: "bigint" },
     (oc) => oc.columns(["repo", "what"]).doUpdateSet((eb: any) => ({ next_at: eb.ref("excluded.next_at") })).where("train_waits.next_at", "<=", now));
   const rows = (await db.write(() => queryDb(db).all((take as any).returning("what"), { label: "train.claim" }))) as { what: string }[];
-  return new Set(rows.map((row) => row.what.slice(4)));
+  return new Set(rows.map((row) => row.what));
 }
 
 /** Holds a job longer, from the time it was held until. False: another process has it. 1 statement. */
