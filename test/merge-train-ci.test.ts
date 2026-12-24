@@ -91,6 +91,29 @@ test("a tip is green only when every run and check on that exact commit ended an
   assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");
 });
 
+test("a failed job counts as a setup failure only when nothing but setup ran in it, and the jobs that only report it go with it", async () => {
+  type Step = [string, string];
+  const at = (minute: number) => `2026-12-01T10:0${minute}:00Z`;
+  const ran = (name: string, conclusion: string, from: number, to: number, steps: Step[]) =>
+    ({ name, status: "completed", conclusion, started_at: at(from), completed_at: at(to), steps: steps.map(([n, c]) => ({ name: n, conclusion: c })) });
+  const start: Step[] = [["Set up job", "success"], ["Run actions/checkout@v5", "success"]];
+  const build = ran("build", "failure", 1, 3, [...start, ["Setup", "failure"], ["Build the test archive", "skipped"], ["Record the result", "success"], ["Post Setup", "success"]]);
+  const gate = ran("gate", "failure", 4, 5, [["Set up job", "success"], ["Every leg passed", "failure"]]);
+  const stopped = ran("windows", "cancelled", 1, 4, [...start, ["Build", "cancelled"]]);
+  const setupOf = async (...jobs: ReturnType<typeof ran>[]) => {
+    const tip = sha("a");
+    const { db, deps } = await setup({ [tip]: { runs: [run(1, "completed", "failure")], checks: jobs.map((j) => check(j.name, "completed", j.conclusion)), jobs: { 1: jobs } } });
+    const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
+    return (await githubCarCi(db, deps).read((await loadCars(db, [car!.id])).get(car!.id)!)).setup;
+  };
+  assert.deepEqual(await setupOf(build, gate, stopped), { checks: ["build", "gate", "windows"], other: [] });
+  const tests = ran("test", "failure", 1, 2, [...start, ["Install tools", "success"], ["Run cargo test", "failure"]]);
+  assert.deepEqual(await setupOf(build, tests), { checks: ["build"], other: ["test"] }, "a job that ran the code is a failure of its own");
+  assert.equal(await setupOf(tests, gate), undefined, "a summary of a real failure is no setup failure");
+  assert.equal(await setupOf(ran("package", "failure", 1, 2, [...start, ["Build", "success"], ["Install the package", "failure"]])), undefined, "a job whose code ran before is none either");
+  assert.equal(await setupOf(ran("audit", "failure", 1, 2, [...start, ["Run acme/dependency-audit@v1", "failure"]])), undefined, "nor is an action that checks the code");
+});
+
 test("a repo whose optional list holds only a workflow prefix reads its car green while a shard of that workflow runs or failed", async () => {
   const tip = sha("2");
   const sonar = { id: 8, name: "SonarCloud", workflow_id: 2, event: "pull_request", status: "in_progress", conclusion: null, created_at: "2026-12-01T10:00:00Z" };

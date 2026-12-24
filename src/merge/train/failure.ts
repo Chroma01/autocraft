@@ -1,7 +1,9 @@
 // A red car at its first failed job, without waiting for the run to end. Only the lowest red car of the stack is worked on in a pass:
 // every car above it holds its PRs too, so their failures are read with it.
 //
-// 1. Only known flakes failed (src/merge/flakes.ts), or a model judges a flake: rerun the failed jobs once on the same commit.
+// 1. Only known flakes failed (src/merge/flakes.ts), or a model judges a flake: rerun the failed jobs once on the same commit. So too
+//    when only jobs failed that ran none of the repo's code yet (their setup: ci.ts setupFailures), once every run of the car ended:
+//    the car stays where it is until then, and a failure beside them that comes in meanwhile is handled as cases 2 to 5.
 // 2. Culprits named (the blame trace, then the triage session of case 5, else one queued model call over the red car and the failed
 //    cars above it): eject them, end the red car and every car above it, and pack their other PRs with the PRs approved meanwhile
 //    as waiting PRs (the old cars' boundaries are not kept: three cars of few PRs become one), built on the red car's base and started
@@ -48,7 +50,7 @@ import { checkFamily, mainFailingKnown } from "../../mainci/no-new.ts";
 import type { CarTriage, Task } from "../../task/contract.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { readFailure, type CiFailure } from "../../task/ci-logs.ts";
-import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.ts";
+import { flakeConfig, knownFlakesIn, learnFlakes, namedFailure, passedSince } from "../flakes.ts";
 import { queueAuthors } from "./authors.ts";
 import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
@@ -134,6 +136,9 @@ export const OUTSIDE_NOTE = "its new failures point outside the car";
  */
 const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) => r.conclusion === null || !PASSED.has(r.conclusion)).map((r) => r.runId);
 
+/** Whether a run of the tip still goes: GitHub reruns the failed jobs of a run only once it ended. */
+const runsGo = (reading: CarCiReading): boolean => reading.runs.some((r) => r.completedAt === null && !r.cancelled);
+
 /**
  * Whether AutoCraft's own CI run at the tip may still replace its failed check there. Each state has its bound, so a run that gets
  * no build (no room in the build queue, a repo whose task cannot be made) or an end GitHub keeps refusing never holds the car for
@@ -160,6 +165,8 @@ export function decideFailure(car: Car, reading: CarCiReading, facts: FailureFac
   if (facts.failing === "unread") return { kind: "wait", why: facts.belowRunning ? "below-running" : "log-unread" };
   // Nothing new against the baseline: the car's run counts by the red-main rule, which landing reads.
   if (!facts.failing.length) return { kind: "wait", why: "tip-run" };
+  // The runs still going are not cancelled: they show whether anything else fails, and the jobs that pass keep their result.
+  if (facts.setup && car.ciReruns === 0) return runsGo(reading) ? { kind: "wait", why: "setup-rerun" } : { kind: "rerun", why: "setup", runIds: rerunIds(reading) };
   const requeue = [...new Set(facts.wrong.map((e) => e.number))];
   if (!requeue.length) {
     if (facts.knownFlake && car.ciReruns === 0) return { kind: "rerun", why: "known-flake", runIds: rerunIds(reading) };
@@ -218,6 +225,19 @@ async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): P
   const [tip, base] = await Promise.all([ctx.ci.failing(car), carBaseline(ctx, train, car, o.readings)]);
   if (tip === "unread" || base.failing === "unread") return "unread";
   return newFailures(tip, base.failing, targetsOf(ctx, car));
+}
+
+/**
+ * Whether the new failures `failing` of red car `car` are only jobs that failed in their setup, or follow one (CarCiReading `setup`),
+ * and their logs name no test or location. A failed check whose log is not read yet is in no failing set, so once the runs ended
+ * every other failed check has to have been read, and found not new.
+ */
+async function onlySetup(ctx: PassCtx, car: Car, reading: CarCiReading, failing: readonly FailingTest[]): Promise<boolean> {
+  const setup = reading.setup;
+  if (!setup || !failing.every((t) => !namedFailure(t) && !!t.check && setup.checks.includes(t.check))) return false;
+  if (!setup.other.length || runsGo(reading)) return true;
+  const stored = await loadPrHeadFailures(ctx.db, ctx.repo, car.tip);
+  return stored?.state === "read" && setup.other.every((name) => name in stored.keys);
 }
 
 /**
@@ -469,6 +489,8 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   if (failing === "unread" || !failing.length) return facts;
   // Rebuilt without them (withoutByHand): no model or log is read for this car.
   if (car.members.some((m) => mergedByHand(ctx, m))) return facts;
+  // Before the ejections behind the car are judged: a job that ran no code says nothing about them.
+  if (car.ciReruns === 0 && await onlySetup(ctx, car, reading, failing)) return { ...facts, setup: true };
   // A PR merged by hand in a car above is no culprit: nothing takes it out of the default branch.
   const open = (cs: Culprit[]): Culprit[] => cs.filter((c) => !mergedByHand(ctx, c));
   const lineage = await lineageOf(ctx, car);
@@ -544,6 +566,7 @@ const WAIT_NOTE: Record<Extract<FailureVerdict, { kind: "wait" }>["why"], string
   "culprit-call": "its CI failed and the log traces to no PR; it waits for the model read of the failure",
   "log-unread": "its CI failed; it waits until the failure log can be read",
   "rerun-running": "its failed jobs were rerun; it waits for the rerun",
+  "setup-rerun": "its CI failed in a job's setup, before any code ran; its failed jobs are rerun once its other jobs ended",
   "tip-run": "its CI failed with nothing new against its base",
   // Starts with OUTSIDE_NOTE: the car stays marked as sent to the red-main check.
   "main-rerun": `${OUTSIDE_NOTE}; it waits for CI on the default branch's tip`,
@@ -966,12 +989,13 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   const start = o.start ?? startLayers;
 
   if (verdict.kind === "rerun") {
-    const why = verdict.why === "known-flake" ? "only known flakes of the repo failed" : verdict.why === "model-flake" ? "a model read judges the failure a flake" : "it holds one PR";
+    const why = verdict.why === "known-flake" ? "only known flakes of the repo failed" : verdict.why === "model-flake" ? "a model read judges the failure a flake"
+      : verdict.why === "setup" ? "in a job's setup, before any code ran" : "it holds one PR";
     if (ctx.dryRun) return dry(`rerun the failed jobs of car ${car.branch} once: ${why}`);
     await requeue(ctx, facts.wrong);
     // GitHub reruns the failed jobs of a run only once it has ended: the runs still going are cancelled, and their jobs are rerun
     // by a later pass, once the cancel went through (GitHub refuses a rerun while a run is still being cancelled).
-    if (reading.runs.some((r) => r.completedAt === null && !r.cancelled)) {
+    if (runsGo(reading)) {
       const cancelled = await ctx.ci.cancel(car);
       await note(cancelled
         ? `its CI failed (${why}); its runs still going are cancelled, and its failed jobs are rerun once they ended`
@@ -999,6 +1023,8 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: used.ciReruns, ciRerunAt: null, rerunRefusedAt: null, firstFailedAt: car.firstFailedAt, failedJob: car.failedJob, summary: used.summary }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: ${used.summary}`);
       const next = await loadTrain(ctx.db, ctx.repo);
+      // Its culprits were not looked for: the next pass reads its failure as any other.
+      if (verdict.why === "setup") return next;
       // The PRs that were wrong were sent back above; the decision again must not send them back twice.
       const rest = { ...facts, wrong: [] };
       return applyVerdict(ctx, next, used, reading, rest, await verdictOf(ctx, next, used, reading, rest, idx), o);
@@ -1302,7 +1328,7 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     }
     return { train, red: null, nothingNew: car };
   }
-  if (facts.failing !== "unread" && !ctx.dryRun) await retireFailedFixes(ctx, car, facts.failing);
+  if (facts.failing !== "unread" && !facts.setup && !ctx.dryRun) await retireFailedFixes(ctx, car, facts.failing);
   const without = await withoutByHand(ctx, train, car, reading, facts, o);
   if (without) return { train: without, red: null };
   let verdict = await verdictOf(ctx, train, car, reading, facts, idx);
@@ -1315,7 +1341,7 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     verdict = await verdictOf(ctx, train, car, reading, facts, idx);
   }
   // A rebuilt car at the top of its rebuild that fails, but not the way its parent did: the ejections behind it held.
-  if (verdict.kind !== "wait" && !facts.wrong.length && !facts.belowRunning && car.parentId !== null && topOfLineage(train, car) && !ctx.dryRun) {
+  if (verdict.kind !== "wait" && !facts.setup && !facts.wrong.length && !facts.belowRunning && car.parentId !== null && topOfLineage(train, car) && !ctx.dryRun) {
     const lineage = await lineageOf(ctx, car);
     if (lineage.length) await settleEjections(ctx.db, ctx.repo, lineage.map((e) => e.id), "held");
   }

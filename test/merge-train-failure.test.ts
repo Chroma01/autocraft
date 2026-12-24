@@ -975,6 +975,64 @@ test("once the car below ended green, a known flake of the red car only reruns i
   }
 });
 
+const SETUP: FailingTest = { id: "check:build", check: "build" };
+const SUMMARY: FailingTest = { id: "check:gate", check: "gate" };
+/** A red reading whose `build` failed in its setup and whose `gate` only reports it; `going`: another run has not ended. */
+const setupFailed = (going: boolean, other: string[] = [], at = AT): CarCiReading => {
+  const base = failed(at);
+  return { ...base, ended: !going, setup: { checks: ["build", "gate"], other }, runs: [...base.runs, { runId: 8, workflow: "windows", createdAt: AT, startedAt: AT, completedAt: going ? null : at, conclusion: going ? null : "success", cancelled: false }] };
+};
+const greenBelow: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+/** belowRunningWorld, whose red car's jobs passed on the commit the cars are built on: a failure it is decided on goes to the triage. */
+async function setupWorld(db: Db) {
+  const t = await belowRunningWorld(db);
+  const passed = ["build", "gate", "test"].map((name) => JSON.stringify({ name, status: "completed", conclusion: "success" })).join("\n");
+  t.w.ctx.deps.exec = async (_cmd, args) => (args.some((x) => x.includes("/commits/main1/check-runs")) ? { code: 0, stdout: passed, stderr: "" } : { code: 1, stdout: "", stderr: "" });
+  t.w.ctx.git = tipsGit(t.w.ctx.git);
+  return t;
+}
+
+test("a red car whose only new failure is a job's setup stays in place until its runs ended and reruns its failed jobs once; after the rerun it goes the usual way", async () => {
+  const db = await migrated();
+  try {
+    const t = await setupWorld(db);
+    const order = [t.below.id, t.red.id, t.above.id];
+    const pass = async (red: CarCiReading) => handleFailures(t.w.ctx, await loadTrain(db, REPO), new Map([[t.below.id, greenBelow], [t.red.id, red], [t.above.id, pendingReading()]]), t.o);
+    t.w.failing.set(t.red.tip, [SETUP]);
+    const waits = await pass(setupFailed(true));
+    assert.deepEqual(waits.train.cars.map((c) => c.id), order, "every car stays while a run still goes");
+    assert.deepEqual([t.w.reran, t.w.cancelled], [[], []], "nothing is rerun or cancelled yet");
+
+    t.w.failing.set(t.red.tip, [SETUP, SUMMARY]);
+    const reruns = await pass(setupFailed(false));
+    assert.deepEqual(t.w.reran, [[7]], "the failed run is rerun once every run ended");
+    assert.deepEqual(reruns.train.cars.map((c) => c.id), order, "every car stays where it was");
+    assert.deepEqual(t.w.cancelled, [], "the cars above keep their CI");
+    assert.ok(!t.w.events.length, "no PR is ejected, triaged or leaves its car");
+
+    await pass(setupFailed(false, [], "2026-12-01T10:40:00.000Z"));
+    assert.equal(t.w.reran.length, 1, "a setup failure after the rerun gets no second one");
+    assert.ok(t.w.events.some((e) => e.kind === "needs-car-fix"), "it goes to the triage");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a setup failure beside a real one, or beside one whose log is not read, is handled as any red car's", async () => {
+  for (const [failing, other] of [[[SETUP, CHANGED], ["test"]], [[SETUP], ["test"]]] as const) {
+    const db = await migrated();
+    try {
+      const t = await setupWorld(db);
+      t.w.failing.set(t.red.tip, [...failing]);
+      await handleFailures(t.w.ctx, await loadTrain(db, REPO), new Map([[t.below.id, greenBelow], [t.red.id, setupFailed(false, [...other])], [t.above.id, pendingReading()]]), t.o);
+      assert.deepEqual(t.w.reran, [], "nothing is rerun");
+      assert.ok(t.w.events.some((e) => e.kind === "needs-car-fix"), "the failure goes to the triage");
+    } finally {
+      await db.close();
+    }
+  }
+});
+
 test("a red car built on a car that landed is read against that car, also once rebuilt, and the default branch's own reading comes first", async () => {
   const db = await migrated();
   try {
