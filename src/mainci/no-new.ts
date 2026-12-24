@@ -10,7 +10,8 @@ import { crashed, failedTargets, missedTests, summaryTests, testLocations } from
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { failureIds, failureKey, loadMainCiView, type MainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
-import { SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
+import { loadMainCiAt, SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
+import { NONE_GRACE_MS, type MainCheck } from "./classify.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
@@ -599,6 +600,46 @@ export async function isMainHead(db: Db, repo: string, sha: string): Promise<boo
 export async function mainFailingKnown(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<boolean> {
   const set = setAt(await MainView.load(db, repo), sha, now);
   return set !== "unknown" && set !== "late";
+}
+
+/**
+ * The newest default-branch head up to `sha` (back to `base`, that one left out) whose ended CI does not fail one of `failing`, while
+ * no newer head is known to fail it: the branch no longer has that failure. Null when no head shows that. A head says nothing about a
+ * failure it lacks while its CI runs, since it counts as failing nothing then and is red at its first failed check, nor before a check
+ * it failed in the failure's job is read; an older head that ended may. So a branch that moves faster than its CI still gives an
+ * answer. A head that never ran the job counts as not failing it, as everywhere, and so does one no check reported on once
+ * NONE_GRACE_MS passed. At most 1 round trip, only when one of those heads is red.
+ */
+export async function repairedAt(db: Db, repo: string, view: MainView, at: { sha: string; base: string }, failing: readonly FailingTest[], now: number = Date.now()): Promise<string | null> {
+  const heads: MainHead[] = [];
+  const newest = view.row(at.sha) ?? view.row(view.latest()?.head_sha ?? "");
+  for (let h = newest ?? null; h && h.head_sha !== at.base; h = view.testedBefore(h)) {
+    heads.push(h);
+    if (h.state === "green" || h.state === "optional") break;
+  }
+  const red = heads.filter((h) => h.state === "red").map((h) => ({ repo, sha: h.head_sha }));
+  const full = red.length ? await loadMainCiAt(db, red) : new Map<string, { checks: string }>();
+  const ended = (h: MainHead, open: readonly FailingTest[]): boolean => {
+    if (h.state === "none") return now - Date.parse(h.first_seen_at) >= NONE_GRACE_MS;
+    if (h.state !== "red") return h.state === "green" || h.state === "optional";
+    let checks: MainCheck[];
+    try { checks = JSON.parse(full.get(`${repo}@${h.head_sha}`)?.checks ?? "") as MainCheck[]; } catch { return false; }
+    if (checks.some((c) => c.state === "pending")) return false;
+    const stored = view.failures(h.head_sha);
+    if (stored?.state !== "read") return true;
+    const jobs = new Set(open.flatMap((f) => (f.check ? [checkFamily(f.check)] : [])));
+    return !checks.some((c) => c.state === "failure" && jobs.has(checkFamily(c.name)) && !(c.name in stored.keys));
+  };
+  let open: readonly FailingTest[] = failing;
+  for (const h of heads) {
+    const set = mainFailingIn(view, h.head_sha, now);
+    if (set === "unread") continue;
+    // What this head fails is still on the branch, whatever an older head shows.
+    open = newAgainst(open, set);
+    if (!open.length) return null;
+    if (ended(h, open)) return h.head_sha;
+  }
+  return null;
 }
 
 /** The failing tests and locations of a car tip (or PR head) as already read and stored, or `unread` when no read is stored. */
