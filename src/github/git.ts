@@ -94,6 +94,8 @@ export class GitKilledError extends Error {
 
 export class Git {
   readonly dir: string;
+  /** How many git processes this instance has started, retries included. */
+  processes = 0;
   private run: Exec;
   constructor(run: Exec, root: string, repo: string) {
     this.run = run;
@@ -108,9 +110,10 @@ export class Git {
   async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number } = {}): Promise<ExecResult> {
     const app = opts.app;
     const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
+    const start: Exec = (...a) => { this.processes++; return this.run(...a); };
     const go = () => app
-      ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
-      : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
+      ? start("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
+      : start("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
     // A command that met a pack the clone's compaction just rolled up and removed is run once more: git looks for packs afresh.
     const run = async () => {
       const r = await this.lockRetried(go);

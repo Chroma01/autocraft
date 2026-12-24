@@ -109,7 +109,8 @@ async function jobTrips(step: StepDef, x: JobWorld, off: boolean): Promise<{ tri
     mock.timers.reset();
     await own.settled();
     assert.equal(code, off ? 1 : 0, `the ${step.name} job ends as it should: ${log}`);
-    await x.did();
+    // A step may answer an error and end well: what it did then says too little, and its log names the error.
+    await x.did().catch((e: unknown) => { throw new Error(`the ${step.name} job did not do its work: ${log}`, { cause: e }); });
     const row = (await loadJobs(db, [id])).get(id)!, trips = Number(row.db_round_trips);
     assert.equal(/over the limit of/.test(log), trips > JOB_TRIPS_LIMIT, "the job's log says when it went over the limit");
     return { trips, statements: Number(row.db_statements), top: topSitesText(parseDbSites(row.db_sites), 8) };

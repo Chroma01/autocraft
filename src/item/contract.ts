@@ -285,10 +285,13 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
  * takes the PR (MergeEvent `car-place`). `car` (ref `batch:<id>`): the car is car `index` of `of` in the train, counting from the
  * bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started); `pr`: the car's integration PR once open.
+ * `approvedHead` (ref `batch:<id>`): the car holds that approved version of the PR, and `head`, which is newer, waits for the car to
+ * land or end (ItemRow.mergeRiding).
  */
 export type CiWait = WaitBase<"ci", {
   head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; settleBy?: string; stuck?: string[]; restart?: true; spent?: true; build?: true;
   main?: { sha: string; checks: string[]; redMainPr?: true }; close?: QueueWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
+  approvedHead?: string;
 }>;
 /**
  * Why a runner wait waits: `busy` means no slot of a ready runner is free; `at-limit` that its runners have free slots but their
@@ -722,10 +725,37 @@ export type Ignored = { item: ItemKey; head: string | null; pin?: never } | { pi
 export type MergeQueued = { head: string; at: string };
 
 /**
- * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
- * merge mechanics can check is still live (`mergeCallLive`, src/merge/adapter.ts): the row alone never proves it.
+ * The approved version of a PR that stays in a merge car after someone pushed newer commits (ItemRow.mergeRiding): car `car`, whose
+ * CI had started, holds the PR at `head`, which was queued at `at` under the approval `approved`. The car lands that version, and the
+ * newer commits stay in the open PR, which goes through its reviews at its new head meanwhile.
+ *
+ * The landing judges other reviewers' findings on that version by how things stood when it began to ride (`since`), as work on the
+ * newer commits says nothing of it: `settled`, the findings the item's parts had settled by then (id, and the newest comment that
+ * outcome covered); `outside`, the newest reading of the open findings at `head` (when, and their ids), null when there was none;
+ * `newer`, the heads the PR was seen at since, whose findings are not that version's. `listed`: the item's listed parts as they stood
+ * then, the follow-ups of that version. `asked`: the parts a person's command or answer since planned for fixing on the newer commits.
+ * `fullReview`: ItemRow.fullReview as the last step that judged the ride left it.
  */
-export type MergeStarted = { head: string; at: string; call: MergeCall };
+export type MergeRiding = {
+  car: number; head: string; at: string; approved: By; since: string;
+  settled: { id: string; at: string }[]; outside: { at: string; open: string[] } | null; newer: string[]; listed: Part[]; asked: number[]; fullReview: boolean;
+};
+/**
+ * The newest approved version of the open PR a merge car landed (ItemRow.mergeLanded): `head`, on the default branch since its commit
+ * `sha`; `base`, the default branch's commit the landing's cars were built on. The rest is what its follow-ups and post-merge review
+ * go by, as the version rode (MergeRiding), whatever became of the PR since: its approval, null when none is known, its listed
+ * parts, and what tells its tasks from those of the newer commits (src/item/riding.ts ofLanded).
+ */
+export type MergeLanded = { head: string; sha: string; base: string; at: string; approved: By | null } & Pick<MergeRiding, "since" | "newer" | "listed">;
+
+/**
+ * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
+ * merge mechanics can check is still live (`mergeCallLive`, src/merge/adapter.ts): the row alone never proves it. `stands`: the PR
+ * would be in the merge queue at that head without the call, as the item's last step found; the value is the row version that step
+ * wrote, so a write that did not judge it (a writer that does not know the mark) ends it. Absent: not known, or something asked or
+ * found takes the PR out of its car once the call ended.
+ */
+export type MergeStarted = { head: string; at: string; call: MergeCall; stands?: number };
 
 /**
  * The last landing the mechanics refused (MergeEvent `refused`), or the train's finding that the head does not merge onto a car's
@@ -826,6 +856,14 @@ export type ItemRow = {
    * Any other result clears it. Absent or null: none.
    */
   mergePaused?: MergeQueued | null;
+  /**
+   * Set while a merge car whose CI started keeps the PR at the head it was approved at, after someone else's push moved the PR's head
+   * (src/item/riding.ts ridingOf): the train and its guards take that version as queued (mergeRowAt), and next() queues no newer head
+   * until the car landed or ended. Absent or null: none.
+   */
+  mergeRiding?: MergeRiding | null;
+  /** The newest approved version of the PR that landed while its newer commits stayed open; null once the PR merged. The status comment names it. */
+  mergeLanded?: MergeLanded | null;
   /** From MergeEvent `merge-started` until its result, a head move, or the facts finding the call lost (I2). */
   mergeStarted: MergeStarted | null;
   /** From MergeEvent `refused` or `needs-resolution` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
@@ -1261,6 +1299,8 @@ export type ReviewFacts = {
    * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
    */
   personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
+  /** The newest reading of the PR's open outside findings that worked, at whatever head. */
+  outsideReading?: { head: string; at: string; open: string[] };
   /**
    * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: a reading is stored at the head (a
    * failed read counts: nothing waits on it), or the read was sent there (src/item/next.ts outsideReadEffect). `fresh`: the findings
@@ -1280,12 +1320,13 @@ export type ReviewFacts = {
 export type MergeFacts = {
   /**
    * From the merge train's car tables: the car in flight the item is in; null when it is in none, so once its car landed or ended.
-   * `head`: the PR's head the car holds; after a push it is behind the PR's head until the next merge pass. `rerun`: the car's CI
-   * failed and its failed runs were rerun; the car waits for that rerun's result. `ci`: from the car's integration PR's stored
-   * checks at the car's tip, with the repo's optional checks left out, how many still run of how many; absent while none are stored
-   * there.
+   * `head`: the PR's head the car holds; after a push it is behind the PR's head, until the next merge pass, or until the car landed
+   * or ended when it `keeps` that version (BatchMembership): it may land it whatever is pushed to the PR (ItemRow.mergeRiding).
+   * `rerun`: the car's CI failed and its failed runs were rerun; the car waits for that rerun's result. `ci`: from the car's
+   * integration PR's stored checks at the car's tip, with the repo's optional checks left out, how many still run of how many;
+   * absent while none are stored there.
    */
-  batch: { id: number; ref: string; head: string; pr?: { number: number; url: string }; rerun?: boolean; ci?: { running: number; total: number } } | null;
+  batch: { id: number; ref: string; head: string; keeps?: true; pr?: { number: number; url: string }; rerun?: boolean; ci?: { running: number; total: number } } | null;
   /**
    * Where the train last placed the PR at its head (MergeEvent `car-place`), as the item's `ci` wait keeps it: the close rule's wait
    * in the queue, or its car's place in the train while it is still in that car. Null: no place told yet.
@@ -1402,6 +1443,24 @@ export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: read
 }
 
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
+
+/** Whether two approvals are one: the head it names (By.head) may move with a repeated command. */
+export const sameApproval = (a: By | null, b: By | null): boolean => !!a && !!b && a.login === b.login && a.at === b.at;
+
+/**
+ * The row as the merge of the PR at `head` sees it, or null when that version may not land: the row itself while it is queued at
+ * `head`, or, for car `car`, the row with the approval that version was given while it rides there (ItemRow.mergeRiding). A row that is
+ * held, ended, or no longer approved for merge rides in nothing, nor does one with another approval than the ride's (released and
+ * approved again) or a full review asked for that the ride was not judged with, whatever mark it still has: a writer that does not know
+ * the mark leaves it.
+ */
+export function mergeRowAt(row: ItemRow | null | undefined, head: string, car?: number): ItemRow | null {
+  if (!row) return null;
+  if (row.mergeQueued?.head === head) return row;
+  if (row.parked || row.goal !== "merge" || !row.approved || TERMINAL_STATES.includes(row.state)) return null;
+  const r = row.mergeRiding;
+  return r && r.head === head && r.car === car && sameApproval(row.approved, r.approved) && row.fullReview === r.fullReview ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
+}
 
 /**
  * Work the automatic rule took up and no person started or approved: the only work a switch pauses
@@ -1554,8 +1613,9 @@ export type PrFacts = FactsBase & {
   /** `authorActiveAt`: the author's last push or comment on the item (check 6a). */
   /** `defaultHead`: the default branch's latest head the mirror read; null before the first read. */
   /** `ownHead`: the head repository is the pipeline account's fork (a PR AutoCraft opened on the legacy identity). */
+  /** `checksHead`: the head the PR's stored checks are at, when it is not `head` and they were read after the mirror last read the PR. */
   /** `ownPr`: the PR's GitHub author is one of AutoCraft's logins (its implementations, carries and red-main PRs alike). */
-  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean };
+  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean; checksHead?: string };
   /** AutoCraft writes as the GitHub App (src/github/identity.ts), which GitHub lets push no workflow change to a fork. */
   app?: boolean;
   /**
@@ -1888,6 +1948,8 @@ export type View = {
   parts: Part[];
   /** Open outside findings at the head no fix-up works through before the merge (ItemRow.outsideLeft); absent for none. */
   outsideLeft?: NonNullable<ItemRow["outsideLeft"]>;
+  /** The approved version that landed while the PR's newer commits did not (ItemRow.mergeLanded); absent for none. */
+  landed?: Pick<MergeLanded, "head" | "sha" | "at">;
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).

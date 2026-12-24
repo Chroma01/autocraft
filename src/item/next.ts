@@ -41,6 +41,15 @@ function mergeBesideChat(f: PrFacts): Next | null {
 }
 
 /**
+ * Whether a PR whose merge call at `head` is in flight would be in the merge queue there without it, or held out only by a merge pause:
+ * nothing asked or found since takes it out of its car once the call ended. Pins not read yet are not known to hold nothing.
+ */
+export function placeStands(f: PrFacts, call: { head: string; at: string }, decide: (f: Facts) => Next = next): boolean {
+  const n = decide({ ...f, merge: { ...f.merge, inFlight: null }, row: { ...f.row, mergeStarted: null, mergeQueued: { head: call.head, at: call.at } } });
+  return n.type === "merge" ? n.head === call.head : f.github.head === call.head && mergePauseOf(n) && n.type === "wait" && n.wait.kind === "paused";
+}
+
+/**
  * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
  * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
  * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
@@ -533,8 +542,9 @@ export function nextPr(f: PrFacts): Next {
   const forkUnrun = resolved && f.github.fork && noCheckReported(ci);
   const own = forkUnrun ? null : ownCi(f, ownSide);
   // In a car at this head, a CI of its own that shows no new failure of the PR's (OwnCi `open`) does not take the PR out: the car
-  // tests the head on the current default branch, and its run decides. The reruns that CI needs are sent all the same.
-  const rides = own?.open === true && f.merge.batch?.head === head && queuedHead(f.row) === head;
+  // tests the head on the current default branch, and its run decides. The reruns that CI needs are sent all the same. Checks read at a
+  // newer head than the mirror's say the PR was pushed to: its approved version then rides (src/item/riding.ts), and is queued no more.
+  const rides = own?.open === true && f.github.checksHead === undefined && f.merge.batch?.head === head && queuedHead(f.row) === head;
   if (own && !rides) return late ? { ...own.next, why: `${late.why}; ${own.next.why}` } : own.next;
   const sent = own?.next.type === "wait" ? own.next.effects : [];
   // 18c. The PR's car failed with no culprit in its log, and the train asked its triage on this PR (MergeFacts.carFix): a ci-fix of
@@ -609,6 +619,14 @@ export function nextPr(f: PrFacts): Next {
   // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
   // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
+  // A car still holds an earlier approved version (ItemRow.mergeRiding): one version of the PR rides at a time, so this head joins the
+  // queue once that car landed or ended, which tells the item (MergeEvent `left-car`).
+  const ride = f.row.mergeRiding;
+  if (ride && ride.head !== head && batch?.id === ride.car) {
+    const ref = refs.batch(batch.id);
+    return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { ...carDetail(head, batch, {}, f.merge.place), approvedHead: ride.head } }, [],
+      `The approved version at ${short(ride.head)} rides in merge car ${batch.id}: ${short(head)} joins the queue once that car landed or ended`);
+  }
   const why = batch ? `In merge car ${batch.id}${own ? `, whose CI decides: ${own.next.why}` : ""}`
     : unbuildable ? `The merge queue's base ${short(unbuildable.base)} takes no conflict resolution (conflict task ${unbuildable.taskId}): the PR waits in the queue until its base or the head moves`
     : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"
@@ -650,6 +668,16 @@ function settledLate(f: PrFacts): { facts: PrFacts; why: string } | null {
  * still running, a run without a verdict, a failure that is rerun or not compared yet, or only failures of the default branch.
  */
 type OwnCi = { next: Next; open?: true };
+
+/**
+ * Whether the PR's own CI ended red at its head with a new failure of the PR's, which takes the head out of a car that holds it (OwnCi
+ * `open` says what does not).
+ */
+export function newOwnFailure(f: PrFacts): boolean {
+  if (f.ci.state !== "red" || f.ci.forkRunsAwaiting) return false;
+  const own = ownCi(f, f.landing.to === "own-side");
+  return own !== null && !own.open;
+}
 
 /** Checks 14–18: the PR's own CI at its head. `ownSide`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
 function ownCi(f: PrFacts, ownSide: boolean): OwnCi | null {
@@ -1113,7 +1141,7 @@ export function mergeHold(facts: PrFacts): Wait {
 }
 
 /** What a car's `ci` wait reads from the car (MergeFacts.batch). */
-export type CarFacts = Omit<NonNullable<PrFacts["merge"]["batch"]>, "ref" | "head">;
+export type CarFacts = Omit<NonNullable<PrFacts["merge"]["batch"]>, "ref" | "head" | "keeps">;
 
 /**
  * The `ci` wait detail of a PR in car `batch`: the car's checks, `held` while its landing waits for a retry, its rerun once made,

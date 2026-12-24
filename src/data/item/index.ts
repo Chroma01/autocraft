@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  AUTO_RULE, isTrustedActor, INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  AUTO_RULE, isTrustedActor, INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeLanded, type MergeQueued, type MergeRiding,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -50,7 +50,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; answers?: string | null; auto_review?: string | null; ready_at?: string | null; outside_n?: number | string | null; outside_left?: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; merge_riding?: string | null; merge_landed?: string | null; review_asked_at?: string | null; answers?: string | null; auto_review?: string | null; ready_at?: string | null; outside_n?: number | string | null; outside_left?: string | null; version: number | string; updated_at: string;
 };
 
 /** ItemRow.after as stored: absent when it names nothing. */
@@ -64,8 +64,10 @@ const by = (login: string | null, at: string | null, via: string | null, head?: 
 
 function itemRowOf(r: StateDbRow): ItemRow {
   const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
+  // MergeStarted `stands` is kept beside the call, in the same column.
+  const { stands, ...call } = parse<{ stands?: number }>(r.merge_started_call, {});
   const started: MergeStarted | null = r.merge_started_head === null ? null
-    : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
+    : { head: r.merge_started_head, at: r.merge_started_at as string, call: (r.merge_started_call === null ? null : call) as MergeStarted["call"], ...(stands !== undefined ? { stands } : {}) };
   const wait = r.wait_kind === null ? null : ({
     kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
   } as Wait);
@@ -90,6 +92,8 @@ function itemRowOf(r: StateDbRow): ItemRow {
     requests: parse<TaskSpec[]>(r.requests, []),
     mergeQueued: queued,
     mergePaused: parse<MergeQueued | null>(r.merge_paused ?? null, null),
+    mergeRiding: parse<MergeRiding | null>(r.merge_riding ?? null, null),
+    mergeLanded: parse<MergeLanded | null>(r.merge_landed ?? null, null),
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
     updateFirst: parse<UpdateFirst | null>(r.update_first, null),
@@ -129,8 +133,10 @@ function stateCols(row: ItemRow) {
     // merge_mode and merge_held stay until their columns are dropped: every queued merge goes through the train.
     merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued ? "batch" : null, merge_queued_at: row.mergeQueued?.at ?? null,
     merge_paused: jsonOrNull(row.mergePaused ?? null),
+    merge_riding: jsonOrNull(row.mergeRiding ?? null),
+    merge_landed: jsonOrNull(row.mergeLanded ?? null),
     merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
-    merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
+    merge_started_call: row.mergeStarted ? json(row.mergeStarted.stands === undefined ? row.mergeStarted.call : { ...row.mergeStarted.call, stands: row.mergeStarted.stands }) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
     merge_held: null,
     update_first: jsonOrNull(row.updateFirst ?? null),
@@ -171,6 +177,17 @@ export async function mergePausedRows(db: Db, repo: string): Promise<Map<number,
     if (p) out.set(Number(r.number), p.head);
   }
   return out;
+}
+
+/**
+ * What a merge pass keeps in the repo's cars beside its queue: `paused`, as mergePausedRows, and `riding`, the rows whose approved
+ * version rides in a car after a push (merge_riding set, ItemRow.mergeRiding), unordered. 1 statement.
+ */
+export async function mergeKeptRows(db: Db, repo: string): Promise<{ paused: Map<number, string>; riding: ItemRow[] }> {
+  const q = queryDb(db);
+  const rows = (await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo)
+    .where((eb) => eb.or([eb("merge_paused", "is not", null), eb("merge_riding", "is not", null)])))).map((r) => itemRowOf(r as StateDbRow));
+  return { paused: new Map(rows.flatMap((r) => (r.mergePaused ? [[r.item.number, r.mergePaused.head] as const] : []))), riding: rows.filter((r) => r.mergeRiding) };
 }
 
 /** The repos with rows in the merge queue (merge_head set, index item_state_queue). */

@@ -276,6 +276,8 @@ export type Landed = {
   repo: string; at: string; mainSha: string; runId: string; by: string; mark?: MainMark; cars: readonly LandedCar[];
   /** The members merged by hand on GitHub before (src/merge/train/by-hand.ts): their rows leave `cars`, which list only the PRs they landed. */
   byHand?: readonly number[];
+  /** The members whose approved version (`head`) landed while their PR, open at `now` (null: not read), has newer commits: only an audit row each. */
+  versions?: readonly { car: number; number: number; head: string; now: string | null }[];
   /** Cars of the landing left with nothing to land. */
   ended?: readonly CarUpdate[];
 };
@@ -325,6 +327,10 @@ export function carsLanded(db: Db, r: Landed): { write: AlongWrite; after: () =>
     ...(members.length ? [
       audit(open(members.map((m) => ({ car: m.car, number: m.number, target: refOf(r.repo, m.number), head: `{"run":${JSON.stringify(r.runId)},"head":${JSON.stringify(m.head_oid)},"method":"merge","batch":"` })), { car: "bigint", number: "bigint", target: "text", head: "text" })
         .select((eb: any) => [eb.val(r.at).as("at"), eb.val(r.by).as("login"), eb.val("merge").as("action"), "v.target", text("v.head", "b.branch", eb.val('"}')).as("details")])),
+    ] : []),
+    ...(r.versions?.length ? [
+      audit(open(r.versions.map((m) => ({ car: m.car, target: refOf(r.repo, m.number), head: `{"run":${JSON.stringify(r.runId)},"head":${JSON.stringify(m.head)},"openAt":${JSON.stringify(m.now)},"batch":"` })), { car: "bigint", target: "text", head: "text" })
+        .select((eb: any) => [eb.val(r.at).as("at"), eb.val(r.by).as("login"), eb.val("merge-version").as("action"), "v.target", text("v.head", "b.branch", eb.val('"}')).as("details")])),
     ] : []),
     ...(r.byHand?.length ? [
       k.deleteFrom("merge_batch_prs").where(kx.inList(db, "number", [...r.byHand], "bigint"))

@@ -22,7 +22,7 @@ async function running() {
   return { w, gh, text: () => quietText(w.db, "app", querier) };
 }
 
-test("the text repeats while nothing changed, and differs after a check ended, the default branch moved, a PR's queue row or a setting changed", async () => {
+test("the text repeats while nothing changed, and differs after a check ended, the default branch moved, a PR's queue row, a switch or a setting changed", async () => {
   const { w, gh, text } = await running();
   const seen = [await text()];
   assert.ok(seen[0]);
@@ -32,6 +32,9 @@ test("the text repeats while nothing changed, and differs after a check ended, t
     () => { gh.main = "n".repeat(40); },
     () => w.db.prepare("UPDATE item_state SET merge_queued_at = '2026-01-03T00:00:00.000Z' WHERE repo = 'app'").run(),
     () => w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_runs:app', '2')").run(),
+    // The switches that hold the automatic rule's approved versions, which their items do not show.
+    () => w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_enabled', 'drain') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(),
+    () => w.db.prepare("UPDATE tracked_repos SET merge_on = 1 - merge_on WHERE name = 'app'").run(),
     () => w.db.prepare("INSERT INTO tasks (repo, number, kind, pushes, state, created_at) VALUES ('app', 1, 'conflict', 1, 'running', ?)").run(T0),
   ];
   for (const change of changes) {

@@ -15,6 +15,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "batch-pr-close": "Closed PR",
   "batch-pr-edit": "Edited PR",
   "merge": "Merged",
+  "merge-version": "Merged the approved version",
   "main-fast-forward": "Merged",
   "main-merge": "Merged",
   "merge-check": "Posted the merge check",

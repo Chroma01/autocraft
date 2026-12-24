@@ -31,7 +31,7 @@ import type { Db } from "../../db/index.ts";
 import type { Exec } from "../../github/exec.ts";
 import type { BotDeps } from "../../github/pipeline-account.ts";
 import type { Writer } from "../../github/write.ts";
-import type { FailingTest, ItemEvent, ItemKey } from "../../item/contract.ts";
+import type { FailingTest, ItemEvent, ItemKey, MergeRiding } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { PermissionFn } from "../../remote/permission.ts";
@@ -71,6 +71,9 @@ export type Waiting = {
    */
   alone?: AloneWhy[];
 };
+
+/** The approved version of a PR that rides in car `car` after a push to the PR (riding.ts), as its queue entry was. */
+export type Riding = Waiting & { car: number; ride: MergeRiding };
 
 /**
  * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
@@ -522,9 +525,16 @@ export type PassCtx = {
   /**
    * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
    * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
-   * unstarted; one whose CI had started keeps running. Absent: none.
+   * unstarted; one whose CI had started keeps running. With them, the approved versions that ride (`riding`) whose merge a switch
+   * holds (src/merge/adapter.ts ridingEntries); the landing adds one held by a switch turned off during the pass.
+   * Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
+  /**
+   * PRs whose approved version rides in a running car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its
+   * car. They are not in `queue`: their car keeps them and lands them at that head, and no other car takes them meanwhile. Absent: none.
+   */
+  riding?: ReadonlyMap<number, Riding>;
   /**
    * Car members merged by hand on GitHub at their car heads, by number with that head (by-hand.ts): a car whose CI started keeps
    * them, and its landing leaves them out. The landing adds one its live read finds. Absent: none, or the repo requires up-to-date branches.

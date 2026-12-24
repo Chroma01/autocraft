@@ -1,8 +1,12 @@
 // A PR diff GitHub does not serve after reading the pull request is read from git; one GitHub could not read the pull request for is not.
 import { test } from "node:test";
+import { join } from "node:path";
 import assert from "node:assert/strict";
-import "./scratch.ts";
-import { cachedOrGit, orGit, type gitPrDiff } from "../src/task/review/own-diffs.ts";
+import { SCRATCH } from "./scratch.ts";
+import { exec } from "../src/github/exec.ts";
+import { Git } from "../src/github/git.ts";
+import { loadOwners } from "../src/owners.ts";
+import { cachedOrGit, landedVersionDiff, orGit, type gitPrDiff } from "../src/task/review/own-diffs.ts";
 import type { DiffResult } from "../src/task/review/diff.ts";
 
 const diff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
@@ -47,4 +51,27 @@ test("a head GitHub found moved on stays marked through orGit, without asking gi
   const git = gitStub({ ok: true, text: diff });
   assert.deepEqual(await orGit(async () => moved, git.fromGit)("demo", 7, "e".repeat(40)), moved);
   assert.deepEqual(git.asked, []);
+});
+
+test("what one version of a pull request landed is its own merge's change, without the other pull requests of the car", async () => {
+  loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  const git = new Git(exec, join(SCRATCH, `landed-${process.pid}`), "app");
+  await git.init();
+  const who = { name: "t", email: "t@example.com" };
+  const tree = async (...files: string[]): Promise<string> => {
+    const blobs = await Promise.all(files.map(async (f) => `100644 blob ${(await git.must(["hash-object", "-w", "--stdin"], { input: `${f}\n` })).trim()}\t${f}`));
+    return (await git.must(["mktree"], { input: `${blobs.join("\n")}\n` })).trim();
+  };
+  const commit = async (t: string, ...parents: string[]): Promise<string> => await git.commitMerge(t, parents, "c", who, "1700000000 +0000");
+  const main = await commit(await tree("base"));
+  const [one, two] = [await commit(await tree("base", "one"), main), await commit(await tree("base", "two"), main)];
+  const first = await commit(await tree("base", "one"), main, one);
+  const car = await commit(await tree("base", "one", "two"), first, two);
+  const r = await landedVersionDiff("app", car, one, undefined, git);
+  assert.ok(r.ok, r.ok ? "" : r.error);
+  assert.match(r.text, /b\/one/);
+  assert.doesNotMatch(r.text, /b\/two/);
+  const ff = await landedVersionDiff("app", one, one, main, git);
+  assert.ok(ff.ok && /b\/one/.test(ff.text), "a version the default branch fast-forwarded to is read against where it left the branch");
+  assert.equal((await landedVersionDiff("app", main, one, undefined, git)).ok, false, "a commit without that merge gives no diff");
 });

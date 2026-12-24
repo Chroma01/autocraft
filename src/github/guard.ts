@@ -13,7 +13,7 @@ import { loadItemRow, loadItemRows } from "../data/item/index.ts";
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { AUTO_RULE, automatic, itemId, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
+import { AUTO_RULE, automatic, itemId, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoDisabledText, switchOffText, type AutoSwitch } from "../core/scope.ts";
@@ -149,9 +149,10 @@ export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFilin
 
 /**
  * A live read that the PR is open at `head`, or why not. With `limits`, a read GitHub's rate limit held back throws instead of
- * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit.
+ * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit. With `onMove`, a PR open at another head
+ * passes, unless it is a draft now, and `onMove` is told that head.
  */
-async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false): Promise<Refused | null> {
+async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false, onMove?: (now: string) => void): Promise<Refused | null> {
   const name = `${ref.repo}#${ref.number}`;
   let read: LiveRead | null;
   try {
@@ -163,6 +164,7 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };
   if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})`, ...(read.state === "MERGED" ? { mergedHead: read.head } : {}) };
+  if (read.head !== head && onMove && !read.draft) { onMove(read.head); return null; }
   return read.head === head ? null : { refused: `${name}: ${what} moved from ${short(head)} to ${short(read.head)}` };
 }
 
@@ -181,15 +183,26 @@ export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Liv
   return refusal;
 }
 
+/**
+ * A PR a landing or a car's write is for, at the head it was approved at. `car`: the running merge car that holds it, when the car may
+ * land that version although the PR has newer commits (ItemRow.mergeRiding, src/merge/train/riding.ts carMembers); absent: the PR
+ * must still be at `head`.
+ */
+export type LandMember = { number: number; head: string; car?: number };
+
 /** A refusal of a member (`number`), or of the repo whatever its members. */
 type MemberRefused = Refused & { number?: number };
+
+/** The code of a refused merge of the automatic rule's that a switch pauses: it may land once the switch is on again. */
+export const SWITCH_OFF = "switch-off";
 
 /**
  * What the tables say of merging `members` of one repo, read in one wave and never from a settings snapshot: who each is merged as up
  * to the first, in the order given, that does not pass, those that pass, and that refusal. The item core or AutoCraft off for the repo refuses it whatever
- * its members, so no car is rebuilt without one of them for it.
+ * its members, so no car is rebuilt without one of them for it. A member of a running car passes with the approval of the version the
+ * car holds (mergeRowAt); `rides`: the PR is not queued at that head any more.
  */
-async function storedMerges(db: Db, repo: string, members: readonly { number: number; head: string }[]): Promise<{ as: Identity[]; passed: { number: number; head: string }[]; refusal: MemberRefused | null }> {
+async function storedMerges(db: Db, repo: string, members: readonly LandMember[]): Promise<{ as: Identity[]; passed: (LandMember & { rides: boolean })[]; refusal: MemberRefused | null }> {
   const refs = members.map((m) => ({ repo, number: m.number }));
   const [coreOn, off, rows, gate, ejections, released] = await db.together(() => Promise.all([
     loadCoreOn(db), trainBreak(db, repo), loadItemRows(db, refs), loadRepoGuards(db, [repo]).then((g) => g.get(repo)),
@@ -198,15 +211,16 @@ async function storedMerges(db: Db, repo: string, members: readonly { number: nu
   const as: Identity[] = [];
   if (gate?.disabled) return { as, passed: [], refusal: { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" } };
   if (!coreOn) return { as, passed: [], refusal: { refused: `${repo}: the item core is off` } };
-  const stored = (m: { number: number; head: string }): Refused | null => {
+  const viewOf = (m: LandMember): ItemRow | null => mergeRowAt(rows.get(itemId({ repo, number: m.number })), m.head, m.car);
+  const stored = (m: LandMember): Refused | null => {
     const name = `${repo}#${m.number}`;
     if (off) return { refused: `${name}: ${trainOffText(repo, off)}`, code: "train-off" };
-    const row = rows.get(itemId({ repo, number: m.number }));
-    if (!row?.mergeQueued || row.mergeQueued.head !== m.head) return { refused: `${name}: not in the merge queue at ${short(m.head)}` };
+    const row = viewOf(m);
+    if (!row) return { refused: `${name}: not in the merge queue at ${short(m.head)}` };
     // The automatic rule's merge, nobody's approval, needs the global switch and the repo's Merge switch now, not only when it was queued.
     if (automatic(row)) {
-      if (!gate?.pipelineOn) return { refused: `${name}: the pipeline is off` };
-      if (!gate.merge) return { refused: `${name}: ${switchOffText(repo, "merge")}` };
+      if (!gate?.pipelineOn) return { refused: `${name}: the pipeline is off`, code: SWITCH_OFF };
+      if (!gate.merge) return { refused: `${name}: ${switchOffText(repo, "merge")}`, code: SWITCH_OFF };
     }
     // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
     // later ejection at the same head holds it again.
@@ -218,11 +232,11 @@ async function storedMerges(db: Db, repo: string, members: readonly { number: nu
     return null;
   };
   let refusal: MemberRefused | null = null;
-  const passed: { number: number; head: string }[] = [];
+  const passed: (LandMember & { rides: boolean })[] = [];
   for (const m of members) {
     const r = stored(m);
     if (r) { refusal = { ...r, number: m.number }; break; }
-    passed.push(m);
+    passed.push({ ...m, rides: rows.get(itemId({ repo, number: m.number }))?.mergeQueued?.head !== m.head });
   }
   return { as, passed, refusal };
 }
@@ -231,9 +245,10 @@ async function storedMerges(db: Db, repo: string, members: readonly { number: nu
  * guardQueuedMerge of several PRs of one repo: who each is merged as, or the refusal of the first, in the order given, that does not
  * pass. What is stored is read first (storedMerges), then GitHub once for the PRs up to the first
  * one refused (Live `heads`; one by one where `live` has none). A PR GitHub shows closed or at another head is read again with its
- * checks, which stores them, so the item core learns of it.
+ * checks, which stores them, so the item core learns of it. A member a running car holds (`car`) passes at another head too: `moved`
+ * has the head GitHub shows for each such PR.
  */
-async function queuedMerges(db: Db, repo: string, members: readonly { number: number; head: string }[], live: Live): Promise<{ as: Identity[] } | MemberRefused> {
+async function queuedMerges(db: Db, repo: string, members: readonly LandMember[], live: Live): Promise<{ as: Identity[]; moved: ReadonlyMap<number, string> } | MemberRefused> {
   const { as, passed, refusal } = await storedMerges(db, repo, members);
   let read: Live = live;
   if (live.heads && passed.length) {
@@ -244,13 +259,14 @@ async function queuedMerges(db: Db, repo: string, members: readonly { number: nu
       read = async () => { throw e; };
     }
   }
+  const moved = new Map<number, string>();
   for (const m of passed) {
-    const moved = await liveAt({ repo, number: m.number }, m.head, read, "head", true);
-    if (!moved) continue;
-    if (read !== live) await live(repo, m.number).catch(() => null);
-    return { ...moved, number: m.number };
+    const refused = await liveAt({ repo, number: m.number }, m.head, read, "head", true, m.car === undefined ? undefined : (now) => moved.set(m.number, now));
+    // The item core learns of a push the mirror does not show yet; it knows the push of a version that rides already.
+    if (read !== live && (refused || (moved.has(m.number) && !m.rides))) await live(repo, m.number).catch(() => null);
+    if (refused) return { ...refused, number: m.number };
   }
-  return refusal ?? { as };
+  return refusal ?? { as, moved };
 }
 
 /** The item core's grant for the merge of a batch PR at its tip: every member passes guardQueuedMerge at its batched head. Made as the app. */
@@ -264,19 +280,19 @@ export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, me
  * A merge train landing: the default branch moves by fast-forward to a commit that holds `land` (src/github/write.ts ghFastForward).
  * Only `guardLand` makes one.
  */
-export type GuardedLand = GuardedRepo & { readonly land: readonly { number: number; head: string }[] };
+export type GuardedLand = GuardedRepo & { readonly land: readonly LandMember[]; /** The members GitHub shows at a newer head, with that head: only the version the car holds lands. */ readonly moved: ReadonlyMap<number, string> };
 
 /**
  * The item core's grant to land merge train cars (a car with the cars below it, or a car of one): every member passes
- * guardQueuedMerge at the head it was built with, and the repo's Merge train is on. Made as the app, since one push lands PRs that several people approved. A refusal
+ * guardQueuedMerge at the head it was built with, or rides in its car at that head (LandMember `car`), and the repo's Merge train is on. Made as the app, since one push lands PRs that several people approved. A refusal
  * names the first member that does not pass (`number`).
  */
-export async function guardLand(db: Db, repo: string, members: readonly { number: number; head: string }[], live: Live): Promise<GuardedLand | (Refused & { number?: number })> {
+export async function guardLand(db: Db, repo: string, members: readonly LandMember[], live: Live): Promise<GuardedLand | (Refused & { number?: number })> {
   if (!members.length) return { refused: `${repo}: nothing to land` };
   const r = await queuedMerges(db, repo, members, live);
   // Merge train off is refused for the repo, not a member, so the landing leaves every car as it is (src/merge/train/land.ts).
   if ("refused" in r) return r.code === "train-off" ? { refused: r.refused, code: r.code } : r;
-  return { scope: "repo", need: "merge", repo, as: "app", land: members.map((m) => ({ number: m.number, head: m.head })) } as unknown as GuardedLand;
+  return { scope: "repo", need: "merge", repo, as: "app", land: members.map((m) => ({ number: m.number, head: m.head, ...(m.car !== undefined ? { car: m.car } : {}) })), moved: r.moved } as unknown as GuardedLand;
 }
 
 /**
@@ -289,7 +305,7 @@ export const landingStopped = async (db: Db, g: GuardedLand): Promise<Refused | 
  * The item core's grant to approve the fork runs GitHub holds on a batch PR at its tip: every member passes guardQueuedMerge at its
  * batched head, where it was reviewed, and the batch branch is still at its tip. Made as the app.
  */
-export async function guardBatchRuns(db: Db, batch: Ref & { head: string }, members: { number: number; head: string }[], live: Live): Promise<Guarded<"approve-ci"> | Refused> {
+export async function guardBatchRuns(db: Db, batch: Ref & { head: string }, members: readonly LandMember[], live: Live): Promise<Guarded<"approve-ci"> | Refused> {
   const r = await queuedMerges(db, batch.repo, members, live);
   if ("refused" in r) return { refused: r.refused, ...(r.code ? { code: r.code } : {}) };
   return await liveAt(batch, batch.head, live, "the batch branch", true) ?? make(batch, { kind: "approve-ci" }, batch.head);

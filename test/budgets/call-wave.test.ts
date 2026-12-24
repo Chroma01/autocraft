@@ -42,6 +42,9 @@ async function warm(db: Db): Promise<void> {
   await ensurePrompts(db);
 }
 
+/** The read of a wait's calls (loadCallPolls, src/data/runners/calls-read.ts), by the column only it computes. */
+const WAIT_READ = /then "reply" end as "reply"/;
+
 /** `issues` open issues for a step at `k` units, classified before when `classified` (prioritize waits for that), and a Task Runner that takes the step's calls once all `calls` of them are queued. */
 async function wave(k: number, calls: number, issues: number, run: (db: Db) => Promise<unknown>, classified = false): Promise<BudgetUnit> {
   const w = await (await world()).repo(), bus: LocalBus = new Map();
@@ -52,10 +55,14 @@ async function wave(k: number, calls: number, issues: number, run: (db: Db) => P
   await fillEmbedHashes(w.db);
   await fillClassHashes(w.db);
   await setClassifyRun(w.db, "r1", "t");
-  const runner = await waveRunner(w.file, calls, bus);
-  let ended = false;
+  let reads = 0, ended = false;
+  const runner = await waveRunner(w.file, calls, bus, () => reads);
   return {
-    db: withLocalNotify(w.db, bus), file: w.file, warm, run: async (on) => { await asJob(on, () => run(on)); ended = true; },
+    db: withLocalNotify(w.db, bus), file: w.file, warm, run: async (on) => {
+      const off = on.observe((e) => { if (e.kind === "query" && WAIT_READ.test(e.sql)) reads++; });
+      try { await asJob(on, () => run(on)); } finally { off(); }
+      ended = true;
+    },
     close: async () => {
       await runner.stop();
       // A run that failed throws its own error.
@@ -67,7 +74,7 @@ async function wave(k: number, calls: number, issues: number, run: (db: Db) => P
   };
 }
 
-/** The reads of a wait vary by one: replies that all come before its first read need no second. A read of the prompts' counter on SQLite, which has no notifications, is shared by the Jev calls that run side by side. */
+/** The large run loads items once or twice more than the small one. A read of the prompts' counter on SQLite, which has no notifications, is shared by the Jev calls that run side by side. */
 const BUDGET: Budget = { perUnit: 0, slack: 1 + K / 2, tripsSlack: 1 };
 const batches = (id: keyof typeof CLAUDE_PROMPTS, k: number): number => Math.ceil(k / CLAUDE_PROMPTS[id].limits.perCall);
 /**

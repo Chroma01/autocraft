@@ -15,7 +15,7 @@ export const MERGE_LIMIT_DEFAULTS = { merge: MERGE_PER_DAY };
 
 const dayStartOf = (iso: string): string => `${iso.slice(0, 10)}T00:00:00.000Z`;
 
-/** PRs that may still merge today: the limit less those merged since the day's start (or the operator's later reset of the count). */
+/** PRs that may still merge today: the limit less those merged, and the approved versions of open PRs landed, since the day's start (or the operator's later reset of the count). */
 export async function mergeDayLeft(db: Db, now: Date): Promise<number> {
   const day = dayStartOf(now.toISOString());
   const [limits, today] = await db.together(() => Promise.all([loadStageLimits(db, MERGE_LIMIT_DEFAULTS), countMerges(db, { since: day })]));

@@ -47,6 +47,7 @@ import { approveBatchRuns, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
 import { prTriggersAt, type PrTrigger } from "./pr-workflows.ts";
 import { ENDED_RUNS, takeStoredCi, type FirstReads } from "./reads.ts";
+import { carMembers, carVerdicts } from "./riding.ts";
 import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
@@ -87,8 +88,10 @@ export const TIP_MISSING = "the car's tip is not in the git cache";
 export const CAR_FIX_NOTE = "its CI failed and the log traces to no PR; a model session triages it in a workspace";
 /** The summary start of a car whose CI was cancelled while a car below it is red (failure.ts pauseAbove); it is rebuilt after. */
 export const PAUSED_NOTE = "its CI was cancelled while a car below it is red";
+/** Whether the car's CI was cancelled for a red car below it (failure.ts pauseAbove). */
+export const isPaused = (car: Pick<Car, "summary">): boolean => !!car.summary?.startsWith(PAUSED_NOTE);
 /** Whether the car waits for its model triage or is paused for one: the triaged PR is out of the queue while its CI fix task runs. */
-export const heldForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_NOTE) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
+export const heldForTriage = (car: Car): boolean => isPaused(car) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
 /** The summary of a car a required check never reports on: the repository's checks, not a PR, hold it. */
 export const UNREPORTED_NOTE = "a required check never reports on merge cars; the car waits for the repository's checks";
 /** The job a no-CI repo's tip build fails as (FirstFailure.job, prefix). */
@@ -454,11 +457,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return !!triggers && !triggers.has("pull_request") && (!triggers.has("pull_request_target") || ranFor(facts.runs, "pull_request_target"));
   }
 
-  /** The repo-level grant for a rerun of the car's jobs: every member is in the merge queue at its car head (a person approved its merge). */
+  /** The repo-level grant for a rerun of the car's jobs: every member is in the merge queue at its car head, or rides in the car at that head after a push (a person approved its merge). */
   async function carGrant(car: Car): Promise<GuardedRepo | null> {
     const rows = await loadItemRows(db, car.members.map((m) => ({ repo: car.repo, number: m.number })));
-    const members = car.members.map((m) => ({ ok: rows.get(`${car.repo}#${m.number}`)?.mergeQueued?.head === m.head }));
-    if (!members.length || !members.every((m) => m.ok)) return null;
+    const members = carVerdicts(rows, car);
+    if (!members?.length) return null;
     const g = await guardRepo(db, car.repo, "merge", "pipeline", undefined, { members });
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
     return g;
@@ -574,7 +577,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       for (const { car, ref, key } of due) {
         try {
           const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { ...ref, head: car.tip },
-            car.members.map((m) => ({ number: m.number, head: m.head })), { stored: stored.get(key), save: (r) => results.push(r) });
+            carMembers(car), { stored: stored.get(key), save: (r) => results.push(r) });
           log(`  ${car.branch}: fork runs: ${did}`);
           out.set(car.id, did);
         } catch (e) {

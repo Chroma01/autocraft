@@ -347,6 +347,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     } : null,
     parts: shownParts(row.parts, open, o.description ?? null),
     ...(row.outsideLeft && { outsideLeft: row.outsideLeft }),
+    ...(row.mergeLanded && { landed: { head: row.mergeLanded.head, sha: row.mergeLanded.sha, at: row.mergeLanded.at } }),
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,
     wait: o.wait ?? null,
