@@ -628,7 +628,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     let tip = base;
     for (const [i, l] of layers.entries()) {
       const base = tip;
-      const { built, left } = await buildCarrying(l.members.map((m) => ({ number: m.number, head: m.head })), new Set(carried.keys()), base, { resolution, fix },
+      const { built, left } = await buildCarrying(l.members.map((m) => ({ number: m.number, head: m.head })), new Set(carried.keys()), { resolution, fix },
         (prs, look) => build(ctx.git, { repo, base, prs, who, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
       const { asks: ask, waits } = await asks.of(built);
       for (const e of ask) await ctx.emit(e);

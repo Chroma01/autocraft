@@ -53,18 +53,19 @@ export const lookupsBut = (rides: { has(number: number): boolean }, look: Lookup
 });
 
 /**
- * Builds a car of `prs` on `base` with `build`, those of `rides` at the versions that ride (lookupsBut). `left` has those that
- * conflict (no resolution is asked for a head the PR has moved past), and all of them when the car takes a CI fix of another PR, which
- * is then built again without them.
+ * Builds a car of `prs` with `build`, those of `rides` at the versions that ride (lookupsBut). `left` has those that
+ * conflict (no resolution is asked for a head the PR has moved past), and all of them when the car takes a CI fix of another PR that
+ * it also takes without them. A fix made with their commits is left out instead, as nothing would take it once they left.
  */
-export async function buildCarrying(prs: readonly BuildPr[], rides: ReadonlySet<number>, base: string, look: Lookups, build: (prs: readonly BuildPr[], look: Lookups) => Promise<Built>): Promise<{ built: Built; left: LaterPr[] }> {
+export async function buildCarrying(prs: readonly BuildPr[], rides: ReadonlySet<number>, look: Lookups, build: (prs: readonly BuildPr[], look: Lookups) => Promise<Built>): Promise<{ built: Built; left: LaterPr[] }> {
   const riding = prs.filter((p) => rides.has(p.number));
   if (!riding.length) return { built: await build(prs, look), left: [] };
-  const built = await build(prs, lookupsBut(rides, look));
+  let built = await build(prs, lookupsBut(rides, look));
   const leaves = (ps: readonly BuildPr[], why: string): LaterPr[] => ps.map((p) => ({ number: p.number, head: p.head, why }));
   if (fixesOf(built.merged).length) {
-    const rest = prs.filter((p) => !rides.has(p.number));
-    return { built: rest.length ? await build(rest, look) : { tip: base, merged: [], unresolved: [], later: [] }, left: leaves(riding, "its rebuilt car takes a CI fix") };
+    const rest = await build(prs.filter((p) => !rides.has(p.number)), look);
+    if (fixesOf(rest.merged).length) return { built: rest, left: leaves(riding, "its rebuilt car takes a CI fix") };
+    built = await build(prs, { ...lookupsBut(rides, look), fix: async () => null });
   }
   return { built: { ...built, unresolved: built.unresolved.filter((u) => !rides.has(u.number)) }, left: leaves(riding.filter((p) => built.unresolved.some((u) => u.number === p.number)), "it conflicts where its rebuilt car merges it") };
 }
