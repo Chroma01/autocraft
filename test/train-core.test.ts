@@ -290,6 +290,10 @@ test("a confident verdict takes its entry out when the run has ended, unless the
   const cleared = oneCar(3, [["t1"]], { verdicts: [verdict("car1", [2])] });
   Object.assign(cleared.entries[1] ?? {}, { cleared: ["test\nt1"] });
   assert.deepEqual(outs(step(cleared)), []);
+  cleared.verdicts = [{ ...verdict("car1", [2]), signature: "test\nt1\nt2" }];
+  assert.deepEqual(outs(step(cleared)), []);
+  cleared.tips = [tip("car1", check("test", ["t1", "t2"]))];
+  assert.deepEqual(outs(step(cleared)), [[2, "culprit"]]);
   assert.deepEqual(outs(step(oneCar(3, [["t1"], "ok"], { verdicts: [verdict("car1", [2])] }))), []);
   assert.deepEqual(outs(step(oneCar(3, [["t1"], ["t1"]], { verdicts: [verdict("car1", [2])], tips: [probed(["t1"])] }))), []);
 });
@@ -470,6 +474,13 @@ test("a wrongly named PR comes back when the failure happens without it", () => 
   const redMain = oneCar(2, ["runs"], { culprits, tips: [probed(["t1"])] });
   assert.deepEqual(pick(step(redMain), "admit again").map((act) => act.culprit), [9]);
   assert.deepEqual(pick(step(oneCar(2, [["t1"]], { culprits })), "admit again").map((act) => act.culprit), [9]);
+  // Another PR breaks one of its two tests, or a car with the pin it needs fails: that says nothing about it.
+  const [ninth] = structuredClone(culprits) as Entry[];
+  const both = [{ ...ninth!, out: { ...out, failure: { ...out.failure, signature: "test\nt1\nt2" } } }];
+  assert.deepEqual(pick(step(oneCar(2, [["t1"]], { culprits: both })), "admit again"), []);
+  assert.deepEqual(pick(step(oneCar(2, [["t1", "t2"]], { culprits: both })), "admit again").length, 1);
+  const pinned = { culprits: [{ ...ninth!, needsPin: "p" }], cars: [car("1.1", [1, 2], "car1", { pin: "p" })] };
+  assert.deepEqual(pick(step(oneCar(2, [["t1"]], pinned)), "admit again"), []);
   // With the entry still in the car it is no proof.
   const inIt = { culprits, cars: [car("1.1", [1, 9], "car1")] };
   assert.deepEqual(pick(step(oneCar(1, [["t1"]], inIt)), "admit again"), []);
