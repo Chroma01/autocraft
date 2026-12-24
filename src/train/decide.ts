@@ -374,7 +374,7 @@ function clearByOtherCars(v: View): void {
   for (const culprit of v.s.culprits) {
     const failure = culprit.out?.failure;
     if (!failure || failure.source === "elimination") continue;
-    const elsewhere = new Set(baseline);
+    const elsewhere = new Set(baseline.keys());
     for (const [at, { reading }] of v.line.entries()) {
       const cars = v.line.slice(0, at + 1).map(({ car }) => car);
       // With the same pin a car may fail by what the pin brings, and that is what they are blamed for.
