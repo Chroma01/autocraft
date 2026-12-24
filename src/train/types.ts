@@ -11,8 +11,8 @@ export type Exit = { reason: ExitReason; evidence: string; failure: { sha: strin
 /** One approval of one PR at one commit. Only state, carId, out and cleared ever change; "landed" and "out" are final. */
 export type Entry = {
   id: number; pr: number; sha: string; seq: number; admittedAt: number; approval: { by: string; at: number; how: string };
-  /** The craft-libs commit it needs, and the PRs or issues that must land first. */
-  needsPin: string | null; after: number[];
+  /** The craft-libs commit it needs. */
+  needsPin: string | null;
   state: "waiting" | "riding" | "landed" | "out"; carId: string | null; out: Exit | null;
   /** Signatures it was shown not to cause: only elimination can put it out for them. */
   cleared: string[];
@@ -66,7 +66,7 @@ export type Verdict = {
 export type Train = {
   /** Goes up with every write, so a car made at a version has an id nobody else can make. */
   version: number; format: number; paused: boolean; losses: number; branch: string;
-  depth: number; expected: { name: string; app: string; usualMs: number }[]; strict: boolean; dailyLimit: number | null;
+  depth: number; expected: { name: string; app: string; usualMs: number }[]; strict: Answer<boolean>; dailyLimit: number | null;
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
@@ -124,8 +124,8 @@ export type Snapshot = {
   verdicts: Verdict[]; jobs: Job[]; waits: Wait[];
   /** Keys of the outbox. */
   told: string[];
-  /** By entry id, and by PR or issue number of `after`: whether it has landed (an issue: is closed). */
-  prs: Record<number, Answer<PrRead>>; afterLanded: Record<number, Answer<boolean>>;
+  /** By entry id. */
+  prs: Record<number, Answer<PrRead>>;
   head: Answer<Commit>;
   /** Whether the bottom car's `on` and every `sync` of the line are in the default branch. "No" needs two reads by different routes. */
   rooted: Answer<boolean>;
