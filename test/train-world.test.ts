@@ -215,6 +215,10 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   two.github.break = () => null;
   assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
   assert.equal(two.at(["log", "-1", "--format=%P", "refs/heads/main"]), `${moved} ${over.sha}`);
+  const landedOnce = two.main();
+  assert.equal(two.github.pulls[0]!.state, "OPEN", "GitHub has not noticed the merge yet");
+  assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
+  assert.equal(two.main(), landedOnce, "what the default branch has is not merged again");
 });
 
 test("the lockfile is made again when a manifest changed, and the entry whose manifests allow none is named", async () => {

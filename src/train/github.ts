@@ -135,6 +135,9 @@ export class TrainWrites {
     const { git } = this.reach;
     const head = await readHead(this.reach, this.rows);
     if (head.is !== "known") return head;
+    // The PR may still read as open when the push of an earlier try arrived and its answer did not.
+    const landed = await git.contains(head.value.sha, sha);
+    if (landed.is !== "known" || landed.value) return landed.is === "known" ? known(null) : landed;
     const [merge, date] = [await git.conflictOf(head.value.sha, sha, null), await git.dateOf([head.value.sha, sha])];
     if (merge.is !== "known") return merge;
     if (date.is !== "known") return date;
