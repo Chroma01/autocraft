@@ -15,16 +15,16 @@ export async function loadBatchMembership(db: Db, keys: KeySource): Promise<Map<
 /** loadBatchMembership's statement. */
 export const batchMembershipQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("merge_batch_prs as bp").innerJoin("merge_batches as b", "b.id", "bp.batch_id")
   .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "b.repo").onRef("kk.number", "=", "bp.number"))
-  .select(["b.repo", "bp.number", "bp.head_oid", "bp.resolved", "b.id", "b.state", "b.branch", "b.pr_number", "b.burst_id", "b.car_fixes", "b.fix_task", "b.commit_sha"]).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id");
+  .select(["b.repo", "bp.number", "bp.head_oid", "bp.resolved", "b.id", "b.state", "b.branch", "b.pr_number", "b.burst_id", "b.car_fixes", "b.commit_sha"]).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id");
 
 /** The rows of batchMembershipQuery by ref: each PR's first. */
 export function batchMembershipFrom(raw: readonly unknown[]): Map<RefKey, BatchMembership> {
   const out = new Map<RefKey, BatchMembership>();
-  for (const r of raw as { repo: string; number: number; head_oid: string; resolved: number; id: number; state: string; branch: string; pr_number: number | null; burst_id: number | null; car_fixes: string | null; fix_task: number | null; commit_sha: string }[]) {
+  for (const r of raw as { repo: string; number: number; head_oid: string; resolved: number; id: number; state: string; branch: string; pr_number: number | null; burst_id: number | null; car_fixes: string | null; commit_sha: string }[]) {
     const ref = refOf(r.repo, Number(r.number));
     // As src/merge/train/riding.ts mayRide says.
     const keeps = r.burst_id !== null && !Number(r.resolved) && (r.car_fixes === null || r.car_fixes === "[]")
-      && (r.state === "open" || (r.state === "checking" && r.fix_task === null && r.commit_sha !== r.head_oid));
+      && (r.state === "open" || (r.state === "checking" && r.commit_sha !== r.head_oid));
     if (!out.has(ref)) out.set(ref, { batchId: r.id, head: r.head_oid, state: r.state, branch: r.branch, prNumber: r.pr_number, ...(keeps ? { keeps: true } : {}) });
   }
   return out;

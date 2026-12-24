@@ -12,7 +12,8 @@ import { queryDb } from "../src/db/query-db.ts";
 import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
-import { saveMainFailures } from "../src/data/merge/index.ts";
+import { loadBatchMembership, saveMainFailures } from "../src/data/merge/index.ts";
+import type { buildCar } from "../src/merge/train/build.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
 import { carBaseline } from "../src/merge/train/redmain.ts";
 import { applyVerdict, decideFailure, endRows, handleFailures, rebuildWithTriageFix, splitParts, startLayers, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
@@ -91,6 +92,21 @@ async function migrated(): Promise<Db> {
   const db = await t.open({ app: true });
   return Object.assign(db, { close: () => t.close() });
 }
+
+/** The PR of `m`, in car `car`, was pushed to: its approved version rides there, out of `w`'s queue, in its item's row and the pass. */
+async function rideIn(db: Db, w: World, m: CarMember, car: number): Promise<Riding["ride"]> {
+  const ride: Riding["ride"] = { car, head: m.head, at: AT, approved: { login: "ann", at: AT, via: "github" }, since: AT, settled: [], outside: null, newer: ["new1"], listed: [], asked: [], fullReview: false };
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.item_state").values({ repo: REPO, number: m.number, kind: "pr", state: "waiting", wait_kind: "ci", wait_ref: `batch:${car}`, wait_since: AT, wait_detail: "{}", goal: "merge", merge_riding: JSON.stringify(ride), updated_at: AT }));
+  w.ctx.queue = w.ctx.queue.filter((x) => x.item.number !== m.number);
+  w.ctx.riding = new Map([[m.number, { ...waiting(m.number), head: m.head, rank: { redMain: false, weight: 0, startedAt: AT }, car, ride }]]);
+  return ride;
+}
+/** The ride the row of PR `n` has. */
+const rideOfRow = async (db: Db, n: number): Promise<Riding["ride"]> => {
+  const q = queryDb(db);
+  return JSON.parse((await q.get(q.k.selectFrom("main.item_state").select("merge_riding").where("number", "=", n)))!.merge_riding!);
+};
 
 const noFacts = (over: Partial<RedFacts> = {}): RedFacts => ({ failing: [{ id: "test a", check: "ci" }], knownFlake: false, culprits: "none", belowRunning: false, wrong: [], above: [], ...over });
 
@@ -295,7 +311,7 @@ test("a failure every car shares, whose job passed on the commit the cars are bu
  * (it starts the ci-fix of the car on the last PR). `end` ends the triage task. The red car is one moved to the top before
  * (`moved`, the default), which pauses the cars above it while its triage runs; `waiting` are PRs queued in no car.
  */
-async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; runs?: number; build?: typeof REBUILD.build } = {}) {
+async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; runs?: number; build?: typeof REBUILD.build; rides?: boolean } = {}) {
   const db = await migrated();
   dbs.push(db);
   loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
@@ -307,6 +323,11 @@ async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting
   ], AT, "test");
   const w = worldOf(db, [q(1), q(2), q(3), ...(o.waiting ?? []).map(q)]);
   if (o.runs !== undefined) w.ctx.params = { ...PARAMS, runs: o.runs };
+  // `o.rides`: #1 was pushed to since.
+  if (o.rides) {
+    await rideIn(db, w, m(1), red!.id);
+    w.ctx.queue = w.ctx.queue.map((x) => ({ ...x, rank: { redMain: false, weight: 0, startedAt: AT } }));
+  }
   w.failing.set(red!.tip, [{ id: "check:docs", check: "docs" }]);
   // The commit before a tip's last merge.
   w.ctx.git = tipsGit(w.ctx.git);
@@ -394,25 +415,30 @@ test("a split and a rebuild take an approved version along that rides in the car
     const r = await REBUILD.build(git, i);
     return { ...r, merged: r.merged.map((m) => ({ ...m, ...(m.number === 2 && i.prs.length === 2 ? { fix: 5 } : {}) })) };
   };
-  for (const [how, build, stays] of [["split", REBUILD.build, true], ["rebuild", REBUILD.build, true], ["rebuild", conflicts, false], ["rebuild", fixed, false]] as const) {
+  // A fix is stored for #1 itself, where its rebuilt car merges it.
+  const stored = async (git: BatchGit, i: In & Pick<Parameters<typeof buildCar>[1], "fix">) => {
+    const r = await REBUILD.build(git, i);
+    const fix = await i.fix?.(1, "head1", i.base);
+    return { ...r, merged: r.merged.map((m) => ({ ...m, ...(m.number === 1 && fix ? { fix: fix.id } : {}) })) };
+  };
+  for (const [how, build, stays] of [["split", REBUILD.build, true], ["rebuild", REBUILD.build, true], ["rebuild", stored, true], ["rebuild", conflicts, false], ["rebuild", fixed, false]] as const) {
     const db = await migrated();
     try {
       const [red] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1), member(2)], state: "open" }], AT, "test");
-      const ride = { car: red!.id, head: "head1", at: AT, approved: { login: "ann", at: AT, via: "github" }, since: AT, settled: [], outside: null, newer: ["new1"], listed: [], asked: [], fullReview: false } as Riding["ride"];
-      const q = queryDb(db);
-      await q.run(q.k.insertInto("main.item_state").values({ repo: REPO, number: 1, kind: "pr", state: "waiting", wait_kind: "ci", wait_ref: "batch:1", wait_since: AT, wait_detail: "{}", goal: "merge", merge_riding: JSON.stringify(ride), updated_at: AT }));
       const w = worldOf(db, [waiting(2)]);
-      w.ctx.riding = new Map([[1, { ...waiting(1), car: red!.id, ride }]]);
+      w.ctx.git = tipsGit(w.ctx.git);
+      const ride = await rideIn(db, w, member(1), red!.id);
+      await addCarFix(db, REPO, { number: 1, head: "head1", base: "main2", tip: "tipA", commit: "fix1", jobs: ["docs"], remote: null, branch: null, car: red!.id, at: AT, taskId: null });
       const train = await loadTrain(db, REPO);
       if (how === "split") await applyVerdict(w.ctx, train, red!, failed(), noFacts(), { kind: "split", parts: splitParts(red!.members, 2) }, { start: startLayers, rebuild: { ...REBUILD, build } });
       else await rebuildFrom(w.ctx, train, 0, "main2", { text: "the default branch moved", cause: "outside" }, { ...REBUILD, build });
       const { cars } = await loadTrain(db, REPO);
       const holds = cars.find((c) => c.members.some((m) => m.number === 1));
-      const stored = JSON.parse((await q.get(q.k.selectFrom("main.item_state").select("merge_riding").where("number", "=", 1)))!.merge_riding!) as Riding["ride"];
-      assert.deepEqual(stored, { ...ride, car: stays ? holds!.id : red!.id }, "only its car changes, in the write that ends the old one");
+      assert.deepEqual(await rideOfRow(db, 1), { ...ride, car: stays ? holds!.id : red!.id }, "only its car changes, in the write that ends the old one");
       assert.equal(!!holds, stays);
       assert.deepEqual(cars.flatMap((c) => c.members.map((m) => m.number)).sort(), stays ? [1, 2] : [2]);
       assert.deepEqual(w.events.flatMap((e) => (e.kind === "left-car" ? [[e.item.number, e.car]] : e.kind === "needs-resolution" ? [[e.item.number, 0]] : [])), stays ? [] : [[1, red!.id]], "it leaves its car, and no resolution is asked for a head the PR moved past");
+      assert.ok(w.events.every((e) => e.kind !== "left-car" || /approved version left the merge train/.test(e.reason)));
       assert.equal(w.ctx.riding!.get(1)?.car, holds?.id, "later steps of the pass find it there");
     } finally {
       await db.close();
@@ -616,6 +642,28 @@ test("a red car of two going to its triage moves to the top: the other PRs run o
     assert.equal((await handleFailures(t.w.ctx, train, readings, t.o)).red?.id, moved.id);
     t.w.ctx.now = new Date(Date.parse(AT) + 2 * PARAMS.ciMs + 10 * 60_000);
     assert.equal((await handleFailures(t.w.ctx, train, readings, t.o)).red, null);
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
+
+test("an approved version that rides in a red car stays with it at the top and through its triage: a culprit verdict on it ejects it, and a fix rebuilds the car without it", async () => {
+  const dbs: Db[] = [];
+  try {
+    for (const verdict of ["culprits", "fix"] as const) {
+      const t = await triageWorld(dbs, "k", { moved: false, waiting: [4], rides: true });
+      const moved = (await movedOf(t.db, t.red))!;
+      assert.deepEqual(moved.members.map((m) => m.number), [1, 2]);
+      assert.ok(moved.fixTask !== null && !t.w.events.some((e) => e.kind === "left-car" && e.item.number === 1));
+      assert.deepEqual([(await rideOfRow(t.db, 1)).car, t.w.ctx.riding!.get(1)?.car], [moved.id, moved.id], "the ride moved with it");
+      assert.equal((await loadBatchMembership(t.db, [{ repo: REPO, number: 1 }])).get(`${REPO}#1`)?.keeps, true, "the item keeps it during the triage");
+      await t.end(verdict === "fix" ? "pushed" : "nothing-to-do", { verdict, culprits: verdict === "fix" ? [] : [1], why: "x", ran: null });
+      t.w.failing.set(moved.tip, [{ id: "check:docs", check: "docs" }]);
+      const out = await handleFailures(t.w.ctx, await loadTrain(t.db, REPO), new Map([[moved.id, failed(LATER)]]), t.o);
+      assert.deepEqual(out.train.cars.find((c) => c.parentId === moved.id)?.members.map((m) => m.number), [2]);
+      const left = t.w.events.filter((e) => (e.kind === "ejected" || e.kind === "left-car") && e.item.number === 1);
+      assert.deepEqual(left.map((e) => [e.kind, "car" in e && e.car]), [[verdict === "fix" ? "left-car" : "ejected", moved.id]]);
+    }
   } finally {
     for (const db of dbs) await db.close();
   }

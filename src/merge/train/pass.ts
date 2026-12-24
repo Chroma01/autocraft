@@ -33,7 +33,7 @@ import { acceptOutside, conflictAt, endHeldWait, handleOutside, isOutsidePush, l
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
-import { rebuildServes, staysRiding } from "./riding.ts";
+import { lookupsBut, rebuildServes, ridesIn, staysRiding } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
@@ -764,10 +764,10 @@ async function buildAgain(ctx: PassCtx, car: Car, rebuild: RebuildOptions, repin
   try {
     const repo = ctx.repo;
     const who = rebuild.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
-    const resolution = resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions);
-    const fix = carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes);
+    const rides = new Set(car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number));
+    const look = lookupsBut(rides, { resolution: resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions), fix: carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes) });
     const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
-    const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
+    const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, ...look, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
     return built.tip === car.tip && !built.later.length && !built.unresolved.length && !built.held && built.merged.length === car.members.length;
   } catch (e) {
     ctx.log(`  ${car.branch}: could not be built again on ${short(car.base)}: ${errorOf(e)}`);
