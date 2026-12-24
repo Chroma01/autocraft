@@ -5,7 +5,6 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { itemDomain, mergeDomain } from "../../db/domains.ts";
-import { sql } from "../../db/sql.ts";
 import { AUTO_RULE } from "../../item/contract.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Car, CarCheck, CarMember, CarRun, Ejection, EjectSource, MainMark, NewCar, Train } from "../../merge/train/types.ts";
@@ -803,7 +802,7 @@ export type CarWithRuns = { car: Car; cancels: RunCancel[] };
  */
 export async function loadCarsWithRuns(db: Db, repo: string, since: string, limit: number): Promise<CarWithRuns[]> {
   const rows = await queryDb(db).all(leftCars(db, repo).select((eb) => kx.jsonRows(db, eb.selectFrom("main.audit as a").select(["a.at", "a.action", "a.details"])
-    .where("a.target", "=", sql<string>`b.repo || ':' || substr(b.commit_sha, 1, 8)`).where("a.action", "in", ["ci-cancel", "ci-force-cancel"])).as("cancels"))
+    .where("a.target", "=", kx.concat(eb.ref("b.repo"), kx.concat(eb.val(":"), eb.fn<string>("substr", ["b.commit_sha", eb.lit(1), eb.lit(8)])))).where("a.action", "in", ["ci-cancel", "ci-force-cancel"])).as("cancels"))
     .where("b.runs_ended", "=", 0).where("b.updated_at", ">=", since).orderBy("b.id", "desc").limit(limit), { label: "merge.carsWithRuns" });
   return rows.map((r) => {
     const cancels = kx.parseJsonRows<{ at: string; action: string; details: string | null }>(r.cancels).map((c) => ({ ...c, details: JSON.parse(c.details ?? "{}") as Record<string, unknown> }));
