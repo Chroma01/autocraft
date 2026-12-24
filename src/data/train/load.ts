@@ -116,7 +116,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     // The pipeline off is a pause: nothing lands, and nobody goes out for it.
     paused: !!st?.violation || !guard?.pipelineOn,
     // Two runs in flight (design section 12); whether branches must be up to date is GitHub's to say (src/train/loop.ts).
-    depth: 2, expected: expected.checks, strict: false, dailyLimit: limit?.perDay ?? null,
+    depth: 2, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null,
   };
   // The commits the live cars stand on count too, also before anything was read of them.
   for (const { sha, tree } of lines.flatMap((c) => [c.tip, c.base, ...(c.sync ? [c.sync] : [])]))

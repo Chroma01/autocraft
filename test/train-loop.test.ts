@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { afterEach, test } from "node:test";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { getBatch, loadTrain, openBatch, updateBatches } from "../src/data/merge/index.ts";
-import { admit, load, setEngine, store, type Loaded } from "../src/data/train/index.ts";
+import { admit, load, loadTrainHealth, setEngine, store, type Loaded } from "../src/data/train/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
@@ -68,11 +68,11 @@ function outside(o: { red?: (sha: string) => boolean } = {}) {
     at: gh.now, state: "open", draft: false, base: "main", head: heads.get(e.pr) ?? e.sha, hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false),
   });
   const parts: Parts = {
-    act, now: () => gh.now, strict: async () => false,
+    act, now: () => gh.now, strict: async () => known(false),
     world: {
       read: async (rows) => ({
         prs: Object.fromEntries(rows.entries.map((e) => [e.id, known({ ...(rows.reads[e.id] ?? read(e)), hold: rows.standing[e.id]?.hold ?? null })])),
-        afterLanded: {}, head: known(main), rooted: known(true),
+        head: known(main), rooted: known(true),
         tips: rows.tips.map((t) => ({ ...t, pull: known(pulls.get(t.sha) ?? null), checks: known(checks(t.sha)), conflict: known(false), behind: known("nothing") })),
       }),
     },
@@ -240,6 +240,12 @@ test("Merge switched off takes out only what the automatic rule approved, and it
   parts.world = { read: ((read) => async (rows, now) => { const r = await read(rows, now); return { ...r, tips: r.tips.map((t) => ({ ...t, checks: known([]) })) }; })(parts.world.read) };
   await w.db.prepare("UPDATE tracked_repos SET merge_on = 1").run();
   await passes(w, parts, gh, 4);
+  await w.db.prepare("UPDATE settings SET value = 'off' WHERE key = 'pipeline_enabled'").run();
+  await w.db.prepare("INSERT INTO settings (key, value) SELECT 'pipeline_enabled', 'off' WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'pipeline_enabled')").run();
+  await passes(w, parts, gh, 1);
+  const paused = (await load(w.db, "app", gh.now))!;
+  assert.deepEqual([paused.train.paused, paused.entries.length], [true, 2], "the pipeline off is a pause: nobody goes out");
+  await w.db.prepare("UPDATE settings SET value = 'on' WHERE key = 'pipeline_enabled'").run();
   await w.db.prepare("UPDATE tracked_repos SET merge_on = 0").run();
   await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE number = 1").run();
   await passes(w, parts, gh, 5);
@@ -248,6 +254,12 @@ test("Merge switched off takes out only what the automatic rule approved, and it
   const out = await w.db.prepare("SELECT out_reason, out_evidence FROM train_entries WHERE pr = 1").get<{ out_reason: string; out_evidence: string }>();
   assert.equal(out!.out_reason, "held");
   assert.match(out!.out_evidence, /Merge is off/);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_outbox WHERE pr = 1"), 0, "no comment on each PR");
+  assert.equal((await loadTrainHealth(w.db, gh.now)).find((t) => t.repo === "app")?.switchedOff, 1);
+  gh.now += 60 * MIN;
+  await w.db.prepare("UPDATE item_state SET merge_head = 'sha1', merge_mode = 'batch', merge_queued_at = ? WHERE number = 1").run(T0);
+  await passes(w, parts, gh, 1);
+  assert.equal(await count(w, `SELECT COUNT(*) AS n FROM train_entries WHERE pr = 1 AND state ${ENTRY}`), 0, "nothing returns that the core has not queued anew");
   await w.db.prepare("UPDATE tracked_repos SET merge_on = 1").run();
   await w.db.prepare("UPDATE item_state SET merge_head = 'sha1', merge_mode = 'batch', merge_queued_at = ? WHERE number = 1").run(new Date(gh.now).toISOString());
   await passes(w, parts, gh, 1);
@@ -361,4 +373,24 @@ test("switched back while a car lands: what GitHub merged is recorded first, the
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merges WHERE outcome = 'merged'"), 1);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_batches WHERE state = 'merged'"), 1);
   assert.ok(ran > 0);
+});
+
+test("a conflict in a file only a person may write asks a person, and the PR returns only with a new approval", async () => {
+  const w = await setup([1], "new");
+  const { gh, parts } = outside();
+  await setEngine(w.db, "app", "new", gh.now);
+  const first = (await load(w.db, "app", gh.now))!;
+  await admit(w.db, first, first.candidates, gh.now);
+  const rows = { ...(await load(w.db, "app", gh.now))!, seenHead: "main0" };
+  const actions: Action[] = [{ do: "out", why: "", entry: rows.entries[0]!.id, exit: { reason: "conflict", evidence: "it conflicts in a file that only a person may write", failure: null } }];
+  const told = toldOf(rows, actions, {});
+  assert.deepEqual(told.events.map((e) => [e.kind, e.kind === "refused" && e.canClear]), [["refused", false]]);
+  assert.equal(await store.intents(w.db, rows, actions, gh.now, told), true);
+  await w.db.prepare("UPDATE item_state SET merge_queued_at = ?").run(new Date(gh.now + MIN).toISOString());
+  gh.now += 2 * MIN;
+  await passes(w, parts, gh, 1);
+  assert.equal((await load(w.db, "app", gh.now))!.entries.length, 0);
+  await w.db.prepare("UPDATE item_state SET approved_at = ?").run(new Date(gh.now).toISOString());
+  await passes(w, parts, gh, 1);
+  assert.equal((await load(w.db, "app", gh.now))!.entries.length, 1);
 });

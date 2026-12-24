@@ -29,7 +29,7 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
 };
 
 /** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was. */
-export type Outside = Pick<Snapshot, "prs" | "afterLanded" | "head" | "rooted" | "tips">;
+export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips">;
 
 /** What an act came to. */
 export type Result =

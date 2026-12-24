@@ -78,7 +78,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
 
 /** The snapshot decide reads: the rows, with what the outside says now. */
 export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict" | "now">): Promise<{ outside: Outside; snapshot: Snapshot; expected: Expected }> {
-  const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo).catch(() => true) : false]);
+  const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo).catch((e: unknown): Answer<boolean> => ({ is: "unknown", why: String(e) })) : { is: "unknown" as const, why: "nothing needs it" }]);
   // The rules are read with whether they want branches up to date. Until they were read once, no list is whole, so nothing passes.
   const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
   const required = names && [...names].toSorted();

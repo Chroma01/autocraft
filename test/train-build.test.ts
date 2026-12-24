@@ -37,7 +37,7 @@ async function clone(prs: Record<string, string>[], run: Exec = exec, command?: 
   const main = commit({ "a.txt": lines(40), "b.txt": lines(5) }, null, 0);
   const entries = prs.map((files, i): Entry => ({
     id: i + 1, pr: 100 + i, sha: commit(files, main, i + 1), seq: i + 1, admittedAt: 0, approval: { by: "a", at: 1_700_000_100_000 + i * 1000, how: "" },
-    needsPin: null, after: [], state: "waiting", carId: null, out: null, cleared: [],
+    needsPin: null, state: "waiting", carId: null, out: null, cleared: [],
   }));
   const input: BuildInput = { on: main, sync: null, entries: entries.map((e) => e.id), probe: null, resolutions: [] };
   return { train: new TrainGit(git, name, who, command), entries, input, main, commit, at };
