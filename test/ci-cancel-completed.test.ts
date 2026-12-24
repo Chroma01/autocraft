@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { guardCoreRuns, guardRepo } from "../src/github/guard.ts";
 import { ghCancelOwnRuns, ghRestartRuns } from "../src/github/write.ts";
 import type { Exec, ExecResult } from "../src/github/git.ts";
-import { openBurst, updateCars } from "../src/data/merge/index.ts";
+import { openBurst, updateCars, type CarWithRuns } from "../src/data/merge/index.ts";
 import { githubCarCi, RUN_END_GRACE_MS } from "../src/merge/train/ci.ts";
 import { firstReads } from "../src/merge/train/reads.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -189,7 +189,7 @@ async function trainWorld(tips: string[]) {
     assert.ok(!("refused" in g));
     return await ghCancelOwnRuns({ db: w.db, login: "batch", now: () => T0 }, g, exec, { id, repo: "app", commit_sha: tip });
   };
-  const pass = async (ms: number, exec: Exec, given?: typeof cars) => {
+  const pass = async (ms: number, exec: Exec, given?: CarWithRuns[]) => {
     const now = new Date(T0 + ms);
     const ci = githubCarCi(w.db, { exec, querier: {} as Querier, now: () => now, root: "", mainHead: async () => null });
     return await ci.endRuns!(given ?? (await firstReads(w.db, "app", now)).withRuns);
@@ -233,8 +233,15 @@ test("a run is never force-cancelled at a tip an active or landed car has, and i
   await w.end(w.cars[1]!.id, "merged");
   await w.pass(RUN_END_GRACE_MS * 4, gh.exec);
   assert.equal(gh.calls.length, 0, "no car of the train, and none that shares its tip, is looked at");
-  await w.pass(RUN_END_GRACE_MS * 5, gh.exec, [w.cars[0]!]);
-  assert.deepEqual(sent(), [], "nor is a run cancelled when the tip became another car's after the read");
+
+  const y = await trainWorld([tip]);
+  await y.end(y.cars[0]!.id, "superseded");
+  await y.cancel(y.cars[0]!.id, tip, fakeGh(tip, [open], {}).exec);
+  const { withRuns } = await firstReads(y.db, "app", new Date("2026-12-01T10:01:00.000Z"));
+  assert.equal(withRuns.length, 1);
+  await openBurst(y.db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), state: "open", members: [{ number: 5, head: sha("5"), resolved: false }] }], "2026-12-01T10:01:00.000Z", "u");
+  await y.pass(RUN_END_GRACE_MS * 2, gh.exec, withRuns);
+  assert.deepEqual(sent(), [], "nor is a run cancelled when its tip became another car's after the pass's reads");
 
   const x = await trainWorld([tip]);
   await x.end(x.cars[0]!.id, "superseded");
@@ -242,4 +249,29 @@ test("a run is never force-cancelled at a tip an active or landed car has, and i
   assert.deepEqual(sent(), ["1/cancel"]);
   await x.pass(RUN_END_GRACE_MS * 4, gh.exec);
   assert.deepEqual(sent(), ["1/cancel", "1/force-cancel"]);
+});
+
+test("a cancel GitHub refused for the moment is sent again, not followed by a force-cancel, and a failed call ends the step", async () => {
+  const limited: ExecResult = { code: 1, stdout: "", stderr: "gh: API rate limit exceeded (HTTP 403)" };
+  const a = sha("b"), b = sha("c");
+  for (const refusal of [limited, { code: 1, stdout: "", stderr: "gh: Bad Gateway (HTTP 502)" }]) {
+    const w = await trainWorld([a, b]);
+    for (const c of w.cars) await w.end(c.id, "superseded");
+    let failing: "read" | "send" | null = "send";
+    const calls: string[] = [];
+    const exec: Exec = async (_cmd, args) => {
+      const path = args.find((x) => x.startsWith("repos/")) ?? "";
+      const head = /head_sha=(.{40})/.exec(path)?.[1];
+      calls.push(head ? "read" : path.split("/runs/")[1]!);
+      if (failing === (head ? "read" : "send")) return refusal;
+      return ok(head ? { workflow_runs: [{ id: head === a ? 1 : 2, head_sha: head, status: "in_progress" }] } : {});
+    };
+    const step = async (n: number) => { calls.length = 0; const again = await w.pass(RUN_END_GRACE_MS * n, exec); return { again, calls: [...calls] }; };
+    assert.deepEqual(await step(2), { again: true, calls: ["read", "read", "2/cancel"] }, "the newest car's cancel fails, and the other's is not tried");
+    failing = "read";
+    assert.deepEqual(await step(4), { again: false, calls: ["read"] }, "a failed read asks for no other pass");
+    failing = null;
+    assert.deepEqual(await step(6), { again: true, calls: ["read", "read", "2/cancel", "1/cancel"] }, refusal.stderr);
+    assert.deepEqual(await step(8), { again: false, calls: ["read", "read", "2/force-cancel", "1/force-cancel"] });
+  }
 });

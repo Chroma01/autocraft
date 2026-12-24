@@ -17,19 +17,20 @@ import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, type RequiredRead
 import { cancelTasks, ciRunKey, loadCiRunsAt, loadTasks, type CiConclusion, type CiRunRow, type TaskRecord } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { carRunsEnded, carStartsBegun, carStartsEnded, loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadBatches, loadRunApprovals, markCarRunsEnded, markRereads, MERGE_LANE_LEASE_MS, MergeLaneLost, recordCars, RUNS_DENIED, savePrHeadFailures, saveRunResults, tipBuildPassed, updateCars, type BatchView, type CarPatch, type CarRecord, type CheckFailures, type RunResult } from "../../data/merge/index.ts";
+import { carRunsEnded, carStartsBegun, carStartsEnded, leftTipsRead, loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadBatches, loadRunApprovals, markCarRunsEnded, markRereads, MERGE_LANE_LEASE_MS, MergeLaneLost, recordCars, RUNS_DENIED, savePrHeadFailures, saveRunResults, tipBuildPassed, updateCars, type BatchView, type CarPatch, type CarRecord, type CarWithRuns, type CheckFailures, type RunCancel, type RunResult } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { cloneTask, createTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
 import { buildTestPlanOf, repoToolchain, type ToolchainChoice } from "../../build/toolchain-choice.ts";
 import { ownPrSelect } from "../../github/adopt.ts";
+import { failReason, type Exec } from "../../github/exec.ts";
 import { branchOf, findFork, forkOf } from "../../github/fork.ts";
 import { ownLogins } from "../../github/identity.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { readHeads } from "../../github/pr-checks.ts";
 import { isRateLimited, rateLimited, refusedWrite } from "../../github/unsent.ts";
-import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghForceCancelRuns, ghOpenPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, runEndings, type Writer } from "../../github/write.ts";
+import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghForceCancelRuns, ghOpenPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, runEnding, type RunEnding, type Writer } from "../../github/write.ts";
 import { AUTO_RULE, ciReportBoundMs, MERGE_CHECK_NAME, type By, type FailingTest, type ItemRow } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
@@ -44,7 +45,7 @@ import { BatchGit } from "../batch-git.ts";
 import { MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
 import { approveBatchRuns, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
-import { takeStoredCi, type FirstReads } from "./reads.ts";
+import { ENDED_RUNS, takeStoredCi, type FirstReads } from "./reads.ts";
 import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
@@ -65,6 +66,8 @@ export const RERUN_REFUSED_MAX_MS = 30 * 60_000;
  * force-cancel only for a run its cancel does not end; a job that heeds the cancel stops within about 10 seconds.
  */
 export const RUN_END_GRACE_MS = 30_000;
+/** How long one GitHub call of endRuns may take: the pass, and a landing in it, waits for it. */
+const RUN_END_CALL_MS = 10_000;
 
 /** The ends of an AutoCraft CI run that a car's rerun runs again. */
 const OWN_CI_RERUN: ReadonlySet<CiConclusion> = new Set(["failure", "timed_out", "cancelled"]);
@@ -692,38 +695,42 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   /**
    * CarCi.endRuns. GitHub's list of runs at each tip decides: with none open the car is done with. An open run whose cancel is known to
    * have been sent, by whichever job, is force-cancelled; one with none sent (refused, not queued then, or the job stopped before it) is
-   * cancelled now. One read of GitHub per tip; the database round trips do not grow with the cars.
+   * cancelled now. One read of GitHub per tip; the database round trips do not grow with the cars. The first call that fails ends the step,
+   * so an outage or a rate limit does not hold up the pass. After a failed read no pass is asked for: the next full one tries again.
    */
-  async function endRuns(cars: readonly Car[]): Promise<boolean> {
-    const repo = cars[0]?.repo;
+  async function endRuns(cars: readonly CarWithRuns[]): Promise<boolean> {
+    const repo = cars[0]?.car.repo;
     if (repo === undefined) return false;
     const t = now().getTime();
     // The audit rows of the cancels are written and compared on the pass's clock.
     const timed: Writer = { ...w, now: () => now().getTime() };
-    const due = cars.filter((c) => t - Date.parse(c.updatedAt) >= RUN_END_GRACE_MS);
-    let again = due.length < cars.length;
+    const due = cars.filter((c) => t - Date.parse(c.car.updatedAt) >= RUN_END_GRACE_MS);
+    // As many cars as one pass takes: older ones may be left out.
+    let again = due.length < cars.length || cars.length >= ENDED_RUNS;
+    const brief: Exec = (cmd, args, opts) => deps.exec(cmd, args, { ...opts, timeoutMs: RUN_END_CALL_MS });
     const g = due.length ? await closeOwnGrant(repo) : null;
     if (!g) return again;
     const ended: number[] = [];
-    const open: { cars: Car[]; head: string; runs: number[] }[] = [];
-    for (const [head, at] of Map.groupBy(due, (c) => c.tip)) {
+    const open: { cars: Car[]; head: string; runs: number[]; cancels: readonly RunCancel[] }[] = [];
+    for (const [head, same] of Map.groupBy(due, (c) => c.car.tip)) {
+      const at = same.map((c) => c.car);
+      let failed: string | null = null;
       try {
-        const r = await openRunsAt(w, g, deps.exec, { repo, head });
-        if ("runs" in r) {
-          if (r.runs.length) open.push({ cars: at, head, runs: r.runs });
-          else ended.push(...at.map((c) => c.id));
-          continue;
-        }
-        log(`  ${at[0]!.branch}: its CI runs could not be read: ${oneLine(r.off.stderr || r.off.stdout)}`);
+        const r = await openRunsAt(w, g, brief, { repo, head });
+        if ("off" in r) failed = failReason(r.off);
+        else if (r.runs.length) open.push({ cars: at, head, runs: r.runs, cancels: same[0]!.cancels });
+        else ended.push(...at.map((c) => c.id));
       } catch (e) {
         if (e instanceof JobEndedError) throw e;
-        log(`  ${at[0]!.branch}: its CI runs could not be read: ${textOf(e)}`);
+        failed = textOf(e);
       }
-      again = true;
+      if (failed === null) continue;
+      log(`  ${at[0]!.branch}: its CI runs could not be read: ${oneLine(failed)}`);
+      await markCarRunsEnded(db, repo, ended);
+      return false;
     }
-    const next = await runEndings(timed, repo, open, t - RUN_END_GRACE_MS);
     const todo = open.map((o) => {
-      const of = (what: string): number[] => o.runs.filter((r) => next.get(r) === what);
+      const of = (what: RunEnding): number[] => o.runs.filter((run) => runEnding(run, o.cancels, t - RUN_END_GRACE_MS) === what);
       return { ...o, cancel: of("cancel"), force: of("force"), wait: of("wait").length > 0, details: { run: runId(repo), batch: o.cars[0]!.branch } };
     });
     const planned = await Promise.all(todo.flatMap((o) => [
@@ -737,19 +744,33 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       return again;
     }
     const cancelled: { car: number; runId: number }[] = [];
-    const group = await beginGroup(timed, planned);
+    // Read again with the writes' own rows: a tip that became another car's since the pass's reads gets nothing.
+    let left: ReadonlySet<string> = new Set();
+    const group = await beginGroup(timed, planned, leftTipsRead(db, repo, todo.map((o) => o.head), (tips) => { left = tips; }));
     try {
       await inGroup(group, async () => {
-        for (const o of todo) {
-          let over = !o.wait && !o.cancel.length;
-          if (o.cancel.length) cancelled.push(...await cancelRuns(g, { car: o.cars[0]!, runs: o.cancel }, o.details.run));
-          if (o.force.length) {
-            const f = await ghForceCancelRuns(timed, g, deps.exec, { repo, head: o.head }, o.force, o.details);
-            if (f.ended.length) log(`  ${o.cars[0]!.branch}: force-cancelled ${f.ended.length} CI run${f.ended.length === 1 ? "" : "s"} still going after the cancel`);
-            for (const r of f.refused) log(`  ${o.cars[0]!.branch}: run ${r.run} not force-cancelled: ${r.why}`);
-            over &&= f.ended.length === o.force.length;
+        for (const o of todo.filter((o) => left.has(o.head))) {
+          const branch = o.cars[0]!.branch;
+          let off: string | null = null;
+          let forced = 0;
+          try {
+            if (o.cancel.length) {
+              const c = await ghCancelRuns(timed, g, brief, { repo, head: o.head }, o.cancel, o.details);
+              if ("off" in c) off = `could not cancel its CI runs: ${oneLine(failReason(c.off))}`;
+              else cancelled.push(...c.cancelled.map((id) => ({ car: o.cars[0]!.id, runId: id })));
+            }
+            if (off === null && o.force.length) {
+              const f = await ghForceCancelRuns(timed, g, brief, { repo, head: o.head }, o.force, o.details);
+              forced = f.ended.length;
+              if (forced) log(`  ${branch}: force-cancelled ${forced} CI run${forced === 1 ? "" : "s"} still going after the cancel`);
+              if (f.off) off = `run ${f.off.run} not force-cancelled: ${oneLine(failReason(f.off.r))}`;
+            }
+          } catch (e) {
+            if (e instanceof JobEndedError) throw e;
+            off = `could not end its CI runs: ${textOf(e)}`;
           }
-          settle(o, over);
+          settle(o, off === null && !o.wait && !o.cancel.length && forced === o.force.length);
+          if (off !== null) { log(`  ${branch}: ${off}`); return; }
         }
       });
     } finally {

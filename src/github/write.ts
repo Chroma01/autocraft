@@ -34,8 +34,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
-import { getBatch, loadLeftTips } from "../data/merge/index.ts";
-import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadAuditActions, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
+import { getBatch, type RunCancel } from "../data/merge/index.ts";
+import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 import { retryRows } from "../db/rows.ts";
 
@@ -1771,48 +1771,39 @@ export async function ghCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: s
 const RUN_END_TRIES = 20;
 
 /**
- * What a run still open at the tip of an ended car needs next: `cancel` (none was sent), `force` (one was, and the run is still open), `wait`
- * (the last one was sent after `since`), or `over`: nothing more is sent, as its force-cancel was accepted or refused for good, its tries
- * are used, or the commit is no ended car's tip any more (loadLeftTips), so its runs are another car's or the default branch's.
+ * What a run still open at the tip of an ended car needs next: `cancel` (none reached GitHub, or GitHub refused it for the moment: a rate
+ * limit, a server error), `force` (one did, or was refused for good, and the run is still open), `wait`
+ * (the last one was sent after `since`), or `over`: nothing more is sent, as its force-cancel was accepted or refused for good, or its
+ * tries are used.
  */
 export type RunEnding = "cancel" | "force" | "wait" | "over";
 
-/** The RunEnding of each open run at the tips `open`, from the audit rows of the cancels any job sent. One round trip, none without a run. */
-export async function runEndings(w: Writer, repo: string, open: readonly { head: string; runs: readonly number[] }[], since: number): Promise<Map<number, RunEnding>> {
-  const out = new Map<number, RunEnding>();
-  if (!open.length) return out;
-  const [left, sent] = await w.db.together(() => Promise.all([
-    loadLeftTips(w.db, repo, open.map((o) => o.head)), loadAuditActions(w.db, open.map((o) => tipTarget(repo, o.head)), ["ci-cancel", "ci-force-cancel"]),
-  ]));
-  for (const o of open) {
-    for (const run of o.runs) {
-      const tries = (sent.get(tipTarget(repo, o.head)) ?? []).filter((r) => r.details?.run === run && r.details.head === o.head);
-      const reached = tries.filter((r) => r.details?.notQueued !== true && r.details?.sent !== false);
-      const forced = reached.filter((r) => r.action === "ci-force-cancel");
-      const final = forced.some((r) => r.details?.state === "done" || refusedForGood({ code: 1, stdout: "", stderr: String(r.details?.error ?? "") }));
-      out.set(run, !left.has(o.head) || final || tries.length >= RUN_END_TRIES ? "over"
-        : reached.some((r) => Date.parse(r.at) > since) ? "wait" : reached.length ? "force" : "cancel");
-    }
-  }
-  return out;
+/** The RunEnding of open run `run` at an ended car's tip, from the cancels any job sent there (`sent`, FirstReads `withRuns`). */
+export function runEnding(run: number, sent: readonly RunCancel[], since: number): RunEnding {
+  const tries = sent.filter((r) => r.details.run === run);
+  const forGood = (r: RunCancel): boolean => refusedForGood({ code: 1, stdout: "", stderr: String(r.details.error ?? "") });
+  const reached = tries.filter((r) => r.details.notQueued !== true && r.details.sent !== false
+    && (r.action === "ci-force-cancel" || r.details.state !== "failed" || forGood(r)));
+  if (tries.length >= RUN_END_TRIES || reached.some((r) => r.action === "ci-force-cancel" && (r.details.state === "done" || forGood(r)))) return "over";
+  return reached.some((r) => Date.parse(r.at) > since) ? "wait" : reached.length ? "force" : "cancel";
 }
 
 /**
- * Force-cancels `runs` at commit `head`, those runEndings gave `force` at the tip of one of AutoCraft's own ended cars. `ended`: accepted, or
- * completed before it. A refusal is recorded and returned, and holds no other run back; a run GitHub has not queued is in neither.
+ * Force-cancels `runs` at commit `head`, those runEnding gave `force` at the tip of one of AutoCraft's own ended cars. `ended`: accepted, or
+ * completed before it; a run GitHub has not queued is left out. The first refusal or failure is recorded and returned (`off`), and the
+ * runs after it are not sent.
  */
-export async function ghForceCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }, runs: readonly number[], details: Details = {}): Promise<{ ended: number[]; refused: { run: number; why: string }[] }> {
+export async function ghForceCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }, runs: readonly number[], details: Details = {}): Promise<{ ended: number[]; off?: { run: number; r: ExecResult } }> {
   covers(g, o.repo, undefined, { closeOwn: true });
   exec = await laneExec(w, g, exec);
   const identity = await idOf(w, g);
   const ended: number[] = [];
-  const refused: { run: number; why: string }[] = [];
   for (const run of runs) {
     const c = await cancelRun(w, identity, exec, { repo: o.repo, target: tipTarget(o.repo, o.head), runId: run, head: o.head, force: true }, details);
-    if (c.r.code !== 0) refused.push({ run, why: oneLine(c.r.stderr || c.r.stdout) || `exit code ${c.r.code}` });
-    else if (!c.notQueued) ended.push(run);
+    if (c.r.code !== 0) return { ended, off: { run, r: c.r } };
+    if (!c.notQueued) ended.push(run);
   }
-  return { ended, refused };
+  return { ended };
 }
 
 /**
