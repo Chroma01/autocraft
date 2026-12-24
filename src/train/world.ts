@@ -90,9 +90,10 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise
     [`p${tip.sha}`, `pullRequests(headRefName: "${carBranch(tip.sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable } }`],
     [`s${tip.sha}`, `object(oid: "${tip.sha}") { ... on Commit { status { contexts { context state createdAt } } } }`],
   ])));
+  const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
     const { pull, clashes } = pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);
-    const [now, state] = await Promise.all([readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, rows.train), againstHead(reach, tip, head, clashes)]);
+    const [now, state] = await Promise.all([readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted), againstHead(reach, tip, head, clashes)]);
     // A run that has ended keeps its result, also while GitHub does not answer.
     const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;
     return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state }];

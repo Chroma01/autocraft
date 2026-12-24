@@ -24,7 +24,7 @@ type Run = { done: Done | null; endedAt: number };
 export type Runs = Map<string, Run>;
 const FORGET_MS = 10 * 60_000;
 
-/** `runs`: the work under way in this process. `notice`: how a text reaches the maintainers when it belongs to no PR. */
+/** `runs`: the work under way in this process. `notice`: how a text reaches the maintainers when it belongs to no PR; without it, by the log. */
 export type ActDeps = { reach: Reach; runs?: Runs; notice?: (repo: string, row: OutboxRow) => Promise<Answer<null>>; work?: typeof workOn };
 
 /** Builds a car and pushes it, before any row names it. */
@@ -48,7 +48,12 @@ export async function workOn(reach: Reach, rows: Rows, job: Job): Promise<Done> 
 }
 
 async function send({ reach, notice }: ActDeps, rows: Rows, row: OutboxRow): Promise<Answer<null>> {
-  if (row.pr === null) return notice ? notice(rows.repo, row) : unknown("no way to reach the maintainers is connected");
+  if (row.pr === null) {
+    // The health page shows long waits from their rows (src/data/train/health.ts). A notice that could not be sent would itself become a wait to tell of.
+    if (notice) return notice(rows.repo, row);
+    reach.log?.(`merge train ${rows.repo}: ${row.body}`);
+    return known(null);
+  }
   // What a person approved is told also in a repo whose automatic work is off.
   const person = [...rows.entries, ...rows.culprits].some((entry) => entry.pr === row.pr && entry.approval.by !== AUTO_RULE);
   const grant = await guardRepo(reach.db, rows.repo, "comment", "pipeline", undefined, { members: person ? [{ ok: true }] : [] });
