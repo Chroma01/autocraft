@@ -247,7 +247,7 @@ test("Merge switched off takes out only what the automatic rule approved, and it
   const paused = (await load(w.db, "app", gh.now))!;
   assert.deepEqual([paused.train.paused, paused.entries.length], [true, 2], "the pipeline off is a pause: nobody goes out");
   await w.db.prepare("DELETE FROM settings WHERE key = 'pipeline_enabled'").run();
-  await w.db.prepare("INSERT INTO settings (key, value) SELECT 'pipeline_enabled', ? WHERE ? IS NOT NULL").run(was?.value ?? null, was?.value ?? null);
+  if (was) await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_enabled', ?)").run(was.value);
   await w.db.prepare("UPDATE tracked_repos SET merge_on = 0").run();
   await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE number = 1").run();
   await passes(w, parts, gh, 5);
