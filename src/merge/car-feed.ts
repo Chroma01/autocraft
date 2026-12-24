@@ -5,12 +5,13 @@
 import type { Db } from "../db/index.ts";
 import { loadCarLeaves, loadEjections } from "../data/merge/index.ts";
 import { ciReportBoundMs } from "../item/contract.ts";
-import { UNREPORTED_NOTE } from "./train/ci.ts";
+import { CONFLICT_NOTE, SILENT_NOTE, UNREPORTED_NOTE } from "./train/ci.ts";
 import type { Car, CarCheck, Ejection } from "./train/types.ts";
 
 /**
  * What a running car waits on, as data the page words: `building` (built, CI not started; `note` says why when it could not start),
- * `no-report` (no check reported yet; the report bound ends at `until`), `checks` (the checks in `pending` have not ended, required
+ * `no-report` (no check reported yet, or only ones that are not the car's CI; the report bound ends at `until`, null while the car's
+ * PR conflicts with the default branch, which no bound ends), `checks` (the checks in `pending` have not ended, required
  * ones first), `unreported` (the repo's required checks `names` never report on cars), `landing` (every check ended; the next pass
  * decides), `culprit` (a job failed and the train finds which PR caused it), `fixing` (a job failed with no PR named in the log, and
  * the model triage of the car, which fixes it where the fix is clear, runs in task `task`), `failed` (a job failed), `green` (it lands next).
@@ -36,11 +37,11 @@ export function waitOf(car: Pick<Car, "state" | "prAt" | "createdAt" | "summary"
   if (phase === "green") return { kind: "green" };
   if (phase === "building") return { kind: "building", note: car.summary };
   const counted = checks.filter((c) => c.role !== "optional");
-  if (!counted.length) {
-    const until = new Date(Date.parse(car.prAt ?? car.createdAt) + ciReportBoundMs(ciMs)).toISOString();
+  const pending = counted.filter((c) => !done(c)).sort((a, b) => Number(b.role === "required") - Number(a.role === "required") || a.name.localeCompare(b.name)).map((c) => c.name);
+  if (!counted.length || (!pending.length && car.summary?.startsWith(SILENT_NOTE))) {
+    const until = car.summary?.startsWith(CONFLICT_NOTE) ? null : new Date(Date.parse(car.prAt ?? car.createdAt) + ciReportBoundMs(ciMs)).toISOString();
     return { kind: "no-report", until };
   }
-  const pending = counted.filter((c) => !done(c)).sort((a, b) => Number(b.role === "required") - Number(a.role === "required") || a.name.localeCompare(b.name)).map((c) => c.name);
   if (pending.length) return { kind: "checks", pending };
   if (car.summary?.startsWith(UNREPORTED_NOTE)) return { kind: "unreported", names: car.summary.slice(UNREPORTED_NOTE.length).replace(/^:\s*/, "").split(", ").filter(Boolean) };
   return { kind: "landing" };

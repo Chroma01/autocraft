@@ -151,7 +151,7 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
       return { kind: "none" };
     }
   }
-  if (!(await ctx.ci.tipGreen(ctx.repo, head)).green) return { kind: "none" };
+  if (!(await ctx.ci.tipGreen(ctx.repo, head, mainHead)).green) return { kind: "none" };
   return { kind: "single", item: first.item, head, expected: mainHead };
 }
 

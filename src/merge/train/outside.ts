@@ -42,8 +42,9 @@
 // leaves the branch alone while an active car uses it on that fork. A packing rebuild builds at least as many cars as it has PRs to
 // reuse, as far as its PRs and the free runs allow. A PR no rebuilt car takes is spare: its runs are cancelled, the next car to
 // start (pass.ts buildAndStart, failure.ts startLayers, a rebuild) takes it, and the sweep closes it only while no queued PR waits
-// for a car (sweep.ts SPARE_PR_KEEP_MS). The rebuild of a car no check reported on (`silent`) closes that car's PR and opens a new
-// one for it: the PR itself may be why nothing ran.
+// for a car (sweep.ts SPARE_PR_KEEP_MS). A rebuild for a car whose CI did not start on its PR (`newPr`) closes that PR and opens a new
+// one: the PR itself may be why nothing ran. One made because the default branch moved, or to end a conflict with it,
+// reuses every PR: it pushes a new commit to each, which starts the CI.
 //
 // `rebuildUnder` is the rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
@@ -257,11 +258,12 @@ export function mergeUnchecked(ctx: Pick<PassCtx, "marks" | "byHand">, train: Tr
 /**
  * Why car `c`, which did not land in this pass, is held up by something its own CI does not end, so no car above it waits for its
  * landing; null when it is not. `r`: its reading, absent when its CI has not started or could not be read, or a required check never
- * reports (the pass before noted that on the car); `green`: its run counts green. A pause does not count while the car's CI runs, which
+ * reports (the pass before noted that on the car); `green`: its run counts green. A car whose CI did not run (`untested`) is not held up
+ * by a check that did not report: the CI report bound rebuilds or fails it (pass.ts readCars). A pause does not count while the car's CI runs, which
  * often outlasts it, nor while it holds every PR of the repo (an empty queue): a rebuild would start nothing and end the cars.
  */
 function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolean): string | null {
-  if (r ? r.unreported?.length : c.summary?.startsWith(UNREPORTED_NOTE)) return "a required check never reports on it";
+  if (r ? r.unreported?.length && !r.untested : c.summary?.startsWith(UNREPORTED_NOTE)) return "a required check never reports on it";
   if (!green && c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs)) return "it failed longer ago than a red car holds the cars above it";
   const idle = c.state === "checking" || !!r?.ended;
   return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause holds a PR of it" : null;
@@ -355,8 +357,13 @@ export type RebuildOptions = {
   build?: typeof buildCar;
   /** The author and committer of the merge commits; the pipeline's actor when absent. */
   who?: { name: string; email: string };
-  /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): the rebuilt cars carry `silentRebuilt`. */
-  silent?: boolean;
+  /**
+   * The old cars, by id, whose PR no rebuilt car reuses (pass.ts readCars): no CI ran on it, and GitHub starts none on a PR that did not
+   * change. Their PRs are closed and the cars rebuilt from them get new ones.
+   */
+  newPr?: ReadonlySet<number>;
+  /** Those of `newPr` this rebuild is the one rebuild of at the CI report bound (ci.ts silentCar): the cars rebuilt from them carry `silentRebuilt`. */
+  silent?: ReadonlySet<number>;
   /** Rebuilds on the given base also while a car conflicts with the default branch: a triage's fix is found only there (resolve.ts carFixLookup). */
   keepBase?: true;
   /**
@@ -481,7 +488,7 @@ export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
 
 /**
  * Ends the stack's cars from index `from` up (the rows superseded, their runs cancelled, and the integration PRs no rebuilt car
- * reuses left spare; a silent car's closed with `why.text`) and rebuilds their PRs that are still queued at the same head on `base`,
+ * reuses left spare; those of `o.newPr` closed with `why.text`) and rebuilds their PRs that are still queued at the same head on `base`,
  * one layer per old car, as one layered batch whose CI starts at once, the rebuilt cars on the old cars' open PRs and the spare ones
  * (prSlots, reusePrs). A PR in
  * `o.drop`, or no longer queued at its car head, leaves (`left-car`); a PR that conflicts onto its new base with no resolution there
@@ -506,9 +513,8 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
   const superseded = old.map((c) => ({ id: c.id, at, set: { state: "superseded" as const, summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH }));
-  // The silent car's PR is the one thing a silent rebuild does not reuse: the PR itself may be why no check ran.
-  const silentCar = o.silent ? old[0]!.id : null;
-  const slots = prSlots(await endedCarPrs(ctx, train), old, train.cars).filter((s) => s.car !== silentCar);
+  const renewed = new Set(old.flatMap((c) => (o.newPr?.has(c.id) ? [c.id] : [])));
+  const slots = prSlots(await endedCarPrs(ctx, train), old, train.cars).filter((s) => s.car === null || !renewed.has(s.car));
   // The old cars whose PR a rebuilt car reuses (reusePrs: true when at the same tip). The others' PRs are spare: their runs are
   // cancelled and the next car to start takes them, or the sweep closes them. Ended once their rows are superseded, before the
   // rebuilt cars start, or when the rebuild fails after that.
@@ -519,15 +525,18 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     if (ended || !committed) return [];
     ended = true;
     // A car at the same tip runs the same commit: its CI goes on for the rebuilt car.
-    const cancel: Car[] = [];
-    for (const c of old.filter((c) => !taken.get(c.id))) {
-      if (!c.pr || c.id !== silentCar) { cancel.push(c); continue; }
+    const over = old.filter((c) => !taken.get(c.id));
+    const closes = (c: Car): boolean => c.pr !== null && renewed.has(c.id);
+    const cancel = over.filter((c) => !closes(c));
+    const close = over.filter(closes);
+    if (close.length) {
       try {
         // Retired first: a close that fails leaves the sweep to close it, and no car takes it as a spare meanwhile.
-        await retireCarPrs(ctx.db, repo, [c.pr.number]);
-        await ctx.ci.close(c, reason);
+        await retireCarPrs(ctx.db, repo, close.map((c) => c.pr!.number));
+        if (ctx.ci.closeAll) await ctx.ci.closeAll(close.map((car) => ({ car, reason })));
+        else for (const c of close) await ctx.ci.close(c, reason);
       } catch (e) {
-        ctx.log(`  ${c.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
+        ctx.log(`  ${close.map((c) => c.branch).join(", ")}: could not close the PRs: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes them`);
       }
     }
     return (await startCars(ctx, cars, { cancel, refused: (_, error) => `CI not started: ${error}`.slice(0, 400) })).cars;
@@ -614,7 +623,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       const inQueue = same && ctx.queue.some((x) => x.item.number === built.merged[0]!.number && x.head === built.merged[0]!.head);
       const alone = aloneOf(ctx.queue, built.merged) ?? (same && !inQueue ? l.parent.alone : null);
       cars.push({
-        repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent && !l.carry ? { silentRebuilt: true } : {}), ...l.carry,
+        repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent?.has(l.parent.id) && !l.carry ? { silentRebuilt: true } : {}), ...l.carry,
         // A repin's hold does not replace the wait note of a car that waits for its triage (ci.ts heldForTriage reads it); its
         // start step (pass.ts startPending) reads the repin from its tip.
         ...(built.held && !l.carry?.summary?.startsWith(CAR_FIX_NOTE) ? { summary: built.held } : {}),
@@ -634,7 +643,10 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const notQueued = (c: Pick<Car, "members">): boolean => c.members.some((m) => queued.get(m.number)?.head !== m.head);
     const waits = (c: Pick<Car, "tip" | "members">): boolean => heldTips.has(c.tip) || notQueued(c);
     // A car that waits takes a PR too: its start (pass.ts startPending) finds the PR open on its branch.
-    for (const [id, same] of reusePrs(slots, cars.filter((c) => c.parentId !== silentCar))) taken.set(id, same);
+    // Packed cars all name the first old car as their parent, so they take what is there: each is a new commit, whose push starts its CI.
+    for (const [id, same] of reusePrs(slots, cars.filter((c) => o.pack || !renewed.has(c.parentId!)))) taken.set(id, same);
+    // On the same PR at the same tip nothing starts a car's CI again: a car that had its one rebuild still has had it.
+    for (const c of cars) if (!o.pack && taken.get(c.parentId!) && old.some((x) => x.id === c.parentId && x.silentRebuilt)) c.silentRebuilt = true;
     const opened = await replaceCars(ctx.db, repo, superseded, cars, at, `train:${repo}:${at}`, o.accepted);
     committed = true;
     if (o.accepted) ctx.acceptedHead = o.accepted.mark.sha;
