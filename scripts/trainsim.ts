@@ -32,8 +32,9 @@ else if (args.log) {
   report(args.faults, [result]);
 } else for (const faults of args.each ? ["bare", "none", ...Object.keys(FAULTS).map(alone), "all"] : [args.faults]) report(faults, await spread(faults));
 
-/** The model is asked only when something fails, so its faults need failures to show. */
+/** Some faults show only when something else fails. */
 function alone(fault: string): string {
+  if (fault === "stopsearly") return `culprit,redmain,${fault}`;
   return ["slow", "silent", "unsure", "wrongentry", "wrongoutside", "strayentry"].includes(fault) ? `culprit,flaky,${fault}` : fault;
 }
 

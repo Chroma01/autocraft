@@ -187,8 +187,9 @@ export class Checker {
     for (const want of sim.train.expected) {
       const last = checks.find((c) => c.name === want.name && c.app === want.app)?.attempts.at(-1);
       if (last?.state === "success") continue;
-      const real = world.runs.get(car.tip.sha)?.jobs.get(want.name)?.findLast((a) => a.at <= now)?.failure;
-      const tests = last?.state === "failed" && real?.stage === "tests" ? real.tests : null;
+      const real = world.runs.get(car.tip.sha)?.jobs.get(want.name)?.findLast((a) => a.at <= now);
+      const tests = last?.state === "failed" && real?.failure?.stage === "tests" ? real.all : null;
+      // Also a failure that its log does not show must be one of the default branch.
       const fails = (test: string) => [...world.runs.values()].some((run) => root.has(world.get(run.sha).tree) &&
         run.jobs.get(want.name)?.some((a) => a.end <= now && a.failure?.stage === "tests" && a.failure.tests.includes(test)));
       if (!tests || !tests.every(fails)) this.fail("3 green", `car ${car.id} is merged with ${want.name} ${last?.state ?? "missing"}: ${tests?.join() ?? "it ran no tests"}`);

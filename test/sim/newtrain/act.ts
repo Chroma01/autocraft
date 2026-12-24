@@ -80,6 +80,7 @@ export class Sim {
     this.world.foreign = this.faults.foreign;
     this.world.neverStarts = (sha) => this.faults.hits("norun", this.faults.nth(`run ${sha}`), this.now);
     this.world.logLost = (key) => this.faults.hits("loglost", key);
+    this.world.stopsEarly = (key) => this.faults.hits("stopsearly", key);
     this.world.notify = (pr, at) => {
       for (const when of this.faults.hooks(String(pr), at)) {
         this.at(when, () => {

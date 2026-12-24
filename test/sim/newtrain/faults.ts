@@ -17,7 +17,7 @@ export const FAULTS: Record<string, number> = {
   // Per webhook.
   late: 0.1, doubled: 0.1, lost: 0.1,
   // Per run, or per job of it.
-  norun: 0.05, hang: 0.005, jobcancelled: 0.01, setupfails: 0.01, absent: 0.005, flaky: 0.02, foreign: 0.3, loglost: 0.05, pullclosed: 0.02, branchgone: 0.02,
+  norun: 0.05, hang: 0.005, jobcancelled: 0.01, setupfails: 0.01, absent: 0.005, flaky: 0.02, foreign: 0.3, loglost: 0.05, stopsearly: 0.2, pullclosed: 0.02, branchgone: 0.02,
   // Per pull request.
   culprit: 0.01, pair: 0.004, hidden: 0.003, badresolution: 0.2,
   // Per day; strict: per seed.
