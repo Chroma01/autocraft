@@ -53,6 +53,12 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
       // The switch back: the cars of the new train end, and the old one takes the approvals up in this same pass.
       if (engine !== "new" && state.engine === "new") {
         const rows = await load(db, repo, Date.now());
+        // A merge was asked for, and GitHub may have done it: its PRs are recorded as landed before the cars end.
+        if (rows?.cars.some((c) => c.state === "landing")) {
+          log(`merge ${repo}: the landing under way ends before the engine is switched`);
+          const did = await step(db, repo, { ...await parts(db, repo), log, cleanOnly: true });
+          return { events: [], batches: (did?.cars ?? []).map((c) => ({ repo, batch: c.car, change: c.change })), wakeAt: iso(Date.now() + 5_000) };
+        }
         const left = (rows?.entries ?? []).flatMap((e): MergeEvent[] => { const car = rows!.numbers[e.carId ?? ""]; return e.state === "riding" && car !== undefined ? [{ kind: "left-car", item: { repo, number: e.pr }, car, reason: "the merge engine was switched" }] : []; });
         if (!rows || !(await retireAll(db, rows, Date.now(), { events: left, cars: [], made: [] }))) return { events: [], batches: [], wakeAt: iso(Date.now() + 30_000) };
         await deliver(db, repo, Date.now());
