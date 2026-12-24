@@ -389,6 +389,12 @@ function waitDraft(wait: Wait): Draft {
             ? said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo), or at {until} when a person is asked.", { head, n: CI_READ_PER_REPO, until: when(d.until) }), headline)
             : said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo).", { head, n: CI_READ_PER_REPO }), headline);
         }
+        case "sensitive": {
+          const head = d.head ? short(d.head) : t("the head"), reason = d.reason ? ` (${oneLine(d.reason.replaceAll(";", ","), 120)})` : "";
+          const line = d.until ? t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; the pull request keeps its place in the merge queue meanwhile, and the check is looked at again at {until} at the latest.", { head, reason, until: when(d.until) })
+            : t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; it is read again at the item's next step or sweep, and the pull request does not merge before.", { head, reason });
+          return said(line, t("Waiting to read {head} from GitHub for the automatic merge rule's content check", { head }));
+        }
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "dep-default": {
           const commit = d.pin?.commit.slice(0, 7) ?? "";
@@ -504,6 +510,11 @@ function waitDraft(wait: Wait): Draft {
         const head = u.head.slice(0, 7), reason = oneLine(u.error, 160);
         return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }), t("The diff at {head} could not be read", { head }));
       };
+      if ("diff" in wait.detail && wait.detail.diff.beside) {
+        const head = wait.detail.diff.head.slice(0, 7), reason = oneLine(wait.detail.diff.error, 160);
+        return said(t("The automatic merge rule's content check could not be made at {head}: {reason}; tried again at {until}.", { head, reason, until }),
+          t("The automatic merge rule's content check could not be made at {head}: {reason}", { head, reason }), t("The automatic merge rule's content check could not be made at {head}", { head }));
+      }
       if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
       if ("ci" in wait.detail) return said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until }), t("AutoCraft CI could not run"));
       if (wait.detail.unread) return unreadSaid(wait.detail.unread);
@@ -545,7 +556,7 @@ function cannotWhy(rule: string | null): string {
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "ci-undiagnosed": return t("A failing check has no readable log");
     case "ci-unread": return t("The checks at this head could not be read");
-    case "diff-unread": return t("The diff at this head could not be read");
+    case "diff-unread": return t("The change at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");

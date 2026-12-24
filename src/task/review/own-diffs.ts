@@ -83,7 +83,8 @@ export async function gitPrDiff(repo: string, number: number, at: { head: string
 
 /**
  * `fetch` with git in its place when GitHub read the pull request at the wanted head but did not serve its diff (`at`: over its size
- * limit or a failed compare). A diff neither gives is a plain read failure (`tooLarge` false), since no size makes a diff unreadable.
+ * limit or a failed compare). A diff neither gives is a read failure (`tooLarge` false), since no size makes a diff unreadable, and
+ * keeps `at`, which tells it from a pull request GitHub did not give at that head.
  * A head that moved stays marked (`moved`), so the caller does not take it for an unreadable diff.
  */
 export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head) => {
@@ -91,7 +92,7 @@ export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff)
   if (r.ok) return r;
   if (!r.at) return { ok: false, tooLarge: false, error: r.error, ...(r.moved !== undefined && { moved: r.moved }) };
   const g = await fromGit(repo, number, r.at);
-  return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}` };
+  return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}`, at: r.at };
 };
 
 /**

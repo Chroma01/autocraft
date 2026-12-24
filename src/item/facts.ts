@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -17,7 +17,7 @@ import { APPROVER_READ_WINDOW_MS, REVIEW_READ_RETRY_MS } from "../stages/registr
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
+import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, saveSensitive, workspaceSlotWaiters, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
 import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate, type GateRead } from "../data/mirror/index.ts";
@@ -54,7 +54,7 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { isAncestor } from "../deps/history.ts";
 import { sharedName } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
-import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
+import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
 import { APPROVER_READ_FAILURES, heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
@@ -112,7 +112,7 @@ export type FactsDeps = {
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
    */
   pins: ReadonlyMap<string, string | null>;
-  /** The sensitive-content reasons of a PR head from GitHub (`prefetchSensitive` calls it, outside any transaction). */
+  /** The sensitive-content reasons of a PR head from GitHub (`prefetchSensitive` calls it, outside any transaction, for a head with no stored answer that holds). */
   sensitive: SensitiveRead;
   /** Whether a PR head in a repo with no CI has the build AutoCraft runs, from GitHub (outside any transaction). */
   knownBuild: KnownBuildRead;
@@ -177,23 +177,28 @@ const CACHE_MAX = 5_000;
 const workflowCache = new Map<string, boolean>();
 
 /**
- * Sensitive-content reasons by `<repo>#<n>@<head>`: a head's diff does not change, so its reasons hold. GitHub is never read
- * inside a transaction: `prefetchSensitive` fills this before the reducer's, and the loader reads only this.
+ * What this process read of heads' sensitive content, by sensitiveKey: the newest answer and the reads since that gave none. Every
+ * process's is stored (sensitive_answers), and the loader reads that with the item's other rows; these serve facts loaded before it
+ * was stored. GitHub is never read inside a transaction: `prefetchSensitive` reads it before the reducer's.
  */
-const sensitiveCache = new Map<string, string[]>();
+const sensitiveCache = new Map<string, Omit<SensitiveStored, "barred">>();
 const SENSITIVE_CACHE_MAX = 5_000;
-const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
+const sensitiveKey = (item: ItemKey, head: string, base: string): string => `${keyOf(item)}@${head}@${base}`;
 /**
- * The sensitive-content check's failed reads of a head's diff (neither GitHub nor git gave it), by the same key: how many, the
- * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again. A read
- * GitHub's rate limit refused is not counted.
+ * The newest of what this process and the others read of the head against the base branch. `reasons`: the answer that holds
+ * (answerHolds). Without one, `earlier`: what an answer of other rules, or too old, said; and `unread`: the reads since it that gave no
+ * answer, which count until the item's tries are reset after them (an answer, new permissions): then the head is read afresh.
  */
-const diffUnread = new Map<string, { failures: number; error: string; at: string; retryAt: string }>();
-/** A failed read counts until the item's tries are reset after it (an answer, new permissions): then the head is read afresh. */
-const unreadOf = (key: string, triesSince: string | null) => {
-  const failed = diffUnread.get(key);
-  return failed && !(triesSince !== null && triesSince > failed.at) ? failed : undefined;
-};
+function sensitiveAt(item: ItemKey, head: string, base: string, stored: Omit<SensitiveStored, "barred"> | undefined, triesSince: string | null, now: string): { reasons?: string[]; earlier?: string[]; unread?: SensitiveUnread } {
+  const both = [sensitiveCache.get(sensitiveKey(item, head, base)), stored];
+  const newest = <T extends { head: string; base: string; at: string }>(xs: (T | null | undefined)[]): T | undefined =>
+    xs.filter((x): x is T => x?.head === head && x.base === base).sort((x, y) => (x.at < y.at ? 1 : -1))[0];
+  const answer = newest(both.map((x) => x?.answer)), holds = newest(both.map((x) => (x?.answer && answerHolds(x.answer, now) ? x.answer : null)));
+  if (holds) return { reasons: holds.reasons };
+  const unread = newest(both.map((x) => x?.unread));
+  const counts = unread && !(triesSince !== null && triesSince > unread.at) && !(answer && answer.at > unread.at);
+  return { ...(answer ? { earlier: answer.reasons } : {}), ...(counts ? { unread } : {}) };
+}
 
 /**
  * Whether a head has the build AutoCraft runs, by `<repo>@<head>`: a commit's tree does not change, so the answer holds. GitHub is
@@ -235,39 +240,54 @@ async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: stri
 /** A goal-merge PR whose only approval is the automatic rule's: the merge rule's content limits hold at every head. */
 const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.goal === "merge" && row.approved?.login === AUTO_RULE;
 
+/** Stores what a step or a round read. Its facts have it from this process's memory, so a failure costs other processes a read, never the step. */
+export async function keepSensitive(db: Db, read: readonly SensitiveRow[]): Promise<void> {
+  if (read.length) await saveSensitive(db, read).catch((e: unknown) => console.error(`core: ${read.length} sensitive-content readings not stored: ${e instanceof Error ? e.message : String(e)}`));
+}
+
 /**
- * Reads the sensitive-content reasons of a PR's head into the loader's cache, before the reducer's transaction: for a
- * rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves the head
- * unread, and the next step reads again.
+ * Reads the sensitive-content reasons of a PR's head from GitHub and stores them, before the reducer's transaction, when no answer for
+ * it holds: for a rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A read that gives
+ * no answer is stored too: it counts toward the question to a person and is made again after its backoff; one GitHub's rate limit refused counts
+ * nothing and is made again by the next step. `save` takes what was read in place of storing it, for a caller of many items.
  */
-export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null; share?: PrefetchShare } = {}): Promise<void> {
-  // The item's row and PR head from the step's load before its transaction, when it found the item tracked; else read here.
+export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null; share?: PrefetchShare; save?: (row: SensitiveRow) => void } = {}): Promise<void> {
+  // The item's row, PR head and stored check from the step's load before its transaction, when it found the item tracked; else read here.
   const g = o.pre?.g;
   const [rows, prs] = g ? [g.rows, g.prs] : o.share ? await prefetchRows(db, item, o.share) : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
   const row = rows.get(keyOf(item));
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
-  const pr = prs.get(keyOf(item))?.item;
+  const mirror = prs.get(keyOf(item)), pr = mirror?.item;
   const head = pr?.head_oid;
-  const key = head ? sensitiveKey(item, head) : null;
-  if (!head || !key || pr.state !== "OPEN" || sensitiveCache.has(key)) return;
+  if (!head || pr.state !== "OPEN") return;
+  const base = pr.base_ref ?? "", key = sensitiveKey(item, head, base);
   const now = o.now ?? new Date().toISOString();
-  const failed = unreadOf(key, row?.triesSince ?? null);
-  // A diff that failed is read again after its backoff, and no more once the item asks a person (an answer resets the count).
-  if (failed && (failed.failures >= DIFF_UNREAD_MAX || now < failed.retryAt)) return;
-  const reasons = await ({ ...realDeps(), ...o.deps }.sensitive)(item.repo, item.number, head).catch(() => null);
-  if (!reasons) return;
-  if (!Array.isArray(reasons)) {
-    // GitHub's rate limit refused the read: GitHub did not answer, as with `null`, so the head stays unread and nothing counts.
-    if (rateLimited(reasons.diffError)) return;
-    const failures = (failed?.failures ?? 0) + 1;
-    const backoff = INFRA_BACKOFF_MS[Math.min(failures, INFRA_BACKOFF_MS.length) - 1]!;
-    if (!failed && diffUnread.size >= SENSITIVE_CACHE_MAX) { const oldest = diffUnread.keys().next().value; if (oldest !== undefined) diffUnread.delete(oldest); }
-    diffUnread.set(key, { failures, error: reasons.diffError, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString() });
-    return;
+  const { reasons, unread } = sensitiveAt(item, head, base, mirror?.sensitive, row?.triesSince ?? null, now);
+  if (reasons) return;
+  // A read that failed is made again after its backoff, and one of the diff no more once the item asks a person (an answer resets the
+  // count). What fails beside the diff comes back with GitHub, so it is read on beside the question.
+  if (unread && ((unread.asks && !unread.beside) || now < unread.retryAt)) return;
+  const read = await readLogged({ ...realDeps(), ...o.deps }.sensitive, item.repo, item.number, head);
+  const keep = (x: { answer: SensitiveAnswer } | { unread: SensitiveUnread }): void => {
+    if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
+    sensitiveCache.set(key, { answer: sensitiveCache.get(key)?.answer ?? null, unread: null, ...x });
+  };
+  let got: { answer: SensitiveAnswer } | { unread: SensitiveUnread };
+  if (Array.isArray(read)) got = { answer: { head, base, rules: sensitiveRules(), reasons: read, at: now } };
+  else {
+    const beside = "error" in read, error = beside ? read.error : read.diffError, limited = rateLimited(error);
+    // The time of the first read is kept already, and a refused one changes nothing else.
+    if (limited && unread) { keep({ unread }); return; }
+    const diffs = (unread?.diffs ?? 0) + (limited || beside ? 0 : 1), others = (unread?.others ?? 0) + (!limited && beside ? 1 : 0);
+    const backoff = limited ? 0 : INFRA_BACKOFF_MS[Math.min(diffs + others, INFRA_BACKOFF_MS.length) - 1]!;
+    const since = unread?.since ?? now;
+    // Whether this failure has a person asked. A diff neither GitHub nor git gives is this PR's own trouble; the other reads fail with
+    // GitHub, for every PR at once, so those must have failed for long.
+    const asks = beside ? others >= DIFF_UNREAD_MAX && Date.parse(now) - Date.parse(since) >= SENSITIVE_ASK_MS : diffs >= DIFF_UNREAD_MAX;
+    got = { unread: { head, base, diffs, others, error, since, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString(), ...(beside ? { beside: true } : {}), ...(asks ? { asks: true } : {}) } };
   }
-  diffUnread.delete(key);
-  if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
-  sensitiveCache.set(key, reasons);
+  keep(got);
+  if (o.save) o.save({ item, ...got }); else await keepSensitive(db, [{ item, ...got }]);
 }
 
 /**
@@ -279,24 +299,25 @@ export function sensitiveDue(facts: Facts, now: string): boolean {
   if (facts.kind !== "pr" || facts.sensitive === undefined) return false;
   const s = facts.sensitive;
   if (s === "unread") return true;
-  return !Array.isArray(s) && s.failures < DIFF_UNREAD_MAX && now >= s.retryAt;
+  return !Array.isArray(s) && !(s.asks && !s.beside) && now >= s.retryAt;
 }
 
 /**
- * Brings facts of a page's load up to the sensitive-content cache after a prefetchSensitive of their item: the check's state is the
- * one part of the facts that prefetch fills. In place, as the load knows the facts by their object (itemInputs).
+ * Brings facts of a page's load up to what a prefetchSensitive of their item read since: the check's state is the one part of the facts
+ * that prefetch fills. In place, as the load knows the facts by their object (itemInputs).
  */
-export function readSensitiveAgain(facts: Facts): void {
-  if (facts.kind === "pr" && facts.sensitive !== undefined) facts.sensitive = sensitiveOf(facts.row.item, facts.github.head, facts.row.triesSince);
+export function readSensitiveAgain(facts: Facts, now: string): void {
+  if (facts.kind === "pr" && facts.sensitive !== undefined) Object.assign(facts, sensitiveOf(facts.row.item, facts.github.head, facts.github.base, facts.row.triesSince, undefined, now));
 }
 
-/** The sensitive-content check's state of a rule-approved head: its reasons, a diff it could not read, or unread. */
-function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): NonNullable<PrFacts["sensitive"]> {
-  const key = sensitiveKey(item, head);
-  const reasons = sensitiveCache.get(key);
-  if (reasons) return reasons;
-  const failed = unreadOf(key, triesSince);
-  return failed ? { diff: failed.error, failures: failed.failures, retryAt: failed.retryAt } : "unread";
+/** The sensitive-content check of a rule-approved head (PrFacts.sensitive, sensitiveEarlier, sensitiveSince). */
+function sensitiveOf(item: ItemKey, head: string, base: string, triesSince: string | null, stored: SensitiveStored | undefined, now: string): Pick<PrFacts, "sensitive" | "sensitiveEarlier" | "sensitiveSince"> {
+  const { reasons, earlier, unread } = sensitiveAt(item, head, base, stored, triesSince, now);
+  if (reasons) return { sensitive: reasons };
+  return {
+    sensitive: unread && unread.diffs + unread.others ? { error: unread.error, failures: unread.beside ? unread.others : unread.diffs, retryAt: unread.retryAt, ...(unread.beside ? { beside: true } : {}), ...(unread.asks ? { asks: true } : {}) } : "unread",
+    ...(earlier ? { sensitiveEarlier: earlier } : {}), ...(unread ? { sensitiveSince: unread.since } : {}),
+  };
 }
 
 /**
@@ -1284,7 +1305,7 @@ const testedKey = (item: ItemKey, head: string, sha: string): string => `${keyOf
 
 /** Tests and the simulator, which run several worlds in one process: forgets every answer the loader's caches keep. */
 export function forgetFactsCaches(): void {
-  for (const m of [workflowCache, sensitiveCache, diffUnread, knownBuildCache, reviewIdReads, testedCache]) m.clear();
+  for (const m of [workflowCache, sensitiveCache, knownBuildCache, reviewIdReads, testedCache]) m.clear();
 }
 
 /** `TestedHolds` through the cache; `later` (inside a transaction) defers an uncached read and answers null. */
@@ -2739,7 +2760,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       }),
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
-      ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
+      ...(ruleApprovedMerge(row) ? sensitiveOf(k, head, it.base_ref ?? "", row.triesSince, prs.get(key)?.sensitive, now) : {}),
+      ...(prs.get(key)?.sensitive.barred.length ? { sensitiveBarred: prs.get(key)!.sensitive.barred } : {}),
       ci,
       review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...outsideReadingOf(outsideReads.get(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
         fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),

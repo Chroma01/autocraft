@@ -133,7 +133,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
       let idle = false;
       try {
         // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
-        // merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused), and so does the
+        // merge pause or an unread check of their head holds out of the queue stay in their cars until it lifts (ItemRow.mergePaused), and so does the
         // approved version of a PR pushed to while its car runs (ItemRow.mergeRiding). Item steps take no queue lease, so all are read
         // in one snapshot: a PR that changes from one to another meanwhile is in one of them.
         // One wave reads one snapshot (Db.together). The train's own first reads go with it.

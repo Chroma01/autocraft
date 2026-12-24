@@ -1,8 +1,10 @@
 // What the automatic merge rule reads beside a PR's labels: the sensitive-content reasons of its diff at one head
 // (src/core/sensitive.ts), with the whole files and the default branch's workflow steps the check reads beside the diff.
-// Reads GitHub through gh; a head's reasons are kept in memory, so a PR the rule leaves out is not read again each sweep.
+// Reads GitHub through gh. An answer is stored with the version of the rules that gave it (src/data/item/sensitive.ts), so a head is
+// read once, whatever process asks, until the rules change or the answer is SENSITIVE_ANSWER_MS old.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { knownOwner, slugOf } from "../owners.ts";
 import { diffCacheDir, gh, ghDiff, isDeletedFile, isNewFile, splitDiff, type DiffFetcher } from "../task/review/diff.ts";
 import { lockfileNeedsWhole } from "./lockfiles.ts";
@@ -11,10 +13,11 @@ import { cachedOrGit, gitPrDiff } from "../task/review/own-diffs.ts";
 import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "./workflow-runs.ts";
 
 /**
- * The reasons a PR's head stays outside the automatic rule (empty: none); null when GitHub could not be read now; `diffError`
- * when neither GitHub nor git gave the diff at the head, a failure of this item's that the rule backs off on (facts.ts).
+ * The reasons a PR's head stays outside the automatic rule (empty: none); `diffError` when GitHub gave the pull request at the head,
+ * and neither it nor git gave the diff; `error` when GitHub did not give the pull request at that head or what the check reads beside the
+ * diff, or the check could not judge it (facts.ts counts and bounds both).
  */
-export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | null | { diffError: string }>;
+export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | { diffError: string } | { error: string }>;
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PACKAGE_JSON = /(^|\/)package\.json$/;
@@ -23,10 +26,41 @@ const MAX_WHOLE_FILES = 100;
 const MAX_WORKFLOWS = 50;
 /** How long a workflows listing serves the reads of other PRs of the repo. */
 const LISTING_TTL_MS = 10 * 60_000;
-const KEPT = 2_000;
+
+/**
+ * How long an answer holds: which files the default branch's workflows run is part of the check, and those workflows change while
+ * the head does not.
+ */
+export const SENSITIVE_ANSWER_MS = 24 * 60 * 60_000;
 
 const listings = new Map<string, { at: number; entries: [string, string][] }>();
-const known = new Map<string, string[]>();
+
+let rules: string | undefined;
+/**
+ * The version of the check's rules: a digest of this file, the files of src/core it imports, however far, and the files those import
+ * directly (the diff parser). A deploy that changes one of them has every head checked again; no other deploy does.
+ */
+export function sensitiveRules(): string {
+  if (rules !== undefined) return rules;
+  const src = resolve(import.meta.dirname, "..");
+  const files = new Map<string, string>();
+  const add = (file: string): void => {
+    if (files.has(file)) return;
+    const text = readFileSync(file, "utf8");
+    files.set(file, text);
+    if (dirname(file) !== import.meta.dirname) return;
+    for (const [, path] of text.matchAll(/^import .* from "(\.[^"]+)";$/gm)) add(resolve(dirname(file), path!));
+  };
+  add(import.meta.filename);
+  const h = createHash("sha256");
+  for (const [file, text] of [...files].sort(([a], [b]) => (a < b ? -1 : 1))) h.update(relative(src, file)).update("\0").update(text).update("\0");
+  rules = h.digest("hex").slice(0, 16);
+  return rules;
+}
+
+/** Whether an answer still holds: given by the rules this process runs, and not SENSITIVE_ANSWER_MS old. */
+export const answerHolds = (a: { rules: string; at: string }, now: string): boolean =>
+  a.rules === sensitiveRules() && Date.parse(now) - Date.parse(a.at) < SENSITIVE_ANSWER_MS;
 
 /**
  * The changed files the check reads whole at the head: edited Cargo and npm manifests (an added or deleted one is whole in the
@@ -36,34 +70,35 @@ export function wholeFilesOf(text: string): string[] {
   return splitDiff(text).filter((f) => f.body.length > 0 && !isNewFile(f) && !isDeletedFile(f) && (MANIFEST.test(f.path) || PACKAGE_JSON.test(f.path) || lockfileNeedsWhole(f))).map((f) => f.path);
 }
 
-/** The workflow files (blob sha, path) at the head of `ref`, one listing per repo and branch within LISTING_TTL_MS; null when unread. */
-async function workflowListing(slug: string, ref: string): Promise<[string, string][] | null> {
+/** The workflow files (blob sha, path) at the head of `ref`, one listing per repo and branch within LISTING_TTL_MS; `err` when GitHub could not be read. */
+async function workflowListing(slug: string, ref: string): Promise<{ entries: [string, string][] } | { err: string }> {
   const key = `${slug}@${ref}`, hit = listings.get(key);
-  if (hit && Date.now() - hit.at < LISTING_TTL_MS) return hit.entries;
+  if (hit && Date.now() - hit.at < LISTING_TTL_MS) return hit;
   const ls = await gh(["api", `repos/${slug}/contents/.github/workflows?ref=${encodeURIComponent(ref)}`, "--jq", '.[] | select(.type == "file") | "\\(.sha) \\(.path)"']);
   let entries: [string, string][];
   if (ls.code === 0) entries = ls.out.split("\n").map((l) => l.split(" ") as [string, string]).filter(([sha, p]) => /^[0-9a-f]{40}$/.test(sha) && /\.ya?ml$/i.test(p ?? ""));
   else if (/\b404\b|Not Found/i.test(ls.err)) entries = [];
-  else return null;
+  else return { err: ls.err };
   listings.set(key, { at: Date.now(), entries });
-  return entries;
+  return { entries };
 }
 
 /**
  * The run steps of the workflows at the head of `ref` (what runs after a merge), each file's steps cached by blob. Null over
- * MAX_WORKFLOWS (left unread); "failed" when GitHub could not be read.
+ * MAX_WORKFLOWS (left unread); `err` when GitHub could not be read.
  */
-async function workflowStepsAt(repo: string, slug: string, ref: string): Promise<WorkflowSteps | null | "failed"> {
-  const entries = await workflowListing(slug, ref);
-  if (!entries) return "failed";
-  if (entries.length > MAX_WORKFLOWS) return null;
+async function workflowStepsAt(repo: string, slug: string, ref: string): Promise<{ steps: WorkflowSteps | null } | { err: string }> {
+  const listing = await workflowListing(slug, ref);
+  if ("err" in listing) return listing;
+  const { entries } = listing;
+  if (entries.length > MAX_WORKFLOWS) return { steps: null };
   const dir = join(diffCacheDir(), repo);
   const all: WorkflowSteps[] = [];
   for (const [sha] of entries) {
     const f = join(dir, `workflow-${sha}.json`);
     try { if (existsSync(f)) { all.push(JSON.parse(readFileSync(f, "utf8")) as WorkflowSteps); continue; } } catch { /* read again */ }
     const c = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${slug}/git/blobs/${sha}`]);
-    if (c.code !== 0) return "failed";
+    if (c.code !== 0) return { err: c.err };
     const steps = workflowSteps(c.out);
     mkdirSync(dir, { recursive: true });
     const tmp = `${f}.${process.pid}.tmp`;
@@ -71,43 +106,44 @@ async function workflowStepsAt(repo: string, slug: string, ref: string): Promise
     renameSync(tmp, f);
     all.push(steps);
   }
-  return mergeSteps(all);
+  return { steps: mergeSteps(all) };
 }
 
 /**
  * The real reader: the diff at `head` (cached by head), the head's text of the files read whole and the workflow steps of the
- * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit); one neither gives is `diffError`. Any other
- * failed read gives null, so the next sweep reads again and the rule waits on it.
+ * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit).
  */
 export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff } = {}): SensitiveRead {
   const fetch = o.diff ?? ghDiff, fromGit = o.git ?? gitPrDiff;
   return async (repo, number, head) => {
-    const key = `${repo}#${number}@${head}`;
-    const hit = known.get(key);
-    if (hit) return hit;
     const org = knownOwner(repo);
-    if (org === null) return null;
+    if (org === null) return { error: `the owner of ${repo} is not known` };
     const d = await cachedOrGit(repo, number, head, fetch, fromGit);
-    if (!d.ok) return { diffError: d.error };
+    if (!d.ok) return d.at ? { diffError: d.error } : { error: d.error };
     const slug = slugOf(repo);
+    const unread = (what: string, r: { err: string }) => ({ error: `${what}: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "GitHub gave no answer"}` });
     const files: Record<string, string> = {};
     for (const path of wholeFilesOf(d.text).slice(0, MAX_WHOLE_FILES)) {
       const c = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${slug}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${head}`]);
-      if (c.code !== 0) return null;
+      if (c.code !== 0) return unread(path, c);
       files[path] = c.out;
     }
     let runs: WorkflowSteps | null = { runs: [], actions: [] };
     if (splitDiff(d.text).some((f) => mayBeRun(f.path) || mayBeRun(f.oldPath))) {
       const branch = await gh(["api", `repos/${slug}`, "--jq", ".default_branch"]);
-      if (branch.code !== 0 || !branch.out.trim()) return null;
+      if (branch.code !== 0 || !branch.out.trim()) return unread("the default branch's name", branch);
       // A workflow set left unread counts every script-like path as run by CI.
       const steps = await workflowStepsAt(repo, slug, branch.out.trim());
-      if (steps === "failed") return null;
-      runs = steps;
+      if ("err" in steps) return unread("the default branch's workflows", steps);
+      runs = steps.steps;
     }
-    const reasons = sensitiveReasons(d.text, org, { files, runs });
-    if (known.size >= KEPT) known.delete(known.keys().next().value!);
-    known.set(key, reasons);
-    return reasons;
+    return sensitiveReasons(d.text, org, { files, runs });
   };
+}
+
+/** `read`, whose exceptions are `error` too, and which logs why a head gave no answer. */
+export async function readLogged(read: SensitiveRead, repo: string, number: number, head: string): ReturnType<SensitiveRead> {
+  const r = await read(repo, number, head).catch((e: unknown) => ({ error: `the check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300) }));
+  if (!Array.isArray(r)) console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)} not read: ${"error" in r ? r.error : r.diffError}`);
+  return r;
 }
