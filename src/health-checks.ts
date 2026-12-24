@@ -1080,8 +1080,8 @@ async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
       ...(t.violation === null ? [] : [check("stopped", "fail", null, `the merge train stopped landing because its rows contradict each other: ${clip(t.violation, 200)}. Setting its merge engine again starts it`, "the merge train stopped")]),
       ...(stalled !== null && nowMs - stalled >= 2 * t.runMs ? [check("stalled", "fail", stalled, `no car landed for ${minutes(nowMs - stalled)} while ${t.waiting} approved PR${t.waiting === 1 ? " waits" : "s wait"}`, "nothing lands")] : []),
       ...(t.waiting && t.oldest !== null && nowMs - t.oldest >= 4 * t.runMs ? [check("oldest", "fail", t.oldest, `the oldest approved PR has waited ${minutes(nowMs - t.oldest)} to land`, "an approved PR waits too long")] : []),
+      ...(t.switchedOff ? [check("merge-off", "warn", null, `${t.switchedOff} approved PR${t.switchedOff === 1 ? "" : "s"} left the merge train because Merge is off; they come back once it is on`, "Merge is off")] : []),
       ...t.notices.map((n) => ({ ...check("notice", "warn", n.since, clip(n.text, 300), n.key.startsWith("wait:") ? "the merge train waits for an answer" : "the merge train found a fault"), id: `merge-train:notice:${t.repo}:${n.key.replace(/\s+/g, " ").slice(0, 160)}` })),
-      ...(t.dropped.length ? [check("checks", "warn", null, `merge cars no longer wait for ${clip(t.dropped.join(", "), 200)}, which report on no recent PR. Set the list if that is wrong: autocraft-server merge expected`, "a CI check is gone")] : []),
     ];
   });
   return out.length ? out : [ok("merge-trains", "/merge-train", { group: "merge-trains" })];

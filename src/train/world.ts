@@ -104,15 +104,6 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise
 
 const isLive = (entry: Rows["entries"][number]) => entry.state === "waiting" || entry.state === "riding";
 
-async function readAfter(reach: Reach, rows: Rows): Promise<Outside["afterLanded"]> {
-  const numbers = [...new Set(rows.entries.filter(isLive).flatMap((entry) => entry.after))];
-  const said = await graph<{ __typename: string; state: string }>(reach, new Map(numbers.map((n) => [`a${n}`, `issueOrPullRequest(number: ${n}) { __typename ... on Issue { state } ... on PullRequest { state } }`])));
-  return Object.fromEntries(numbers.map((n) => {
-    const one = said.get(`a${n}`) ?? unknown("not read");
-    return [n, one.is === "known" ? known(one.value.state === (one.value.__typename === "PullRequest" ? "MERGED" : "CLOSED")) : one];
-  }));
-}
-
 async function readDue(reach: Reach, rows: Rows, head: Answer<Commit>, now: number): Promise<Outside["prs"]> {
   const changedSince = (pr: number, at: number) => (rows.changed[pr] ?? 0) > at - LAG_MS;
   const due = rows.entries.filter(isLive).filter((entry) => { const had = rows.reads[entry.id]; return !had || now - had.at >= READ_AGAIN_MS || changedSince(entry.pr, had.at); });
@@ -130,7 +121,7 @@ export function nothingRead(rows: Rows, why: unknown): Outside {
   const no = unknown(why);
   return {
     head: no, rooted: no, tips: rows.tips.map(({ sha, tree }) => ({ sha, tree, pull: no, checks: no, conflict: no, behind: no })),
-    afterLanded: Object.fromEntries(rows.entries.flatMap((entry) => entry.after.map((n) => [n, no]))), prs: Object.fromEntries(rows.entries.map((entry) => [entry.id, no])),
+    prs: Object.fromEntries(rows.entries.map((entry) => [entry.id, no])),
   };
 }
 
@@ -138,10 +129,10 @@ export const worldOf = (reach: Reach): World => ({
   async read(rows, now) {
     const lost = <K extends keyof Outside>(part: K) => (error: unknown): Outside[K] => { reach.log?.(`merge train ${rows.repo}: ${part} could not be read: ${String(error)}`); return nothingRead(rows, error)[part]; };
     const head = await readHead(reach, rows).catch(lost("head"));
-    const [rooted, tips, afterLanded, prs] = await Promise.all([
+    const [rooted, tips, prs] = await Promise.all([
       readRooted(reach, rows, head).catch(lost("rooted")), readTips(reach, rows, head).catch(lost("tips")),
-      readAfter(reach, rows).catch(lost("afterLanded")), readDue(reach, rows, head, now).catch(lost("prs")),
+      readDue(reach, rows, head, now).catch(lost("prs")),
     ]);
-    return { head, rooted, tips, afterLanded, prs };
+    return { head, rooted, tips, prs };
   },
 });

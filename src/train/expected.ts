@@ -1,12 +1,12 @@
-// The checks a car must pass: the operator's list, or those the newest landed cars ran; and always those GitHub's rules require.
+// The checks a car must pass: the operator's list, and always those GitHub's rules require. What the newest landed cars ran is only
+// proposed to the operator: a list that changes by itself could lose a check.
 import { MERGE_CHECK_NAME } from "../item/contract.ts";
 import type { Tip, Train } from "./types.ts";
 
 type Check = Train["expected"][number];
 export type Expected = {
-  checks: Check[]; from: "operator" | "learned";
-  /** Learned checks that report nowhere any more, so no car waits for them. */
-  dropped: string[];
+  /** The operator's list, in a snapshot with the required ones. */
+  checks: Check[];
   /** The names GitHub's rules require; null before they were read: until then nothing lands. */
   required: string[] | null;
 };
@@ -26,17 +26,6 @@ export function learned(cars: readonly (readonly Ran[])[], optional: (name: stri
     const gap = seen.findIndex((c) => !c?.ran);
     if ((gap >= 0 && gap < 2) || (gap >= 0 && seen.slice(gap).some((c) => c?.ran))) return [];
     return [{ name, app, usualMs: Math.max(MIN_MS, ...seen.flatMap((c) => (c?.ms ? [c.ms] : []))) }];
-  });
-}
-
-/** Whether a learned check is gone: a car's run ended without it, and none of the newest pull requests (the names each reported) has it. */
-export function isGone(check: Check, all: readonly Check[], tips: readonly Tip[], recent: readonly (readonly string[])[], now: number): boolean {
-  if (!recent.length || recent.some((names) => names.includes(check.name))) return false;
-  return tips.some((tip) => {
-    if (tip.checks.is !== "known" || tip.pull.is !== "known" || !tip.pull.value || now - tip.pull.value.openedAt < check.usualMs) return false;
-    const attempts = (c: Check) => (tip.checks.is === "known" ? tip.checks.value.find((x) => x.name === c.name && x.app === c.app)?.attempts ?? [] : []);
-    const others = all.filter((c) => c !== check);
-    return !attempts(check).length && others.length > 0 && others.every((c) => attempts(c).at(-1)?.endedAt);
   });
 }
 

@@ -16,6 +16,9 @@ export function numbered(told: Told, numbers: Record<string, number>): Told {
   };
 }
 
+/** The words of decide for a conflict that only a person may resolve (src/train/decide.ts unresolvable). */
+export const PERSON_ONLY = /only a person may write/;
+
 /** The tests a signature names, on its check (src/train/checks.ts signatureOf). */
 function failing(signature: string): FailingTest[] {
   const [check = "", ...tests] = signature.split("\n");
@@ -48,7 +51,9 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
         reason: evidence.split("\n").at(-1) ?? evidence, failing: failing(failure.signature),
       });
       else left(e, `${reason}: ${evidence}`);
-      if (reason === "conflict" && rows.seenHead) events.push({ kind: "needs-resolution", item: item(e), head: e.sha, base: rows.seenHead });
+      // A session may not write such a file, so the core asks a person instead.
+      if (reason === "conflict" && PERSON_ONLY.test(evidence)) events.push({ kind: "refused", item: item(e), head: e.sha, reason: evidence, canClear: false });
+      else if (reason === "conflict" && rows.seenHead) events.push({ kind: "needs-resolution", item: item(e), head: e.sha, base: rows.seenHead });
     } else if (a.do === "landed outside") left(entry.get(a.entry), "its commit is in the default branch");
     else if (a.do === "landed") {
       const landed = rows.cars.filter((c) => a.cars.includes(c.id));

@@ -9,7 +9,7 @@ import type { TripRow } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
-import { loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
+import { itemsWithPending, loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -304,15 +304,25 @@ export async function guardLand(db: Db, repo: string, members: readonly LandMemb
 /**
  * The grant of the merge train of src/train for its cars. The train itself checks each approval against a fresh read of its PR (src/train/eligible.ts),
  * so this checks what no PR shows: the item core, the repo and its merge train are on, and the switches that a merge nobody approved needs.
- * `automatic`: the car holds such a merge.
+ * `automatic`: the car holds such a merge. For the `merge` itself the items are read again here, since a hold or a withdrawn approval may have come after the
+ * step read its rows; one that waits in the item core's inbox counts too. The train's own events there say nothing of an approval.
  */
-export async function guardTrain(db: Db, repo: string, land: readonly LandMember[], automatic: boolean): Promise<GuardedLand | Refused> {
-  const [coreOn, off, gate] = await db.together(() => Promise.all([loadCoreOn(db), trainBreak(db, repo), loadRepoGuards(db, [repo]).then((g) => g.get(repo))]));
+export async function guardTrain(db: Db, repo: string, land: readonly LandMember[], automatic: boolean, merge = false): Promise<GuardedLand | Refused> {
+  const items = (merge ? land : []).map(({ number }) => ({ repo, number }));
+  const [coreOn, off, gate, rows, pending] = await db.together(() => Promise.all([
+    loadCoreOn(db), trainBreak(db, repo), loadRepoGuards(db, [repo]).then((g) => g.get(repo)), loadItemRows(db, items), itemsWithPending(db, repo),
+  ]));
   if (gate?.disabled) return { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" };
   if (!coreOn) return { refused: `${repo}: the item core is off` };
   if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
   if (automatic && !gate?.pipelineOn) return { refused: `${repo}: the pipeline is off`, code: SWITCH_OFF };
   if (automatic && !gate?.merge) return { refused: `${repo}: ${switchOffText(repo, "merge")}`, code: SWITCH_OFF };
+  for (const item of items) {
+    const row = rows.get(itemId(item)), name = shownRef(repo, item.number);
+    if (row?.parked) return { refused: `${name}: held by ${row.parked.by}` };
+    if (row?.goal !== "merge" || !row.approved) return { refused: `${name}: not approved for merge` };
+    if (pending.has(item.number)) return { refused: `${name}: an event of it is not handled yet` };
+  }
   return { scope: "repo", need: "merge", repo, as: "app", land: land.map(({ number, head }) => ({ number, head })), moved: new Map() } as unknown as GuardedLand;
 }
 

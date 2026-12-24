@@ -3541,7 +3541,6 @@ export interface TrainEntries {
   approved_at: number;
   approved_how: string;
   needs_pin: string | null;
-  after_prs: Generated<string>;
   state: string;
   car_id: string | null;
   last_car: string | null;
@@ -4701,7 +4700,7 @@ export const COLUMNS = {
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at", "enabled", "enabled_by", "enabled_at"],
   train_cars: ["repo", "id", "kind", "parent", "members", "tip_sha", "tip_tree", "built_on", "sync_sha", "sync_tree", "pin", "base_sha", "base_tree", "replaces", "created_at", "state", "end_cause", "ended_at"],
-  train_entries: ["id", "repo", "pr", "sha", "admitted_at", "approved_by", "approved_at", "approved_how", "needs_pin", "after_prs", "state", "car_id", "last_car", "out_reason", "out_evidence", "out_failure", "cleared", "ended_at", "read"],
+  train_entries: ["id", "repo", "pr", "sha", "admitted_at", "approved_by", "approved_at", "approved_how", "needs_pin", "state", "car_id", "last_car", "out_reason", "out_evidence", "out_failure", "cleared", "ended_at", "read"],
   train_jobs: ["repo", "key", "kind", "input", "requested_at", "result"],
   train_outbox: ["repo", "key", "pr", "body", "made_at", "sent_at"],
   train_state: ["repo", "version", "format", "losses", "seen_head", "engine", "started_at", "checks", "violation"],
