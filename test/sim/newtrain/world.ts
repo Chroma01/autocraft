@@ -285,7 +285,8 @@ export class World {
       const stage = broken.some((d) => d.build) ? "build" : "tests";
       const all = [...new Set(tests)].toSorted();
       const early = this.stopsEarly(key);
-      const failure: Failure = { stage, tests: early ? all.slice(0, 1) : all, complete: stage === "tests" && !early };
+      const place = (test: string) => roll(`${this.options.seed} runs ${test}`);
+      const failure: Failure = { stage, tests: early ? all.toSorted((a, b) => place(a) - place(b)).slice(0, 1) : all, complete: stage === "tests" && !early };
       Object.assign(real, { end: start + took * (stage === "build" ? 0.8 : 1), result: "failed", failure, all });
     }
     this.free[machine] = real.end;
