@@ -110,7 +110,7 @@ export class TrainGit {
   }
 
   write(tree: string, parents: string[], message: string, at: number): Promise<string> {
-    return this.git.mergeCommit(tree, parents, `${message}\n`, this.who, `${Math.max(0, Math.floor(at / 1000))} +0000`);
+    return this.git.mergeCommit(tree, parents, `${message}\n`, this.who, `@${Math.max(0, Math.floor(at / 1000))} +0000`);
   }
 
   /** `tree` with these files in it. */

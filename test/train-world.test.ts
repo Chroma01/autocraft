@@ -1,0 +1,216 @@
+// The train's reads and writes against a GitHub that is a real repository behind a fake `gh`, and that can break any answer.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, test } from "node:test";
+import { exec, HARDENING, type Exec, type ExecResult } from "../src/github/git.ts";
+import { BatchGit } from "../src/merge/batch-git.ts";
+import type { Querier } from "../src/mirror.ts";
+import type { Reach } from "../src/train/ask.ts";
+import { build, type BuildHelp } from "../src/train/build.ts";
+import { TrainGit } from "../src/train/git.ts";
+import { TrainWrites } from "../src/train/github.ts";
+import { carBranch, type Rows } from "../src/train/io.ts";
+import { verdictOf } from "../src/train/judge.ts";
+import { pinsOf } from "../src/train/pins.ts";
+import type { Answer, Car, Entry, Tip } from "../src/train/types.ts";
+import { worldOf } from "../src/train/world.ts";
+import { world, type World } from "./world-db.ts";
+
+const NOW = Date.parse("2026-01-02T00:00:00Z");
+const iso = (ms: number) => new Date(ms).toISOString();
+let close: (() => void)[] = [];
+afterEach(() => { for (const one of close) one(); close = []; });
+const ok = (value: unknown): ExecResult => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" });
+const no = (status: number, text = "no"): ExecResult => ({ code: 1, stdout: "", stderr: `gh: ${text} (HTTP ${status})` });
+const value = <T>(answer: Answer<T> | undefined): T => { assert.equal(answer?.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
+type Pull = { number: number; ref: string; head: string; state: string };
+type Run = { id: number; name: string; conclusion: string | null; started: number };
+
+async function setup() {
+  const w: World = await (await world()).repo();
+  const dir = mkdtempSync(join(tmpdir(), "train-world-"));
+  close.push(() => { w.close(); rmSync(dir, { recursive: true, force: true }); });
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  const bare = join(dir, "github.git");
+  const at = (args: string[], input = "") => execFileSync("git", args, { encoding: "utf8", input, env: { ...process.env, GIT_DIR: bare } }).trim();
+  execFileSync("git", ["init", "-q", "--bare", bare]);
+  at(["config", "uploadpack.allowAnySHA1InWant", "true"]);
+  let mark = 0;
+  const commit = (ref: string, files: Record<string, string>, parent?: string) => {
+    const data = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+    at(["fast-import", "--quiet", "--force"], `commit ${ref}\ncommitter A <a@example.com> ${1_700_000_000 + ++mark} +0000\n${data(`c${mark}`)}${parent ? `from ${parent}\n` : ""}${Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("")}\n`);
+    return at(["rev-parse", ref]);
+  };
+  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, break: (_what: string): ExecResult | "lost" | null => null };
+  const main = () => at(["rev-parse", "refs/heads/main"]);
+  const answer = (args: string[]): ExecResult => {
+    const what = args.join(" ");
+    if (/git\/ref\/heads\/main$/.test(what)) return ok({ object: { sha: github.older ?? main() } });
+    if (/check-runs/.test(what)) return ok({ total_count: github.runs.length, check_runs: github.runs.map((run) => ({ id: run.id, name: run.name, status: run.conclusion ? "completed" : "in_progress", conclusion: run.conclusion, started_at: iso(run.started), completed_at: run.conclusion ? iso(run.started + 60_000) : null, details_url: `https://github.com/x/y/actions/runs/${run.id}/job/${run.id}`, app: { slug: "github-actions" }, check_suite: { id: 1 } })) });
+    if (/\/logs$/.test(what)) return ok(github.log);
+    if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
+    if (/^pr create/.test(what)) {
+      const ref = args[args.indexOf("--head") + 1]!;
+      if (github.pulls.some((pull) => pull.ref === ref && pull.state === "OPEN")) return no(422, "a pull request already exists");
+      github.pulls.push({ number: 900 + github.pulls.length, ref, head: at(["rev-parse", `refs/heads/${ref}`]), state: "OPEN" });
+      return ok("https://github.com/x/y/pull/900");
+    }
+    if (/PUT .*\/merge/.test(what)) {
+      const pull = github.pulls.find((one) => what.includes(`/pulls/${one.number}/merge`))!;
+      if (pull.state !== "OPEN" || !what.includes(`sha=${pull.head}`)) return no(405, "Pull Request is not mergeable");
+      const tree = at(["merge-tree", "--write-tree", main(), pull.head]);
+      at(["update-ref", "refs/heads/main", at(["commit-tree", tree, "-p", main(), "-p", pull.head, "-m", "merge"])]);
+      pull.state = "MERGED";
+      return ok({ merged: true });
+    }
+    return no(404, `the fake has no answer for ${what}`);
+  };
+  const run: Exec = async (cmd, args, opts) => {
+    const local = [...args];
+    if (cmd === "git") local.splice(HARDENING.length, 0, "-c", "protocol.file.allow=always", "-c", `url.file://${bare}.insteadOf=https://github.com/${slug}.git`);
+    const what = `${cmd} ${(cmd === "git" ? args.slice(HARDENING.length) : args).join(" ")}`;
+    github.calls.push(what);
+    const broken = github.break(what);
+    if (broken && broken !== "lost") return broken;
+    const said = cmd === "git" ? await exec(cmd, local, opts) : answer(args);
+    return broken ? no(502) : said;
+  };
+  const querier: Querier = {
+    spent: 0, remaining: null,
+    async query(text) {
+      const broken = github.break("graphql");
+      if (broken) throw new Error("502");
+      const parts: Record<string, unknown> = {};
+      for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
+        if (kind === "object") parts[alias!] = { status: null };
+        else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE" })) };
+        else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
+      }
+      return { repository: parts } as never;
+    },
+  };
+  const { slugOf } = await import("../src/owners.ts");
+  const slug = slugOf("app");
+  const git = new BatchGit(run, join(dir, "clones"), "app");
+  const reach: Reach = { db: w.db, exec: run, querier, git: new TrainGit(git, "app", { name: "A", email: "a@example.com" }), permission: async () => ({ kind: "level", level: "write", role: "write" }) as never };
+  const base = commit("refs/heads/main", { "a.txt": "a\n" });
+  const entry = (id: number, files: Record<string, string>, pr = 100 + id): Entry => ({ id, pr, sha: commit(`refs/pull/${id}/head`, files, base), seq: id, admittedAt: 0, approval: { by: "mira", at: 1000, how: "person" }, needsPin: null, after: [], state: "riding", carId: "c1", out: null, cleared: [] });
+  const rowsOf = (entries: Entry[], tips: Tip[] = [], cars: Car[] = []): Rows => ({
+    repo: "app", train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: [{ name: "test", app: "github-actions", usualMs: 60_000 }], strict: false, dailyLimit: null },
+    entries, culprits: [], cars, tips, verdicts: [], jobs: [], waits: [], told: [], landedToday: 0, leftovers: [], reads: {}, changed: {},
+    standing: Object.fromEntries(entries.map((one) => [one.id, { hold: null, approval: "stands", newer: null }])), numbers: {}, violation: null, seenHead: base, unsent: [],
+  });
+  /** A car of these entries, built and with its rows. */
+  const ride = async (entries: Entry[]) => {
+    const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+    const built = value(await build(reach.git, { on: base, sync: null, entries: entries.map((one) => one.id), probe: null, resolutions: [] }, entries, help));
+    const car: Car = { id: "c1", kind: "train", parent: null, members: built.placed, tip: built.tip, createdAt: 0, replaces: null, on: base, sync: null, pin: null, base: built.base, state: "testing", endCause: null };
+    const unread = { is: "unknown", why: "not read" } as const;
+    return { sha: built.tip.sha, rows: rowsOf(entries, [{ ...built.tip, pull: unread, checks: unread, conflict: unread, behind: unread }], [car]) };
+  };
+  return { github, reach, base, main, commit, entry, ride, at };
+}
+
+test("a complete read is known: the PR, the head, and each attempt of a check with the tests its log names", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  s.github.pulls.push({ number: 900, ref: carBranch(sha), head: sha, state: "OPEN" });
+  s.github.runs.push({ id: 5, name: "test", conclusion: "failure", started: NOW }, { id: 9, name: "test", conclusion: null, started: NOW + 90_000 });
+  s.github.log = "2026-01-02T00:00:00Z ##[group]Run tests\n2026-01-02T00:00:00Z failures:\n2026-01-02T00:00:00Z     parse::empty\n2026-01-02T00:00:00Z \n2026-01-02T00:00:00Z test result: FAILED. 3 passed; 1 failed;\n2026-01-02T00:00:00Z ##[error]Process completed with exit code 101.\n";
+  const seen = await worldOf(s.reach).read(rows, NOW);
+  assert.equal(value(seen.head).sha, s.base);
+  assert.equal(value(seen.rooted), true);
+  const read = value(seen.prs[1]);
+  assert.deepEqual([read.state, read.approval, read.changesRequested?.by, value(read.inDefault), value(read.commitExists)], ["open", "stands", "rev", false, true]);
+  const [tip] = seen.tips;
+  assert.deepEqual([value(tip!.conflict), value(tip!.behind), value(tip!.pull)?.number], [false, "nothing", 900]);
+  const [check] = value(tip!.checks);
+  assert.deepEqual(check!.attempts.map((one) => [one.n, one.state]), [[1, "failed"], [2, "running"]]);
+  assert.deepEqual(value(check!.attempts[0]!.failure!), { stage: "tests", tests: ["parse::empty"] });
+});
+
+test("a broken, short or old answer is unknown, and none makes the read throw", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" }), s.entry(2, { "c.txt": "c\n" }, 404)]);
+  s.github.pulls.push({ number: 900, ref: carBranch(sha), head: sha, state: "OPEN" });
+  s.github.runs.push({ id: 5, name: "test", conclusion: "success", started: NOW });
+  const read = async (broken: (what: string) => ExecResult | null, from = rows) => { s.github.break = broken; return worldOf(s.reach).read(from, NOW); };
+  const whole = await read(() => null);
+  assert.deepEqual([whole.prs[1]!.is, whole.prs[2]!.is], ["known", "unknown"], "a PR that GitHub's answer leaves out is unknown");
+  for (const reply of [no(502), ok("<html>"), ok(""), ok({}), ok({ total_count: 2, check_runs: [] }), { code: 1, stdout: "", stderr: "", signal: "SIGKILL" }, no(403, "API rate limit exceeded")])
+    assert.equal((await read((what) => (what.includes("check-runs") ? reply : null))).tips[0]!.checks.is, "unknown", JSON.stringify(reply));
+  const dead = await read((what) => (what === "graphql" || what.startsWith("gh ") || /fetch|merge-base/.test(what) ? { code: 1, stdout: "", stderr: "", signal: "SIGTERM" } : null));
+  assert.deepEqual([dead.head.is, dead.rooted.is, dead.tips[0]!.pull.is, dead.tips[0]!.behind.is, dead.prs[1]!.is], Array(5).fill("unknown"));
+  s.github.runs = [];
+  assert.equal((await read(() => null, { ...rows, tips: whole.tips })).tips[0]!.checks.is, "unknown", "checks we saw are gone from the answer");
+  const moved = s.commit("refs/heads/main", { "z.txt": "z\n" }, s.base);
+  s.github.older = s.base;
+  assert.equal((await read(() => null, { ...rows, seenHead: moved })).head.is, "unknown", "the API still has the old head");
+  s.at(["update-ref", "refs/heads/main", s.base]);
+  assert.equal(value((await read(() => null, { ...rows, seenHead: moved })).head).sha, s.base, "git says so too: a rewind");
+});
+
+test("writes whose answers were lost are found done: one branch, one PR, one merge", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const writes = new TrainWrites(s.reach, rows);
+  const open = { do: "open", why: "", car: "c1", sha, wait: "w" } as const;
+  s.github.break = (what) => (/^git push|^gh pr create/.test(what) ? "lost" : null);
+  assert.equal((await writes.open(open)).is, "unknown");
+  assert.equal((await writes.open(open)).is, "known");
+  assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha);
+  assert.equal(s.github.pulls.length, 1);
+  const merge = { do: "merge", why: "", car: "c1", pull: 900, sha, over: [], wait: "w" } as const;
+  s.github.break = (what) => (/\/merge /.test(what) ? "lost" : null);
+  assert.equal((await writes.merge(merge)).is, "unknown");
+  const landed = s.main();
+  assert.equal((await writes.merge(merge)).is, "known");
+  assert.equal(s.main(), landed);
+  assert.equal(s.github.calls.filter((what) => /\/merge /.test(what)).length, 1);
+  s.at(["update-ref", `refs/heads/${carBranch(sha)}`, s.base]);
+  assert.equal((await writes.push(sha)).is, "refused", "the branch is at another commit");
+});
+
+test("a car that fails only as the default branch does lands by a merge onto the head it was made on, and not when that head moved", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const writes = new TrainWrites(s.reach, rows);
+  await writes.open({ do: "open", why: "", car: "c1", sha, wait: "w" });
+  const merge = { do: "merge", why: "", car: "c1", pull: 900, sha, over: ["test"], wait: "w" } as const;
+  s.github.break = (what) => { if (/^git push/.test(what)) s.commit("refs/heads/main", { "z.txt": "z\n" }, s.base); return null; };
+  assert.notEqual((await writes.merge(merge)).is, "known");
+  const moved = s.main();
+  s.github.break = () => null;
+  assert.equal((await writes.merge(merge)).is, "known");
+  assert.equal(s.at(["log", "-1", "--format=%P", "refs/heads/main"]), `${moved} ${sha}`);
+});
+
+test("the lockfile is made again when a manifest changed, and the entry whose manifests allow none is named", async () => {
+  const s = await setup();
+  const lock = (text: string) => ({ locks: new Map([["Cargo.lock", text]]) });
+  const base = s.commit("refs/heads/main", { "Cargo.toml": "[workspace]\n", "Cargo.lock": "0\n" }, s.base);
+  const entries = [1, 2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/head`, id === 1 ? { "x.txt": "x\n" } : { [`crates/c${id}/Cargo.toml`]: `[package]\nname = "c${id}"\n` }, base) }));
+  const made = async (run: Parameters<typeof pinsOf>[1], some = entries) => {
+    const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, run) };
+    return build(s.reach.git, { on: base, sync: null, entries: some.map((one) => one.id), probe: null, resolutions: [] }, some, help);
+  };
+  const same = value(await made(async () => lock("0\n")));
+  const other = value(await made(async () => lock("1\n")));
+  assert.equal((await s.reach.git.git.must(["log", "-1", "--format=%P", other.tip.sha])).trim(), same.tip.sha);
+  assert.equal(value(await made(async () => lock("1\n"))).tip.sha, other.tip.sha);
+  assert.equal((await made(async () => ({ unknown: "the sandbox was lost" }))).is, "unknown");
+  assert.equal(value(await made(async () => { throw new Error("not asked"); }, entries.slice(0, 1))).placed.length, 1);
+  const has3 = async (tip: string) => (await s.reach.git.git.must(["ls-tree", "-r", "--name-only", tip])).includes("crates/c3/");
+  const broken = value(await made(async (_env, tip) => (await has3(tip) ? { broken: "failed to select a version" } : lock("0\n"))));
+  assert.deepEqual([broken.placed, broken.conflicts.map((one) => one.entry)], [[1, 2, 4], [3]]);
+});
+
+test("a model names only entries of the car, and only those it is sure of", () => {
+  const entries = [{ id: 1, pr: 101 }, { id: 2, pr: 102 }] as Entry[];
+  const say = (...suspects: [number, number][]) => verdictOf({ suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: null }, entries, { sha: "s", signature: "g", check: "c" }, 0);
+  assert.deepEqual([say([101, 0.9], [102, 0.3]).entries, say([101, 0.9], [102, 0.3]).confidence], [[1], 0.9]);
+  assert.deepEqual([say([999, 0.95]).cause, say().cause, verdictOf(null, entries, { sha: "s", signature: "g", check: "c" }, 0).cause], ["unknown", "unknown", "unknown"]);
+});
