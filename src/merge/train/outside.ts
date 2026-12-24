@@ -267,7 +267,7 @@ function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolea
   if (r ? r.unreported?.length && !r.untested : c.summary?.startsWith(UNREPORTED_NOTE)) return "a required check never reports on it";
   if (!green && c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs)) return "it failed longer ago than a red car holds the cars above it";
   const idle = c.state === "checking" || !!r?.ended;
-  return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause or an unread check holds a PR of it" : null;
+  return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause, an unread check or findings being judged hold a PR of it" : null;
 }
 
 /**

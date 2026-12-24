@@ -354,6 +354,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "files-read": return `files:${event.head}`;
     case "outside-read": return `outside-read:${event.head}:${event.readAt}`;
     case "outside-listed": return `outside-listed:${event.taskId}`;
+    case "outside-fix": return `outside-fix:${event.taskId}`;
     case "merge-event": {
       const m = event.event;
       if (m.kind === "merged") return `merge:merged:${m.sha}`;
@@ -413,6 +414,7 @@ function what(event: ItemEvent): string {
     case "files-read": return `Files read at ${short(event.head)}`;
     case "outside-read": return `Outside review findings read at ${short(event.head)}`;
     case "outside-listed": return `Task ${event.taskId} listed outside review findings`;
+    case "outside-fix": return `Task ${event.taskId} has a change for outside review findings`;
     case "draft-changed": return event.draft ? "Marked as draft" : "Marked ready for review";
     case "base-changed": return `Base changed to ${event.base}`;
     case "mergeable-changed": return event.mergeable === "mergeable" ? "GitHub reports the branch can merge" : event.mergeable === "conflicting" ? "GitHub reports a conflict" : "GitHub has no merge state yet";

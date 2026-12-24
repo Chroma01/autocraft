@@ -55,7 +55,7 @@ export type PassOptions = {
   /** Failure handling's seams (the model read, log reads, the rebuild's builder); tests and the simulator replace them. */
   failure?: FailureOptions;
   /**
-   * PRs held out of the queue only by a merge pause or an unread check of their head, with the head each was queued at (ItemRow.mergePaused): their
+   * PRs held out of the queue only by a merge pause, an unread check of their head or other reviewers' findings being judged, with the head each was queued at (ItemRow.mergePaused): their
    * cars keep them (PassCtx.paused).
    */
   paused?: ReadonlyMap<number, string>;

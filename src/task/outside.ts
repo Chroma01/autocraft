@@ -12,7 +12,8 @@
 // conflict-merge did not push (the planner's outside-read effect, src/effects/writers.ts); a fix task's listing and the merge train's landing (src/merge/train/land.ts) store readings too
 // (outside_reads). A finding of a reading at the head that no outside part settles is fresh (freshOutside): it starts a fix-up
 // before the merge even when AutoCraft's own review planned nothing (src/item/next.ts), and a fresh one at the landing takes the PR
-// out of its car. Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
+// out of its car. A PR that has its place in the merge queue or a car keeps it, and does not land, while such a fix-up judges them,
+// until it has a change to push (src/item/next.ts judgesOnly). Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
 // cannot push to, once a fix-up for outside findings alone failed on them, or once OUTSIDE_SESSIONS_MAX such fix-ups ran since the
 // approval. The merge goes on and the status comment names the findings no fix-up worked through. A fix-up for outside findings
 // alone never holds the merge and never carries the PR, however it ends (src/item/reduce.ts), but for a finding it confirmed as blocking

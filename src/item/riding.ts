@@ -48,13 +48,13 @@ export function ridingOf(original: ItemRow, f: Facts, pushed: boolean, approval:
 }
 
 function rideStart(original: ItemRow, f: PrFacts, pushed: boolean): MergeRiding | null {
-  // A PR held only by an unread check of its head (its pins, or the automatic rule's content check) never starts: whether that check
-  // holds its merge is not known.
+  // A PR held only by an unread check of its head (its pins, or the automatic rule's content check) or by the judging of
+  // other reviewers' findings never starts: whether they hold its merge is not known.
   // While its car lands, the merge call holds the queue mark. What was asked or found during the call may take the PR out of its car,
   // and the push changes nothing of that (MergeStarted `stands`).
   const call = original.state === "working" ? original.mergeStarted : null;
   const landing = call?.stands === original.version && call.call.by === "batch" && call.call.batch === f.merge.batch?.id ? { head: call.head, at: call.at } : null;
-  const at = original.mergeQueued ?? (f.paused.merge ? original.mergePaused : null) ?? landing;
+  const at = original.mergeQueued ?? (f.paused.merge && !original.mergePaused?.judging ? original.mergePaused : null) ?? landing;
   if (!at || !original.approved || !f.merge.batch) return null;
   // The push may show first in a newer read of the PR's checks or in a run's own read, before the mirror has the new head. Else it is
   // someone else's by its event or because no review accepted it: AutoCraft's own pushes reach the head from an accepted one.

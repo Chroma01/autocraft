@@ -6,6 +6,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
+import { emit } from "../item/events.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
@@ -1665,6 +1666,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     let g = st.result;
     if (!g) {
       await c.stopIfEnded();
+      // The gate takes minutes: the PR leaves its merge car now that a finding is to be fixed, so the others land.
+      if (task.trigger.outsideOnly) await emit(db, { item: task.item, at: c.now(), kind: "outside-fix", taskId: task.id });
       g = await inStage(stageRef(run.id, st.stage), () => c.gateOf(db, input));
       await settled(st, g);
     }

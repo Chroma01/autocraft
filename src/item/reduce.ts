@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -17,7 +17,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, newOwnFailure, next, placeStands, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, judgesOnly, keptBeside, mergePauseOf, newOwnFailure, next, placeStands, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { askedOf, landedOf, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
@@ -2936,9 +2936,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // Held out of the queue only by a merge pause or an unread check of its head (mergePauseOf), at the head it was queued at: the PR stays in its car, whose
-    // landing the guard refuses until next() queues it again (ItemRow.mergePaused). Every other result clears the mark.
+    // landing the guard refuses until next() queues it again (ItemRow.mergePaused). So it does while tasks only judge other reviewers'
+    // findings on it (judgesOnly), until one has a change to push or JUDGING_HOLD_MS passed. Every other result clears the mark.
     const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
-    const paused = !queued && was && facts.kind === "pr" && was.head === facts.github.head && mergePauseOf(n) ? was : null;
+    const placed = !queued && was && facts.kind === "pr" && was.head === facts.github.head ? { head: was.head, at: was.at } : null;
+    const judging = placed && it.merged === null && !evs.some((e) => e.kind === "outside-fix") && judgesOnly(facts, n, d.next) ? original.mergePaused?.judging ?? at : null;
+    const paused = judging !== null ? (Date.parse(at) < Date.parse(judging) + JUDGING_HOLD_MS ? { ...placed!, judging } : null) : mergePauseOf(n) ? placed : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
     // neither does what only holds it out of the queue (`paused`) or a version that rides on, which keep the PR in its car.

@@ -25,7 +25,7 @@ export function next(facts: Facts): Next {
   return pacedHold(facts, facts.kind === "pr" ? mergeBesideChat(facts) ?? nextPr(facts) : nextIssue(facts));
 }
 
-/** The head a PR is in the merge queue at, or was queued at when only a merge pause, unread pins or an unread sensitive-content check hold it out (ItemRow.mergePaused). */
+/** The head a PR is in the merge queue at, or was queued at when only a merge pause, unread pins, an unread sensitive-content check or other reviewers' findings being judged hold it out (ItemRow.mergePaused). */
 export const queuedHead = (row: Pick<ItemRow, "mergeQueued" | "mergePaused">): string | null => (row.mergeQueued ?? row.mergePaused)?.head ?? null;
 
 /**
@@ -62,6 +62,28 @@ export function mergePauseOf(n: Next): boolean {
     return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";
   }
   return w.kind === "github" && (w.detail.what === "deps" || (w.detail.what === "sensitive" && w.detail.until !== undefined));
+}
+
+/** Whether a task only judges other reviewers' findings until it has a change to push: a fix-up for them alone, or the check of what one settled. */
+const judgesOutside = (t: Pick<Task, "kind" | "scope" | "trigger">): boolean =>
+  (t.kind === "fix" && t.trigger.outsideOnly === true) || (t.kind === "review" && t.scope === "fix-check");
+
+/**
+ * Whether next() (`n`) holds a PR out of the merge queue only for tasks that judge other reviewers' findings on it (judgesOutside):
+ * without them, and with those findings settled, it would be queued at its head, or held out by a pause that keeps its place
+ * (mergePauseOf). Such a PR keeps its place and its car, whose landing waits, for JUDGING_HOLD_MS at most, until the task ended or has a
+ * change to push (ItemEvent `outside-fix`). Anything a person asked for, and any finding planned for fixing, is work of its own.
+ */
+export function judgesOnly(f: Facts, n: Next, decide: (f: Facts) => Next = next): boolean {
+  if (f.kind !== "pr" || n.type === "ask" || n.type === "merge" || (n.type === "done" && n.state !== "working")) return false;
+  const { pushing, readOnly } = f.live;
+  if (!(n.type === "start-task" && judgesOutside(n.task)) && ![...(pushing ? [pushing] : []), ...readOnly].some((t) => judgesOutside(t.task))) return false;
+  const { fixCheck: _check, ...review } = f.review;
+  const after = decide({
+    ...f, live: { pushing: pushing && judgesOutside(pushing.task) ? null : pushing, readOnly: readOnly.filter((t) => !judgesOutside(t.task)) },
+    review: { ...review, ...(review.outside && { outside: { ...review.outside, fresh: [] } }) },
+  });
+  return after.type === "merge" ? after.head === f.github.head : mergePauseOf(after);
 }
 
 /**
@@ -462,7 +484,7 @@ export function nextPr(f: PrFacts): Next {
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
   // Other reviewers' open findings at the head (src/task/outside.ts) start a fix-up before the merge, even when AutoCraft's own
-  // review planned nothing. Nothing waits for them to be read (outsideReadEffect). Findings no fix-up starts for (`left`,
+  // review planned nothing; a PR in the queue keeps its place meanwhile (judgesOnly). Nothing waits for them to be read (outsideReadEffect). Findings no fix-up starts for (`left`,
   // src/task/outside.ts outsideLeft) never hold the merge: the status comment names them.
   const fresh = f.review.outside && !f.review.outside.left ? f.review.outside.fresh.length : 0;
   if (fresh) return reviewHold(f) ?? start(f, "fix", null, { parts: [], outsideOnly: true, ...outsideLast }, `${fresh} open outside review finding${fresh > 1 ? "s" : ""} at the head wait${fresh > 1 ? "" : "s"} for a fix-up`);
@@ -2324,8 +2346,8 @@ function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next
 /**
  * One read of an approved PR's open outside findings at each new head, and one at the same head for review activity newer than the
  * stored reading (ReviewFacts.outside `newer`, src/task/outside.ts): the outside-read effect reads them live and stores the reading,
- * which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge, or take the PR out of its
- * car. Sent beside whatever next() decides; nothing waits on it. Without newer activity it is null once a reading is stored at the
+ * which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge, or while the PR
+ * waits in its car (judgesOnly). Sent beside whatever next() decides; nothing waits on it. Without newer activity it is null once a reading is stored at the
  * head, a failed one too, and at a head AutoCraft's own update or conflict-merge task pushed (`updated`): the fix-up's listing and
  * the landing read again. Pure.
  */

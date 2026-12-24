@@ -340,10 +340,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       const lower = green ? lowerGreen(cars, from, green) : -1;
       if (lower >= 0) {
         const c = cars[lower]!;
-        ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause or an unread check; landing ${c.branch} below it while it waits`);
+        ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause, an unread check or findings being judged; landing ${c.branch} below it while it waits`);
         return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
       }
-      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause or an unread check; the landing waits until it is back in the merge queue`);
+      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause, an unread check or findings being judged; the landing waits until it is back in the merge queue`);
       return train;
     }
     if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return train;

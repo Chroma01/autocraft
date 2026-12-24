@@ -435,6 +435,12 @@ export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
 export const SENSITIVE_HOLD_MS = 30 * 60_000;
 
 /**
+ * How long a PR keeps its merge car or its place in the queue while AutoCraft judges other reviewers' findings on it, from the first
+ * task that judges them: its car lands nothing meanwhile, nor do the cars above it.
+ */
+export const JUDGING_HOLD_MS = 30 * 60_000;
+
+/**
  * How long a PR's sensitive-content check gives no answer before a person is asked, when it is not the diff that cannot be read: a
  * GitHub outage passes without a question on each PR.
  */
@@ -740,6 +746,12 @@ export type Ignored = { item: ItemKey; head: string | null; pin?: never } | { pi
 export type MergeQueued = { head: string; at: string };
 
 /**
+ * A PR held out of its repo's merge queue that keeps its place there (ItemRow.mergePaused). `judging`: since when only the tasks that
+ * judge other reviewers' findings on it hold it out (src/item/next.ts judgesOnly), for JUDGING_HOLD_MS at most.
+ */
+export type MergePaused = MergeQueued & { judging?: string };
+
+/**
  * The approved version of a PR that stays in a merge car after someone pushed newer commits (ItemRow.mergeRiding): car `car`, whose
  * CI had started, holds the PR at `head`, which was queued at `at` under the approval `approved`. The car lands that version, and the
  * newer commits stay in the open PR, which goes through its reviews at its new head meanwhile.
@@ -866,11 +878,12 @@ export type ItemRow = {
   mergeQueued: MergeQueued | null;
   /**
    * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge
-   * limit) or for its pins or its sensitive-content check not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * limit), for its pins or its sensitive-content check not read yet, or while a task judges other reviewers' findings on it
+   * (`judging`), at the head it was queued at (`head`, with `at` when it was queued there): the merge
    * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
    * Any other result clears it. Absent or null: none.
    */
-  mergePaused?: MergeQueued | null;
+  mergePaused?: MergePaused | null;
   /**
    * Set while a merge car whose CI started keeps the PR at the head it was approved at, after someone else's push moved the PR's head
    * (src/item/riding.ts ridingOf): the train and its guards take that version as queued (mergeRowAt), and next() queues no newer head
@@ -1808,6 +1821,11 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    * takes it, so no part added while the task runs takes one of those numbers.
    */
   | { kind: "outside-listed"; taskId: number; n: number }
+  /**
+   * Fix task `taskId`, for outside findings alone, has a change to push: a finding is to be fixed, so the PR leaves the merge queue and
+   * its car (ItemRow.mergePaused `judging` ends) before the gate runs on the change.
+   */
+  | { kind: "outside-fix"; taskId: number }
   | { kind: "draft-changed"; draft: boolean }
   /** The PR's base branch changed on GitHub: next() re-reads the base, so a base question whose cause is gone is withdrawn. */
   | { kind: "base-changed"; base: string }
