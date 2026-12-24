@@ -4,4 +4,4 @@ export { cleared } from "./admission.ts";
 export { admit, deliver, retireAll, setEngine, store } from "./store.ts";
 export { loadTrainHealth, type TrainHealth } from "./health.ts";
 export { loadBlames } from "./blames.ts";
-export { claimJobs, holdJob, keepResults } from "./jobs.ts";
+export { claimJobs, claimWaits, holdJob, keepResults } from "./jobs.ts";

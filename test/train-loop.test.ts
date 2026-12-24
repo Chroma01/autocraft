@@ -240,12 +240,14 @@ test("Merge switched off takes out only what the automatic rule approved, and it
   parts.world = { read: ((read) => async (rows, now) => { const r = await read(rows, now); return { ...r, tips: r.tips.map((t) => ({ ...t, checks: known([]) })) }; })(parts.world.read) };
   await w.db.prepare("UPDATE tracked_repos SET merge_on = 1").run();
   await passes(w, parts, gh, 4);
+  const was = await w.db.prepare("SELECT value FROM settings WHERE key = 'pipeline_enabled'").get<{ value: string }>();
   await w.db.prepare("UPDATE settings SET value = 'off' WHERE key = 'pipeline_enabled'").run();
   await w.db.prepare("INSERT INTO settings (key, value) SELECT 'pipeline_enabled', 'off' WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'pipeline_enabled')").run();
   await passes(w, parts, gh, 1);
   const paused = (await load(w.db, "app", gh.now))!;
   assert.deepEqual([paused.train.paused, paused.entries.length], [true, 2], "the pipeline off is a pause: nobody goes out");
-  await w.db.prepare("UPDATE settings SET value = 'on' WHERE key = 'pipeline_enabled'").run();
+  await w.db.prepare("DELETE FROM settings WHERE key = 'pipeline_enabled'").run();
+  await w.db.prepare("INSERT INTO settings (key, value) SELECT 'pipeline_enabled', ? WHERE ? IS NOT NULL").run(was?.value ?? null, was?.value ?? null);
   await w.db.prepare("UPDATE tracked_repos SET merge_on = 0").run();
   await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE number = 1").run();
   await passes(w, parts, gh, 5);

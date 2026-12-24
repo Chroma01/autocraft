@@ -1,6 +1,6 @@
 // Carries out a step's actions, runs the jobs and sends the outbox. Never throws: a write that failed in a way nobody expected is
 // unknown, and the next step tries it again by the retry rule.
-import { claimJobs, holdJob, keepResults } from "../data/train/index.ts";
+import { claimJobs, claimWaits, holdJob, keepResults } from "../data/train/index.ts";
 import { ghComment } from "../github/write.ts";
 import { guardRepo } from "../github/guard.ts";
 import { AUTO_RULE } from "../item/contract.ts";
@@ -27,6 +27,8 @@ export type Runs = Set<string>;
 const HOLD_MS = 60_000;
 /** Comments of one step. Many PRs may go out at once, and the step must end; the others follow with the next ones. */
 const COMMENTS = 10;
+/** How long a comment is held by the process that sends it: longer than ten of them take. */
+const SEND_MS = 5 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 
 export type ActDeps = { reach: Reach; runs?: Runs; work?: typeof workOn; holdMs?: number };
@@ -153,18 +155,15 @@ export const actOf = (deps: ActDeps): Act => {
       results.push(...await startJobs(rows, actions.flatMap((action) => (action.do === "job" ? [action.job] : [])), now, wake).catch((error: unknown): Result[] => { reach.log?.(`merge train ${rows.repo}: no job was started: ${String(error)}`); return []; }));
       const waits = new Map(rows.waits.map((wait) => [wait.what, wait]));
       const told = actions.flatMap((action) => (action.do === "tell" && !rows.told.includes(action.row.key) ? [action.row] : []));
-      let sent = 0;
-      for (const row of [...rows.unsent, ...told]) {
-        const { pr } = row;
-        if (pr === null) {
-          if (isOver(rows, row, now)) results.push({ is: "sent", key: row.key });
-          continue;
-        }
-        if (sent >= COMMENTS || !due(waits.get(`send:${row.key}`), now)) continue;
-        sent++;
-        const answer = await send(reach, rows, { ...row, pr }).catch((error: unknown) => unknown(error));
+      const all = [...rows.unsent, ...told];
+      for (const row of all) if (row.pr === null && isOver(rows, row, now)) results.push({ is: "sent", key: row.key });
+      const ready = all.flatMap((row) => (row.pr !== null && due(waits.get(`send:${row.key}`), now) ? [{ ...row, pr: row.pr }] : [])).slice(0, COMMENTS);
+      // Two passes may run at once: each comment has one sender.
+      const mine = await claimWaits(reach.db, rows.repo, ready.map((row) => `send:${row.key}`), Date.now(), Date.now() + SEND_MS).catch(() => new Set<string>());
+      for (const row of ready.filter((one) => mine.has(`send:${one.key}`))) {
+        const answer = await send(reach, rows, row).catch((error: unknown) => unknown(error));
         if (answer.is === "known") results.push({ is: "sent", key: row.key });
-        if (answer.is !== "known" || waits.has(`send:${row.key}`)) results.push({ is: "wait", wait: `send:${row.key}`, answer, ...retryAfter(answer) });
+        results.push({ is: "wait", wait: `send:${row.key}`, answer, ...retryAfter(answer) });
       }
       return results;
     },
