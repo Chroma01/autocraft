@@ -13,8 +13,8 @@ export type Failed = {
   inBase: boolean;
   /** Its log could not be read for long: nobody knows what failed, so it is only ever compared with a run that succeeded. */
   opaque: boolean;
-  /** When this failure was seen, oldest first, and whether the last two finished attempts share it. */
-  seen: number[]; repeated: boolean;
+  /** When this failure was seen, oldest first, and whether the last two finished attempts share it, or it cannot run again. */
+  seen: number[]; repeated: boolean; final: boolean;
 };
 /** Where a failure of a car comes from. "Unknown": a run of the code under it was not read in this step. See provenBy for the rest. */
 export type Cause = "inside" | "outside" | "not reached" | "again" | "unknown" | null;
@@ -75,13 +75,13 @@ const expectedCheck = (checks: Check[], want: Train["expected"][number]) =>
 /** Failures, as check and test, and whether a job that ran all its tests has shown them. */
 export type Baseline = Map<string, boolean>;
 
-/** The failures of finished runs of these trees in jobs that ran their tests. */
+/** The failures of these trees in jobs that ran their tests. Only the last finished attempt counts: a flaky test is not broken. */
 export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline {
   const failures: Baseline = new Map();
   for (const tip of tips) {
     if (!trees.includes(tip.tree) || tip.checks.is !== "known") continue;
     for (const want of train.expected)
-      for (const attempt of expectedCheck(tip.checks.value, want)?.attempts ?? []) {
+      for (const attempt of (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(finished).slice(-1)) {
         const ended = result(attempt);
         const names = ended?.stage === "tests" ? ended.tests.map((test) => `${want.name}\n${test}`) : [];
         for (const name of names) failures.set(name, ended?.complete || failures.get(name) === true);
@@ -138,7 +138,7 @@ export function readChecks(
     reading.failed.push({
       check: want.name, attempt: lastEnded.n, signature, stage: end.stage === "success" ? "setup" : end.stage,
       named: fresh.length > 0, inBase, skipped: lastEnded.state === "skipped", opaque: !known,
-      seen: same.map((attempt) => attempt.endedAt ?? now), repeated: before !== undefined && same.includes(before),
+      seen: same.map((attempt) => attempt.endedAt ?? now), repeated: before !== undefined && same.includes(before), final: false,
     });
   }
   return reading;
@@ -161,13 +161,33 @@ function runSays(failed: Failed, attempt: Attempt, checks: Check[]): "fine" | "f
   if (!base) return null;
   const [there, here] = [STAGES[base.stage], STAGES[failed.stage]];
   if (there === STAGES.setup && here > there) return null;
-  // Tests the base fails are in the baseline, so what is left of a car's failed tests passed there. Without names on both
-  // sides nobody can compare: then a person has to look at the base's failure.
-  const compared = base.stage === "tests" && (failed.stage !== "tests" || (failed.named && base.tests.length > 0));
   if (there < here) return "not reached";
-  // The job stopped early there, perhaps before this test.
-  if (compared && here === STAGES.tests && !base.complete) return "not reached";
-  return there === here && !compared ? "fails too" : "fine";
+  if (there > here) return "fine";
+  if (here === STAGES.setup) return "fails too";
+  const names = failed.named ? failuresIn(failed.signature).map((one) => one.slice(failed.check.length + 1)) : [];
+  if (names.length && names.every((name) => base.tests.includes(name))) return "fails too";
+  // Without names nobody can compare. A build, and a job that stopped early, may have ended before it came to this failure.
+  return names.length && base.tests.length && here === STAGES.tests && base.complete ? "fine" : "not reached";
+}
+
+/** The runs of this tree that say something about a failure and ended after it was first seen, oldest first. */
+function runsUnder(failed: Failed, tips: Tip[], tree: string, train: Train): { at: number; says: ReturnType<typeof runSays> }[] {
+  const app = train.expected.find((want) => want.name === failed.check)?.app;
+  const [first = 0] = failed.seen;
+  return tips
+    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? [tip.checks.value] : []))
+    .flatMap((checks) => {
+      const same = checks.filter((check) => check.name === failed.check && check.app === app).flatMap((check) => check.attempts.filter(finished));
+      return same.map((attempt) => ({ at: attempt.endedAt ?? 0, says: runSays(failed, attempt, checks) }));
+    })
+    .filter((run) => run.at > first && run.says !== null)
+    .toSorted((a, b) => a.at - b.at);
+}
+
+/** Whether the car failed this way again after the last run of this tree that was fine. */
+export function failedSince(failed: Failed, tips: Tip[], tree: string, train: Train): boolean {
+  const fine = runsUnder(failed, tips, tree, train).findLast(({ says }) => says === "fine");
+  return fine !== undefined && failed.seen.some((at) => at > fine.at);
 }
 
 /**
@@ -177,16 +197,8 @@ function runSays(failed: Failed, attempt: Attempt, checks: Check[]): "fine" | "f
  */
 export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train): Cause {
   if (failed.inBase) return "outside";
-  const app = train.expected.find((want) => want.name === failed.check)?.app;
   const [first = 0] = failed.seen;
-  const runs = tips
-    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? [tip.checks.value] : []))
-    .flatMap((checks) => {
-      const same = checks.filter((check) => check.name === failed.check && check.app === app).flatMap((check) => check.attempts.filter(finished));
-      return same.map((attempt) => ({ at: attempt.endedAt ?? 0, says: runSays(failed, attempt, checks) }));
-    })
-    .filter((run) => run.at > first && run.says !== null)
-    .toSorted((a, b) => a.at - b.at);
+  const runs = runsUnder(failed, tips, tree, train);
   const last = runs.at(-1);
   if (!last) return null;
   if (last.says === "fails too") return "outside";

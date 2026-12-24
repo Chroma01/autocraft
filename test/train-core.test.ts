@@ -303,7 +303,11 @@ test("a base run that cannot be read proves nothing: nobody goes out, no probe s
   const acts = step(oneCar(1, [["t1"], ["t1"]], { verdicts: [verdict("car1", [1])], tips: [probed("ok"), { ...hidden, sha: "probe2" }] }));
   assert.deepEqual([outs(acts), pick(acts, "cars"), pick(acts, "wait").map((act) => act.wait)], [[], [], ["checks:probe2"]]);
   const landing = oneCar(1, [["t1"]], { cars: [car("1.1", [1], "car1", { state: "landing" })], tips: [hidden] });
+  landing.waits = [tried(undefined, "merge:1.1", NOW)];
   assert.deepEqual(pick(step(landing), "car state"), []);
+  // It is known not to be merged: it does not hold up the line for longer than one try.
+  landing.waits = [];
+  assert.deepEqual(pick(step(landing), "car state").map((act) => act.to), ["testing"]);
 });
 
 test("a late verdict on a retired car's commit takes the entry out of the car it rides now", () => {
@@ -327,6 +331,11 @@ test("a red base: nobody goes out, a person is told once, and the car lands with
   assert.deepEqual([pick(tests, "merge").map((act) => act.over), pick(tests, "tell").length], [[["test"]], 1]);
   const build = step(oneCar(3, ["build", "build"], { verdicts: [unsure("car1", "test\n(build)")], tips: [probed("build")] }));
   assert.deepEqual([outs(build), landings(build), pick(build, "tell").length], [[], [], 1]);
+  // A build that names no error cannot be compared with a base that does not build either, so the model may still name the PR.
+  const named = { ...verdict("car1", [2]), signature: "test\n(build)" };
+  assert.deepEqual(outs(step(oneCar(3, ["build", "build"], { verdicts: [named], tips: [probed("build")] }))), [[2, "culprit"]]);
+  // A flaky test of the base that passed when it ran again is no part of the baseline.
+  assert.deepEqual(landings(step(oneCar(3, [["t1"], ["t1"]], { tips: [probed(["t1"], "ok")] }))), []);
 });
 
 test("a job that stopped before its last test never passes by the baseline, gives none, and blames nobody", () => {
@@ -372,14 +381,27 @@ test("in a strict repository a red car on passing cars is acted on, first by a p
   assert.deepEqual(untilCars(s).insert.map((one) => [one.kind, one.on]), [["probe", "main1"]]);
   s.tips.push(tip("probe", check("test", ["t1"]), { tree: "tree-main1" }));
   assert.deepEqual(landings(step(s)), ["1.2"]);
+  // The head is fine. Whether the car below fails together with it, or this car's entry fails, only their merge can tell.
   s.tips[2] = tip("probe", check("test", "ok"), { tree: "tree-main1" });
-  assert.deepEqual(untilCars(s).insert.map((one) => [one.on, one.members]), [["main1", [1]], ["main1+1", [2]]]);
+  assert.deepEqual(untilCars(s).insert.map((one) => [one.kind, one.on]), [["probe", "car1+main1"]]);
+  const together = (...runs: Run[]) => ({ ...s, tips: [...s.tips, tip("probe2", check("test", ...runs), { tree: "tree-car1+main1" })] });
+  assert.deepEqual(untilCars(together(["t1"])).insert.map((one) => [one.on, one.members]), [["main1", [1]], ["main1+1", [2]]]);
+  const own = together("ok");
+  own.tips[1] = tip("car2", check("test", ["t1"], ["t1"], ["t1"]));
+  endedAgo(own.tips[3]!, 1.5);
+  assert.deepEqual(outs(step(own)), [[2, "culprit"]]);
 });
 
 test("a green base and one entry: it goes out by elimination, also when it was cleared", () => {
-  const s = oneCar(1, [["t1"], ["t1"]], { verdicts: [unsure("car1")], tips: [probed("ok")] });
+  const s = oneCar(1, [["t1"], ["t1"], ["t1"]], { verdicts: [unsure("car1")], tips: [endedAgo(probed("ok"), 1.5)] });
   Object.assign(s.entries[0] ?? {}, { cleared: ["test\nt1"] });
   assert.deepEqual(outs(step(s)), [[1, "culprit"]]);
+  // It fails twice and then the base is fine: it has to fail once more, unless GitHub cannot run it again.
+  const twice = oneCar(1, [["t1"], ["t1"]], { verdicts: [unsure("car1")], tips: [probed("ok")] });
+  assert.deepEqual([outs(step(twice)), pick(step(twice), "rerun").length], [[], 1]);
+  const refused = unanswered(tried(undefined, "rerun:car1", NOW - 5 * MIN), { is: "refused", text: "for good" }, NOW - 5 * MIN);
+  const once = oneCar(1, [["t1"]], { verdicts: [unsure("car1")], tips: [endedAgo(probed("ok"), 0.5)], waits: [refused] });
+  assert.deepEqual(outs(step(once)), [[1, "culprit"]]);
 });
 
 test("a base result from before the failure proves nothing, nor does a setup that failed; an earlier car's failure counts", () => {
@@ -454,7 +476,7 @@ test("above a car that fails only for outside reasons, the next red car is acted
   s.tips.push(tip("car2", check("test", ["t1"], ["t1"])));
   const acts = step(s);
   // The code under it does not build, so whether t1 fails there cannot be known: it is tried again, and nobody goes out.
-  assert.deepEqual([pick(acts, "rerun").map((act) => act.sha), outs(acts)], [["car2"], []]);
+  assert.deepEqual([pick(acts, "rerun").some((act) => act.sha === "car2"), outs(acts)], [true, []]);
 });
 
 test("a probe whose build fails is read, although its tests were skipped", () => {

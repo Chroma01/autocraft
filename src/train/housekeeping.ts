@@ -2,7 +2,7 @@
 import type { Answer, Job, Tip } from "./types.ts";
 import { rerunOf, type Failed } from "./checks.ts";
 import { shouldTell } from "./retry.ts";
-import { ask, baseTrees, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
+import { ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
 export function keepHouse(v: View, isStale: (at: number) => boolean): void {
@@ -131,10 +131,13 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
   if (kind === "cancel") return leftover !== undefined && (leftover.checks.is !== "known" || isRunning(leftover));
   if (kind === "delete") return leftover !== undefined;
   if (kind !== "rerun") return null;
+  if (v.reruns.has(key)) return true;
   if (!one) return leftover !== undefined && !mayTry(v, what);
   if (!one.reading) return true;
+  // The pauses between reruns grow only while the wait stays open, so also while one of them runs.
   const { stuck, failed, running } = one.reading;
-  return stuck.length > 0 || failed.some(({ stage, repeated }) => stage === "setup" || (!repeated && !running));
+  const unproven = failed.some(({ stage }) => stage === "setup") || causes(v, v.line.indexOf(one)).some(({ cause }) => cause === "not reached");
+  return stuck.length > 0 || failed.some(({ final }) => final) || (running && unproven);
 }
 
 const READS = ["head", "rooted", "pr", "commit", "newer", "after", "checks", "log", "pull", "conflict", "behind"];

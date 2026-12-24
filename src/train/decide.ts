@@ -1,13 +1,13 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
-import { baselineOf, failedOnce, failuresIn, provesFailure, readChecks, rerunOf, type Failed } from "./checks.ts";
+import { baselineOf, failedOnce, failuresIn, failedSince, provesFailure, readChecks, rerunOf, type Failed } from "./checks.ts";
 import { conflictExit, culpritExit, exitOf, landingBar, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { overdue, settled } from "./retry.ts";
 import {
-  DAY_MS, ask, baseTrees, baseUnknown, causes, entryOf, failsFromOutside, isLive, isOut, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
-  readOf, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
+  DAY_MS, ask, baseTrees, baseUnknown, causes, entryOf, failsFromOutside, firstSeen, isLive, isOut, jobKey, logsGivenUp, look, mayTry, nextId, no,
+  proof, proofOn, pullOf, readOf, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
@@ -49,10 +49,12 @@ function finishLanding(v: View): boolean {
   const back = (why: string) => v.acts.push({ do: "car state", car: landing.car.id, to: "testing", why });
   const last = v.s.waits.find((one) => one.what === `merge:${landing.car.id}`)?.last;
   const rule = mayLand(v, at);
+  const due = mayTry(v, `merge:${landing.car.id}`);
   if (last?.is === "refused") back(`GitHub refused the merge: ${last.text}`);
   else if (rule.is === "no") back(rule.why);
   else if (rule.is === "stale") readAgain(v, landing.car, rule.entries);
-  else if (rule.is === "yes" && mayTry(v, `merge:${landing.car.id}`)) merge(v, landing.car, rule, "the merge was asked for and has not happened");
+  else if (rule.is === "unknown" && due) back("it is not merged, and something it needs cannot be read now");
+  else if (rule.is === "yes" && due) merge(v, landing.car, rule, "the merge was asked for and has not happened");
   return true;
 }
 
@@ -116,7 +118,7 @@ function land(v: View): boolean {
 function takeOut(v: View): boolean {
   for (const entry of v.s.entries.filter(isLive)) {
     const read = readOf(v, entry.id);
-    if (read && mergedOutside(read)) {
+    if (read && mergedOutside(read, v.s.train.branch)) {
       v.leaving.add(entry.id);
       v.acts.push({ do: "landed outside", entry: entry.id, why: "its approved commit is in the default branch" });
       continue;
@@ -148,6 +150,8 @@ function unresolvable(v: View, entry: Entry): Exit | null {
 function named(v: View, entry: Entry): Exit | null {
   for (const verdict of v.s.verdicts) {
     if (verdict.cause !== "entry" || verdict.confidence < CONFIDENT || !verdict.entries.includes(entry.id)) continue;
+    // An answer may name an id that nobody had yet.
+    if (entry.admittedAt >= verdict.at) continue;
     const cleared = entry.cleared.flatMap(failuresIn);
     const open = failuresIn(verdict.signature).filter((one) => !cleared.includes(one));
     if (!stands(v, verdict, open, entry)) continue;
@@ -295,7 +299,7 @@ function actOnRedCar(v: View): boolean {
   for (const [at, { car, reading }] of v.line.entries()) {
     if (!reading?.ended || !reading.failed.length) continue;
     if (!reading.running && actOn(v, at, car)) return true;
-    if (!failsFromOutside(v, at)) return false;
+    if (reading.unread.length || causes(v, at).some(({ cause }) => cause !== "outside" && cause !== "not reached")) return false;
   }
   return false;
 }
@@ -308,7 +312,7 @@ function actOn(v: View, at: number, car: Car): boolean {
   const proven = found.filter(({ failed }) => provable && failed.repeated && !modelMayStillAnswer(v, car, failed));
   const inside = proven.filter(({ cause }) => cause === "inside").map(({ failed }) => failed);
   if (inside[0]) {
-    causeInside(v, at, car, inside[0]);
+    causeInside(v, at, car, inside[0], found.map(({ failed }) => failed));
     return true;
   }
   // Against a base that breaks earlier nothing can be proven: the failure may only pass, or be named.
@@ -337,13 +341,21 @@ function modelMayStillAnswer(v: View, car: Car, failed: Failed): boolean {
 }
 
 /** The base is fine, so an entry is at fault: the only one, or one in either half. */
-function causeInside(v: View, at: number, car: Car, { signature }: Failed): void {
+function causeInside(v: View, at: number, car: Car, failed: Failed, all: Failed[]): void {
+  const { signature } = failed;
   const members = riders(v, car);
-  // The cars below pass, and so does the default branch's head that this car merged in: together they may not. A conflict that git
-  // does not see. On the head itself the line has one base again, and each entry can be told from it.
-  if (!members.length || (at > 0 && car.sync)) return replace(v, 0, "conflict", "it fails together with the default branch's new commits");
+  // The cars below pass, and so does the default branch's head that this car merged in: together they may not. That is a conflict
+  // git does not see, and no entry of this car is to blame. Only a run of the two without the entries tells.
+  const own = at > 0 && car.sync && members.length ? proofOn(v, car.base.tree, failed) : "inside";
+  if (!members.length || own === "outside" || own === "not reached")
+    return replace(v, 0, "conflict", "it fails together with the default branch's new commits");
+  if (own === null) return probe(v, car.base.sha, failed.seen.at(failed.stage === "setup" ? -1 : 0) ?? v.now);
+  if (own === "unknown") return;
   // One that landed by hand meanwhile is still in the commit, and may be what fails.
   const only = car.members.length === 1 ? entryOf(v, members[0] ?? 0) : undefined;
+  // Out by elimination is out for good, so the failure must come back after the base was fine.
+  if (own === "again" || (only && !failed.final && !failedSince(firstSeen(v, failed), v.s.tips, car.base.tree, v.s.train)))
+    return rerun(v, car.tip.sha, all, "does it fail again, now that its base is fine?");
   if (only) {
     const reason = "It is the only PR of a car that failed twice, and the code under the car does not fail.";
     const found = { cause: "entry", source: "elimination", confidence: 1 } as const;
