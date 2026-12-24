@@ -247,6 +247,8 @@ const carsText = async (r: Replay): Promise<string> => (await r.db.prepare("SELE
   .map((c) => `${c.kind === "probe" ? "probe " : ""}${c.tip_sha.slice(0, 7)} ${(JSON.parse(c.members) as number[]).length} PRs ${c.state}`).join(" | ") || "no car";
 const text = (p: Report): string => `${(p.ms / 1000).toFixed(1)} s, ${p.steps} step${p.steps === 1 ? "" : "s"}, ${p.git.reduce((a, g) => a + g[1], 0)} git, ${p.trips} db trips, ${p.gh} gh, ${p.graphql} graphql, ${p.rssMb} MB`;
 
+const sites = (p: Report): string => p.sites.filter(([, n]) => n).slice(0, 12).map(([k, n]) => `${n} ${k.slice(0, 90)}`).join(", ");
+
 /** Runs jobs until nothing is in the train. False: the time ran out first. */
 async function drive(r: Replay, o: Options, events: Event[]): Promise<boolean> {
   const workers = Array.from({ length: o.workers }, () => new Worker(r)), end = Date.now() + o.untilMin * MIN, told = new Set<number>(), left = { lost: o.scenario.lostLocks ?? 0 };
@@ -298,6 +300,7 @@ async function drive(r: Replay, o: Options, events: Event[]): Promise<boolean> {
       if (!quiet || p.error || p.unknown.length) {
         r.say(`job ${n} on worker ${w + 1}: ${text(p)}; cars: ${cars}`);
         for (const l of [...p.log.slice(0, 14), ...(p.log.length > 14 ? [`... ${p.log.length - 14} more in train.log`] : [])]) console.log(`      ${l.slice(0, 330)}`);
+        if (p.trips > 20) console.log(`      trips: ${sites(p)}`);
         if (p.error) r.say(`   ERROR ${p.error}`);
         if (p.unknown.length) r.say(`   not answered: ${[...new Set(p.unknown)].join(" ; ")}`);
       }
@@ -315,10 +318,12 @@ async function check(r: Replay, ended: boolean): Promise<string[]> {
   const entries = (await r.db.prepare("SELECT id, pr, sha, state, out_reason, out_evidence FROM train_entries WHERE repo = ? ORDER BY id").all(REPO) as { id: number; pr: number; sha: string; state: string; out_reason: string | null; out_evidence: string | null }[]).map((e) => ({ ...e, id: Number(e.id), pr: Number(e.pr) }));
   const cars = (await r.db.prepare("SELECT id, kind, members, state, end_cause, replaces FROM train_cars WHERE repo = ? ORDER BY created_at, id").all(REPO) as { id: string; kind: string; members: string; state: string; end_cause: string | null; replaces: string | null }[]).map((c) => ({ ...c, members: JSON.parse(c.members) as number[] }));
   const pr = new Map(entries.map((e) => [e.id, e.pr])), outs = entries.filter((e) => e.state === "out"), first = cars.find((c) => c.kind === "train"), culprit = entries.find((e) => e.pr === r.data.culprit)?.id;
+  // What conflicts in a file that only a person may write goes out for that, once.
+  const personal = new Set(outs.filter((e) => e.out_reason === "conflict" && e.out_evidence?.includes("only a person may write")).map((e) => e.pr));
   const names = (ids: number[]) => ids.map((id) => `#${pr.get(id)}`).slice(0, 12).join(", ");
   holds(ended, "the train is not empty at the end of the time");
-  holds(outs.length === 1 && outs[0]!.pr === r.data.culprit, `out: ${outs.map((e) => `#${e.pr} (${e.out_reason}: ${e.out_evidence?.slice(0, 80)})`).join("; ") || "nobody"}`);
-  const missing = entries.filter((e) => e.id !== culprit && e.state !== "landed");
+  holds(outs.length === 1 + personal.size && outs.every((e) => e.pr === r.data.culprit || personal.has(e.pr)), `out: ${outs.map((e) => `#${e.pr} (${e.out_reason}: ${e.out_evidence?.slice(0, 80)})`).join("; ") || "nobody"}`);
+  const missing = entries.filter((e) => e.id !== culprit && !personal.has(e.pr) && e.state !== "landed");
   holds(!missing.length && entries.length >= r.all.length, `not landed: ${names(missing.map((e) => e.id))} (${missing.length}); ${entries.length} entries for ${r.all.length} PRs`);
   const heirs = cars.filter((c) => c.kind === "train" && c.replaces === first?.id), rest = first?.members.filter((id) => id !== culprit) ?? [];
   holds(heirs.length === 1, `${heirs.length} successors of the first car`);
@@ -330,7 +335,7 @@ async function check(r: Replay, ended: boolean): Promise<string[]> {
   holds(!r.reports.some((p) => p.error), "a job failed with an error");
   holds((worst?.trips ?? 0) <= 20, `the job with the most database round trips made ${worst?.trips}`);
   r.say("==== summary");
-  r.say(`${r.reports.length} jobs; longest: ${longest ? text(longest) : "-"}; most round trips: ${worst ? `${text(worst)} (${worst.sites.filter(([, n]) => n).map(([k, n]) => `${n} ${k.slice(0, 90)}`).join(", ")})` : "-"}`);
+  r.say(`${r.reports.length} jobs; longest: ${longest ? text(longest) : "-"}; most round trips: ${worst ? `${text(worst)} (${sites(worst)})` : "-"}`);
   for (const c of cars) r.say(`  ${c.kind} ${c.id} ${c.state}${c.end_cause ? ` (${c.end_cause})` : ""}${c.replaces ? ` for ${c.replaces}` : ""}: ${c.members.length} PRs`);
   for (const l of s.landings) r.say(`  landed at ${l.at.slice(11, 19)}: ${l.prs.length} PRs (${l.sha.slice(0, 7)})`);
   const runs = Object.values(s.runs);

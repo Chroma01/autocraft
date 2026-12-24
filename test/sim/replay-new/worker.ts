@@ -77,7 +77,8 @@ const parts = async (): Promise<Parts> => {
       working++;
       const from = performance.now(), key = `${job.kind} ${job.key.slice(0, 24)}`;
       try {
-        const did = job.kind === "diagnosis" ? await diagnose(at, rows, job, calls) : await workOn(at, rows, job);
+        const said = job.kind === "diagnosis" ? await diagnose(at, rows, job, calls) : await workOn(at, rows, job);
+        const did: typeof said = said.is === "known" && job.kind === "diagnosis" ? { is: "known", value: [...said.value, { is: "job", key: job.key, result: "verdict written" }] } : said;
         log(`  ${key} ended after ${((performance.now() - from) / 1000).toFixed(1)} s: ${did.is === "known" ? resultOf(did.value) : did.is === "refused" ? did.reason : did.why}`);
         return did;
       } finally { working--; }
