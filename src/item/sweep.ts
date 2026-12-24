@@ -18,6 +18,7 @@ import { FACTS_CHUNK } from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { mergeCallsLive } from "../merge/adapter.ts";
 import { preloadFactsMany, type LateRead } from "./facts.ts";
+import { isChat, queuedHead } from "./next.ts";
 import { reduceEvents, reduceRound, stateOf } from "./reduce.ts";
 import { lateReads, roundSize, type LateReads, type PageLoad, type RoundOutcome } from "./batch.ts";
 import { liftPostMergeTrips } from "./merge-breaker.ts";
@@ -392,7 +393,9 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
 
   // I2: working exactly while a claimed run or a merge call in flight decides it (next() check 4).
   const p = pushing[0];
-  const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running");
+  // A chat runs beside the merge of a PR in the merge queue, which waits on (next.ts mergeBesideChat).
+  const queued = queuedHead(row) !== null;
+  const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running" && !(queued && isChat(t)));
   const runs = p ? p.state === "running" : runningReadOnly;
   const running = tasks.filter((t) => t.state === "running");
   const endPending = running.length > 0 && running.every((t) => live.pendingEnd.has(t.id));

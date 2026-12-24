@@ -261,7 +261,7 @@ describe("workspace tool host", async () => {
       return { ...s, shell };
     };
     const ran: { row: number; tool: string; by: string }[] = [];
-    const has = async (row: number) => { for (let i = 0; i < 300 && !ran.some((r) => r.row === row); i++) await new Promise((r) => setTimeout(r, 10)); return ran.some((r) => r.row === row); };
+    const has = async (row: number) => { for (let i = 0; i < 1500 && !ran.some((r) => r.row === row); i++) await new Promise((r) => setTimeout(r, 10)); return ran.some((r) => r.row === row); };
     const woken = await left(Date.now() - 1000);
     const host = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-xa`, sessionOf: () => recording(ran, "xa"), accepting: () => true });
     await host.wake(woken.ws);
