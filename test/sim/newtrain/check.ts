@@ -20,6 +20,7 @@ export class Checker {
   longestIdle = 0;
   /** Named by a wrong verdict of the model: these must be cleared. */
   readonly wronged: Entry[] = [];
+  neverCleared = 0;
   private idleSince: number | null = null;
   private readonly sim: Sim;
   private readonly once = new Set<string>();
@@ -64,7 +65,8 @@ export class Checker {
       }
       if (action.do === "landed") {
         const cars = action.cars.map((id) => sim.cars.get(id)!);
-        for (const car of cars) if (!world.main.some((m) => world.contains(m.commit, car.tip.sha))) this.fail("7 landed", `car ${car.id} was never merged`);
+        // The lower half of a split lands with the upper one, whose commit holds the same entries and not always the same commits.
+        for (const car of cars) for (const id of car.members) if (!world.main.some((m) => world.contains(m.commit, sim.entries.get(id)!.sha))) this.fail("7 landed", `entry ${id} of car ${car.id} was never merged`);
         const landed = cars.flatMap((c) => c.members).map((id) => sim.entries.get(id)!).filter((e) => e.state === "riding");
         this.landings.push({ at: now, prs: landed.length });
         this.waited.push(...landed.map((e) => now - e.approval.at));
@@ -88,7 +90,7 @@ export class Checker {
       if (!real) this.fail("false exit", `entry ${id} is out for a conflict that has a resolution or does not exist: ${exit.evidence}`);
     } else if (exit.reason === "culprit") {
       const { signature, source } = exit.failure!;
-      const real = world.defects.some((d) => this.guilty(entry, d) && signature.includes(d.check) && signature.includes(d.test ?? "(build)"));
+      const real = world.defects.some((d) => this.guilty(entry, d) && signature.includes(d.check) && signature.includes(d.test));
       if (real) return;
       if (source === "model") this.wronged.push(entry);
       else this.fail("false culprit", `entry ${id} is out by ${source} for ${signature.replaceAll("\n", " ")}, which it does not cause`);
@@ -104,9 +106,15 @@ export class Checker {
       const heads = world.main.filter((m, i) => m.at <= now && (world.main[i + 1]?.at ?? Infinity) >= now - LAG).map((m) => m.commit);
       const bottom = snapshot.cars.find((c) => c.kind === "train" && !snapshot.cars.some((b) => b.id === c.parent));
       if (cause === "conflict") this.losses++;
+      // It fails with commits of the default branch, and those alone do not fail that way: git sees no conflict, and nobody can tell more yet.
+      const together = snapshot.cars.some((c) => {
+        const alone = c.sync && world.broken(world.get(c.sync.sha).has);
+        return alone && world.checks(c.tip.sha, now).some((check) => check.attempts.some((a) => a.state === "failed" && a.failure?.is === "known"
+          && a.failure.value.tests.some((test) => !alone.some((d) => d.test === test))));
+      });
       const real = cause === "member out" ? car.members.some((m) => out.has(m) || entries.get(m)!.state === "out")
         : cause === "car below replaced" ? car.parent !== null && retired.has(car.parent)
-        : cause === "conflict" ? heads.some((h) => world.clash(world.get(car.tip.sha).has, h.has).length > 0 || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
+        : cause === "conflict" ? together || heads.some((h) => world.clash(world.get(car.tip.sha).has, h.has).length > 0 || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
         : cause === "probe read" ? car.kind === "probe"
         : world.checks(car.tip.sha, now).some((c) => c.attempts.some((a) => a.state === "failed" || a.state === "timed out" || a.state === "cancelled"));
       if (!CAUSES.includes(cause) || !real) this.fail("6 cause", `car ${id} is retired as "${cause}", which is not true`);
@@ -210,19 +218,22 @@ export class Checker {
     });
     return [...live.values()].filter((e) => world.reasons(world.state(world.prs.get(e.pr)!), e).length > 0 || free(e));
   }
-  end(bound: number, longestRun: number): void {
+  end(bound: number): void {
     const { world, entries, live, faults } = this.sim;
     const late = this.pending();
     if (late.length) this.fail("10 lands", `${late.length} entries are still ${late[0]!.state} ${(bound / HOUR).toFixed(1)} h after the last fault, first ${late[0]!.id} of PR ${late[0]!.pr}`);
     for (const e of this.wronged) {
       const again = [...entries.values()].some((o) => o.pr === e.pr && o.id > e.id);
-      if (!again && !world.contains(world.head(), e.sha) && !world.reasons(world.state(world.prs.get(e.pr)!), e).length)
-        this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
+      if (again || world.contains(world.head(), e.sha) || world.reasons(world.state(world.prs.get(e.pr)!), e).length) continue;
+      // Known and accepted: another PR went out for the same failure, so it is gone and nothing can show who was innocent.
+      const tests = (o: Entry) => entries.get(o.id)!.out?.failure?.signature.split("\n").slice(1) ?? [];
+      if ([...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared++;
+      else this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
     }
     // A default branch that was rewound lost commits by the hand of a person.
     if (!faults.on.has("rewind")) for (const e of entries.values())
       if (e.state === "landed" && !live.has(e.id) && !world.contains(world.head(), e.sha) && world.state(world.prs.get(e.pr)!).state !== "merged") this.fail("7 landed", `entry ${e.id} is not in the default branch`);
-    if (world.stats.cancelledMs > this.losses * longestRun * this.sim.train.depth)
-      this.fail("13 cancelled", `${(world.stats.cancelledMs / HOUR).toFixed(1)} h of cancelled runs for ${this.losses} exits and conflicts, a run is ${(longestRun / HOUR).toFixed(1)} h`);
+    // An exit cancels at most the runs in progress, two. Counted in runs, because a job that hangs makes one long.
+    if (world.stats.cancelled > this.losses * 2) this.fail("13 cancelled", `${world.stats.cancelled} cancelled runs for ${this.losses} exits and conflicts`);
   }
 }
