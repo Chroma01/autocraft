@@ -1783,7 +1783,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    * missing token come as MergeEvents; a refused fork-run approval is read back as `CiFacts.forkApprovalRefused`.
    */
   | { kind: "effect-failed"; effectId: number; effect: Effect["kind"]; error: string }
-  | { kind: "sweep" }
+  /** `wait`: what the item waits for since this re-check, with its detail, so its history says why. */
+  | { kind: "sweep"; wait?: { kind: WaitKind; ref: string; detail: unknown } }
   | { kind: "migrated" }
 );
 

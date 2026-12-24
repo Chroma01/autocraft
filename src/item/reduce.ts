@@ -3033,7 +3033,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       // The last event of a fold that is not the one that moved the item words no state change (the mover's line has it).
       const quiet = !lastMover && earlier.length > 0, after = quiet ? before ?? state : state;
       const base = refused ?? it.line ?? (event ? eventLine(event, quiet ? after : before, after) : recheckLine(lineKind, before, state, wait));
-      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
+      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind, ...(wait ? { wait: { kind: wait.kind, ref: wait.ref, detail: wait.detail } } : {}) }, before, after, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
     }
     let line: string | null = null;
     const lastLine = lines.at(-1);
