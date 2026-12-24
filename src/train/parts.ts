@@ -8,6 +8,7 @@ export type Parts = {
   strict(db: Db, repo: string): Promise<boolean>;
 };
 
-export async function serviceParts(): Promise<Parts> {
+/** Throws while the repo cannot be run by the new train: then its engine cannot be set, and a pass of it does nothing. */
+export async function serviceParts(_db: Db, _repo: string): Promise<Parts> {
   throw new Error("the new merge train has no connection to GitHub yet");
 }

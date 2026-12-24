@@ -19,16 +19,16 @@ export type Engine = "old" | "shadow" | "new";
 const STEPS = 2;
 const iso = (ms: number) => new Date(ms).toISOString();
 
-export type EngineDeps = { old?: MergeAdapter; parts?: () => Promise<Parts>; /** One pass of the old train over an empty queue: its cars end, nothing new starts. */ drain?: (db: Db, repo: string, o: Parameters<typeof trainPass>[3]) => Promise<unknown>; log?: (line: string) => void };
+export type EngineDeps = { old?: MergeAdapter; parts?: typeof serviceParts; /** One pass of the old train over an empty queue: its cars end, nothing new starts. */ drain?: (db: Db, repo: string, o: Parameters<typeof trainPass>[3]) => Promise<unknown>; log?: (line: string) => void };
 
 export async function mergeEngineOf(db: Db, repo: string): Promise<Engine> {
   return (await freshConfig(db, [settingKey(REPO_SETTINGS.mergeEngine.name, repo)])).repo(repo).mergeEngine;
 }
 
 /** Sets the repo's engine, audited as `merge-engine`, and wakes its lane. Setting `new` again ends a stop after a broken invariant. */
-export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: string, parts: () => Promise<Parts> = serviceParts): Promise<void> {
+export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: string, parts = serviceParts): Promise<void> {
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
-  if (engine !== "old") await parts();
+  if (engine !== "old") await parts(db, repo);
   const [was, state] = [await mergeEngineOf(db, repo), await engineState(db, repo)];
   await saveSettings(db, [{ key: REPO_SETTINGS.mergeEngine.name, repo, value: engine === "old" ? null : engine }], by, { action: "merge-engine", target: repo, details: { was, engine } });
   if (engine === "new" && state.engine === "new") await setEngine(db, repo, "new", Date.now());
@@ -65,15 +65,15 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
       if (why !== null || githubReadOnly()) return pass;
       // Beside the old train nothing here may disturb it.
       try {
-        if (engine !== "old") await shadow(db, repo, await parts(), log);
-        else if (state.branches || state.engine === "new") await step(db, repo, { ...await parts(), log, tell, cleanOnly: true });
+        if (engine !== "old") await shadow(db, repo, await parts(db, repo), log);
+        else if (state.branches || state.engine === "new") await step(db, repo, { ...await parts(db, repo), log, tell, cleanOnly: true });
       } catch (e) { log(`merge train ${repo}: ${engine === "old" ? "clean-up" : "shadow"}: ${e instanceof Error ? e.message : String(e)}`); }
       return pass;
     },
   };
 
   async function runNew(db: Db, repo: string, job: Parameters<MergeAdapter["run"]>[2], o: NonNullable<Parameters<MergeAdapter["run"]>[4]>, tell: Parameters<typeof step>[2]["tell"]): Promise<MergePass> {
-    const outside = await parts();
+    const outside = await parts(db, repo);
     const rows = await load(db, repo, outside.now());
     if (rows && rows.engine !== "new") {
       if (rows.oldCars) {
