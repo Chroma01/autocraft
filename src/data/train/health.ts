@@ -1,0 +1,47 @@
+// What the health page says of merge trains: each repo with approved PRs that wait, whichever engine runs it.
+import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
+import { queryDb } from "../../db/query-db.ts";
+
+export type TrainHealth = {
+  repo: string; waiting: number;
+  /** When the oldest approved PR began to wait, and when a car last landed (ms; null: not in the last week). */
+  oldest: number | null; landed: number | null;
+  /** How long a car's CI usually takes here, in ms. */
+  runMs: number;
+  /** Of the new train: what it has waited for so long that a person was told, and an invariant that did not hold. */
+  notices: { what: string; since: number }[]; violation: string | null;
+};
+
+const WEEK_MS = 7 * 24 * 60 * 60_000;
+/** A car's CI takes 50 minutes with machines and two hours when they are short: the bounds of what a week of landings may say. */
+const RUN_MS = [50 * 60_000, 2 * 60 * 60_000] as const;
+
+/** Repos that are off, or whose Merge train is, are left out: nothing is to land there. One wave. */
+export async function loadTrainHealth(db: Db, nowMs: number): Promise<TrainHealth[]> {
+  const q = queryDb(db), k = q.k as any;
+  const all = (query: any, label: string) => q.all(query, { label: `train.${label}` }) as Promise<Record<string, any>[]>;
+  const [queued, entries, landed, notices, broken, off] = await db.together(() => Promise.all([
+    all(k.selectFrom("item_state").select((eb: any) => ["repo", eb.fn.countAll().as("n"), eb.fn.min("merge_queued_at").as("oldest")]).where("merge_head", "is not", null).groupBy("repo"), "healthQueue"),
+    all(k.selectFrom("train_entries").select((eb: any) => ["repo", eb.fn.countAll().as("n"), eb.fn.min("admitted_at").as("oldest")]).where("state", "in", ["waiting", "riding"]).groupBy("repo"), "healthEntries"),
+    all(k.selectFrom("merge_batches").select(["repo", "pr_at", "updated_at"]).where("state", "=", "merged").where("updated_at", ">=", new Date(nowMs - WEEK_MS).toISOString()), "healthLanded"),
+    all(k.selectFrom("train_waits as w").innerJoin("train_state as s", "s.repo", "w.repo").select(["w.repo", "w.what", "w.first_at"]).where("w.told_at", "is not", null).where("s.engine", "=", "new").orderBy("w.first_at"), "healthNotices"),
+    all(k.selectFrom("train_state").select(["repo", "violation"]).where("violation", "is not", null), "healthBroken"),
+    all(k.selectFrom("tracked_repos as t").select("t.name").where((eb: any) => eb.or([eb("t.enabled", "=", 0),
+      eb.exists(eb.selectFrom("stage_trips as b").select("b.stage").where("b.stage", "like", "merge:%").where("b.active", "=", 1)
+        .where((e: any) => e.or([e("b.expires_at", "is", null), e("b.expires_at", ">", new Date(nowMs).toISOString())])).where((e: any) => e("b.stage", "=", kx.concat(e.val("merge:"), "t.name"))))])), "healthOff"),
+  ]));
+  const hidden = new Set(off.map((r) => r.name));
+  const repos = new Set([...queued, ...entries, ...notices, ...broken].map((r) => r.repo as string).filter((repo) => !hidden.has(repo)));
+  const of = (rows: Record<string, any>[], repo: string) => rows.filter((r) => r.repo === repo);
+  return [...repos].toSorted().map((repo) => {
+    const queue = of(queued, repo)[0], live = of(entries, repo)[0], cars = of(landed, repo);
+    const runs = cars.map((r) => Date.parse(r.updated_at) - Date.parse(r.pr_at)).filter(Number.isFinite).toSorted((a, b) => a - b);
+    const starts = [...(queue ? [Date.parse(queue.oldest)] : []), ...(live ? [Number(live.oldest)] : [])].filter(Number.isFinite);
+    return {
+      repo, waiting: Math.max(Number(queue?.n ?? 0), Number(live?.n ?? 0)), oldest: starts.length ? Math.min(...starts) : null,
+      landed: cars.length ? Math.max(...cars.map((r) => Date.parse(r.updated_at))) : null, runMs: Math.min(RUN_MS[1], Math.max(RUN_MS[0], runs[runs.length >> 1] ?? RUN_MS[1])),
+      notices: of(notices, repo).map((r) => ({ what: r.what, since: Number(r.first_at) })), violation: of(broken, repo)[0]?.violation ?? null,
+    };
+  });
+}

@@ -4342,7 +4342,7 @@ CREATE TABLE IF NOT EXISTS train_entries (
   last_car TEXT,                      -- the newest car that has it as a member, whatever its state
   out_reason TEXT CHECK (out_reason IN ('held', 'closed', 'draft', 'changes requested', 'approval gone', 'base changed', 'superseded', 'conflict', 'culprit')),
   out_evidence TEXT,
-  out_failure TEXT,                   -- JSON {signature, source}: of a culprit
+  out_failure TEXT,                   -- JSON {sha, signature, source}: of a culprit
   cleared TEXT NOT NULL DEFAULT '[]', -- JSON [signature]
   ended_at INTEGER,
   read TEXT,                          -- JSON PrRead: the last complete read of the pull request

@@ -8,6 +8,16 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
   repo: string;
   /** The last complete read of each entry's PR, by entry id, and when a webhook last said that a PR changed, by PR number. */
   reads: Record<number, PrRead>; changed: Record<number, number>;
+  /**
+   * What AutoCraft's own item says of each live entry, by entry id: `hold` and `approval` of its PrRead, and the commit of a newer
+   * approval. GitHub is asked only whether the approver may still write, and whether `newer` contains the entry's commit. An entry
+   * without one could not be compared, so its read is unknown.
+   */
+  standing: Record<number, { hold: PrRead["hold"]; approval: "stands" | "withdrawn"; newer: string | null }>;
+  /** The number that people and the item core know each live car by (merge_batches.id), by car id. */
+  numbers: Record<string, number>;
+  /** An invariant that did not hold: nothing lands until an operator sets the engine again. */
+  violation: string | null;
   /** The default branch head last seen; null before the first. */
   seenHead: string | null;
   /** Rows of the outbox that are not sent, oldest first. */
@@ -31,14 +41,21 @@ export type Result =
   /** From a "read" action: the next step finds it in `Rows.reads`. */
   | { is: "read"; entry: number; read: PrRead }
   | { is: "sent"; key: string }
-  | { is: "branch gone"; sha: string };
+  | { is: "branch gone"; sha: string }
+  /** The loop's own: the head and an invariant that did not hold. */
+  | { is: "head"; sha: string }
+  | { is: "violation"; text: string };
+
+/** The branch of a car, named after its tip, so that pushing it twice changes nothing. */
+export const carBranch = (sha: string): string => `autocraft-train/${sha}`;
 
 export type Store = {
   /** Null: the rows have a newer format than this code knows, so it leaves the repo alone. */
   load(db: Db, repo: string, now: number): Promise<Rows | null>;
   /** One guarded transaction. False: another step was first, and nothing is written. */
-  intents(db: Db, repo: string, version: number, actions: readonly Action[], now: number): Promise<boolean>;
-  results(db: Db, repo: string, version: number, results: readonly Result[], now: number): Promise<boolean>;
+  intents(db: Db, rows: Rows, actions: readonly Action[], now: number): Promise<boolean>;
+  /** The same, on the version after the intents. */
+  results(db: Db, rows: Rows, results: readonly Result[], now: number): Promise<boolean>;
 };
 
 export type World = {

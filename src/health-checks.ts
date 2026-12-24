@@ -105,7 +105,7 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes" | "paths" | "job-trips";
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes" | "paths" | "job-trips" | "merge-trains";
   /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
   /** Set on a warning an operator clears by acknowledging it (other than deadline stops and crash-limit ends). */
@@ -1065,6 +1065,27 @@ async function jobTripsChecks({ f }: CheckCtx): Promise<Check[]> {
   });
 }
 
+/**
+ * Each repo's merge train, old or new: no car landed for two car runs while approved PRs wait, or the oldest has waited for four
+ * (fail); of the new one also what it has waited for so long that a person was told (warn), and an invariant that did not hold, which
+ * stops its landings (fail).
+ */
+async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const out = f.trains.flatMap((t): Check[] => {
+    const slug = shownSlug(t.repo);
+    const check = (what: string, state: CheckState, since: number | null, text: string, brief: string): Check =>
+      ({ id: `merge-train:${what}:${t.repo}`, group: "merge-trains", state, since: since === null ? null : new Date(since).toISOString(), repo: t.repo, to: "/merge-train", text: `${slug}: ${text}`, brief: `${slug}: ${brief}` });
+    const stalled = t.waiting && t.oldest !== null ? Math.max(t.oldest, t.landed ?? 0) : null;
+    return [
+      ...(t.violation === null ? [] : [check("stopped", "fail", null, `the merge train stopped landing because its rows contradict each other: ${clip(t.violation, 200)}. Setting its merge engine again starts it`, "the merge train stopped")]),
+      ...(stalled !== null && nowMs - stalled >= 2 * t.runMs ? [check("stalled", "fail", stalled, `no car landed for ${minutes(nowMs - stalled)} while ${t.waiting} approved PR${t.waiting === 1 ? " waits" : "s wait"}`, "nothing lands")] : []),
+      ...(t.waiting && t.oldest !== null && nowMs - t.oldest >= 4 * t.runMs ? [check("oldest", "fail", t.oldest, `the oldest approved PR has waited ${minutes(nowMs - t.oldest)} to land`, "an approved PR waits too long")] : []),
+      ...(t.notices.length ? [check("waits", "warn", t.notices[0]!.since, `the merge train gets no answer about ${clip(t.notices.map((n) => n.what).join(", "), 200)}`, "the merge train waits for an answer")] : []),
+    ];
+  });
+  return out.length ? out : [ok("merge-trains", "/merge-train", { group: "merge-trains" })];
+}
+
 /** Webhook deliveries the delivery checks found failed in the last hour (src/github/deliveries.ts), by status (warn). */
 async function webhookFailuresCheck({ f }: CheckCtx): Promise<Check[]> {
   const n = f.webhookFailed.reduce((k, r) => k + r.n, 0);
@@ -1108,7 +1129,7 @@ async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> 
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, mergeTrainChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({
