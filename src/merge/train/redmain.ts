@@ -12,6 +12,7 @@ import { checkFamily, checkLabel, isMainHead, mainFailingAt, newAgainst } from "
 import { rateLimited } from "../../github/unsent.ts";
 import { slugOf } from "../../owners.ts";
 import { FINAL_RERUN_REFUSAL } from "./ci.ts";
+import { carVerdicts } from "./riding.ts";
 import type { Car, CarCheck, CarCiReading, PassCtx, Train } from "./types.ts";
 
 /** A car's baseline: the commit it is compared with and that commit's failing set (`unread` while a log is not read). */
@@ -55,9 +56,9 @@ export function newFailures(tip: readonly FailingTest[], baseline: readonly Fail
   return newAgainst(tip, baseline, targets);
 }
 
-/** What the red-main PRs of `car` are to repair (Waiting.redMain): new when the car still fails it, though the default branch fails it too. */
-export const targetsOf = (ctx: Pick<PassCtx, "queue">, car: Pick<Car, "members">): FailingTest[] =>
-  car.members.flatMap((m) => ctx.queue.find((w) => w.item.number === m.number && w.head === m.head)?.redMain ?? []);
+/** What the red-main PRs of `car` are to repair (Waiting.redMain), queued or riding there after a push (PassCtx.riding): new when the car still fails it, though the default branch fails it too. */
+export const targetsOf = (ctx: Pick<PassCtx, "queue" | "riding">, car: Pick<Car, "members">): FailingTest[] =>
+  car.members.flatMap((m) => [...ctx.queue, ...(ctx.riding?.values() ?? [])].find((w) => w.item.number === m.number && w.head === m.head)?.redMain ?? []);
 
 const keyOf = (f: FailingTest): string => failureKey(f).join("\0");
 
@@ -202,9 +203,9 @@ export async function handleRedMain(ctx: PassCtx, train: Train, car: Car, failin
   // GitHub refuses to rerun a skipped run (a workflow whose jobs all were skipped).
   const again = runs.filter((x) => x.conclusion !== "skipped");
   if (!again.length || ctx.dryRun) { ctx.log(`  ${repo}: ${ctx.dryRun ? "dry run: would run" : "no run to repeat on"} the default branch at ${sha.slice(0, 7)}`); return "none"; }
-  // The rerun serves the red car's PRs: the grant holds while each is in the merge queue at its car head, as the car's own CI writes.
+  // The rerun serves the red car's PRs: the grant holds while each is in the merge queue at its car head or rides there, as the car's own CI writes.
   const rows = await loadItemRows(ctx.db, car.members.map((m) => ({ repo, number: m.number })));
-  const members = car.members.map((m) => ({ ok: rows.get(`${repo}#${m.number}`)?.mergeQueued?.head === m.head }));
+  const members = carVerdicts(rows, car) ?? [{ ok: false }];
   const g = await guardRepo(ctx.db, repo, "merge", "pipeline", undefined, { members });
   if ("refused" in g) { ctx.log(`  ${g.refused}`); return "none"; }
   const w: Writer = { db: ctx.db, login: "merge", ...ctx.deps.writer };

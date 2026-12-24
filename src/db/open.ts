@@ -11,7 +11,7 @@ import type { Db, DbRole } from "./index.ts";
 import { migratePg, newerPgSchema, pgStamp, storedPgStamp } from "./pg-triggers.ts";
 import { pgConnectionString, postgresEngine } from "./postgres.ts";
 import { queryDb } from "./query-db.ts";
-import { dbRole, setDbRole, testRedirect } from "./role.ts";
+import { dbRole, setDbRole, testIdleInTransactionMs, testRedirect } from "./role.ts";
 import { bindSql } from "./sql.ts";
 import { sqliteEngine } from "./sqlite.ts";
 
@@ -105,7 +105,7 @@ export async function connectDb(target: string = dbTarget(), opts: ConnectOption
   if (redirect && !isPgUrl(target)) target = await redirect(target);
   if (!isPgUrl(target)) return dbFor(connect(target, opts));
   const [k, pg] = await Promise.all([loadKysely(), loadPg()]);
-  const db = new Handle((ctx) => postgresEngine(k, pg, target, { role: opts.role ?? dbRole(), busyTimeoutMs: opts.busyTimeoutMs, idleInTransactionMs: opts.idleInTransactionMs, idleConnectionMs: opts.idleConnectionMs, statementTimeoutMs: opts.statementTimeoutMs, rowWrites: opts.rowWrites }, ctx));
+  const db = new Handle((ctx) => postgresEngine(k, pg, target, { role: opts.role ?? dbRole(), busyTimeoutMs: opts.busyTimeoutMs, idleInTransactionMs: opts.idleInTransactionMs ?? testIdleInTransactionMs(), idleConnectionMs: opts.idleConnectionMs, statementTimeoutMs: opts.statementTimeoutMs, rowWrites: opts.rowWrites }, ctx));
   if (opts.migrate === false) return db;
   try {
     // A current database costs two reads on the pool; only a stale one opens a connection of its own for the migration, and

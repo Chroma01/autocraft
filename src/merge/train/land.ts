@@ -8,7 +8,8 @@
 // is rebuilt on it, and a tip the branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
 // train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR does
 // not land when a writer's changes-requested review holds it or its approver has no write access to the repo, both read live right
-// before the push. A member merged by hand at its car head (by-hand.ts, repos of the second kind) is on the default branch already: the
+// before the push. A member pushed to while its car runs lands at its car head, the version that was approved and tested; its PR stays
+// open with the newer commits (riding.ts). A member merged by hand at its car head (by-hand.ts, repos of the second kind) is on the default branch already: the
 // car lands without a write, event or record for it.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import {
@@ -16,7 +17,7 @@ import {
   type CarUpdate, type Landed, type LandingReads, type MergeCheckRow,
 } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
-import { guardLand, guardRepo, landingStopped, liveOf } from "../../github/guard.ts";
+import { guardLand, guardRepo, landingStopped, liveOf, SWITCH_OFF, type LandMember } from "../../github/guard.ts";
 import { ownLoginTest } from "../../github/identity.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
 import { beginGroup, endGroup, ghFastForward, ghMergeLanding, inGroup, plannedWrite, readJobRun, type WriteGroup, type Writer } from "../../github/write.ts";
@@ -25,7 +26,7 @@ import { loadPermissions, permKey } from "../../data/access/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { approverFailures, loadGates, loadPrMirror, saveApproverReads } from "../../data/mirror/index.ts";
 import type { Db } from "../../db/index.ts";
-import { automatic, itemId, runsAs, type ItemKey, type ItemRow } from "../../item/contract.ts";
+import { automatic, itemId, mergeRowAt, runsAs, type ItemKey, type ItemRow, type MergeRiding } from "../../item/contract.ts";
 import { freshWrite, type PermissionFn, type WriteCheck } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leasesOf, type Leases } from "../../runner/leases.ts";
@@ -38,13 +39,14 @@ import { loadTrackedRepos, readConfig, repoGates, SETTINGS, type AlongWrite } fr
 import { isFork, ownHeadRepo } from "../../github/pushable.ts";
 import { emitTogether } from "../../item/events.ts";
 import type { OutsideRef } from "../../task/contract.ts";
-import { fetchOutside, freshOutside, outsideFixesPaused, outsideLeft, outsideOpen, pushDenied } from "../../task/outside.ts";
-import type { LivePr } from "../../task/review/discussion.ts";
+import { fetchOutside, freshOutside, outsideFixesPaused, outsideLeft, outsideOpen, pushDenied, readCovers } from "../../task/outside.ts";
+import { versionOf, type LivePr, type Version } from "../../task/review/discussion.ts";
 import { landingCheck, MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
 import { landingTree, mayStay, mergedByHand, mergedInMirror, movedOffHead } from "./by-hand.ts";
 import { heldForTriage } from "./ci.ts";
+import { carMembers, rideOf, ridesIn } from "./riding.ts";
 import { acceptOutside, conflictAt, pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
@@ -172,7 +174,9 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
   if (top >= 0) {
     ctx.log(`merge ${ctx.repo}: ${stack[top]!.branch} is on the default branch; recorded as landed`);
     // GitHub shows the PRs of that landing merged too: only the landing itself knows which it left out as merged by hand.
-    after = await record(ctx, train, stack.slice(0, top + 1), mainHead, undefined, await landingByHand(ctx.db, ctx.repo, stack[top]!.tip));
+    const landed = stack.slice(0, top + 1);
+    const rode = new Map(landed.flatMap((c) => c.members.flatMap((m) => (ridesIn(ctx, c, m) ? [[m.number, null] as const] : []))));
+    after = await record(ctx, train, landed, mainHead, await movedOff(ctx, landed.flatMap((c) => c.members), mainHead, rode), await landingByHand(ctx.db, ctx.repo, stack[top]!.tip));
   } else {
     const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
     if (stale.length) {
@@ -272,7 +276,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   if (plan.kind === "car" && top < 0) return train;
   const cars = plan.kind === "car" ? stack.slice(0, top + 1) : [];
   const byHand = cars.flatMap((c) => c.members.filter((m) => mergedByHand(ctx, m)));
-  const members: CarMember[] = plan.kind === "car" ? cars.flatMap((c) => c.members.filter((m) => !mergedByHand(ctx, m))) : [{ number: plan.item.number, head: plan.head, resolved: false }];
+  // A member of a running car lands at its car head although its PR has newer commits (riding.ts carMembers); a car of one is the PR's own head.
+  const members: (CarMember & LandMember)[] = plan.kind === "car" ? cars.flatMap((c) => carMembers(c).filter((m) => !mergedByHand(ctx, m))) : [{ number: plan.item.number, head: plan.head, resolved: false }];
   const tip = plan.kind === "car" ? plan.tip : plan.head;
   if (!members.length) {
     ctx.log(`  ${cars[top]!.branch}: every PR up to it was merged on GitHub outside the merge queue; nothing to land`);
@@ -303,7 +308,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder),
     // as when the next pass finds the member gone (pass.ts leftQueue). Under any other car above the landing that waits for its
     // triage, or is paused for one, its car is left as it is until the triage ends (keptForTriage).
-    // One held out of the queue only by a merge pause or an unread check of its head, at its car head (pausedMembers) stays: its car waits for it,
+    // One held out of the queue only by a merge pause, a switch among them, or an unread check of its head, at its car head (pausedMembers) stays: its car waits for it,
     // and any green car below it lands instead (when `green` is given).
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
@@ -327,7 +332,11 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         return await land(ctx, train, plan, green);
       }
     }
-    if ((await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
+    // A switch turned off since the pass read which approved versions it holds (adapter.ts ridingEntries): from here on the pass knows
+    // this one as paused.
+    const rider = cars[from]!.members.find((m) => m.number === g.number && ridesIn(ctx, cars[from]!, m));
+    if (g.code === SWITCH_OFF && rider) ctx.paused = new Map([...(ctx.paused ?? []), [rider.number, rider.head]]);
+    if (g.code === SWITCH_OFF || (await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
       const lower = green ? lowerGreen(cars, from, green) : -1;
       if (lower >= 0) {
         const c = cars[lower]!;
@@ -359,7 +368,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       ctx.log(`  ${what}: the default branch at ${short(plan.expected)} holds ${short(tip)} already; recorded as landed`);
       const at = ctx.now.toISOString();
       const done = plan.kind === "car" ? cars : await openBurst(ctx.db, [{ repo, base: plan.expected, tip, below: null, root: plan.expected, members, state: "checking", summary: SINGLE_NOTE }], at, `train:${repo}:${at}`);
-      return await record(ctx, train, done, plan.expected, undefined, await landingByHand(ctx.db, repo, tip));
+      return await record(ctx, train, done, plan.expected, await movedOff(ctx, members, plan.expected, g.moved), await landingByHand(ctx.db, repo, tip));
     }
     if (plan.kind === "single" && k.kind !== "ff" && k.kind !== "merge") {
       ctx.log(`  ${what}: does not merge onto the default branch at ${short(plan.expected)}; not landed`);
@@ -380,8 +389,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
 
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are taken in the write that
   // stores its live reads, before anything that lets it go out is read, and held until its record or its end. A push that ended
-  // before the take moved the head: the live read of its findings, or the read after the push (movedOff), shows it.
-  const leases = leasesOf(ctx.db, members.map((m) => `pr:${repo}#${m.number}`), ctx.log);
+  // before the take moved the head: the live read of its findings, or the read after the push (movedOff), shows it. A PR that is past
+  // the version that lands takes none: work on its newer commits changes nothing of the landing and does not hold it up.
+  const leases = leasesOf(ctx.db, members.filter((m) => !g.moved.has(m.number)).map((m) => `pr:${repo}#${m.number}`), ctx.log);
   let roomHeld = false;
   const release = async () => {
     if (roomHeld) { roomHeld = false; freeMergeRoom(members.length); }
@@ -531,7 +541,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     ctx.log(mergeSha
       ? `merge ${repo}: ${short(tip)} merged onto the default branch at ${short(plan.expected)} as ${short(mergeSha)} (${landing.map((c) => c.branch).join(", ")})`
       : `merge ${repo}: the default branch fast-forwarded to ${short(tip)} (${landing.map((c) => c.branch).join(", ")})`);
-    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members), new Set(byHand.map((m) => m.number)), { w, group, rows: check?.rows() ?? [], leases });
+    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members, mergeSha ?? tip, g.moved), new Set(byHand.map((m) => m.number)), { w, group, rows: check?.rows() ?? [], leases });
   } finally {
     await release();
   }
@@ -590,14 +600,18 @@ type LiveReading = { out: string } | { unread: string } | { open: OutsideRef[] }
  * reads failed REVIEW_READ_FAILURES times in a row; one whose read failed fewer times, or found the PR at another head, waits. A member
  * whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them. When GitHub's rate limit holds back a read, what was read
  * until then is stored and told, and its error is thrown.
+ * A member its car keeps although its PR was pushed to (`car`) is judged by the findings on the version that lands (discussion.ts
+ * versionOf), as they stood when it began to ride (ItemRow.mergeRiding). That reading says nothing of the PR's head, so it is not
+ * stored or told. A push the item core has not taken in yet leaves the member for the next pass. The items of such members are read
+ * once, none when there is none.
  */
-async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (login: string | null) => boolean, leases: Leases): Promise<Map<number, LiveReading>> {
+async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember)[], own: (login: string | null) => boolean, leases: Leases): Promise<Map<number, LiveReading>> {
   const { db, repo } = ctx;
   const q = ctx.deps.querier;
-  const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
+  const instructed = new Map([...ctx.queue, ...(ctx.riding?.values() ?? [])].map((w) => [w.item.number, w.instructed]));
   const reads: LandingReads = { repo, at: ctx.now.toISOString(), gates: [], gatesFailed: [], outside: [], outsideFailed: [] };
   const out = new Map<number, LiveReading>();
-  const fetched: { m: CarMember; at: string; pr: LivePr }[] = [];
+  const read: { m: CarMember & LandMember; at: string; pr: LivePr }[] = [];
   const failed = new Map<number, { error: string; moved?: true }>();
   let limit: { error: unknown } | null = null;
   try {
@@ -610,18 +624,29 @@ async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (logi
       const item = { repo, number: m.number };
       // Each reading's own time: a reading taken since the pass started would replace one stamped with the pass's (outsideReadRows).
       const at = ctx.deps.now().toISOString();
-      const o = await fetchOutside(q, item, m.head, isRateLimited);
-      if (o.ok) { fetched.push({ m, at, pr: o.pr }); continue; }
+      const o = await fetchOutside(q, item, m.head, isRateLimited, m.car !== undefined);
+      if (o.ok) { read.push({ m, at, pr: o.pr }); continue; }
       failed.set(m.number, o);
       if (!o.moved) reads.outsideFailed.push({ item, head: m.head, at });
     }
   } catch (error) {
     limit = { error };
   }
+  const movedTo = (f: { m: CarMember; pr: LivePr }): string | null => (f.pr.headRefOid && f.pr.headRefOid !== f.m.head ? f.pr.headRefOid : null);
+  const pushed = read.filter((f) => movedTo(f) !== null || ctx.riding?.get(f.m.number)?.head === f.m.head);
+  const rows = pushed.length ? await loadItemRows(db, pushed.map((f) => ({ repo, number: f.m.number }))) : new Map<string, ItemRow>();
+  const fetched: { m: CarMember; at: string; pr: LivePr; rides: boolean }[] = [];
+  for (const f of read) {
+    const { m, at, pr } = f;
+    const ride = rideOf(rows.get(itemId({ repo, number: m.number })), m), now = movedTo(f);
+    if (ride) fetched.push({ m, at, rides: true, pr: await versionOf(pr, versionIn(ctx, ride, now)) });
+    else if (now === null) fetched.push({ m, at, rides: false, pr });
+    else failed.set(m.number, { error: `GitHub gave head ${short(now)}, not ${short(m.head)}`, moved: true });
+  }
   for (const [i, r] of (await outsideOpen(db, repo, fetched.map((f) => f.pr), own)).entries()) {
-    const { m, at } = fetched[i]!;
+    const { m, at, rides } = fetched[i]!;
     if (r.held) { limit ??= { error: new Error(r.held) }; continue; }
-    reads.outside.push({ item: { repo, number: m.number }, head: m.head, open: r.open, at });
+    if (!rides) reads.outside.push({ item: { repo, number: m.number }, head: m.head, open: r.open, at });
     out.set(m.number, { open: r.open });
   }
   const stored = await saveLandingReads(db, reads, leases.take);
@@ -638,6 +663,17 @@ async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (logi
   return out;
 }
 
+/** The riding version `ride` as versionOf judges the discussion on it; `now`: the newer head GitHub shows. */
+function versionIn(ctx: PassCtx, ride: MergeRiding, now: string | null): Version {
+  const open = new Set(ride.outside?.open ?? []);
+  return {
+    head: ride.head, at: ride.at, newer: now === null ? ride.newer : [...ride.newer, now],
+    // The cache holds every commit of a version that lands: the car's tip is on it. A check that fails counts the commit in.
+    within: async (commit) => (await ctx.git.hasCommit(commit)) && (await ctx.git.git(["merge-base", "--is-ancestor", commit, ride.head])).code !== 1,
+    closed: (id, posted) => ride.outside !== null && readCovers(ride.outside.at, posted) && !open.has(id),
+  };
+}
+
 /**
  * What stands against landing `members`, from their live reads (`seen`) and the items as they are now, in two rounds over the members.
  * First the live reads, and an open finding that is fresh (freshOutside) and would start a fix-up, by the planner's own rule (outsideLeft): the
@@ -646,32 +682,35 @@ async function liveReads(ctx: PassCtx, members: readonly CarMember[], own: (logi
  * or when its approval is gone. One whose approver's access could not be read holds its car, and leaves once
  * APPROVER_READ_FAILURES reads in a row failed, counted once per APPROVER_READ_WINDOW_MS: its item then reads it again on a backoff
  * (MergeFacts.approverUnread) and asks nobody. A read GitHub's rate limit held back counts no failure. The automatic merge rule's
- * approval has no approver.
+ * approval has no approver. A version that rides after a push is judged with the approval it was given (mergeRowAt).
  */
-async function landBlocks(ctx: PassCtx, members: readonly CarMember[], seen: ReadonlyMap<number, LiveReading>): Promise<LandBlocks> {
+async function landBlocks(ctx: PassCtx, members: readonly (CarMember & LandMember)[], seen: ReadonlyMap<number, LiveReading>): Promise<LandBlocks> {
   const { db, repo } = ctx;
   const b: LandBlocks = { out: new Map(), unread: new Map() };
   const keys = members.map((m) => ({ repo, number: m.number }));
   const found = keys.filter((k) => { const r = seen.get(k.number); return !!r && "open" in r && r.open.length > 0; });
   // The approvers as the pass read its queue, checked in the wave that reads the items; one the item names now and it did not is checked after it.
-  const approvers = ctx.queue.flatMap((w) => { const r = seen.get(w.item.number); return w.approver && r && "open" in r ? [w.approver] : []; });
+  const approvers = [...ctx.queue, ...(ctx.riding?.values() ?? [])].flatMap((w) => { const r = seen.get(w.item.number); return w.approver && r && "open" in r ? [w.approver] : []; });
   const [rows, gates, checks, holds, tasks] = await db.together(() => Promise.all([
     loadItemRows(db, keys), loadGates(db, keys), writeChecks(db, approvers, repo, ctx.deps.permission),
     found.length ? fixHoldsOf(ctx, found) : null, found.length ? allTasksOf(db, found) : null,
   ]));
-  const rowOf = (m: CarMember): ItemRow | undefined => rows.get(itemId({ repo, number: m.number }));
+  const rowOf = (m: CarMember & LandMember): ItemRow | undefined => { const row = rows.get(itemId({ repo, number: m.number })); return mergeRowAt(row, m.head, m.car) ?? row; };
   for (const m of members) {
     const r = seen.get(m.number)!;
     if ("out" in r) { b.out.set(m.number, r.out); continue; }
     if ("unread" in r) { b.unread.set(m.number, r.unread); continue; }
     const row = rowOf(m);
-    const fresh = row?.approved ? freshOutside(r.open, row.parts) : [];
+    // On a version that rides, only what was settled and tried before it began to counts: later work is on the newer commits.
+    const ride = rideOf(rows.get(itemId({ repo, number: m.number })), m);
+    const fresh = ride ? r.open.filter((f) => !ride.settled.some((x) => x.id === f.id && x.at >= f.at)) : row?.approved ? freshOutside(r.open, row.parts) : [];
     if (!row?.approved || !fresh.length) continue;
-    if (!outsideLeft({ fresh, tasks: tasks!.get(itemId(row.item)) ?? [], approvedAt: row.approved.at, head: m.head, ...holds!(row) })) b.out.set(m.number, "new outside review findings wait for a fix-up");
+    const tried = (tasks!.get(itemId(row.item)) ?? []).filter((x) => !ride || x.createdAt < ride.since);
+    if (!outsideLeft({ fresh, tasks: tried, approvedAt: row.approved.at, head: m.head, ...holds!(row) })) b.out.set(m.number, "new outside review findings wait for a fix-up");
   }
 
   const left = members.filter((m) => !b.out.has(m.number) && !b.unread.has(m.number));
-  const loginOf = (m: CarMember): string | null => { const row = rowOf(m); return row?.approved ? runsAs(row) : null; };
+  const loginOf = (m: CarMember & LandMember): string | null => { const row = rowOf(m); return row?.approved ? runsAs(row) : null; };
   const others = left.flatMap((m) => { const l = loginOf(m); return l !== null && !checks.has(l.toLowerCase()) ? [l] : []; });
   for (const [login, w] of others.length ? await db.together(() => writeChecks(db, others, repo, ctx.deps.permission)) : []) checks.set(login, w);
   const checkOf = (login: string): WriteCheck => checks.get(login.toLowerCase())!;
@@ -726,23 +765,27 @@ async function fixHoldsOf(ctx: PassCtx, items: readonly ItemKey[]): Promise<(row
 }
 
 /**
- * The members GitHub shows at another head after the push (a push to the PR between guardLand and the fast-forward): their commits
- * up to the landed head are on the default branch, the newer ones are not. A PR GitHub shows merged, or still at the landed head (it
- * marks it merged shortly), landed; so does one whose read failed, which the sweep and the mirror revive if GitHub keeps it open.
+ * The members GitHub shows at another head after the push, with that head (pushed to while their car ran, or between guardLand and the
+ * fast-forward): their commits up to the landed head are on the default branch, the newer ones are not. A PR GitHub shows merged, or
+ * still at the landed head (it marks it merged shortly), landed; so does one whose read failed, which the sweep and the mirror revive
+ * if GitHub keeps it open, and one at another head that the landed commit `sha` holds. A failed read lands none that `known` has: the PRs seen at another head before the push, with that head when it was read.
  * One read of all of them; the members at another head are read again with their checks, which stores their new heads.
  * The reads go through the client for reads after a push (`afterLanding`), which the pass's reserve does not hold back: only
  * GitHub's own limit fails them.
  */
-async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Map<number, string>> {
+async function movedOff(ctx: PassCtx, members: readonly CarMember[], sha: string, known: ReadonlyMap<number, string | null> = new Map()): Promise<Map<number, string | null>> {
   const querier = ctx.deps.afterLanding ?? ctx.deps.querier;
   const live = liveOf(ctx.db, querier);
-  const out = new Map<number, string>();
+  const out = new Map<number, string | null>(known);
   let heads: Awaited<ReturnType<NonNullable<typeof live.heads>>>;
+  // A head the landed commit holds (the author took commits back) has nothing that did not land.
+  const holds = async (head: string): Promise<boolean> => (await ctx.git.hasCommit(head).catch(() => false)) && (await ctx.git.git(["merge-base", "--is-ancestor", head, sha])).code === 0;
   try { heads = await live.heads!(ctx.repo, members.map((m) => m.number)); } catch { return out; }
   for (const m of members) {
     const r = heads.get(m.number);
-    if (!r || r.state === "MERGED" || r.head === m.head) continue;
-    out.set(m.number, r.head);
+    if (!r) continue;
+    if (r.state === "MERGED" || r.head === m.head || await holds(r.head)) out.delete(m.number);
+    else out.set(m.number, r.head);
   }
   if (out.size) await refreshChecks(ctx.db, querier, ctx.repo, [...out.keys()]).catch(() => null);
   return out;
@@ -752,10 +795,10 @@ async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Ma
  * Records `landing` (bottom first) as landed at `sha`: the train's mark and each car merged with its members, in one write (so a stop
  * before it leaves the old mark and the cars for `landedAlready`), with what `end`, the group of the landing's GitHub writes, has to
  * record and the release of the members' leases; then a `merged` event per member, and the runs still going of the cars below the top cancelled. A member in
- * `moved` (its PR moved to a newer head while it landed) is not recorded merged: it leaves the car and the item core takes up its
- * new head. A member in `byHand` landed on its own before: it gets no record or event, and a car with no other member ends without one.
+ * `moved` (its PR has newer commits, movedOff) is not recorded merged: the audit log and its `left-car` event say which version
+ * landed, the PR stays open, and the item core goes on at its new head. A member in `byHand` landed on its own before: it gets no record or event, and a car with no other member ends without one.
  */
-async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string, moved: ReadonlyMap<number, string> = new Map(), byHand: ReadonlySet<number> = new Set(), end?: { w: Writer; group: WriteGroup; rows: AlongWrite["statements"]; leases: Leases }): Promise<Train> {
+async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string, moved: ReadonlyMap<number, string | null> = new Map(), byHand: ReadonlySet<number> = new Set(), end?: { w: Writer; group: WriteGroup; rows: AlongWrite["statements"]; leases: Leases }): Promise<Train> {
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
   const mark: MainMark = { sha, by: "train", at };
@@ -763,6 +806,7 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
   const landed: Landed = {
     repo, at, mainSha: sha, runId: `train:${repo}:${at}`, by: ACTOR, mark, byHand: [...byHand],
     cars: landing.filter((c) => !nothing(c)).map((c) => ({ car: c.id, members: c.members.filter((m) => !moved.has(m.number) && !byHand.has(m.number)).map((m) => ({ number: m.number, head: m.head })) })),
+    versions: landing.flatMap((c) => c.members.filter((m) => moved.has(m.number) && !byHand.has(m.number)).map((m) => ({ car: c.id, number: m.number, head: m.head, now: moved.get(m.number) ?? null }))),
     ended: landing.filter(nothing).map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "its pull requests were merged on GitHub outside the merge queue" }, onlyIf: ACTIVE_BATCH })),
   };
   if (end) {
@@ -777,8 +821,9 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
       const now = moved.get(m.number);
       if (now === undefined) await ctx.emit({ kind: "merged", item: { repo, number: m.number }, head: m.head, sha, by: null });
       else {
-        ctx.log(`  ${repo}#${m.number}: pushed to while it landed; ${short(m.head)} is on the default branch, ${short(now)} is not`);
-        await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: `its head moved to ${short(now)} while the car landed: the commits up to ${short(m.head)} are on the default branch, the newer ones are not` });
+        ctx.log(`  ${repo}#${m.number}: the approved version ${short(m.head)} is on the default branch; the newer commits${now ? ` up to ${short(now)}` : ""} are not, and the PR stays open`);
+        const ride = ctx.riding?.get(m.number);
+        await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: `the newer commits${now ? ` up to ${short(now)}` : ""} are not merged and stay open in the pull request`, landed: { head: m.head, sha, base: landing[0]!.base, ...(ride?.car === c.id && ride.head === m.head ? { ride: ride.ride } : {}) } });
       }
     }
   }

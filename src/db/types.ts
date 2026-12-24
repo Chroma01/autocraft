@@ -1633,6 +1633,8 @@ export interface ItemState {
   after_items: Generated<string>;
   head_left: string | null;
   merge_paused: string | null;
+  merge_riding: string | null;
+  merge_landed: string | null;
   review_asked_at: string | null;
   answers: string | null;
   auto_review: string | null;
@@ -3299,6 +3301,7 @@ export interface SensitiveAnswers {
   reasons: string | null;
   at: string | null;
   unread: string | null;
+  barred: string | null;
 }
 
 export interface Sessions {
@@ -4431,7 +4434,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "review_asked_at", "answers", "auto_review", "ready_at", "outside_n", "outside_left"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "merge_riding", "merge_landed", "review_asked_at", "answers", "auto_review", "ready_at", "outside_n", "outside_left"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -4553,7 +4556,7 @@ export const COLUMNS = {
   security_quiet_prs: ["repo", "pr", "finding"],
   security_scan_tests: ["repo", "number", "test_path", "crate", "test_patch", "test_source", "task_id", "retried", "state", "detail", "created_at", "ended_at"],
   security_scans: ["id", "repo", "commit_sha", "state", "cap_usd", "cost_usd", "estimate_usd", "areas_total", "areas_done", "started_by", "started_at", "ended_at", "error", "job_id", "threat_model"],
-  sensitive_answers: ["repo", "number", "head", "base", "rules", "reasons", "at", "unread"],
+  sensitive_answers: ["repo", "number", "head", "base", "rules", "reasons", "at", "unread", "barred"],
   sessions: ["id_hash", "login", "csrf", "token_enc", "created_at", "last_seen", "expires_at", "user_agent"],
   settings: ["key", "value"],
   stage_limits: ["step", "per_day", "updated_by", "updated_at", "reset_at", "limit_set"],

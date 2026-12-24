@@ -1,7 +1,7 @@
 // What the merge train tells the item core. The reducer applies each event to its item (`merge-event`); nothing else in the train
 // writes item state. The batch-era events `held`, `behind-car` and `failed-alone` are gone: there is no direct merge to hold, a
 // stacked car does not wait behind the one below, and a culprit is `ejected`.
-import type { FailingTest, ItemKey } from "../../item/contract.ts";
+import type { FailingTest, ItemKey, MergeRiding } from "../../item/contract.ts";
 import type { EjectSource, QueueWait } from "./types.ts";
 
 /** The runner job a merge pass runs in: its id and resume count (jobs.resumes) at the pass. */
@@ -33,8 +33,13 @@ export type MergeEvent =
   | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; retryAt?: string; main?: string; batch?: number; repin?: true }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-car"; item: ItemKey; head: string; car: number; place: CarPlace & { in: "car" } }
-  /** Left car `car` without landing: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue. */
-  | { kind: "left-car"; item: ItemKey; car: number; reason: string }
+  /**
+   * Left car `car` without being merged: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue.
+   * `landed`: the car landed with the PR at `head`, on the default branch since its commit `sha`, and the PR has newer commits, which
+   * did not land: it stays open. `base`: the default branch's commit the landing's cars were built on; `ride`: how that version rode
+   * (ItemRow.mergeRiding), as the pass read it.
+   */
+  | { kind: "left-car"; item: ItemKey; car: number; reason: string; landed?: { head: string; sha: string; base: string; ride?: MergeRiding } }
   /** Named as a culprit of car `car`'s failure and taken out: the PR goes to its CI fix with its approval kept. */
   | { kind: "ejected"; item: ItemKey; head: string; car: number; source: EjectSource; reason: string; failing: FailingTest[] }
   /**

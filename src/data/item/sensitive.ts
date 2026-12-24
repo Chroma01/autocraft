@@ -22,15 +22,18 @@ export type SensitiveAnswer = { head: string; base: string; rules: string; reaso
  */
 export type SensitiveUnread = { head: string; base: string; failures: number; error: string; since: string; at: string; retryAt: string; beside?: true; asks?: true };
 
-/** What is stored of a PR's check. */
-export type SensitiveStored = { answer: SensitiveAnswer | null; unread: SensitiveUnread | null };
+/**
+ * What is stored of a PR's check. `barred`: the newest head whose answer had reasons, whatever head `answer` is of now, until an answer
+ * for that head has none.
+ */
+export type SensitiveStored = { answer: SensitiveAnswer | null; unread: SensitiveUnread | null; barred?: string };
 
 /** What a read of a PR's head gives to store: an answer, or the reads that gave none. */
 export type SensitiveRow = { item: ItemKey } & ({ answer: SensitiveAnswer } | { unread: SensitiveUnread });
 
 /** loadSensitive's statement for the PRs `pairs`. */
 export const sensitiveQuery = (db: Db, pairs: Pairs) =>
-  queryDb(db).k.selectFrom("sensitive_answers as a").select(["a.repo", "a.number", "a.head", "a.base", "a.rules", "a.reasons", "a.at", "a.unread"]).where(kx.refIn(db, "a", pairs));
+  queryDb(db).k.selectFrom("sensitive_answers as a").select(["a.repo", "a.number", "a.head", "a.base", "a.rules", "a.reasons", "a.at", "a.unread", "a.barred"]).where(kx.refIn(db, "a", pairs));
 
 const parsed = (text: unknown): unknown => {
   try { return typeof text === "string" ? JSON.parse(text) : null; } catch { return null; }
@@ -49,7 +52,7 @@ function unreadOf(r: Record<string, any>): SensitiveUnread | null {
 
 /** Adds sensitiveQuery's rows to `out`, by item id. */
 export function sensitiveFrom(rows: readonly Record<string, any>[], out = new Map<string, SensitiveStored>()): Map<string, SensitiveStored> {
-  for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { answer: answerOf(r), unread: unreadOf(r) });
+  for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { answer: answerOf(r), unread: unreadOf(r), ...(r.barred ? { barred: r.barred as string } : {}) });
   return out;
 }
 
@@ -64,8 +67,8 @@ export async function loadSensitive(db: Db, keys: readonly ItemKey[]): Promise<M
 
 /**
  * Stores what was read of distinct PRs. An answer replaces the PR's earlier one and ends its failed reads, but for an answer about the
- * same head read before the stored one, and one about an older head while the stored one is of the PR's head in the mirror. Failed
- * reads leave the stored answer. 1 statement per batch, deferred in a pipelined write.
+ * same head read before the stored one, and one with no reasons about an older head while the stored one is of the PR's head in the
+ * mirror (one with reasons goes in, as `barred` must have its head; the PR's head is read again). Failed reads leave the stored answer. 1 statement per batch, deferred in a pipelined write.
  */
 export async function saveSensitive(db: Db, read: readonly SensitiveRow[]): Promise<void> {
   if (!read.length) return;
@@ -74,15 +77,16 @@ export async function saveSensitive(db: Db, read: readonly SensitiveRow[]): Prom
   const rows = read.map((r) => {
     const a = "answer" in r ? r.answer : null;
     return { repo: r.item.repo, number: r.item.number, head: a?.head ?? null, base: a?.base ?? null, rules: a?.rules ?? null, reasons: a ? JSON.stringify(a.reasons) : null, at: a?.at ?? null,
-      unread: "unread" in r ? JSON.stringify(r.unread) : null };
+      unread: "unread" in r ? JSON.stringify(r.unread) : null, barred: a?.reasons.length ? a.head : null };
   }).sort((a, b) => (a.repo === b.repo ? a.number - b.number : a.repo < b.repo ? -1 : 1));
   const writes = kx.batches(rows).map((part) => q.k.insertInto("main.sensitive_answers").values(part).onConflict((oc) => {
     const was = (c: string) => `sensitive_answers.${c}` as "head";
     return oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
       ...Object.fromEntries((["head", "base", "rules", "reasons", "at"] as const).map((c) => [c, eb.fn.coalesce(eb.ref(`excluded.${c}`), eb.ref(was(c)))])),
       unread: eb.ref("excluded.unread"),
+      barred: eb.case().when("excluded.barred", "is not", null).then(eb.ref("excluded.barred")).when(eb.ref(was("barred")), "=", eb.ref("excluded.head")).then(null).else(eb.ref(was("barred"))).end(),
     })).where((eb) => eb.or([
-      eb("excluded.head", "is", null), eb(was("head"), "is", null),
+      eb("excluded.head", "is", null), eb(was("head"), "is", null), eb.and([eb("excluded.barred", "is not", null), eb(was("head"), "<>", eb.ref("excluded.head"))]),
       eb.and([eb(was("head"), "=", eb.ref("excluded.head")), eb(was("at"), "<=", eb.ref("excluded.at"))]),
       eb.and([eb(was("head"), "<>", eb.ref("excluded.head")), eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.items as i").select(eb.lit(1).as("one"))
         .whereRef("i.repo", "=", was("repo") as never).whereRef("i.number", "=", was("number") as never).whereRef("i.head_oid", "=", was("head") as never)))]),

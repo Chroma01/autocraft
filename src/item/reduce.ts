@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -17,9 +17,10 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, newOwnFailure, next, placeStands, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
+import { askedOf, landedOf, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { commentPieces } from "../github/note.ts";
@@ -521,6 +522,8 @@ export type Intent = {
   dropWhy?: string;
   /** Someone else's push to `head` kept these running reviews: after the commit their calls are steered to it (ReduceDeps.steerReviews). */
   steer?: { taskIds: number[]; head: string };
+  /** Of a person's commands: whether the approval stands, whether they ask for a full review before the merge, and the parts they fix (Applied). */
+  said?: { approvalStands?: boolean | undefined; asksReview?: boolean | undefined; fixes?: number[] | undefined };
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -939,18 +942,23 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         && [row.mergeStarted, row.mergeRefused].some((x) => x && x.at > event.at)) break;
       switch (m.kind) {
         case "merge-started":
+          // The landing of an older version is no merge call of the PR, which stays open at its head.
+          if (row.mergeRiding?.head === m.head) break;
           row.mergeStarted = { head: m.head, at: event.at, call: m.call };
           row.mergeRefused = null;
           break;
         case "merged":
           row.mergeStarted = null;
           row.mergeQueued = null;
+          row.mergeRiding = null;
           row.mergeRefused = null;
           row.requests = [];
           it.merged = m.sha;
           break;
         case "refused": {
           row.mergeStarted = null;
+          // A refusal only a person can clear takes the PR out of its car; one of an older version is not a refusal of the head.
+          if (!m.canClear && row.mergeRiding?.head === m.head) row.mergeRiding = null;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
@@ -981,11 +989,15 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           break;
         // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
         case "ejected":
+          if (row.mergeRiding?.head === m.head) row.mergeRiding = null;
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           break;
         // Back to the queue. An ejection the train found wrong no longer holds (outcome `wrong`): its ci-fix stops, unless a newer
-        // ejection holds the PR (an `ejected` in the same pass wins).
+        // ejection holds the PR (an `ejected` in the same pass wins). With `landed`, the car landed the approved version of the PR,
+        // whose newer commits stay open: nothing of the PR ends, and it goes on at its head.
         case "left-car":
+          if (m.landed) row.mergeLanded = landedOf(row, m.car, m.landed, event.at);
+          if (row.mergeRiding?.car === m.car) row.mergeRiding = null;
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           if (f?.kind === "pr" && !f.merge.ejected) {
             for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.failedBatch) it.moves.push(cancelMove(t.id, event.at));
@@ -1036,7 +1048,7 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
-  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, said: { approvalStands: applied.approvalStands, asksReview: applied.asksReview, fixes: applied.fixes } };
 }
 
 /**
@@ -2664,12 +2676,20 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       const own = keptAt.get(head);
       return own && pushed.length > 1 ? new Set([...own].filter((start) => pushed.every((h) => keptAt.get(h)?.has(start)))) : own;
     };
+    // The approval the item had before the step, as it stands after it: null once an event withdrew it or gave another in its place.
+    let approval = original.approved;
+    // What a person's command or answer asks for: a step of its own (batch.ts FOLDS), so the last one's is the step's.
+    let said: PersonAsk | null = null;
     for (const [i, e] of evs.entries()) {
+      const before = it.row;
       // For someone else's push: the heads of our own pushes it dropped, read on the row as the events before it left it.
       const dropped = e.kind === "head-moved" && !e.own && original.kind === "pr" ? await d.droppedPushes(db, it.row, e.head) : null;
       const kept = e.kind === "head-moved" && !e.own ? keptBy(e.head) : undefined;
       const one = applyIntent(it.row, e, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, ...(kept?.size ? { kept } : {}), fns: d, ...(tracked ? { tracked } : {}) });
       if (i < evs.length - 1) earlier.push({ event: e, line: one.line, refused: one.refused });
+      if (!(one.said?.approvalStands ?? sameApproval(before.approved, one.row.approved))) approval = null;
+      approval = approval && one.row.approved;
+      if ((e.kind === "command" || e.kind === "answer") && !one.refused) said = askedOf(before, one, e.head ?? null);
       it = i === 0 ? one : foldIntents(it, one);
     }
     let wrote = false;
@@ -2803,6 +2823,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
 
     // 3. next().
+    // The approved version a running car keeps after someone else's push: next() reads whether the newer head waits for that car.
+    const rides = ridingOf(original, facts, evs.some((e) => e.kind === "head-moved" && !e.own), approval, said);
+    if (JSON.stringify(rides) !== JSON.stringify(row1.mergeRiding ?? null)) {
+      row1 = { ...row1, mergeRiding: rides };
+      facts = { ...facts, row: { ...facts.row, mergeRiding: rides } } as Facts;
+    }
     let n = d.next(facts);
     if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
     if (task && !task.trigger.carFix && !task.trigger.outsideOnly && !(n.type === "start-task" && n.task.trigger.outsideOnly) && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
@@ -2846,7 +2872,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // The goal work's update reached the head: the tie ends.
     const tie = row2.updateFirst;
     if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
-    if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
+    if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && (original.state === "merged" || original.mergeLanded)) {
       effects.push(...await postMergeEffects(db, item, task.id, end.result, lows, samePlaces));
     }
     let queued = row2.mergeQueued;
@@ -2908,18 +2934,20 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         queued = null;
         break;
     }
+    const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // Held out of the queue only by a merge pause or an unread check of its head (mergePauseOf), at the head it was queued at: the PR stays in its car, whose
     // landing the guard refuses until next() queues it again (ItemRow.mergePaused). Every other result clears the mark.
     const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
     const paused = !queued && was && facts.kind === "pr" && was.head === facts.github.head && mergePauseOf(n) ? was : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
-    // neither does what only holds it out of the queue (`paused`), which keeps the PR in its car.
-    const left = was;
-    if (left && !queued && !paused && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
+    // neither does what only holds it out of the queue (`paused`) or a version that rides on, which keep the PR in its car.
+    const ride = row2.mergeRiding ?? null;
+    const riding = ride && !TERMINAL_STATES.includes(state) && state !== "parked" && ridesOn(ride, facts, n, { said, ciFailed: facts.kind === "pr" && newOwnFailure(facts) }) ? ride : null;
+    const left = was ?? original.mergeRiding ?? null;
+    if (left && !queued && !paused && !riding && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
       effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
     }
-    const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // A proposal stays open beside the workflow while its cause holds.
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
     // A person's pushing work runs beside an open question whose cause holds: the question stays while it runs (next.ts keptBeside).
@@ -2973,6 +3001,16 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         started = true;
       }
     }
+    // Closed with an approved version landed (ItemRow.mergeLanded): the merge of that version has its follow-ups and its post-merge review
+    // now, as nothing more of the PR merges. The landing's own event may come after the close.
+    const landed = state === "closed" && facts.kind === "pr" && (entering("closed") || !original.mergeLanded) ? row2.mergeLanded : null;
+    if (landed) {
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored, landed })));
+      if (await d.postMergeReviewDue(db, original, landed.sha, { landed })) {
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: { landed: landed.head, landedBase: landed.base }, requestedBy: null, headAtStart: landed.sha }, at);
+        started = true;
+      }
+    }
     // The tasks this step cancelled, and the one whose run ended when it ended it done, are as read but for their state.
     const known = new Map(liveList(facts0).filter((t) => cancelled.includes(t.id)).map((t) => [t.id, { ...t, state: "cancelled" as const }] as [number, Task]));
     if (task && endedDone.includes(task.id) && !cancelled.includes(task.id)) known.set(task.id, { ...task, state: "done" });
@@ -2992,12 +3030,20 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);
     if (send.length) await d.enqueue(db, send, at);
 
+    // Whether the merge call's PR has its place in its car without the call (MergeStarted `stands`), judged at every step while it
+    // runs. An approval given during the call counts only when it was given at the call's head.
+    const { stands: _s, ...call } = row2.mergeStarted ?? { head: "", at: "", call: null };
+    const stands = !!row2.mergeStarted && state === "working" && facts.kind === "pr" && (approval !== null || row2.approved?.head === call.head) && placeStands(facts, call, d.next);
+
     const { outsideLeft: _left, ...kept } = withoutLandedAfter(row2, facts);
-    const final: ItemRow = {
+    let final: ItemRow = {
       ...kept, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, ...(paused || row2.mergePaused ? { mergePaused: paused } : {}),
+      ...(riding || row2.mergeRiding ? { mergeRiding: riding } : {}), ...(row2.mergeLanded && state === "merged" ? { mergeLanded: null } : {}),
       redMain: facts.kind === "pr" ? facts.redMain : null, ...outsideLeftOf(row2, facts), updatedAt: at,
+      ...(row2.mergeStarted ? { mergeStarted: { ...call, ...(stands ? { stands: original.version } : {}) } as ItemRow["mergeStarted"] } : {}),
     };
-    const rowWritten = !sameRow(final, stored);
+    const rowWritten = !sameRow(final, stored) || (stands && version !== original.version);
+    if (rowWritten && stands) final = { ...final, mergeStarted: { ...final.mergeStarted!, stands: version + 1 } };
     if (rowWritten) await writeRow(db, d, final, version);
 
     // 5. The history line (I9).

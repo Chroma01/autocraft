@@ -9,7 +9,8 @@ import { followUpCounts } from "../data/effects/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
-import { AUTO_RULE, changedSinceApproval, itemId, type ItemKey, type ItemRow, type Part } from "../item/contract.ts";
+import { AUTO_RULE, changedSinceApproval, itemId, type ItemKey, type ItemRow, type MergeLanded, type Part } from "../item/contract.ts";
+import { ofLanded } from "../item/riding.ts";
 import { pipelineLogin } from "../github/pipeline-account.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { gateRepo } from "../github/guard.ts";
@@ -170,11 +171,15 @@ async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Pr
  * with the latest task's text; one a listed part has is filed as the part, and so is one at the same place (notFiled). Text
  * that names the product or the pipeline's account is not filed (the same refusal as the post-merge filing). A low-severity
  * part or follow-up is not filed: it goes to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's
- * history line notes both. `given`: what the caller holds of the item already.
+ * history line notes both. `given`: what the caller holds of the item already. `given.landed`: only this version of the PR landed: its
+ * own approval, listed parts and tasks count (ofLanded), as the others are about code that did not land.
  */
-export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = [], given: Partial<MergedReads> & { row?: ItemRow } = {}): Promise<Effect[]> {
-  const [row, hush, login, tasks] = await Promise.all([given.row ?? loadItemRow(db, item), given.quiet ?? quiet(db, item), pipelineLogin(db), given.tasks ?? tasksOf(db, item)]);
-  if (!row || hush) return [];
+export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = [], given: Partial<MergedReads> & { row?: ItemRow; landed?: MergeLanded } = {}): Promise<Effect[]> {
+  const { landed } = given;
+  const [read, hush, login, all] = await Promise.all([given.row ?? loadItemRow(db, item), given.quiet ?? quiet(db, item), pipelineLogin(db), given.tasks ?? tasksOf(db, item)]);
+  if (!read || hush) return [];
+  const row = landed ? { ...read, approved: landed.approved, parts: landed.listed } : read;
+  const tasks = landed ? all.filter((t) => ofLanded(landed, t)) : all;
   const byFinding = new Map<string, IssueEffect>();
   const low = new Map<string, IssueEffect>();
   // `cls`: a listed part's class, which its issue names as a post-merge finding's is (a security or data-loss one in its title and its
@@ -354,19 +359,23 @@ export async function followUpCapHold(db: Db, row: EffectRow, now: string): Prom
  * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
  * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. A review part still
  * planned at the merge (a finding no fix-up made before a hand merge) also makes it due, and it then reads the whole change.
- * Null: not due. `given`: the item's reads, when the caller made them.
+ * `landed`: only this version of the PR landed, exactly as it was, and the PR closed with newer commits: its own approval and tasks
+ * count (ofLanded), and none is due when a pre-merge review read that head. Null: not due. `given`: the item's reads, when the caller made them.
  */
-export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
+export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean; landed?: MergeLanded } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
   void mergedSha;
-  if (!row.approved) return null;
+  const { landed } = o;
+  const approved = landed ? landed.approved : row.approved;
+  if (!approved) return null;
   const [hush, tasks] = given ? [given.quiet, given.tasks] : await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
   if (hush) return null;
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
+  if (landed && tasks.some((t) => t.kind === "review" && t.scope === "pre-merge" && t.state === "done" && t.outcome === "replied" && (t.result?.steeredTo ?? t.headAtStart) === landed.head)) return null;
   // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the
   // post-merge review reads the whole change then, so that finding is filed or fixed from its result.
   const unfixed = !!o.reviewed && row.parts.some((p) => p.state === "planned" && p.source === "review");
   if (o.reviewed && !unfixed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
-  return o.carFixed || unfixed || changedSinceApproval(row, tasks) ? {} : null;
+  return o.carFixed || unfixed || changedSinceApproval({ approved }, landed ? tasks.filter((t) => ofLanded(landed, t)) : tasks) ? {} : null;
 }
 
 /** What happened to a post-merge finding's automatic fix: started, or why not. Stored in the filing effect's result, which the cap counts. */
@@ -387,7 +396,8 @@ export async function onPostMergeFinding(db: Db, merged: ItemKey, issue: number,
   const cfg = await readConfig(db, [SETTINGS.postmergeFollowupImplement.name, SETTINGS.postmergeFollowupImplementMax.name]);
   if (!cfg.postmergeFollowupImplement) return { started: false, why: "automatic follow-up fixes are switched off" };
   const row = await loadItemRow(db, merged);
-  let login = row?.approved && row.approved.login !== AUTO_RULE ? row.approved.login : null;
+  const approved = row?.mergeLanded ? row.mergeLanded.approved : row?.approved;
+  let login = approved && approved.login !== AUTO_RULE ? approved.login : null;
   if (!login) login = (await loadMainFixApprovals(db, [merged.repo])).get(merged.repo)?.by ?? null;
   if (!login) return { started: false, why: "nobody approved the merge or Fix red main to run it as" };
   const target = { repo: merged.repo, number: issue };

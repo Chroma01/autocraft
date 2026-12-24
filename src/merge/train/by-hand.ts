@@ -37,7 +37,7 @@ export const mayStay = (car: Pick<Car, "carFixes">, m: Pick<CarMember, "resolved
 /** The members of the train's cars merged on GitHub into `branch` at their car heads (mayStay), by number, from the mirror. At most 1 read. */
 export async function loadMergedByHand(ctx: PassCtx, train: Train, branch: string): Promise<Map<number, string>> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
-  const left = train.cars.flatMap((c) => c.members.filter((m) => mayStay(c, m) && queued.get(m.number) !== m.head && ctx.paused?.get(m.number) !== m.head));
+  const left = train.cars.flatMap((c) => c.members.filter((m) => mayStay(c, m) && queued.get(m.number) !== m.head && ctx.paused?.get(m.number) !== m.head && ctx.riding?.get(m.number)?.head !== m.head));
   return new Map((await mergedInMirror(ctx, left, branch)).map((m) => [m.number, m.head]));
 }
 
