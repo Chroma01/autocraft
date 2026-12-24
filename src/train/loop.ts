@@ -2,11 +2,12 @@
 // that a later one needs, so it may die anywhere. It runs under the repo's merge lane (src/data/merge/lanes.ts), which only saves work:
 // what makes two steps safe is the version each write names.
 import type { Db } from "../db/index.ts";
-import { admit, carNumbers, load, store, type Loaded } from "../data/train/index.ts";
+import { admit, cleared, deliver, load, store, type Loaded } from "../data/train/index.ts";
 import { wakeMergeLane } from "../data/merge/index.ts";
-import type { MergeEvent } from "../merge/train/events.ts";
+import { recalledRequired } from "../merge/required-checks.ts";
 import { decide } from "./decide.ts";
 import { landingBar } from "./eligible.ts";
+import { withRequired, type Expected } from "./expected.ts";
 import type { Outside, Result, Rows } from "./io.ts";
 import type { Parts } from "./parts.ts";
 import { toldOf, type Told } from "./told.ts";
@@ -14,8 +15,6 @@ import type { Action, Answer, PrRead, Snapshot, Tip } from "./types.ts";
 
 export type StepOptions = Parts & {
   log: (line: string) => void;
-  /** Tells the item core; called once the intents are written. */
-  tell: (events: readonly MergeEvent[]) => Promise<void>;
   /** No approval becomes an entry: the repo is run by the old train, and only what is left of ended cars is cleaned up. */
   cleanOnly?: boolean;
 };
@@ -25,21 +24,25 @@ export type Step = { again: boolean; wakeAt: number | null; cars: Told["cars"]; 
 const iso = (ms: number) => new Date(ms).toISOString();
 const SETTLE_MS = [2 * 60_000, 10 * 60_000] as const;
 
-/** One wave, up to three writes and the lookup of the new cars' numbers. Null: a newer version of the service runs this repo. */
+/** One wave, the reads that let approvals in, and the writes of the intents, of what the item core hears and of the results. Null: a newer version of the service runs this repo. */
 export async function step(db: Db, repo: string, o: StepOptions): Promise<Step | null> {
   let rows = await load(db, repo, o.now());
-  if (rows && !o.cleanOnly && rows.candidates.length) {
-    // Another step was first, or not: the rows say who is in.
-    await admit(db, rows, rows.candidates, o.now());
-    rows = await load(db, repo, o.now());
-  }
   if (!rows) return null;
+  const before = rows.undelivered ? await deliver(db, repo, o.now()) : [];
+  const ready = o.cleanOnly ? [] : await cleared(db, repo, rows.candidates, o.now(), true);
+  if (ready.length) {
+    // Another step was first, or not: the rows say who is in.
+    await admit(db, rows, ready, o.now());
+    rows = await load(db, repo, o.now());
+    if (!rows) return null;
+  }
   const { queue } = rows;
   const started = o.now();
-  const { outside, snapshot } = await look(db, rows, o);
+  const { outside, snapshot, expected } = await look(db, rows, o);
   const reads = { ...rows.reads, ...knownReads(outside.prs) };
   const seen: Result[] = [
     ...newTips(rows, outside), ...Object.entries(knownReads(outside.prs)).flatMap(([id, read]) => (rows!.reads[Number(id)]?.at === read.at ? [] : [{ is: "read", entry: Number(id), read } as const])),
+    ...(JSON.stringify(expected) === rows.storedChecks ? [] : [{ is: "checks", expected } as const]),
     ...(outside.head.is === "known" && outside.head.value.sha !== rows.seenHead ? [{ is: "head", sha: outside.head.value.sha } as const] : []),
   ];
   const now = o.now();
@@ -48,34 +51,37 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   if (broken) {
     o.log(`merge train ${repo}: ${broken}; nothing lands here until an operator sets the engine again`);
     await store.results(db, rows, [{ is: "violation", text: broken }], now);
-    return { again: false, wakeAt: null, cars: [], queue };
+    return { again: false, wakeAt: null, cars: before, queue };
   }
   let after: Rows = rows;
-  let told: Told = { events: [], cars: [] };
+  let cars: Told["cars"] = before;
   if (actions.length) {
     for (const a of actions) if (a.do !== "wait" && a.do !== "answered") o.log(`merge train ${repo}: ${lineOf(a)}`);
-    if (!(await store.intents(db, { ...rows, reads }, actions, now))) {
+    const told = toldOf(rows, actions, reads);
+    if (!(await store.intents(db, { ...rows, reads }, actions, now, told))) {
       o.log(`merge train ${repo}: another step was first`);
-      return { again: true, wakeAt: null, cars: [], queue };
+      return { again: true, wakeAt: null, cars, queue };
     }
     after = { ...rows, train: { ...rows.train, version: rows.train.version + 1 } };
-    const made = actions.flatMap((a) => (a.do === "cars" ? a.insert.map((c) => c.id) : []));
-    told = toldOf(rows, actions, { ...rows.numbers, ...(made.length ? await carNumbers(db, repo, made) : {}) }, reads);
-    if (told.events.length) await o.tell(told.events);
+    if (told.events.length || told.cars.length) cars = [...before, ...await deliver(db, repo, o.now())];
   }
   const wake = () => { wakeMergeLane(db, repo, iso(o.now())).catch((e: unknown) => o.log(`merge train ${repo}: not woken: ${String(e)}`)); };
   const did = await o.act.perform(actions, rows, now, wake);
   const results = [...seen, ...did];
   if (results.length) await store.results(db, after, results, o.now());
   const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
-  return { again, wakeAt: nextAt(rows, actions, started), cars: told.cars, queue };
+  return { again, wakeAt: nextAt(rows, actions, started), cars, queue };
 }
 
 /** The snapshot decide reads: the rows, with what the outside says now. */
-export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict" | "now">): Promise<{ outside: Outside; snapshot: Snapshot }> {
+export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict" | "now">): Promise<{ outside: Outside; snapshot: Snapshot; expected: Expected }> {
   const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo).catch(() => true) : false]);
+  // The rules are read with whether they want branches up to date. Until they were read once, no list is whole, so nothing passes.
+  const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
+  const required = names && [...names].toSorted();
+  const expected: Expected = { ...rows.expected, required, checks: required ? withRequired(rows.expected.checks, required, outside.tips) : rows.expected.checks };
   const { entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, train } = rows;
-  return { outside, snapshot: { train: { ...train, strict }, entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
+  return { outside, expected, snapshot: { train: { ...train, strict, expected: required ? expected.checks : [] }, entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
 }
 
 const knownReads = (prs: Outside["prs"]): Record<number, PrRead> => Object.fromEntries(Object.entries(prs).flatMap(([id, a]) => (a.is === "known" ? [[Number(id), a.value]] : [])));

@@ -4323,6 +4323,7 @@ CREATE TABLE IF NOT EXISTS train_state (
   seen_head TEXT,                     -- the default branch head last read
   engine TEXT NOT NULL,               -- old | shadow | new: the engine the last pass ran
   started_at INTEGER NOT NULL,        -- when the train last began to run the repo
+  checks TEXT,                        -- JSON src/train/expected.ts Expected: the checks a car must pass, as the last step read them
   violation TEXT                      -- an invariant that did not hold: nothing lands in the repo until its engine is set again
 ) WITHOUT ROWID;
 -- One approval of one pull request at one commit.
@@ -4434,6 +4435,14 @@ CREATE TABLE IF NOT EXISTS train_outbox (
   made_at INTEGER NOT NULL,
   sent_at INTEGER,
   PRIMARY KEY (repo, key)
+) WITHOUT ROWID;
+-- What a step tells the item core, written with the step. It leaves in the write that puts the events in the core's inbox, once the
+-- numbers of the cars the step made are known.
+CREATE TABLE IF NOT EXISTS train_told (
+  repo TEXT NOT NULL,
+  version INTEGER NOT NULL,           -- the version the step wrote on
+  body TEXT NOT NULL,                 -- JSON src/train/told.ts Told
+  PRIMARY KEY (repo, version)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS train_outbox_made ON train_outbox(repo, made_at);
 CREATE INDEX IF NOT EXISTS train_outbox_unsent ON train_outbox(repo) WHERE sent_at IS NULL;

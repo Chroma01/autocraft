@@ -4,7 +4,17 @@ import type { CarChange, MergeEvent } from "../merge/train/events.ts";
 import type { Rows } from "./io.ts";
 import type { Action, Car, Entry, PrRead } from "./types.ts";
 
-export type Told = { events: MergeEvent[]; cars: { car: number; change: CarChange }[] };
+/** `made`: the cars the step makes, whose numbers exist only once it is written. Until then the first is -1, the next -2, and so on. */
+export type Told = { events: MergeEvent[]; cars: { car: number; change: CarChange }[]; made: string[] };
+
+/** What is told, with the numbers of the cars that were made. */
+export function numbered(told: Told, numbers: Record<string, number>): Told {
+  const real = (car: number) => (car < 0 ? numbers[told.made[-car - 1] ?? ""] ?? 0 : car);
+  return {
+    made: [], cars: told.cars.map((c) => ({ ...c, car: real(c.car) })),
+    events: told.events.map((e) => ({ ...e, ...("car" in e ? { car: real(e.car) } : {}), ...(e.kind === "joined-car" ? { place: { ...e.place, car: real(e.place.car) } } : {}) }) as MergeEvent),
+  };
+}
 
 /** The tests a signature names, on its check (src/train/checks.ts signatureOf). */
 function failing(signature: string): FailingTest[] {
@@ -12,8 +22,10 @@ function failing(signature: string): FailingTest[] {
   return tests.map((id) => ({ id: id.startsWith("(") ? check : id, check }));
 }
 
-/** `numbers`: of the cars before the step and of those it made. `reads`: the newest read of each entry's PR. */
-export function toldOf(rows: Rows, actions: readonly Action[], numbers: Record<string, number>, reads: Record<number, PrRead>): Told {
+/** `reads`: the newest read of each entry's PR. */
+export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<number, PrRead>): Told {
+  const made = actions.flatMap((a) => (a.do === "cars" ? a.insert.map((c) => c.id) : []));
+  const numbers: Record<string, number> = { ...rows.numbers, ...Object.fromEntries(made.map((id, i) => [id, -i - 1])) };
   const events: MergeEvent[] = [];
   const cars: Told["cars"] = [];
   const entry = new Map([...rows.entries, ...rows.culprits].map((e) => [e.id, e]));
@@ -63,5 +75,5 @@ export function toldOf(rows: Rows, actions: readonly Action[], numbers: Record<s
       }
     }
   }
-  return { events, cars };
+  return { events, cars, made };
 }

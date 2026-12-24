@@ -3,15 +3,18 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, test } from "node:test";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
-import { getBatch, openBatch, updateBatches } from "../src/data/merge/index.ts";
+import { getBatch, loadTrain, openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { admit, load, setEngine, store, type Loaded } from "../src/data/train/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
+import { rememberRequired } from "../src/merge/required-checks.ts";
 import { engineAdapter } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
 import type { Act, Result } from "../src/train/io.ts";
-import type { Answer, Built, Check, PrRead } from "../src/train/types.ts";
+import { isGone, learned, withRequired, type Ran } from "../src/train/expected.ts";
+import { toldOf } from "../src/train/told.ts";
+import type { Action, Answer, Built, Car, Check, PrRead, Tip } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -86,6 +89,8 @@ async function setup(numbers: number[], engine: "old" | "shadow" | "new") {
   }
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   await use(w, engine);
+  await w.db.prepare("INSERT INTO outside_reads (repo, number, head, read_at, open) SELECT repo, number, merge_head, ?, '[]' FROM item_state").run(T0);
+  rememberRequired("app", 0, new Set());
   await saveSettings(w.db, [{ key: REPO_SETTINGS.mergeExpected.name, repo: "app", value: JSON.stringify([{ name: "test", app: "github-actions", usualMs: 10 * MIN }]) }], "test");
   return w;
 }
@@ -95,8 +100,12 @@ const count = async (w: World, sql: string): Promise<number> => Number((await w.
 /** Runs passes a minute apart, collecting what the item core is told. */
 async function passes(w: World, parts: Parts, gh: { now: number }, n: number, old?: MergeAdapter): Promise<MergeEvent[]> {
   const told: MergeEvent[] = [];
+  const from = await count(w, "SELECT COALESCE(MAX(id), 0) AS n FROM item_event_inbox");
   const adapter = engineAdapter({ parts: async () => parts, log: () => {}, ...(old ? { old } : {}), drain: async () => { await w.db.prepare("UPDATE merge_batches SET state = 'superseded' WHERE train_car IS NULL").run(); } });
-  for (let i = 0; i < n; i++, gh.now += MIN) await adapter.run(w.db, "app", JOB, async (e) => { told.push(e); }, { held: true });
+  for (let i = 0; i < n; i++, gh.now += MIN) await adapter.run(w.db, "app", JOB, undefined, { held: true });
+  // The item core's inbox has what it is told.
+  for (const r of await w.db.prepare("SELECT event FROM item_event_inbox WHERE id > ? ORDER BY id").all<{ event: string }>(from)) told.push((JSON.parse(r.event) as { event: MergeEvent }).event);
+  await w.db.prepare("DELETE FROM item_event_inbox").run();
   return told;
 }
 
@@ -199,6 +208,9 @@ test("the switch: the new train starts once the old one's cars ended, and the wa
   assert.equal(await count(w, `SELECT COUNT(*) AS n FROM train_entries WHERE state ${ENTRY}`), 0);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE branch = 1"), 0, "the branches of its cars are cleaned up under the old train");
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM item_state WHERE merge_head IS NOT NULL"), 1);
+  // Even a row that was left active is no car to the old train.
+  await w.db.prepare("UPDATE merge_batches SET state = 'open' WHERE train_car IS NOT NULL").run();
+  assert.deepEqual((await loadTrain(w.db, "app")).cars, []);
 });
 
 test("the shadow stores nothing but its log row, and a broken invariant stops landings", async () => {
@@ -220,13 +232,69 @@ test("the shadow stores nothing but its log row, and a broken invariant stops la
   assert.match(((await load(w.db, "app", gh.now)) as Loaded).violation ?? "", /rides in a car/);
 });
 
-test("only the automatic rule's PRs wait for the Merge switch", async () => {
+test("Merge switched off takes out only what the automatic rule approved, and it comes back when the core queues it again", async () => {
+  const w = await setup([1, 2], "new");
+  await w.db.prepare("UPDATE item_state SET approved_by = ? WHERE number = 1").run(AUTO_RULE);
+  const { gh, parts } = outside();
+  parts.world = { read: ((read) => async (rows, now) => { const r = await read(rows, now); return { ...r, tips: r.tips.map((t) => ({ ...t, checks: known([]) })) }; })(parts.world.read) };
+  await w.db.prepare("UPDATE tracked_repos SET merge_on = 1").run();
+  await passes(w, parts, gh, 4);
+  await w.db.prepare("UPDATE tracked_repos SET merge_on = 0").run();
+  await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE number = 1").run();
+  await passes(w, parts, gh, 5);
+  const rows = (await load(w.db, "app", gh.now))!;
+  assert.deepEqual([rows.entries.map((e) => e.pr), rows.cars.length, rows.train.paused], [[2], 1, false]);
+  const out = await w.db.prepare("SELECT out_reason, out_evidence FROM train_entries WHERE pr = 1").get<{ out_reason: string; out_evidence: string }>();
+  assert.equal(out!.out_reason, "held");
+  assert.match(out!.out_evidence, /Merge is off/);
+  await w.db.prepare("UPDATE tracked_repos SET merge_on = 1").run();
+  await w.db.prepare("UPDATE item_state SET merge_head = 'sha1', merge_mode = 'batch', merge_queued_at = ? WHERE number = 1").run(new Date(gh.now).toISOString());
+  await passes(w, parts, gh, 1);
+  assert.equal(await count(w, `SELECT COUNT(*) AS n FROM train_entries WHERE pr = 1 AND state ${ENTRY}`), 1);
+});
+
+test("a process that dies right after the intents loses no event: the next pass tells it, with the number of the car it made", async () => {
   const w = await setup([1], "new");
   const { gh, parts } = outside();
+  await setEngine(w.db, "app", "new", gh.now);
+  const first = (await load(w.db, "app", gh.now))!;
+  await admit(w.db, first, first.candidates, gh.now);
+  const rows = (await load(w.db, "app", gh.now))!;
+  const commit = { sha: "tip1", tree: "tt1" }, main = { sha: "main0", tree: "tree-main0" };
+  const car: Car = { id: `${rows.train.version}.1`, kind: "train", parent: null, members: [rows.entries[0]!.id], tip: commit, createdAt: gh.now, replaces: null, on: "main0", sync: null, pin: null, base: main, state: "testing", endCause: null };
+  const actions: Action[] = [{ do: "cars", why: "", retire: [], insert: [car], waiting: [], losses: 0 }];
+  assert.equal(await store.intents(w.db, rows, actions, gh.now, toldOf(rows, actions, {})), true);
+  const told = await passes(w, parts, gh, 1);
+  const id = await count(w, "SELECT id AS n FROM merge_batches WHERE train_car IS NOT NULL");
+  assert.deepEqual(told.filter((e) => e.kind === "joined-car").map((e) => [e.item.number, e.car, e.place.car]), [[1, id, id]]);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_told"), 0);
+});
+
+test("an approved PR joins only once other reviewers' findings are read at its commit and the core has judged them", async () => {
+  const w = await setup([1, 2, 3], "new");
+  const { gh, parts } = outside();
+  await w.db.prepare("DELETE FROM outside_reads WHERE number = 1").run();
+  await w.db.prepare("UPDATE outside_reads SET head = 'older' WHERE number = 2").run();
+  await passes(w, parts, gh, 2);
+  assert.deepEqual((await load(w.db, "app", gh.now))!.entries.map((e) => e.pr), [3]);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM effects WHERE kind = 'outside-read' AND number IN (1, 2)"), 2, "each read is asked for once");
+  await w.db.prepare("UPDATE effects SET state = 'done' WHERE number = 1").run();
+  await w.db.prepare("INSERT INTO outside_reads (repo, number, head, read_at, open) VALUES ('app', 1, 'sha1', ?, '[]')").run(T0);
   await passes(w, parts, gh, 1);
-  assert.equal((await load(w.db, "app", gh.now))!.train.paused, false);
-  await w.db.prepare("UPDATE tracked_repos SET merge_on = 0").run();
-  assert.equal((await load(w.db, "app", gh.now))!.train.paused, false);
-  await w.db.prepare("UPDATE train_entries SET approved_by = ?, approved_how = 'rule'").run(AUTO_RULE);
-  assert.equal((await load(w.db, "app", gh.now))!.train.paused, true);
+  assert.deepEqual((await load(w.db, "app", gh.now))!.entries.map((e) => e.pr), [3, 1]);
+});
+
+test("the learned checks are those the newest landed cars all ran, always with GitHub's required ones, and one that reports nowhere any more is dropped", () => {
+  const ran = (...names: string[]): Ran[] => names.map((name) => ({ name, app: "github-actions", ran: true, ms: 10 * MIN }));
+  const names = (checks: { name: string }[]) => checks.map((c) => c.name);
+  const all = learned([ran("test", "new", "lint"), ran("test", "new"), ran("test", "lint")], () => false);
+  assert.deepEqual(names(all), ["test", "new"], "one that only some cars ran is not waited for, a new one is");
+  assert.deepEqual(names(withRequired(all, ["gate"], [])), ["test", "new", "gate"]);
+  const tip: Tip = {
+    sha: "t", tree: "t", conflict: known(false), behind: known("nothing"), pull: known({ number: 9, state: "open", openedAt: 0 }),
+    checks: known([{ name: "new", app: "github-actions", attempts: [{ n: 1, state: "success", startedAt: 0, endedAt: MIN, failure: null }] }]),
+  };
+  assert.equal(isGone(all[0]!, all, [tip], [["new"]], 60 * MIN), true);
+  assert.equal(isGone(all[0]!, all, [tip], [["new"], ["test"]], 60 * MIN), false, "a recent PR still has it");
+  assert.equal(isGone(all[0]!, all, [], [["new"]], 60 * MIN), false, "no car ran without it");
 });
