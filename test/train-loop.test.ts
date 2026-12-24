@@ -284,6 +284,28 @@ test("an approved PR joins only once other reviewers' findings are read at its c
   assert.deepEqual((await load(w.db, "app", gh.now))!.entries.map((e) => e.pr), [3, 1]);
 });
 
+test("jobs that still say something are loaded: a day of diagnoses, and the tests of what a live car stands on; a deleted branch counts again once its commit is a car", async () => {
+  const w = await setup([1], "new");
+  const { gh, parts } = outside();
+  await passes(w, parts, gh, 4);
+  const rows = (await load(w.db, "app", gh.now))!;
+  const car = rows.cars[0]!, old = gh.now - 30 * 60 * MIN, day = gh.now - 20 * 60 * MIN;
+  const probe = (on: string) => JSON.stringify({ on, sync: null, entries: [], probe: 5, resolutions: [] });
+  const tested = JSON.stringify({ tip: { sha: "probe1", tree: car.base.tree }, base: car.base, sync: null, pin: null, placed: [], contained: [], conflicts: [] });
+  const jobs: [string, string, string, number, string | null][] = [
+    ["d-day", "diagnosis", JSON.stringify({ sha: "gone", signature: "test\nt1", check: "test" }), day, null], ["d-old", "diagnosis", JSON.stringify({ sha: "gone", signature: "test\nt1", check: "test" }), old, null],
+    ["p-base", "build", probe(car.base.sha), old, tested], ["p-other", "build", probe("other"), old, tested],
+  ];
+  for (const j of jobs) await w.db.prepare("INSERT INTO train_jobs (repo, key, kind, input, requested_at, result) VALUES ('app', ?, ?, ?, ?, ?)").run(...j);
+  assert.deepEqual((await load(w.db, "app", gh.now))!.jobs.map((j) => j.key).filter((key) => /^[dp]-/.test(key)).toSorted(), ["d-day", "p-base"]);
+
+  assert.equal(await store.results(w.db, rows, [{ is: "branch gone", sha: car.tip.sha }], gh.now), true);
+  const next = (await load(w.db, "app", gh.now))!;
+  assert.ok(next.jobs.some((j) => j.kind === "build" && j.result?.tip.sha === car.tip.sha), "the build says how the commit is made again");
+  assert.equal(await store.intents(w.db, next, [{ do: "cars", why: "", retire: [{ car: car.id, cause: "split" }], insert: [{ ...car, id: `${next.train.version}.1` }], waiting: [], losses: 0 }], gh.now), true);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE branch = 1"), 1);
+});
+
 test("the learned checks are those the newest landed cars all ran, always with GitHub's required ones, and one that reports nowhere any more is dropped", () => {
   const ran = (...names: string[]): Ran[] => names.map((name) => ({ name, app: "github-actions", ran: true, ms: 10 * MIN }));
   const names = (checks: { name: string }[]) => checks.map((c) => c.name);

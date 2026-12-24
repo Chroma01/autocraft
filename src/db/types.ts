@@ -3560,7 +3560,6 @@ export interface TrainJobs {
   input: string;
   requested_at: number;
   result: string | null;
-  tip_sha: string | null;
 }
 
 export interface TrainOutbox {
@@ -4703,7 +4702,7 @@ export const COLUMNS = {
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at", "fix_on", "fix_by", "fix_at", "merge_on", "merge_by", "merge_at", "enabled", "enabled_by", "enabled_at"],
   train_cars: ["repo", "id", "kind", "parent", "members", "tip_sha", "tip_tree", "built_on", "sync_sha", "sync_tree", "pin", "base_sha", "base_tree", "replaces", "created_at", "state", "end_cause", "ended_at"],
   train_entries: ["id", "repo", "pr", "sha", "admitted_at", "approved_by", "approved_at", "approved_how", "needs_pin", "after_prs", "state", "car_id", "last_car", "out_reason", "out_evidence", "out_failure", "cleared", "ended_at", "read"],
-  train_jobs: ["repo", "key", "kind", "input", "requested_at", "result", "tip_sha"],
+  train_jobs: ["repo", "key", "kind", "input", "requested_at", "result"],
   train_outbox: ["repo", "key", "pr", "body", "made_at", "sent_at"],
   train_state: ["repo", "version", "format", "losses", "seen_head", "engine", "started_at", "checks", "violation"],
   train_tips: ["repo", "sha", "tree", "answers", "branch"],
