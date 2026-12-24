@@ -133,8 +133,11 @@ export async function readOutside(db: Db, q: Querier, item: ItemKey, head: strin
   return { ok: true, open: open!.open };
 }
 
-/** readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. */
-export async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
+/**
+ * readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. `anyHead`: a PR at
+ * another head is no failure, and the caller tells by the PR's own head (`headRefOid`).
+ */
+export async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean, anyHead = false): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
   let pr: LivePr | null | undefined;
   try {
     const res = (await q.query(OUTSIDE_QUERY, { ...ghRepo(item.repo), number: item.number })) as { repository?: { pullRequest?: LivePr | null } | null } | null;
@@ -144,7 +147,7 @@ export async function fetchOutside(q: Querier, item: ItemKey, head: string, limi
     if (limits?.(e)) throw e;
     return { ok: false, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200) };
   }
-  if (pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
+  if (!anyHead && pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
   return { ok: true, pr };
 }
 

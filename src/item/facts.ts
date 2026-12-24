@@ -2692,7 +2692,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
-        id: membership.batchId, ref: membership.branch, ...carReading(batchRow, batchChecks, optionalOf(k.repo)),
+        id: membership.batchId, ref: membership.branch, ...(membership.keeps ? { keeps: membership.keeps } : {}), ...carReading(batchRow, batchChecks, optionalOf(k.repo)),
       } : null,
       place: placeOf(row, head, membership?.batchId ?? null),
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
@@ -2721,6 +2721,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
       authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
       maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
+      ...(stored && stored.head_oid !== head ? { checksHead: stored.head_oid } : {}),
       // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
       ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
     };

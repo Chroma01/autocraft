@@ -39,6 +39,7 @@ import { MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
 import { approveBatchRuns, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
 import { takeStoredCi, type FirstReads } from "./reads.ts";
+import { carMembers, carVerdicts } from "./riding.ts";
 import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
@@ -397,11 +398,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return judgeTip(facts, await tipRules(repo), at());
   }
 
-  /** The repo-level grant for a rerun of the car's jobs: every member is in the merge queue at its car head (a person approved its merge). */
+  /** The repo-level grant for a rerun of the car's jobs: every member is in the merge queue at its car head, or rides in the car at that head after a push (a person approved its merge). */
   async function carGrant(car: Car): Promise<GuardedRepo | null> {
     const rows = await loadItemRows(db, car.members.map((m) => ({ repo: car.repo, number: m.number })));
-    const members = car.members.map((m) => ({ ok: rows.get(`${car.repo}#${m.number}`)?.mergeQueued?.head === m.head }));
-    if (!members.length || !members.every((m) => m.ok)) return null;
+    const members = carVerdicts(rows, car);
+    if (!members?.length) return null;
     const g = await guardRepo(db, car.repo, "merge", "pipeline", undefined, { members });
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
     return g;
@@ -517,7 +518,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       for (const { car, ref, key } of due) {
         try {
           const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { ...ref, head: car.tip },
-            car.members.map((m) => ({ number: m.number, head: m.head })), { stored: stored.get(key), save: (r) => results.push(r) });
+            carMembers(car), { stored: stored.get(key), save: (r) => results.push(r) });
           log(`  ${car.branch}: fork runs: ${did}`);
           out.set(car.id, did);
         } catch (e) {

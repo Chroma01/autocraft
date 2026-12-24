@@ -31,10 +31,11 @@ import { acceptOutside, handleOutside, isOutsidePush, liveCars, mergeUnchecked, 
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
+import { ridesIn } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
-import type { Car, CarCi, CarCiReading, CarMember, CarStart, CloseDecision, InFlight, NewCar, Params, PassCtx, QueueWait, Train, TrainDeps, Waiting } from "./types.ts";
+import type { Car, CarCi, CarCiReading, CarMember, CarStart, CloseDecision, InFlight, NewCar, Params, PassCtx, QueueWait, Riding, Train, TrainDeps, Waiting } from "./types.ts";
 
 export type PassOptions = {
   /** The merge job that holds the repo's merge lane for this pass (PassCtx.lane). */
@@ -56,6 +57,8 @@ export type PassOptions = {
    * cars keep them (PassCtx.paused).
    */
   paused?: ReadonlyMap<number, string>;
+  /** PRs whose approved version rides in a car after a push (PassCtx.riding). */
+  riding?: readonly Riding[];
   /**
    * True once the job's time is up (StepContext.timeUp). Asked in step 6 before each new place after the first: once true, the
    * places not told wait for the next pass, which starts telling at the first of them (placeFrom), and the pass has `left`.
@@ -118,7 +121,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // Whether the repo's rules require up-to-date branches (outside.ts strictOf). AutoCraft's own merge check is the freshness gate
   // wherever it is on, whatever the rules read showed; a read that throws keeps the stricter landing.
   const upToDate = (await mergeCheckOn(db, repo)) || !ci.upToDate || await ci.upToDate(repo).catch(() => true);
-  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
+  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.riding?.length ? { riding: new Map(o.riding.map((r) => [r.item.number, r])) } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);
@@ -426,18 +429,20 @@ const pausedAt = (ctx: PassCtx, m: CarMember): boolean => ctx.paused?.get(m.numb
 
 /**
  * The members of `car` that left the queue: neither queued nor paused (`pausedAt`) at their car heads. One merged by hand
- * (by-hand.ts) has not left a car whose CI started; a car's start needs every member open, so it leaves one that did not start.
+ * (by-hand.ts), or one whose approved version rides on after a push (riding.ts), has not left a car whose CI started; a car's start
+ * needs every member open at its car head, so it leaves one that did not start.
  */
 function leftOf(ctx: PassCtx, queued: ReadonlyMap<number, string>, car: Car): CarMember[] {
-  return car.members.filter((m) => queued.get(m.number) !== m.head && !pausedAt(ctx, m) && !(car.state === "open" && mergedByHand(ctx, m)));
+  return car.members.filter((m) => queued.get(m.number) !== m.head && !pausedAt(ctx, m) && !(car.state === "open" && (mergedByHand(ctx, m) || ridesIn(ctx, car, m))));
 }
 
 /**
- * Members that left the merge queue (held, released, closed, pushed to, or anything else that ends their `merge`): the lowest car
+ * Members that left the merge queue (held, released, closed, pushed to before the car's CI started, or anything else that ends their `merge`): the lowest car
  * holding a member no longer queued at its car head is rebuilt without it, and the cars above are repacked, as after an ejection;
  * each PR that left gets its `left-car`. A car whose CI started is no exception: a held PR never stays in a car that can land.
  * A member held out of the queue only by a merge pause or unread pins at its car head (PassCtx.paused) has not left: its car stays
  * as it is, and the landing's guard refuses it until the pause lifts and it is queued again.
+ * Nor has a member whose PR someone pushed to while the car's CI runs (PassCtx.riding): the car lands the approved version it tests.
  * Nor has a member merged by hand at its car head (PassCtx.byHand) left a car whose CI started: the car lands the others. The cars at the
  * top of the stack that hold no other member end, and nothing is rebuilt for them.
  * The lowest car that waits for its model triage, or is paused for one, and every car above it are left to the failure step and the
@@ -774,7 +779,7 @@ async function note(ctx: PassCtx, car: Car, summary: string): Promise<void> {
 async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, mainHead: string): Promise<Set<number>> {
   const out = new Set<number>();
   let mainFailing: FailingTest[] | "unread" | null = null;
-  const targets = new Map(ctx.queue.map((w) => [w.item.number, w.redMain ?? []]));
+  const targets = new Map([...ctx.queue, ...(ctx.riding?.values() ?? [])].map((w) => [w.item.number, w.redMain ?? []]));
   for (const car of stackOf(train)) {
     const r = readings.get(car.id);
     if (!r) continue;

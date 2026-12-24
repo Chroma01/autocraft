@@ -449,7 +449,7 @@ function what(event: ItemEvent): string {
         case "merge-started": return `Merge started at ${short(m.head)}`;
         case "dry-run": return `Dry run: ${m.would}`;
         case "joined-car": return `Joined car ${m.place.index} of the merge train`;
-        case "left-car": return `Left its merge car: ${m.reason}`;
+        case "left-car": return m.landed ? `The approved version at ${short(m.landed.head)} was merged (${short(m.landed.sha)}): ${m.reason}` : `Left its merge car: ${m.reason}`;
         case "ejected": return `Ejected from its merge car: ${m.reason}`;
         case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
         case "car-fix-ended": return `Its merge car no longer waits for the triage of its failure: ${m.reason}`;

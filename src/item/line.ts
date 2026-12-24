@@ -246,6 +246,10 @@ function waitDraft(wait: Wait): Draft {
           ? said(t("Waiting for {checks} to pass on the default branch; ends when it is green there.", { checks }), t("Waiting for {checks} to pass on the default branch", { checks: plain(checks) }))
           : said(t("Waiting for the default branch's failing checks to pass; ends when it is green there."), t("Waiting for the default branch's failing checks to pass")));
       }
+      if (d.batch !== undefined && d.approvedHead) {
+        const v = { approved: short(d.approvedHead), car: carName(d), head: short(d.head) };
+        return shown(said(t("The approved version at {approved} is in {car}; the newer commits at {head} go on once it landed or left the merge train.", v), t("The approved version at {approved} is in {car}", v)));
+      }
       if (d.batch !== undefined && d.held && d.until) {
         const until = when(d.until);
         // Publicly without the time, which moves at every retry.

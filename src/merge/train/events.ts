@@ -33,8 +33,12 @@ export type MergeEvent =
   | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; retryAt?: string; main?: string; batch?: number; repin?: true }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-car"; item: ItemKey; head: string; car: number; place: CarPlace & { in: "car" } }
-  /** Left car `car` without landing: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue. */
-  | { kind: "left-car"; item: ItemKey; car: number; reason: string }
+  /**
+   * Left car `car` without being merged: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue.
+   * `landed`: the car landed with the PR at `head`, on the default branch since its commit `sha`, and the PR has newer commits, which
+   * did not land: it stays open.
+   */
+  | { kind: "left-car"; item: ItemKey; car: number; reason: string; landed?: { head: string; sha: string } }
   /** Named as a culprit of car `car`'s failure and taken out: the PR goes to its CI fix with its approval kept. */
   | { kind: "ejected"; item: ItemKey; head: string; car: number; source: EjectSource; reason: string; failing: FailingTest[] }
   /**

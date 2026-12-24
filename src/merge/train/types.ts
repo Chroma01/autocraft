@@ -72,6 +72,9 @@ export type Waiting = {
   alone?: AloneWhy[];
 };
 
+/** The approved version of a PR that rides in car `car` after a push to the PR (riding.ts), as its queue entry was. */
+export type Riding = Waiting & { car: number };
+
 /**
  * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
  * `ci-red`: its own CI is red at the head with a failure that is new against the default branch's current head, or that cannot be
@@ -510,6 +513,11 @@ export type PassCtx = {
    * unstarted; one whose CI had started keeps running. Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
+  /**
+   * PRs whose approved version rides in a running car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its
+   * car. They are not in `queue`: their car keeps them and lands them at that head, and no other car takes them meanwhile. Absent: none.
+   */
+  riding?: ReadonlyMap<number, Riding>;
   /**
    * Car members merged by hand on GitHub at their car heads, by number with that head (by-hand.ts): a car whose CI started keeps
    * them, and its landing leaves them out. The landing adds one its live read finds. Absent: none, or the repo requires up-to-date branches.

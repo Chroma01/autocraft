@@ -573,6 +573,14 @@ export function nextPr(f: PrFacts): Next {
   // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
   // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
+  // A car still holds an earlier approved version (ItemRow.mergeRiding): one version of the PR rides at a time, so this head joins the
+  // queue once that car landed or ended, which tells the item (MergeEvent `left-car`).
+  const ride = f.row.mergeRiding;
+  if (ride && ride.head !== head && batch?.id === ride.car) {
+    const ref = refs.batch(batch.id);
+    return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { ...carDetail(head, batch, {}, f.merge.place), approvedHead: ride.head } }, [],
+      `The approved version at ${short(ride.head)} rides in merge car ${batch.id}: ${short(head)} joins the queue once that car landed or ended`);
+  }
   const why = batch ? `In merge car ${batch.id}`
     : unbuildable ? `The merge queue's base ${short(unbuildable.base)} takes no conflict resolution (conflict task ${unbuildable.taskId}): the PR waits in the queue until its base or the head moves`
     : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"

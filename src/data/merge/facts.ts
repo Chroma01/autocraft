@@ -15,14 +15,15 @@ export async function loadBatchMembership(db: Db, keys: KeySource): Promise<Map<
 /** loadBatchMembership's statement. */
 export const batchMembershipQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("merge_batch_prs as bp").innerJoin("merge_batches as b", "b.id", "bp.batch_id")
   .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "b.repo").onRef("kk.number", "=", "bp.number"))
-  .select(["b.repo", "bp.number", "b.id", "b.state", "b.branch", "b.pr_number"]).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id");
+  .select(["b.repo", "bp.number", "b.id", "b.state", "b.branch", "b.pr_number", "b.burst_id", "b.car_fixes", "bp.head_oid", "bp.resolved"]).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id");
 
 /** The rows of batchMembershipQuery by ref: each PR's first. */
 export function batchMembershipFrom(raw: readonly unknown[]): Map<RefKey, BatchMembership> {
   const out = new Map<RefKey, BatchMembership>();
-  for (const r of raw as { repo: string; number: number; id: number; state: string; branch: string; pr_number: number | null }[]) {
+  for (const r of raw as { repo: string; number: number; id: number; state: string; branch: string; pr_number: number | null; burst_id: number | null; car_fixes: string | null; head_oid: string; resolved: number }[]) {
     const ref = refOf(r.repo, Number(r.number));
-    if (!out.has(ref)) out.set(ref, { batchId: r.id, state: r.state, branch: r.branch, prNumber: r.pr_number });
+    const keeps = r.state === "open" && r.burst_id !== null && !Number(r.resolved) && (r.car_fixes === null || r.car_fixes === "[]");
+    if (!out.has(ref)) out.set(ref, { batchId: r.id, state: r.state, branch: r.branch, prNumber: r.pr_number, ...(keeps ? { keeps: r.head_oid } : {}) });
   }
   return out;
 }

@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -20,6 +20,7 @@ import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
+import { ridingOf } from "./riding.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { commentPieces } from "../github/note.ts";
@@ -939,18 +940,23 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         && [row.mergeStarted, row.mergeRefused].some((x) => x && x.at > event.at)) break;
       switch (m.kind) {
         case "merge-started":
+          // The landing of an older version is no merge call of the PR, which stays open at its head.
+          if (row.mergeRiding?.head === m.head) break;
           row.mergeStarted = { head: m.head, at: event.at, call: m.call };
           row.mergeRefused = null;
           break;
         case "merged":
           row.mergeStarted = null;
           row.mergeQueued = null;
+          row.mergeRiding = null;
           row.mergeRefused = null;
           row.requests = [];
           it.merged = m.sha;
           break;
         case "refused": {
           row.mergeStarted = null;
+          // A refusal only a person can clear takes the PR out of its car; one of an older version is not a refusal of the head.
+          if (!m.canClear && row.mergeRiding?.head === m.head) row.mergeRiding = null;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
@@ -981,11 +987,15 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           break;
         // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
         case "ejected":
+          if (row.mergeRiding?.head === m.head) row.mergeRiding = null;
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           break;
         // Back to the queue. An ejection the train found wrong no longer holds (outcome `wrong`): its ci-fix stops, unless a newer
-        // ejection holds the PR (an `ejected` in the same pass wins).
+        // ejection holds the PR (an `ejected` in the same pass wins). With `landed`, the car landed the approved version of the PR,
+        // whose newer commits stay open: nothing of the PR ends, and it goes on at its head.
         case "left-car":
+          if (row.mergeRiding?.car === m.car) row.mergeRiding = null;
+          if (m.landed) row.mergeLanded = { ...m.landed, at: event.at };
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           if (f?.kind === "pr" && !f.merge.ejected) {
             for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.failedBatch) it.moves.push(cancelMove(t.id, event.at));
@@ -2795,6 +2805,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
 
     // 3. next().
+    // The approved version a running car keeps after someone else's push: next() reads whether the newer head waits for that car.
+    const rides = ridingOf(original, facts, evs.some((e) => e.kind === "head-moved" && !e.own));
+    if (JSON.stringify(rides) !== JSON.stringify(row1.mergeRiding ?? null)) {
+      row1 = { ...row1, mergeRiding: rides };
+      facts = { ...facts, row: { ...facts.row, mergeRiding: rides } } as Facts;
+    }
     let n = d.next(facts);
     if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
     if (task && !task.trigger.carFix && !task.trigger.outsideOnly && !(n.type === "start-task" && n.task.trigger.outsideOnly) && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
@@ -2899,18 +2915,20 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         queued = null;
         break;
     }
+    const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // Held out of the queue only by a merge pause or unread pins, at the head it was queued at: the PR stays in its car, whose
     // landing the guard refuses until next() queues it again (ItemRow.mergePaused). Every other result clears the mark.
     const was = original.mergeQueued ?? original.mergePaused ?? null;
     const paused = !queued && was && facts.kind === "pr" && was.head === facts.github.head && mergePauseOf(n) ? was : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
-    // neither does a merge pause, which keeps the PR in its car.
-    const left = was;
-    if (left && !queued && !paused && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
+    // neither does a merge pause or a version that rides on, which keep the PR in its car.
+    // The approved version rides on until next() queues the PR at that same head again (the author took the push back), or it ended.
+    const riding = n.type === "merge" || TERMINAL_STATES.includes(state) || state === "parked" ? null : row2.mergeRiding ?? null;
+    const left = was ?? original.mergeRiding ?? null;
+    if (left && !queued && !paused && !riding && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
       effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
     }
-    const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // A proposal stays open beside the workflow while its cause holds.
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
     // A person's pushing work runs beside an open question whose cause holds: the question stays while it runs (next.ts keptBeside).
@@ -2985,6 +3003,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const { outsideLeft: _left, ...kept } = withoutLandedAfter(row2, facts);
     const final: ItemRow = {
       ...kept, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, ...(paused || row2.mergePaused ? { mergePaused: paused } : {}),
+      ...(riding || row2.mergeRiding ? { mergeRiding: riding } : {}), ...(row2.mergeLanded && state === "merged" ? { mergeLanded: null } : {}),
       redMain: facts.kind === "pr" ? facts.redMain : null, ...outsideLeftOf(row2, facts), updatedAt: at,
     };
     const rowWritten = !sameRow(final, stored);

@@ -51,6 +51,7 @@ import { orderLayers } from "./order.ts";
 import { landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
+import { PUSHED_SINCE, ridesIn } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
@@ -402,7 +403,7 @@ export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
  * reuses left spare; a silent car's closed with `why.text`) and rebuilds their PRs that are still queued at the same head on `base`,
  * one layer per old car, as one layered batch whose CI starts at once, the rebuilt cars on the old cars' open PRs and the spare ones
  * (prSlots, reusePrs). A PR in
- * `o.drop`, or no longer queued at its car head, leaves (`left-car`); a PR that conflicts onto its new base with no resolution there
+ * `o.drop`, or no longer queued at its car head (one pushed to since too: a rebuilt car tests no old version), leaves (`left-car`); a PR that conflicts onto its new base with no resolution there
  * asks for one (`needs-resolution`). `why.cause` is stored on the superseded cars (the Overview page counts rebuilds by it). Returns
  * the train after.
  * Every car is built before anything is written: the old cars are superseded in the write that records the rebuilt cars (replaceCars),
@@ -467,7 +468,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       for (const m of c.members) {
         if (c.id === source?.id && onTop.has(m.number)) continue;
         if (!o.drop?.has(m.number) && queued.get(m.number)?.head === m.head) { members.push(m); continue; }
-        await leave(m, c, o.drop?.has(m.number) ? reason : "it left the merge queue");
+        await leave(m, c, o.drop?.has(m.number) ? reason : ridesIn(ctx, c, m) ? PUSHED_SINCE : "it left the merge queue");
       }
       if (members.length) layers.push({ parent: c, members });
       // Rebuilt one per old car, the car of `onTop` keeps its place.

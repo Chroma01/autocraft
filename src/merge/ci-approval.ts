@@ -8,7 +8,7 @@ import { loadChecks } from "../data/mirror/index.ts";
 import { loadRunApprovals, markRereads, notWaitingKey, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
 import type { RunApproval, RunResult, RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
-import { guardBatchRuns, type Live } from "../github/guard.ts";
+import { guardBatchRuns, type LandMember, type Live } from "../github/guard.ts";
 import { ghApproveRun, NOT_WAITING, type Writer } from "../github/write.ts";
 import type { Exec } from "../github/git.ts";
 import { slugOf } from "../owners.ts";
@@ -83,7 +83,7 @@ export function overallsFrom(prs: readonly { repo: string; number: number; head:
  * `given`: the head's row as the caller read it, and where the result goes: a caller with several batches reads and stores them together.
  * The batch pass calls it each time it finds runs waiting at the tip. Returns what it did, for the pass's log.
  */
-export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: { number: number; head: string }[], given?: { stored: RunApproval | undefined; save: (r: RunResult) => void }): Promise<string> {
+export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: readonly LandMember[], given?: { stored: RunApproval | undefined; save: (r: RunResult) => void }): Promise<string> {
   const key = headOf(batch.repo, batch.number, batch.head);
   const stored = given ? given.stored : (await loadRunApprovals(db, [{ repo: batch.repo, number: batch.number }])).get(key);
   const save = async (r: RunResult): Promise<void> => { if (given) given.save(r); else await saveRunResults(db, [r]); };

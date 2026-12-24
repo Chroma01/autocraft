@@ -4,14 +4,14 @@ import { queryDb } from "../../db/query-db.ts";
 import { ACTIVE_BATCH } from "./types.ts";
 
 /**
- * The repo's queue and paused PRs, its cars, the live tasks of the queued PRs, its default branch mark and its switches and settings, as
+ * The repo's queue, its paused PRs and those whose approved version rides in a car, its cars, the live tasks of the queued PRs, its default branch mark and its switches and settings, as
  * one text; `quiet`: every car runs its CI with no failure and no note; `tips`: the cars' tips, by car id.
  */
 export async function loadQuietState(db: Db, repo: string): Promise<{ text: string; quiet: boolean; tips: string[] }> {
   const q = queryDb(db);
   const [prs, cars, state, tasks, trip, tracked, settings] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("item_state").select(["number", "merge_head", "merge_queued_at", "merge_paused", "approved_by", "weight", "red_main"]).where("repo", "=", repo)
-      .where((eb) => eb.or([eb("merge_head", "is not", null), eb("merge_paused", "is not", null)])).orderBy("number")),
+    q.all(q.k.selectFrom("item_state").select(["number", "merge_head", "merge_queued_at", "merge_paused", "merge_riding", "approved_by", "weight", "red_main"]).where("repo", "=", repo)
+      .where((eb) => eb.or([eb("merge_head", "is not", null), eb("merge_paused", "is not", null), eb("merge_riding", "is not", null)])).orderBy("number")),
     q.all(q.k.selectFrom("merge_batches").select(["id", "state", "commit_sha", "updated_at", "pr_number", "burst_id", "summary", "first_failed_at", "fix_at"]).where("repo", "=", repo).where("state", "in", ACTIVE_BATCH).orderBy("id")),
     q.all(q.k.selectFrom("merge_repo_state").select(["main_sha", "updated_at"]).where("repo", "=", repo)),
     q.all(q.k.selectFrom("tasks").select(["id", "state"]).where("repo", "=", repo).where("state", "in", ["queued", "running"])

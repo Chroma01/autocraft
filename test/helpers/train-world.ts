@@ -8,7 +8,7 @@ import { claimMergeLane, MERGE_LANE_LEASE_MS, wakeMergeLane } from "../../src/da
 import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
 import type { Db } from "../../src/db/index.ts";
 import type { ExecResult } from "../../src/github/exec.ts";
-import { runQueue } from "../../src/merge/adapter.ts";
+import { runQueue, type ApplyMergeEvent } from "../../src/merge/adapter.ts";
 import type { RebuildOptions } from "../../src/merge/train/outside.ts";
 import type { TrainDeps } from "../../src/merge/train/types.ts";
 import type { Querier } from "../../src/mirror.ts";
@@ -26,7 +26,8 @@ const tipOn = (first: number): string => `${first}`.padEnd(40, "d");
 const JOB = 4000;
 /** The clock of the pass: a while after the PRs were approved and their car started. */
 export const PASS_AT = new Date(Date.parse(T0) + 30 * 60_000);
-const headOf = (n: number): string => `${n}`.padEnd(40, "a");
+/** The head PR `n` is queued at. */
+export const headOf = (n: number): string => `${n}`.padEnd(40, "a");
 
 /** PRs 1..n queued, in `cars` stacked cars whose CI runs on their open integration PRs; the merge lane is held by the running job JOB. */
 export async function carWorld(n: number, cars = 1): Promise<World> {
@@ -59,15 +60,16 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
 /**
  * `green`: the cars' CI is green, else it runs. `during`: run while the pass works, once a rebuild builds its cars and once a landing
  * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
+ * `heads`: the PRs GitHub shows at another head than headOf. `apply`: takes each event the pass tells.
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls };
+export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails" | "createFails"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails" | "createFails" | "heads"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
@@ -112,7 +114,7 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "
       if (q.includes("latestOpinionatedReviews")) await o.during?.();
       if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
       const nums = [...q.matchAll(/pr(\d+): pullRequest\(number: \d+\)/g)].map((m) => Number(m[1]));
-      return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
+      return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: o.heads?.get(n) ?? headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: o.heads?.get(n) ?? headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
     },
   } as unknown as Querier;
   return { exec, querier };
@@ -139,7 +141,7 @@ export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<strin
   };
   await new JobScope(JOB, () => {}).run(async () => {
     setCallContext({ jobId: JOB, step: "merge", stage: 6, cancelled: async () => false });
-    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild }, apply: async (e) => tell(e.kind) });
+    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild }, apply: async (e) => { tell(e.kind); await o.apply?.(e); } });
   });
   return { told, calls };
 }

@@ -52,6 +52,7 @@ import { queueAuthors } from "./authors.ts";
 import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
+import { PUSHED_SINCE, ridesIn } from "./riding.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
@@ -368,7 +369,8 @@ export async function carryOutTriages(ctx: PassCtx, train: Train, readings: Read
   const holder = new Map<string, Car>(stack.flatMap((c) => c.members.map((m) => [`${m.number}@${m.head}`, c] as const)));
   // A car that reads green lands with every car below it.
   const greenAt = stack.reduce((at, c, i) => (readings.get(c.id)?.state === "green" ? i : at), -1);
-  const heads = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
+  // A version that rides on after a push (PassCtx.riding) is in its car as a queued one is.
+  const heads = new Map([...(ctx.riding?.values() ?? []), ...ctx.queue].map((w) => [w.item.number, w.head]));
   const due = (t: TriageCulprits, m: CarMember): boolean => !ctx.gone?.has(`${m.number}@${m.head}`)
     && !done.some((e) => e.number === m.number && e.head === m.head && e.at >= t.task.createdAt);
   // A named PR out of the merge queue (not paused there at its head) is read from the mirror: one merged, closed or pushed to since
@@ -989,7 +991,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   // The cars end with the parts opened in their place (startLayers), so a split stopped before that write is decided again.
   const layers = parts.map((p) => p.filter(still).map((m) => ({ number: m.number, head: m.head }))).filter((l) => l.length);
   const left: MergeEvent[] = [
-    ...car.members.filter((m) => !still(m)).map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: "it left the queue or has a new head" })),
+    ...car.members.filter((m) => !still(m)).map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: car.id, reason: ridesIn(ctx, car, m) ? PUSHED_SINCE : "it left the queue or has a new head" })),
     // The cars above go back to the queue: the close rule stacks them again on the parts within the runs left.
     ...above.flatMap((c) => c.members.map((m): MergeEvent => ({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: `the car below it (${car.branch}) failed and was split` }))),
   ];
