@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip } from "./types.ts";
 import { baselineOf, provenBy, readChecks, sameFailure, type Cause, type Failed, type Reading } from "./checks.ts";
-import { due, isLong } from "./retry.ts";
+import { FOR_GOOD, due, isLong } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
 
@@ -39,7 +39,7 @@ export function look(s: Snapshot, now: number): View {
     const baseline = baselineOf(s.tips, trees, s.train);
     const reading = readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now));
     // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be.
-    const final = s.waits.some((wait) => wait.what === `rerun:${tip.sha}` && wait.last?.is === "refused");
+    const final = s.waits.some((wait) => wait.what === `rerun:${tip.sha}` && wait.last?.is === "refused" && wait.last.text.startsWith(FOR_GOOD));
     return { car, tip, reading: final ? { ...reading, failed: reading.failed.map((one) => ({ ...one, repeated: true, final })) } : reading };
   };
   return {

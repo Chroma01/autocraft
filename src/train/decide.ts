@@ -80,8 +80,9 @@ function mayLand(v: View, at: number): Landing {
   if (yes(conflict)) return { is: "no", why: "it conflicts with the default branch" };
   if (train.paused) return { is: "no", why: "the train is paused" };
   if (train.dailyLimit !== null && landedToday >= train.dailyLimit) return { is: "no", why: "the daily limit is reached" };
-  if (train.strict && behind.is === "known" && behind.value !== "nothing") return { is: "no", why: "GitHub wants it up to date" };
-  if (!yes(rooted) || !no(conflict) || (train.strict && behind.is !== "known") || bars.some(({ bar }) => bar === "unknown")) return { is: "unknown" };
+  const upToDate = no(train.strict) || (behind.is === "known" && behind.value === "nothing");
+  if (yes(train.strict) && behind.is === "known" && !upToDate) return { is: "no", why: "GitHub wants it up to date" };
+  if (!yes(rooted) || !no(conflict) || !upToDate || bars.some(({ bar }) => bar === "unknown")) return { is: "unknown" };
   const stale = bars.filter(({ bar }) => bar === "stale").map(({ id }) => id);
   return stale.length ? { is: "stale", entries: stale } : { is: "yes", pull: pull.number, over: one.reading.over.map(({ check }) => check) };
 }
@@ -213,10 +214,8 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
   const onHead = cause === "conflict";
   const first = old[0];
   if (!first || (onHead && !head)) return;
-  const gone = new Set(old.flatMap((car) => car.members).flatMap((id) => (isOut(v, id) ? [entryOf(v, id)?.pr ?? 0] : [])));
-  const stranded = strandedBy(v, old.flatMap((car) => riders(v, car)), gone);
   const groups: Group[] = old.map((car, i) => ({
-    members: riders(v, car).filter((id) => !stranded.has(id)), replaces: car.id,
+    members: riders(v, car), replaces: car.id,
     sync: onHead ? (i === 0 && below ? head : null) : (car.sync?.sha ?? null),
   }));
   const bottom = groups[0];
@@ -224,45 +223,21 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
     const half = Math.ceil(bottom.members.length / 2);
     groups.splice(0, 1, { ...bottom, members: bottom.members.slice(0, half) }, { ...bottom, sync: null, members: bottom.members.slice(half) });
   }
-  const cars = onHead && !below ? buildLine(v, groups, head ?? "", null, gone) : buildLine(v, groups, first.on, first.parent, gone);
+  const cars = onHead && !below ? buildLine(v, groups, head ?? "", null) : buildLine(v, groups, first.on, first.parent);
   if (!cars) return;
   relink(v, old, cars, cause, from === 0 ? 1 : 0, why);
-  for (const id of stranded) {
-    const entry = entryOf(v, id);
-    if (entry) tell(v, `stranded:${id}`, entry.pr, "It waits: a PR it must land after was taken out of the merge train.", "a PR in `after` went out");
-  }
-}
-
-/** The entries that must land after a PR in `gone`, directly or through another. Their PRs are added to it. */
-function strandedBy(v: View, ids: number[], gone: Set<number>): Set<number> {
-  const stranded = new Set<number>();
-  for (const id of ids) {
-    const entry = entryOf(v, id);
-    if (!entry?.after.some((number) => gone.has(number))) continue;
-    gone.add(entry.pr);
-    stranded.add(id);
-  }
-  return stranded;
 }
 
 /** The cars of these groups, one on the other. Null while a build is missing: it is asked for, lowest first. */
-function buildLine(v: View, groups: Group[], start: string, parent: string | null, gone: Set<number>): Car[] | null {
+function buildLine(v: View, groups: Group[], start: string, parent: string | null): Car[] | null {
   const cars: Car[] = [];
   let on = start;
   for (const { members, sync, replaces } of groups) {
-    let entries = members;
-    let built: Built | null = null;
-    // An entry that could not be placed leaves those behind that must land after it: then the car is built without them.
-    for (let stranded = strandedBy(v, entries, gone); !built || stranded.size; stranded = strandedBy(v, entries, gone)) {
-      entries = entries.filter((id) => !stranded.has(id));
-      if (!entries.length && !sync) break;
-      built = build(v, { on, sync, entries, probe: null, resolutions: resolutionsFor(v, entries) }, `successor of car ${replaces}`);
-      if (!built) return null;
-      const { placed, contained } = built;
-      for (const id of entries) if (!placed.includes(id) && !contained.includes(id)) gone.add(entryOf(v, id)?.pr ?? 0);
-      entries = placed;
-    }
-    if (!built || (!built.placed.length && !built.sync)) continue;
+    if (!members.length && !sync) continue;
+    const input = { on, sync, entries: members, probe: null, resolutions: resolutionsFor(v, members) };
+    const built = build(v, input, `successor of car ${replaces}`);
+    if (!built) return null;
+    if (!built.placed.length && !built.sync) continue;
     cars.push(newCar(v, built, on, cars.at(-1)?.id ?? parent, replaces));
     on = built.tip.sha;
   }
@@ -367,7 +342,7 @@ function causeInside(v: View, at: number, car: Car, failed: Failed, all: Failed[
 /** The lower half gets a run; the upper half keeps the commit and its red result. */
 function split(v: View, at: number, car: Car): void {
   const half = car.members.slice(0, Math.ceil(car.members.length / 2));
-  const [low] = buildLine(v, [{ members: half, sync: car.sync?.sha ?? null, replaces: car.id }], car.on, car.parent, new Set()) ?? [];
+  const [low] = buildLine(v, [{ members: half, sync: car.sync?.sha ?? null, replaces: car.id }], car.on, car.parent) ?? [];
   if (!low) return;
   const again = (old: Car, parent: string): Car => ({ ...old, id: nextId(v), parent, replaces: old.id, createdAt: v.now, state: "testing" });
   const upper = { ...again(car, low.id), members: car.members.filter((id) => !low.members.includes(id)), on: low.tip.sha, sync: null, base: low.tip };
@@ -461,8 +436,10 @@ function formCar(v: View): boolean {
   if (train.paused || head.is !== "known" || (top && (!yes(v.s.rooted) || top.tip?.behind.is !== "known"))) return false;
   if (v.line.filter((one) => !runIsOver(one)).length >= train.depth || v.line.some((_, at) => unexplained(v, at))) return false;
   const behind = top?.tip?.behind.is === "known" ? top.tip.behind.value : "nothing";
-  const sync = behind === "content" || (train.strict && behind === "commits") ? head.value.sha : null;
-  const syncAlone = sync !== null && v.line.some(({ reading }) => reading?.failed.length || (train.strict && reading?.passes));
+  // Whether GitHub wants the branch up to date decides what goes into the car.
+  if (behind === "commits" && train.strict.is !== "known") return false;
+  const sync = behind === "content" || (yes(train.strict) && behind === "commits") ? head.value.sha : null;
+  const syncAlone = sync !== null && v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes));
   const on = top ? top.car.tip.sha : head.value.sha;
   const ready = entries.filter((entry) => mayRide(v, entry, on)).toSorted((a, b) => a.seq - b.seq);
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
@@ -492,8 +469,6 @@ const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(
 
 function mayRide(v: View, entry: Entry, on: string): boolean {
   if (entry.state !== "waiting" || v.leaving.has(entry.id) || !readOf(v, entry.id)) return false;
-  const rides = (number: number) => v.s.entries.some((one) => one.pr === number && one.state === "riding" && !v.leaving.has(one.id));
-  if (!entry.after.every((number) => yes(v.s.afterLanded[number]) || rides(number))) return false;
   return conflictsOf(v, [entry.id], on).every((key) => isResolved(v, key));
 }
 
