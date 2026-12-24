@@ -26,7 +26,7 @@ import { loadPermissions, permKey } from "../../data/access/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { approverFailures, loadGates, loadPrMirror, saveApproverReads } from "../../data/mirror/index.ts";
 import type { Db } from "../../db/index.ts";
-import { automatic, itemId, mergeRowAt, runsAs, type ItemKey, type ItemRow } from "../../item/contract.ts";
+import { automatic, itemId, mergeRowAt, runsAs, type ItemKey, type ItemRow, type MergeRiding } from "../../item/contract.ts";
 import { freshWrite, type PermissionFn, type WriteCheck } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leasesOf, type Leases } from "../../runner/leases.ts";
@@ -39,14 +39,14 @@ import { loadTrackedRepos, readConfig, repoGates, SETTINGS, type AlongWrite } fr
 import { isFork, ownHeadRepo } from "../../github/pushable.ts";
 import { emitTogether } from "../../item/events.ts";
 import type { OutsideRef } from "../../task/contract.ts";
-import { fetchOutside, freshOutside, outsideFixesPaused, outsideLeft, outsideOpen, pushDenied } from "../../task/outside.ts";
-import { versionOf, type LivePr } from "../../task/review/discussion.ts";
+import { fetchOutside, freshOutside, outsideFixesPaused, outsideLeft, outsideOpen, pushDenied, readCovers } from "../../task/outside.ts";
+import { versionOf, type LivePr, type Version } from "../../task/review/discussion.ts";
 import { landingCheck, MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
 import { landingTree, mayStay, mergedByHand, mergedInMirror, movedOffHead } from "./by-hand.ts";
 import { heldForTriage } from "./ci.ts";
-import { carMembers, ridesIn } from "./riding.ts";
+import { carMembers, rideOf, ridesIn } from "./riding.ts";
 import { pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
@@ -176,7 +176,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
     // GitHub shows the PRs of that landing merged too: only the landing itself knows which it left out as merged by hand.
     const landed = stack.slice(0, top + 1);
     const rode = new Map(landed.flatMap((c) => c.members.flatMap((m) => (ridesIn(ctx, c, m) ? [[m.number, null] as const] : []))));
-    after = await record(ctx, train, landed, mainHead, await movedOff(ctx, landed.flatMap((c) => c.members), rode), await landingByHand(ctx.db, ctx.repo, stack[top]!.tip));
+    after = await record(ctx, train, landed, mainHead, await movedOff(ctx, landed.flatMap((c) => c.members), mainHead, rode), await landingByHand(ctx.db, ctx.repo, stack[top]!.tip));
   } else {
     const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
     if (stale.length) {
@@ -362,7 +362,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       ctx.log(`  ${what}: the default branch at ${short(plan.expected)} holds ${short(tip)} already; recorded as landed`);
       const at = ctx.now.toISOString();
       const done = plan.kind === "car" ? cars : await openBurst(ctx.db, [{ repo, base: plan.expected, tip, below: null, root: plan.expected, members, state: "checking", summary: SINGLE_NOTE }], at, `train:${repo}:${at}`);
-      return await record(ctx, train, done, plan.expected, await movedOff(ctx, members, g.moved), await landingByHand(ctx.db, repo, tip));
+      return await record(ctx, train, done, plan.expected, await movedOff(ctx, members, plan.expected, g.moved), await landingByHand(ctx.db, repo, tip));
     }
     if (plan.kind === "single" && k.kind !== "ff" && k.kind !== "merge") {
       ctx.log(`  ${what}: does not merge onto the default branch at ${short(plan.expected)}; not landed`);
@@ -535,7 +535,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     ctx.log(mergeSha
       ? `merge ${repo}: ${short(tip)} merged onto the default branch at ${short(plan.expected)} as ${short(mergeSha)} (${landing.map((c) => c.branch).join(", ")})`
       : `merge ${repo}: the default branch fast-forwarded to ${short(tip)} (${landing.map((c) => c.branch).join(", ")})`);
-    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members, g.moved), new Set(byHand.map((m) => m.number)), { w, group, rows: check?.rows() ?? [], leases });
+    return await record(ctx, train, landing, mergeSha ?? tip, await movedOff(ctx, members, mergeSha ?? tip, g.moved), new Set(byHand.map((m) => m.number)), { w, group, rows: check?.rows() ?? [], leases });
   } finally {
     await release();
   }
@@ -594,7 +594,9 @@ type LiveReading = { out: string } | { unread: string } | { open: OutsideRef[] }
  * whose outside reads failed REVIEW_READ_FAILURES times at its head lands without them. When GitHub's rate limit holds back a read, what was read
  * until then is stored and told, and its error is thrown.
  * A member its car keeps although its PR was pushed to (`car`) is judged by the findings on the version that lands (discussion.ts
- * versionOf). That reading says nothing of the PR's head, so it is not stored or told.
+ * versionOf), as they stood when it began to ride (ItemRow.mergeRiding). That reading says nothing of the PR's head, so it is not
+ * stored or told. A push the item core has not taken in yet leaves the member for the next pass. The items of such members are read
+ * once, none when there is none.
  */
 async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember)[], own: (login: string | null) => boolean, leases: Leases): Promise<Map<number, LiveReading>> {
   const { db, repo } = ctx;
@@ -602,10 +604,7 @@ async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember
   const instructed = new Map([...ctx.queue, ...(ctx.riding?.values() ?? [])].map((w) => [w.item.number, w.instructed]));
   const reads: LandingReads = { repo, at: ctx.now.toISOString(), gates: [], gatesFailed: [], outside: [], outsideFailed: [] };
   const out = new Map<number, LiveReading>();
-  const fetched: { m: CarMember; at: string; pr: LivePr; older: boolean }[] = [];
-  // The cache holds every commit of a version that lands (the car's tip is in it): one it lacks is of the newer commits. A check that fails keeps the finding.
-  const holds = async (head: string, commit: string): Promise<boolean> =>
-    (await ctx.git.hasCommit(commit)) && (await ctx.git.git(["merge-base", "--is-ancestor", commit, head])).code !== 1;
+  const read: { m: CarMember & LandMember; at: string; pr: LivePr }[] = [];
   const failed = new Map<number, { error: string; moved?: true }>();
   let limit: { error: unknown } | null = null;
   try {
@@ -619,21 +618,28 @@ async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember
       // Each reading's own time: a reading taken since the pass started would replace one stamped with the pass's (outsideReadRows).
       const at = ctx.deps.now().toISOString();
       const o = await fetchOutside(q, item, m.head, isRateLimited, m.car !== undefined);
-      if (o.ok) {
-        const older = !!o.pr.headRefOid && o.pr.headRefOid !== m.head;
-        fetched.push({ m, at, older, pr: older ? await versionOf(o.pr, m.head, (commit) => holds(m.head, commit)) : o.pr });
-        continue;
-      }
+      if (o.ok) { read.push({ m, at, pr: o.pr }); continue; }
       failed.set(m.number, o);
       if (!o.moved) reads.outsideFailed.push({ item, head: m.head, at });
     }
   } catch (error) {
     limit = { error };
   }
+  const movedTo = (f: { m: CarMember; pr: LivePr }): string | null => (f.pr.headRefOid && f.pr.headRefOid !== f.m.head ? f.pr.headRefOid : null);
+  const pushed = read.filter((f) => movedTo(f) !== null || ctx.riding?.get(f.m.number)?.head === f.m.head);
+  const rows = pushed.length ? await loadItemRows(db, pushed.map((f) => ({ repo, number: f.m.number }))) : new Map<string, ItemRow>();
+  const fetched: { m: CarMember; at: string; pr: LivePr; rides: boolean }[] = [];
+  for (const f of read) {
+    const { m, at, pr } = f;
+    const ride = rideOf(rows.get(itemId({ repo, number: m.number })), m), now = movedTo(f);
+    if (ride) fetched.push({ m, at, rides: true, pr: await versionOf(pr, versionIn(ctx, ride, now)) });
+    else if (now === null) fetched.push({ m, at, rides: false, pr });
+    else failed.set(m.number, { error: `GitHub gave head ${short(now)}, not ${short(m.head)}`, moved: true });
+  }
   for (const [i, r] of (await outsideOpen(db, repo, fetched.map((f) => f.pr), own)).entries()) {
-    const { m, at, older } = fetched[i]!;
+    const { m, at, rides } = fetched[i]!;
     if (r.held) { limit ??= { error: new Error(r.held) }; continue; }
-    if (!older) reads.outside.push({ item: { repo, number: m.number }, head: m.head, open: r.open, at });
+    if (!rides) reads.outside.push({ item: { repo, number: m.number }, head: m.head, open: r.open, at });
     out.set(m.number, { open: r.open });
   }
   const stored = await saveLandingReads(db, reads, leases.take);
@@ -648,6 +654,17 @@ async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember
     out.set(number, { open: [] });
   }
   return out;
+}
+
+/** The riding version `ride` as versionOf judges the discussion on it; `now`: the newer head GitHub shows. */
+function versionIn(ctx: PassCtx, ride: MergeRiding, now: string | null): Version {
+  const open = new Set(ride.outside?.open ?? []);
+  return {
+    head: ride.head, at: ride.at, newer: now === null ? ride.newer : [...ride.newer, now],
+    // The cache holds every commit of a version that lands: the car's tip is on it. A check that fails counts the commit in.
+    within: async (commit) => (await ctx.git.hasCommit(commit)) && (await ctx.git.git(["merge-base", "--is-ancestor", commit, ride.head])).code !== 1,
+    closed: (id, posted) => ride.outside !== null && readCovers(ride.outside.at, posted) && !open.has(id),
+  };
 }
 
 /**
@@ -677,9 +694,12 @@ async function landBlocks(ctx: PassCtx, members: readonly (CarMember & LandMembe
     if ("out" in r) { b.out.set(m.number, r.out); continue; }
     if ("unread" in r) { b.unread.set(m.number, r.unread); continue; }
     const row = rowOf(m);
-    const fresh = row?.approved ? freshOutside(r.open, row.parts) : [];
+    // On a version that rides, only what was settled and tried before it began to counts: later work is on the newer commits.
+    const ride = rideOf(rows.get(itemId({ repo, number: m.number })), m);
+    const fresh = ride ? r.open.filter((f) => !ride.settled.some((x) => x.id === f.id && x.at >= f.at)) : row?.approved ? freshOutside(r.open, row.parts) : [];
     if (!row?.approved || !fresh.length) continue;
-    if (!outsideLeft({ fresh, tasks: tasks!.get(itemId(row.item)) ?? [], approvedAt: row.approved.at, head: m.head, ...holds!(row) })) b.out.set(m.number, "new outside review findings wait for a fix-up");
+    const tried = (tasks!.get(itemId(row.item)) ?? []).filter((x) => !ride || x.createdAt < ride.since);
+    if (!outsideLeft({ fresh, tasks: tried, approvedAt: row.approved.at, head: m.head, ...holds!(row) })) b.out.set(m.number, "new outside review findings wait for a fix-up");
   }
 
   const left = members.filter((m) => !b.out.has(m.number) && !b.unread.has(m.number));
@@ -741,21 +761,23 @@ async function fixHoldsOf(ctx: PassCtx, items: readonly ItemKey[]): Promise<(row
  * The members GitHub shows at another head after the push, with that head (pushed to while their car ran, or between guardLand and the
  * fast-forward): their commits up to the landed head are on the default branch, the newer ones are not. A PR GitHub shows merged, or
  * still at the landed head (it marks it merged shortly), landed; so does one whose read failed, which the sweep and the mirror revive
- * if GitHub keeps it open, unless `known` has it: the PRs seen at another head before the push, with that head when it was read.
+ * if GitHub keeps it open, and one at another head that the landed commit `sha` holds. A failed read lands none that `known` has: the PRs seen at another head before the push, with that head when it was read.
  * One read of all of them; the members at another head are read again with their checks, which stores their new heads.
  * The reads go through the client for reads after a push (`afterLanding`), which the pass's reserve does not hold back: only
  * GitHub's own limit fails them.
  */
-async function movedOff(ctx: PassCtx, members: readonly CarMember[], known: ReadonlyMap<number, string | null> = new Map()): Promise<Map<number, string | null>> {
+async function movedOff(ctx: PassCtx, members: readonly CarMember[], sha: string, known: ReadonlyMap<number, string | null> = new Map()): Promise<Map<number, string | null>> {
   const querier = ctx.deps.afterLanding ?? ctx.deps.querier;
   const live = liveOf(ctx.db, querier);
   const out = new Map<number, string | null>(known);
   let heads: Awaited<ReturnType<NonNullable<typeof live.heads>>>;
+  // A head the landed commit holds (the author took commits back) has nothing that did not land.
+  const holds = async (head: string): Promise<boolean> => (await ctx.git.hasCommit(head).catch(() => false)) && (await ctx.git.git(["merge-base", "--is-ancestor", head, sha])).code === 0;
   try { heads = await live.heads!(ctx.repo, members.map((m) => m.number)); } catch { return out; }
   for (const m of members) {
     const r = heads.get(m.number);
     if (!r) continue;
-    if (r.state === "MERGED" || r.head === m.head) out.delete(m.number);
+    if (r.state === "MERGED" || r.head === m.head || await holds(r.head)) out.delete(m.number);
     else out.set(m.number, r.head);
   }
   if (out.size) await refreshChecks(ctx.db, querier, ctx.repo, [...out.keys()]).catch(() => null);

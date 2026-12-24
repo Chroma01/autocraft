@@ -186,7 +186,12 @@ export const OUTSIDE_BODY_CHARS = 4000;
  * (planned), or was given its outcome since that comment. A planned part dropped as unconfirmed settles nothing.
  */
 export const settledBy = (parts: readonly Part[]) => (id: string, at: string): boolean =>
-  parts.some((p) => p.outside?.id === id && !(leftOut(p) && p.outside.unconfirmed === "again") && (p.state === "planned" || p.outside.at >= at));
+  parts.some((p) => p.outside?.id === id && settles(p) && (p.state === "planned" || p.outside.at >= at));
+const settles = (p: Part): boolean => !(leftOut(p) && p.outside.unconfirmed === "again");
+
+/** The outside findings the parts gave an outcome (settledBy without those being made), each with the newest comment that outcome covered. */
+export const settledFindings = (parts: readonly Part[]): { id: string; at: string }[] =>
+  parts.flatMap((p) => (p.outside && settles(p) && p.state !== "planned" ? [{ id: p.outside.id, at: p.outside.at }] : []));
 
 /**
  * The outside findings fix task `task` lists. A task lists once: its first run reads them live, keeps those not settled on the item,

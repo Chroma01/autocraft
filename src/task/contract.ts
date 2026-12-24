@@ -174,6 +174,11 @@ export type TaskTrigger = {
    * the PR's diff there (a conflict resolution), beside any `carFixes`.
    */
   reviewed?: string;
+  /**
+   * `review` post-merge of a PR that closed after a merge train car had landed an approved version of it: that version's head. The
+   * review reads what its merge landed (own-diffs.ts landedVersionDiff); the PR's newer commits did not land.
+   */
+  landed?: string;
   /** `review` fix-check: the fix task whose own diff it reads; `parts` are the parts that fix targeted. */
   fixTask?: number;
   /**

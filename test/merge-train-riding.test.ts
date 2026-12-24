@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { loadItemRow } from "../src/data/item/index.ts";
-import { loadTrain } from "../src/data/merge/index.ts";
+import { countMerges, loadTrain } from "../src/data/merge/index.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
 import { views } from "../src/item/view.ts";
@@ -34,11 +34,11 @@ async function push(w: World): Promise<void> {
   await reduceItem(w.db, { item: PR, at: at(1), kind: "head-moved", head: NEW, own: false } as never);
 }
 
-/** One merge pass with GitHub showing PR 1 at the new head; its events go to the item core. */
-async function pass(w: World, green: boolean): Promise<{ events: MergeEvent[]; writes: string[] }> {
+/** One merge pass with GitHub showing PR 1 at `head`; its events go to the item core. */
+async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
   const events: MergeEvent[] = [];
   const { calls } = await asJob(w.db, () => onePass(w.db, {
-    green, heads: new Map([[1, NEW]]), ...(process.env.LOG ? { log: console.log } : {}),
+    green, heads: new Map([[1, head]]), ...o, ...(process.env.LOG ? { log: console.log } : {}),
     apply: async (event) => { events.push(event); await reduceItem(w.db, { item: event.item, at: at(5), kind: "merge-event", event }); },
   }));
   return { events, writes: calls.writes };
@@ -73,6 +73,7 @@ test("a car lands the approved version of a PR its author pushed to, and the PR 
 
 test("a push the mirror does not show yet does not hold the landing back, nor count as merged", async () => {
   const w = await carWorld(2);
+  await w.db.prepare("INSERT INTO item_reads (repo, number, synced_at) VALUES ('app', 1, ?) ON CONFLICT (repo, number) DO UPDATE SET synced_at = excluded.synced_at").run(at(0));
   const landed = await pass(w, true);
   assert.ok(landed.writes.some((x) => x.startsWith(`push ${TIP}:`)));
   assert.deepEqual(landed.events.filter((e) => e.kind === "merged").map((e) => e.item.number), [2]);
@@ -115,10 +116,114 @@ test("the reviewed new head waits for the car that holds the old one, and joins 
   await w.db.close();
 });
 
-test("a landed version is judged by the findings on it: those on newer commits are left out, one the push outdated still counts", async () => {
-  const thread = (id: string, commit: string, isOutdated = false) => ({ id, isOutdated, head: { nodes: [{ id: `${id}c`, originalCommit: { oid: commit } }] } });
-  const pr: LivePr = { headRefOid: NEW, reviews: { nodes: [{ id: "r-old", commit: { oid: "h0" } }, { id: "r-new", commit: { oid: NEW } }] }, reviewThreads: { nodes: [thread("at", "h1", true), thread("before", "h0", true), thread("new", NEW)] } };
-  const v = await versionOf(pr, "h1", async (c) => c === "h0");
-  assert.deepEqual(v.reviews!.nodes!.map((r) => r.id), ["r-old"]);
-  assert.deepEqual(v.reviewThreads!.nodes!.map((x) => [x.id, x.isOutdated]), [["at", false], ["before", true]]);
+test("the approved version is judged by what was open on it, whatever the newer commits outdated, resolved or dismissed", async () => {
+  const thread = (id: string, commit: string, createdAt: string, more: object = {}) => ({ id, isOutdated: false, isResolved: false, ...more, head: { nodes: [{ id: `${id}c`, createdAt, originalCommit: { oid: commit } }] } });
+  const EARLY = at(-60), LATE = at(10);
+  const pr: LivePr = {
+    headRefOid: NEW,
+    reviews: { nodes: [
+      { id: "dismissed", state: "DISMISSED", createdAt: LATE, commit: { oid: "h1" } }, { id: "on-new", state: "COMMENTED", createdAt: LATE, commit: { oid: NEW } },
+      { id: "approves-new", state: "APPROVED", createdAt: LATE, commit: { oid: "unknown" } },
+    ] },
+    reviewThreads: { nodes: [
+      thread("outdated", "h1", LATE, { isOutdated: true }), thread("replaced", "gone", EARLY, { isOutdated: true }), thread("resolved", "h1", LATE, { isResolved: true }),
+      thread("closed-before", "h0", EARLY, { isOutdated: true }), thread("unknown", "between", LATE), thread("on-new", NEW, LATE),
+    ] },
+  };
+  // The reading at the approved version was taken before LATE and did not have `closed-before` open.
+  const v = await versionOf(pr, { head: "h1", at: at(0), newer: [NEW], within: async (c) => c === "h0", closed: (id, posted) => id === "closed-before" && posted === EARLY });
+  assert.deepEqual(v.reviews!.nodes!.map((r) => [r.id, r.state]), [["dismissed", "COMMENTED"]]);
+  assert.deepEqual(v.reviewThreads!.nodes!.map((x) => [x.id, x.isOutdated || x.isResolved]), [["outdated", false], ["replaced", false], ["resolved", false], ["closed-before", true], ["unknown", false]]);
+});
+
+const UNGRANTED: Record<string, string> = {
+  "a hold": "parked_kind = 'hold', parked_by = 'maint', parked_at = '2026-01-01T00:00:00Z', state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL",
+  "a release": "goal = NULL, approved_by = NULL, approved_at = NULL, started_by = NULL, started_at = NULL, state = 'idle', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL",
+  "a withdrawn approval": "approved_by = NULL, approved_at = NULL",
+};
+for (const [what, set] of Object.entries(UNGRANTED)) {
+  test(`${what} by a writer that leaves the riding mark in place still keeps the version from landing`, async () => {
+    const w = await carWorld(2);
+    await push(w);
+    await w.db.prepare(`UPDATE item_state SET ${set} WHERE repo = 'app' AND number = 1`).run();
+    assert.equal((await row(w)).mergeRiding?.head, headOf(1), "the mark is still there");
+    const { writes } = await pass(w, true);
+    assert.ok(!writes.some((x) => x.includes(TIP)), "the car that holds it does not land");
+    await w.db.close();
+  });
+}
+
+const command = (w: World, min: number, c: object) =>
+  reduceItem(w.db, { item: PR, at: at(min), key: `comment:${min}`, kind: "command", by: { login: "maint", at: at(min), via: "github" }, commands: [c], text: "x" } as never);
+const DO = { word: "do", instructions: "rename the flag", form: "push" };
+
+test("a force-push back to the approved version leaves it landing, and work a maintainer asks for on it takes it out", async () => {
+  for (const asks of [false, true]) {
+    const w = await carWorld(2);
+    await push(w);
+    // The newer head was accepted, so the approved one owes a review again: the branch going back starts AutoCraft's own work.
+    await w.db.prepare("UPDATE item_state SET accepted_head = ? WHERE number = 1").run(NEW);
+    await mirrorAt(w, headOf(1));
+    await reduceItem(w.db, { item: PR, at: at(3), kind: "head-moved", head: headOf(1), own: false } as never);
+    assert.equal((await row(w)).mergeRiding?.head ?? (await row(w)).mergeQueued?.head, headOf(1));
+    if (asks) await command(w, 4, DO);
+    const { events, writes } = await pass(w, !asks, headOf(1));
+    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), !asks);
+    assert.deepEqual(events.filter((e) => e.kind === (asks ? "left-car" : "merged")).map((e) => e.item.number), asks ? [1] : [1, 2]);
+    await w.db.close();
+  }
+});
+
+test("work asked for on the newer commits leaves the approved version in its car", async () => {
+  const w = await carWorld(2);
+  await push(w);
+  await command(w, 4, DO);
+  assert.equal((await row(w)).mergeRiding?.head, headOf(1));
+  await w.db.close();
+});
+
+test("only a read of the checks newer than the mirror's shows a push", async () => {
+  for (const [read, rides] of [[at(-10), false], [at(10), true]] as const) {
+    const w = await carWorld(2);
+    await w.db.prepare("INSERT INTO item_reads (repo, number, synced_at) VALUES ('app', 1, ?) ON CONFLICT (repo, number) DO UPDATE SET synced_at = excluded.synced_at").run(at(0));
+    await w.db.prepare("UPDATE pr_checks SET head_oid = ?, fetched_at = ? WHERE repo = 'app' AND number = 1").run(NEW, read);
+    await recheckItem(w.db, PR, at(11), "recheck");
+    assert.equal(!!(await row(w)).mergeRiding, rides);
+    await w.db.close();
+  }
+});
+
+test("a finding on the approved version keeps it from landing, also once work on the newer commits settled or resolved it", async () => {
+  const w = await carWorld(2);
+  await push(w);
+  const leak = { id: "T1", isResolved: true, resolvedBy: { login: "maint" }, isOutdated: true, path: "a.rs", line: 3, head: { nodes: [{ id: "C1", author: { login: "maint", __typename: "User" }, createdAt: at(1), publishedAt: at(1), body: "this leaks the token", originalCommit: { oid: headOf(1) } }] }, tail: { nodes: [] } };
+  const part = { n: 1, source: "outside", title: "x", detail: "x", blocking: false, state: "fixed", fixedAt: NEW, outside: { id: "T1", kind: "thread", login: "maint", access: "write", url: null, at: at(1) } };
+  await w.db.prepare("UPDATE item_state SET parts = ? WHERE number = 1").run(JSON.stringify([part]));
+  const { events, writes } = await pass(w, true, NEW, { threads: new Map([[1, [leak]]]) });
+  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)));
+  assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1]);
+  await w.db.close();
+});
+
+test("a PR closed after its approved version landed gets the post-merge review of that version, which counts toward the daily limit", async () => {
+  const w = await carWorld(2);
+  await push(w);
+  await pass(w, true);
+  assert.equal(await countMerges(w.db, { since: "2026-01-01T00:00:00.000Z" }), 2);
+  await w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, pushed_head, created_at, ended_at) VALUES ('app', 1, 'fix', NULL, 1, '{}', 'h0', 'done', 'pushed', ?, ?, ?)").run(headOf(1), at(-5), at(-4));
+  await w.db.prepare("UPDATE items SET state = 'CLOSED' WHERE number = 1").run();
+  await reduceItem(w.db, { item: PR, at: at(20), kind: "closed" } as never);
+  const landed = (await row(w)).mergeLanded!;
+  assert.deepEqual((await w.rows("SELECT head_at_start, trigger FROM tasks WHERE number = 1 AND scope = 'post-merge'")).map((t) => [t.head_at_start, JSON.parse(t.trigger as string).landed]), [[landed.sha, headOf(1)]]);
+  await w.db.close();
+});
+
+test("a PR whose author only took commits back is recorded merged: the landing holds everything its branch has", async () => {
+  const w = await carWorld(2);
+  await push(w);
+  const { events } = await pass(w, true, NEW, { back: true });
+  assert.deepEqual(events.filter((e) => e.kind === "merged").map((e) => e.item.number), [1, 2]);
+  assert.deepEqual(await w.rows("SELECT number FROM merges ORDER BY number"), [{ number: 1 }, { number: 2 }]);
+  assert.equal((await row(w)).state, "merged");
+  await w.db.close();
 });

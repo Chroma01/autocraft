@@ -728,8 +728,16 @@ export type MergeQueued = { head: string; at: string };
  * The approved version of a PR that stays in a merge car after someone pushed newer commits (ItemRow.mergeRiding): car `car`, whose
  * CI had started, holds the PR at `head`, which was queued at `at` under the approval `approved`. The car lands that version, and the
  * newer commits stay in the open PR, which goes through its reviews at its new head meanwhile.
+ *
+ * The landing judges other reviewers' findings on that version by how things stood when it began to ride (`since`), as work on the
+ * newer commits says nothing of it: `settled`, the findings the item's parts had settled by then (id, and the newest comment that
+ * outcome covered); `outside`, the newest reading of the open findings at `head` (when, and their ids), null when there was none;
+ * `newer`, the heads the PR was seen at since, whose findings are not that version's.
  */
-export type MergeRiding = { car: number; head: string; at: string; approved: By };
+export type MergeRiding = {
+  car: number; head: string; at: string; approved: By; since: string;
+  settled: { id: string; at: string }[]; outside: { at: string; open: string[] } | null; newer: string[];
+};
 /** The newest approved version of the open PR a merge car landed (ItemRow.mergeLanded): `head`, on the default branch since its commit `sha`. */
 export type MergeLanded = { head: string; sha: string; at: string };
 
@@ -1281,6 +1289,8 @@ export type ReviewFacts = {
    * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
    */
   personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
+  /** The newest reading of the PR's open outside findings that worked, at whatever head. */
+  outsideReading?: { head: string; at: string; open: string[] };
   /**
    * A PR approved for merge: its open outside findings at the head (src/task/outside.ts). `read`: a reading is stored at the head (a
    * failed read counts: nothing waits on it), or the read was sent there (src/item/next.ts outsideReadEffect). `fresh`: the findings
@@ -1424,11 +1434,13 @@ export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: read
 
 /**
  * The row as the merge of the PR at `head` sees it, or null when that version may not land: the row itself while it is queued at
- * `head`, or, for car `car`, the row with the approval that version was given while it rides there (ItemRow.mergeRiding).
+ * `head`, or, for car `car`, the row with the approval that version was given while it rides there (ItemRow.mergeRiding). A row that is
+ * held, ended, or no longer approved for merge rides in nothing, whatever mark it still has: a writer that does not know the mark leaves it.
  */
 export function mergeRowAt(row: ItemRow | null | undefined, head: string, car?: number): ItemRow | null {
   if (!row) return null;
   if (row.mergeQueued?.head === head) return row;
+  if (row.parked || row.goal !== "merge" || !row.approved || TERMINAL_STATES.includes(row.state)) return null;
   const r = row.mergeRiding;
   return r && r.head === head && r.car === car ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
 }
@@ -1584,7 +1596,7 @@ export type PrFacts = FactsBase & {
   /** `authorActiveAt`: the author's last push or comment on the item (check 6a). */
   /** `defaultHead`: the default branch's latest head the mirror read; null before the first read. */
   /** `ownHead`: the head repository is the pipeline account's fork (a PR AutoCraft opened on the legacy identity). */
-  /** `checksHead`: the head the PR's stored checks are at when it is not `head`: a read of GitHub that ran ahead of the mirror, or one still to come. */
+  /** `checksHead`: the head the PR's stored checks are at, when it is not `head` and they were read after the mirror last read the PR. */
   /** `ownPr`: the PR's GitHub author is one of AutoCraft's logins (its implementations, carries and red-main PRs alike). */
   github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean; checksHead?: string };
   /** AutoCraft writes as the GitHub App (src/github/identity.ts), which GitHub lets push no workflow change to a fork. */

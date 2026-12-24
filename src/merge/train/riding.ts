@@ -2,7 +2,7 @@
 // lands exactly that one, and the PR stays open with its newer commits. Only a car that is not rebuilt keeps such a member: a rebuild,
 // or a car whose CI has not started, takes queued PRs alone (outside.ts rebuildFrom), so no CI is spent on an old version.
 import type { LandMember } from "../../github/guard.ts";
-import { automatic, itemId, mergeRowAt, type ItemRow } from "../../item/contract.ts";
+import { automatic, itemId, mergeRowAt, type ItemRow, type MergeRiding } from "../../item/contract.ts";
 import { mayStay } from "./by-hand.ts";
 import type { Car, CarMember, PassCtx } from "./types.ts";
 
@@ -22,6 +22,10 @@ export const ridesIn = (ctx: Pick<PassCtx, "riding">, car: Pick<Car, "id">, m: P
  */
 export const carMembers = (car: Car): (CarMember & LandMember)[] =>
   car.members.map((m) => (car.state === "open" && car.burstId !== null && mayStay(car, m) ? { ...m, car: car.id } : m));
+
+/** The ride member `m` lands by, from its item row as read now; null when the PR is queued at that head, or may not land there. */
+export const rideOf = (row: ItemRow | undefined, m: LandMember): MergeRiding | null =>
+  (row && row.mergeQueued?.head !== m.head && mergeRowAt(row, m.head, m.car) ? row.mergeRiding ?? null : null);
 
 /**
  * The verdicts of `car`'s members for a CI write of the car (guardRepo `members`), from their item rows; null when one is neither in the

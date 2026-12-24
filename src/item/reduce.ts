@@ -20,7 +20,7 @@ import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
-import { ridingOf } from "./riding.ts";
+import { ridesOn, ridingOf } from "./riding.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { commentPieces } from "../github/note.ts";
@@ -2854,7 +2854,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // The goal work's update reached the head: the tie ends.
     const tie = row2.updateFirst;
     if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
-    if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
+    if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && (original.state === "merged" || original.mergeLanded)) {
       effects.push(...await postMergeEffects(db, item, task.id, end.result, lows, samePlaces));
     }
     let queued = row2.mergeQueued;
@@ -2923,8 +2923,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
     // neither does a merge pause or a version that rides on, which keep the PR in its car.
-    // The approved version rides on until next() queues the PR at that same head again (the author took the push back), or it ended.
-    const riding = n.type === "merge" || TERMINAL_STATES.includes(state) || state === "parked" ? null : row2.mergeRiding ?? null;
+    const ride = row2.mergeRiding ?? null;
+    const riding = ride && !TERMINAL_STATES.includes(state) && state !== "parked" && ridesOn(ride, facts, n, { before: original, row: it.row, asked: it.tasks, said: evs.some((e) => e.kind === "command" || e.kind === "answer") }) ? ride : null;
     const left = was ?? original.mergeRiding ?? null;
     if (left && !queued && !paused && !riding && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
       effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
@@ -2978,6 +2978,16 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       if (sha && due) {
         const trigger = { ...(carFixes.length ? { carFixes } : {}), ...(due.reviewed ? { reviewed: due.reviewed } : {}) };
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: sha }, at);
+        started = true;
+      }
+    }
+    // Closed with an approved version landed (ItemRow.mergeLanded): the merge of that version has its follow-ups and its post-merge review
+    // now, as nothing more of the PR merges. The landing's own event may come after the close.
+    const landed = state === "closed" && facts.kind === "pr" && (entering("closed") || !original.mergeLanded) ? row2.mergeLanded : null;
+    if (landed) {
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
+      if (await d.postMergeReviewDue(db, original, landed.sha, { landed: landed.head })) {
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: { landed: landed.head }, requestedBy: null, headAtStart: landed.sha }, at);
         started = true;
       }
     }

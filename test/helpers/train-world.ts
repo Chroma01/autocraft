@@ -60,16 +60,16 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
 /**
  * `green`: the cars' CI is green, else it runs. `during`: run while the pass works, once a rebuild builds its cars and once a landing
  * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
- * `heads`: the PRs GitHub shows at another head than headOf. `apply`: takes each event the pass tells.
+ * `heads`: the PRs GitHub shows at another head than headOf. `back`: what lands holds those heads (commits were taken back). `threads`: the review threads of a PR. `apply`: takes each event the pass tells.
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails" | "createFails" | "heads"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails" | "createFails" | "heads" | "threads" | "back"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
@@ -78,6 +78,8 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "
   const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null };
   const exec: TrainDeps["exec"] = async (cmd, args) => {
     if (cmd !== "gh") {
+      const of = args.indexOf("--is-ancestor");
+      if (of >= 0 && !o.back && [...(o.heads?.values() ?? [])].includes(args[of + 1]!)) return { code: 1, stdout: "", stderr: "" };
       if (args.includes("push") && o.pushFails?.(args[args.length - 1]!)) return { code: 1, stdout: "", stderr: "the remote end hung up unexpectedly" };
       if (args.includes("push")) calls.writes.push(`push ${args[args.length - 1]}`);
       return ok("");
@@ -109,8 +111,8 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "
   };
   const querier: Querier = {
     spent: 0, remaining: 5000,
-    async query(q: string) {
-      if (q.includes("reviewThreads")) return { repository: { pullRequest: { author: null, comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+    async query(q: string, vars?: { number?: number }) {
+      if (q.includes("reviewThreads")) return { repository: { pullRequest: { author: null, headRefOid: vars?.number === undefined ? undefined : o.heads?.get(vars.number) ?? headOf(vars.number), comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: o.threads?.get(vars?.number ?? 0) ?? [] } } } };
       if (q.includes("latestOpinionatedReviews")) await o.during?.();
       if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
       const nums = [...q.matchAll(/pr(\d+): pullRequest\(number: \d+\)/g)].map((m) => Number(m[1]));

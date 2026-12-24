@@ -354,14 +354,16 @@ export async function followUpCapHold(db: Db, row: EffectRow, now: string): Prom
  * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
  * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. A review part still
  * planned at the merge (a finding no fix-up made before a hand merge) also makes it due, and it then reads the whole change.
- * Null: not due. `given`: the item's reads, when the caller made them.
+ * `landed`: only this version of the PR landed, exactly as it was, and the PR closed with newer commits: none is due when a pre-merge
+ * review read that head. Null: not due. `given`: the item's reads, when the caller made them.
  */
-export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
+export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean; landed?: string } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
   void mergedSha;
   if (!row.approved) return null;
   const [hush, tasks] = given ? [given.quiet, given.tasks] : await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
   if (hush) return null;
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
+  if (o.landed && tasks.some((t) => t.kind === "review" && t.scope === "pre-merge" && t.state === "done" && t.outcome === "replied" && (t.result?.steeredTo ?? t.headAtStart) === o.landed)) return null;
   // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the
   // post-merge review reads the whole change then, so that finding is filed or fixed from its result.
   const unfixed = !!o.reviewed && row.parts.some((p) => p.state === "planned" && p.source === "review");

@@ -788,6 +788,10 @@ export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">,
   return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), ...(newer !== undefined && { newer }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }
 
+/** ReviewFacts.outsideReading. */
+const outsideReadingOf = (r: OutsideRead | undefined): Pick<ReviewFacts, "outsideReading"> =>
+  (r?.head && r.at && r.open ? { outsideReading: { head: r.head, at: r.at, open: r.open.map((f) => f.id) } } : {});
+
 /** ReviewFacts.changeType from the reviews since the start (newest first) and those that cover the head. */
 function changeTypeOf(reviews: readonly Task[], covering: readonly Task[]): Pick<ReviewFacts, "changeType"> {
   for (const t of reviews) {
@@ -2721,7 +2725,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
       authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
       maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
-      ...(stored && stored.head_oid !== head ? { checksHead: stored.head_oid } : {}),
+      ...(stored && stored.head_oid !== head && readAt && Date.parse(stored.fetched_at) > Date.parse(readAt) ? { checksHead: stored.head_oid } : {}),
       // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
       ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
     };
@@ -2737,7 +2741,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
-      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
+      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...outsideReadingOf(outsideReads.get(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
         fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),
         pushDenied: pushDenied(github), own: (login) => ours.has(plainLogin(login)), now,
       }) }) },
