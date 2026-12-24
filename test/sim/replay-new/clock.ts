@@ -1,0 +1,37 @@
+// The replay's clock: the wall clock plus an offset, which the parent moves on while nothing works. Every Date of a process that loads
+// this module reads it. In a worker the train's own polls of a job's answer, and its holds on jobs, go by this clock too.
+export const Wall = globalThis.Date;
+let offset = Number(process.env.REPLAY_OFFSET ?? 0);
+type Timer = { at: number; every: number; go: () => void };
+const polls = new Set<Timer>(), holds = new Set<Timer>();
+
+export const clockOffset = (): number => offset;
+/** How many polls wait for the clock. */
+export const waiting = (): number => polls.size;
+export const setOffset = (ms: number): void => {
+  offset = ms;
+  for (const p of polls) if (p.at <= Date.now()) { polls.delete(p); p.go(); }
+  for (const h of holds) if (h.at <= Date.now()) { h.at = Date.now() + h.every; h.go(); }
+};
+
+globalThis.Date = class extends Wall {
+  constructor(...a: unknown[]) { if (a.length) super(...(a as [number])); else super(Wall.now() + offset); }
+  static override now(): number { return Wall.now() + offset; }
+} as DateConstructor;
+
+if (process.env.REPLAY_WORKER) {
+  const { setTimeout: later, setInterval: often, clearInterval: end } = globalThis;
+  const isFrom = (file: RegExp): boolean => file.test(new Error().stack ?? "");
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms = 0, ...a: unknown[]) => {
+    if (ms !== 10_000 || !isFrom(/src\/train\/(judge|pins)\.ts/)) return later(fn, ms, ...a);
+    polls.add({ at: Date.now() + ms, every: ms, go: () => fn(...a) });
+    return { unref() {}, ref() {} };
+  }) as unknown as typeof setTimeout;
+  globalThis.setInterval = ((fn: () => void, ms: number, ...a: unknown[]) => {
+    if (!isFrom(/src\/train\/act\.ts/)) return often(fn, ms, ...(a as []));
+    const hold = { at: Date.now() + ms, every: ms, go: fn };
+    holds.add(hold);
+    return hold;
+  }) as unknown as typeof setInterval;
+  globalThis.clearInterval = ((one: unknown) => { if (!holds.delete(one as Timer)) end(one as NodeJS.Timeout); }) as typeof clearInterval;
+}
