@@ -61,6 +61,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED, UNREPORTED_NOTE } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
+import { baseLookup, rebuildStart } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
@@ -211,9 +212,13 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
   const stack = stackOf(train);
   if (!stack.length) return -1;
   if (stack[0]!.base !== mainHead) {
-    const anc = await ctx.git.git(["merge-base", "--is-ancestor", stack[0]!.base, mainHead]);
+    const base = stack[0]!.base;
+    const holds = () => ctx.git.git(["merge-base", "--is-ancestor", base, mainHead]);
+    let anc = await holds();
+    // A base the default branch lost did not come with its fetch.
+    if (anc.code > 1 && !await ctx.git.hasCommit(base) && await baseLookup(ctx)(base)) anc = await holds();
     if (anc.code === 1) return 0;
-    if (anc.code !== 0) throw new Error(`the ancestry of ${short(stack[0]!.base)} could not be read: ${anc.stderr.replace(/\s+/g, " ").trim().slice(0, 160)}`);
+    if (anc.code !== 0) throw new Error(`the ancestry of ${short(base)} could not be read: ${anc.stderr.replace(/\s+/g, " ").trim().slice(0, 160)}`);
   }
   for (const [i, c] of stack.entries()) {
     if (c.tip === c.base) continue;
@@ -376,6 +381,8 @@ export type RebuildOptions = {
    * parent, so the ejections made from it are settled by the rebuilt cars.
    */
   pack?: boolean;
+  /** With `pack`: the old car (its id) the packed cars name as their parent instead of the first. */
+  packParent?: number;
   /**
    * With `pack`: only the old cars' PRs are packed; the queued PRs in no car stay waiting, for the pass's close rule. A rebuild above
    * a red car that keeps new cars off it (failure.ts holdsNewCarsOff) stacks no waiting PR on it.
@@ -499,6 +506,7 @@ export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
  * the train after.
  * While a car conflicts with the default branch (conflictAt), a rebuild of the whole stack for a cause of its own goes on the accepted
  * head, not on `base`, which would keep the conflict (`o.keepBase`: on `base`), and one of the upper cars takes no PR that waits in no car.
+ * A base that is nowhere to be had any more has the whole stack rebuilt on the accepted head instead (commits.ts rebuildStart).
  * Every car is built before anything is written: the old cars are superseded in the write that records the rebuilt cars (replaceWithRides),
  * and their PRs and runs end after its commit. A rebuild that stops or fails before that write leaves the old cars as they were, and
  * the next pass decides again.
@@ -512,6 +520,10 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   if (!old.length) return train;
   const conflict = conflictAt(ctx, train) >= 0;
   if (conflict && !kept.length && why.cause !== "outside" && !o.keepBase) base = await acceptedBase(ctx, train, base);
+  if (!o.build) {
+    const start = await rebuildStart(ctx, train, old[0]!, base);
+    if (start.whole) return await rebuildFrom(ctx, train, 0, start.base, why, { ...o, keepBase: true, packParent: old[0]!.id, ...(o.onTop ? { onTop: { ...o.onTop, source: o.onTop.source ?? from } } : {}) });
+  }
   const keepWaiting = o.keepWaiting || (conflict && kept.length > 0);
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
@@ -603,7 +615,8 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
         for (const m of l.members) if (!inPack.has(m.number)) await leave(m, l.parent, carried.has(m.number) ? whyLeft(carried, m.number, "the rebuilt cars had no room for it") : "the rebuild's cars had no room for it; it waits for the next car");
       }
       layers.length = 0;
-      for (const l of packed) layers.push({ parent: old[0]!, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
+      const parent = old.find((c) => c.id === o.packParent) ?? old[0]!;
+      for (const l of packed) layers.push({ parent, members: l.map((w) => ({ number: w.item.number, head: w.head, resolved: false })) });
     }
     if (top && o.pack) layers.push(top);
     if (!layers.length) {
@@ -629,7 +642,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     for (const [i, l] of layers.entries()) {
       const base = tip;
       const { built, left } = await buildCarrying(l.members.map((m) => ({ number: m.number, head: m.head })), new Set(carried.keys()), { resolution, fix },
-        (prs, look) => build(ctx.git, { repo, base, prs, who, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
+        (prs, look) => build(ctx.git, { repo, base, haveBase: baseLookup(ctx), prs, who, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
       const { asks: ask, waits } = await asks.of(built);
       for (const e of ask) await ctx.emit(e);
       // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache), or one whose

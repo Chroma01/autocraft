@@ -16,18 +16,22 @@ export const MAX_SUSPECTS = 3;
 /**
  * The members of the batch the failure points at, each with the reason in one line. A location blamed to a commit
  * of exactly one member counts for it; failing that, a located file changed by exactly one member does. A git
- * error for one location (a file not in the tree, a line past its end) just skips that location.
+ * error for one location (a file not in the tree, a line past its end) just skips that location; one for a member's commits throws,
+ * since a member read as changing nothing would leave another as the only one that changed a file. `gone`: commits that are nowhere any
+ * more; with a member's changes unknown for that, no file counts for another member.
  */
-export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha: string }, members: readonly { number: number; head_oid: string }[], locations: readonly Location[]): Promise<Map<number, string>> {
+export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha: string }, members: readonly { number: number; head_oid: string }[], locations: readonly Location[], gone: ReadonlySet<string> = new Set()): Promise<Map<number, string>> {
   const out = new Map<number, string>();
   if (!members.length || !locations.length) return out;
+  const read = async (args: string[]): Promise<Set<string>> => new Set((await git.must(args)).split("\n").map((s) => s.trim()).filter(Boolean));
   const commits = new Map<number, Set<string>>();
   const files = new Map<number, Set<string>>();
+  let unknown = false;
   for (const m of members) {
-    const revs = await git.git(["rev-list", `${b.base_sha}..${m.head_oid}`]);
-    commits.set(m.number, new Set(revs.code === 0 ? revs.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : []));
-    const diff = await git.git(["diff", "--name-only", "--no-renames", `${b.base_sha}...${m.head_oid}`]);
-    files.set(m.number, new Set(diff.code === 0 ? diff.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : []));
+    const lost = gone.has(b.base_sha) || gone.has(m.head_oid);
+    if (lost) unknown = true;
+    commits.set(m.number, lost ? new Set() : await read(["rev-list", `${b.base_sha}..${m.head_oid}`]));
+    files.set(m.number, lost ? new Set() : await read(["diff", "--name-only", "--no-renames", `${b.base_sha}...${m.head_oid}`]));
   }
   for (const l of locations) {
     const where = `${l.file}:${l.line}`;
@@ -39,6 +43,7 @@ export async function suspects(git: BatchGit, b: { base_sha: string; commit_sha:
       if (!out.has(n)) out.set(n, `the ${l.what} at ${where} is in its commit ${sha!.slice(0, 7)}`);
       continue;
     }
+    if (unknown) continue;
     const byFile = members.filter((m) => files.get(m.number)!.has(l.file));
     if (byFile.length === 1) {
       const n = byFile[0]!.number;

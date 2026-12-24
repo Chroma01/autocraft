@@ -41,6 +41,8 @@ import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { JobEndedError } from "../../runner/job-scope.ts";
 import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts";
 import { hasKnownBuild } from "../../task/build-check.ts";
+import type { JobStep } from "../../task/ci-logs.ts";
+import { checkedOut, failedInSetup } from "../../task/ci-triage.ts";
 import { BatchGit } from "../batch-git.ts";
 import { MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
 import { approveBatchRuns, STALE_RUNS_NOTE } from "../ci-approval.ts";
@@ -48,7 +50,7 @@ import { repoHasNoCi } from "../no-ci.ts";
 import { prTriggersAt, type PrTrigger } from "./pr-workflows.ts";
 import { ENDED_RUNS, takeStoredCi, type FirstReads } from "./reads.ts";
 import { carMembers, carVerdicts, mayRide } from "./riding.ts";
-import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
+import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, SetupFailures, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
@@ -126,7 +128,7 @@ export type TipStatus = { context: string; state: string; at: string | null; cre
 /** A workflow run on the tip. `key`: the workflow and event it runs for; the newest run per key decides. */
 export type TipRun = { id: number; name: string; key: string; event: string; status: string; conclusion: string | null; createdAt: string; startedAt: string | null; completedAt: string | null };
 /** A job of a workflow run (its newest attempt). */
-export type TipJob = { name: string; status: string; conclusion: string | null; at: string | null };
+export type TipJob = { name: string; status: string; conclusion: string | null; at: string | null; startedAt?: string | null; steps?: JobStep[] };
 export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[]; runs: TipRun[]; jobs: ReadonlyMap<number, TipJob[]> };
 /**
  * `optional`: whether a check is on the repo's optional list (optionalMatcher: exact names and `*` prefixes); `required`: checks the
@@ -139,9 +141,9 @@ export type TipRules = { optional: (name: string) => boolean; required: Readonly
  * The tip as judged: its state, its first failed job, and why it is not green (null when it is). `ended`: everything that counts has
  * ended (no check, status or run still going, none waiting for approval, every required check reported); a failed tip may not have.
  * `untested`: a `none` tip on which checks did report and ended well, but no pull request workflow ran: at least one of them succeeded
- * (`passed`), or all were skipped or neutral (`skipped`).
+ * (`passed`), or all were skipped or neutral (`skipped`). `setup`: a failed tip's failures, when a job of it failed in its setup.
  */
-export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[]; untested?: "passed" | "skipped" };
+export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[]; untested?: "passed" | "skipped"; setup?: SetupFailures };
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 export const PASSED: ReadonlySet<string> = new Set(["success", "skipped", "neutral"]);
@@ -163,6 +165,27 @@ export function latestRuns(runs: readonly TipRun[]): TipRun[] {
     if (skipped === prevSkipped ? newer : prevSkipped) by.set(r.key, r);
   }
   return [...by.values()];
+}
+
+/**
+ * The failed checks `failed` of a tip, split into those that say nothing about the car's code and the rest; null when no job failed in
+ * its setup (ci-triage.ts failedInSetup). With such a failure go the jobs of its run that ended because of it: one cancelled after it
+ * (GitHub stops the rest of a matrix), and one that started after it and checked out no code (a job that sums up the others). A name
+ * that several jobs carry counts only when all of them do.
+ */
+export function setupFailures(f: TipFacts, failed: readonly string[]): SetupFailures | null {
+  const setup = new Set<string>(), rest = new Set<string>();
+  for (const r of latestRuns(f.runs)) {
+    const bad = (f.jobs.get(r.id) ?? []).filter((j) => j.status === "completed" && !PASSED.has(j.conclusion ?? ""));
+    const broke = bad.filter((j) => FAILED_RESULTS.has(j.conclusion ?? "") && failedInSetup(j.steps));
+    const since = broke.flatMap((j) => (j.at ? [j.at] : [])).sort()[0];
+    const follows = (j: TipJob): boolean => since !== undefined
+      && (j.conclusion === "cancelled" ? (j.at ?? "") >= since : (j.startedAt ?? "") >= since && !!j.steps?.length && !checkedOut(j.steps));
+    for (const j of bad) (broke.includes(j) || follows(j) ? setup : rest).add(j.name);
+  }
+  const names = [...new Set(failed)];
+  const checks = names.filter((n) => setup.has(n) && !rest.has(n));
+  return checks.length ? { checks, other: names.filter((n) => !checks.includes(n)) } : null;
 }
 
 /** Whether a workflow for `event` ran on the tip, or runs or waits to: a run whose jobs were all skipped tested nothing. */
@@ -237,7 +260,10 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   const unreported = settled && missing.length ? { unreported: missing } : {};
   const ended = settled && !missing.length;
   const first = failures.length ? failures.reduce((a, b) => (b.at < a.at ? b : a)) : null;
-  if (first) return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported };
+  if (first) {
+    const setup = setupFailures(f, failures.map((x) => x.job));
+    return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported, ...(setup ? { setup } : {}) };
+  }
   if (approval.length) return { state: "approval", first: null, why: `waiting for a maintainer's approval: ${approval.join(", ")}`, ended };
   if (!any) return { state: "none", first: null, why: "no check has reported", ended };
   if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}`, ended };
@@ -317,7 +343,7 @@ export function silentCar(car: Pick<Car, "prAt" | "createdAt" | "silentRebuilt">
 
 type RunJson = { id: number; name?: string | null; workflow_id?: number | null; event?: string; status?: string | null; conclusion?: string | null; head_sha?: string; created_at?: string; run_started_at?: string | null; updated_at?: string | null };
 type CheckJson = { name?: string; head_sha?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; details_url?: string | null; html_url?: string | null };
-type JobJson = { name?: string; status?: string; conclusion?: string | null; completed_at?: string | null };
+type JobJson = { name?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; steps?: JobStep[] };
 
 /** The jobs of a run are read while it goes on (to find a failed job before it ends) and when it did not pass. */
 const readsJobs = (r: TipRun): boolean => !awaitsApproval(r) && (r.status !== "completed" || !PASSED.has(r.conclusion ?? ""));
@@ -418,7 +444,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const jobs = new Map<number, TipJob[]>();
     for (const r of latestRuns(runs).filter(readsJobs)) {
       const reply = await json<{ jobs?: JobJson[] }>(["api", `repos/${slug}/actions/runs/${r.id}/jobs?per_page=100&filter=latest`]);
-      jobs.set(r.id, (reply.jobs ?? []).map((j) => ({ name: j.name ?? "?", status: j.status ?? "", conclusion: j.conclusion ?? null, at: j.completed_at ?? null })));
+      jobs.set(r.id, (reply.jobs ?? []).map((j) => ({ name: j.name ?? "?", status: j.status ?? "", conclusion: j.conclusion ?? null, at: j.completed_at ?? null, startedAt: j.started_at ?? null, ...(j.steps ? { steps: j.steps } : {}) })));
     }
     return { sha, checks, statuses, runs, jobs };
   }
@@ -694,7 +720,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
     for (const [i, { car, judged: j, untested }] of judged.entries()) {
       const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
-      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}) });
+      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}), ...(j.setup ? { setup: j.setup } : {}) });
     }
     return out;
   }
@@ -883,10 +909,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     // The push runs git in the cache: a cache that lost the tip (or was removed) can never push it, so nothing reaches GitHub.
     const git = new BatchGit(deps.exec, deps.root, repo);
     let ready: Car[] = [];
-    let inited: Promise<unknown> | null = null;
     for (const car of cars) {
       try {
-        await (inited ??= git.init());
         if (await git.hasCommit(car.tip)) ready.push(car);
         else refuse(car, TIP_MISSING);
       } catch (e) {

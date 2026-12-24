@@ -54,7 +54,7 @@ function worldOf(db: Db, queue: Waiting[]): World {
     close: async () => {},
     start: async () => ({ ok: true, pr: { number: 900, url: "https://example.test/pr/900" }, fork: `org/${REPO}`, at: LATER }),
   } as unknown as CarCi;
-  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }), keepCar: async () => {} } as unknown as BatchGit;
+  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }), keepCar: async () => {}, missing: async () => [], must: async () => "" } as unknown as BatchGit;
   const ctx: PassCtx = {
     db, repo: REPO, ci, git, params: PARAMS, queue, now: new Date(LATER), dryRun: false,
     deps: { exec: async () => ({ code: 1, stdout: "", stderr: "" }), querier: {} as PassCtx["deps"]["querier"], now: () => new Date(LATER), root: "", mainHead: async () => null },
@@ -525,6 +525,70 @@ test("a red car with a paused member asks no rerun, which could count as used, u
   }
 });
 
+test("a paused car whose commits cannot be read stays marked as paused, so its CI is started again", async () => {
+  const db = await migrated();
+  try {
+    const [, paused] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open", summary: `${PAUSED_NOTE} (car)` },
+    ], AT, "test");
+    const w = worldOf(db, [waiting(1), waiting(2)]);
+    w.ctx.git = { ...w.ctx.git, missing: async () => { throw new Error("git cat-file failed: killed by SIGTERM"); } } as unknown as BatchGit;
+    const readLog = async () => ({ head: "tipB", checks: [{ name: "ci", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail: "thread 'a' panicked at src/a.rs:3:5:" }] }] });
+    await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[paused!.id, failed()]]), { culprit: null, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async () => [{ id: "test a", check: "ci" }] });
+    assert.ok((await loadCars(db, [paused!.id])).get(paused!.id)!.summary?.startsWith(PAUSED_NOTE));
+    assert.deepEqual(w.events, [], "nothing is judged");
+  } finally {
+    await db.close();
+  }
+});
+
+/** A red car of `members` whose log names no place, judged `hours` after LATER by a pass whose git `git` stands in for. */
+async function unreadWorld(db: Db, members: CarMember[], git: object, tail = "docs are stale") {
+  const [red] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members, state: "open" }], AT, "test");
+  await updateCars(db, REPO, [{ id: red!.id, at: AT, set: { fixAt: AT, firstFailedAt: AT } }]);
+  loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+  const w = worldOf(db, members.map((m) => waiting(m.number)));
+  const asked: number[] = [];
+  const culprit: CulpritCalls = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
+  const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "ci", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail }] }] });
+  const marks = { version: null, unreadable: {}, single: {} };
+  const pass = async (hours: number, reading: CarCiReading = failed()) => (await handleFailures(
+    { ...w.ctx, git: { ...w.ctx.git, ...git } as unknown as BatchGit, marks, now: new Date(Date.parse(LATER) + hours * 3_600_000) }, await loadTrain(db, REPO), new Map([[red!.id, reading]]),
+    { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async () => [{ id: "test a", check: "ci" }] })).train.cars.map((c) => c.id);
+  return { red: red!, w, asked, pass };
+}
+
+test("a car whose commits could not be read, whose CI then went on, waits again when it fails later", async () => {
+  const db = await migrated();
+  try {
+    const t = await unreadWorld(db, [member(1), member(2)], { missing: async (shas: string[]) => { if (shas.includes("head2")) throw new Error("git cat-file failed"); return []; } });
+    assert.deepEqual(await t.pass(0), [t.red.id]);
+    await t.pass(1, { state: "pending", runs: [], first: null, at: LATER, ended: false });
+    assert.deepEqual(await t.pass(20), [t.red.id], "the earlier wait does not count");
+  } finally {
+    await db.close();
+  }
+});
+
+test("no model is asked who broke a car while a PR's changes cannot be read: the car is split", async () => {
+  for (const git of [
+    { missing: async (shas: string[]) => { if (shas.includes("head2")) throw new Error("git cat-file failed"); return []; } },
+    { missing: async (shas: string[]) => shas.filter((s) => s === "head2"), fetchCommitChecked: async () => ({ have: false, failed: null }) },
+  ]) {
+    const db = await migrated();
+    try {
+      const t = await unreadWorld(db, [member(1), member(2)], git);
+      await t.pass(0);
+      await t.pass(20);
+      assert.equal(t.asked.length, 0);
+      assert.deepEqual(t.w.started.map((s) => s.layers.map((l) => l.map((p) => p.number))), [[[1], [2]]]);
+    } finally {
+      await db.close();
+    }
+  }
+});
+
 /** A red car of one (#2) on a car of #1, under a car of #3; the car below has a reading, so the red car's failure is read. */
 async function aloneWorld(db: Db, failing: FailingTest[], log: string | null, rerun: RerunStart = "started") {
   const [below, red, above] = await openBurst(db, [
@@ -538,8 +602,8 @@ async function aloneWorld(db: Db, failing: FailingTest[], log: string | null, re
   // The car above fails the same way, which is nothing new against the car below it.
   w.failing.set("tipB", failing);
   // #2 adds the test file the panic names; blame is not available, so the trace goes by the file only it changed.
-  w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "diff" && args.includes("--name-only") && args.some((a) => a.endsWith("head2"))
-    ? { code: 0, stdout: "crates/paint/src/dissolve_tests.rs\n", stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  w.ctx.git = { ...w.ctx.git, must: async (args: string[]) => (args[0] === "diff" && args.includes("--name-only") && args.some((a) => a.endsWith("head2"))
+    ? "crates/paint/src/dissolve_tests.rs\n" : "") } as unknown as BatchGit;
   const asked: number[] = [];
   const culprit = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
   const readLog = async (_c: PassCtx, c: Car) => (log === null ? null : { head: c.tip, checks: [{ name: "gate / test 4/4", conclusion: "failure", runId: 7, steps: [{ job: "test", step: "test", tail: log }] }] });
@@ -972,6 +1036,64 @@ test("once the car below ended green, a known flake of the red car only reruns i
     assert.ok(!t.w.events.some((e) => e.kind === "left-car"), "no PR leaves its car");
   } finally {
     await db.close();
+  }
+});
+
+const SETUP: FailingTest = { id: "check:build", check: "build" };
+const SUMMARY: FailingTest = { id: "check:gate", check: "gate" };
+/** A red reading whose `build` failed in its setup and whose `gate` only reports it; `going`: another run has not ended. */
+const setupFailed = (going: boolean, other: string[] = [], at = AT): CarCiReading => {
+  const base = failed(at);
+  return { ...base, ended: !going, setup: { checks: ["build", "gate"], other }, runs: [...base.runs, { runId: 8, workflow: "windows", createdAt: AT, startedAt: AT, completedAt: going ? null : at, conclusion: going ? null : "success", cancelled: false }] };
+};
+const greenBelow: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+/** belowRunningWorld, whose red car's jobs passed on the commit the cars are built on: a failure it is decided on goes to the triage. */
+async function setupWorld(db: Db) {
+  const t = await belowRunningWorld(db);
+  const passed = ["build", "gate", "test"].map((name) => JSON.stringify({ name, status: "completed", conclusion: "success" })).join("\n");
+  t.w.ctx.deps.exec = async (_cmd, args) => (args.some((x) => x.includes("/commits/main1/check-runs")) ? { code: 0, stdout: passed, stderr: "" } : { code: 1, stdout: "", stderr: "" });
+  t.w.ctx.git = tipsGit(t.w.ctx.git);
+  return t;
+}
+
+test("a red car whose only new failure is a job's setup stays in place until its runs ended and reruns its failed jobs once; after the rerun it goes the usual way", async () => {
+  const db = await migrated();
+  try {
+    const t = await setupWorld(db);
+    const order = [t.below.id, t.red.id, t.above.id];
+    const pass = async (red: CarCiReading) => handleFailures(t.w.ctx, await loadTrain(db, REPO), new Map([[t.below.id, greenBelow], [t.red.id, red], [t.above.id, pendingReading()]]), t.o);
+    t.w.failing.set(t.red.tip, [SETUP]);
+    const waits = await pass(setupFailed(true));
+    assert.deepEqual(waits.train.cars.map((c) => c.id), order, "every car stays while a run still goes");
+    assert.deepEqual([t.w.reran, t.w.cancelled], [[], []], "nothing is rerun or cancelled yet");
+
+    t.w.failing.set(t.red.tip, [SETUP, SUMMARY]);
+    const reruns = await pass(setupFailed(false));
+    assert.deepEqual(t.w.reran, [[7]], "the failed run is rerun once every run ended");
+    assert.deepEqual(reruns.train.cars.map((c) => c.id), order, "every car stays where it was");
+    assert.deepEqual(t.w.cancelled, [], "the cars above keep their CI");
+    assert.ok(!t.w.events.length, "no PR is ejected, triaged or leaves its car");
+
+    await pass(setupFailed(false, [], "2026-12-01T10:40:00.000Z"));
+    assert.equal(t.w.reran.length, 1, "a setup failure after the rerun gets no second one");
+    assert.ok(t.w.events.some((e) => e.kind === "needs-car-fix"), "it goes to the triage");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a setup failure beside a real one, or beside one whose log is not read, is handled as any red car's", async () => {
+  for (const [failing, other] of [[[SETUP, CHANGED], ["test"]], [[SETUP], ["test"]]] as const) {
+    const db = await migrated();
+    try {
+      const t = await setupWorld(db);
+      t.w.failing.set(t.red.tip, [...failing]);
+      await handleFailures(t.w.ctx, await loadTrain(db, REPO), new Map([[t.below.id, greenBelow], [t.red.id, setupFailed(false, [...other])], [t.above.id, pendingReading()]]), t.o);
+      assert.deepEqual(t.w.reran, [], "nothing is rerun");
+      assert.ok(t.w.events.some((e) => e.kind === "needs-car-fix"), "the failure goes to the triage");
+    } finally {
+      await db.close();
+    }
   }
 });
 

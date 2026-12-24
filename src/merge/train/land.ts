@@ -196,8 +196,9 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
   return after;
 }
 
-/** The highest car of `stack` whose tip `mainHead` holds, or -1 (also when git cannot tell). */
+/** The highest car of `stack` whose tip `mainHead` holds, or -1 (also when git cannot tell). A tip the clone lacks with `mainHead` in it is not on it. */
 async function mergedInto(ctx: PassCtx, stack: readonly Car[], mainHead: string): Promise<number> {
+  if (stack.length && !await ctx.git.hasCommit(mainHead)) await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await branchOf(ctx.db, ctx.repo));
   for (let i = stack.length - 1; i >= 0; i--) {
     const c = stack[i]!;
     if (c.tip !== c.base && (await ctx.git.git(["merge-base", "--is-ancestor", c.tip, mainHead])).code === 0) return i;
@@ -245,7 +246,6 @@ async function reopenUnlanded(ctx: PassCtx, mainHead: string, read?: MergeCheckR
   if (!open.length) return;
   const repo = ctx.repo;
   const left: typeof open = [];
-  await ctx.git.init();
   for (const c of open) {
     if (c.head === mainHead) continue;
     // A check that cannot tell (a commit missing from the cache) reopens: an in-progress check on a landed commit is only cosmetic.

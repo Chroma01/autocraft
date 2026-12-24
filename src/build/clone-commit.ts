@@ -9,7 +9,7 @@
 // the pack as it takes it: its checksum, and each object's id from its content.
 import { spawn } from "node:child_process";
 import { CloneIncompleteError, githubRepairFetch, repairClone, type RepairFetch } from "./clone-repair.ts";
-import { loadUnpushed, pruneUnpushed as pruneRows, saveUnpushed, touchUnpushed } from "../data/build/index.ts";
+import { loadUnpushed, pruneUnpushed as pruneRows, saveUnpushed, touchUnpushed, type UnpushedCommit } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { EXEC_TIMEOUT_MS } from "../github/exec.ts";
@@ -51,6 +51,9 @@ const COMMIT_GONE = /not our ref|couldn't find remote ref|unadvertised object|no
 
 /** Whether a failed fetch of a commit (cloneWith, or the clone repair's fetch) says GitHub has no such commit. */
 export const commitGone = (e: unknown): boolean => e instanceof Error && /^git fetch failed:/.test(e.message) && COMMIT_GONE.test(e.message);
+
+/** Kept commits read before, null for one the database does not have. */
+type KnownCommits = ReadonlyMap<string, UnpushedCommit | null>;
 
 const holds = async (g: Git, sha: string): Promise<boolean> => (await g.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
 const lastLine = (s: string): string => s.trim().split("\n").filter((l) => l.trim()).pop() ?? "";
@@ -108,9 +111,10 @@ export async function keepUnpushed(db: Db, g: Git, repo: string, sha: string, o:
  * Puts commit `sha` of `repo` from the database into the clone `g`, which lacks it: first the commits it was packed without (from the
  * database, else with `fetch`; one the clone holds with objects missing is repaired with `repair`), then its pack, which git installs
  * whole. False when the database does not have it. Throws when a parent could not be fetched or repaired or git refused the pack.
+ * `known`: rows the caller read already (loadUnpushedAll).
  */
-export async function restoreUnpushed(db: Db, g: Git, repo: string, sha: string, fetch: CommitFetch = githubCommitFetch, repair: RepairFetch = githubParentRepair): Promise<boolean> {
-  const c = await loadUnpushed(db, repo, sha);
+export async function restoreUnpushed(db: Db, g: Git, repo: string, sha: string, fetch: CommitFetch = githubCommitFetch, repair: RepairFetch = githubParentRepair, known?: KnownCommits): Promise<boolean> {
+  const c = known?.has(sha) ? known.get(sha) : await loadUnpushed(db, repo, sha);
   if (!c) return false;
   for (const [i, p] of c.parents.entries()) {
     if (await holds(g, p)) {
@@ -119,7 +123,7 @@ export async function restoreUnpushed(db: Db, g: Git, repo: string, sha: string,
       const { missing } = await repairClone(g, repo, p, { fetch: repair });
       if (missing.length) throw new CloneIncompleteError(repo, p, missing);
     } else {
-      await restoreOrGet(db, g, repo, p, async () => { await fetch(g, repo, p, `parent-${i}`); return true; }, fetch, repair);
+      await restoreOrGet(db, g, repo, p, async () => { await fetch(g, repo, p, `parent-${i}`); return true; }, fetch, repair, known);
     }
   }
   await gitBytes(g.dir, ["index-pack", "--stdin", "--fix-thin"], c.pack);
@@ -133,10 +137,10 @@ export async function restoreUnpushed(db: Db, g: Git, repo: string, sha: string,
  * GitHub has some kept commits too (a car's tip once its CI start pushed it). The restore's error is thrown when GitHub does not
  * have the commit either; a fetch that failed for another reason throws its own.
  */
-async function restoreOrGet(db: Db, g: Git, repo: string, sha: string, get: () => Promise<boolean>, fetch?: CommitFetch, repair?: RepairFetch): Promise<boolean> {
+async function restoreOrGet(db: Db, g: Git, repo: string, sha: string, get: () => Promise<boolean>, fetch?: CommitFetch, repair?: RepairFetch, known?: KnownCommits): Promise<boolean> {
   let failed: { error: unknown } | null = null;
   try {
-    if (await restoreUnpushed(db, g, repo, sha, fetch, repair)) return true;
+    if (await restoreUnpushed(db, g, repo, sha, fetch, repair, known)) return true;
   } catch (error) {
     failed = { error };
   }
@@ -157,16 +161,18 @@ async function restoreOrGet(db: Db, g: Git, repo: string, sha: string, get: () =
  * the database's copy could not be restored and the fetch brought none either, and InfraError("github") when the fetch failed
  * for a reason other than GitHub lacking the commit (false is only that).
  */
-export async function haveCommit(db: Db, g: Git, repo: string, sha: string): Promise<boolean> {
-  const get = async (): Promise<boolean> => {
-    const r = await g.fetchCommitChecked(ownerOf(repo), ghNameOf(repo), sha);
-    if (r.have) return true;
-    if (r.failed === null) return false;
-    const e = new Error(r.failed);
-    if (commitGone(e)) return false;
-    throw fetchFailure(e);
-  };
-  return await holds(g, sha) || await restoreOrGet(db, g, repo, sha, get);
+export async function haveCommit(db: Db, g: Git, repo: string, sha: string, known?: KnownCommits): Promise<boolean> {
+  return await holds(g, sha) || await restoreOrGet(db, g, repo, sha, () => haveGithubCommit(g, repo, sha), undefined, undefined, known);
+}
+
+/** haveCommit for a commit GitHub has, such as a PR's head: the database is not asked for it. */
+export async function haveGithubCommit(g: Git, repo: string, sha: string): Promise<boolean> {
+  const r = await g.fetchCommitChecked(ownerOf(repo), ghNameOf(repo), sha);
+  if (r.have) return true;
+  if (r.failed === null) return false;
+  const e = new Error(r.failed);
+  if (commitGone(e)) return false;
+  throw fetchFailure(e);
 }
 
 /**

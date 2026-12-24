@@ -77,13 +77,16 @@ export const modelCulpritCalls: CulpritCalls = {
 /** The log tails of a failure as one text, for the trace. */
 const tailsOf = (f: CiFailure): string => f.checks.flatMap((c) => c.steps.map((s) => s.tail)).join("\n");
 
+/** Whether the failure names a location, without which the trace reads no commit. */
+export const traceable = (f: CiFailure): boolean => failureLocations(tailsOf(f), 1).length > 0;
+
 /**
  * The PRs the failure's locations trace to in red car `car` (no model): a blamed line in exactly one member's commits, or a located
  * file only one member changed. None when the trace names none, all of the members of a car of several, or more than MAX_SUSPECTS:
- * a trace that broad is no trace. The one PR of a car of one is named when a location traces to it.
+ * a trace that broad is no trace. `gone`: commits that are nowhere any more (batch-blame.ts suspects). The one PR of a car of one is named when a location traces to it.
  */
-export async function traceCulprits(git: BatchGit, car: Car, failure: CiFailure): Promise<Culprit[]> {
-  const found = await suspects(git, { base_sha: car.base, commit_sha: car.tip }, car.members.map((m) => ({ number: m.number, head_oid: m.head })), failureLocations(tailsOf(failure), MAX_LOCATIONS));
+export async function traceCulprits(git: BatchGit, car: Car, failure: CiFailure, gone?: ReadonlySet<string>): Promise<Culprit[]> {
+  const found = await suspects(git, { base_sha: car.base, commit_sha: car.tip }, car.members.map((m) => ({ number: m.number, head_oid: m.head })), failureLocations(tailsOf(failure), MAX_LOCATIONS), gone);
   if (!found.size || (car.members.length > 1 && found.size >= car.members.length) || found.size > MAX_SUSPECTS) return [];
   return car.members.filter((m) => found.has(m.number)).map((m) => ({ number: m.number, head: m.head, car: car.id, source: "trace" as const, reason: found.get(m.number)! }));
 }
@@ -93,8 +96,8 @@ const filesOf = (diff: string): string[] => [...new Set([...diff.matchAll(/^diff
 /**
  * The read's input for red car `car` and the cars stacked above it that failed too (`above`, bottom first), or null when the red car's
  * failure has no log to read (only check names): the read would have nothing to compare. `failures` holds each car's failure by id; a
- * car above with none adds its PRs and no checks. Each PR's diff is its change against its own car's base (`base...head`); one git
- * cannot give is sent empty.
+ * car above with none adds its PRs and no checks. Each PR's diff is its change against its own car's base (`base...head`); throws
+ * when git cannot give one, since a PR sent with no changes would leave another to be named.
  */
 export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonly Car[], failures: ReadonlyMap<number, CiFailure>): Promise<CulpritAsk | null> {
   const cars = [car, ...above];
@@ -107,8 +110,7 @@ export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonl
   const prs: CulpritPr[] = [];
   for (const [i, c] of cars.entries()) {
     for (const m of c.members) {
-      const r = await git.git(["diff", "--no-renames", `${c.base}...${m.head}`]);
-      const diff = r.code === 0 ? r.stdout : "";
+      const diff = await git.must(["diff", "--no-renames", `${c.base}...${m.head}`]);
       prs.push({ number: m.number, car: i + 1, title: items.get(refKey(c.repo, m.number))?.title ?? "", files: filesOf(diff), diff });
     }
   }
