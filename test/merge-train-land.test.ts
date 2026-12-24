@@ -3,17 +3,19 @@
 // train on it; a failure two unrelated cars share, or that no PR explains, points at the default branch. Git is real (a bare cache
 // pushing to a local bare repository standing in for GitHub); GitHub's reads and the car CI are faked.
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { Transient } from "../src/mirror.ts";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
+import type { CiFailure } from "../src/task/ci-logs.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { loadCars, loadOutsideHistory, loadOutsideSeen, loadTrain, openBurst, recordEjections, saveMainMark, saveOutsideSeen, updateCars, type OutsidePush } from "../src/data/merge/train.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import { insertSession, insertTask, moveTask } from "../src/data/task/index.ts";
 import { runQueue } from "../src/merge/adapter.ts";
+import { culpritAsk } from "../src/merge/train/culprit.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
 import { handleOutside, isOutsidePush, outsideCap, outsideSettle, stranded, withOutsidePush } from "../src/merge/train/outside.ts";
@@ -2671,4 +2673,25 @@ test("a car fix applies only on the commits it was made on", async () => {
   assert.ok(await refused(broken, car), "a history the cache does not hold");
   assert.ok(await refused(gone, car), "a fix commit the cache does not hold");
   await w.db.close();
+});
+
+test("the culprit read gets each PR's own diff from the clone", async () => {
+  const w = await world();
+  const commitOf = async (text: string, ...parents: string[]): Promise<string> => {
+    const dir = dirname(w.git.dir);
+    writeFileSync(join(dir, "a.txt"), text);
+    const blob = (await w.git.must(["hash-object", "-w", "--no-filters", join(dir, "a.txt")])).trim();
+    const index = { env: { GIT_INDEX_FILE: join(dir, `index-${text.trim()}`) } };
+    await w.git.must(["update-index", "--add", "--cacheinfo", `100644,${blob},a.txt`], index);
+    const tree = (await w.git.must(["write-tree"], index)).trim();
+    const who = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
+    return (await w.git.must(["commit-tree", tree, ...parents.flatMap((p) => ["-p", p]), "-m", text], { env: who })).trim();
+  };
+  const base = await commitOf("old\n");
+  const head = await commitOf("new\n", base);
+  const car = { id: 1, repo: REPO, base, tip: head, members: [{ number: 1, head }] } as unknown as Car;
+  const failure = { head, checks: [{ name: "ci", steps: [{ job: "ci", step: "test", tail: "test a ... FAILED" }] }] } as unknown as CiFailure;
+  const ask = await culpritAsk(w.db, w.git, car, [], new Map([[1, failure]]));
+  assert.deepEqual(ask?.prs.map((p) => p.files), [["a.txt"]]);
+  assert.match(ask!.prs[0]!.diff, /-old\n\+new/);
 });
