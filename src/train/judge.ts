@@ -101,14 +101,15 @@ async function resolutionOf(reach: Reach, entry: Entry, key: string, blamedAt: n
   return null;
 }
 
-export async function helpFor(reach: Reach, entries: readonly Entry[]): Promise<BuildHelp> {
+export async function helpFor(reach: Reach, entries: readonly Entry[], asked = Date.now()): Promise<BuildHelp> {
   const blamed = await loadBlames(reach.db, reach.git.repo, entries.map((entry) => entry.pr));
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
     resolution: (entry, key) => resolutionOf(reach, entry, key, blamed.get(entry.pr)?.last ?? 0),
     personOnly: (paths) => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path)),
     pinOnly: pinOnlyOf(reach),
-    pins: pinsOf(reach),
+    pins: pinsOf(reach, asked),
+    log: (line) => reach.log?.(`merge train ${reach.git.repo}: ${line}`),
   };
 }
 

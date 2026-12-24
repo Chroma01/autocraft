@@ -77,6 +77,12 @@ test("a merge process that is killed is unknown, not a conflict", async () => {
 
 test("a conflict is named by its contents; its resolution applies where the contents are the same, on another commit too", async () => {
   const c = await clone([{ "a.txt": lines(40, { 5: "one" }) }, { "a.txt": lines(40, { 5: "two" }) }, { "c.txt": "c\n" }]);
+  // The fourth had merged the second and resolved the conflict; the fifth is nowhere.
+  const four = { ...c.entries[0]!, id: 4, pr: 104, sha: c.at("commit-tree", c.at("rev-parse", `${c.entries[1]!.sha}^{tree}`), "-p", c.commit({ "a.txt": lines(40, { 5: "one" }) }, c.entries[0]!.sha, 49), "-p", c.entries[1]!.sha, "-m", "m") };
+  const told: string[] = [];
+  const every = value(await build(c.train, c.input, [...c.entries, four, { ...four, id: 5, sha: "5".repeat(40) }], { ...help, log: (line) => { told.push(line); } }));
+  assert.deepEqual([every.placed, every.contained, every.conflicts], [[1, 3, 4], [2], []], "each entry is in one list, or left for later with its reason");
+  assert.match(told.join("\n"), /^the build on \w+ leaves entry 5 for a later car: 5+ could not be fetched/);
   const built = value(await build(c.train, c.input, c.entries, help));
   assert.deepEqual([built.placed, built.conflicts.map((x) => x.entry)], [[1, 3], [2]]);
   const { key } = built.conflicts[0]!;

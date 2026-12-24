@@ -4,13 +4,15 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { carBranch, type Rows } from "../../train/io.ts";
-import type { Action } from "../../train/types.ts";
+import type { Action, Tip } from "../../train/types.ts";
 
 type Values = Parameters<typeof kx.valuesTable>[1];
 type Cols = Parameters<typeof kx.valuesTable>[2];
 export type Query = Compilable<unknown>;
 /** States of a live entry, and of a car's row in merge_batches while it lives. */
 export const LIVE = ["waiting", "riding"], ACTIVE = ["checking", "open"];
+/** What is known of a commit nobody has read yet. */
+export const UNREAD: Omit<Tip, "sha" | "tree"> = (() => { const no = { is: "unknown", why: "not read yet" } as const; return { pull: no, checks: no, conflict: no, behind: no }; })();
 export const iso = (ms: number) => new Date(ms).toISOString();
 export const the = <D extends Action["do"]>(actions: readonly Action[], kind: D) => actions.filter((a): a is Extract<Action, { do: D }> => a.do === kind);
 
@@ -49,6 +51,9 @@ export function carStatements(m: ReturnType<typeof maker>, rows: Rows, actions: 
       id: "text", kind: "text", parent: "text", members: "text", tip_sha: "text", tip_tree: "text", built_on: "text", sync_sha: "text", sync_tree: "text",
       pin: "text", base_sha: "text", base_tree: "text", replaces: "text", created_at: "bigint", state: "text",
     }, (oc) => oc.columns(["repo", "id"]).doNothing()),
+    // Its branch is there, or is pushed again with its pull request when a deleted one's commit becomes a car.
+    ...insert("train_tips", [...new Map(cars.map((c) => [c.tip.sha, c.tip])).values()].map(({ sha, tree }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch: 1 })), { sha: "text", tree: "text", answers: "text", branch: "bigint" },
+      (oc) => oc.columns(["repo", "sha"]).doUpdateSet({ branch: 1 })),
     ...update("train_entries", "id", moves.flatMap((a) => a.waiting).map((key) => ({ key })), { key: "bigint" }, () => ({ state: "waiting", car_id: null }), (q) => q.where("train_entries.state", "=", "riding")),
     // A member that is out or landed stays a member; only a live one rides.
     ...update("train_entries", "id", members.map(({ key, car }) => ({ key, car })), { key: "bigint", car: "text" }, (eb) => ({

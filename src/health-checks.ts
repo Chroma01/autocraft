@@ -1067,7 +1067,7 @@ async function jobTripsChecks({ f }: CheckCtx): Promise<Check[]> {
 
 /**
  * Each repo's merge train, old or new: no car landed for two car runs while approved PRs wait, or the oldest has waited for four
- * (fail); of the new one also what it has waited for so long that a person was told (warn), and an invariant that did not hold, which
+ * (fail); of the new one also each notice to the maintainers that is not over (warn), and an invariant that did not hold, which
  * stops its landings (fail).
  */
 async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
@@ -1080,7 +1080,7 @@ async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
       ...(t.violation === null ? [] : [check("stopped", "fail", null, `the merge train stopped landing because its rows contradict each other: ${clip(t.violation, 200)}. Setting its merge engine again starts it`, "the merge train stopped")]),
       ...(stalled !== null && nowMs - stalled >= 2 * t.runMs ? [check("stalled", "fail", stalled, `no car landed for ${minutes(nowMs - stalled)} while ${t.waiting} approved PR${t.waiting === 1 ? " waits" : "s wait"}`, "nothing lands")] : []),
       ...(t.waiting && t.oldest !== null && nowMs - t.oldest >= 4 * t.runMs ? [check("oldest", "fail", t.oldest, `the oldest approved PR has waited ${minutes(nowMs - t.oldest)} to land`, "an approved PR waits too long")] : []),
-      ...(t.notices.length ? [check("waits", "warn", t.notices[0]!.since, `the merge train gets no answer about ${clip(t.notices.map((n) => n.what).join(", "), 200)}`, "the merge train waits for an answer")] : []),
+      ...t.notices.map((n) => ({ ...check("notice", "warn", n.since, clip(n.text, 300), n.key.startsWith("wait:") ? "the merge train waits for an answer" : "the merge train found a fault"), id: `merge-train:notice:${t.repo}:${n.key.replace(/\s+/g, " ").slice(0, 160)}` })),
       ...(t.dropped.length ? [check("checks", "warn", null, `merge cars no longer wait for ${clip(t.dropped.join(", "), 200)}, which report on no recent PR. Set the list if that is wrong: autocraft-server merge expected`, "a CI check is gone")] : []),
     ];
   });

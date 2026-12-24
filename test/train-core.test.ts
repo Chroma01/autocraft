@@ -22,7 +22,7 @@ function check(name: string, ...runs: Run[]): Check[] {
     if (run === "runs") return { ...base, state: "running", endedAt: null };
     if (run === "skipped" || run === "cancelled") return { ...base, state: run };
     if (run === "unread") return { ...base, state: "failed", failure: unknown };
-    const failure: Failure = Array.isArray(run) ? { stage: "tests", tests: run } : { stage: run === "setup" ? "setup" : "build", tests: [] };
+    const failure: Failure = Array.isArray(run) ? { stage: "tests", tests: run, complete: true } : { stage: run === "setup" ? "setup" : "build", tests: [], complete: false };
     return { ...base, state: "failed", failure: known(failure) };
   });
   return [{ name, app: "ci", attempts }];
@@ -144,6 +144,8 @@ function step(s: Snapshot): Action[] {
   // A conflict nobody can resolve is the answer of a job, and still known.
   const blindActs = decide(blind(s), NOW).filter((act) => !(act.do === "out" && act.exit.reason === "conflict"));
   assert.deepEqual(blindActs.filter((act) => !["wait", "tell", "answered", "job"].includes(act.do)), []);
+  const answered = pick(acts, "answered").map((act) => act.wait);
+  assert.deepEqual(acts.filter((act) => act.do !== "answered" && "wait" in act && answered.includes(act.wait ?? "")), []);
   const name = (act: Action) => JSON.stringify({ ...act, why: "", insert: "insert" in act ? act.insert.map((one) => one.tip) : [] });
   const again = decide(apply(s, acts), NOW).map(name);
   assert.deepEqual(acts.map(name).filter((act) => again.includes(act)), []);
@@ -288,6 +290,10 @@ test("a confident verdict takes its entry out when the run has ended, unless the
   const cleared = oneCar(3, [["t1"]], { verdicts: [verdict("car1", [2])] });
   Object.assign(cleared.entries[1] ?? {}, { cleared: ["test\nt1"] });
   assert.deepEqual(outs(step(cleared)), []);
+  cleared.verdicts = [{ ...verdict("car1", [2]), signature: "test\nt1\nt2" }];
+  assert.deepEqual(outs(step(cleared)), []);
+  cleared.tips = [tip("car1", check("test", ["t1", "t2"]))];
+  assert.deepEqual(outs(step(cleared)), [[2, "culprit"]]);
   assert.deepEqual(outs(step(oneCar(3, [["t1"], "ok"], { verdicts: [verdict("car1", [2])] }))), []);
   assert.deepEqual(outs(step(oneCar(3, [["t1"], ["t1"]], { verdicts: [verdict("car1", [2])], tips: [probed(["t1"])] }))), []);
 });
@@ -321,6 +327,21 @@ test("a red base: nobody goes out, a person is told once, and the car lands with
   assert.deepEqual([pick(tests, "merge").map((act) => act.over), pick(tests, "tell").length], [[["test"]], 1]);
   const build = step(oneCar(3, ["build", "build"], { verdicts: [unsure("car1", "test\n(build)")], tips: [probed("build")] }));
   assert.deepEqual([outs(build), landings(build), pick(build, "tell").length], [[], [], 1]);
+});
+
+test("a job that stopped before its last test never passes by the baseline, gives none, and blames nobody", () => {
+  const stopped = (one: Tip) => {
+    for (const { failure } of one.checks.is === "known" ? one.checks.value.flatMap((all) => all.attempts) : []) if (failure?.is === "known") failure.value.complete = false;
+    return one;
+  };
+  const [carRun, baseRun] = [() => tip("car1", check("test", ["t1"], ["t1"])), () => probed(["t1"])];
+  for (const tips of [[stopped(carRun()), baseRun()], [carRun(), stopped(baseRun())]]) {
+    const acts = step({ ...oneCar(1, []), tips });
+    assert.deepEqual([landings(acts), outs(acts), pick(acts, "job"), pick(acts, "tell").length], [[], [], [], 1]);
+  }
+  // The base may have stopped before t2, so t2 is not proven to be the car's own.
+  const other = { ...oneCar(1, [], { verdicts: [unsure("car1", "test\nt2")] }), tips: [tip("car1", check("test", ["t2"], ["t2"])), stopped(baseRun())] };
+  assert.deepEqual([outs(step(other)), pick(step(other), "rerun").length], [[], 1]);
 });
 
 test("a failure beside one of the baseline still counts, and is the car's own", () => {
@@ -371,6 +392,8 @@ test("a base result from before the failure proves nothing, nor does a setup tha
   const input = { sha: "earlier", signature: "test\nt1", check: "test" };
   const jobs = [{ kind: "diagnosis", key: "d", requestedAt: NOW - 200 * MIN, input, result: "verdict written" } as const];
   assert.deepEqual(outs(step(oneCar(1, [["t1"], ["t1"]], { jobs, verdicts: [unsure("car1")], tips: [old] }))), [[1, "culprit"]]);
+  const longAgo = jobs.map((job) => ({ ...job, requestedAt: NOW - 25 * 60 * MIN }));
+  assert.deepEqual(outs(step(oneCar(1, [["t1"], ["t1"]], { jobs: longAgo, verdicts: [unsure("car1")], tips: [old] }))), []);
 });
 
 test("a setup that fails is tried again by the retry rule and takes nobody out", () => {
@@ -451,8 +474,11 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(acts(NOW, ["t1"], "runs"), []);
   assert.deepEqual(acts(NOW, ["t1"], "ok"), ["admit again", "tell", "delete branch"]);
   assert.deepEqual(acts(NOW, ["t1"], ["t1"]), ["delete branch"]);
-  assert.deepEqual(acts(NOW, ["t1"]), ["delete branch"]);
+  assert.deepEqual(acts(NOW, ["t1"]), ["rerun"]);
   assert.deepEqual(acts(NOW - 200 * MIN, ["t1"], "runs"), ["cancel"]);
+  const refused = snapshot({ culprits: [entry(9, { state: "out", carId: null, out })], leftovers: ["old"], tips: [tip("old", check("test", ["t1"]))] });
+  refused.waits = [tried(undefined, "rerun:old", NOW - 5 * MIN)];
+  assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
 });
 
 test("a wrongly named PR comes back when the failure happens without it", () => {
@@ -463,6 +489,13 @@ test("a wrongly named PR comes back when the failure happens without it", () => 
   const redMain = oneCar(2, ["runs"], { culprits, tips: [probed(["t1"])] });
   assert.deepEqual(pick(step(redMain), "admit again").map((act) => act.culprit), [9]);
   assert.deepEqual(pick(step(oneCar(2, [["t1"]], { culprits })), "admit again").map((act) => act.culprit), [9]);
+  // Another PR breaks one of its two tests, or a car with the pin it needs fails: that says nothing about it.
+  const [ninth] = structuredClone(culprits) as Entry[];
+  const both = [{ ...ninth!, out: { ...out, failure: { ...out.failure, signature: "test\nt1\nt2" } } }];
+  assert.deepEqual(pick(step(oneCar(2, [["t1"]], { culprits: both })), "admit again"), []);
+  assert.deepEqual(pick(step(oneCar(2, [["t1", "t2"]], { culprits: both })), "admit again").length, 1);
+  const pinned = { culprits: [{ ...ninth!, needsPin: "p" }], cars: [car("1.1", [1, 2], "car1", { pin: "p" })] };
+  assert.deepEqual(pick(step(oneCar(2, [["t1"]], pinned)), "admit again"), []);
   // With the entry still in the car it is no proof.
   const inIt = { culprits, cars: [car("1.1", [1, 9], "car1")] };
   assert.deepEqual(pick(step(oneCar(1, [["t1"]], inIt)), "admit again"), []);

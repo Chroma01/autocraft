@@ -30,6 +30,8 @@ export const carryKey = (pr: ItemKey, head: string, at: string): string => `carr
 export const carryEndedKey = (pr: ItemKey, head: string, at: string): string => `carry-ended:${itemId(pr)}@${head}@${at}`;
 /** Whether `ref` is one of AutoCraft's carry branches (carryBranch). */
 export const isCarryBranch = (ref: string | null | undefined): boolean => /^autocraft\/carry-\d+$/.test(ref ?? "");
+/** Whether `ref` is the branch of a merge train car (src/train/io.ts carBranch): its PR is no work of anybody's to review, queue or label. */
+export const isTrainBranch = (ref: string | null | undefined): boolean => /^autocraft-train\/[0-9a-f]{40,64}$/.test(ref ?? "");
 /** Where a person acted. */
 export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
 /** Where an intent came from: a person on a surface, the automatic merge rule, the Fix red main approval, or the cut-over. */

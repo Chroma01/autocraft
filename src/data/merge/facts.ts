@@ -30,11 +30,16 @@ export function batchMembershipFrom(raw: readonly unknown[]): Map<RefKey, BatchM
   return out;
 }
 
-/** Integration PRs we opened, optionally of some repos. 1 statement. */
+/**
+ * Integration PRs we opened, optionally of some repos: those a car's row names, and the open ones on a car's own branch, whose row learns
+ * their number only at the train's next step. 1 statement.
+ */
 export async function loadOwnIntegration(db: Db, repos?: string[]): Promise<Set<RefKey>> {
   if (repos && repos.length === 0) return new Set();
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("merge_batches as b").select(["b.repo", "b.pr_number"]).where("b.pr_number", "is not", null).distinct()
-    .$if(!!repos, (s) => s.where(kx.inList(db, "b.repo", repos!)))) as { repo: string; pr_number: number }[];
+    .$if(!!repos, (s) => s.where(kx.inList(db, "b.repo", repos!)))
+    .union(q.k.selectFrom("items as i").select(["i.repo", "i.number as pr_number"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where("i.head_ref", "like", "autocraft-train/%")
+      .$if(!!repos, (s) => s.where(kx.inList(db, "i.repo", repos!))))) as { repo: string; pr_number: number }[];
   return new Set(rows.map((r) => refOf(r.repo, r.pr_number)));
 }

@@ -12,7 +12,7 @@ import type { Built, Tip, Verdict, Wait } from "../../train/types.ts";
 import { numbered, type Told } from "../../train/told.ts";
 import { addInbox } from "../item/index.ts";
 import { carsLanded } from "../merge/index.ts";
-import { ACTIVE, carStatements, iso, LIVE, maker, the, type Query } from "./cars.ts";
+import { ACTIVE, carStatements, iso, LIVE, maker, the, UNREAD, type Query } from "./cars.ts";
 import { carNumbers, type Candidate, FORMAT, load } from "./load.ts";
 
 const RUN = "merge-train";
@@ -120,7 +120,6 @@ async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>
         { pr: "bigint", sha: "text", admitted_at: "bigint", approved_by: "text", approved_at: "bigint", approved_how: "text", needs_pin: "text", after_prs: "text", state: "text", cleared: "text" }),
       k.updateTable("merge_ejections").set({ outcome: "wrong" }).where("repo", "=", repo).where("number", "=", e.pr).where("head", "=", e.sha).where("outcome", "is", null),
     ]),
-    // The same work may be asked for again after its commit's branch was deleted.
     ...insert("train_jobs", the(actions, "job").map(({ job }) => ({ key: job.key, kind: job.kind, input: JSON.stringify(job.input), requested_at: job.requestedAt })), { key: "text", kind: "text", input: "text", requested_at: "bigint" },
       (oc) => oc.columns(["repo", "key"]).doUpdateSet((eb: any) => ({ requested_at: eb.ref("excluded.requested_at") }))),
     ...verdictRows(m, the(actions, "verdict").map((a) => a.verdict)),
@@ -162,12 +161,11 @@ async function results(db: Db, rows: Rows, all: readonly Result[], now: number):
   const TIP = { sha: "text", tree: "text", answers: "text" } as const;
   const pulls = changed.flatMap((t) => (t.pull.is === "known" && t.pull.value ? [{ key: t.sha, number: t.pull.value.number, opened: iso(t.pull.value.openedAt) }] : []));
   const durable: Query[] = [
-    ...update("train_jobs", "key", jobs.map((r) => ({ key: r.key, result: JSON.stringify(r.result), tip: "tip" in Object(r.result) ? (r.result as Built).tip.sha : null })), { key: "text", result: "text", tip: "text" },
-      (eb) => ({ result: eb.ref("v.result"), tip_sha: eb.ref("v.tip") }), (q) => q.where("train_jobs.result", "is", null)),
+    ...update("train_jobs", "key", jobs.map((r) => ({ key: r.key, result: JSON.stringify(r.result) })), { key: "text", result: "text" }, (eb) => ({ result: eb.ref("v.result") }), (q) => q.where("train_jobs.result", "is", null)),
     ...insert("train_tips", pushed.map(({ sha, tree }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch: 1 })), { ...TIP, branch: "bigint" }, (oc) => oc.columns(["repo", "sha"]).doUpdateSet({ branch: 1 })),
     ...verdictRows(m, those(all, "verdict").map((r) => r.verdict)),
     ...update("train_outbox", "key", those(all, "sent").map((r) => ({ key: r.key })), { key: "text" }, () => ({ sent_at: now })),
-    ...(gone.length ? [k.updateTable("train_tips").set({ branch: 0 }).where("repo", "=", repo).where("sha", "in", gone), k.deleteFrom("train_jobs").where("repo", "=", repo).where("tip_sha", "in", gone)] : []),
+    ...(gone.length ? [k.updateTable("train_tips").set({ branch: 0 }).where("repo", "=", repo).where("sha", "in", gone)] : []),
     ...(broken ? [k.updateTable("train_state").set({ violation: broken.text }).where("repo", "=", repo)] : []),
   ];
   const read: Query[] = [
@@ -188,7 +186,5 @@ async function results(db: Db, rows: Rows, all: readonly Result[], now: number):
   if (durable.length) await write(db, repo, null, durable);
   return false;
 }
-
-const UNREAD: Omit<Tip, "sha" | "tree"> = (() => { const no = { is: "unknown", why: "not read yet" } as const; return { pull: no, checks: no, conflict: no, behind: no }; })();
 
 export const store: Store = { load, intents, results };

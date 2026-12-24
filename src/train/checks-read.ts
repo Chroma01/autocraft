@@ -55,7 +55,7 @@ export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Status
   for (const { context, state, createdAt } of statuses.value.status?.contexts ?? []) {
     if (checks.some((check) => check.name === context && check.app === "")) continue;
     const over = state !== "PENDING" && state !== "EXPECTED";
-    const failure = over && state !== "SUCCESS" ? known({ stage: "build" as const, tests: [] }) : null;
+    const failure = over && state !== "SUCCESS" ? known({ stage: "build" as const, tests: [], complete: false }) : null;
     checks.push({ name: context, app: "", attempts: [{ n: 1, state: !over ? "running" : failure ? "failed" : "success", startedAt: time(createdAt), endedAt: over ? time(createdAt) : null, failure }] });
   }
   if (isOlder(checks, had)) return unknown("GitHub's answer on the checks is older than what we know");
