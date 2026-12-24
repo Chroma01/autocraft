@@ -24,6 +24,19 @@ export function setTestDbRedirect(map: (sqliteTarget: string) => Promise<string>
 
 export const testRedirect = (): typeof redirect => redirect;
 
+let testIdleInTransaction: number | undefined;
+
+/**
+ * Test hook: how long a transaction of this process's Postgres handles may sit idle when a handle sets no limit of its own
+ * (ConnectOptions.idleInTransactionMs); 0 for no limit. Refused unless AUTOCRAFT_TEST_PG_URL is set.
+ */
+export function setTestIdleInTransactionMs(ms: number): void {
+  if (!process.env.AUTOCRAFT_TEST_PG_URL) throw new Error("setTestIdleInTransactionMs is for tests on Postgres: AUTOCRAFT_TEST_PG_URL is not set");
+  testIdleInTransaction = ms;
+}
+
+export const testIdleInTransactionMs = (): number | undefined => testIdleInTransaction;
+
 /** A migrated, empty SQLite database that new test databases start from. */
 export interface NewDbSeed {
   /** A file to copy, or undefined to open the new file as it is. */

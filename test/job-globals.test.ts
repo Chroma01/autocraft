@@ -143,6 +143,7 @@ const ALLOWED: Record<string, string> = {
   "db/role.ts:role": SETUP,
   "db/role.ts:redirect": TEST,
   "db/role.ts:seed": TEST,
+  "db/role.ts:testIdleInTransaction": TEST,
   "db/sql.ts:bound": SETUP,
   "discord/store.ts:loggedOver": PROCESS,
   "effects/infra.ts:probes": PROCESS,
