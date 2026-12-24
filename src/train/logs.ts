@@ -28,7 +28,7 @@ export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap 
     const job = await api<{ steps?: JobStep[] }>(reach, repoPath(reach, `actions/jobs/${run.id}`));
     if (job.is !== "known") return job;
     const steps = job.value.steps ?? [];
-    const log = await reach.exec("gh", ["api", repoPath(reach, `actions/jobs/${run.id}/logs`)]);
+    const log = await reach.exec("gh", ["api", repoPath(reach, `actions/jobs/${run.id}/logs`), "--allow-escape-sequences"]);
     // A machine that was lost leaves no failed step, and often no log.
     if (!steps.some((step) => step.conclusion === "failure")) return known({ steps: [] });
     if (log.code !== 0 || log.signal) return unknown(`the log could not be read: ${String(Object.values(saidNo(log)).at(-1))}`);
@@ -53,5 +53,32 @@ export function failureOf(name: string, log: FailedLog): Failure {
   if (read.bad || read.steps.some((step) => step.crash)) return { stage: "tests", tests: [] };
   if (read.tests.length) return { stage: "tests", tests: read.tests.toSorted() };
   const outside = read.signals?.infra && !read.signals.build;
-  return { stage: outside || log.steps.every((step) => SETUP_STEP.test(step.step)) ? "setup" : "build", tests: [] };
+  if (outside || log.steps.every((step) => SETUP_STEP.test(step.step))) return { stage: "setup", tests: [] };
+  return { stage: "build", tests: buildErrors(log.steps.map((step) => step.tail).join("\n")) };
+}
+
+/** Errors that only say that there were errors. */
+const SUMMARY = /^(could not compile|aborting due to|process completed|build failed|\d+ errors?\b|command failed|recipe .* failed|process didn't exit successfully)/i;
+/** The directory of the checkout differs between machines. */
+const CHECKOUT = /(?:[A-Za-z]:)?[\\/](?:\S*[\\/])?(?:_?work|a)[\\/][^\\/\s]+[\\/][^\\/\s]+[\\/]/g;
+
+/** The errors a failed build names, as file and message, worded the same in every run: no line numbers, times or paths of the machine. */
+export function buildErrors(text: string): string[] {
+  const lines = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").split(/\r?\n/).map((line) => line.replace(CHECKOUT, "").trim());
+  const same = (words: string) => words.replace(/\b\d+(\.\d+)?\s?(ms|s|secs?|seconds?|minutes?)\b/g, "").replace(/(\.\w+):\d+(:\d+)?/g, "$1").replace(/\s+/g, " ").trim().slice(0, 200);
+  const found = lines.flatMap((line, at) => {
+    const [, code = "", message = ""] = /^error(\[\w+\])?: (.+)$/.exec(line) ?? [];
+    if (message && !SUMMARY.test(message)) {
+      const next = lines.slice(at + 1, at + 8);
+      const end = next.findIndex((one) => /^(error|warning)(\[\w+\])?: /.test(one));
+      const file = (end < 0 ? next : next.slice(0, end)).map((one) => /^--> (.+?):\d+:\d+$/.exec(one)?.[1]).find(Boolean);
+      return [same(`${file ? `${file.replaceAll("\\", "/")}: ` : ""}error${code}: ${message}`)];
+    }
+    // rustfmt, then the TypeScript compiler.
+    const [, unformatted] = /^Diff in (.+?):\d+:?$/.exec(line) ?? [];
+    if (unformatted) return [same(`${unformatted}: not formatted`)];
+    const [, script, words] = /^(\S+?)[(:]\d+[,:]\d+\)?(?: -|:) (error .+)$/.exec(line) ?? [];
+    return script && words ? [same(`${script}: ${words}`)] : [];
+  });
+  return [...new Set(found)].toSorted();
 }

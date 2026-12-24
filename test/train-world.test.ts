@@ -14,6 +14,7 @@ import { build, type BuildHelp } from "../src/train/build.ts";
 import { TrainGit } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
+import { failureOf } from "../src/train/logs.ts";
 import { verdictOf, type Done } from "../src/train/judge.ts";
 import { pinsOf } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
@@ -51,7 +52,7 @@ async function setup() {
     const what = args.join(" ");
     if (/git\/ref\/heads\/main$/.test(what)) return ok({ object: { sha: github.older ?? main() } });
     if (/check-runs/.test(what)) return ok({ total_count: github.runs.length, check_runs: github.runs.map((run) => ({ id: run.id, name: run.name, status: run.conclusion ? "completed" : "in_progress", conclusion: run.conclusion, started_at: iso(run.started), completed_at: run.conclusion ? iso(run.started + 60_000) : null, details_url: `https://github.com/x/y/actions/runs/${run.id}/job/${run.id}`, app: { slug: "github-actions" }, check_suite: { id: 1 } })) });
-    if (/\/logs$/.test(what)) return ok(github.log);
+    if (/\/logs --allow-escape-sequences$/.test(what)) return ok(github.log);
     if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
     if (/^pr create/.test(what)) {
       const ref = args[args.indexOf("--head") + 1]!;
@@ -119,7 +120,7 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
   s.github.pulls.push({ number: 900, ref: carBranch(sha), head: sha, state: "OPEN" });
-  s.github.runs.push({ id: 5, name: "test", conclusion: "failure", started: NOW }, { id: 9, name: "test", conclusion: null, started: NOW + 90_000 });
+  s.github.runs.push({ id: 5, name: "test", conclusion: "failure", started: NOW }, { id: 7, name: "test", conclusion: "failure", started: NOW }, { id: 9, name: "test", conclusion: null, started: NOW + 90_000 });
   s.github.log = "2026-01-02T00:00:00Z ##[group]Run tests\n2026-01-02T00:00:00Z failures:\n2026-01-02T00:00:00Z     parse::empty\n2026-01-02T00:00:00Z \n2026-01-02T00:00:00Z test result: FAILED. 3 passed; 1 failed;\n2026-01-02T00:00:00Z ##[error]Process completed with exit code 101.\n";
   const seen = await worldOf(s.reach).read(rows, NOW);
   assert.equal(value(seen.head).sha, s.base);
@@ -129,8 +130,11 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   const [tip] = seen.tips;
   assert.deepEqual([value(tip!.conflict), value(tip!.behind), value(tip!.pull)?.number], [false, "nothing", 900]);
   const [check] = value(tip!.checks);
-  assert.deepEqual(check!.attempts.map((one) => [one.n, one.state]), [[1, "failed"], [2, "running"]]);
+  assert.deepEqual(check!.attempts.map((one) => [one.n, one.state]), [[1, "failed"], [2, "running"]], "the copy that a rerun of other jobs makes is no attempt");
   assert.deepEqual(value(check!.attempts[0]!.failure!), { stage: "tests", tests: ["parse::empty"] });
+  const broken = (line: number, dir: string) => failureOf("build", { steps: [{ job: "build", step: "Build", tail: `error[E0308]: mismatched types\n  --> ${dir}crates/a/src/lib.rs:${line}:5\nerror: could not compile \`a\` (lib) due to 1 previous error` }] });
+  assert.deepEqual(broken(3, ""), { stage: "build", tests: ["crates/a/src/lib.rs: error[E0308]: mismatched types"] });
+  assert.deepEqual(broken(90, "/home/runner/work/x/x/"), broken(3, ""), "the same error reads the same on another line and machine");
 });
 
 test("a broken, short or old answer is unknown, and none makes the read throw", async () => {
@@ -145,8 +149,12 @@ test("a broken, short or old answer is unknown, and none makes the read throw", 
     assert.equal((await read((what) => (what.includes("check-runs") ? reply : null))).tips[0]!.checks.is, "unknown", JSON.stringify(reply));
   const dead = await read((what) => (what === "graphql" || what.startsWith("gh ") || /fetch|merge-base/.test(what) ? { code: 1, stdout: "", stderr: "", signal: "SIGTERM" } : null));
   assert.deepEqual([dead.head.is, dead.rooted.is, dead.tips[0]!.pull.is, dead.tips[0]!.behind.is, dead.prs[1]!.is], Array(5).fill("unknown"));
+  const later = { ...rows, tips: whole.tips };
+  assert.deepEqual((await read((what) => (what.includes("check-runs") ? no(502) : null), later)).tips[0]!.checks, whole.tips[0]!.checks, "a run that has ended keeps its result");
+  s.github.runs.push({ id: 9, name: "test", conclusion: null, started: NOW + 90_000 });
+  const running = { ...rows, tips: (await read(() => null, later)).tips };
   s.github.runs = [];
-  assert.equal((await read(() => null, { ...rows, tips: whole.tips })).tips[0]!.checks.is, "unknown", "checks we saw are gone from the answer");
+  assert.equal((await read(() => null, running)).tips[0]!.checks.is, "unknown", "checks we saw are gone from the answer");
   const moved = s.commit("refs/heads/main", { "z.txt": "z\n" }, s.base);
   s.github.older = s.base;
   assert.equal((await read(() => null, { ...rows, seenHead: moved })).head.is, "unknown", "the API still has the old head");

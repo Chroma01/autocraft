@@ -13,9 +13,11 @@ const CONCLUSIONS: Record<string, Attempt["state"]> = {
 const BROKEN = ["failure", "cancelled", "timed_out", "startup_failure"];
 
 export const finished = (attempt: Attempt): boolean => attempt.state !== "queued" && attempt.state !== "running";
-/** How far a commit's checks have come: it only grows, so a smaller one is an older answer. */
-const progress = (checks: readonly Check[]): number =>
-  checks.flatMap((check) => check.attempts).reduce((sum, one) => sum + 1 + (one.startedAt === null ? 0 : 1) + (finished(one) ? 2 : 0), 0);
+/** Whether an answer lacks attempts that had ended before: an ended attempt never goes away, so the answer is an old one. */
+const isOlder = (checks: readonly Check[], had: readonly Check[]): boolean => had.some((before) => {
+  const now = checks.find((check) => check.name === before.name && check.app === before.app);
+  return (now?.attempts.filter(finished).length ?? 0) < before.attempts.filter(finished).length;
+});
 const time = (text: string | null): number | null => (text && !Number.isNaN(Date.parse(text)) ? Date.parse(text) : null);
 
 /** The attempts of each check, oldest first, each with the check run it is. */
@@ -25,6 +27,8 @@ export function attemptsOf(runs: readonly CheckRun[]): Map<string, { name: strin
     const app = run.app?.slug === "github-actions" ? "github-actions" : "";
     const check = checks.get(`${app}\n${run.name}`) ?? { name: run.name, app, attempts: [] };
     checks.set(`${app}\n${run.name}`, check);
+    // A rerun of some jobs lists the others again, with the times and the result of the run they had: that is no second attempt.
+    if (run.status === "completed" && run.started_at && check.attempts.some(({ run: before }) => before.started_at === run.started_at && before.completed_at === run.completed_at && before.conclusion === run.conclusion)) continue;
     const state = run.status === "completed" ? CONCLUSIONS[run.conclusion ?? ""] ?? "queued" : run.status === "in_progress" ? "running" : "queued";
     const attempt = { n: check.attempts.length + 1, state, startedAt: state === "queued" ? null : time(run.started_at), endedAt: run.status === "completed" ? time(run.completed_at) : null, failure: null };
     check.attempts.push({ attempt, run });
@@ -54,7 +58,7 @@ export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Status
     const failure = over && state !== "SUCCESS" ? known({ stage: "build" as const, tests: [] }) : null;
     checks.push({ name: context, app: "", attempts: [{ n: 1, state: !over ? "running" : failure ? "failed" : "success", startedAt: time(createdAt), endedAt: over ? time(createdAt) : null, failure }] });
   }
-  if (progress(checks) < progress(had)) return unknown("GitHub's answer on the checks is older than what we know");
+  if (isOlder(checks, had)) return unknown("GitHub's answer on the checks is older than what we know");
   await Promise.all(read.filter(({ name, app }) => train.expected.some((want) => want.name === name && want.app === app)).flatMap(({ name, app, attempts }) => attempts.map(async ({ attempt, run }) => {
     if (attempt.state !== "failed") return;
     const before = had.find((one) => one.name === name && one.app === app)?.attempts.find((one) => one.n === attempt.n)?.failure;

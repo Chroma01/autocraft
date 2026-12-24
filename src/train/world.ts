@@ -76,9 +76,11 @@ async function againstHead(reach: Reach, tip: Tip, head: Answer<Commit>, clashes
   return { conflict, behind: known(merge.value.tree === tip.tree ? "commits" : "content") };
 }
 
-const settled = (tip: Tip): boolean =>
-  tip.pull.is === "known" && tip.pull.value !== null && tip.pull.value.state !== "open" && tip.checks.is === "known" && tip.checks.value.length > 0
+const hasEnded = (tip: Tip): boolean =>
+  tip.checks.is === "known" && tip.checks.value.length > 0
   && tip.checks.value.every((check) => check.attempts.every((one) => finished(one) && (!one.failure || one.failure.is === "known")));
+
+const settled = (tip: Tip): boolean => tip.pull.is === "known" && tip.pull.value !== null && tip.pull.value.state !== "open" && hasEnded(tip);
 
 async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise<Tip[]> {
   const live = new Set(rows.cars.map((car) => car.tip.sha));
@@ -90,7 +92,9 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise
   ])));
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
     const { pull, clashes } = pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);
-    const [checks, state] = await Promise.all([readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, rows.train), againstHead(reach, tip, head, clashes)]);
+    const [now, state] = await Promise.all([readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, rows.train), againstHead(reach, tip, head, clashes)]);
+    // A run that has ended keeps its result, also while GitHub does not answer.
+    const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;
     return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state }];
   })));
   return rows.tips.map((tip) => read.get(tip.sha) ?? tip);
