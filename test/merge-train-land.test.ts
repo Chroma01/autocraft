@@ -21,6 +21,7 @@ import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/tr
 import { CAR_FIX_NOTE, CONFLICT_NOTE, githubCarCi, NOT_GRANTED, PAUSED_NOTE, SILENT_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
 import { startLayers } from "../src/merge/train/failure.ts";
+import { madeWithOthers } from "../src/merge/train/resolve.ts";
 import { CAR_PUBLISH_TRIES, OUTSIDE_HISTORY_MAX, OUTSIDE_HOLD_MAX_MS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { buildCar, type BuildInput } from "../src/merge/train/build.ts";
@@ -2342,5 +2343,30 @@ test("a car whose integration PR was closed before its CI ran waits under the CI
   const r = await pass();
   assert.deepEqual(r.merged, []);
   assert.ok(r.cars[0]!.id !== cars[0]!.id && r.cars[0]!.silentRebuilt, "rebuilt at the bound");
+  await w.db.close();
+});
+
+test("a car fix applies only on the commits it was made on", async () => {
+  const w = await world();
+  const m0 = await w.commit("base");
+  const [p1, p2, p3] = [await w.commit("pr 1", m0), await w.commit("pr 2", m0), await w.commit("pr 3", m0)];
+  /** A fix of PR 2 in a car of PRs 1 and 2 on `base`, with a repin between them. */
+  const fixOn = async (base: string) => await w.commit("fix", await w.commit("Merge #2", await w.commit("Repin up to 1234567", await w.commit("Merge #1", base, p1)), p2));
+  const refused = async (commit: string, base: string) => await madeWithOthers(w.git, { commit, head: p2, remote: null, branch: null }, base);
+  const car = await w.commit("Merge #1 again", await w.commit("Merge #3", m0, p3), p1);
+  const fix = await fixOn(m0);
+  assert.equal(await refused(fix, car), null);
+  assert.equal(await refused(fix, await w.commit("Merge #1", m0, await w.commit("pr 1 grew", p1))), null, "a new head on top of the old one holds it");
+  assert.ok(await refused(fix, await w.commit("Merge #1", m0, await w.commit("pr 1 rewritten", m0))), "a new head without the old one does not");
+
+  const direct = await w.commit("pushed to main", m0);
+  assert.equal(await refused(await fixOn(direct), await w.commit("Merge #1", direct, p1)), null);
+  assert.ok(await refused(await fixOn(direct), car), "a commit the default branch no longer has");
+
+  const gone = "1".repeat(40);
+  const text = (await w.git.must(["cat-file", "commit", fix])).replace(/^parent .*$/m, `parent ${gone}`);
+  const broken = (await w.git.must(["hash-object", "-t", "commit", "-w", "--stdin"], { input: text })).trim();
+  assert.ok(await refused(broken, car), "a history the cache does not hold");
+  assert.ok(await refused(gone, car), "a fix commit the cache does not hold");
   await w.db.close();
 });
