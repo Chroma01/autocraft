@@ -143,7 +143,8 @@ async function measuredHandle(u: BudgetUnit): Promise<{ db: Db; delayed: boolean
   const url = new URL(await testRedirect()!(u.file));
   url.hostname = "127.0.0.1";
   url.port = String((await p).port);
-  const db = await connectDb(url.toString());
+  // Its connections stay open: one closed for being unused is a round trip to open again, which only a slow run would pay.
+  const db = await connectDb(url.toString(), { idleConnectionMs: 0 });
   try {
     await warmHandle(db);
   } catch (e) {
