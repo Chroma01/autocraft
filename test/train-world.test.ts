@@ -18,6 +18,7 @@ import { planLabels } from "../src/labels/plan.ts";
 import { build, type BuildHelp } from "../src/train/build.ts";
 import { known, TrainGit, unknown } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
+import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll } from "../src/train/logs.ts";
 import { verdictOf, type Done } from "../src/train/judge.ts";
@@ -142,6 +143,9 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   const [check] = value(tip!.checks);
   assert.deepEqual(check!.attempts.map((one) => [one.n, one.state]), [[1, "failed"], [2, "running"]], "the copy that a rerun of other jobs makes is no attempt");
   assert.deepEqual(value(check!.attempts[0]!.failure!), { stage: "tests", tests: ["parse::empty"], complete: false });
+  // The run for the push and the one for the pull request are both needed; one that is started again replaces the one before it.
+  const state = (...given: [suite: number, conclusion: string][]) => attemptsOf(given.map(([suite, conclusion], id) => ({ id, name: "test", status: "completed", conclusion, started_at: iso(id), completed_at: iso(id + 1), app: { slug: "github-actions" }, check_suite: { id: suite } })), (suite) => (suite === 3 ? "2" : `${suite}`))[0]!.attempts.at(-1)!.attempt.state;
+  assert.deepEqual([state([1, "failure"], [2, "success"]), state([2, "success"], [1, "failure"]), state([1, "success"], [2, "failure"], [3, "success"])], ["failed", "failed", "success"]);
   const nextest = (summary: string) => `     Starting 5502 tests across 52 binaries (27721 tests skipped)\n        FAIL [   0.246s] ( 731/5502) app a::b\n     Summary [ 803.081s] ${summary}\nerror: test run failed`;
   const whole = (tail: string) => failureOf("test", { steps: [{ job: "test", step: "Run tests", tail }] });
   assert.deepEqual(whole(nextest("5502 tests run: 5501 passed, 1 failed, 27721 skipped")), { stage: "tests", tests: ["a::b"], complete: true });

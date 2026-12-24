@@ -9,12 +9,12 @@ import { emit } from "../item/events.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
 import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/train/culprit-ask.ts";
 import { isLicenceOrOwnership } from "../task/protected.ts";
-import { apiAll, repoPath, type Reach } from "./ask.ts";
+import type { Reach } from "./ask.ts";
 import type { BuildHelp } from "./build.ts";
-import { attemptsOf } from "./checks-read.ts";
+import { readAttempts } from "./checks-read.ts";
 import { known, unknown } from "./git.ts";
 import type { Result, Rows } from "./io.ts";
-import { failedSteps, type CheckRun } from "./logs.ts";
+import { failedSteps } from "./logs.ts";
 import { LOCK_KEY, lockReason, pinOnlyOf, pinsOf } from "./pins.ts";
 import type { Answer, Entry, Job, Verdict } from "./types.ts";
 
@@ -59,9 +59,9 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   const chain = chainOf(rows, input.sha);
   if (!chain) return unknown(`no car has the commit ${input.sha} any more`);
   for (const answer of (await git.have([input.sha, chain.on])).values()) if (answer.is !== "known") return unknown("the commits of the car are not here");
-  const runs = await apiAll<CheckRun>(reach, repoPath(reach, `commits/${input.sha}/check-runs?filter=all`), "check_runs");
+  const runs = await readAttempts(reach, input.sha);
   if (runs.is !== "known") return runs;
-  const failed = [...attemptsOf(runs.value).values()].filter((check) => check.name === input.check).flatMap((check) => check.attempts).findLast(({ attempt }) => attempt.state === "failed" || attempt.state === "timed out");
+  const failed = runs.value.filter((check) => check.name === input.check).flatMap((check) => check.attempts).findLast(({ attempt }) => attempt.state === "failed" || attempt.state === "timed out");
   if (!failed) return unknown(`GitHub shows no failed run of ${input.check}`);
   const log = await failedSteps(reach, input.sha, failed.run, LOG_CHARS);
   if (log.is !== "known") return log;

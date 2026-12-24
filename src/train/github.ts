@@ -10,11 +10,10 @@ import { landingCheck, mergeCheckOn, reopenMergeCheck } from "../merge/check.ts"
 import { slugOf } from "../owners.ts";
 import { apiAll, graph, repoPath, saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
-import { attemptsOf, finished } from "./checks-read.ts";
+import { finished, readAttempts } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
 import { carBranch, FOR_GOOD, type Rows } from "./io.ts";
 import { helpFor } from "./judge.ts";
-import type { CheckRun } from "./logs.ts";
 import type { Action, Answer, Entry } from "./types.ts";
 import { readHead } from "./world.ts";
 
@@ -160,10 +159,10 @@ export class TrainWrites {
     const { repo } = this.rows;
     const pushed = await this.push(sha);
     if (pushed.is !== "known") return pushed;
-    const [runs, grant] = [await apiAll<CheckRun>(this.reach, repoPath(this.reach, `commits/${sha}/check-runs?filter=all`), "check_runs"), await this.grant(this.chain(sha))];
+    const [runs, grant] = [await readAttempts(this.reach, sha), await this.grant(this.chain(sha))];
     if (runs.is !== "known") return runs;
     if (grant.is !== "known") return grant;
-    const read = [...attemptsOf(runs.value).values()];
+    const read = runs.value;
     const again = new Set<number>(), hung = new Set<number>();
     const never: string[] = [];
     let missing = false;
