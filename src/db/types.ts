@@ -3580,6 +3580,7 @@ export interface TrainState {
   seen_head: string | null;
   engine: string;
   started_at: number;
+  checks: string | null;
   violation: string | null;
 }
 
@@ -3589,6 +3590,12 @@ export interface TrainTips {
   tree: string;
   answers: string;
   branch: Generated<number>;
+}
+
+export interface TrainTold {
+  repo: string;
+  version: number;
+  body: string;
 }
 
 export interface TrainVerdicts {
@@ -4110,6 +4117,7 @@ export interface DB {
   train_outbox: TrainOutbox;
   train_state: TrainState;
   train_tips: TrainTips;
+  train_told: TrainTold;
   train_verdicts: TrainVerdicts;
   train_waits: TrainWaits;
   transcript_waits: TranscriptWaits;
@@ -4402,6 +4410,7 @@ export interface DB {
   "main.train_outbox": TrainOutbox;
   "main.train_state": TrainState;
   "main.train_tips": TrainTips;
+  "main.train_told": TrainTold;
   "main.train_verdicts": TrainVerdicts;
   "main.train_waits": TrainWaits;
   "main.transcript_waits": TranscriptWaits;
@@ -4696,8 +4705,9 @@ export const COLUMNS = {
   train_entries: ["id", "repo", "pr", "sha", "admitted_at", "approved_by", "approved_at", "approved_how", "needs_pin", "after_prs", "state", "car_id", "last_car", "out_reason", "out_evidence", "out_failure", "cleared", "ended_at", "read"],
   train_jobs: ["repo", "key", "kind", "input", "requested_at", "result", "tip_sha"],
   train_outbox: ["repo", "key", "pr", "body", "made_at", "sent_at"],
-  train_state: ["repo", "version", "format", "losses", "seen_head", "engine", "started_at", "violation"],
+  train_state: ["repo", "version", "format", "losses", "seen_head", "engine", "started_at", "checks", "violation"],
   train_tips: ["repo", "sha", "tree", "answers", "branch"],
+  train_told: ["repo", "version", "body"],
   train_verdicts: ["repo", "sha", "signature", "source", "cause", "entries", "confidence", "reason", "at"],
   train_waits: ["repo", "what", "first_at", "tries", "next_at", "told_at", "last"],
   transcript_waits: ["secret_hash", "run_id", "call_id", "attempt", "outcome", "root", "until_ms"],

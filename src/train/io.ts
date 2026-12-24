@@ -1,6 +1,8 @@
 // How the merge train meets the world: the store (rows), the world (reads) and act (writes). One step is
 // store.load, world.read, decide, store.intents, act.perform, store.results (src/train/loop.ts).
 import type { Db } from "../db/index.ts";
+import type { Expected } from "./expected.ts";
+import type { Told } from "./told.ts";
 import type { Action, Answer, Job, OutboxRow, PrRead, Snapshot, Tip, Verdict } from "./types.ts";
 
 /** What the rows say, read in one wave. `tips` are as last stored: every commit the snapshot is to have, with the last answers. */
@@ -20,6 +22,8 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
   violation: string | null;
   /** The default branch head last seen; null before the first. */
   seenHead: string | null;
+  /** The checks a car must pass, without what GitHub's rules add in this step. */
+  expected: Expected;
   /** Rows of the outbox that are not sent, oldest first. */
   unsent: OutboxRow[];
 };
@@ -42,7 +46,8 @@ export type Result =
   | { is: "read"; entry: number; read: PrRead }
   | { is: "sent"; key: string }
   | { is: "branch gone"; sha: string }
-  /** The loop's own: the head and an invariant that did not hold. */
+  /** The loop's own: the head, the checks a car must pass, and an invariant that did not hold. */
+  | { is: "checks"; expected: Expected }
   | { is: "head"; sha: string }
   | { is: "violation"; text: string };
 
@@ -52,8 +57,8 @@ export const carBranch = (sha: string): string => `autocraft-train/${sha}`;
 export type Store = {
   /** Null: the rows have a newer format than this code knows, so it leaves the repo alone. */
   load(db: Db, repo: string, now: number): Promise<Rows | null>;
-  /** One guarded transaction. False: another step was first, and nothing is written. */
-  intents(db: Db, rows: Rows, actions: readonly Action[], now: number): Promise<boolean>;
+  /** One guarded transaction, with what the item core is to hear of it (`deliver` sends that). False: another step was first, and nothing is written. */
+  intents(db: Db, rows: Rows, actions: readonly Action[], now: number, told?: Told): Promise<boolean>;
   /** The same, on the version after the intents. */
   results(db: Db, rows: Rows, results: readonly Result[], now: number): Promise<boolean>;
 };

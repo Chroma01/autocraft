@@ -9,9 +9,11 @@ import { queryDb } from "../../db/query-db.ts";
 import type { Result, Rows, Store } from "../../train/io.ts";
 import { tried, unanswered } from "../../train/retry.ts";
 import type { Built, Tip, Verdict, Wait } from "../../train/types.ts";
+import { numbered, type Told } from "../../train/told.ts";
+import { addInbox } from "../item/index.ts";
 import { carsLanded } from "../merge/index.ts";
 import { ACTIVE, carStatements, iso, LIVE, maker, the, type Query } from "./cars.ts";
-import { type Candidate, FORMAT, load } from "./load.ts";
+import { carNumbers, type Candidate, FORMAT, load } from "./load.ts";
 
 const RUN = "merge-train";
 const those = <I extends Result["is"]>(results: readonly Result[], kind: I) => results.filter((r): r is Extract<Result, { is: I }> => r.is === kind);
@@ -45,19 +47,42 @@ export async function admit(db: Db, rows: Rows, candidates: readonly Candidate[]
 }
 
 /** The new train no longer runs the repo: its cars end, and its approvals go back to being approvals, which the core still has. */
-export async function retireAll(db: Db, rows: Rows, now: number): Promise<boolean> {
+export async function retireAll(db: Db, rows: Rows, now: number, told: Told): Promise<boolean> {
   const { k } = maker(db, rows.repo);
   return await write(db, rows.repo, rows.train.version, [
     k.updateTable("train_cars").set({ state: "retired", end_cause: "switched off", ended_at: now }).where("repo", "=", rows.repo).where("state", "in", ["testing", "landing"]),
     k.deleteFrom("train_entries").where("repo", "=", rows.repo).where("state", "in", LIVE),
     k.updateTable("merge_batches").set({ state: "superseded", summary: "The merge engine was switched", rebuild_reason: "cutover", updated_at: iso(now) }).where("repo", "=", rows.repo).where("train_car", "is not", null).where("state", "in", ACTIVE),
+    ...toldRow(db, rows, told),
   ], [], 0) !== null;
 }
 
 
+/** What the item core is to hear, written with what it tells. */
+const toldRow = (db: Db, rows: Rows, told: Told | undefined): Query[] => (told && (told.events.length || told.cars.length)
+  ? [(queryDb(db).k as any).insertInto("train_told").values({ repo: rows.repo, version: rows.train.version, body: JSON.stringify(told) })] : []);
+
+/**
+ * Puts what earlier writes tell into the item core's inbox, which tries each event until the reducer took it. The rows leave in the same
+ * write, so a kill loses none. Returns the cars that changed.
+ */
+export async function deliver(db: Db, repo: string, now: number): Promise<Told["cars"]> {
+  const q = queryDb(db), k = q.k as any;
+  const rows = await q.all(k.selectFrom("train_told").select(["version", "body"]).where("repo", "=", repo).orderBy("version")) as { version: number; body: string }[];
+  if (!rows.length) return [];
+  const all = rows.map((r) => JSON.parse(r.body) as Told), made = all.flatMap((t) => t.made);
+  const numbers = made.length ? await carNumbers(db, repo, made) : {};
+  const told = all.map((t) => numbered(t, numbers));
+  await db.write(async () => {
+    await addInbox(db, told.flatMap((t) => t.events).map((event) => ({ item: event.item, at: iso(now), kind: "merge-event" as const, event })), iso(now), iso(now));
+    await q.run(k.deleteFrom("train_told").where("repo", "=", repo).where("version", "in", rows.map((r) => Number(r.version))));
+  }, { locks: [mergeDomain(repo)] });
+  return told.flatMap((t) => t.cars);
+}
+
 const EJECTED_BY = { model: "model", elimination: "split", probe: "split" } as const;
 
-async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>[2], now: number): Promise<boolean> {
+async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>[2], now: number, told?: Told): Promise<boolean> {
   const m = maker(db, rows.repo);
   const { k, insert, update } = m, { repo } = rows;
   const entry = new Map([...rows.entries, ...rows.culprits].map((e) => [e.id, e]));
@@ -103,6 +128,7 @@ async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>
     ...waitRows(m, tries),
     ...update("train_waits", "what", tells.flatMap((a) => (a.wait === null ? [] : [{ key: a.wait }])), { key: "text" }, () => ({ told_at: now })),
     ...waitsEnded(m, the(actions, "answered").map((a) => a.wait)),
+    ...toldRow(db, rows, told),
   ];
   const done = await write(db, repo, rows.train.version, [...own, ...(landing?.write.statements ?? [])], numbered.flatMap((r) => r.members.map((e) => e.pr)), landed.length ? 0 : rows.train.losses + losses);
   if (!done) return false;
@@ -124,7 +150,7 @@ async function results(db: Db, rows: Rows, all: readonly Result[], now: number):
   const m = maker(db, rows.repo);
   const { k, insert, update } = m, { repo } = rows;
   const waits = new Map(rows.waits.map((w) => [w.what, w]));
-  const jobs = those(all, "job"), tips = those(all, "tip").map((r) => r.tip), said = those(all, "wait"), head = those(all, "head").at(-1), broken = those(all, "violation")[0];
+  const jobs = those(all, "job"), tips = those(all, "tip").map((r) => r.tip), said = those(all, "wait"), head = those(all, "head").at(-1), broken = those(all, "violation")[0], checks = those(all, "checks").at(-1);
   const own = (what: string) => what.startsWith("job:") || what.startsWith("send:");
   const failed = said.flatMap((r) => (r.answer.is === "known" ? [] : [{ what: r.wait, last: { is: r.answer.is, text: r.answer.is === "refused" ? r.answer.reason : r.answer.why }, retryAfter: r.retryAfter ?? 0 }]));
   // A build that placed nothing ends on the commit it began on, which is no branch of ours.
@@ -150,6 +176,7 @@ async function results(db: Db, rows: Rows, all: readonly Result[], now: number):
       // Also of a car that ended meanwhile: the intake knows a car's pull request by this row.
       (q) => q.where("merge_batches.train_car", "is not", null).where("merge_batches.pr_number", "is", null)),
     ...update("train_entries", "id", those(all, "read").map((r) => ({ key: r.entry, read: JSON.stringify(r.read) })), { key: "bigint", read: "text" }, (eb) => ({ read: eb.ref("v.read") })),
+    ...(checks ? [k.updateTable("train_state").set({ checks: JSON.stringify(checks.expected) }).where("repo", "=", repo)] : []),
     ...(head ? [k.updateTable("train_state").set({ seen_head: head.sha }).where("repo", "=", repo)] : []),
     ...waitRows(m, failed.filter((f) => own(f.what)).map((f) => unanswered(tried(waits.get(f.what), f.what, now), f.last, now, f.retryAfter))),
     ...update("train_waits", "what", failed.filter((f) => !own(f.what)).map((f) => ({ key: f.what, last: JSON.stringify(f.last), until: now + f.retryAfter })), { key: "text", last: "text", until: "bigint" },
