@@ -332,7 +332,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         return await land(ctx, train, plan, green);
       }
     }
-    // The item of an approved version that rides marks no pause of it: from here on the pass knows it as paused.
+    // A switch turned off since the pass read which approved versions it holds (adapter.ts ridingEntries): from here on the pass knows
+    // this one as paused.
     const rider = cars[from]!.members.find((m) => m.number === g.number && ridesIn(ctx, cars[from]!, m));
     if (g.code === SWITCH_OFF && rider) ctx.paused = new Map([...(ctx.paused ?? []), [rider.number, rider.head]]);
     if (g.code === SWITCH_OFF || (await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {

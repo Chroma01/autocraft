@@ -36,7 +36,7 @@ async function push(w: World): Promise<void> {
 }
 
 /** One merge pass with GitHub showing PR 1 at `head`; its events go to the item core. */
-async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
+async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; silent?: boolean; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
   const events: MergeEvent[] = [];
   const { calls } = await asJob(w.db, () => onePass(w.db, {
     green, heads: new Map([[1, head]]), ...o, ...(process.env.LOG ? { log: console.log } : {}),
@@ -114,6 +114,26 @@ test("the reviewed new head waits for the car that holds the old one, and joins 
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number).sort(), [1, 2]);
   assert.ok(!(await members(w)).flat().includes("1@1a"), "no rebuilt car tests the old version");
   assert.deepEqual([(await row(w)).mergeRiding ?? null, (await row(w)).mergeQueued?.head], [null, NEW]);
+  await w.db.close();
+});
+
+test("an approved version whose car had its one rebuild and whose CI never starts is ejected, and the new head goes on without it", async () => {
+  const w = await carWorld(1);
+  await push(w);
+  const began = new Date(PASS_AT.getTime() - 24 * 60 * 60_000).toISOString();
+  await w.db.prepare("UPDATE merge_batches SET silent_rebuilt = 1, pr_at = ?, created_at = ?").run(began, began);
+  const { events, writes } = await pass(w, false, NEW, { silent: true });
+  assert.deepEqual(events.filter((e) => e.kind === "ejected").map((e) => [e.item.number, e.head]), [[1, headOf(1)]]);
+  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), "its CI never ran, so it does not land");
+  const after = await row(w);
+  assert.deepEqual([after.mergeRiding ?? null, after.goal, after.approved?.login], [null, "merge", "maint"]);
+  assert.deepEqual(await w.rows("SELECT scope, head_at_start FROM tasks WHERE number = 1 AND state = 'queued'"), [{ scope: "delta", head_at_start: NEW }], "the ejected version starts no work: the new head's review goes on");
+
+  await w.db.prepare("UPDATE tasks SET state = 'done', outcome = 'replied', result = '{\"accepted\":true}', ended_at = ? WHERE number = 1 AND scope = 'delta'").run(at(6));
+  await w.db.prepare("UPDATE item_state SET accepted_head = ? WHERE number = 1").run(NEW);
+  await w.db.prepare("INSERT INTO outside_reads (repo, number, head, read_at, open, failures) VALUES ('app', 1, ?, ?, '[]', 0) ON CONFLICT (repo, number) DO UPDATE SET head = excluded.head").run(NEW, at(6));
+  await recheckItem(w.db, PR, at(7), "recheck");
+  assert.equal((await row(w)).mergeQueued?.head, NEW, "the ejection is of the old version");
   await w.db.close();
 });
 

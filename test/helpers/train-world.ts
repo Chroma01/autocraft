@@ -58,18 +58,18 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
 }
 
 /**
- * `green`: the cars' CI is green, else it runs. `during`: run while the pass works, once a rebuild builds its cars and once a landing
+ * `green`: the cars' CI is green, else it runs. `silent`: no CI ever runs on the cars. `during`: run while the pass works, once a rebuild builds its cars and once a landing
  * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
  * `heads`: the PRs GitHub shows at another head than headOf. `back`: what lands holds those heads (commits were taken back). `threads`: the review threads of a PR. `apply`: takes each event the pass tells.
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "pushFails" | "createFails" | "heads" | "threads" | "back"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "during" | "pushFails" | "createFails" | "heads" | "threads" | "back"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
@@ -95,6 +95,7 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "during" | "
       return ok(urlOf(prs.get(branch)!));
     }
     if (path === "user") return ok({ login: "box", id: 7, node_id: "U_box" });
+    if (o.silent && /actions\/runs\?head_sha=|commits\/\w+\/check-runs/.test(path)) return ok({ workflow_runs: [], check_runs: [] });
     if (/actions\/runs\?head_sha=/.test(path)) {
       const sha = /head_sha=(\w+)/.exec(path)![1];
       return ok({ workflow_runs: [{ id: 5, name: "CI", workflow_id: 1, event: "pull_request", ...run, head_sha: sha, created_at: T0, run_started_at: T0, updated_at: T0 }] });

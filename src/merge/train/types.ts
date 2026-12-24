@@ -525,7 +525,8 @@ export type PassCtx = {
   /**
    * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
    * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
-   * unstarted; one whose CI had started keeps running. The landing adds an approved version (`riding`) whose merge a switch holds.
+   * unstarted; one whose CI had started keeps running. With them, the approved versions that ride (`riding`) whose merge a switch
+   * holds (src/merge/adapter.ts ridingEntries); the landing adds one held by a switch turned off during the pass.
    * Absent: none.
    */
   paused?: ReadonlyMap<number, string>;

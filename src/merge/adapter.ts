@@ -2,9 +2,9 @@
 // ready items; the train reports what it did as events, which the reducer applies. Nothing in src/merge reads the core's state any
 // other way.
 import type { Db } from "../db/index.ts";
-import { setting, SETTINGS, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
+import { loadRepoGuards, setting, SETTINGS, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
 import { repoDisabledText } from "../core/scope.ts";
-import { mergeRowAt, runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
+import { automatic, mergeRowAt, runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
 import { latestInstructions, mergeEventsKept, mergeKeptRows, mergeQueueRows, type InboxRow } from "../data/item/index.ts";
@@ -142,7 +142,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         let all = await read();
         // What a killed pass told and did not write comes before anything this one decides: the queue is read again after it.
         if (all[6].length && (await deps.takeOver!(all[6]))) all = await read();
-        const [queued, { paused, riding: ridden }, dryRun, off, tracked, first] = all;
+        const [queued, kept, dryRun, off, tracked, first] = all;
         seen = new Set(queued.map(markOf));
         const why = tracked.get(repo)?.enabled === false ? repoDisabledText(repo) : off ? trainOffText(repo, off) : null;
         if (why !== null) {
@@ -152,9 +152,10 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           if (off?.expiresAt && tracked.get(repo)?.enabled !== false) wakeAt = off.expiresAt;
         } else {
           rows = queued;
-          const [queue, more, riding] = await db.together(() => Promise.all([
-            rankedQueue(db, repo, rows), rows.length ? queueReads(db, repo, rows.map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), first.train, now) : {}, ridingEntries(db, ridden),
+          const [queue, more, { riding, held: switchedOff }] = await db.together(() => Promise.all([
+            rankedQueue(db, repo, rows), rows.length ? queueReads(db, repo, rows.map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), first.train, now) : {}, ridingEntries(db, repo, kept.riding),
           ]));
+          const paused = new Map([...kept.paused, ...switchedOff]);
           // The read-only mode (src/github/read-only.ts) writes nothing to GitHub: the pass is a dry run, which pushes, opens and merges nothing.
           const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, reads: { ...first, ...more }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(riding.length ? { riding } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
           const pass = await trainPass(db, repo, queue.entries, o, deps.train);
@@ -240,15 +241,27 @@ async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Prom
   return { repo, entries: queue.entries.map((e) => { const a = alone.get(e.item.number); return a ? { ...e, alone: a } : e; }) };
 }
 
-/** The approved versions of `rows` (`mergeKeptRows`) that ride in a car, each as its queue entry was. At most 1 read. */
-async function ridingEntries(db: Db, rows: readonly ItemRow[]): Promise<Riding[]> {
-  if (!rows.length) return [];
-  const instructions = await latestInstructions(db, rows.map((r) => r.item), instructs, { reviewed: true });
-  return rows.flatMap((r): Riding[] => {
+/**
+ * The approved versions of `rows` (`mergeKeptRows`) that ride in a car, each as its queue entry was. `held`: those a switch holds, by
+ * number with their head: the automatic rule's, while the global switch or the repo's Merge switch is off (the landing's own rule,
+ * src/github/guard.ts). Their items mark no pause, as next() decides on the newer commits. One wave.
+ */
+async function ridingEntries(db: Db, repo: string, rows: readonly ItemRow[]): Promise<{ riding: Riding[]; held: [number, string][] }> {
+  const rides = rows.flatMap((r) => {
     const ride = r.mergeRiding;
     const row = ride ? mergeRowAt(r, ride.head, ride.car) : null;
-    return row ? [{ ...entryOf(row, null, instructions.get(refOf(r.item.repo, r.item.number))), car: ride!.car, ride: ride! }] : [];
+    return ride && row ? [{ row, ride }] : [];
   });
+  if (!rides.length) return { riding: [], held: [] };
+  const [instructions, guard] = await db.together(() => Promise.all([
+    latestInstructions(db, rides.map(({ row }) => row.item), instructs, { reviewed: true }),
+    rides.some(({ row }) => automatic(row)) ? loadRepoGuards(db, [repo]).then((g) => g.get(repo)) : undefined,
+  ]));
+  const off = !(guard?.pipelineOn && guard.merge);
+  return {
+    riding: rides.map(({ row, ride }) => ({ ...entryOf(row, null, instructions.get(refOf(repo, row.item.number))), car: ride.car, ride })),
+    held: off ? rides.flatMap(({ row, ride }) => (automatic(row) ? [[row.item.number, ride.head]] : [])) : [],
+  };
 }
 
 /** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says, with each head's resolution. */

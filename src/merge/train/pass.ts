@@ -249,7 +249,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);
       // Nor does one the landing's live read found merged by hand, which the queue snapshot still holds, go into a new car.
       for (const [number, head] of ctx.byHand ?? []) gone.add(`${number}@${head}`);
-      // Only the landing finds an approved version a switch holds (land.ts): its car may hold up one above it, as a paused PR's does.
+      // The landing found an approved version held by a switch turned off during the pass (land.ts): its car may hold up one above it.
       if (ctx.paused !== pausedBefore) train = await endHeldWait(ctx, train, mainHead, still, green, rebuild);
     } else {
       // Only after the landing had its turn: a car that lands in this pass holds nothing up.
