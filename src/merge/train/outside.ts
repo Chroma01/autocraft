@@ -15,13 +15,15 @@
 // Every other repo lands a green car on a moved default branch with a pushed merge commit (land.ts), so an outside push costs no run:
 // `acceptOutside` records the new head and leaves the cars as they are while every car still merges cleanly onto it
 // (`conflictFrom`). A car that does not can only be resolved on a base that holds the new head, and its tip holds every car below it:
-// - The bottom car conflicts, or no car below the conflict has anything to land: the train is rebuilt on the new head, with no settle
-//   and no cap.
+// - The bottom car conflicts, or no car below the conflict can land (`landsBelow`: nothing to land, or held up by a merge pause, a
+//   failure older than the Red car hold or a check that never reports): the train is rebuilt on the new head, with no settle and no cap.
 // - A car above does: the cars below it keep their CI and land. The conflicting car and those above it stay as they are (`conflictAt`):
 //   their CI is not read or started, so none of them lands or is handled as red, and no car is stacked on them. Each landing below
 //   moves the head and so checks the cars left again; once the conflicting car is the bottom one it is rebuilt as above. Their runs
 //   go on meanwhile, though a rebuild will replace them: a cancelled run cannot start again at the same tip, which the car needs
-//   when a later head no longer conflicts with it. A rebuild of the bottom car goes on the accepted head at once (`rebuildFrom`).
+//   when a later head no longer conflicts with it. A rebuild of the bottom car goes on the accepted head at once (`rebuildFrom`), unless
+//   it carries a triage's fix. A PR that leaves the conflicting car may be the one that conflicts: that car is rebuilt without it
+//   (pass.ts leftQueue).
 // Cars built later on the older root can conflict with the accepted head too, so a stack not built on that head is checked the same
 // way whenever its top tip or the head differs from the last check (`mergeUnchecked`): GitHub starts no pull request CI on a PR that
 // conflicts, so such a car's CI never runs.
@@ -49,11 +51,11 @@ import { loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
-import { OUTSIDE_HISTORY_MAX, OUTSIDE_HISTORY_MS, OUTSIDE_HOLD_CI_FACTOR, OUTSIDE_HOLD_MAX_MS, OUTSIDE_HOLD_MIN_GAPS, OUTSIDE_QUIET_GAPS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
+import { OUTSIDE_HISTORY_MAX, OUTSIDE_HISTORY_MS, OUTSIDE_HOLD_CI_FACTOR, OUTSIDE_HOLD_MAX_MS, OUTSIDE_HOLD_MIN_GAPS, OUTSIDE_QUIET_GAPS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS, RED_HOLD_MIN_MS } from "../../stages/registry.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { isRateLimited } from "../../github/unsent.ts";
-import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
+import { CAR_FIX_NOTE, NOT_GRANTED, UNREPORTED_NOTE } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
@@ -231,16 +233,39 @@ export function conflictAt(ctx: Pick<PassCtx, "marks" | "upToDate">, train: Trai
   return stack.findIndex((c) => c.tip === tip);
 }
 
-/** Whether one of the cars below index `at` of the stack has something to land: a commit of its own, and not only PRs merged by hand. */
-const landsBelow = (ctx: Pick<PassCtx, "byHand">, stack: readonly Car[], at: number): boolean =>
-  stack.slice(0, Math.max(at, 0)).some((c) => c.tip !== c.base && !allByHand(ctx, c));
+/** How long a red car keeps new cars off it, from its first failed job: whatever it waits for, cars stack on it again after that. */
+export const redHoldMs = (ciMs: number): number => Math.max(RED_HOLD_MIN_MS, 2 * ciMs);
+
+type LandsCtx = Pick<PassCtx, "byHand" | "paused" | "queue" | "now" | "params">;
+
+/**
+ * Whether car `c` is held up by something its own CI does not end, so no car above it waits for its landing: a required check that never
+ * reports, a first failed job older than the Red car hold, or a member held by a merge pause or unread pins. While every PR of the
+ * repo is held that way (an empty queue), a rebuild would start nothing and end the cars, so the pause does not count.
+ */
+const heldUp = (ctx: LandsCtx, c: Car): boolean =>
+  !!c.summary?.startsWith(UNREPORTED_NOTE)
+  || (c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs))
+  || (ctx.queue.length > 0 && c.members.some((m) => ctx.paused?.get(m.number) === m.head));
+
+/**
+ * Whether one of the cars below index `at` of the stack still lands something: from the bottom, a car with a commit of its own and not
+ * only PRs merged by hand, before any car that is held up (heldUp), which keeps every car above it from landing.
+ */
+function landsBelow(ctx: LandsCtx, stack: readonly Car[], at: number): boolean {
+  for (const c of stack.slice(0, Math.max(at, 0))) {
+    if (heldUp(ctx, c)) return false;
+    if (c.tip !== c.base && !allByHand(ctx, c)) return true;
+  }
+  return false;
+}
 
 /**
  * Whether the stack's merge onto the accepted head `mainHead` is still to be checked (acceptOutside): the stack is not built on that
- * head, and the last check (TrainMarks `merges`) had another head or another top tip, or found a conflict and no car below it has
- * anything left to land. The top tip holds every car below it, so it stands for the whole stack.
+ * head, and the last check (TrainMarks `merges`) had another head or another top tip, or found a conflict and no car below it still
+ * lands (landsBelow). The top tip holds every car below it, so it stands for the whole stack.
  */
-export function mergeUnchecked(ctx: Pick<PassCtx, "marks" | "byHand">, train: Train, mainHead: string): boolean {
+export function mergeUnchecked(ctx: Pick<PassCtx, "marks"> & LandsCtx, train: Train, mainHead: string): boolean {
   const stack = stackOf(train);
   if (!stack.length || train.main?.sha !== mainHead || stack[0]!.base === mainHead) return false;
   const last = ctx.marks?.merges;
@@ -306,6 +331,8 @@ export type RebuildOptions = {
   who?: { name: string; email: string };
   /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): the rebuilt cars carry `silentRebuilt`. */
   silent?: boolean;
+  /** Rebuilds on the given base also while a car conflicts with the default branch: a triage's fix is found only there (resolve.ts carFixLookup). */
+  keepBase?: true;
   /**
    * The rebuild after a red car, or after a member left a car (pass.ts leftQueue, whether its CI started or not): the old cars'
    * boundaries are not kept. Their PRs left in the queue and every other queued PR in no car (none with `keepWaiting`) are packed
@@ -435,7 +462,7 @@ export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
  * asks for one (`needs-resolution`). `why.cause` is stored on the superseded cars (the Overview page counts rebuilds by it). Returns
  * the train after.
  * While a car conflicts with the default branch (conflictAt), a rebuild of the whole stack for a cause of its own goes on the accepted
- * head, not on `base`, which would keep the conflict, and one of the upper cars takes no PR that waits in no car.
+ * head, not on `base`, which would keep the conflict (`o.keepBase`: on `base`), and one of the upper cars takes no PR that waits in no car.
  * Every car is built before anything is written: the old cars are superseded in the write that records the rebuilt cars (replaceCars),
  * and their PRs and runs end after its commit. A rebuild that stops or fails before that write leaves the old cars as they were, and
  * the next pass decides again.
@@ -448,7 +475,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const others = train.cars.filter((c) => c.burstId === null);
   if (!old.length) return train;
   const conflict = conflictAt(ctx, train) >= 0;
-  if (conflict && !kept.length && why.cause !== "outside") base = await acceptedBase(ctx, train, base);
+  if (conflict && !kept.length && why.cause !== "outside" && !o.keepBase) base = await acceptedBase(ctx, train, base);
   const keepWaiting = o.keepWaiting || (conflict && kept.length > 0);
   const repo = ctx.repo;
   const at = ctx.now.toISOString();

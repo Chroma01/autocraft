@@ -36,7 +36,7 @@
 import { addCarFix, carFixesAt, carFixesByIds, retireCarFixes } from "../../data/landing/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { endedCarPrs, resolvingNow, TRIAGE_VERDICT_MS, triagesDone, triagesSince } from "./reads.ts";
-import { CAR_FIX_WAIT_MIN_MS, RED_HOLD_MIN_MS } from "../../stages/registry.ts";
+import { CAR_FIX_WAIT_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, replaceCars, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
@@ -55,7 +55,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
+import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -659,7 +659,7 @@ export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: numb
   }
   const reason = fixRebuildNote(task, null);
   ctx.log(`  ${car.branch}: ${reason}`);
-  const after = await rebuildFrom(ctx, train, idx, car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, rebuild);
+  const after = await rebuildFrom(ctx, train, idx, car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, { ...rebuild, keepBase: true });
   await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { fixTask: task.id, summary: reason } }]);
   return after;
 }
@@ -720,7 +720,7 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
   const missing = car.moved ? await fixOntoMoved(ctx, car, task) : null;
   const reason = fixRebuildNote(task, missing);
   ctx.log(`  ${car.branch}: ${reason}`);
-  const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, o.rebuild ?? {});
+  const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, { ...o.rebuild, ...(missing ? {} : { keepBase: true }) });
   await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixTask: task.id, summary: reason } }]);
   return after;
 }
@@ -1111,8 +1111,6 @@ export async function waitsForTriage(ctx: PassCtx, car: Car, gone: readonly CarM
   return true;
 }
 
-/** How long a red car keeps new cars off it, from its first failed job: whatever it waits for, cars stack on it again after that. */
-export const redHoldMs = (ciMs: number): number => Math.max(RED_HOLD_MIN_MS, 2 * ciMs);
 /**
  * When the hold of red car `car` started: its first failed job. A car failed through its build stores no firstFailedAt; its last update
  * stands in, so every hold ends. A moved car's hold counts from the red car it moved from: it carries no first failed job of its own

@@ -190,6 +190,8 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     log(`merge ${repo}: the train waits to be rebuilt on ${short(mainHead)}`);
     return { events, cars: carChanges(repo, before, await lastReads(ctx, before.cars, false)) };
   }
+  // Before the steps: a rebuild in one of them changes the conflicting car's tip, by which it is known until the next check.
+  const conflicted = conflictAt(ctx, train) >= 0;
   // A car with new failures that waits for its triage, its model read or the car below: nothing is stacked on it (step 5).
   let red: Car | null = null;
   // This pass tried a landing: one that did not go through (a leased PR, a read that failed, no room today) is tried again next pass.
@@ -250,14 +252,16 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   let wait: QueueWait | null = decision.close ? null : decision.wait;
   const redStays = red !== null && train.cars.some((c) => c.id === red!.id);
   // A car on cars that conflict with the default branch would be rebuilt with them (outside.ts conflictAt): its PRs wait until then.
-  const conflicts = conflictAt(ctx, train) >= 0;
+  // A stack rebuilt on that branch's head in this pass has none.
+  const bottom = stackOf(train)[0];
+  const conflicts = conflictAt(ctx, train) >= 0 || (conflicted && !!bottom && bottom.base !== train.main?.sha);
   const backoff = decision.close && !dryRun && !redStays && !conflicts ? await publishBackoff(ctx, train) : null;
   if (decision.close && redStays) {
     // A car stacked on a car that does not land as it is cannot land either: its PRs wait to be packed once that car is resolved.
     log(`merge ${repo}: no car is stacked on ${red!.branch}, which failed and does not land as it is`);
     wait = { kind: "red" };
   } else if (decision.close && conflicts) {
-    wait = { kind: "slots" };
+    wait = { kind: "conflict" };
   } else if (backoff?.until) {
     log(`merge ${repo}: cars of the repo did not publish; the next car starts after ${backoff.until.slice(11, 16)} UTC`);
     wait = { kind: "pace", until: backoff.until };
@@ -321,7 +325,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // no PR go on in the next pass, and so do cars not checked against the default branch's head yet (the train's mark is not on it, or
   // mergeUnchecked: the check failed, or this pass built a car).
   const unchecked = train.main?.sha !== mainHead || (!upToDate && mergeUnchecked(ctx, train, mainHead));
-  const idle = !left && !landing && !unchecked && red === null && (wait === null || wait.kind === "slots" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
+  const idle = !left && !landing && !unchecked && red === null && (wait === null || wait.kind === "slots" || wait.kind === "conflict" || !!("until" in wait && wait.until)) && ![...places.values()].some((p) => p.in !== "car" && p.wait?.kind === "unreadable");
   return { events, cars: carChanges(repo, before, last), ...(left ? { left: true as const } : {}), ...(wait && "until" in wait && wait.until ? { wakeAt: wait.until } : {}), ...(idle ? { idle: true as const } : {}) };
 }
 
@@ -454,8 +458,10 @@ function leftOf(ctx: PassCtx, queued: ReadonlyMap<number, string>, car: Car): Ca
  * the same: the cars from it up, the moved car and the cars above it included, are repacked, and the moved car is rebuilt on top of
  * them with its triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
  * Above a kept red car that waits for the car below within its hold (failure.ts holdsNewCarsOff), only the old cars' PRs are packed:
- * the PRs waiting in no car are not stacked on it. A car that conflicts with the default branch and the cars above it (outside.ts
- * conflictAt) keep a member that left until they are rebuilt, and a triage of theirs holds no car below. Returns the train after.
+ * the PRs waiting in no car are not stacked on it. A car that conflicts with the default branch (outside.ts conflictAt) is rebuilt
+ * without a member that left, which may be what conflicts, unless the car waits for its own triage, which takes its PR out of the
+ * queue. The cars above it keep one that left until they are rebuilt with it, and a triage of any of them holds no car below. Returns
+ * the train after.
  */
 export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
@@ -465,7 +471,7 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
   // The failure step does not go on with the triage of a car that conflicts with the default branch, so nothing waits for its end.
   const stop = conflict >= 0 && held >= conflict ? -1 : held;
   for (const [idx, car] of stack.entries()) {
-    if (idx === stop) break;
+    if (idx === stop || (conflict >= 0 && idx > conflict)) break;
     if (car.summary === SINGLE_NOTE) continue;
     const gone = leftOf(ctx, queued, car);
     if (!gone.length && held < 0 && stack.slice(idx).every((c) => allByHand(ctx, c))) {
@@ -473,7 +479,7 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
       ctx.log(`  ${car.branch}: ${text}`);
       return await rebuildFrom(ctx, train, idx, car.base, { text, cause: "left" }, rebuild);
     }
-    if (idx === conflict) break;
+    if (idx === conflict && heldForTriage(car)) break;
     if (!gone.length) continue;
     // An unstarted moved car with a triage task that lost one PR is the start step's: its triage may have taken the PR out of the queue.
     if (car.moved && car.fixTask !== null && car.state === "checking" && !car.pr && gone.length === 1) continue;

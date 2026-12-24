@@ -249,12 +249,12 @@ export type Params = {
 /**
  * Why the queue does not close a car yet. `quiet`: approvals still arrive (until the quiet time after the newest); `hold`: the hold
  * limit of the oldest ends first; `pace`: the last car started less than C / K ago; `value`: the value test fails (checked again
- * every pass, no `until`); `slots`: K runs are in flight, or the top cars wait for those below to land because they conflict with the
- * default branch (outside.ts conflictAt; a car landing or ending ends both, no `until`); `repin`: the top car waits for its
+ * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`); `conflict`: the top cars wait for
+ * those below to land because they conflict with the default branch, and are rebuilt then (outside.ts conflictAt; no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
 /** `publish`: cars of the repo did not publish past the backoff's last period; a release, a move of the default branch or a newly queued PR ends it. */
-export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red" | "publish";
+export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "conflict" | "repin" | "red" | "publish";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 /**
  * What a PR in the queue waits for: the close rule's wait, or (`unreadable`) its own head, which AutoCraft's clone could not read

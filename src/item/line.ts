@@ -222,6 +222,7 @@ function queueSaid(close: QueueWait | undefined): Draft {
   if (close.kind === "next-pass") return said(t("Waiting in the merge train for the next car; the next merge pass closes one; ends when a car takes it."), head);
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
+    : close.kind === "conflict" ? t("the car ahead that conflicts with the default branch to be rebuilt")
     : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved")
     : close.kind === "publish" ? t("cars to publish again: a new AutoCraft release, a move of the default branch or a newly queued PR") : t("a running car to finish");
   return close.until
