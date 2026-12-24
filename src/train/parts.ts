@@ -8,14 +8,14 @@ import { githubCarCi } from "../merge/train/ci.ts";
 import { defaultTrainDeps } from "../merge/train/pass.ts";
 import { actOf, type Runs } from "./act.ts";
 import type { Reach } from "./ask.ts";
-import { TrainGit } from "./git.ts";
+import { known, TrainGit, unknown } from "./git.ts";
 import type { Act, World } from "./io.ts";
 import type { Answer } from "./types.ts";
 import { worldOf } from "./world.ts";
 
 export type Parts = {
   world: World; act: Act; now(): number;
-  /** Whether the repo's rules ask for branches that are up to date with the default branch. Unknown when the rules could not be read. */
+  /** Whether the repo's rules ask for branches that are up to date with the default branch. Unknown when they cannot be read. */
   strict(db: Db, repo: string): Promise<Answer<boolean>>;
 };
 
@@ -34,9 +34,14 @@ export async function serviceParts(db: Db, repo: string): Promise<Parts> {
   return {
     world: worldOf(reach), act: actOf({ reach, runs }), now: () => Date.now(),
     strict: async (at, name) => {
-      await githubCarCi(at, deps).upToDate!(name);
-      const strict = recalledRequired(name)?.strict;
-      return typeof strict === "boolean" ? { is: "known", value: strict } : { is: "unknown", why: "GitHub's rules for the default branch could not be read" };
+      try {
+        await githubCarCi(at, deps).upToDate!(name);
+        // upToDate says yes where nothing could be read; the reading it keeps tells the two apart.
+        const strict = recalledRequired(name)?.strict;
+        return typeof strict === "boolean" ? known(strict) : unknown("the rules of the default branch could not be read");
+      } catch (error) {
+        return unknown(error);
+      }
     },
   };
 }
