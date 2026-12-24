@@ -213,6 +213,8 @@ export class FakeGithub {
     if (/^\/issues\/\d+\/comments/.test(rest)) return ok("");
     m = /^\/actions\/runs\?head_sha=(\w+)/.exec(rest);
     if (m) { const runs = Object.values(s.runs).filter((r) => r.sha === m![1]); return ok({ total_count: runs.length, workflow_runs: runs.map((r) => this.runJson(s, r)) }); }
+    m = /^\/actions\/runs\/(\d+)$/.exec(rest);
+    if (m) return s.runs[m[1]!] ? ok(this.runJson(s, s.runs[m[1]!]!)) : no("HTTP 404: Not Found");
     m = /^\/actions\/runs\/(\d+)\/(cancel|force-cancel|rerun)/.exec(rest);
     if (m) {
       if (m[2] === "rerun") return rerun(m[1]!);

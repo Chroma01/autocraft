@@ -223,8 +223,8 @@ class Worker {
   }
   private send(m: ToWorker): void { this.child?.send(m, () => {}); }
   clock(): void { this.send({ op: "clock", offset: clockOffset() }); }
-  /** Whether a build or a call computes, and does not only wait for the clock. */
-  async busy(): Promise<boolean> { if (!this.child) return false; const said = this.answer("busy"); this.send({ op: "busy" }); return (await said)?.busy ?? false; }
+  /** How many of the train's jobs go on in it, and whether one computes and does not only wait for the clock. */
+  async busy(): Promise<{ busy: boolean; jobs: number }> { if (!this.child) return { busy: false, jobs: 0 }; const said = this.answer("busy"); this.send({ op: "busy" }); return (await said) ?? { busy: false, jobs: 0 }; }
   /** Runs one merge job, killed at its time limit. Null: its process ended before it did. */
   async job(id: number, resumes: number): Promise<Report | null> {
     const child = this.child ?? await this.start(), limit = setTimeout(() => child.kill("SIGKILL"), stepMaxMin("merge")! * MIN);
@@ -250,8 +250,20 @@ const text = (p: Report): string => `${(p.ms / 1000).toFixed(1)} s, ${p.steps} s
 /** Runs jobs until nothing is in the train. False: the time ran out first. */
 async function drive(r: Replay, o: Options, events: Event[]): Promise<boolean> {
   const workers = Array.from({ length: o.workers }, () => new Worker(r)), end = Date.now() + o.untilMin * MIN, told = new Set<number>(), left = { lost: o.scenario.lostLocks ?? 0 };
-  const passTime = (ms: number): void => { setOffset(clockOffset() + ms); writeFileSync(join(r.dir, "offset"), String(clockOffset())); for (const w of workers) w.clock(); };
-  passTime(0);
+  const jump = (ms: number): void => { setOffset(clockOffset() + ms); writeFileSync(join(r.dir, "offset"), String(clockOffset())); for (const w of workers) w.clock(); };
+  const busy = async () => { const all = await Promise.all(workers.map((w) => w.busy())); return { busy: all.some((w) => w.busy), jobs: all.some((w) => w.jobs > 0) }; };
+  /** Moves the clock on; in small parts while a job waits for its answer, as its worker holds it for a minute at a time. Ends early when one computes. */
+  const passTime = async (ms: number): Promise<void> => {
+    for (let left = ms; left > 0;) {
+      const now = await busy();
+      if (now.busy) return;
+      const part = now.jobs ? Math.min(left, 20_001) : left;
+      jump(part);
+      left -= part;
+      if (now.jobs) await new Promise((ok) => setTimeout(ok, 5));
+    }
+  };
+  jump(0);
   let resumed: { id: number; resumes: number } | null = null, turn = 0;
   try {
     for (;;) {
@@ -264,12 +276,12 @@ async function drive(r: Replay, o: Options, events: Event[]): Promise<boolean> {
       const due = resumed ? 0 : lane?.due_at ? Date.parse(lane.due_at) : Date.now() + MIN;
       if (Date.now() > end) return false;
       if (due > Date.now()) {
-        if ((await Promise.all(workers.map((w) => w.busy()))).some(Boolean)) { await new Promise((ok) => setTimeout(ok, 100)); continue; }
-        if (news) { passTime(10_001); continue; }
+        if ((await busy()).busy) { await new Promise((ok) => setTimeout(ok, 100)); continue; }
+        if (news) { await passTime(10_001); continue; }
         const next = Math.min(due, ...(await nextOutside(r, o)).filter((t) => t > Date.now()));
-        passTime(Math.max(0, next - Date.now()) + 1);
+        await passTime(Math.max(0, next - Date.now()) + 1);
         // CI's webhook wakes the train.
-        if (next < due && Object.keys(r.gh.state.runs).length) await r.wake();
+        if (next < due && Date.now() >= next && Object.keys(r.gh.state.runs).length) await r.wake();
         continue;
       }
       const job: { id: number; resumes: number } = resumed ?? { id: await jobRow(r.db), resumes: 0 };
@@ -318,7 +330,7 @@ async function check(r: Replay, ended: boolean): Promise<string[]> {
   holds(!r.reports.some((p) => p.error), "a job failed with an error");
   holds((worst?.trips ?? 0) <= 20, `the job with the most database round trips made ${worst?.trips}`);
   r.say("==== summary");
-  r.say(`${r.reports.length} jobs; longest: ${longest ? text(longest) : "-"}; most round trips: ${worst ? `${text(worst)} (${worst.sites.map(([k, n]) => `${n} ${k}`).join(", ")})` : "-"}`);
+  r.say(`${r.reports.length} jobs; longest: ${longest ? text(longest) : "-"}; most round trips: ${worst ? `${text(worst)} (${worst.sites.filter(([, n]) => n).map(([k, n]) => `${n} ${k.slice(0, 90)}`).join(", ")})` : "-"}`);
   for (const c of cars) r.say(`  ${c.kind} ${c.id} ${c.state}${c.end_cause ? ` (${c.end_cause})` : ""}${c.replaces ? ` for ${c.replaces}` : ""}: ${c.members.length} PRs`);
   for (const l of s.landings) r.say(`  landed at ${l.at.slice(11, 19)}: ${l.prs.length} PRs (${l.sha.slice(0, 7)})`);
   const runs = Object.values(s.runs);

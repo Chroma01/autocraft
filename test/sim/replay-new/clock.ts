@@ -1,10 +1,9 @@
 // The replay's clock: the wall clock plus an offset, which the parent moves on while nothing works. Every Date of a process that loads
-// this module reads it. The waits of the train's own polls (10 s) end by this clock, so a poll takes no real time.
+// this module reads it. In a worker the train's own polls of a job's answer, and its holds on jobs, go by this clock too.
 export const Wall = globalThis.Date;
-/** src/train/judge.ts and pins.ts look again this often. */
-const POLL_MS = 10_000;
 let offset = Number(process.env.REPLAY_OFFSET ?? 0);
-const polls = new Set<{ at: number; go: () => void }>();
+type Timer = { at: number; every: number; go: () => void };
+const polls = new Set<Timer>(), holds = new Set<Timer>();
 
 export const clockOffset = (): number => offset;
 /** How many polls wait for the clock. */
@@ -12,6 +11,7 @@ export const waiting = (): number => polls.size;
 export const setOffset = (ms: number): void => {
   offset = ms;
   for (const p of polls) if (p.at <= Date.now()) { polls.delete(p); p.go(); }
+  for (const h of holds) if (h.at <= Date.now()) { h.at = Date.now() + h.every; h.go(); }
 };
 
 globalThis.Date = class extends Wall {
@@ -20,10 +20,18 @@ globalThis.Date = class extends Wall {
 } as DateConstructor;
 
 if (process.env.REPLAY_WORKER) {
-  const real = globalThis.setTimeout;
-  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
-    if (ms !== POLL_MS || !/src\/train\/(judge|pins)\.ts/.test(new Error().stack ?? "")) return real(fn, ms, ...a);
-    polls.add({ at: Date.now() + ms, go: () => fn(...a) });
+  const { setTimeout: later, setInterval: often, clearInterval: end } = globalThis;
+  const isFrom = (file: RegExp): boolean => file.test(new Error().stack ?? "");
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms = 0, ...a: unknown[]) => {
+    if (ms !== 10_000 || !isFrom(/src\/train\/(judge|pins)\.ts/)) return later(fn, ms, ...a);
+    polls.add({ at: Date.now() + ms, every: ms, go: () => fn(...a) });
     return { unref() {}, ref() {} };
   }) as unknown as typeof setTimeout;
+  globalThis.setInterval = ((fn: () => void, ms: number, ...a: unknown[]) => {
+    if (!isFrom(/src\/train\/act\.ts/)) return often(fn, ms, ...(a as []));
+    const hold = { at: Date.now() + ms, every: ms, go: fn };
+    holds.add(hold);
+    return hold;
+  }) as unknown as typeof setInterval;
+  globalThis.clearInterval = ((one: unknown) => { if (!holds.delete(one as Timer)) end(one as NodeJS.Timeout); }) as typeof clearInterval;
 }

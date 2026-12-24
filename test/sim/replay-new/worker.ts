@@ -9,7 +9,7 @@ import { FakeGithub } from "./github.ts";
 /** One job as its worker reports it. `trips` are its database round trips, `sites` the statements that made the most. */
 export type Report = { ms: number; steps: number; trips: number; sites: [string, number][]; git: [string, number, number][]; gh: number; graphql: number; unknown: string[]; rssMb: number; log: string[]; error?: string };
 export type ToWorker = { op: "clock"; offset: number } | { op: "busy" } | { op: "job"; id: number; resumes: number };
-export type FromWorker = { op: "ready" } | { op: "busy"; busy: boolean } | { op: "done"; report: Report };
+export type FromWorker = { op: "ready" } | { op: "busy"; busy: boolean; jobs: number } | { op: "done"; report: Report };
 /** `afterMin`: when the model answers after it was asked; null: never. */
 export type Model = { afterMin: number | null; culprit: number };
 
@@ -85,7 +85,7 @@ const parts = async (): Promise<Parts> => {
     strict: (at, name) => githubCarCi(at, deps as never).upToDate!(name).catch(() => true),
   };
 };
-const runs = new Map();
+const runs = new Set<string>();
 
 async function job(id: number, resumes: number): Promise<Report> {
   const from = performance.now(), sliceMs = stepMaxMin("merge")! * 60_000 * SLICE_SHARE;
@@ -110,7 +110,7 @@ async function job(id: number, resumes: number): Promise<Report> {
 const say = (m: FromWorker): void => { process.send!(m); };
 process.on("message", (m: ToWorker) => {
   if (m.op === "clock") setOffset(m.offset);
-  else if (m.op === "busy") say({ op: "busy", busy: working > waiting() });
+  else if (m.op === "busy") say({ op: "busy", busy: working > waiting(), jobs: working });
   else void job(m.id, m.resumes).then((report) => say({ op: "done", report }));
 });
 process.on("disconnect", () => process.exit(0));
