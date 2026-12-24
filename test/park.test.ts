@@ -68,8 +68,13 @@ async function setup(park: boolean) {
   const jobId = Number((await db.get(db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task: task.id }), requested_by: "core", requested_at: now, state: "running", started_at: now, pid: 4242 }).returning("id")))!.id);
   const calls = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "consumed_at", "seen_at"]).orderBy("id"));
   const job = async () => (await db.get(db.k.selectFrom("jobs").select(["state", "wake_key", "wake_at", "waits", "resumes", "pid"]).where("id", "=", jobId)))!;
-  const lease = async () => (await claimCall(db, bob, { requestId: `c-${Math.random()}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease!;
-  return { t, db, task, run, jobId, calls, job, lease, bob };
+  // The test scale shortens the lease's idle window to about a second and nothing here heartbeats: on a loaded machine the
+  // statements between the claim and the submit can outlast it. The submit is judged at the time just before the last claim.
+  let claimingAt = 0;
+  const lease = async () => { claimingAt = Date.now(); return (await claimCall(db, bob, { requestId: `c-${Math.random()}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease!; };
+  /** The Task Runner's reply to the call it leased last. */
+  const submit = async (secret: string) => await submitCall(db, secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }, claimingAt);
+  return { t, db, task, run, jobId, calls, job, lease, submit, bob };
 }
 
 /** The job's first run, as its process runs it: parkable only when runner_park is on (exec.ts). */
@@ -114,7 +119,7 @@ test("a task run waiting for a Task Runner parks its job; it sleeps through the 
   const lease = await s.lease();
   assert.equal(lease.id, call!.id);
   assert.equal((await s.job()).state, "waiting", "a running call needs nothing of its job");
-  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  assert.deepEqual(await s.submit(lease.secret), { accepted: true });
   assert.equal((await s.job()).state, "queued");
 
   const asked: TurnRequest[] = [];
@@ -188,7 +193,7 @@ test("parallel waits park the job on every open call, so the end of any of them 
   const lease = await s.lease();
   assert.equal(lease.id, b!.id);
   assert.equal((await s.job()).state, "waiting");
-  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  assert.deepEqual(await s.submit(lease.secret), { accepted: true });
   assert.equal((await s.job()).state, "queued");
   await s.t.close();
 });
@@ -209,7 +214,7 @@ test("a run whose call a Task Runner runs parks its job; the reply wakes it and 
   assert.equal((await s.calls())[0]!.state, "leased");
   assert.ok(Number((await s.calls())[0]!.seen_at) >= Date.parse(parked.wake_at!), "the call counts as waited on while the job sleeps");
 
-  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  assert.deepEqual(await s.submit(lease.secret), { accepted: true });
   assert.equal((await s.job()).state, "queued", "the reply woke the job");
   const asked: TurnRequest[] = [];
   await resumedRun(s, asked);
@@ -246,7 +251,7 @@ test("a lease lost while its job is parked puts the call back in the queue and w
   // A Task Runner takes it again and answers; the resumed run reads that reply.
   const lease = await s.lease();
   assert.equal(lease.id, call.id);
-  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  assert.deepEqual(await s.submit(lease.secret), { accepted: true });
   const asked: TurnRequest[] = [];
   await resumedRun(s, asked);
   assert.deepEqual(asked.map((o) => o.adopt), [String(call.id)]);
@@ -647,7 +652,7 @@ test("with runner_park off the wait stays in the job's process", async () => {
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal((await s.job()).state, "running");
   const lease = await s.lease();
-  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  assert.deepEqual(await s.submit(lease.secret), { accepted: true });
   assert.equal(((await first) as { end: string }).end, "outcome");
   const job = await s.job();
   assert.equal(job.state, "running");
@@ -827,12 +832,9 @@ test("in the worker pool a parked job ends in its worker beside a sibling that r
     // The claim may come before the queue shows the parked job's call (a cached snapshot): ask again until it is offered.
     const [call] = await s.calls();
     let lease: Awaited<ReturnType<typeof s.lease>> | undefined;
-    // The test scale shortens the lease's idle window to about a second and nothing here heartbeats: on a loaded machine the
-    // statements between the claim and the submit can outlast it. The submit is judged at the time just before the claim.
-    let claimingAt = Date.now();
-    await until("a claim of the call", async () => { claimingAt = Date.now(); return (lease = await s.lease()) !== undefined; });
+    await until("a claim of the call", async () => (lease = await s.lease()) !== undefined);
     assert.equal(lease!.id, call!.id);
-    assert.deepEqual(await submitCall(s.db, lease!.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }, claimingAt), { accepted: true });
+    assert.deepEqual(await s.submit(lease!.secret), { accepted: true });
     await until("the resumed job's end", async () => ["done", "failed", "cancelled"].includes((await s.job()).state));
     assert.equal((await stateOf(s.jobId)).state, "done", `${(await stateOf(s.jobId)).error}; runner log:\n${lines.join("\n")}`);
     assert.equal(lines.filter((l) => l.startsWith(`job ${s.jobId}: started (worker pool`)).length, 2, lines.join("\n"));
