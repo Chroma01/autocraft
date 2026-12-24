@@ -94,8 +94,9 @@ async function jobTrips(step: StepDef, x: JobWorld, off: boolean): Promise<{ tri
     step: step.name, params: JSON.stringify(x.params), repo: typeof x.params.repo === "string" ? x.params.repo : null, requested_by: "op", requested_at: now, state: "running", started_at: now,
   }).returning("id")))!.id);
   // The job runs on a handle of its own on the world's database, warm as a running service's is. Its connections stay open: one
-  // closed for being unused is a round trip to open again, which only a slow run would pay.
-  const own = await connectDb(await testRedirect()!(file), { idleConnectionMs: 0 });
+  // closed for being unused is a round trip to open again, which only a slow run would pay. Nor does the server end one for a
+  // transaction left idle: on a loaded machine this process can stand still for longer than that limit.
+  const own = await connectDb(await testRedirect()!(file), { idleConnectionMs: 0, idleInTransactionMs: 0 });
   current.run = x.run ?? null;
   try {
     await warmHandle(own);
@@ -109,7 +110,8 @@ async function jobTrips(step: StepDef, x: JobWorld, off: boolean): Promise<{ tri
     mock.timers.reset();
     await own.settled();
     assert.equal(code, off ? 1 : 0, `the ${step.name} job ends as it should: ${log}`);
-    await x.did();
+    // A step may answer an error and end well: what it did then says too little, and its log names the error.
+    await x.did().catch((e: unknown) => { throw new Error(`the ${step.name} job did not do its work: ${log}`, { cause: e }); });
     const row = (await loadJobs(db, [id])).get(id)!, trips = Number(row.db_round_trips);
     assert.equal(/over the limit of/.test(log), trips > JOB_TRIPS_LIMIT, "the job's log says when it went over the limit");
     return { trips, statements: Number(row.db_statements), top: topSitesText(parseDbSites(row.db_sites), 8) };
