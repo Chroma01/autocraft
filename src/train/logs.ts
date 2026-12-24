@@ -17,7 +17,7 @@ type FailedLog = { steps: FailedStep[]; cut?: boolean; bad?: string };
 const SETUP_STEP = /^\s*(set ?up\b|checkout\b|check out\b|install\b|download\b|restore\b|cache\b|configure\b|initiali[sz]e\b|log ?in\b|run actions\/|post\b|complete job)/i;
 
 /** The failed steps of a check run, with their logs. */
-export async function failedSteps(reach: Reach, sha: string, run: CheckRun): Promise<Answer<FailedLog>> {
+export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap = COMPARE_CAP): Promise<Answer<FailedLog>> {
   try {
     if (run.app?.slug !== "github-actions") {
       const own = run.name === CI_CHECK_NAME ? await compareRead(reach.db, reach.git.repo, sha).ownLog?.({ name: run.name, checkId: run.id }) : null;
@@ -33,8 +33,8 @@ export async function failedSteps(reach: Reach, sha: string, run: CheckRun): Pro
     if (!steps.some((step) => step.conclusion === "failure")) return known({ steps: [] });
     if (log.code !== 0 || log.signal) return unknown(`the log could not be read: ${String(Object.values(saidNo(log)).at(-1))}`);
     if (!log.stdout.trim()) return unknown("the log is empty");
-    const failed = parseJobLog(run.name, log.stdout, steps, COMPARE_CAP);
-    return known({ steps: failed, cut: failed.reduce((sum, step) => sum + step.tail.length, 0) >= COMPARE_CAP });
+    const failed = parseJobLog(run.name, log.stdout, steps, cap);
+    return known({ steps: failed, cut: failed.reduce((sum, step) => sum + step.tail.length, 0) >= cap });
   } catch (error) {
     return unknown(error);
   }

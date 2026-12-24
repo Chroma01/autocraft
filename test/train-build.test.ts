@@ -16,7 +16,7 @@ const root = mkdtempSync(join(tmpdir(), "train-build-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const who = { name: "AutoCraft", email: "autocraft@example.com" };
 const lines = (n: number, change: Record<number, string> = {}) => Array.from({ length: n }, (_, i) => `${change[i] ?? `line ${i}`}\n`).join("");
-const help: BuildHelp = { resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
 const value = <T>(answer: Answer<T>): T => { assert.equal(answer.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
 let clones = 0;
 loadOwners(() => ({ rows: Array.from({ length: 20 }, (_, i) => ({ name: `repo-${i}`, owner: "acme" })), home: "acme" }));

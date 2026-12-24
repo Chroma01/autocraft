@@ -6,18 +6,24 @@ import { hash, keyOf, Merger, pathsOf, type Merge } from "./merge-tree.ts";
 import type { Answer, Built, BuildInput, Commit, Entry } from "./types.ts";
 
 export type Placed = { entry: Entry; carSide: boolean };
+/** Each placed entry with its commit in the car and the paths it changed there, in order. */
+export type Line = { on: string; base: string; tip: string; placed: (Placed & { commit: string; paths: string[] })[] };
 /**
- * What the dependency pins of a car need. `commit`: a commit of `tree` on top. `conflict`: these entries' pins cannot be moved, so they
- * conflict like any other change. `wait`: these entries cannot be pinned now, and ride a later car.
+ * What the dependency pins and the lockfile of a car need. `commit`: a commit of `tree` on top. `conflict`: the pins of these entries
+ * cannot be moved, so they conflict like any other change. `broken`: no lockfile can be made with this entry's manifests on those before it.
  */
-export type PinStep = { is: "none" } | { is: "commit"; tree: string; pin: string; message: string } | { is: "conflict"; entries: number[] } | { is: "wait"; entries: number[]; why: string };
+export type PinStep =
+  | { is: "none" } | { is: "commit"; tree: string; pin: string | null; message: string } | { is: "conflict"; entries: number[] }
+  | { is: "broken"; entry: number; key: string } | { is: "unknown"; why: string };
 export type BuildHelp = {
-  /** The changes that resolve this conflict, if somebody made a resolution of it that is still good. */
+  /** Added to the names of an entry's conflicts: a resolution that broke a car is not used again, and the conflict is a new one. */
+  mark(entry: Entry): string;
+  /** The changes that resolve this conflict, if there is a resolution of it. */
   resolution(entry: Entry, key: string): Promise<Change[] | null>;
   personOnly(paths: string[]): boolean;
   /** The tree of a merge that conflicts only in pins, with the car's side of them; null for any other conflict. */
   pinOnly(onto: string, sha: string): Promise<string | null>;
-  pins(car: { base: string; tip: string; placed: Placed[]; paths: Map<number, string[]> }): Promise<PinStep>;
+  pins(car: Line): Promise<PinStep>;
 };
 
 const BUILD_MS = 4 * 60_000;
@@ -51,7 +57,9 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
     const merge = await merger.merge(input.on, input.sync);
     if (!merge.clean) return unknown(`the default branch's ${input.sync} conflicts with ${input.on} in ${pathsOf(merge).slice(0, 5).join(", ")}`);
     sync = await commit(input.sync);
-    base = { sha: await git.write(merge.tree, [input.on, input.sync], "Merge the default branch", await dateOf(git, input.sync)), tree: merge.tree };
+    const date = await git.dateOf([input.sync]);
+    if (date.is !== "known") return date;
+    base = { sha: await git.write(merge.tree, [input.on, input.sync], "Merge the default branch", date.value), tree: merge.tree };
   }
   const built: Built = { tip: base, base, sync, pin: null, placed: [], contained: [], conflicts: [] };
   if (input.probe !== null) {
@@ -66,24 +74,31 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
     if (got.is !== "known") wait = got.is === "unknown" ? got.why : got.reason;
     return got.is === "known" && !contained.has(entry.sha);
   });
-  // Each pass leaves entries out or turns their pins into conflicts, so there are at most as many as there are entries.
+  // Each pass leaves an entry out or turns a pin into a conflict, so there are at most as many as there are entries.
   const plain = new Set<number>();
   const out = new Set<number>();
   for (;;) {
     const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha }) => (out.has(id) ? "" : `${sha}${plain.has(id) ? "!" : ""}`))).slice(0, 24)}`;
     const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), input.resolutions, plain, help, stopAt);
-    const step = line.placed.length ? await help.pins({ base: base.sha, tip: line.tip.sha, placed: line.placed, paths: await pathsByEntry(git, base.sha, line) }) : ({ is: "none" } as const);
-    if (step.is === "wait" || step.is === "conflict") {
-      const set = step.is === "wait" ? out : plain;
-      const fresh = step.entries.filter((id) => !set.has(id));
+    const step = await help.pins({ on: input.on, base: base.sha, tip: line.tip.sha, placed: await withPaths(git, base.sha, line) });
+    if (step.is === "unknown") return unknown(step.why);
+    if (step.is === "broken") {
+      if (out.has(step.entry)) return unknown(`no lockfile can be made without entry ${step.entry} either`);
+      out.add(step.entry);
+      built.conflicts.push({ entry: step.entry, key: step.key, personOnly: false });
+      continue;
+    }
+    if (step.is === "conflict") {
+      const fresh = step.entries.filter((id) => !plain.has(id));
       if (!fresh.length) return unknown("the pins of these entries cannot be settled");
-      for (const id of fresh) set.add(id);
-      if (step.is === "wait") wait = step.why;
+      for (const id of fresh) plain.add(id);
       continue;
     }
     let { tip } = line;
     if (step.is === "commit") {
-      tip = { sha: await git.write(step.tree, [tip.sha], step.message, Math.max(...line.placed.map(({ entry }) => entry.approval.at))), tree: step.tree };
+      const date = await git.dateOf([tip.sha]);
+      if (date.is !== "known") return date;
+      tip = { sha: await git.write(step.tree, [tip.sha], step.message, date.value), tree: step.tree };
       built.pin = step.pin;
     }
     await git.git.git(["update-ref", "-d", state]);
@@ -92,15 +107,11 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
       const merge = await merger.merge(tip.sha, entry.sha);
       const paths = pathsOf(merge);
       // One that merges here after all rides the next car.
-      if (!merge.clean) built.conflicts.push({ entry: entry.id, key: keyOf(merge, tip.sha, entry.sha), personOnly: help.personOnly(paths) });
+      if (!merge.clean) built.conflicts.push({ entry: entry.id, key: keyOf(merge, tip.sha, entry.sha) + help.mark(entry), personOnly: help.personOnly(paths) });
     }
     const nothing = !built.placed.length && !built.sync && !built.conflicts.length && !built.contained.length;
     return nothing ? unknown(wait || line.wait || "nothing could be placed in time") : known(built);
   }
-}
-
-async function dateOf(git: TrainGit, sha: string): Promise<number> {
-  return 1000 * Number((await git.git.must(["log", "-1", "--format=%ct", sha])).trim());
 }
 
 /** Merges the entries in order on `base`. `skipped`: those that conflict. */
@@ -130,7 +141,7 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
     let note = "";
     if (!tree && !plain.has(entry.id)) carSide = (tree = await help.pinOnly(line.tip.sha, entry.sha)) !== null;
     if (!tree) {
-      const key = keyOf(merge, line.tip.sha, entry.sha);
+      const key = keyOf(merge, line.tip.sha, entry.sha) + help.mark(entry);
       const changes = resolutions.includes(key) ? await help.resolution(entry, key) : null;
       if (changes) {
         tree = await git.resolve(merge, changes);
@@ -163,12 +174,16 @@ async function readable(git: TrainGit, merger: Merger, onto: string, entry: Entr
   }
 }
 
-/** What each placed entry changed in the car, by entry id. */
-async function pathsByEntry(git: TrainGit, base: string, line: { tip: Commit; placed: Placed[] }): Promise<Map<number, string[]>> {
-  const log = await git.git.must(["log", "-z", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x1e%P%x1f", `${base}..${line.tip.sha}`]);
+async function withPaths(git: TrainGit, base: string, line: { tip: Commit; placed: Placed[] }): Promise<Line["placed"]> {
+  if (!line.placed.length) return [];
+  const log = await git.git.must(["log", "-z", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x1e%H%x1f%P%x1f", `${base}..${line.tip.sha}`]);
   const byMerged = new Map(log.split("\x1e").slice(1).map((one) => {
-    const [parents = "", files = ""] = one.split("\x1f");
-    return [parents.split(" ")[1], files.split("\0").map((path) => path.replace(/^\n/, "")).filter(Boolean)];
+    const [commit = "", parents = "", files = ""] = one.split("\x1f");
+    return [parents.split(" ")[1], { commit, paths: files.split("\0").map((path) => path.replace(/^\n/, "")).filter(Boolean) }];
   }));
-  return new Map(line.placed.map(({ entry }) => [entry.id, byMerged.get(entry.sha) ?? []]));
+  return line.placed.map((one) => {
+    const made = byMerged.get(one.entry.sha);
+    if (!made) throw new Error(`the merge of ${one.entry.sha} is not in the car`);
+    return { ...one, ...made };
+  });
 }

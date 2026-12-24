@@ -19,7 +19,7 @@ export class TrainGit {
   readonly git: BatchGit;
   readonly repo: string;
   /** The fixed author and committer of every commit of the train. */
-  private readonly who: { name: string; email: string };
+  readonly who: { name: string; email: string };
   readonly command: string;
   constructor(git: BatchGit, repo: string, who: { name: string; email: string }, command = "git") {
     [this.git, this.repo, this.who, this.command] = [git, repo, who, command];

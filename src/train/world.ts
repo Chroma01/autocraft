@@ -119,15 +119,22 @@ async function readDue(reach: Reach, rows: Rows, head: Answer<Commit>, now: numb
   }));
 }
 
+/** What a step knows when the outside could not be asked at all. */
+export function nothingRead(rows: Rows, why: unknown): Outside {
+  const no = unknown(why);
+  return {
+    head: no, rooted: no, tips: rows.tips.map(({ sha, tree }) => ({ sha, tree, pull: no, checks: no, conflict: no, behind: no })),
+    afterLanded: Object.fromEntries(rows.entries.flatMap((entry) => entry.after.map((n) => [n, no]))), prs: Object.fromEntries(rows.entries.map((entry) => [entry.id, no])),
+  };
+}
+
 export const worldOf = (reach: Reach): World => ({
   async read(rows, now) {
-    const lost = (error: unknown) => { reach.log?.(`the outside could not be read: ${String(error)}`); return unknown(error); };
-    const head = await readHead(reach, rows).catch(lost);
+    const lost = <K extends keyof Outside>(part: K) => (error: unknown): Outside[K] => { reach.log?.(`merge train ${rows.repo}: ${part} could not be read: ${String(error)}`); return nothingRead(rows, error)[part]; };
+    const head = await readHead(reach, rows).catch(lost("head"));
     const [rooted, tips, afterLanded, prs] = await Promise.all([
-      readRooted(reach, rows, head).catch(lost),
-      readTips(reach, rows, head).catch((error): Tip[] => { const no = lost(error); return rows.tips.map(({ sha, tree }) => ({ sha, tree, pull: no, checks: no, conflict: no, behind: no })); }),
-      readAfter(reach, rows).catch((error): Outside["afterLanded"] => { const no = lost(error); return Object.fromEntries(rows.entries.flatMap((entry) => entry.after.map((n) => [n, no]))); }),
-      readDue(reach, rows, head, now).catch((error): Outside["prs"] => { const no = lost(error); return Object.fromEntries(rows.entries.map((entry) => [entry.id, no])); }),
+      readRooted(reach, rows, head).catch(lost("rooted")), readTips(reach, rows, head).catch(lost("tips")),
+      readAfter(reach, rows).catch(lost("afterLanded")), readDue(reach, rows, head, now).catch(lost("prs")),
     ]);
     return { head, rooted, tips, afterLanded, prs };
   },
