@@ -9,14 +9,16 @@ export type Failed = {
   check: string; attempt: number; signature: string; stage: "setup" | "build" | "tests";
   /** Whether it names failing tests, and whether the job was skipped rather than run. */
   named: boolean; skipped: boolean;
-  /** When this failure was first and last seen, and whether the last two finished attempts share it. */
-  firstSeen: number; lastSeen: number; repeated: boolean;
+  /** Its log could not be read for long: nobody knows what failed, so it is only ever compared with a run that succeeded. */
+  opaque: boolean;
+  /** When this failure was seen, oldest first, and whether the last two finished attempts share it. */
+  seen: number[]; repeated: boolean;
 };
 export type Reading = {
   /** Every expected check succeeded, or failed only as the default branch does (`over`). */
   passes: boolean; over: string[];
   failed: Failed[];
-  /** Failed checks whose log could not be read. */
+  /** Failed checks whose log is not read yet. */
   unread: string[];
   /** Every expected check finished once, or ran past its allowance. */
   ended: boolean;
@@ -37,9 +39,10 @@ function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]
   return { stage: attempt.failure.value.stage, tests: attempt.failure.value.tests };
 }
 
-/** Check name plus the failing tests, or the stage when no test failed. */
-function signatureOf(check: string, stage: string, tests: string[]): string {
-  return [check, ...(tests.length ? tests.toSorted() : [`(${stage})`])].join("\n");
+/** Check name plus the failing tests, or how the attempt ended when it names none. */
+function signatureOf(check: string, attempt: Attempt, tests: string[]): string {
+  const end = attempt.state === "failed" ? (result(attempt)?.stage ?? "log not read") : attempt.state;
+  return [check, ...(tests.length ? tests.toSorted() : [`(${end})`])].join("\n");
 }
 
 /** The same check failed with at least one failure in common. */
@@ -66,8 +69,13 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Set<stri
   return failures;
 }
 
-/** Read one commit's checks. A missing check is running until its allowance (three times its usual time) is over. */
-export function readChecks(checks: Check[], pull: Pull | null, train: Train, baseline: Set<string>, now: number): Reading {
+/**
+ * Read one commit's checks. A missing check is running until its allowance (three times its usual time) is over. `givenUp` says
+ * whether the log of a failed attempt was asked for long enough.
+ */
+export function readChecks(
+  checks: Check[], pull: Pull | null, train: Train, baseline: Set<string>, now: number, givenUp: (check: string, attempt: number) => boolean,
+): Reading {
   // A repository whose expected checks are not known has nothing that could pass.
   const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
   for (const want of train.expected) {
@@ -83,8 +91,9 @@ export function readChecks(checks: Check[], pull: Pull | null, train: Train, bas
       if (!lastEnded && !hangs) reading.ended = false;
     }
     if (!lastEnded || lastEnded.state === "success") continue;
-    const end = result(lastEnded);
-    if (!end) {
+    const known = result(lastEnded);
+    const end = known ?? { stage: "setup" as const, tests: [] };
+    if (!known && !givenUp(want.name, lastEnded.n)) {
       reading.passes = false;
       reading.unread.push(want.name);
       continue;
@@ -95,43 +104,70 @@ export function readChecks(checks: Check[], pull: Pull | null, train: Train, bas
       continue;
     }
     reading.passes = false;
-    const signature = signatureOf(want.name, lastEnded.state === "failed" ? end.stage : lastEnded.state, fresh);
-    const same = attempts.filter(finished).filter((attempt) => {
-      const then = result(attempt);
-      const stage = attempt.state === "failed" ? then?.stage : attempt.state;
-      return then && stage !== "success" && sameFailure(signature, signatureOf(want.name, stage ?? "", then.tests));
-    });
+    const signature = signatureOf(want.name, lastEnded, fresh);
+    const same = attempts
+      .filter((attempt) => finished(attempt) && attempt.state !== "success")
+      .filter((attempt) => sameFailure(signature, signatureOf(want.name, attempt, result(attempt)?.tests ?? [])));
     const before = attempts.filter(finished).at(-2);
     reading.failed.push({
       check: want.name, attempt: lastEnded.n, signature, stage: end.stage === "success" ? "setup" : end.stage,
-      named: fresh.length > 0, skipped: lastEnded.state === "skipped",
-      firstSeen: same[0]?.endedAt ?? now, lastSeen: lastEnded.endedAt ?? now, repeated: before !== undefined && same.includes(before),
+      named: fresh.length > 0, skipped: lastEnded.state === "skipped", opaque: !known,
+      seen: same.map((attempt) => attempt.endedAt ?? now), repeated: before !== undefined && same.includes(before),
     });
   }
   return reading;
 }
 
-/**
- * What the tree under a car says about a failure of the car, from the last run that finished after the failure was first seen:
- * "outside" when it fails too, "inside" when it does not, null when nothing is proven yet.
- */
-export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train): "inside" | "outside" | null {
-  const app = train.expected.find((want) => want.name === failed.check)?.app;
-  const runs = tips
-    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? tip.checks.value : []))
-    .filter((check) => check.name === failed.check && check.app === app)
-    .flatMap((check) => check.attempts)
-    .filter((attempt) => attempt.endedAt !== null && attempt.endedAt > failed.firstSeen && result(attempt))
-    .toSorted((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
-  const last = runs.at(-1);
-  const base = last && result(last);
-  if (!last || !base) return null;
+/** What one finished run of the tree under a car says about a failure of the car. Null: nothing. */
+function runSays(failed: Failed, attempt: Attempt): "fine" | "fails too" | null {
+  const base = result(attempt);
+  if (failed.opaque) return base?.stage === "success" ? "fine" : "fails too";
+  if (!base) return null;
   const [there, here] = [STAGES[base.stage], STAGES[failed.stage]];
   if (there === STAGES.setup && here > there) return null;
   // Tests the base fails are in the baseline, so what is left of a car's failed tests passed there. Without names on both
   // sides nobody can compare: then a person has to look at the base's failure.
   const compared = base.stage === "tests" && (failed.stage !== "tests" || (failed.named && base.tests.length > 0));
-  if (there <= here && !compared) return "outside";
-  // A broken machine or mirror comes and goes: only a setup that fails again after the base was fine is the car's own.
-  return failed.stage === "setup" && failed.lastSeen <= (last.endedAt ?? 0) ? null : "inside";
+  return there <= here && !compared ? "fails too" : "fine";
+}
+
+/**
+ * Where a failure of a car comes from, by the runs of the tree under it that ended after the failure was first seen: "outside" when
+ * the last one fails too, "inside" when it does not. "Again": the car has to fail once more. Null: that tree needs a run.
+ */
+export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train): "inside" | "outside" | "again" | null {
+  const app = train.expected.find((want) => want.name === failed.check)?.app;
+  const [first = 0] = failed.seen;
+  const runs = tips
+    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? tip.checks.value : []))
+    .filter((check) => check.name === failed.check && check.app === app)
+    .flatMap((check) => check.attempts)
+    .flatMap((attempt) => (finished(attempt) && attempt.endedAt !== null ? [{ at: attempt.endedAt, says: runSays(failed, attempt) }] : []))
+    .filter((run) => run.at > first && run.says !== null)
+    .toSorted((a, b) => a.at - b.at);
+  const last = runs.at(-1);
+  if (!last) return null;
+  if (last.says === "fails too") return "outside";
+  if (failed.stage !== "setup") return "inside";
+  // A broken machine or mirror comes and goes. It is the car's own only when twice the base was fine and the car then failed again.
+  let [since, rounds] = [first, 0];
+  for (const run of runs) {
+    if (run.says !== "fine" || run.at <= since) continue;
+    const next = failed.seen.find((at) => at > run.at);
+    if (next === undefined) return "again";
+    since = next;
+    rounds++;
+  }
+  return rounds >= 2 ? "inside" : null;
+}
+
+/** What became of the rerun of a failed check. Null: none was started, it failed again, or it hangs. */
+export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | null {
+  const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
+  const attempts = (want && expectedCheck(checks, want)?.attempts) ?? [];
+  const last = attempts.at(-1);
+  const before = attempts.at(-2);
+  if (!want || !last || !before) return null;
+  if (last.state === "success") return "passed";
+  return !finished(last) && now - (last.startedAt ?? before.endedAt ?? 0) < 3 * want.usualMs ? "running" : null;
 }

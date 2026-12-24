@@ -1,0 +1,151 @@
+// What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
+import type { Answer, Job, Tip } from "./types.ts";
+import { rerunOf, type Failed } from "./checks.ts";
+import { shouldTell } from "./retry.ts";
+import { ask, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
+
+/** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
+export function keepHouse(v: View, isStale: (at: number) => boolean): void {
+  askForAnswers(v);
+  rerunStuckChecks(v);
+  cleanUp(v);
+  keepWaits(v, isStale);
+}
+
+/** Whether there is something to read about it. */
+export const isForModel = (failed: Failed) => !failed.skipped && !failed.opaque;
+
+export function diagnosis(v: View, sha: string, { signature, check }: Failed): Job {
+  const input = { sha, signature, check };
+  return { key: jobKey({ kind: "diagnosis", input }), requestedAt: v.now, kind: "diagnosis", input, result: null };
+}
+
+/** Questions for the model, asked as soon as they arise: who broke this check, how does this conflict resolve. */
+function askForAnswers(v: View): void {
+  for (const { car, reading } of v.line)
+    for (const failed of reading?.failed ?? [])
+      if (isForModel(failed)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
+  for (const job of v.s.jobs) {
+    if (job.kind !== "build") continue;
+    for (const { entry, key, personOnly } of job.result?.conflicts ?? []) {
+      if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
+      const input = { entry, key };
+      ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);
+    }
+  }
+}
+
+function rerunStuckChecks(v: View): void {
+  for (const { car, tip, reading } of [...v.line, ...v.probes])
+    if (reading && pullOf(tip)?.state === "open") rerun(v, car.tip.sha, reading.stuck, "it hangs, or never appeared");
+}
+
+const checksOf = (tip: Tip) => (tip.checks.is === "known" ? tip.checks.value : []);
+const isRunning = (tip: Tip) => checksOf(tip).some(({ attempts }) => ["queued", "running"].includes(attempts.at(-1)?.state ?? ""));
+/** The last failure of each check. */
+const failuresOf = (tip: Tip) =>
+  checksOf(tip).flatMap(({ name, attempts }) => {
+    const attempt = attempts.findLast(({ state }) => state === "failed");
+    return attempt ? [{ name, attempt }] : [];
+  });
+
+/** Commits that are the tip of a car, or of a finished build that can still become one: its entries live and it stands on the line. */
+function wantedTips(v: View): Set<string> {
+  const cars = [...v.s.cars, ...v.acts.flatMap((act) => (act.do === "cars" ? act.insert : []))];
+  const wanted = new Set(cars.map((car) => car.tip.sha));
+  const ground = new Set([...wanted, ...cars.flatMap((car) => [car.on, car.base.sha, ...(car.sync ? [car.sync.sha] : [])])]);
+  if (v.s.head.is === "known") ground.add(v.s.head.value.sha);
+  // In the order they were asked for, so a build on another build's tip comes after it.
+  for (const job of v.s.jobs.toSorted((a, b) => a.requestedAt - b.requestedAt)) {
+    if (job.kind !== "build" || !job.result || !ground.has(job.input.on)) continue;
+    const { sha } = job.result.tip;
+    // A probe that had a pull request was a car already.
+    const wasCar = job.input.probe !== null && pullOf(v.s.tips.find((tip) => tip.sha === sha));
+    if (!wasCar && job.result.placed.every((id) => isLive(entryOf(v, id)) && !v.leaving.has(id))) [wanted, ground].forEach((set) => set.add(sha));
+  }
+  return wanted;
+}
+
+/** Cancel the runs of commits nobody wants any more, once their failures are read or given up; then delete the branches. */
+function cleanUp(v: View): void {
+  // Without the head nobody can say which builds may still become a car.
+  if (v.s.head.is !== "known") return;
+  const wanted = wantedTips(v);
+  // A build pushes before it has a result, and may make a commit again that an old car had.
+  const building = v.s.jobs.some((job) => job.kind === "build" && !job.result);
+  for (const sha of v.s.leftovers) {
+    const tip = v.s.tips.find((one) => one.sha === sha);
+    if (tip?.checks.is !== "known" || wanted.has(sha) || (building && !isRunning(tip))) continue;
+    // The rerun tells whether an entry that went out by the model's word was named rightly.
+    const failures = v.s.culprits.flatMap(({ out }) => (out?.failure?.source === "model" && out.failure.sha === sha ? [out.failure] : []));
+    const checks = checksOf(tip);
+    if (failures.some(({ signature }) => !mayTry(v, `rerun:${sha}`) || rerunOf(signature, checks, v.s.train, v.now) === "running")) continue;
+    const givenUp = logsGivenUp(v.s, sha, v.now);
+    if (failuresOf(tip).some(({ name, attempt }) => attempt.failure?.is !== "known" && !givenUp(name, attempt.n))) continue;
+    const act = isRunning(tip) ? ({ do: "cancel", wait: `cancel:${sha}` } as const) : ({ do: "delete branch", wait: `delete:${sha}` } as const);
+    if (mayTry(v, act.wait)) v.acts.push({ ...act, sha, why: "no live car has this commit" });
+  }
+}
+
+/** Everything that matters now and was not answered. This is all that an unknown ever does. */
+function unknowns(v: View): Map<string, string> {
+  const { s } = v;
+  const open = new Map<string, string>();
+  const need = (what: string, answer: Answer<unknown> | null | undefined) => {
+    if (!answer) open.set(what, "it was not read");
+    else if (answer.is !== "known") open.set(what, answer.is === "refused" ? answer.reason : answer.why);
+  };
+  need("head", s.head);
+  if (v.line.length) need("rooted", s.rooted);
+  for (const entry of s.entries.filter(isLive)) {
+    const read = readOf(v, entry.id);
+    need(`pr:${entry.id}`, s.prs[entry.id]);
+    if (read) need(`commit:${entry.id}`, read.commitExists);
+    if (read?.newerApproval) need(`newer:${entry.id}`, read.newerApproval.containsThis);
+    if (entry.state === "waiting") for (const number of entry.after) need(`after:${number}`, s.afterLanded[number]);
+  }
+  for (const sha of new Set([...s.cars.map((car) => car.tip.sha), ...s.leftovers])) {
+    const tip = s.tips.find((one) => one.sha === sha);
+    need(`checks:${sha}`, tip?.checks);
+    for (const { name, attempt } of tip ? failuresOf(tip) : []) need(logWait(sha, name, attempt.n), attempt.failure);
+    if (s.cars.some((car) => car.tip.sha === sha)) need(`pull:${sha}`, tip?.pull);
+    if (!v.line.some(({ car }) => car.tip.sha === sha)) continue;
+    need(`conflict:${sha}`, tip?.conflict);
+    need(`behind:${sha}`, tip?.behind);
+  }
+  return open;
+}
+
+/** Whether the goal of an action's wait is still to be reached. Null: the wait is not decide's. */
+function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boolean | null {
+  const [kind = "", key = ""] = what.split(":");
+  const one = [...v.line, ...v.probes].find(({ car }) => car.tip.sha === key || car.id === key);
+  const leftover = v.s.leftovers.includes(key) ? v.s.tips.find((tip) => tip.sha === key) : undefined;
+  if (kind === "merge") return one !== undefined;
+  if (kind === "read") return one !== undefined && isStale(v.line.indexOf(one));
+  if (kind === "open") return one !== undefined && pullOf(one.tip)?.state !== "open";
+  if (kind === "cancel") return leftover !== undefined && (leftover.checks.is !== "known" || isRunning(leftover));
+  if (kind === "delete") return leftover !== undefined;
+  if (kind !== "rerun") return null;
+  if (!one) return leftover !== undefined && !mayTry(v, what);
+  if (!one.reading) return true;
+  const { stuck, failed, running } = one.reading;
+  return stuck.length > 0 || failed.some(({ stage, repeated }) => stage === "setup" || (!repeated && !running));
+}
+
+const READS = ["head", "rooted", "pr", "commit", "newer", "after", "checks", "log", "pull", "conflict", "behind"];
+
+/** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
+function keepWaits(v: View, isStale: (at: number) => boolean): void {
+  const unknown = unknowns(v);
+  for (const [what, why] of unknown) if (mayTry(v, what)) v.acts.push({ do: "wait", wait: what, why });
+  for (const wait of v.s.waits) {
+    const open = READS.includes(wait.what.split(":")[0] ?? "") ? unknown.has(wait.what) : stillOpen(v, wait.what, isStale);
+    if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });
+    if (open === false || !shouldTell(wait, v.now)) continue;
+    const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
+    const since = new Date(wait.firstAt).toISOString();
+    const body = `The merge train has waited for ${wait.what} since ${since}. Last answer: ${last}. It goes on trying.`;
+    tell(v, `wait:${wait.what}:${wait.firstAt}`, null, body, "no answer for 30 min", wait.what);
+  }
+}
