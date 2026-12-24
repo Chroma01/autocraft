@@ -58,7 +58,7 @@ export function failureOf(name: string, log: FailedLog): Failure {
 }
 
 /** Errors that only say that there were errors. */
-const SUMMARY = /^(could not compile|aborting due to|process completed|build failed|\d+ errors?\b|command failed|recipe .* failed|process didn't exit successfully)/i;
+const SUMMARY = /^(could not compile|aborting due to|process completed|build failed|\d+ errors?\b|command (failed|`)|ci failed at|recipe .* failed|process didn't exit successfully)/i;
 /** The directory of the checkout differs between machines. */
 const CHECKOUT = /(?:[A-Za-z]:)?[\\/](?:\S*[\\/])?(?:_?work|a)[\\/][^\\/\s]+[\\/][^\\/\s]+[\\/]/g;
 
