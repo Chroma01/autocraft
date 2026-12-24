@@ -879,13 +879,20 @@ async function pauseAbove(ctx: PassCtx, train: Train, car: Car): Promise<void> {
 }
 
 /**
- * Whether red car `c` holds the cars above it paused: its triage runs, or made a fix the car is about to be rebuilt with, and the
- * wait for it (fixUntil) has not ended.
+ * Whether the triage of car `car` still runs, or made a fix the car is about to be rebuilt with. No such rebuild comes when the fixed
+ * PR rides in the car after a push (carFixed).
  */
+async function triageGoesOn(ctx: PassCtx, car: Car): Promise<boolean> {
+  const task = await carFixTask(ctx, car);
+  if (!task || isLive(task)) return !!task;
+  const last = car.members[car.members.length - 1];
+  return task.state === "done" && task.outcome === "pushed" && !(last && ridesIn(ctx, car, last));
+}
+
+/** Whether red car `c` holds the cars above it paused: its triage goes on (triageGoesOn), and the wait for it (fixUntil) has not ended. */
 async function holdsPause(ctx: PassCtx, c: Car, readings: ReadonlyMap<number, CarCiReading>): Promise<boolean> {
   if (readings.get(c.id)?.state !== "failed" || c.fixAt === null || ctx.now.toISOString() >= fixUntil(ctx, c.fixAt)) return false;
-  const task = await carFixTask(ctx, c);
-  return !!task && (isLive(task) || (task.state === "done" && task.outcome === "pushed"));
+  return await triageGoesOn(ctx, c);
 }
 
 /**
@@ -1109,11 +1116,10 @@ async function movedInTriage(ctx: PassCtx, train: Train, readings: ReadonlyMap<n
   return null;
 }
 
-/** Whether moved car `car`'s triage still runs, or made a fix it is about to be rebuilt with, within the car's wait. */
+/** Whether moved car `car`'s triage goes on (triageGoesOn) within the car's wait. */
 async function triageWaits(ctx: PassCtx, car: Car): Promise<boolean> {
   if (!car.moved || car.fixAt === null || ctx.now.toISOString() >= fixUntil(ctx, car.fixAt)) return false;
-  const task = await carFixTask(ctx, car);
-  return !!task && (isLive(task) || (task.state === "done" && task.outcome === "pushed"));
+  return await triageGoesOn(ctx, car);
 }
 
 /**

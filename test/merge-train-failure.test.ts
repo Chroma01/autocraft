@@ -20,7 +20,7 @@ import { prSlots, rebuildFrom, rebuildUnder, reusePrs } from "../src/merge/train
 import { repinFailed } from "../src/merge/train/pass.ts";
 import { repinFailedText } from "../src/merge/train/repin.ts";
 import { insertQuestion } from "../src/data/item/index.ts";
-import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, RerunStart, Waiting } from "../src/merge/train/types.ts";
+import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, RerunStart, Riding, Waiting } from "../src/merge/train/types.ts";
 import { CAR_FIX_NOTE, PAUSED_NOTE } from "../src/merge/train/ci.ts";
 import type { CulpritCalls } from "../src/merge/train/culprit.ts";
 import { parseCulpritReply, type CulpritAsk } from "../src/merge/train/culprit-ask.ts";
@@ -363,6 +363,24 @@ test("a red car whose log names no PR goes to the triage at once and pauses the 
     assert.ok(late.w.events.some((e) => e.kind === "car-fix-ended" && e.car === late.red.id), "the running triage is cancelled");
     assert.equal(late.asked.length, 1, "the culprit call decides instead");
     assert.ok((await loadTrain(late.db, REPO)).cars.some((c) => c.parentId === late.above.id), "the paused car runs again once the wait ran out, though the red car still reads red");
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
+
+test("a triage's fix for a PR pushed to since brings no rebuild, so the paused cars run again and the moved car holds no new car off", async () => {
+  const dbs: Db[] = [];
+  try {
+    const t = await triageWorld(dbs, "p");
+    const last = t.red.members[1]!;
+    // Newer commits of #2 took it out of the queue; the version the fix was made for rides in the car.
+    t.w.ctx.queue = t.w.ctx.queue.filter((w) => w.item.number !== last.number);
+    t.w.ctx.riding = new Map([[last.number, { ...waiting(last.number), head: last.head, car: t.red.id, ride: {} as Riding["ride"] }]]);
+    await t.end("pushed", { verdict: "fix", culprits: [], why: "the scorecard was stale", ran: null });
+    const out = await handleFailures(t.w.ctx, await loadTrain(t.db, REPO), new Map([[t.red.id, failed()], [t.above.id, failed()]]), t.o);
+    assert.ok(out.train.cars.some((c) => c.id === t.red.id), "the red car is not rebuilt with the fix");
+    assert.ok(out.train.cars.some((c) => c.parentId === t.above.id), "the paused car above runs its CI again");
+    assert.equal(out.red, null, "the moved car is not known red for its triage");
   } finally {
     for (const db of dbs) await db.close();
   }
