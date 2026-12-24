@@ -389,6 +389,7 @@ export function closeWords(kind: CloseWaitKind): string {
     case "pace": return "the pace between cars";
     case "value": return "enough PRs to be worth a car";
     case "slots": return "a running car to finish";
+    case "conflict": return "the car ahead that conflicts with the default branch to be rebuilt";
     case "repin": return "the repin of the car ahead";
     case "red": return "the failed car ahead to be resolved";
     case "publish": return "cars to publish again";
