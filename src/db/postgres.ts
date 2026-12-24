@@ -114,7 +114,7 @@ export interface PgOptions {
   statementTimeoutMs?: number;
   /** The app schema of a scoped handle (src/db/scoped.ts): its connections put the scoped views first on the search path. */
   scope?: string;
-  /** How long a transaction may sit idle before the server ends its session; 0 for no limit. Default 60 s. */
+  /** How long a transaction may sit idle before the server ends its session; 0 for no limit. Default 10 s. */
   idleInTransactionMs?: number;
   /** How long the pool keeps an unused connection open; 0 until the handle closes. pg-pool's default is 10 s. */
   idleConnectionMs?: number;
