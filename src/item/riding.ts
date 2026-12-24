@@ -89,16 +89,16 @@ export function ofLanded(l: MergeLanded, t: Pick<Task, "pushedHead" | "headAtSta
 /**
  * What a person's command or answer asked for: `head`, the head they were shown, null when their surface named none; `review`: a full
  * review before the merge; `work`: a change of the PR (a push, a fix of a part, an update, or something of the author); `parts`: the
- * parts it planned for fixing.
+ * parts it planned for fixing, also those a review had planned already.
  */
 export type PersonAsk = { head: string | null; review: boolean; work: boolean; parts: number[] };
 
 /** What the command or answer that made `row` of `before` and gave it `tasks` asked for. Pure. */
-export function askedOf(before: ItemRow, o: { row: ItemRow; tasks: readonly TaskSpec[]; said?: { asksReview?: boolean | undefined } }, head: string | null): PersonAsk {
+export function askedOf(before: ItemRow, o: { row: ItemRow; tasks: readonly TaskSpec[]; said?: { asksReview?: boolean | undefined; fixes?: number[] | undefined } }, head: string | null): PersonAsk {
   const { row } = o;
   const had = new Set(before.requests.map((r) => JSON.stringify(r)));
   const planned = new Set(before.parts.filter((p) => p.state === "planned").map((p) => p.n));
-  const parts = row.parts.filter((p) => p.state === "planned" && !planned.has(p.n)).map((p) => p.n);
+  const parts = row.parts.filter((p) => p.state === "planned" && (!planned.has(p.n) || o.said?.fixes?.includes(p.n))).map((p) => p.n);
   const work = parts.length > 0 || o.tasks.some((t) => t.pushes) || row.requests.some((r) => r.pushes && !had.has(JSON.stringify(r)))
     || (!!row.updateFirst && row.updateFirst.key !== before.updateFirst?.key) || (!!row.authorAsk && row.authorAsk.at !== before.authorAsk?.at);
   return { head, review: o.said?.asksReview === true, work, parts };
@@ -120,10 +120,13 @@ export function ridesOn(ride: MergeRiding, f: Facts, n: Next, o: { said: PersonA
   return f.github.head !== ride.head || !(o.ciFailed || openAsks(ride, f));
 }
 
-/** Whether a full review or work a person asked for, at whatever head, is still open on the item: the merge of the head it is at waits for it. */
+/**
+ * Whether a full review or work a person asked for, at whatever head, is still open on the item: the merge of the head it is at waits
+ * for it. A full review stays open until every blocking part planned for fixing is fixed, whichever head it was found at.
+ */
 function openAsks(ride: MergeRiding, f: PrFacts): boolean {
   const { row, live } = f;
   return (row.fullReview && !f.review.fullCovered && !f.redMain) || !!row.droppedWork?.length || !!row.updateFirst || !!row.authorAsk
     || row.requests.some((r) => r.pushes && askedByPerson(r)) || (!!live.pushing && askedByPerson(live.pushing.task))
-    || row.parts.some((p) => p.state === "planned" && (p.source === "person" || ride.asked.includes(p.n)));
+    || row.parts.some((p) => p.state === "planned" && ((row.fullReview && p.blocking) || p.source === "person" || ride.asked.includes(p.n)));
 }

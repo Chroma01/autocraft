@@ -522,8 +522,8 @@ export type Intent = {
   dropWhy?: string;
   /** Someone else's push to `head` kept these running reviews: after the commit their calls are steered to it (ReduceDeps.steerReviews). */
   steer?: { taskIds: number[]; head: string };
-  /** Of a person's commands: whether the approval stands, and whether they ask for a full review before the merge (Applied). */
-  said?: { approvalStands?: boolean | undefined; asksReview?: boolean | undefined };
+  /** Of a person's commands: whether the approval stands, whether they ask for a full review before the merge, and the parts they fix (Applied). */
+  said?: { approvalStands?: boolean | undefined; asksReview?: boolean | undefined; fixes?: number[] | undefined };
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -1048,7 +1048,7 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
-  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, said: { approvalStands: applied.approvalStands, asksReview: applied.asksReview } };
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, said: { approvalStands: applied.approvalStands, asksReview: applied.asksReview, fixes: applied.fixes } };
 }
 
 /**

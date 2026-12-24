@@ -31,6 +31,8 @@ export type Applied = {
   approvalStands?: boolean;
   /** The commands ask for a full review before the merge. */
   asksReview?: boolean;
+  /** The parts a `fix` planned, also those that were planned already. */
+  fixes?: number[];
 };
 
 export type ApplyContext = {
@@ -527,6 +529,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   };
 
   let stands = true, asksReview = false;
+  const fixes: number[] = [];
   for (const c of list) {
     const approved = r.approved;
     if (updating !== null && GOAL_WORK.has(c.word)) r.updateFirst = { key: updating, by: by.login };
@@ -687,6 +690,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           delete p.droppedAt;
           planned.push(p.n);
         }
+        fixes.push(...planned);
         const unstarted = r.goal === null;
         const nothing = c.parts === null && !planned.length && !done.length;
         if (unstarted) start("review");
@@ -943,6 +947,6 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   return {
     row: r, tasks: kept, effects, cancel: all ? "all" : replaced, queuedBehind: all ? null : queuedBehind,
     line: lines.join(" ") || t("Nothing changed on {ref}.", { ref: refText(row) }),
-    approvalStands: stands, asksReview,
+    approvalStands: stands, asksReview, fixes,
   };
 }

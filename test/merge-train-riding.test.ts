@@ -257,6 +257,62 @@ test("what a maintainer asked for on the newer commits and is still open keeps t
   }
 });
 
+/** A review of the newer commits ended with a blocker, planned for fixing. */
+async function blockerPlanned(w: World, scope: "delta" | "full"): Promise<void> {
+  await w.db.prepare("DELETE FROM tasks WHERE number = 1 AND state = 'queued'").run();
+  await w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, result, created_at, ended_at) VALUES ('app', 1, 'review', ?, 0, '{}', ?, 'done', 'replied', '{\"accepted\":true}', ?, ?)").run(scope, NEW, at(3), at(3));
+  const part = { n: 1, title: "Leaks the token", detail: "x", source: "review", blocking: true, severity: "high", file: "a.rs", line: 1, state: "planned" };
+  await w.db.prepare("UPDATE item_state SET accepted_head = ?, parts = ? WHERE number = 1").run(NEW, JSON.stringify([part]));
+}
+
+/** The author puts the branch back to the approved version. */
+async function goBack(w: World, min: number): Promise<void> {
+  await mirrorAt(w, headOf(1));
+  await reduceItem(w.db, { item: PR, at: at(min), kind: "head-moved", head: headOf(1), own: false } as never);
+}
+
+const FIX = { word: "fix", parts: [1] };
+const FIX_ASKED: [string, string, (w: World) => Promise<unknown>][] = [
+  ["the branch is back at the approved version", headOf(1), async (w) => {
+    await goBack(w, 4);
+    assert.equal((await row(w)).mergeRiding?.head, headOf(1), "the review of the newer commits alone keeps nothing from landing");
+    await command(w, 5, FIX);
+  }],
+  ["the maintainer was shown the approved version", NEW, (w) => say(w, 5, headOf(1), FIX)],
+  ["the branch goes back to the approved version after it", headOf(1), async (w) => {
+    await command(w, 4, FIX);
+    assert.equal((await row(w)).mergeRiding?.head, headOf(1), "work on the newer commits");
+    await goBack(w, 5);
+  }],
+];
+for (const [when, head, asks] of FIX_ASKED) {
+  test(`a fix a maintainer asks for of a part a review had planned keeps the approved version from landing when ${when}`, async () => {
+    const w = await carWorld(2);
+    await push(w);
+    await blockerPlanned(w, "delta");
+    await asks(w);
+    assert.equal((await row(w)).mergeRiding ?? null, null);
+    const { writes } = await pass(w, true, head);
+    assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)));
+    await w.db.close();
+  });
+}
+
+test("a blocker a full review asked for found in the newer commits keeps the approved version from landing only once the branch is back at it", async () => {
+  for (const back of [false, true]) {
+    const w = await carWorld(2);
+    await push(w);
+    await command(w, 2, REVIEW_AND_MERGE);
+    await blockerPlanned(w, "full");
+    await recheckItem(w.db, PR, at(4), "recheck");
+    assert.equal((await row(w)).mergeRiding?.head, headOf(1), "it judges another version");
+    if (back) await goBack(w, 5);
+    const { writes } = await pass(w, true, back ? headOf(1) : NEW);
+    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), !back);
+    await w.db.close();
+  }
+});
+
 test("work and a full review asked for on the newer commits leave the approved version in its car", async () => {
   const w = await carWorld(2);
   await push(w);
