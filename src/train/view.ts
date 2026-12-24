@@ -4,6 +4,8 @@ import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip } from "./t
 import { baselineOf, provenBy, readChecks, sameFailure, type Cause, type Failed, type Reading } from "./checks.ts";
 import { due, isLong } from "./retry.ts";
 
+export const DAY_MS = 86_400_000;
+
 export type Placed = { car: Car; tip: Tip | undefined; reading: Reading | null };
 export type View = {
   s: Snapshot; now: number; acts: Action[];
@@ -78,10 +80,11 @@ export function baseUnknown(v: View, at: number): boolean {
   return v.s.tips.some((tip) => tip.checks.is !== "known" && trees.includes(tip.tree));
 }
 
-/** A failure with a name was often seen on an earlier car: a run of the base since then tells enough. Not so for a mere setup. */
+/** A failure with a name was often seen on an earlier car of the last day: a run of the base since then tells enough. */
 function firstSeen(v: View, failed: Failed): Failed {
   if (!failed.named) return failed;
-  const asked = v.s.jobs.flatMap((job) => (job.kind === "diagnosis" && sameFailure(job.input.signature, failed.signature) ? [job.requestedAt] : []));
+  const same = v.s.jobs.filter((job) => job.kind === "diagnosis" && sameFailure(job.input.signature, failed.signature));
+  const asked = same.map((job) => job.requestedAt).filter((at) => v.now - at <= DAY_MS);
   return { ...failed, seen: [Math.min(...asked, ...failed.seen), ...failed.seen] };
 }
 
