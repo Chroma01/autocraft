@@ -249,7 +249,8 @@ export type Params = {
 /**
  * Why the queue does not close a car yet. `quiet`: approvals still arrive (until the quiet time after the newest); `hold`: the hold
  * limit of the oldest ends first; `pace`: the last car started less than C / K ago; `value`: the value test fails (checked again
- * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`); `repin`: the top car waits for its
+ * every pass, no `until`); `slots`: K runs are in flight, or the top cars wait for those below to land because they conflict with the
+ * default branch (outside.ts conflictAt; a car landing or ending ends both, no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
 /** `publish`: cars of the repo did not publish past the backoff's last period; a release, a move of the default branch or a newly queued PR ends it. */
@@ -530,7 +531,7 @@ export type PassCtx = {
   dryRun: boolean;
   /**
    * Whether the repo requires branches up to date with the default branch before they merge (CarCi.upToDate). False: a car lands
-   * on a moved default branch with a merge, an outside push rebuilds only a train that no longer merges onto it. Absent: true.
+   * on a moved default branch with a merge, and an outside push rebuilds the train only for a conflict (outside.ts). Absent: true.
    */
   upToDate?: boolean;
   /** The merge job that holds the repo's merge lane (src/data/merge/lanes.ts): a landing checks it still does right before its push. */

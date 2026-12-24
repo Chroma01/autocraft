@@ -55,7 +55,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
+import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -866,14 +866,16 @@ async function holdsPause(ctx: PassCtx, c: Car, readings: ReadonlyMap<number, Ca
 /**
  * The paused cars come back once no car below the lowest of them holds them (holdsPause: the triage ended with no fix, or its wait
  * ran out), and every car below has a reading (a read that failed waits for the next pass): that car and every car above it are
- * rebuilt on the same base, which starts their CI again. The train after, or null when nothing came back. Cars the red car's verdict
+ * rebuilt on the same base, which starts their CI again. Cars that wait because one of them conflicts with the default branch
+ * (outside.ts conflictAt) stay paused: that wait ends in a rebuild. The train after, or null when nothing came back. Cars the red car's verdict
  * ended or rebuilt are no longer in the train.
  */
 async function resumePaused(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions): Promise<Train | null> {
   if (ctx.dryRun) return null;
   const stack = stackOf(train);
   const from = stack.findIndex(isPaused);
-  if (from < 0) return null;
+  const conflict = conflictAt(ctx, train);
+  if (from < 0 || (conflict >= 0 && from >= conflict)) return null;
   const below = stack.slice(0, from);
   if (below.some((c) => !readings.has(c.id))) return null;
   for (const c of below) if (await holdsPause(ctx, c, readings)) return null;

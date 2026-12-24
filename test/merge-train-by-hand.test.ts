@@ -32,9 +32,9 @@ const BASE = { a: a("base"), b: "base\n" };
 
 /**
  * PRs 1 and 2 in open cars as `layers` says, on the default branch at `m0`. `hand`: PR 1 was merged by hand and `later`, when given,
- * is what `a` holds after a later commit there. The mirror shows it merged at `mirrorHead` (default: its car head).
+ * is what `a` holds after a later commit there (`laterB`: what `b` holds). The mirror shows it merged at `mirrorHead` (default: its car head).
  */
-async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: string; mirrorHead?: string; byHand?: number[]; queued?: number[]; carFixes?: number[]; resolved?: boolean }) {
+async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: string; laterB?: string; mirrorHead?: string; byHand?: number[]; queued?: number[]; carFixes?: number[]; resolved?: boolean }) {
   const dir = join(SCRATCH, `by-hand-${process.pid}-${++n}`);
   mkdirSync(dir, { recursive: true });
   const db = await connectDb(join(dir, "db.sqlite"));
@@ -81,7 +81,7 @@ async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: 
     const tree = (await git.mergeTree(main, heads.get(number)!))!;
     main = await git.mergeCommit(tree, o.hand === "merge" ? [main, heads.get(number)!] : [main], `PR ${number} by hand`, WHO, "1700000001 +0000");
   }
-  if (o.later !== undefined) main = await commit({ ...BASE, a: o.later }, main);
+  if (o.later !== undefined || o.laterB !== undefined) main = await commit({ a: o.later ?? a("PR 1"), b: o.laterB ?? BASE.b }, main);
   await git.must(["push", "--quiet", "https://github.com/home-org/app.git", `${main}:refs/heads/main`]);
   const state = (number: number): string => (byHand.includes(number) ? "MERGED" : "OPEN");
   const queued = o.queued ?? [1, 2].filter((x) => !byHand.includes(x));
@@ -176,6 +176,14 @@ test("a car whose PRs were all merged by hand ends without a landing, and a car 
   const states = (await above.db.k.selectFrom("merge_batches").select("state").orderBy("id").execute()).map((r) => r.state);
   assert.deepEqual(states, ["superseded", "merged"]);
   await above.db.close();
+});
+
+test("a car that conflicts with the default branch does not wait for cars below it that have nothing left to land", async () => {
+  const w = await world({ layers: [[1], [2]], hand: "merge", laterB: "later\n" });
+  const { events } = await w.pass(PENDING);
+  assert.deepEqual(await w.members(), []);
+  assert.ok(numbersOf(events, "needs-resolution").includes(2));
+  await w.db.close();
 });
 
 test("a member merged at another head than its car's leaves the car", async () => {
