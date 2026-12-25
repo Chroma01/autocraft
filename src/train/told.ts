@@ -38,6 +38,13 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
     const car = e?.carId ? numbers[e.carId] : undefined;
     if (e && car !== undefined) events.push({ kind: "left-car", item: item(e), car, reason });
   };
+  /** The default branch's commit that the line under an entry's car was built on, else the newest one seen. */
+  const builtOn = (e: Entry): string => {
+    const cars = new Map(rows.cars.map((c) => [c.id, c]));
+    let car = cars.get(e.carId ?? "");
+    for (let below = car; below; below = cars.get(below.parent ?? "")) car = below;
+    return car?.on ?? rows.seenHead ?? "";
+  };
   const out = new Set(actions.flatMap((a) => (a.do === "out" || a.do === "landed outside" ? [a.entry] : [])));
   const gone = new Set(actions.flatMap((a) => (a.do === "cars" ? a.retire.map((r) => r.car) : a.do === "landed" ? a.cars : [])));
   const line: Car[] = [...rows.cars.filter((c) => !gone.has(c.id)), ...actions.flatMap((a) => (a.do === "cars" ? a.insert : []))].filter((c) => c.kind === "train");
@@ -54,8 +61,13 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
       // A session may not write such a file, so the core asks a person instead.
       if (reason === "conflict" && PERSON_ONLY.test(evidence)) events.push({ kind: "refused", item: item(e), head: e.sha, reason: evidence, canClear: false });
       else if (reason === "conflict" && rows.seenHead) events.push({ kind: "needs-resolution", item: item(e), head: e.sha, base: rows.seenHead });
-    } else if (a.do === "landed outside") left(entry.get(a.entry), "its commit is in the default branch");
-    else if (a.do === "landed") {
+    } else if (a.do === "landed outside") {
+      const e = entry.get(a.entry), read = reads[a.entry];
+      if (e && read && read.state !== "merged" && read.head !== e.sha) {
+        // Which commit brought it there is not read. Its own is in the default branch too.
+        events.push({ kind: "left-car", item: item(e), car: numbers[e.carId ?? ""] ?? 0, reason: "its approved version is in the default branch", landed: { head: e.sha, sha: e.sha, base: builtOn(e) } });
+      } else left(e, "its commit is in the default branch");
+    } else if (a.do === "landed") {
       const landed = rows.cars.filter((c) => a.cars.includes(c.id));
       const sha = landed.at(-1)?.tip.sha ?? "", base = landed[0]?.on ?? "";
       for (const car of landed) {

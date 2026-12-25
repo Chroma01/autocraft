@@ -17,6 +17,11 @@ import { learned, withRequired, type Ran } from "../src/train/expected.ts";
 import { toldOf } from "../src/train/told.ts";
 import type { Action, Answer, Built, Car, Check, PrRead } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
+import { computeChecks } from "../src/health-checks.ts";
+import { JobScope } from "../src/runner/job-scope.ts";
+import { actOf } from "../src/train/act.ts";
+import type { Reach } from "../src/train/ask.ts";
+import type { Done } from "../src/train/judge.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -457,4 +462,117 @@ test("the head last seen is loaded with its checks, as no car's commit, until th
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE branch = 1"), branches);
   assert.equal(await store.results(w.db, next, [{ is: "head", sha: "main2" }], gh.now), true);
   assert.equal((await load(w.db, "app", gh.now))!.tips.some((t) => t.sha === "main1"), false);
+});
+
+/** The train's rows with PR 1 as an entry, and the act of a process of its own. */
+async function acting() {
+  const w = await setup([1], "new");
+  await setEngine(w.db, "app", "new", Date.now());
+  const rows = async () => (await load(w.db, "app", Date.now()))!;
+  const first = await rows();
+  await admit(w.db, first, first.candidates, Date.now());
+  const reach = { db: w.db, querier: {}, git: {}, log: () => {} } as unknown as Reach;
+  return { w, rows, reach };
+}
+
+test("what a job came to is kept and the job held until it is written, also when the pass that began it was cut", async (t) => {
+  const { w, rows, reach } = await acting();
+  const job = { key: "k", requestedAt: Date.now(), kind: "build" as const, input: { on: "main0", sync: null, entries: [], probe: null, resolutions: [] }, result: null };
+  assert.equal(await store.intents(w.db, await rows(), [{ do: "job", why: "", job }], Date.now()), true);
+  const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  let end: (done: Done) => void = () => {}, wake = () => {}, started = 0;
+  const work = () => { started++; return new Promise<Done>((done) => { end = done; }); };
+  const woken = new Promise<void>((done) => { wake = done; });
+  const process = async () => actOf({ reach, holdMs: 600, work }).perform([], await rows(), Date.now(), wake);
+  const pass = new JobScope(1, () => {});
+  await pass.run(process);
+  pass.end({ cut: true });
+  const wait = async () => await w.db.prepare("SELECT tries, next_at, last FROM train_waits WHERE what = 'job:k'").get<{ tries: number; next_at: number; last: string }>();
+  await later(900);
+  assert.ok((await wait())!.next_at > Date.now(), "the hold goes on without the pass");
+
+  // The rows cannot be read for longer than one hold, and then other steps are first five times in a row.
+  const together = w.db.together.bind(w.db);
+  let down = true, first = 5;
+  t.mock.method(w.db, "together", async (fn: () => Promise<unknown>) => {
+    if (down) throw new Error("no connection");
+    const got = await together(fn);
+    if (first-- > 0) await w.db.prepare("UPDATE train_state SET version = version + 1").run();
+    return got;
+  });
+  end({ is: "unknown", why: "killed" });
+  await later(900);
+  assert.ok((await wait())!.next_at > Date.now(), "nobody does the work again meanwhile");
+  down = false;
+  await woken;
+  t.mock.restoreAll();
+  const { tries, next_at, last } = (await wait())!;
+  assert.deepEqual([tries, JSON.parse(last).text, next_at > Date.now() + 10_000], [1, "killed", true]);
+  await process();
+  assert.equal(started, 1);
+});
+
+test("a comment is sent only while no other process may have taken it", async (t) => {
+  const { w, rows, reach } = await acting();
+  await w.db.prepare("INSERT INTO train_outbox (repo, key, pr, body, made_at) VALUES ('app', 'a', 1, 'first', 1), ('app', 'b', 1, 'second', 2)").run();
+  const real = Date.now, said: string[] = [];
+  let late = 0;
+  t.mock.method(Date, "now", () => real() + late);
+  const exec: Reach["exec"] = async (_cmd, args, opts) => {
+    if (args[1] === "comment") { said.push(String(opts?.input)); late += 9 * MIN; }
+    return { code: 0, stdout: "https://github.com/x/y/pull/1#issuecomment-1", stderr: "" };
+  };
+  const pass = async () => { const now = await rows(); await store.results(w.db, now, await actOf({ reach: { ...reach, exec }, writer: { mint: async () => "ghs_app" } }).perform([], now, Date.now(), () => {}), Date.now()); };
+  await pass();
+  assert.deepEqual([said.length, (await rows()).unsent.map((row) => row.key)], [1, ["b"]]);
+  late += 9 * MIN;
+  await pass();
+  assert.deepEqual([said.length, (await rows()).unsent], [2, []]);
+});
+
+test("a reading of the findings that came too early for a review is made again, once, however far GitHub's clock is ahead", async () => {
+  const w = await setup([1], "new");
+  const { gh, parts } = outside();
+  const at = (ms: number) => new Date(ms).toISOString(), review = gh.now + 5 * MIN;
+  const read = (ms: number) => w.db.prepare("UPDATE outside_reads SET read_at = ?").run(at(ms));
+  const asked = () => count(w, "SELECT COUNT(*) AS n FROM effects WHERE kind = 'outside-read'");
+  await w.db.prepare("INSERT INTO comments (repo, number, id, kind, author, created_at, body) VALUES ('app', 1, 'r1', 'review', 'mira', ?, '')").run(at(review));
+  await read(gh.now);
+  await passes(w, parts, gh, 5);
+  assert.equal(await asked(), 0, "a reading made now would come too early as well");
+  await passes(w, parts, gh, 3);
+  assert.equal(await asked(), 1);
+  await w.db.prepare("UPDATE effects SET state = 'done'").run();
+  await read(review + 1_000);
+  await passes(w, parts, gh, 2);
+  assert.equal(await asked(), 2, "that reading was too early too");
+  await w.db.prepare("UPDATE effects SET state = 'done'").run();
+  await read(gh.now);
+  await passes(w, parts, gh, 1);
+  assert.deepEqual([await asked(), (await load(w.db, "app", gh.now))!.entries.length], [2, 1]);
+});
+
+test("an approved version that reaches the default branch outside the train is told as landed while its PR goes on", async () => {
+  for (const before of [1, 4]) {
+    current?.close();
+    const w = await setup([1], "new");
+    const { gh, parts } = outside();
+    await passes(w, parts, gh, before);
+    assert.equal((await load(w.db, "app", gh.now))!.entries[0]!.state, before === 1 ? "waiting" : "riding");
+    const { read } = parts.world;
+    parts.world.read = async (rows, now) => {
+      const seen = await read(rows, now);
+      return { ...seen, prs: Object.fromEntries(Object.entries(seen.prs).map(([id, one]) => [id, one.is === "known" ? known({ ...one.value, head: "newer1", inDefault: known(true) }) : one])) };
+    };
+    const told = await passes(w, parts, gh, 1);
+    assert.deepEqual(told.flatMap((e) => (e.kind === "left-car" ? [e.landed] : [])), [{ head: "sha1", sha: "sha1", base: "main0" }]);
+  }
+});
+
+test("while the item core is off, health does not report that nothing lands", async () => {
+  const w = await setup([1], "new");
+  const said = async () => (await computeChecks(w.db, Date.parse(T0) + 24 * 60 * MIN)).filter((c) => /^merge-train:(stalled|oldest):app$/.test(c.id)).length;
+  assert.equal(await said(), 2);
+  await w.db.prepare("UPDATE settings SET value = '0' WHERE key = 'core_v2'").run();
+  assert.equal(await said(), 0);
 });
