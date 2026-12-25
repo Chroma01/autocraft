@@ -124,7 +124,7 @@ export function pinsOf(reach: Reach, { key: name, requestedAt }: Pick<Job, "key"
     if (step.is === "none" || step.is === "commit") firstAsked.delete(name);
     if (step.is !== "unknown" || Date.now() < patient()) return step;
     const entries = car.placed.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => one.entry.id);
-    if (entries.length) return { is: "wait", entries, why: `no lockfile for it: ${step.why}` };
+    if (entries.length) return { is: "wait", entries, needsLock: isPart, why: `no lockfile for it: ${step.why}` };
     // Only the default branch's own manifests are left: CI says whether its lockfile fits.
     reach.log?.(`merge train ${repo}: a car is built without its lockfile checked: ${step.why}`);
     return { is: "none" };

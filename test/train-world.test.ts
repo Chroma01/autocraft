@@ -519,6 +519,11 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const late = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, "late", 0));
   assert.deepEqual([late.placed, late.conflicts], [[1], []], "after 15 minutes the car goes without the entries that need a lockfile");
   assert.equal((await made(async () => ({ unknown: "the sandbox was lost" }), entries.slice(1), "late", 0)).is, "unknown", "and those alone wait on");
+  // The second conflicts with the first, and the third with the second: each would merge once the one before it is left out.
+  const chain = [2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/chain`, { "Cargo.toml": `[workspace]\nresolver = "${id}"\n` }, base) }));
+  let asked = 0;
+  const chained = value(await made(async () => { asked++; return { unknown: "the sandbox was lost" }; }, [entries[0]!, ...chain], "chain", 0));
+  assert.deepEqual([chained.placed, chained.conflicts, asked], [[1], [], 1], "all that need a lockfile are left out at once");
   const tried = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, "tried by other processes", undefined, Date.now() - 60 * 60_000));
   assert.deepEqual(tried.placed, [1], "a process that has not asked before does not start the wait of an old build again");
   assert.equal(value(await made(async () => lock("0\n"), entries.slice(1))).placed.length, 3);
