@@ -9,7 +9,7 @@ export type RunOptions = { seed: number; prs: number; faults: string[]; scale: n
   decide?: Decide; log?: (line: string) => void };
 export type RunResult = {
   seed: number; broken: Broken[]; landed: number; perDay: number; runs: number; reruns: number; waited: number[]; longestIdle: number; cancelledMs: number;
-  outs: Record<string, number>; neverCleared: number; steps: number; boundaries: number; ms: number; end: number;
+  outs: Record<string, number>; neverCleared: number[]; steps: number; boundaries: number; ms: number; end: number;
 };
 
 export function run(options: RunOptions): RunResult {

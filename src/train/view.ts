@@ -1,7 +1,7 @@
 // What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
 import { createHash } from "node:crypto";
-import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip } from "./types.ts";
-import { baselineOf, provenBy, readChecks, sameFailure, testsOwnCode, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
+import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
+import { baselineOf, provenBy, readChecks, sameFailure, testsOwnCode, type Baseline, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
 import { FOR_GOOD, due, isLong } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
@@ -33,10 +33,10 @@ export function look(s: Snapshot, now: number): View {
     const below = next.id;
     next = train.find((car) => car.parent === below);
   }
-  const read = (car: Car, trees: string[]): Placed => {
+  const read = (car: Car, line: Car[]): Placed => {
     const tip = s.tips.find((one) => one.sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return { car, tip, reading: null };
-    const baseline = baselineOf(s.tips, testsOwnCode(tip) ? trees : [], s.train);
+    const baseline = excused(s.tips, testsOwnCode(tip) ? line : [], s.train);
     const reading = readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now));
     // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be.
     const final = refusedForGood(s, `rerun:${tip.sha}`) !== null;
@@ -44,7 +44,7 @@ export function look(s: Snapshot, now: number): View {
   };
   return {
     s, now, acts: [], leaving: new Set(), reruns: new Set(), made: 0,
-    line: cars.map((car, i) => read(car, baseTrees(cars.slice(0, i + 1)))),
+    line: cars.map((car, i) => read(car, cars.slice(0, i + 1))),
     probes: s.cars.filter((car) => car.kind === "probe").map((car) => read(car, [])),
   };
 }
@@ -63,6 +63,18 @@ export const logsGivenUp = (s: Snapshot, sha: string, now: number) => (check: st
 /** The trees that hold only what the default branch has: under the bottom car, and each head merged in since. */
 export function baseTrees(cars: Car[]): string[] {
   return [...cars.slice(0, 1).map((car) => car.base.tree), ...cars.flatMap((car) => (car.sync ? [car.sync.tree] : []))];
+}
+
+/**
+ * The failures that the last of these cars may land over: those of the newest default branch commit it holds, since an older one says
+ * nothing about what was repaired. A bottom car with a head merged in stands on what has landed, which may have repaired more. That a job
+ * which ran all its tests has shown a failure may be known from an older commit.
+ */
+export function excused(tips: Tip[], cars: Car[], train: Train): Baseline {
+  const newest = cars.slice(1).findLast((car) => car.sync)?.sync;
+  const trees = newest ? [newest.tree] : cars.slice(0, 1).flatMap(({ sync, base }) => [...(sync ? [sync.tree] : []), base.tree]);
+  const all = baseTrees(cars).map((tree) => baselineOf(tips, [tree], train));
+  return new Map([...baselineOf(tips, trees, train)].map(([name, complete]) => [name, complete || all.some((one) => one.get(name) === true)]));
 }
 
 export const yes = (answer: Answer<boolean> | undefined) => answer?.is === "known" && answer.value;
@@ -134,11 +146,6 @@ function provenAtSplit(v: View, at: number, failed: Failed): boolean {
   if (!car || car.members.length < 2 || failed.stage === "setup" || !v.line.slice(0, at).every(({ reading }) => reading?.passes)) return false;
   return v.s.verdicts.some((one) => one.source === "probe" && one.sha === car.tip.sha && sameFailure(one.signature, failed.signature));
 }
-/** Every failure of the car comes from outside, so it waits for a fix from there. */
-export const failsFromOutside = (v: View, at: number) => {
-  const reading = v.line[at]?.reading;
-  return !!reading?.ended && !!reading.failed.length && !reading.unread.length && causes(v, at).every(({ cause }) => cause === "outside");
-};
 /** The failures of a car with their causes. Jobs behind a failed one are skipped: they say nothing of their own. */
 export function causes(v: View, at: number): { failed: Failed; cause: Cause }[] {
   const all = v.line[at]?.reading?.failed ?? [];

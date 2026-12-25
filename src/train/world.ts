@@ -3,11 +3,14 @@
 import { api, graph, repoPath, type Reach } from "./ask.ts";
 import { readChecks, type Statuses } from "./checks-read.ts";
 import { callerOf, finished } from "./attempts.ts";
+import { readChecks as readingOf } from "./checks.ts";
+import { withRequired } from "./expected.ts";
 import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
 import { runOfProbe } from "./probe.ts";
 import { readPulls } from "./pulls.ts";
-import type { Answer, Commit, Pull, Tip } from "./types.ts";
+import type { Answer, Car, Commit, Pull, Tip } from "./types.ts";
+import { excused } from "./view.ts";
 
 const READ_AGAIN_MS = 10 * 60_000;
 /** GitHub's copies may lag behind its own webhook. */
@@ -113,16 +116,31 @@ export const tipParts = (sha: string): [string, string][] => [
   [`s${sha}`, `object(oid: "${sha}") { ... on Commit { status { contexts { context state createdAt } } } }`],
 ];
 
-async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise<Tip[]> {
+/** Whether a car of the line fails only as the default branch did: it lands only while the head fails that way too. */
+function passesOver(rows: Rows, now: number): boolean {
+  const cars = rows.cars.filter((car) => car.kind === "train");
+  const upTo = (car: Car): Car[] => { const below = cars.find((one) => one.id === car.parent); return [...(below ? upTo(below) : []), car]; };
+  const train = { ...rows.train, expected: withRequired(rows.expected.checks, rows.expected.required ?? [], rows.tips) };
+  return cars.some((car) => {
+    const tip = rows.tips.find(({ sha }) => sha === car.tip.sha);
+    if (tip?.checks.is !== "known" || tip.pull.is !== "known") return false;
+    return readingOf(tip.checks.value, tip.pull.value, train, excused(rows.tips, upTo(car), train), now, () => false).over.length > 0;
+  });
+}
+
+async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>, now: number): Promise<Tip[]> {
   // The commit a culprit went out for is tested once more, also when its car and its PR are gone.
   const stoodOn = new Set(rows.cars.flatMap((car) => [car.base.tree, ...(car.sync ? [car.sync.tree] : [])]));
   // A landing makes a merge commit with the tree of the car that landed, and only its run on the default branch leaves no test out.
-  const isMerged = head.is === "known" && stoodOn.has(head.value.tree) && !rows.tips.some((tip) => tip.sha === head.value.sha);
+  const isOver = passesOver(rows, now);
+  const isWanted = head.is === "known" && (isOver || stoodOn.has(head.value.tree)) && !rows.tips.some((tip) => tip.sha === head.value.sha);
   const unread = unknown("not read yet");
-  const tips: Tip[] = isMerged ? [...rows.tips, { ...head.value, pull: unread, checks: unread, conflict: unread, behind: unread }] : rows.tips;
+  const tips: Tip[] = isWanted ? [...rows.tips, { ...head.value, pull: unread, checks: unread, conflict: unread, behind: unread }] : rows.tips;
   const live = new Set([...rows.cars.map((car) => car.tip.sha), ...rows.culprits.flatMap((entry) => entry.out?.failure?.sha ?? [])]);
+  // Nobody asks now what a head says that no car stands on.
+  const isIdle = (tip: Tip) => tip.sha === rows.seenHead && !rows.leftovers.includes(tip.sha) && !stoodOn.has(tip.tree) && !(isOver && head.is === "known" && head.value.sha === tip.sha);
   // The run of any other commit whose PR is closed does not change any more.
-  const open = tips.filter((tip) => live.has(tip.sha) || !settled(tip));
+  const open = tips.filter((tip) => live.has(tip.sha) || (!settled(tip) && !isIdle(tip)));
   const said = await graph<object>(reach, new Map(open.flatMap((tip) => tipParts(tip.sha))));
   const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
   for (const { name, maySkip } of rows.train.expected) if (maySkip) wanted.add(callerOf(name));
@@ -169,7 +187,7 @@ export const worldOf = (reach: Reach): World => ({
     const lost = <K extends keyof Outside>(part: K) => (error: unknown): Outside[K] => { reach.log?.(`merge train ${rows.repo}: ${part} could not be read: ${String(error)}`); return nothingRead(rows, error)[part]; };
     const head = await readHead(reach, rows).catch(lost("head"));
     const [rooted, tips, prs] = await Promise.all([
-      readRooted(reach, rows, head).catch(lost("rooted")), readTips(reach, rows, head).catch(lost("tips")),
+      readRooted(reach, rows, head).catch(lost("rooted")), readTips(reach, rows, head, now).catch(lost("tips")),
       readDue(reach, rows, head, now).catch(lost("prs")),
     ]);
     return { head, rooted, tips, prs };

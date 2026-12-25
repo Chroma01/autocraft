@@ -53,13 +53,17 @@ export function load(sim: Sim, total: number, indexes: number[], inBurst?: numbe
     return { sha: commit.sha, from: Math.floor(roll(`pin from ${i}`) * total) };
   });
 
-  /** By index: a pull request that breaks the very test that the default branch breaks for some hours. */
-  const same = new Map(Array.from({ length: some("redmain") }, (_, i) => i).filter((i) => roll(`same red ${i}`) < faults.rate("samered")).map((i) => [Math.floor(roll(`same red who ${i}`) * total), i]));
   const base = world.head().has;
   const approvedAt = (i: number) => {
     const r = (key: string) => roll(`pr ${FIRST_PR + i} ${key}`);
     return r("in burst") < burst.share ? burst.from + r("when") * 10 * MIN : r("when") * 0.92 * until;
   };
+  const redAt = (i: number) => roll(`red main when ${i}`) * 0.7 * until;
+  /** By index: the first pull request approved after the default branch turned red breaks the very same test, so its car may pass over it. */
+  const same = new Map(Array.from({ length: some("redmain") }, (_, i) => i).filter((i) => roll(`same red ${i}`) < faults.rate("samered")).flatMap((i) => {
+    const [first] = Array.from({ length: total }, (_, n) => n).filter((n) => approvedAt(n) > redAt(i)).toSorted((a, b) => approvedAt(a) - approvedAt(b));
+    return first === undefined ? [] : [[first, i] as const];
+  }));
   // The later approved needs the newer one.
   const repins = new Map<number, string>();
   for (const i of indexes.filter((one) => faults.hits("repins", `pr ${FIRST_PR + one} `)).toSorted((a, b) => approvedAt(a) - approvedAt(b))) {
@@ -140,7 +144,7 @@ export function load(sim: Sim, total: number, indexes: number[], inBurst?: numbe
     const victim = world.commits.get(`pr-${FIRST_PR + Math.floor(roll(`outside victim ${i}`) * total)}`);
     if (faults.rate("conflicts") && roll(`outside clash ${i}`) < 0.3 && victim && !world.contains(commit, victim.sha)) clash(commit.bit, victim.bit, `outside-${i}`);
   });
-  for (let i = 0; i < some("redmain"); i++) at(roll(`red main when ${i}`) * 0.7 * until, () => {
+  for (let i = 0; i < some("redmain"); i++) at(redAt(i), () => {
     const commit = world.outside(`outside-red-${i}`, sim.now);
     const defect = breaks(commit.bit, `outside red ${i}`, roll(`red main build ${i}`) < 0.3);
     at(sim.now + (1 + roll(`red main fixed ${i}`) * 5) * HOUR, () => { defect.fix |= world.outside(`outside-fix-${i}`, sim.now).bit; });
