@@ -1,8 +1,10 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
 import type { Answer, Job, Tip } from "./types.ts";
-import { rerunOf, type Failed } from "./checks.ts";
+import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { shouldTell } from "./retry.ts";
-import { ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, rerun, tell, type View } from "./view.ts";
+import {
+  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, refusedForGood, rerun, tell, type View,
+} from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
 export function keepHouse(v: View, isStale: (at: number) => boolean): void {
@@ -22,9 +24,9 @@ export function diagnosis(v: View, sha: string, { signature, check }: Failed): J
 
 /** Questions for the model, asked as soon as they arise: who broke this check, how does this conflict resolve. */
 function askForAnswers(v: View): void {
-  for (const { car, reading } of v.line)
+  for (const { car, tip, reading } of v.line)
     for (const failed of reading?.failed ?? [])
-      if (isForModel(failed)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
+      if (isForModel(failed) && testsOwnCode(tip)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
   for (const job of v.s.jobs) {
     if (job.kind !== "build") continue;
     for (const { entry, key, personOnly } of job.result?.conflicts ?? []) {
@@ -36,7 +38,8 @@ function askForAnswers(v: View): void {
 }
 
 function rerunStuckChecks(v: View): void {
-  for (const { car, tip, reading } of [...v.line, ...v.probes])
+  // What a probe lacks at its end is started again with its failed setups, by the rule that reads it.
+  for (const { car, tip, reading } of [...v.line, ...v.probes.filter((one) => one.reading?.running)])
     if (reading && pullOf(tip)?.state === "open") rerun(v, car.tip.sha, reading.stuck, "it hangs, or never appeared");
 }
 
@@ -106,6 +109,7 @@ function unknowns(v: View): Map<string, string> {
     if (read) need(`commit:${entry.id}`, read.commitExists);
     if (read?.newerApproval) need(`newer:${entry.id}`, read.newerApproval.containsThis);
   }
+  const red = v.line.some(({ reading }) => reading?.failed.length || reading?.unread.length);
   const trees = baseTrees(v.line.map(({ car }) => car));
   const base = s.tips.filter((tip) => trees.includes(tip.tree)).map((tip) => tip.sha);
   for (const sha of new Set([...s.cars.map((car) => car.tip.sha), ...s.leftovers, ...base])) {
@@ -116,6 +120,8 @@ function unknowns(v: View): Map<string, string> {
     if (!v.line.some(({ car }) => car.tip.sha === sha)) continue;
     need(`conflict:${sha}`, tip?.conflict);
     need(`behind:${sha}`, tip?.behind);
+    const pull = pullOf(tip);
+    if (red && pull) need(`lacked:${sha}`, pull.lacked);
   }
   return open;
 }
@@ -140,7 +146,7 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
   return stuck.length > 0 || failed.some(({ final }) => final) || (running && unproven);
 }
 
-const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind"];
+const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind", "lacked"];
 
 /** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
 function keepWaits(v: View, isStale: (at: number) => boolean): void {
@@ -150,7 +156,9 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
     if (v.acts.some((act) => "wait" in act && act.wait === wait.what)) continue;
     const open = READS.includes(wait.what.split(":")[0] ?? "") ? unknown.has(wait.what) : stillOpen(v, wait.what, isStale);
     if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });
-    if (open === false || !shouldTell(wait, v.now)) continue;
+    // Of a probe that nothing can start a person hears from the rule that reads it.
+    const isProbe = v.probes.some(({ car }) => wait.what === `open:${car.tip.sha}`);
+    if (open === false || !shouldTell(wait, v.now) || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
     const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
     const since = new Date(wait.firstAt).toISOString();
     const body = `The merge train has waited for ${wait.what} since ${since}. Last answer: ${last}. It goes on trying.`;

@@ -169,7 +169,14 @@ const verdict = (sha: string, entries: number[], confidence = 0.9) =>
   ({ sha, signature: "test\nt1", cause: "entry", entries, confidence, reason: "it changed t1", source: "model", at: NOW }) as const;
 /** The model has said that it does not know, so nobody waits for it. */
 const unsure = (sha: string, signature = "test\nt1") => ({ ...verdict(sha, []), signature, cause: "unknown", confidence: 0 }) as const;
-const probed = (...runs: Run[]) => tip("probe", check("test", ...runs), { tree: "tree-main0" });
+/** A run started by hand or by a push leaves nothing out, as a pull request's may. */
+function full(one: Tip): Tip {
+  if (one.checks.is === "known") for (const attempt of one.checks.value.flatMap((all) => all.attempts)) attempt.full = true;
+  return one;
+}
+const byHand = (state: "open" | "closed") => known({ number: 0, state, openedAt: NOW - 60 * MIN, lacked: known("nothing" as const) });
+const probeOf = (tree: string, checks: Check[], sha = "probe") => full(tip(sha, checks, { tree: `tree-${tree}`, pull: byHand("closed") }));
+const probed = (...runs: Run[]) => probeOf("main0", check("test", ...runs));
 const members = (act: Action & { do: "cars" }) => act.insert.map((one) => one.members);
 
 test("each known reason takes the entry out, and the car is built again without it", () => {
@@ -379,12 +386,12 @@ test("in a strict repository a red car on passing cars is acted on, first by a p
   s.cars.push(car("1.2", [2], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
   s.tips = [tip("car1", check("test", "ok"), { behind: known("content") }), tip("car2", check("test", ["t1"], ["t1"]))];
   assert.deepEqual(untilCars(s).insert.map((one) => [one.kind, one.on]), [["probe", "main1"]]);
-  s.tips.push(tip("probe", check("test", ["t1"]), { tree: "tree-main1" }));
+  s.tips.push(probeOf("main1", check("test", ["t1"])));
   assert.deepEqual(landings(step(s)), ["1.2"]);
   // The head is fine. Whether the car below fails together with it, or this car's entry fails, only their merge can tell.
-  s.tips[2] = tip("probe", check("test", "ok"), { tree: "tree-main1" });
+  s.tips[2] = probeOf("main1", check("test", "ok"));
   assert.deepEqual(untilCars(s).insert.map((one) => [one.kind, one.on]), [["probe", "car1+main1"]]);
-  const together = (...runs: Run[]) => ({ ...s, tips: [...s.tips, tip("probe2", check("test", ...runs), { tree: "tree-car1+main1" })] });
+  const together = (...runs: Run[]) => ({ ...s, tips: [...s.tips, probeOf("car1+main1", check("test", ...runs), "probe2")] });
   assert.deepEqual(untilCars(together(["t1"])).insert.map((one) => [one.on, one.members]), [["main1", [1]], ["main1+1", [2]]]);
   const own = together("ok");
   own.tips[1] = tip("car2", check("test", ["t1"], ["t1"], ["t1"]));
@@ -405,7 +412,7 @@ test("a green base and one entry: it goes out by elimination, also when it was c
 });
 
 test("a base result from before the failure proves nothing, nor does a setup that failed; an earlier car's failure counts", () => {
-  const old = tip("probe", check("test", "ok"), { tree: "tree-main0" });
+  const old = probed("ok");
   for (const attempt of old.checks.is === "known" ? old.checks.value.flatMap((one) => one.attempts) : []) attempt.endedAt = NOW - 100 * MIN;
   for (const base of [old, probed("setup")]) {
     const s = oneCar(1, [["t1"], ["t1"]], { verdicts: [unsure("car1")], tips: [base] });
@@ -484,6 +491,81 @@ test("a probe whose build fails is read, although its tests were skipped", () =>
   s.tips.push({ ...probed("build"), checks: known([...check("test", "build"), ...check("e2e", "skipped")]) });
   s.train.expected.push({ name: "e2e", app: "ci", usualMs: 60 * MIN });
   assert.deepEqual(pick(step(s), "cars").map((act) => act.retire), [[{ car: "1.3", cause: "probe read" }]]);
+});
+
+test("a pull request's run proves a test broken, but fine only with a full run of the default branch under the line", () => {
+  // The same green run under a car: of a pull request it may have left t1 out, of a push or a probe it has not.
+  const landed = tip("landed", check("test", "ok"), { tree: "tree-main0" });
+  const on = (...tips: Tip[]) => oneCar(4, [["t1"], ["t1"]], { verdicts: [unsure("car1")], tips });
+  assert.deepEqual(untilCars(on(landed)).insert.map((one) => one.kind), ["probe"]);
+  assert.deepEqual(untilCars(on(full(structuredClone(landed)))).retire, [{ car: "1.1", cause: "split" }]);
+  const red = step(on(tip("landed", check("test", ["t1"]), { tree: "tree-main0" })));
+  assert.deepEqual(pick(red, "merge").map((act) => act.over), [["test"]]);
+  // A failing full run and a green one of a pull request: the test was left out there.
+  assert.deepEqual(landings(step(on(probed(["t1"]), landed))), ["1.1"]);
+
+  const above = (...tips: Tip[]) => {
+    const s = oneCar(1, ["ok"], { verdicts: [unsure("car2")], tips: [tip("car2", check("test", ["t1"], ["t1"])), ...tips] });
+    s.train.dailyLimit = 0;
+    for (const id of [2, 3]) Object.assign(s.prs, { [id]: known(read(id)) });
+    s.entries.push(entry(2, { carId: "1.2" }), entry(3, { carId: "1.2" }));
+    s.cars.push(car("1.2", [2, 3], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+    const { retire, insert } = untilCars(s);
+    return [retire.map((one) => one.cause), insert.map((one) => [one.kind, one.on])];
+  };
+  assert.deepEqual(above(), [[], [["probe", "car1"]]]);
+  assert.deepEqual(above(probed("ok"))[0], ["split"]);
+  assert.deepEqual(above(endedAgo(probed("ok"), 100)), [[], [["probe", "car1"]]]);
+});
+
+test("a probe with a workflow that nothing can start is read for the others, and is not made again", () => {
+  const never = (kind: "open" | "rerun") => unanswered(tried(undefined, `${kind}:probe`, NOW - 5 * MIN), { is: "refused", text: `${FOR_GOOD}web.yml cannot be started by hand` }, NOW - 5 * MIN);
+  const start = (failing: string, probe: Tip, live: boolean, waits: Wait[]) => {
+    const s = oneCar(1, [], { verdicts: [unsure("car1", `${failing}\nt1`)], waits });
+    s.train.expected.push({ name: "web", app: "ci", usualMs: 10 * MIN });
+    s.tips = [tip("car1", ["test", "web"].flatMap((name) => (name === failing ? check(name, ["t1"], ["t1"], ["t1"]) : check(name, "ok")))), probe];
+    if (live) s.cars.push(car("1.3", [], "probe", { kind: "probe" }));
+    return s;
+  };
+  const half = (state: "open" | "closed") => ({ ...endedAgo(probed("ok"), 1.5), pull: byHand(state) });
+  // Before the refusal the check that never appeared is started once more.
+  assert.deepEqual(pick(step(start("web", half("open"), true, [])), "rerun").map((act) => act.checks), [[{ name: "web", attempt: 0 }]]);
+  const acts = step(start("web", half("open"), true, [never("rerun")]));
+  assert.deepEqual([pick(acts, "cars").map((act) => act.retire), pick(acts, "tell").length, outs(acts)], [[[{ car: "1.3", cause: "probe read" }]], 1, []]);
+  // Read, it proves nothing about the check it could not run, and all about the other.
+  assert.deepEqual(step(start("web", half("closed"), false, [])), []);
+  assert.deepEqual(outs(step(start("test", half("closed"), false, []))), [[1, "culprit"]]);
+  // Nothing at all could be started: it stays while a car stands on its commit.
+  const none = { ...tip("probe", [], { tree: "tree-main0" }), pull: known(null) };
+  const stays = step(start("web", none, true, [never("open")]));
+  assert.deepEqual([pick(stays, "cars"), pick(stays, "job"), pick(stays, "tell").length, outs(stays)], [[], [], 1, []]);
+  const alone = snapshot({ cars: [car("1.3", [], "probe", { kind: "probe" })], tips: [none], waits: [never("open")] });
+  assert.deepEqual(pick(step(alone), "cars").map((act) => act.retire.length), [1]);
+});
+
+test("a car that failed merged with newer commits of the default branch is made again on them, and compared with nothing", () => {
+  type Lacked = "nothing" | "commits" | "content";
+  const mixed = (runs: Run[], base: Run[], lacked: Answer<Lacked> = known("content")) => {
+    const s = oneCar(2, runs, { head: known(commit("main1")), verdicts: [verdict("car1", [2])], tips: [probed(...base)] });
+    s.tips[0] = tip("car1", check("test", ...runs), { pull: known({ number: 900, state: "open", openedAt: NOW - 60 * MIN, lacked }) });
+    return s;
+  };
+  // The default branch broke meanwhile: t1 is fine under the car. Or it was repaired: t1 fails under the car, and the car lands nothing by that.
+  for (const base of [["ok"], [["t1"]]] as Run[][]) {
+    const s = mixed([["t1"], ["t1"]], base);
+    const acts = step(s);
+    assert.deepEqual([outs(acts), landings(acts), pick(acts, "rerun")], [[], [], []]);
+    const cars = untilCars(s);
+    assert.deepEqual([cars.retire, cars.insert.map((one) => [one.on, one.members])], [[{ car: "1.1", cause: "conflict" }], [["main1", [1, 2]]]]);
+    const asked = step(mixed([["t1"], ["t1"]], base, unknown));
+    assert.deepEqual(asked.map((act) => act.do === "wait" && act.wait), ["lacked:car1"]);
+  }
+  assert.deepEqual(landings(step(mixed(["ok"], ["ok"]))), ["1.1"]);
+  assert.deepEqual(outs(step(mixed([["t1"], ["t1"]], ["ok"], known("commits")))), [[2, "culprit"]]);
+  // Its failures are no baseline of its tree for the car that comes to stand on it.
+  const next = oneCar(1, [["t1"], ["t1"]], { verdicts: [unsure("car1")] });
+  next.tips.push({ ...mixed([["t1"]], ["ok"]).tips[0]!, sha: "landed", tree: "tree-main0" });
+  assert.deepEqual([landings(step(next)), untilCars(next).insert.map((one) => one.kind)], [[], ["probe"]]);
 });
 
 test("a rerun that was started is left to finish after its PR went out, and brings the PR back when it passes", () => {
