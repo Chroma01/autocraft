@@ -153,6 +153,8 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   // The run for the push and the one for the pull request are both needed; one that is started again replaces the one before it.
   const state = (...given: [suite: number, conclusion: string][]) => attemptsOf(given.map(([suite, conclusion], id) => ({ id, name: "test", status: "completed", conclusion, started_at: iso(id), completed_at: iso(id + 1), app: { slug: "github-actions" }, check_suite: { id: suite } })), (suite) => (suite === 3 ? "2" : `${suite}`))[0]!.attempts.at(-1)!.attempt.state;
   assert.deepEqual([state([1, "failure"], [2, "success"]), state([2, "success"], [1, "failure"]), state([1, "success"], [2, "failure"], [3, "success"])], ["failed", "failed", "success"]);
+  // A label starts a run whose jobs are all skipped: the check that ran keeps its result. A skip alone never becomes a success.
+  assert.deepEqual([state([1, "failure"], [2, "skipped"]), state([1, "success"], [2, "skipped"]), state([1, "skipped"])], ["failed", "success", "skipped"]);
   const nextest = (summary: string) => `     Starting 5502 tests across 52 binaries (27721 tests skipped)\n        FAIL [   0.246s] ( 731/5502) app a::b\n     Summary [ 803.081s] ${summary}\nerror: test run failed`;
   const whole = (tail: string) => failureOf("test", { steps: [{ job: "test", step: "Run tests", tail }] });
   assert.deepEqual(whole(nextest("5502 tests run: 5501 passed, 1 failed, 27721 skipped")), { stage: "tests", tests: ["a::b"], complete: true });
@@ -178,7 +180,7 @@ test("a broken, short or old answer is unknown, and none makes the read throw", 
   const later = { ...rows, tips: whole.tips };
   assert.deepEqual((await read((what) => (what.includes("check-runs") ? no(502) : null), later)).tips[0]!.checks, whole.tips[0]!.checks, "a run that has ended keeps its result");
   s.github.runs.push({ id: 9, name: "test", conclusion: null, started: NOW + 90_000 });
-  const gone = { ...rows, cars: [], tips: [{ ...whole.tips[0]!, pull: { is: "known", value: { number: 900, state: "closed", openedAt: NOW } } } satisfies Tip] };
+  const gone = { ...rows, cars: [], tips: [{ ...whole.tips[0]!, pull: { is: "known", value: { number: 900, state: "closed", openedAt: NOW, lacked: { is: "known", value: "nothing" } } } } satisfies Tip] };
   const attempts = async (from: Rows) => value((await read(() => null, from)).tips[0]!.checks)[0]!.attempts.length;
   const culprit: Entry = { ...rows.entries[0]!, state: "out", out: { reason: "culprit", evidence: "", failure: { sha, signature: "test", source: "model" } } };
   assert.deepEqual([await attempts(gone), await attempts({ ...gone, culprits: [culprit] })], [1, 2], "the commit a culprit went out for is read on");

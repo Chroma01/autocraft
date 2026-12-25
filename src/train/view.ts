@@ -131,9 +131,12 @@ export function ask(v: View, job: Job, why: string): void {
   v.acts.push({ do: "job", job, why });
 }
 
+/** With what hangs on the same commit: GitHub reruns nothing before that is cancelled, and the rerun cancels only what it names. */
 export function rerun(v: View, sha: string, checks: { check: string; attempt: number }[], why: string): void {
   const wait = `rerun:${sha}`;
   if (checks.length) v.reruns.add(sha);
   if (!checks.length || !mayTry(v, wait) || v.acts.some((act) => act.do === "rerun" && act.sha === sha)) return;
-  v.acts.push({ do: "rerun", sha, checks: checks.map(({ check, attempt }) => ({ name: check, attempt })), wait, why });
+  const stuck = [...v.line, ...v.probes].find(({ car }) => car.tip.sha === sha)?.reading?.stuck ?? [];
+  const all = [...checks, ...stuck.filter((one) => !checks.some(({ check }) => check === one.check))];
+  v.acts.push({ do: "rerun", sha, checks: all.map(({ check, attempt }) => ({ name: check, attempt })), wait, why });
 }

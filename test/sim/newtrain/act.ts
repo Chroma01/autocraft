@@ -330,7 +330,7 @@ export class Sim {
     const at = mode === "stale" ? this.now - this.lag("tip") : this.now;
     const found = this.world.pull(sha, at);
     const pull: Pull | null = found && {
-      number: found.number, openedAt: found.openedAt, state: found.closedAt > at ? "open" : found.merged ? "merged" : "closed",
+      number: found.number, openedAt: found.openedAt, lacked: known("nothing"), state: found.closedAt > at ? "open" : found.merged ? "merged" : "closed",
     };
     const rank = pull ? pull.number * 2 + (pull.state === "open" ? 0 : 1) : 0;
     const all = this.world.checks(sha, at);

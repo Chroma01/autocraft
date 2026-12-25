@@ -1,4 +1,5 @@
 // What the CI of a commit says: against the expected checks, and against what the default branch already fails.
+import { attemptsFor, expectedCheck, finished, skipCounts } from "./attempts.ts";
 import type { Attempt, Check, Pull, Tip, Train } from "./types.ts";
 
 /** How far a job came. A run further along proves the earlier stages fine. */
@@ -30,8 +31,6 @@ export type Reading = {
   /** Checks that hang or never appeared; attempt 0 is one that never appeared. */
   stuck: { check: string; attempt: number }[];
 };
-
-const finished = (attempt: Attempt) => attempt.state !== "queued" && attempt.state !== "running";
 
 /** The stage an attempt ended in, and the tests it failed. Null: not finished, or the log is not read. */
 function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]; complete: boolean } | null {
@@ -69,9 +68,6 @@ export function failedOnce(checks: Check[], train: Train): { check: string; atte
   });
 }
 
-const expectedCheck = (checks: Check[], want: Train["expected"][number]) =>
-  checks.find((check) => check.name === want.name && check.app === want.app);
-
 /** Failures, as check and test, and whether a job that ran all its tests has shown them. */
 export type Baseline = Map<string, boolean>;
 
@@ -101,7 +97,10 @@ export function readChecks(
   const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
   const busy = checks.some(({ attempts }) => attempts.slice(-1).some((attempt) => !finished(attempt)));
   for (const want of train.expected) {
-    const attempts = expectedCheck(checks, want)?.attempts ?? [];
+    const skip = skipCounts(checks, want, now);
+    if (skip === "not yet") Object.assign(reading, { passes: false, running: true });
+    if (skip !== "no") continue;
+    const attempts = attemptsFor(checks, want);
     const last = attempts.at(-1);
     const lastEnded = attempts.findLast(finished);
     if (!last || !finished(last)) {
@@ -155,7 +154,7 @@ export function provesFailure(checks: Check[]): boolean {
 
 /** What one finished run of the tree under a car says about a failure of the car. "Not reached": it broke before. Null: nothing. */
 function runSays(failed: Failed, attempt: Attempt, checks: Check[]): "fine" | "fails too" | "not reached" | null {
-  if (attempt.state === "skipped" && provesFailure(checks)) return "not reached";
+  if (attempt.state === "skipped") return provesFailure(checks) ? "not reached" : null;
   const base = result(attempt);
   if (failed.opaque) return base?.stage === "success" ? "fine" : "fails too";
   if (!base) return null;
@@ -216,15 +215,23 @@ export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train
   return rounds >= 2 ? "inside" : null;
 }
 
-/** What became of the rerun of a failed check. Null: it failed again, hangs, or could not be started for as long as a hang takes. */
-export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | "to start" | null {
+/**
+ * What became of the rerun of a failed check. "Blocked": other jobs of the commit go on, and GitHub starts no rerun beside them.
+ * Null: it failed again, hangs, or could not be started for as long as a hang takes.
+ */
+export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | "blocked" | "to start" | null {
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const attempts = (want && expectedCheck(checks, want)?.attempts) ?? [];
   const last = attempts.at(-1);
-  const before = attempts.at(-2);
-  if (!want || !last || (!before && !finished(last))) return null;
-  const recent = (since: number | null | undefined) => now - (since ?? 0) < 3 * want.usualMs;
-  if (!before) return last.state !== "success" && recent(last.endedAt) ? "to start" : null;
-  if (last.state === "success") return "passed";
-  return !finished(last) && recent(last.startedAt ?? before.endedAt) ? "running" : null;
+  if (!want || !last) return null;
+  const recent = (since: number) => now - since < 3 * want.usualMs;
+  if (attempts.length > 1) {
+    if (last.state === "success") return "passed";
+    // One that waits for a machine does not hang.
+    return !finished(last) && (last.startedAt === null || recent(last.startedAt)) ? "running" : null;
+  }
+  if (!finished(last) || last.state === "success") return null;
+  const lasts = checks.flatMap((check) => check.attempts.slice(-1));
+  if (!lasts.every(finished)) return "blocked";
+  return recent(Math.max(...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
 }

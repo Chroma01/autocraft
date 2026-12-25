@@ -141,18 +141,18 @@ export async function expectedText(db: Db, repo: string, propose = false): Promi
   const { checks, required } = rows.expected;
   return [
     checks.length ? `${checks.length} checks` : "no list is set, so the new merge engine cannot run the repo",
-    ...checks.map((c) => `  ${c.name} (${c.app || "commit status"}, about ${Math.round(c.usualMs / 60_000)} min)${required?.includes(c.name) ? ", required by GitHub's rules" : ""}`),
+    ...checks.map((c) => `  ${c.name} (${c.app || "commit status"}, about ${Math.round(c.usualMs / 60_000)} min${c.maySkip ? ", may be skipped" : ""})${required?.includes(c.name) ? ", required by GitHub's rules" : ""}`),
     ...(required?.filter((name) => !checks.some((c) => c.name === name)) ?? []).map((name) => `  ${name}: added, GitHub's rules require it`),
     ...(required ? [] : ["GitHub's rules are not read yet: the first step of the new engine reads them"]),
   ].join("\n");
 }
 
-/** Sets the list, as JSON [{name, app, usualMs}]. */
+/** Sets the list, as JSON [{name, app, usualMs, maySkip?}]. */
 export async function setExpected(db: Db, repo: string, text: string, by: string): Promise<void> {
   const def = REPO_SETTINGS.mergeExpected;
   let given: unknown = null;
   try { given = JSON.parse(text); } catch { /* said below */ }
-  if (!Array.isArray(given) || !given.length || def.read(text).length !== given.length) throw new Error('the checks must be JSON like [{"name":"test","app":"github-actions","usualMs":3000000}]');
+  if (!Array.isArray(given) || !given.length || def.read(text).length !== given.length) throw new Error('the checks must be JSON like [{"name":"test","app":"github-actions","usualMs":3000000}], with "maySkip":true for one that only some cars run');
   await saveSettings(db, [{ key: def.name, repo, value: text }], by, { action: "merge-expected", target: repo, details: { checks: def.read(text) } });
   await wakeMergeLane(db, repo, iso(Date.now()));
 }

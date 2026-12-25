@@ -29,7 +29,7 @@ function check(name: string, ...runs: Run[]): Check[] {
 }
 
 function tip(sha: string, checks: Check[], more: Partial<Tip> = {}): Tip {
-  const pull = known({ number: 900, state: "open" as const, openedAt: NOW - 60 * MIN });
+  const pull = known({ number: 900, state: "open" as const, openedAt: NOW - 60 * MIN, lacked: known("nothing" as const) });
   return { ...commit(sha), pull, checks: known(checks), conflict: known(false), behind: known("nothing"), ...more };
 }
 
@@ -269,7 +269,7 @@ test("a landing without an answer is settled by the pull request itself", () => 
     if (change) s.prs[2] = known(read(2, change));
     return step(s).filter((act) => act.do !== "wait" && act.do !== "tell");
   };
-  const pull = (state: "open" | "merged") => known({ number: 900, state, openedAt: NOW });
+  const pull = (state: "open" | "merged") => known({ number: 900, state, openedAt: NOW, lacked: known("nothing" as const) });
   assert.deepEqual(landing(pull("merged"), null).map((act) => act.do), ["landed"]);
   assert.deepEqual(landing(unknown, null), []);
   assert.deepEqual(landing(pull("open"), null).map((act) => act.do), ["merge"]);
@@ -503,6 +503,58 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
 });
 
+test("a job that hangs beside the failure is cancelled first, and the rerun has its whole time from its own start", () => {
+  const out = { reason: "culprit", evidence: "", failure: { sha: "old", signature: "test\nt1", source: "model" } } as const;
+  const hour = 60 * MIN;
+  const run = (n: number, state: Attempt["state"], startedAt: number | null, endedAt: number | null): Attempt =>
+    ({ n, state, startedAt, endedAt, failure: state === "failed" ? known({ stage: "tests", tests: ["t1"], complete: true }) : null });
+  const failed = run(1, "failed", NOW - 6 * hour, NOW - 5 * hour);
+  const old = (tests: Attempt[], other: Attempt, more: Partial<Snapshot> = {}) => {
+    const s = snapshot({ culprits: [entry(9, { state: "out", carId: null, out })], leftovers: ["old"], ...more });
+    s.tips = [tip("old", [{ name: "test", app: "ci", attempts: tests }, { name: "e2e", app: "ci", attempts: [other] }])];
+    s.train.expected.push({ name: "e2e", app: "ci", usualMs: hour });
+    return s;
+  };
+  const acts = (s: Snapshot) => step(s).map((act) => act.do);
+  const hangs = run(1, "running", NOW - 6 * hour, null);
+  assert.deepEqual(acts(old([failed], hangs)), ["cancel"]);
+  const cancelled = run(1, "cancelled", NOW - 6 * hour, NOW - MIN);
+  assert.deepEqual(acts(old([failed], cancelled)), ["rerun"]);
+  assert.deepEqual(acts(old([failed, run(2, "queued", null, null)], cancelled)), []);
+  assert.deepEqual(acts(old([failed, run(2, "running", NOW - 2 * hour, null)], cancelled)), []);
+  assert.deepEqual(acts(old([failed, run(2, "success", NOW - 2 * hour, NOW)], cancelled)), ["admit again", "tell", "delete branch"]);
+  assert.deepEqual(acts(old([failed], { ...cancelled, endedAt: NOW - 4 * hour })), ["delete branch"]);
+  // While a car has the commit, the rerun names the job that hangs too, for that is what gets it cancelled.
+  const live = old([failed], hangs, { entries: [entry(1)], cars: [car("1.1", [1], "old")], leftovers: [], culprits: [] });
+  assert.deepEqual(pick(step(live), "rerun").flatMap((act) => act.checks.map((one) => one.name)), ["test", "e2e"]);
+});
+
+test("a check that only some cars run passes when its job is skipped, unless a job broke that it may stand behind", () => {
+  const name = "windows / test 1/2";
+  const lands = (checks: Check[], maySkip = true, want = name) => {
+    const s = oneCar(1, []);
+    s.train.expected.push({ name: want, app: "ci", usualMs: 60 * MIN, ...(maySkip ? { maySkip } : {}) });
+    s.tips = [tip("car1", checks)];
+    return landings(step(s)).length === 1;
+  };
+  const green = check("test", "ok");
+  assert.deepEqual([lands([...green, ...check(name, "ok")]), lands([...green, ...check(name, ["t1"])]), lands(green)], [true, false, false]);
+  assert.deepEqual([lands([...green, ...check("windows", "skipped")]), lands([...green, ...check("windows", "skipped")], false)], [true, false]);
+  assert.deepEqual([lands([...green, ...check("web", "skipped")], true, "web"), lands([...green, ...check("web", "skipped")], false, "web")], [true, false]);
+  assert.equal(lands([...green, ...check("windows", "skipped"), ...check("pick", "setup")]), false, "a job broke that is not on the list");
+  assert.equal(lands([...green, ...check("windows", "skipped"), ...check("windows / build", "runs")]), false, "the workflow was called after all");
+  // The rerun of the job before it has just passed: GitHub starts the skipped job in a moment.
+  const pick_ = (...ago: number[]) => { const one = tip("", check("pick", "setup", "ok")); endedAgo(one, ...ago); return one.checks.is === "known" ? one.checks.value : []; };
+  const old = (() => { const one = endedAgo(tip("", check("windows", "skipped")), 60); return one.checks.is === "known" ? one.checks.value : []; })();
+  assert.deepEqual([lands([...green, ...old, ...pick_(61, 1)]), lands([...green, ...old, ...pick_(61, 30)]), lands([...green, ...old, ...pick_(40, 1)])], [false, true, true]);
+});
+
+test("a run that was skipped says nothing about a failure", () => {
+  const s = oneCar(1, ["setup", "setup", "setup"], { verdicts: [unsure("car1", "test\n(setup)")], tips: [probed("skipped")] });
+  const acts = step(s);
+  assert.deepEqual([outs(acts), pick(acts, "tell")], [[], []]);
+});
+
 test("a wrongly named PR comes back when the failure happens without it", () => {
   const out = { reason: "culprit", evidence: "", failure: { sha: "old", signature: "test\nt1", source: "model" } } as const;
   const culprits = [entry(9, { state: "out", carId: null, out })];
@@ -554,7 +606,7 @@ test("a conflict with the default branch or a rewind rebuilds the line on the he
 test("a missing expected check never passes and takes nobody out; after its allowance it is started again", () => {
   const s = oneCar(2, ["missing"]);
   assert.deepEqual(step(s), []);
-  s.tips = [tip("car1", [], { pull: known({ number: 900, state: "open", openedAt: NOW - 200 * MIN }) })];
+  s.tips = [tip("car1", [], { pull: known({ number: 900, state: "open", openedAt: NOW - 200 * MIN, lacked: known("nothing") }) })];
   assert.deepEqual(pick(step(s), "rerun").map((act) => act.checks), [[{ name: "test", attempt: 0 }]]);
   // While another job runs it may only be waiting for that one.
   s.tips = s.tips.map((one) => ({ ...one, checks: known(check("build", "runs")) }));

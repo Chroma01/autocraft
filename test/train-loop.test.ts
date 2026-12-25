@@ -29,7 +29,7 @@ const ENTRY = "in ('waiting','riding')";
 
 /** GitHub, git and CI: a car's branch gets a pull request, its check succeeds unless `red` says otherwise, and a merge merges. */
 function outside(o: { red?: (sha: string) => boolean } = {}) {
-  const pulls = new Map<string, { number: number; state: "open" | "merged"; openedAt: number }>();
+  const pulls = new Map<string, { number: number; state: "open" | "merged"; openedAt: number; lacked: Answer<"nothing"> }>();
   const heads = new Map<number, string>();
   const merged: string[] = [], opened: string[] = [], jobs = new Set<string>();
   const main = { sha: "main0", tree: "tree-main0" };
@@ -52,7 +52,7 @@ function outside(o: { red?: (sha: string) => boolean } = {}) {
           results.push({ is: "job", key: a.job.key, result });
         } else if (a.do === "open" && !pulls.has(a.sha)) {
           opened.push(a.sha);
-          pulls.set(a.sha, { number: 900 + pulls.size, state: "open", openedAt: gh.now });
+          pulls.set(a.sha, { number: 900 + pulls.size, state: "open", openedAt: gh.now, lacked: known("nothing") });
         } else if (a.do === "merge") {
           merged.push(a.sha);
           pulls.get(a.sha)!.state = "merged";
@@ -328,7 +328,8 @@ test("no engine but the old one runs a repo without the operator's list of check
   for (const engine of ["shadow", "new"] as const) await assert.rejects(setMergeEngine(w.db, "app", engine, "ola", async () => parts), /no list of checks/);
   await expectedText(w.db, "app", true);
   await assert.rejects(setMergeEngine(w.db, "app", "new", "ola", async () => parts), /no list of checks/);
-  await setExpected(w.db, "app", '[{"name":"test","app":"github-actions","usualMs":600000}]', "ola");
+  await setExpected(w.db, "app", '[{"name":"test","app":"github-actions","usualMs":600000},{"name":"win / test","app":"github-actions","usualMs":600000,"maySkip":true}]', "ola");
+  assert.match(await expectedText(w.db, "app"), /win \/ test .*may be skipped/);
   await setMergeEngine(w.db, "app", "new", "ola", async () => parts);
   assert.equal(await mergeEngineOf(w.db, "app"), "new");
 
