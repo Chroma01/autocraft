@@ -41,15 +41,21 @@ export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: s
 export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
   const old = deps.old ?? mergeAdapter, parts = deps.parts ?? serviceParts, log = deps.log ?? console.log;
   const drain = deps.drain ?? ((db, repo, o) => trainPass(db, repo, [], o));
+  const look = (db: Db, repo: string) => db.together(() => Promise.all([
+    mergeEngineOf(db, repo), engineState(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db), freshConfig(db, [settingKey(REPO_SETTINGS.mergeDryRun.name, repo)]),
+  ]));
+  /** What quiet() read, for the pass that follows it at once. */
+  let looked: { repo: string; got: Awaited<ReturnType<typeof look>> } | null = null;
   return {
     async quiet(db, repo) {
-      const [engine, state] = await db.together(() => Promise.all([mergeEngineOf(db, repo), engineState(db, repo)]));
+      const got = await look(db, repo), [engine, state] = got;
+      looked = { repo, got };
       return engine === "old" && state.engine !== "new" && !state.branches && old.quiet ? await old.quiet(db, repo) : null;
     },
     async run(db, repo, job, apply, o = {}) {
-      const [engine, state, off, tracked, dry] = await db.together(() => Promise.all([
-        mergeEngineOf(db, repo), engineState(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db), freshConfig(db, [settingKey(REPO_SETTINGS.mergeDryRun.name, repo)]),
-      ]));
+      const got = looked?.repo === repo ? looked.got : await look(db, repo);
+      looked = null;
+      const [engine, state, off, tracked, dry] = got;
       // The switch back: the cars of the new train end, and the old one takes the approvals up in this same pass.
       if (engine !== "new" && state.engine === "new") {
         const rows = await load(db, repo, Date.now());
@@ -101,7 +107,7 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
         return { events: [], batches, wakeAt: iso(outside.now() + 5 * 60_000) };
       }
       batches.push(...did.cars.map((c) => ({ repo, batch: c.car, change: c.change })));
-      if (did.again && n < STEPS && !(await o.timeUp?.())) continue;
+      if (did.again && did.light && n < STEPS && !(await o.timeUp?.())) continue;
       return { events: [], batches, ...(did.again ? { left: true as const } : {}), queued: did.queue.map(queueMark), ...(did.wakeAt === null ? {} : { wakeAt: iso(did.wakeAt) }) };
     }
   }

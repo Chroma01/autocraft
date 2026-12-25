@@ -2,33 +2,31 @@
 // next try is not due while it does, and the result is written by the run itself.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 import type { Result } from "../../train/io.ts";
 import { maker } from "./cars.ts";
 import { load } from "./load.ts";
 import { store } from "./store.ts";
 
-const jobWait = (key: string): string => `job:${key}`;
+const JOB = "job:";
+/** The wait that a job is held by. */
+export const jobWait = (key: string): string => `${JOB}${key}`;
 
-/** Takes the jobs nobody runs until `until`; returns the keys it got. 1 statement. */
-export async function claimJobs(db: Db, repo: string, keys: readonly string[], now: number, until: number): Promise<Set<string>> {
-  return new Set([...await claimWaits(db, repo, keys.map(jobWait), now, until)].map((what) => what.slice(4)));
-}
-
-/** Takes the waits that are due, so that one process at a time does what they stand for; returns those it got. 1 statement. */
-export async function claimWaits(db: Db, repo: string, whats: readonly string[], now: number, until: number): Promise<Set<string>> {
-  if (!whats.length) return new Set();
-  const { insert } = maker(db, repo);
-  const [take] = insert("train_waits", whats.map((what) => ({ what, first_at: now, tries: 0, next_at: until })), { what: "text", first_at: "bigint", tries: "bigint", next_at: "bigint" },
+/** Takes the waits that are due, so that one process at a time does what they stand for; returns those it got. 1 round trip. */
+export async function claimWaits(db: Db, repo: string, claims: readonly { what: string; until: number }[], now: number): Promise<Set<string>> {
+  if (!claims.length) return new Set();
+  const [take] = maker(db, repo).insert("train_waits", claims.map(({ what, until }) => ({ what, first_at: now, tries: 0, next_at: until })), { what: "text", first_at: "bigint", tries: "bigint", next_at: "bigint" },
     (oc) => oc.columns(["repo", "what"]).doUpdateSet((eb: any) => ({ next_at: eb.ref("excluded.next_at") })).where("train_waits.next_at", "<=", now));
-  const rows = (await db.write(() => queryDb(db).all((take as any).returning("what"), { label: "train.claim" }))) as { what: string }[];
-  return new Set(rows.map((row) => row.what));
+  const [taken] = await retryRows(db, () => queryDb(db).batch([(take as any).returning("what")], { rows: true }));
+  return new Set(taken!.rows.map((row) => String(row.what)));
 }
 
-/** Holds a job longer, from the time it was held until. False: another process has it. 1 statement. */
-export async function holdJob(db: Db, repo: string, key: string, from: number, until: number): Promise<boolean> {
-  const q = queryDb(db);
-  const rows = await db.write(() => q.all(q.k.updateTable("train_waits").set({ next_at: until }).where("repo", "=", repo).where("what", "=", jobWait(key)).where("next_at", "=", from).returning("what"), { label: "train.hold" }));
-  return rows.length > 0;
+/** Holds jobs longer, each from the time it was held until. Returns the keys that no other process has taken. 1 round trip. */
+export async function holdJobs(db: Db, repo: string, held: ReadonlyMap<string, number>, until: number): Promise<Set<string>> {
+  if (!held.size) return new Set();
+  const [hold] = maker(db, repo).update("train_waits", "what", [...held].map(([key, from]) => ({ key: jobWait(key), from })), { key: "text", from: "bigint" }, () => ({ next_at: until }), (q) => q.whereRef("train_waits.next_at", "=", "v.from"));
+  const [mine] = await retryRows(db, () => queryDb(db).batch([(hold as any).returning("what")], { rows: true }));
+  return new Set(mine!.rows.map((row) => String(row.what).slice(JOB.length)));
 }
 
 /** Writes what a job came to, whichever step runs beside it. The first result stands. */

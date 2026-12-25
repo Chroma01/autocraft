@@ -7,7 +7,7 @@
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
 import type { PrReview } from "../task/contract.ts";
 import { isBotLogin } from "./bots.ts";
-import { auditIdentity, githubIdentity, identityFor, ownLoginOf, ownLoginTest, plainLogin, type WriteKind } from "./identity.ts";
+import { githubIdentity, identityFor, ownLoginOf, ownLoginTest, plainLogin, type GithubIdentity, type WriteKind } from "./identity.ts";
 import { pipelineLogin } from "./pipeline-account.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
@@ -35,7 +35,7 @@ import { createHash } from "node:crypto";
 import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch, type RunCancel } from "../data/merge/index.ts";
-import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
+import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, loadWriteTriesMany, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 import { retryRows } from "../db/rows.ts";
 
@@ -45,7 +45,7 @@ export { unclearWrite } from "./unsent.ts";
 export type { Note } from "./note.ts";
 
 /** Who writes (the audit login: the stage name, or the operator for manual actions) and where the row goes. */
-export type Writer = { db: Db; login: string; /** Replaces the clock (tests). */ now?: () => number; /** Replaces the pacing sleep (tests). */ sleep?: (ms: number) => Promise<void>; /** Replaces the installation-token minter (tests). */ mint?: (owner: string, repo: string, scope?: TokenScope) => Promise<string>; /** Replaces the app lane's GraphQL client (tests). */ appClient?: (env: Record<string, string>) => Pick<Querier, "query"> };
+export type Writer = { db: Db; login: string; /** The GitHub identity, where writes made together share one reading of it. */ identity?: () => Promise<GithubIdentity>; /** Replaces the clock (tests). */ now?: () => number; /** Replaces the pacing sleep (tests). */ sleep?: (ms: number) => Promise<void>; /** Replaces the installation-token minter (tests). */ mint?: (owner: string, repo: string, scope?: TokenScope) => Promise<string>; /** Replaces the app lane's GraphQL client (tests). */ appClient?: (env: Record<string, string>) => Pick<Querier, "query"> };
 type Details = Record<string, unknown>;
 type Retry = <T>(f: () => Promise<T>) => Promise<T>;
 
@@ -70,11 +70,12 @@ function opensOwnPr(g: Grant | Guarded<"implement">, repo: string): void {
   if (!ok) throw new Error(`a ${g.scope === "repo" ? `grant for ${g.need ?? "no approval"}` : `${g.action.kind} grant`} does not allow a push to a new branch or a new pull request`);
 }
 
+const identityNow = (w: Writer): Promise<GithubIdentity> => w.identity?.() ?? githubIdentity(w.db);
 /**
  * Who a write is made as, for the audit row's `identity`: `legacy` while the grant's repo is on the box account, else
  * the grant's identity (src/github/identity.ts). Every write takes it from its grant, so none goes unmapped.
  */
-const idOf = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<string> => await auditIdentity(w.db, g, kind);
+const idOf = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<string> => (await identityNow(w) === "box" ? "legacy" : identityFor(g, kind));
 
 /** The text a write puts on GitHub: the note line and the text, with anything that looks like a credential hidden. */
 const posted = (note: Note, text: string): string => withNote(note, scrub(text));
@@ -89,7 +90,7 @@ const posted = (note: Note, text: string): string => withNote(note, scrub(text))
 
 /** Read before the request a lane is chosen for, so a failure of it sent nothing. */
 const inAppLane = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<boolean> =>
-  await githubIdentity(w.db).catch((e) => { throw markUnsent(e); }) === "app" && identityFor(g, kind) === "app";
+  await identityNow(w).catch((e) => { throw markUnsent(e); }) === "app" && identityFor(g, kind) === "app";
 
 /**
  * The child environment for a grant's repo, holding an installation token that reaches that repo only (and `scope`'s).
@@ -342,7 +343,7 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
 export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites; claim?: EffectClaim; group?: WriteGroup };
 
 /** A write of a group (beginGroup): what its `started` row says, with the details a later run finds it by (`writeKey`). */
-export type PlannedWrite = { action: string; target: string; details: Details };
+export type PlannedWrite = { action: string; target: string; details: Details; /** The write looks for its earlier tries (Once `find`): the group reads them for all such writes together. */ looks?: true };
 
 /**
  * Several GitHub writes that cost one round trip before the first of them and one after the last: `begun` holds the committed `started`
@@ -351,7 +352,7 @@ export type PlannedWrite = { action: string; target: string; details: Details };
  * any other write. `limited`: the pacing keys on which a write of the group hit GitHub's secondary limit: a paced write of such a key no
  * longer takes its row, and begins on its own, which reads the pause.
  */
-export type WriteGroup = { begun: Map<string, number>; limited: Set<string>; held: HeldWrites; commits: { repo: string; sha: string; action: string }[] };
+export type WriteGroup = { begun: Map<string, number>; limited: Set<string>; held: HeldWrites; commits: { repo: string; sha: string; action: string }[]; /** The earlier tries of the planned writes that look for them, by plannedKey. */ tries?: Map<string, Tried[]> };
 const limitKey = (details: Details, owner: string): string => `${String(details.identity ?? "")}\t${owner}`;
 const plannedKey = (action: string, target: string, details: Details): string => `${action}\t${target}\t${String(details.writeKey ?? "")}`;
 
@@ -697,8 +698,7 @@ async function finishMany(w: Writer, rows: readonly { id: number; details: Detai
  * own (the read-only mode, a repo switched off), before any row is written. A paced write (CONTENT_ACTIONS) is left out of the group when
  * its key has no room for all of them now: it then begins on its own, at its turn, and waits or is left paced as ever.
  */
-export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?: AlongWrite): Promise<WriteGroup> {
-  const group: WriteGroup = { begun: new Map(), limited: new Set(), held: [], commits: [] };
+export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?: AlongWrite, group: WriteGroup = { begun: new Map(), limited: new Set(), held: [], commits: [] }): Promise<WriteGroup> {
   refuseEnded();
   for (const r of rows) refuseReadOnly(r.action, r.target);
   for (const action of new Set(rows.map((r) => r.action))) await refuseDisabled(w, action, rows.filter((r) => r.action === action));
@@ -706,6 +706,9 @@ export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?
   g.owed = Math.max(0, g.owed - 1);
   g.wake?.();
   if (g.stoppedWhy !== null) return await park();
+  // Before the group's own rows are there.
+  const looking = rows.filter((r) => r.looks);
+  if (looking.length) (await loadWriteTriesMany(w.db, looking.map((r) => ({ action: r.action, target: r.target, key: String(r.details.writeKey) })))).forEach((tries, i) => (group.tries ??= new Map()).set(plannedKey(looking[i]!.action, looking[i]!.target, looking[i]!.details), tries));
   const now = (w.now ?? Date.now)();
   // Two writes with the same action, target and key cannot be told apart: the later one begins on its own.
   const mine = [...new Map(rows.map((r) => [plannedKey(r.action, r.target, r.details), r] as const)).values()].map((r) => {
@@ -725,6 +728,13 @@ export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?
   });
   if (g.stoppedWhy !== null) return await park(() => dropBegun(w.db, group));
   return group;
+}
+
+/** Begins more writes of the group that the caller runs in (inGroup), once it is known which; without one, or for a single write, each begins on its own. */
+export async function beginInGroup(w: Writer, rows: readonly PlannedWrite[]): Promise<void> {
+  const group = sending.getStore()?.group;
+  const more = group ? rows.filter((r) => !group.begun.has(plannedKey(r.action, r.target, r.details))) : [];
+  if (more.length > 1) await beginGroup(w, more, undefined, group);
 }
 
 /** Runs `fn`, whose writes take the group's rows and hold their results until endGroup. */
@@ -855,7 +865,7 @@ async function madeBefore(w: Writer, action: string, target: string, once: Pick<
   const made = mine.find((r) => r.details.state === "done");
   if (made) return { done: made.details };
   if (once.find) {
-    const tries = await loadWriteTries(w.db, { action, target, keys });
+    const tries = sending.getStore()?.group?.tries?.get(plannedKey(action, target, { writeKey: once.key })) ?? await loadWriteTries(w.db, { action, target, keys });
     const at = tries.findIndex((r) => r.details.state === "done");
     if (once.lasting && at >= 0) return { done: tries[at]!.details };
     // A try older than a done one was settled by it: the same text may be posted again later.
@@ -1686,6 +1696,26 @@ export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o
     ["run", "rerun", String(o.runId), ...(o.all ? [] : ["--failed"]), "--repo", `${slugOf(o.repo)}`], undefined, run);
 }
 
+/** ghRerunMainFailed of several runs of one commit, whose audit rows begin together. Ends at the first that fails, and gives its result. */
+export async function ghRerunRuns(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; head: string; runIds: readonly number[]; all?: boolean }): Promise<ExecResult> {
+  covers(g, o.repo);
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g), target = `${o.repo}:${o.head.slice(0, 8)}`;
+  const runs: { details: Details; args: string[]; once: { key: string; also: string[] } }[] = [];
+  for (const runId of o.runIds) {
+    const once = await rerunOf(identity, exec, o.repo, runId, o.head);
+    if ("off" in once) return once.off;
+    runs.push({ once, details: { run: runId, ...(o.all && { all: true }) }, args: ["run", "rerun", String(runId), ...(o.all ? [] : ["--failed"]), "--repo", slugOf(o.repo)] });
+  }
+  await beginInGroup(w, runs.map(({ details, once }) => ({ action: "ci-rerun", target, details: { ...details, identity, writeKey: once.key } })));
+  let last: ExecResult = { code: 0, stdout: "", stderr: "" };
+  for (const { details, args, once } of runs) {
+    last = await viaGh(w, identity, exec, "ci-rerun", target, details, args, undefined, once);
+    if (last.code !== 0 || last.signal) break;
+  }
+  return last;
+}
+
 /** Workflow run states GitHub gives a run that has not ended. */
 const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
 
@@ -1760,6 +1790,7 @@ export async function ghCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: s
   covers(g, o.repo, undefined, { closeOwn: true });
   exec = await laneExec(w, g, exec);
   const identity = await idOf(w, g);
+  await beginInGroup(w, await Promise.all(runs.map((run) => plannedWrite.cancel(w, g, o, run, details))));
   const cancelled: number[] = [];
   for (const run of runs) {
     const c = await cancelRun(w, identity, exec, { repo: o.repo, target: tipTarget(o.repo, o.head), runId: run, head: o.head }, details);
@@ -1821,7 +1852,7 @@ export const plannedWrite = {
     ({ action: "ci-force-cancel", target: tipTarget(o.repo, o.head), details: { ...details, run, head: o.head, identity: await idOf(w, g), writeKey: forceCancelKey(run) } }),
   startTrainRun: async (w: Writer, g: Grant, o: { repo: string; branch: string; sha: string; workflow: string; nth: number }, details: Details = {}): Promise<PlannedWrite> => {
     const { action, target, key } = trainRunWrite(o);
-    return { action, target, details: { ...details, workflow: o.workflow, head: o.sha, identity: await idOf(w, g), writeKey: key } };
+    return { action, target, details: { ...details, workflow: o.workflow, head: o.sha, identity: await idOf(w, g), writeKey: key }, looks: true };
   },
   editBatchPr: async (w: Writer, g: Grant, o: { repo: string; number: number; title: string }, details: Details = {}): Promise<PlannedWrite> =>
     ({ action: "batch-pr-edit", target: refOf(o.repo, o.number), details: { ...details, title: scrub(o.title), identity: await idOf(w, g) } }),
@@ -1831,6 +1862,8 @@ export const plannedWrite = {
     ({ action, target: o.target, details: { ...details, identity: await idOf(w, g), writeKey: openPrKey(o) } }),
   closePr: async (w: Writer, g: Grant, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<PlannedWrite> =>
     ({ action: "batch-pr-close", target: refOf(o.repo, o.number), details: { ...details, text: posted(note, text), identity: await idOf(w, g, "close"), writeKey: onceKey(posted(note, text)) } }),
+  comment: async (w: Writer, g: CommentGrant, action: string, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action, target: refOf(o.repo, o.number), details: { ...details, text: posted(note, text), identity: await idOf(w, g), writeKey: onceKey(posted(note, text), ...answered(details)) }, looks: true }),
   deleteBranch: async (w: Writer, g: Grant, action: string, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<PlannedWrite> =>
     ({ action, target: `${o.repo}:${o.branch}`, details: { ...details, branch: o.branch, remote: o.remote, identity: await idOf(w, g) } }),
   checkRun: (g: Guarded<"merge"> | GuardedRepo, action: string, o: CheckRunWrite, details: Details = {}): PlannedWrite =>

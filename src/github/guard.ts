@@ -5,7 +5,7 @@ import type { Querier } from "../mirror.ts";
 import { readHeads, refreshChecks } from "./pr-checks.ts";
 import { isRateLimited } from "./unsent.ts";
 import { loadCoreOn, loadRepoGuards, loadTrackedRepos, setting, SETTINGS, trainBreak, trainOffText } from "../data/control/index.ts";
-import type { TripRow } from "../data/control/index.ts";
+import type { RepoGuard, TripRow } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
@@ -301,22 +301,39 @@ export async function guardLand(db: Db, repo: string, members: readonly LandMemb
   return { scope: "repo", need: "merge", repo, as: "app", land: members.map((m) => ({ number: m.number, head: m.head, ...(m.car !== undefined ? { car: m.car } : {}) })), moved: r.moved } as unknown as GuardedLand;
 }
 
-/**
- * The grant of the merge train of src/train for its cars. The train itself checks each approval against a fresh read of its PR (src/train/eligible.ts),
- * so this checks what no PR shows: the item core, the repo and its merge train are on, and the switches that a merge nobody approved needs.
- * `automatic`: the car holds such a merge. For the `merge` itself the items are read again here, since a hold or a withdrawn approval may have come after the
- * step read its rows; one that waits in the item core's inbox counts too. The train's own events there say nothing of an approval.
- */
-export async function guardTrain(db: Db, repo: string, land: readonly LandMember[], automatic: boolean, merge = false): Promise<GuardedLand | Refused> {
-  const items = (merge ? land : []).map(({ number }) => ({ repo, number }));
-  const [coreOn, off, gate, rows, pending] = await db.together(() => Promise.all([
-    loadCoreOn(db), trainBreak(db, repo), loadRepoGuards(db, [repo]).then((g) => g.get(repo)), loadItemRows(db, items), itemsWithPending(db, repo),
-  ]));
+/** What refuses any write of the merge train of src/train, read once for the writes of one step (guardTrainWrite). */
+export type TrainGates = { readonly coreOn: boolean; readonly off: TripRow | undefined; readonly gate: RepoGuard | undefined };
+export async function trainGates(db: Db, repo: string): Promise<TrainGates> {
+  const [coreOn, off, gates] = await db.together(() => Promise.all([loadCoreOn(db), trainBreak(db, repo), loadRepoGuards(db, [repo])]));
+  return { coreOn, off, gate: gates.get(repo) };
+}
+
+/** `automatic`: the car holds a merge that nobody approved, which needs the switches. */
+function trainRefusal({ coreOn, off, gate }: TrainGates, repo: string, automatic: boolean): Refused | null {
   if (gate?.disabled) return { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" };
   if (!coreOn) return { refused: `${repo}: the item core is off` };
   if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
   if (automatic && !gate?.pipelineOn) return { refused: `${repo}: the pipeline is off`, code: SWITCH_OFF };
   if (automatic && !gate?.merge) return { refused: `${repo}: ${switchOffText(repo, "merge")}`, code: SWITCH_OFF };
+  return null;
+}
+
+/** The grant of the merge train's writes around its cars: their branches, pull requests and checks. It is no GuardedLand, so nothing can land with it. */
+export function guardTrainWrite(gates: TrainGates, repo: string, automatic: boolean): GuardedRepo | Refused {
+  return trainRefusal(gates, repo, automatic) ?? { scope: "repo", need: "merge", repo, as: "app" } as unknown as GuardedRepo;
+}
+
+/**
+ * The grant of the merge train of src/train to land a car. The train itself checks each approval against a fresh read of its PR (src/train/eligible.ts),
+ * so this checks what no PR shows: the item core, the repo and its merge train are on, and the switches that a merge nobody approved needs. All of it is read
+ * here, and so are the items, since a hold or a withdrawn approval may have come after the step read its rows; one that waits in the item core's
+ * inbox counts too. The train's own events there say nothing of an approval.
+ */
+export async function guardTrain(db: Db, repo: string, land: readonly LandMember[], automatic: boolean): Promise<GuardedLand | Refused> {
+  const items = land.map(({ number }) => ({ repo, number }));
+  const [gates, rows, pending] = await db.together(() => Promise.all([trainGates(db, repo), loadItemRows(db, items), itemsWithPending(db, repo)]));
+  const refusal = trainRefusal(gates, repo, automatic);
+  if (refusal) return refusal;
   for (const item of items) {
     const row = rows.get(itemId(item)), name = shownRef(repo, item.number);
     if (row?.parked) return { refused: `${name}: held by ${row.parked.by}` };

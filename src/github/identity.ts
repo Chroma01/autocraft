@@ -73,11 +73,6 @@ export const actsAsPerson = (kind: WriteKind): boolean => kind === "merge" || ki
 /** The identity a write of `kind` under grant `g` is made as. */
 export const identityFor = (g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Identity => (actsAsPerson(kind) ? g.as : "app");
 
-/** What an audit row records: `legacy` while writes use the box account, else the identity the write is made as. */
-export async function auditIdentity(db: Db, g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Promise<"legacy" | Identity> {
-  return await githubIdentity(db) === "box" ? "legacy" : identityFor(g, kind);
-}
-
 /** Whether the app can act on `owner/repo`: covered, not covered (with the reason), or not confirmable now (GitHub 5xx, rate limit, network). */
 export type Coverage = { kind: "covered" } | { kind: "uncovered"; why: string } | { kind: "unconfirmed"; why: string };
 

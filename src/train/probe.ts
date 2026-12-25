@@ -1,7 +1,7 @@
 // A probe's run: the workflows of the expected checks, started on the probe's own branch. A pull request would be no test, since its run
 // chooses jobs and tests by the files it changes, and a probe changes none.
 import type { GuardedRepo } from "../github/guard.ts";
-import { ghStartTrainRun, type Writer } from "../github/write.ts";
+import { beginInGroup, ghStartTrainRun, plannedWrite, type Writer } from "../github/write.ts";
 import { saidNo, type Reach } from "./ask.ts";
 import { fileOf, runsOf } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
@@ -35,14 +35,16 @@ export async function startProbe(reach: Reach, rows: Rows, w: Writer, grant: Gua
   if (waited?.last?.is === "refused" && waited.last.text.startsWith(FOR_GOOD)) return refused(waited.last.text);
   const now = (w.now ?? Date.now)();
   const nth = Math.floor((now - (waited?.firstAt ?? now)) / LOST_MS);
+  const starts = lacking.map((workflow) => ({ repo: rows.repo, branch: carBranch(sha), sha, workflow, nth }));
+  await beginInGroup(w, await Promise.all(starts.map((one) => plannedWrite.startTrainRun(w, grant, one))));
   let worst: Answer<null> = known(null);
-  for (const workflow of lacking) {
+  for (const start of starts) {
     // It throws while an earlier start may still show. The other workflows do not wait for that.
-    const no = await ghStartTrainRun(w, grant, reach.exec, { repo: rows.repo, branch: carBranch(sha), sha, workflow, nth }).then((sent) => (sent.code === 0 && !sent.signal ? null : saidNo(sent)), unknown);
+    const no = await ghStartTrainRun(w, grant, reach.exec, start).then((sent) => (sent.code === 0 && !sent.signal ? null : saidNo(sent)), unknown);
     if (!no) continue;
     const why = no.is === "refused" ? no.reason : no.is === "unknown" ? no.why : "";
     // One that may still start is worth another try, whatever GitHub said of the others.
-    if (worst.is !== "unknown") worst = no.is === "refused" && NO_TRIGGER.test(why) ? refused(`${FOR_GOOD}${workflow} cannot be started by hand, so nothing tests the code under the cars: ${why}`) : unknown(why);
+    if (worst.is !== "unknown") worst = no.is === "refused" && NO_TRIGGER.test(why) ? refused(`${FOR_GOOD}${start.workflow} cannot be started by hand, so nothing tests the code under the cars: ${why}`) : unknown(why);
   }
   return worst;
 }

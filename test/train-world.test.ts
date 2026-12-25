@@ -202,6 +202,39 @@ test("a broken, short or old answer is unknown, and none makes the read throw", 
   assert.equal(value((await read(() => null, { ...rows, seenHead: moved })).head).sha, s.base, "git says so too: a rewind");
 });
 
+test("the audit has each write of a step before GitHub does, and the process after one that died makes only those that were not made", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const comments = ["sent", "not sent"].map((body, i) => ({ key: `k${i}`, pr: 101, body, sentAt: null }));
+  const said: string[] = [];
+  const exec: Exec = async (cmd, args, opts) => {
+    if (args[1] === "comment") { said.push(String(opts?.input)); return ok("https://github.com/x/y/pull/101#issuecomment-1"); }
+    if (args.some((arg) => arg.includes("/comments?"))) return ok(said.map((body) => JSON.stringify({ url: "https://github.com/x/y/pull/101#issuecomment-1", body, by: "autocraft[bot]", at: new Date().toISOString() })).join("\n"));
+    return s.reach.exec(cmd, args, opts);
+  };
+  const open = { do: "open", why: "", car: "c1", sha, wait: "w" } as const;
+  const process = () => new TrainWrites({ ...s.reach, exec }, rows);
+  const audit = async () => (await s.w.db.prepare("SELECT action, details FROM audit WHERE action IN ('batch-pr', 'train-comment') ORDER BY rowid").all<{ action: string; details: string }>()).map((row) => `${row.action} ${(JSON.parse(row.details) as { state: string }).state}`);
+  const first = process();
+  let before: string[] = [];
+  await new Promise<void>((dead) => {
+    void first.together([open], comments, async (within) => {
+      before = [...await audit(), `${s.github.pulls.length} PRs`];
+      await within(() => first.open(open));
+      await within(() => first.comment(comments[0]!));
+      dead();
+      await new Promise(() => {});
+    });
+  });
+  assert.deepEqual(before, ["batch-pr started", "train-comment started", "train-comment started", "0 PRs"]);
+  assert.deepEqual(await audit(), before.slice(0, 3), "what the dead process came to is not known");
+  const next = process();
+  await next.together([open], comments, async (within) => {
+    for (const write of [() => next.open(open), ...comments.map((row) => () => next.comment(row))]) assert.equal((await within(write)).is, "known");
+  });
+  assert.deepEqual([s.github.pulls.length, said.length], [1, 2]);
+});
+
 test("writes whose answers were lost are found done: one branch, one PR, one merge", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
