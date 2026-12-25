@@ -20,6 +20,7 @@ const MIN_MS = 60_000;
  * some cars have is not waited for, and a new one counts from its second landing.
  */
 export function learned(cars: readonly (readonly Ran[])[], optional: (name: string) => boolean): Check[] {
+  if (cars.length < 2) return [];
   const [newest = []] = cars;
   return newest.filter((c) => c.ran && c.name !== MERGE_CHECK_NAME && !optional(c.name)).flatMap(({ name, app }) => {
     const seen = cars.map((car) => car.find((c) => c.name === name && c.app === app));

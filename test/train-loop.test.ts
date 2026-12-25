@@ -10,7 +10,7 @@ import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
 import { guardTrain } from "../src/github/guard.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
-import { engineAdapter, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
+import { EngineRefused, engineAdapter, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
 import type { Act, Result } from "../src/train/io.ts";
 import { learned, withRequired, type Ran } from "../src/train/expected.ts";
@@ -189,7 +189,7 @@ test("a culprit goes out with an ejection the item core reads, and does not come
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_ejections e JOIN merge_batches b ON b.id = e.batch_id WHERE e.number = 1 AND e.head = 'sha1' AND b.train_car IS NOT NULL"), 1);
 });
 
-test("the switch: the new train starts once the old one's cars ended, and the way back ends the new cars and leaves the approvals", async () => {
+for (const back of ["old", "shadow"] as const) test(`the switch: the new train starts once the old one's cars ended, and the way back to ${back} ends the new cars and leaves the approvals`, async () => {
   const w = await setup([1], "new");
   const { gh, parts } = outside();
   const { id } = await openBatch(w.db, { repo: "app", baseSha: "main0", commitSha: "tip0", parentId: null, taskId: null, members: [{ number: 1, head_oid: "sha1" }], at: T0, build: null, runId: "old", prs: [1] });
@@ -200,9 +200,15 @@ test("the switch: the new train starts once the old one's cars ended, and the wa
   await passes(w, parts, gh, 3);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_batches WHERE state IN ('checking', 'open')"), 1);
 
-  await use(w, "old");
   let ran = 0;
   const old: MergeAdapter = { run: async () => { ran++; return { events: [], batches: [] }; } };
+  const dryRun = (value: string | null) => saveSettings(w.db, [{ key: REPO_SETTINGS.mergeDryRun.name, repo: "app", value }], "test");
+  await use(w, back);
+  await dryRun("on");
+  await passes(w, parts, gh, 2, old);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_batches WHERE state IN ('checking', 'open')"), 1, "dry run leaves its car alone");
+  await dryRun(null);
+  ran = 0;
   await passes(w, parts, gh, 3, old);
   assert.equal(ran, 3);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_batches WHERE state IN ('checking', 'open')"), 0);
@@ -325,17 +331,22 @@ test("no engine but the old one runs a repo without the operator's list of check
   const w = await setup([1], "old");
   await saveSettings(w.db, [{ key: REPO_SETTINGS.mergeExpected.name, repo: "app", value: null }], "test");
   const { parts } = outside();
-  for (const engine of ["shadow", "new"] as const) await assert.rejects(setMergeEngine(w.db, "app", engine, "ola", async () => parts), /no list of checks/);
+  for (const engine of ["shadow", "new"] as const) await assert.rejects(setMergeEngine(w.db, "app", engine, "ola", async () => parts), (e) => e instanceof EngineRefused && /no list of checks/.test(e.message));
   await expectedText(w.db, "app", true);
   await assert.rejects(setMergeEngine(w.db, "app", "new", "ola", async () => parts), /no list of checks/);
   await setExpected(w.db, "app", '[{"name":"test","app":"github-actions","usualMs":600000},{"name":"win / test","app":"github-actions","usualMs":600000,"maySkip":true}]', "ola");
   assert.match(await expectedText(w.db, "app"), /win \/ test .*may be skipped/);
-  await setMergeEngine(w.db, "app", "new", "ola", async () => parts);
+  const set = (merges: Answer<boolean>) => setMergeEngine(w.db, "app", "new", "ola", async () => parts, async () => merges);
+  await assert.rejects(set(known(false)), /does not allow merge commits/);
+  await assert.rejects(set({ is: "unknown", why: "HTTP 502" }), /could not be read/);
+  assert.equal(await mergeEngineOf(w.db, "app"), "old");
+  await set(known(true));
   assert.equal(await mergeEngineOf(w.db, "app"), "new");
 
   const ran = (...names: string[]): Ran[] => names.map((name) => ({ name, app: "github-actions", ran: true, ms: 10 * MIN }));
   const all = learned([ran("test", "new", "lint"), ran("test", "new"), ran("test", "lint")], () => false);
   assert.deepEqual(all.map((c) => c.name), ["test", "new"], "one that only some cars ran is not proposed");
+  assert.deepEqual(learned([ran("test")], () => false), [], "one landing does not tell what every car runs");
   assert.deepEqual(withRequired(all, ["gate"], []).map((c) => c.name), ["test", "new", "gate"]);
 });
 
