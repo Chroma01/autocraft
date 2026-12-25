@@ -533,12 +533,12 @@ test("a probe with a workflow that nothing can start is read for the others, and
   const acts = step(start("web", half("open"), true, [never("rerun")]));
   assert.deepEqual([pick(acts, "cars").map((act) => act.retire), pick(acts, "tell").length, outs(acts)], [[[{ car: "1.3", cause: "probe read" }]], 1, []]);
   // Read, it proves nothing about the check it could not run, and all about the other.
-  assert.deepEqual(step(start("web", half("closed"), false, [])), []);
+  assert.deepEqual(step(start("web", half("closed"), false, [])).map((act) => act.do === "job" && act.job.kind), ["diagnosis"]);
   assert.deepEqual(outs(step(start("test", half("closed"), false, []))), [[1, "culprit"]]);
   // Nothing at all could be started: it stays while a car stands on its commit.
   const none = { ...tip("probe", [], { tree: "tree-main0" }), pull: known(null) };
   const stays = step(start("web", none, true, [never("open")]));
-  assert.deepEqual([pick(stays, "cars"), pick(stays, "job"), pick(stays, "tell").length, outs(stays)], [[], [], 1, []]);
+  assert.deepEqual([pick(stays, "cars"), pick(stays, "job").map(({ job }) => job.kind), pick(stays, "tell").length, outs(stays)], [[], ["diagnosis"], 1, []]);
   const alone = snapshot({ cars: [car("1.3", [], "probe", { kind: "probe" })], tips: [none], waits: [never("open")] });
   assert.deepEqual(pick(step(alone), "cars").map((act) => act.retire.length), [1]);
 });
