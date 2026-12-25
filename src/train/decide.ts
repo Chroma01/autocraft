@@ -9,7 +9,7 @@ import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseTrees, causes, codeUnder, entryOf, failsFromOutside, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof,
+  DAY_MS, ask, baseTrees, causes, codeUnder, entryOf, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof,
   proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
@@ -197,15 +197,15 @@ function actOnRedCar(v: View): boolean {
 /** True when the line changes. */
 function actOn(v: View, at: number, car: Car): boolean {
   const found = causes(v, at);
-  // With a car below that neither passes nor fails from outside, nobody can say which of the two is the cause.
-  const provable = v.line.slice(0, at).every((below, i) => below.reading?.passes || failsFromOutside(v, i));
+  // With a car below whose own failures are not explained yet, nobody can say which of the two is the cause.
+  const provable = v.line.slice(0, at).every(({ reading }, i) => reading?.passes || (reading?.ended && !unexplained(v, i)));
+  if (provable && repairedSince(v, at, car, found)) return true;
   const proven = found.filter(({ failed }) => provable && failed.repeated && !modelMayStillAnswer(v, car, failed));
   const inside = proven.filter(({ cause }) => cause === "inside").map(({ failed }) => failed);
   if (inside[0]) {
     causeInside(v, at, car, inside[0], found.map(({ failed }) => failed));
     return true;
   }
-  if (repairedSince(v, at, car, found)) return true;
   // Against a base that breaks earlier nothing can be proven: the failure may only be named, or pass, which a flaky one does soon.
   const again = found.filter(({ failed, cause }) =>
     !failed.repeated || failed.stage === "setup" || (cause === "not reached" && failed.seen.length < FLAKY_TRIES));
@@ -223,8 +223,7 @@ function actOn(v: View, at: number, car: Car): boolean {
  * True when the line changes.
  */
 function repairedSince(v: View, at: number, car: Car, found: { failed: Failed; cause: Cause }[]): boolean {
-  const told = v.line.slice(0, at).every(({ reading }, i) => reading?.passes || (reading?.ended && !unexplained(v, i)));
-  if (at === 0 || !car.sync || !told) return false;
+  if (at === 0 || !car.sync) return false;
   for (const { failed, cause } of found) {
     if (!failed.repeated || failed.stage === "setup" || modelMayStillAnswer(v, car, failed)) continue;
     const from = v.line.slice(0, at).findIndex(({ reading }) => reading?.failed.some((one) => sameFailure(one.signature, failed.signature)));

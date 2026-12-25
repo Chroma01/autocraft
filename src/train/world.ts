@@ -3,14 +3,14 @@
 import { api, graph, repoPath, type Reach } from "./ask.ts";
 import { readChecks, type Statuses } from "./checks-read.ts";
 import { callerOf, finished } from "./attempts.ts";
-import { baselineOf, readChecks as readingOf } from "./checks.ts";
+import { readChecks as readingOf } from "./checks.ts";
 import { withRequired } from "./expected.ts";
 import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
 import { runOfProbe } from "./probe.ts";
 import { readPulls } from "./pulls.ts";
 import type { Answer, Car, Commit, Pull, Tip } from "./types.ts";
-import { baseTrees } from "./view.ts";
+import { excused } from "./view.ts";
 
 const READ_AGAIN_MS = 10 * 60_000;
 /** GitHub's copies may lag behind its own webhook. */
@@ -124,7 +124,7 @@ function passesOver(rows: Rows, now: number): boolean {
   return cars.some((car) => {
     const tip = rows.tips.find(({ sha }) => sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return false;
-    return readingOf(tip.checks.value, tip.pull.value, train, baselineOf(rows.tips, baseTrees(upTo(car)), train), now, () => false).over.length > 0;
+    return readingOf(tip.checks.value, tip.pull.value, train, excused(rows.tips, upTo(car), train), now, () => false).over.length > 0;
   });
 }
 

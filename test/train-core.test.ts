@@ -592,6 +592,11 @@ test("a car passed over a failure lands on a moved head only while that head has
     assert.deepEqual(step(moved(run)).filter((act) => act.do !== "tell").map((act) => act.do === "wait" && act.wait), ["still:car1"]);
     assert.deepEqual([landings(step(moved(run, undefined, 61))), synced(moved(run, undefined, 61))], [[], [["car1", "main1", []]]]);
   }
+  // Nobody waits for it once a car above holds the head.
+  const above = moved(null, undefined, 20);
+  above.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
+  above.tips.push(tip("car2", check("test", "runs")));
+  assert.deepEqual(pick(step(above), "answered").map((act) => act.wait), ["still:car1"]);
   // A green car has nothing to pass over, and lands on any head.
   assert.deepEqual(landings(step(moved(null, ["ok"]))), ["1.1"]);
 });
@@ -600,6 +605,25 @@ test("over a base that breaks earlier a failed test is tried a few times more, n
   const acts = (times: number) => step(oneCar(2, Array.from({ length: times }, () => ["t1"]), { verdicts: [unsure("car1")], tips: [probed("build")] }));
   assert.deepEqual([pick(acts(2), "rerun").length, pick(acts(9), "rerun").length, outs(acts(9))], [1, 0, []]);
   assert.match(pick(acts(9), "tell")[0]!.row.body, /breaks earlier/);
+});
+
+test("a red car above one that only the base explains gets its base tested, so that the line goes on", () => {
+  const s = oneCar(1, [], { verdicts: [unsure("car1"), unsure("car2", "lint\nl1")] });
+  s.train.expected.push({ name: "lint", app: "ci", usualMs: 60 * MIN });
+  s.entries.push(entry(2, { carId: "1.2" }));
+  s.prs[2] = known(read(2));
+  s.cars.push(car("1.2", [2], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  const broken = (...runs: string[][]) => {
+    const all = check("lint", ...runs);
+    for (const { failure } of all[0]!.attempts) if (failure?.is === "known") failure.value.stage = "build";
+    return all;
+  };
+  // The base does not compile in l1. The run of the car on it left l1 out, so it is green there, which proves nothing.
+  s.tips = [
+    tip("car1", [...check("test", ["t1"], ["t1"], ["t1"], ["t1"]), ...check("lint", "ok")]), tip("car2", [...check("test", "ok"), ...broken(["l1"], ["l1"])]),
+    probeOf("main0", [...check("test", "build"), ...broken(["l1"])]),
+  ];
+  assert.deepEqual(untilCars(s).insert.map((one) => [one.kind, one.on]), [["probe", "car1"]]);
 });
 
 test("a failure that the default branch has repaired since is no longer from outside: the line is judged on the repaired head", () => {
@@ -612,8 +636,11 @@ test("a failure that the default branch has repaired since is no longer from out
     return s;
   };
   // The base stopped early, so no car passes by it, and what it names is from outside all the same.
-  const early = probed(["t1"]);
-  if (early.checks.is === "known") for (const { failure } of early.checks.value[0]?.attempts ?? []) if (failure?.is === "known") failure.value.complete = false;
+  const incomplete = (one: Tip) => {
+    if (one.checks.is === "known") for (const { failure } of one.checks.value[0]?.attempts ?? []) if (failure?.is === "known") failure.value.complete = false;
+    return one;
+  };
+  const early = incomplete(probed(["t1"]));
   const newer = (...runs: Run[]) => probeOf("main1", check("test", ...runs), "probe1");
   assert.deepEqual(untilCars(line(early)).insert.map((one) => [one.kind, one.on]), [["probe", "main1"]]);
   const cars = untilCars(line(early, newer("ok")));
@@ -634,6 +661,11 @@ test("a failure that the default branch has repaired since is no longer from out
     return landings(step(s));
   };
   assert.deepEqual([landsOver("ok"), landsOver(["t1"])], [[], ["1.2"]]);
+  // Nor while the new head has no answer of its own. When it stopped at t1, the complete run of the old one still tells that t1 is a test.
+  assert.deepEqual(landsOver("setup"), []);
+  const stopped = line(probed(["t1"]), incomplete(newer(["t1"])));
+  stopped.tips[0] = tip("car1", check("test", ["t1", "t3"], ["t1", "t3"]));
+  assert.deepEqual(landings(step(stopped)), ["1.2"]);
 });
 
 test("a probe with a workflow that nothing can start is read for the others, and is not made again", () => {
@@ -653,6 +685,11 @@ test("a probe with a workflow that nothing can start is read for the others, and
   // Read, it proves nothing about the check it could not run, and all about the other.
   assert.deepEqual(step(start("web", half("closed"), false, [])).map((act) => act.do === "job" && act.job.kind), ["diagnosis"]);
   assert.deepEqual(outs(step(start("test", half("closed"), false, []))), [[1, "culprit"]]);
+  // Without a next step the line stands still, and a person hears it.
+  const asked = start("web", half("closed"), false, []);
+  const input = { sha: "car1", signature: "web\nt1", check: "web" };
+  asked.jobs = [{ kind: "diagnosis", key: jobKey({ kind: "diagnosis", input }), requestedAt: NOW - 10 * MIN, input, result: "verdict written" }];
+  assert.deepEqual(pick(step(asked), "tell").map((act) => act.row.key), ["standstill:car1"]);
   // Nothing at all could be started: it stays while a car stands on its commit.
   const none = { ...tip("probe", [], { tree: "tree-main0" }), pull: known(null) };
   const stays = step(start("web", none, true, [never("open")]));
