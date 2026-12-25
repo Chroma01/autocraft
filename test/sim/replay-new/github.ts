@@ -10,8 +10,8 @@ import type { Querier } from "../../../src/mirror.ts";
 
 export type FailedLog = { job: string; step: string; file: string };
 type Pull = { number: number; head: string; state: "OPEN" | "MERGED" | "CLOSED"; updatedAt: string; reviews?: object[] };
-type CarPull = { number: number; branch: string; sha: string; state: "OPEN" | "MERGED" | "CLOSED"; createdAt: string };
-type Run = { id: number; sha: string; red: boolean; attempts: { at: string; cancelledAt?: string }[] };
+type CarPull = { number: number; branch: string; sha: string; state: "OPEN" | "MERGED" | "CLOSED"; createdAt: string; base: string; reopened: number };
+type Run = { id: number; sha: string; event: "pull_request" | "push" | "workflow_dispatch"; red: boolean; attempts: { at: string; cancelledAt?: string }[] };
 export type State = {
   slug: string; branch: string; login: string; culprits: string[];
   /** Minutes from a run's start to its first failed job and to its end; a rerun of the failed jobs takes `rerunMin`. */
@@ -31,6 +31,7 @@ export type State = {
 /** Git processes with their time by subcommand, gh and GraphQL calls, and what this GitHub had no answer for. */
 export type Counts = { git: Map<string, { n: number; ms: number }>; gh: number; graphql: number; unknown: string[] };
 
+const WORKFLOW = ".github/workflows/ci.yml";
 const FILE = "github.json", MIN = 60_000, IDS = 1000;
 const iso = (ms: number): string => new Date(ms).toISOString();
 type Job = { id: number; name: string; status: string; conclusion: string | null; started: string; at: string | null };
@@ -66,9 +67,9 @@ export class FakeGithub {
 
   // ---- CI ----
 
-  private startRun(sha: string): void {
+  private startRun(sha: string, event: Run["event"]): void {
     const red = this.state.culprits.some((c) => this.try(["merge-base", "--is-ancestor", c, sha]) !== null);
-    this.change((s) => { if (!Object.values(s.runs).some((r) => r.sha === sha)) { const id = s.next++; s.runs[id] = { id, sha, red, attempts: [{ at: iso(Date.now()) }] }; } });
+    this.change((s) => { if (!Object.values(s.runs).some((r) => r.sha === sha && r.event === event)) { const id = s.next++; s.runs[id] = { id, sha, event, red, attempts: [{ at: iso(Date.now()) }] }; } });
   }
   /** The jobs of a run's attempt. A rerun of the failed jobs lists the others with the times they had. */
   private jobsOf(s: State, r: Run, n = r.attempts.length): Job[] {
@@ -86,7 +87,7 @@ export class FakeGithub {
   private runJson(s: State, r: Run): object {
     const jobs = this.jobsOf(s, r), done = jobs.every((j) => j.status === "completed");
     const conclusion = !done ? null : (["cancelled", "failure"].find((c) => jobs.some((j) => j.conclusion === c)) ?? "success");
-    return { id: r.id, name: "CI", event: "pull_request", status: done ? "completed" : "in_progress", conclusion, head_sha: r.sha, run_attempt: r.attempts.length, created_at: r.attempts[0]!.at, updated_at: iso(Date.now()) };
+    return { id: r.id, name: "CI", event: r.event, path: WORKFLOW, workflow_id: 1, check_suite_id: r.id, status: done ? "completed" : "in_progress", conclusion, head_sha: r.sha, run_attempt: r.attempts.length, created_at: r.attempts[0]!.at, updated_at: iso(Date.now()) };
   }
   /** The next time a job of a run ends after now, or null. */
   nextCi(): number | null {
@@ -127,7 +128,7 @@ export class FakeGithub {
     const s = this.state, main = this.mainHead(), wrong: string[] = [];
     const tree = this.try(["merge-tree", "--write-tree", main, car.sha]);
     if (!tree) return { code: 1, stdout: "", stderr: "gh: Merge conflict (HTTP 405)" };
-    const run = Object.values(s.runs).find((r) => r.sha === car.sha);
+    const run = Object.values(s.runs).find((r) => r.sha === car.sha && r.event === "pull_request");
     if (!run || this.jobsOf(s, run).some((j) => j.conclusion !== "success")) wrong.push("its CI has not passed");
     if (run?.red) wrong.push("it holds the culprit");
     const who = { GIT_AUTHOR_NAME: "GitHub", GIT_AUTHOR_EMAIL: "noreply@github.com", GIT_COMMITTER_NAME: "GitHub", GIT_COMMITTER_EMAIL: "noreply@github.com" };
@@ -144,6 +145,7 @@ export class FakeGithub {
       for (const p of [...prs, ...Object.values(s.cars).filter((c) => c.state === "OPEN" && held.has(c.sha))]) { p.state = "MERGED"; if ("updatedAt" in p) p.updatedAt = iso(Date.now()); }
       if (landing) s.landings.push({ at: iso(Date.now()), sha, tip: landing.tip, prs: prs.map((p) => p.number), wrong: landing.wrong });
     });
+    this.startRun(sha, "push");
   }
 
   // ---- gh ----
@@ -171,8 +173,8 @@ export class FakeGithub {
       const branch = flag("--head").split(":").at(-1)!, sha = this.try(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
       if (!sha) return no("HTTP 422: Head sha can't be blank");
       if (Object.values(s.cars).some((c) => c.branch === branch && c.state === "OPEN")) return no("a pull request for this branch already exists (HTTP 422)");
-      const n = this.change((x) => { const number = x.next++; x.cars[number] = { number, branch, sha, state: "OPEN", createdAt: iso(Date.now()) }; return number; });
-      this.startRun(sha);
+      const n = this.change((x) => { const number = x.next++; x.cars[number] = { number, branch, sha, state: "OPEN", createdAt: iso(Date.now()), base: this.mainHead(), reopened: 0 }; return number; });
+      this.startRun(sha, "pull_request");
       return ok(url(n));
     }
     if (args[0] === "pr" && args[1] === "close") { this.change((x) => { if (x.cars[args[2]!]) x.cars[args[2]!]!.state = "CLOSED"; }); return ok(url(Number(args[2]))); }
@@ -206,13 +208,19 @@ export class FakeGithub {
     m = /^\/pulls\/(\d+)$/.exec(rest);
     if (m && method === "PATCH") {
       const open = args.includes("state=open");
-      this.change((x) => { x.cars[m![1]!]!.state = open ? "OPEN" : "CLOSED"; });
-      if (open) this.startRun(s.cars[m[1]!]!.sha);
+      this.change((x) => { const car = x.cars[m![1]!]!; car.state = open ? "OPEN" : "CLOSED"; if (open) car.reopened++; });
+      if (open) this.startRun(s.cars[m[1]!]!.sha, "pull_request");
       return ok({});
     }
     if (/^\/issues\/\d+\/comments/.test(rest)) return ok("");
     m = /^\/actions\/runs\?head_sha=(\w+)/.exec(rest);
     if (m) { const runs = Object.values(s.runs).filter((r) => r.sha === m![1]); return ok({ total_count: runs.length, workflow_runs: runs.map((r) => this.runJson(s, r)) }); }
+    if (rest === `/actions/workflows/${WORKFLOW.split("/").at(-1)}/dispatches` && method === "POST") {
+      const sha = this.try(["rev-parse", "--verify", "--quiet", `refs/heads/${args.find((a) => a.startsWith("ref="))?.slice(4)}`]);
+      if (!sha) return no("gh: No ref found (HTTP 422)");
+      this.startRun(sha, "workflow_dispatch");
+      return ok("");
+    }
     m = /^\/actions\/runs\/(\d+)$/.exec(rest);
     if (m) return s.runs[m[1]!] ? ok(this.runJson(s, s.runs[m[1]!]!)) : no("HTTP 404: Not Found");
     m = /^\/actions\/runs\/(\d+)\/(cancel|force-cancel|rerun)/.exec(rest);
@@ -250,13 +258,14 @@ export class FakeGithub {
       const repository: Record<string, unknown> = {};
       for (const [, alias, what, args] of q.matchAll(/^.*?(\w+): (pullRequests|object|pullRequest|issueOrPullRequest)\(([^)]*)\)/gm)) {
         const p = s.pulls[/number: (\d+)/.exec(args!)?.[1] ?? ""];
+        const car = s.cars[/number: (\d+)/.exec(args!)?.[1] ?? ""], past = (n: number) => ({ nodes: n ? [{ __typename: "ReopenedEvent" }] : [] });
         const old = p && s.stale[p.number], now = old && Date.now() < Date.parse(old.until) ? old : p;
         if (what === "object") repository[alias!] = { status: null };
         else if (what === "issueOrPullRequest") repository[alias!] = p ? { __typename: "PullRequest", state: p.state } : null;
-        else if (what === "pullRequest") repository[alias!] = p ? { state: p.state, isDraft: false, baseRefName: s.branch, headRefOid: now!.head, updatedAt: now!.updatedAt, asked: { nodes: p.reviews ?? [], pageInfo: { hasNextPage: false } } } : null;
+        else if (what === "pullRequest") repository[alias!] = p ? { state: p.state, isDraft: false, baseRefName: s.branch, headRefOid: now!.head, updatedAt: now!.updatedAt, asked: { nodes: p.reviews ?? [], pageInfo: { hasNextPage: false } } } : car ? { timelineItems: past(car.reopened) } : null;
         else {
           const branch = /headRefName: "([^"]+)"/.exec(args!)![1];
-          repository[alias!] = { nodes: Object.values(s.cars).filter((c) => c.branch === branch).toReversed().map((c) => ({ number: c.number, state: c.state, createdAt: c.createdAt, headRefOid: c.sha, isCrossRepository: false, mergeable: "MERGEABLE" })) };
+          repository[alias!] = { nodes: Object.values(s.cars).filter((c) => c.branch === branch).toReversed().map((c) => ({ number: c.number, state: c.state, createdAt: c.createdAt, headRefOid: c.sha, isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: c.base, timelineItems: past(c.reopened) })) };
         }
       }
       if (!Object.keys(repository).length) { this.counts.unknown.push(`graphql ${q.replace(/\s+/g, " ").slice(0, 120)}`); throw new Error("the replay has no answer for this query"); }
