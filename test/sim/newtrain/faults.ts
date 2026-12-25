@@ -8,6 +8,8 @@ export const LOAD: Record<string, number> = {
   exits: 0.015, pushes: 0.3, comments: 1.5, conflicts: 0.02, mergedbyhand: 0.004,
   /** Commits a day on the default branch, and pins a day. */
   outside: 6, pin: 0.5,
+  /** Share of the commits of the default branch that get no run of their own. */
+  unrun: 0.3,
 };
 export const FAULTS: Record<string, number> = {
   // Per call to the outside.
@@ -20,8 +22,8 @@ export const FAULTS: Record<string, number> = {
   norun: 0.05, hang: 0.005, jobcancelled: 0.01, setupfails: 0.01, absent: 0.005, flaky: 0.02, foreign: 0.3, loglost: 0.05, stopsearly: 0.2, pullclosed: 0.02, branchgone: 0.02,
   // Per pull request.
   culprit: 0.01, pair: 0.004, hidden: 0.003, badresolution: 0.2,
-  // Per day; strict: per seed.
-  pinbreaks: 1, redmain: 0.7, rewind: 0.5, strict: 0.3,
+  // Per day; samered: per red default branch, a pull request that breaks the same test; strict: per seed.
+  pinbreaks: 1, redmain: 1.5, samered: 0.4, rewind: 0.5, strict: 0.3,
   // Per action boundary, per step or per build; pods: a second pod runs; depth: changes a day.
   kill: 0.01, cut: 0.02, pods: 1, clone: 0.05, gitkilled: 0.1, shortbuild: 0.05, depth: 6,
   // Per question to the model.

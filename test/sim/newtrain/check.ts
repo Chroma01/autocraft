@@ -112,9 +112,11 @@ export class Checker {
         return alone && world.checks(c.tip.sha, now).some((check) => check.attempts.some((a) => a.state === "failed" && a.failure?.is === "known"
           && a.failure.value.tests.some((test) => !alone.some((d) => d.test === test))));
       });
+      // GitHub tested it with content of the default branch that it lacks, so its failure is compared with nothing.
+      const mixed = snapshot.cars.some((c) => c.kind === "train" && world.lacked(c.tip.sha, now) === "content" && world.checks(c.tip.sha, now).some((check) => check.attempts.some((a) => a.state === "failed" || a.state === "timed out" || a.state === "cancelled")));
       const real = cause === "member out" ? car.members.some((m) => out.has(m) || entries.get(m)!.state === "out")
         : cause === "car below replaced" ? car.parent !== null && retired.has(car.parent)
-        : cause === "conflict" ? together || heads.some((h) => world.clash(world.get(car.tip.sha).has, h.has).length > 0 || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
+        : cause === "conflict" ? together || mixed || heads.some((h) => world.clash(world.get(car.tip.sha).has, h.has).length > 0 || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
         : cause === "probe read" ? car.kind === "probe"
         : world.checks(car.tip.sha, now).some((c) => c.attempts.some((a) => a.state === "failed" || a.state === "timed out" || a.state === "cancelled"));
       if (!CAUSES.includes(cause) || !real) this.fail("6 cause", `car ${id} is retired as "${cause}", which is not true`);
@@ -188,9 +190,9 @@ export class Checker {
       const real = world.runs.get(car.tip.sha)?.jobs.get(want.name)?.findLast((a) => a.at <= now);
       const tests = last?.state === "failed" && real?.failure?.stage === "tests" ? real.all : null;
       // Also a failure that its log does not show must be one of the default branch.
-      const fails = (test: string) => [...world.runs.values()].some((run) => root.has(world.get(run.sha).tree) &&
-        run.jobs.get(want.name)?.some((a) => a.end <= now && a.failure?.stage === "tests" && a.failure.tests.includes(test)));
-      if (!tests || !tests.every(fails)) this.fail("3 green", `car ${car.id} is merged with ${want.name} ${last?.state ?? "missing"}: ${tests?.join() ?? "it ran no tests"}`);
+      const fails = (test: string) => [...world.runs.values()].some((run) =>
+        run.jobs.get(want.name)?.some((a) => root.has(a.tree) && a.end <= now && a.failure?.stage === "tests" && a.failure.tests.includes(test)));
+      if (!tests || world.lacked(car.tip.sha, now) === "content" || !tests.every(fails)) this.fail("3 green", `car ${car.id} is merged with ${want.name} ${last?.state ?? "missing"}: ${tests?.join() ?? "it ran no tests"}`);
     }
   }
   sawChecks(sha: string, checks: Check[]): void {
