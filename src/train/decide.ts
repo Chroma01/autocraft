@@ -133,13 +133,6 @@ function headFirst(v: View, line: Placed[]): boolean {
   return top?.behind.is === "known" && top.behind.value === "content" && no(top.conflict) && line.every(({ car }) => car.members.length > 0) && waitsOnHead(v, line);
 }
 
-/** The first entries that a car has room for, in their order. Those that wait for a conflict's resolution come last: they may not fit. */
-function fill(v: View, ready: Entry[]): number[] {
-  const free = (entry: Entry) => conflictsOf(v, [entry.id], null).every((key) => isResolved(v, key));
-  const chosen = new Set([...ready.filter(free), ...ready.filter((entry) => !free(entry))].slice(0, v.s.train.carSize));
-  return ready.filter((entry) => chosen.has(entry)).map((entry) => entry.id);
-}
-
 /** The same cars without what went out, in one transaction once all of them are built. After a second loss the bottom is halved. */
 function replace(v: View, from: number, cause: "conflict" | "member out", why: string): void {
   const placed = v.line.slice(from), old = placed.map(({ car }) => car);
@@ -148,18 +141,11 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
   const onHead = cause === "conflict";
   const first = old[0];
   if (!first || (onHead && !head)) return;
-  const size = v.s.train.carSize;
-  const groups: Group[] = old.flatMap((car, i) => {
-    const members = riders(v, car);
-    const group = {
-      members: members.slice(0, size), replaces: car.id,
-      sync: onHead ? (i === 0 && below ? head : null) : (car.sync?.sha ?? null),
-      ...(isTurned(placed[i]?.tip) ? { again: car.createdAt } : {}),
-    };
-    // One from before the limit becomes several.
-    const more = Array.from({ length: Math.max(0, Math.ceil(members.length / size) - 1) }, (_, n) => members.slice((n + 1) * size, (n + 2) * size));
-    return [group, ...more.map((rest) => ({ members: rest, replaces: car.id, sync: null }))];
-  });
+  const groups: Group[] = old.map((car, i) => ({
+    members: riders(v, car), replaces: car.id,
+    sync: onHead ? (i === 0 && below ? head : null) : (car.sync?.sha ?? null),
+    ...(isTurned(placed[i]?.tip) ? { again: car.createdAt } : {}),
+  }));
   const bottom = groups[0];
   if (from === 0 && v.s.train.losses >= 1 && bottom && bottom.members.length > 1) {
     const half = Math.ceil(bottom.members.length / 2);
@@ -191,7 +177,8 @@ function buildLine(v: View, groups: Group[], start: string, parent: string | nul
   return cars;
 }
 
-function build(v: View, input: BuildInput, why: string): Built | null {
+function build(v: View, asked: Omit<BuildInput, "max">, why: string): Built | null {
+  const input = { ...asked, max: v.s.train.carSize };
   const key = jobKey({ kind: "build", input });
   const job = v.s.jobs.find((one) => one.key === key);
   if (!job) ask(v, { key, requestedAt: v.now, kind: "build", input, result: null }, why);
@@ -423,7 +410,7 @@ function formCar(v: View): boolean {
     v.acts.push({ do: "cars", retire: [], insert: [newCar(v, built, on, top?.car.id ?? null, null)], waiting: [], losses: 0, why });
     return true;
   }
-  const ids = !alone && settled(ready, v.now) ? fill(v, ready) : [];
+  const ids = !alone && settled(ready, v.now) ? ready.map((entry) => entry.id) : [];
   if (ids.length || syncAlone) build(v, { on, sync, entries: ids, probe: null, resolutions: resolutionsFor(v, ids) }, `${ids.length} entries wait`);
   return false;
 }

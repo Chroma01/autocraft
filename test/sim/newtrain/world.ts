@@ -164,7 +164,7 @@ export class World {
     let has = base.has;
     const order: string[] = [];
     for (const e of entries) {
-      if (out.placed.length >= limit) break;
+      if (out.placed.length >= Math.min(limit, input.max ?? Infinity)) break;
       const pr = this.get(e.sha);
       if ((has & pr.bit) !== 0n) { out.contained.push(e.id); continue; }
       const clashes = this.clash(has, pr.has);

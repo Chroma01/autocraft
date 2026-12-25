@@ -141,6 +141,15 @@ test("the default branch is merged first, and what it already has is contained",
   assert.equal(value(await c.train.contains(built.tip.sha, main)), true);
 });
 
+test("a full car leaves the others for later, and one that is left out for another reason takes no room", async () => {
+  const c = await clone([{ "a.txt": lines(40, { 5: "one" }) }, { "a.txt": lines(40, { 5: "two" }) }, ...apart.slice(0, 3)]);
+  const lost = { ...c.entries[0]!, sha: "f".repeat(40) };
+  const built = value(await build(c.train, { ...c.input, max: 2 }, [lost, ...c.entries.slice(1)], help));
+  assert.deepEqual([built.placed, built.conflicts], [[2, 3], []]);
+  const met = value(await build(c.train, { ...c.input, max: 2 }, c.entries, help));
+  assert.deepEqual([met.placed, met.conflicts.map((one) => one.entry)], [[1, 3], [2]]);
+});
+
 test("a commit nobody can bring is unknown, and the build goes on without its entry", async () => {
   const c = await clone(apart.slice(0, 2), async (cmd, args, opts) => (args.includes("fetch") ? { code: 128, stdout: "", stderr: "fatal: unable to access: timed out" } : exec(cmd, args, opts)));
   const lost = { ...c.entries[0]!, sha: "1".repeat(40) };

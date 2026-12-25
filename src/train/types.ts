@@ -94,9 +94,10 @@ export type Wait = {
 /**
  * Build one car locally and push its branch, before any row names it. `probe` adds an empty commit instead of entries: the time
  * the failure in question was first seen, written into the commit so that each question gets a run of its own. `again` (when the car it
- * replaces was made): the runs of the same commit do not count, so an empty commit under the entries gives the car another one.
+ * replaces was made): the runs of the same commit do not count, so an empty commit under the entries gives the car another one. `max`:
+ * how many entries to place; the others are left for a later car.
  */
-export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[]; again?: number };
+export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[]; again?: number; max?: number };
 /** Entries in none of the lists were left for a later car. A build that could place nothing for a passing reason is not done. */
 export type Built = {
   tip: Commit; base: Commit; sync: Commit | null; pin: string | null; placed: number[]; contained: number[];
