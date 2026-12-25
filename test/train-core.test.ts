@@ -426,6 +426,17 @@ test("a car whose PR was turned to another branch neither lands nor counts by it
   }
 });
 
+test("a car whose PR was turned waits while a conflicting car below it is halved, for it cannot be built on that one", () => {
+  const s = conflicting(2, ["ok"]);
+  s.entries.push(entry(5, { carId: "1.2" }));
+  s.prs[5] = known(read(5));
+  s.cars.push(car("1.2", [5], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  const above = tip("car2", check("test", "runs"));
+  if (above.pull.is === "known" && above.pull.value) Object.assign(above.pull.value, { turned: true, lacked: known("content") });
+  s.tips.push(above);
+  assert.deepEqual(untilCars(s).retire[0], { car: "1.1", cause: "split" });
+});
+
 test("a red car that conflicts with the default branch is halved without another run, once what stood below it was fine", () => {
   const s = conflicting(4, ["ok"]);
   const cars = untilCars(s);
@@ -880,6 +891,13 @@ test("a wrongly named PR comes back when the failure happens without it", () => 
     return pick(step(oneCar(2, [["t1"]], { culprits: both, tips: [old] })), "admit again").length;
   };
   assert.deepEqual([again(true), again(false)], [1, 0]);
+  // Its own commit ran again and passed; merged with commits of the default branch that it lacks, that is no word about it.
+  const passed = (lacked: "nothing" | "content") => {
+    const old = tip("old", check("test", ["t1"], "ok"));
+    if (old.pull.is === "known" && old.pull.value) old.pull.value.lacked = known(lacked);
+    return pick(step(oneCar(2, ["runs"], { culprits, tips: [old] })), "admit again").length;
+  };
+  assert.deepEqual([passed("nothing"), passed("content")], [1, 0]);
   const pinned = { culprits: [{ ...ninth!, needsPin: "p" }], cars: [car("1.1", [1, 2], "car1", { pin: "p" })] };
   assert.deepEqual(pick(step(oneCar(2, [["t1"]], pinned)), "admit again"), []);
   // With the entry still in the car it is no proof.

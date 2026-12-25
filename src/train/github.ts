@@ -40,8 +40,10 @@ export class TrainWrites {
   private readonly reach: Reach;
   private readonly rows: Rows;
   private readonly w: Writer;
-  constructor(reach: Reach, rows: Rows, writer: Partial<Writer> = {}) {
+  /** `identity`: the GitHub identity as just read; null: the first write reads it. */
+  constructor(reach: Reach, rows: Rows, writer: Partial<Writer> = {}, identity: GithubIdentity | null = null) {
     [this.reach, this.rows, this.w] = [reach, rows, { db: reach.db, login: "train", identity: () => this.identityOf(), ...writer }];
+    this.identity = identity && Promise.resolve(identity);
   }
 
   /** The entries a commit would land: those of its car and of the cars below. */
@@ -55,7 +57,7 @@ export class TrainWrites {
   private gatesOf(): Promise<TrainGates> {
     return this.gates ??= this.withIdentity(() => trainGates(this.reach.db, this.rows.repo)).catch((error: unknown) => { this.gates = null; throw error; });
   }
-  private identity: Promise<GithubIdentity> | null = null;
+  private identity: Promise<GithubIdentity> | null;
   private identityOf(): Promise<GithubIdentity> {
     return this.identity ??= githubIdentity(this.reach.db).catch((error: unknown) => { this.identity = null; throw error; });
   }

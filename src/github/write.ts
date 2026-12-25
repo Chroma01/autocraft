@@ -708,7 +708,10 @@ export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?
   if (g.stoppedWhy !== null) return await park();
   // Before the group's own rows are there.
   const looking = rows.filter((r) => r.looks);
-  if (looking.length) (await loadWriteTriesMany(w.db, looking.map((r) => ({ action: r.action, target: r.target, key: String(r.details.writeKey) })))).forEach((tries, i) => (group.tries ??= new Map()).set(plannedKey(looking[i]!.action, looking[i]!.target, looking[i]!.details), tries));
+  if (looking.length) {
+    const [found] = await w.db.together(() => Promise.all([loadWriteTriesMany(w.db, looking.map((r) => ({ action: r.action, target: r.target, key: String(r.details.writeKey) }))), readJobRun(w.db)]));
+    found.forEach((tries, i) => (group.tries ??= new Map()).set(plannedKey(looking[i]!.action, looking[i]!.target, looking[i]!.details), tries));
+  }
   const now = (w.now ?? Date.now)();
   // Two writes with the same action, target and key cannot be told apart: the later one begins on its own.
   const mine = [...new Map(rows.map((r) => [plannedKey(r.action, r.target, r.details), r] as const)).values()].map((r) => {

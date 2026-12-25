@@ -87,8 +87,17 @@ export function hasFailure(signature: string, check: string, attempt: Attempt): 
 export function goneSince(signature: string, tip: Tip | undefined, train: Train): string[] {
   if (tip?.checks.is !== "known") return [];
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
-  const last = want && expectedCheck(tip.checks.value, want)?.attempts.findLast(isOfTree(tip));
-  return last && result(last)?.complete ? failuresIn(signature).filter((one) => !hasFailure(one, want.name, last)) : [];
+  const attempts = (want && expectedCheck(tip.checks.value, want)?.attempts) ?? [];
+  const at = attempts.findLastIndex(isOfTree(tip)), last = attempts[at];
+  // A later run that shows it speaks against that, whatever it was merged with.
+  return want && last && result(last)?.complete ? failuresIn(signature).filter((one) => !attempts.slice(at).some((attempt) => finished(attempt) && hasFailure(one, want.name, attempt))) : [];
+}
+
+/** Whether the last run of the check that failed so tested this commit itself. */
+export function lastIsOwn(signature: string, tip: Tip, train: Train): boolean {
+  const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
+  const last = want && tip.checks.is === "known" ? expectedCheck(tip.checks.value, want)?.attempts.at(-1) : undefined;
+  return !!last && isOfTree(tip)(last);
 }
 
 /** The expected checks of this commit that failed and did not run again, or not far enough to tell; and the one of this signature. */

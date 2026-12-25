@@ -68,6 +68,7 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
   ]);
   await restOfReviews(reach, nodes);
   const landed = head.is === "known" ? await git.among(head.value.sha, shas.filter((sha) => have.get(sha)?.is === "known")) : head;
+  const headSha = head.is === "known" ? head.value.sha : null;
   for (const entry of entries) {
     const got = nodes.get(`p${entry.pr}`) ?? unknown("not read");
     if (got.is !== "known") { answers.set(entry.id, got); continue; }
@@ -85,12 +86,13 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
     else {
       newest.set(key, updated);
       const { newer } = standing;
+      const inDefault: Answer<boolean> = landed.is === "known" ? (exists.is === "known" ? known(landed.value.has(entry.sha)) : unknown("the commit is not here")) : landed;
       answers.set(entry.id, known({
         at, state, draft: node.isDraft, base: node.baseRefName, head: node.headRefOid, hold: standing.hold, changesRequested: changes,
         approval: standing.approval === "stands" && access?.kind === "no" ? "approver lost access" : standing.approval,
         newerApproval: newer === null ? null : { sha: newer, containsThis: await git.contains(newer, entry.sha) },
         commitExists: exists.is === "known" ? known(true) : exists.is === "refused" ? known(false) : exists,
-        inDefault: landed.is === "known" ? (exists.is === "known" ? known(landed.value.has(entry.sha)) : unknown("the commit is not here")) : landed,
+        inDefault, onHead: headSha, without: inDefault.is === "known" && !inDefault.value ? headSha : rows.reads[entry.id]?.without ?? null,
       }));
     }
   }

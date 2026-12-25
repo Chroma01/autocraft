@@ -2,6 +2,7 @@
 // unknown, and the next step tries it again by the retry rule.
 import { claimWaits, jobWait } from "../data/train/index.ts";
 import { EXEC_TIMEOUT_MS } from "../github/exec.ts";
+import { GITHUB_IDENTITY_KEY, identityOf } from "../github/identity.ts";
 import type { Writer } from "../github/write.ts";
 import type { Reach } from "./ask.ts";
 import { build } from "./build.ts";
@@ -104,11 +105,11 @@ export const actOf = (deps: ActDeps): Act => {
       const unsent = outside.some((action) => action.do === "read" || action.do === "merge") ? [] : all.flatMap((row) => (row.pr !== null && due(waits.get(`send:${row.key}`), now) ? [{ ...row, pr: row.pr }] : [])).slice(0, COMMENTS);
       // Two passes may run at once: each job has one process that runs it, each comment one that sends it.
       const from = Date.now(), until = from + running.holdMs;
-      const mine = await claimWaits(reach.db, rows.repo, [...jobs.map((job) => ({ what: jobWait(job.key), until })), ...unsent.map((row) => ({ what: `send:${row.key}`, until: from + SEND_MS }))], from)
-        .catch((error: unknown) => { reach.log?.(`merge train ${rows.repo}: no job was started and no comment sent: ${String(error)}`); return new Set<string>(); });
+      const { mine, setting } = await claimWaits(reach.db, rows.repo, [...jobs.map((job) => ({ what: jobWait(job.key), until })), ...unsent.map((row) => ({ what: `send:${row.key}`, until: from + SEND_MS }))], from, GITHUB_IDENTITY_KEY)
+        .catch((error: unknown) => { reach.log?.(`merge train ${rows.repo}: no job was started and no comment sent: ${String(error)}`); return { mine: new Set<string>(), setting: undefined }; });
       const starting = jobs.filter((job) => mine.has(jobWait(job.key))), comments = unsent.filter((row) => mine.has(`send:${row.key}`));
       running.hold(rows.repo, starting, until);
-      const writes = new TrainWrites(reach, rows, deps.writer);
+      const writes = new TrainWrites(reach, rows, deps.writer, setting === undefined ? null : identityOf(setting));
       await writes.together(outside, comments, async (within) => {
         for (const action of outside) {
           const { answer, results: more } = await within(() => carryOut(rows, writes, action, now)).catch((error: unknown) => ({ answer: unknown(error), results: [] }));

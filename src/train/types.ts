@@ -114,6 +114,8 @@ export type PrRead = {
   approval: "stands" | "withdrawn" | "dismissed" | "approver lost access";
   newerApproval: { sha: string; containsThis: Answer<boolean> } | null;
   commitExists: Answer<boolean>; inDefault: Answer<boolean>;
+  /** The head of the default branch that `inDefault` speaks of, and the newest one that was read not to have the commit. */
+  onHead?: string | null; without?: string | null;
 };
 
 /** Everything decide reads. */

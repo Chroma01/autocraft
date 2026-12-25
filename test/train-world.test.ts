@@ -155,6 +155,9 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   assert.equal(value(seen.rooted), true);
   const read = value(seen.prs[1]);
   assert.deepEqual([read.state, read.approval, read.changesRequested?.by, value(read.inDefault), value(read.commitExists)], ["open", "stands", "rev", false, true]);
+  // Read to be in a default branch that was rewound since: it is read again.
+  const again = value((await worldOf(s.reach).read({ ...rows, reads: { 1: { ...read, inDefault: known(true), onHead: "gone" } } }, NOW)).prs[1]);
+  assert.deepEqual([value(again.inDefault), again.without], [false, s.base]);
   const [tip] = seen.tips;
   assert.deepEqual([value(tip!.conflict), value(tip!.behind), value(tip!.pull)?.number], [false, "nothing", 900]);
   const [check] = value(tip!.checks);

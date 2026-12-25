@@ -1085,6 +1085,8 @@ Upgrading an install that still runs `autocraft-sync.timer`: the runner no longe
 
 Redeploy the older commit with its bare repo's hook. A release migrates the schema it expects, but leaves tables and triggers that newer code added. On Postgres a release does not migrate a database that a newer release migrated (the `schema_generation` setting is above its own, from src/db/pg-generation.ts): it logs that and serves on the newer schema, so old processes left running during a rollout never migrate back. To have an older release migrate, delete the `schema_generation` and `schema_stamp` settings before it starts.
 
+A release without the new merge engine does not know its cars, and takes their rows in `merge_batches` for its own. Before going back to one, run `autocraft-server merge engine --repo R old` for each repo on `new` while the current release still runs, and wait until none of them has a car: a landing under way is recorded, the cars end and the approvals stay. When the current runner cannot run, go back only as far as a release that has the engine, and switch there.
+
 A person's `ignore <pull request>` is kept on the item's row (`item_state.ignored`); releases before that kept it as an `item_links` row, which the upgrade moves once. An ignore that an older release records while a newer one already runs (old and new pods side by side during a rollout, or after a rollback and a new upgrade) is not moved: the PR waits on that link again, and the ignore must be sent again.
 
 ## Running in a container

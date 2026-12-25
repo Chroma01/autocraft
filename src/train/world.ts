@@ -9,7 +9,7 @@ import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
 import { runOfProbe } from "./probe.ts";
 import { readPulls } from "./pulls.ts";
-import type { Answer, Car, Commit, Pull, Tip } from "./types.ts";
+import type { Answer, Car, Commit, PrRead, Pull, Tip } from "./types.ts";
 import { excused } from "./view.ts";
 
 const READ_AGAIN_MS = 10 * 60_000;
@@ -170,13 +170,15 @@ const isLive = (entry: Rows["entries"][number]) => entry.state === "waiting" || 
 
 async function readDue(reach: Reach, rows: Rows, head: Answer<Commit>, now: number): Promise<Outside["prs"]> {
   const changedSince = (pr: number, at: number) => (rows.changed[pr] ?? 0) > at - LAG_MS;
-  const due = rows.entries.filter(isLive).filter((entry) => { const had = rows.reads[entry.id]; return !had || now - had.at >= READ_AGAIN_MS || changedSince(entry.pr, had.at); });
+  // The default branch may have been rewound since it was read to have the commit.
+  const isPast = (had: PrRead) => had.inDefault.is === "known" && had.inDefault.value && (head.is !== "known" || had.onHead !== head.value.sha);
+  const due = rows.entries.filter(isLive).filter((entry) => { const had = rows.reads[entry.id]; return !had || now - had.at >= READ_AGAIN_MS || changedSince(entry.pr, had.at) || isPast(had); });
   const fresh = await readPulls(reach, rows, due, head, now);
   return Object.fromEntries(rows.entries.map((entry) => {
     const [had, got] = [rows.reads[entry.id], fresh.get(entry.id)];
     // What was read before still stands when it cannot be read now, unless the PR changed since.
     if (got && (got.is === "known" || !had || changedSince(entry.pr, had.at))) return [entry.id, got];
-    return [entry.id, had ? known(had) : unknown("not read yet")];
+    return [entry.id, had ? known(isPast(had) ? { ...had, inDefault: unknown("the default branch has another head than when it was read") } : had) : unknown("not read yet")];
   }));
 }
 

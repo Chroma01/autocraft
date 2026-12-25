@@ -1,6 +1,6 @@
 // PRs that went out for a failure and turn out not to have caused it: they come back.
 import type { Entry } from "./types.ts";
-import { baselineOf, failedOnce, failuresIn, goneSince, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
+import { baselineOf, failedOnce, failuresIn, goneSince, lastIsOwn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
 
 /**
@@ -42,7 +42,7 @@ export function clearByRerun(v: View): void {
     // While the commit is a car's, the rerun names what hangs. Later the clean-up cancels the run first.
     if (again === "to start" || (again === "blocked" && !v.s.leftovers.includes(tip.sha)))
       rerun(v, tip.sha, failedOnce(failure.signature, tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
-    if (again !== "passed") continue;
+    if (again !== "passed" || !lastIsOwn(failure.signature, tip, v.s.train)) continue;
     admitAgain(v, culprit, failure.signature, "the check it went out for passed when it ran again on the same commit");
   }
 }

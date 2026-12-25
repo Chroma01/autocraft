@@ -12,13 +12,17 @@ const JOB = "job:";
 /** The wait that a job is held by. */
 export const jobWait = (key: string): string => `${JOB}${key}`;
 
-/** Takes the waits that are due, so that one process at a time does what they stand for; returns those it got. 1 round trip. */
-export async function claimWaits(db: Db, repo: string, claims: readonly { what: string; until: number }[], now: number): Promise<Set<string>> {
-  if (!claims.length) return new Set();
+/**
+ * Takes the waits that are due, so that one process at a time does what they stand for. `mine`: those it got. `setting`: the value of the
+ * setting `key`, which the writes that follow need; undefined when nothing was claimed. 1 round trip.
+ */
+export async function claimWaits(db: Db, repo: string, claims: readonly { what: string; until: number }[], now: number, key: string): Promise<{ mine: Set<string>; setting?: string | null }> {
+  if (!claims.length) return { mine: new Set() };
+  const { k } = queryDb(db);
   const [take] = maker(db, repo).insert("train_waits", claims.map(({ what, until }) => ({ what, first_at: now, tries: 0, next_at: until })), { what: "text", first_at: "bigint", tries: "bigint", next_at: "bigint" },
     (oc) => oc.columns(["repo", "what"]).doUpdateSet((eb: any) => ({ next_at: eb.ref("excluded.next_at") })).where("train_waits.next_at", "<=", now));
-  const [taken] = await retryRows(db, () => queryDb(db).batch([(take as any).returning("what")], { rows: true }));
-  return new Set(taken!.rows.map((row) => String(row.what)));
+  const [taken, value] = await retryRows(db, () => queryDb(db).batch([(take as any).returning("what"), k.selectFrom("main.settings").select("value").where("key", "=", key)], { rows: true }));
+  return { mine: new Set(taken!.rows.map((row) => String(row.what))), setting: (value!.rows[0]?.value as string | undefined) ?? null };
 }
 
 /** Holds jobs longer, each from the time it was held until. Returns the keys that no other process has taken. 1 round trip. */

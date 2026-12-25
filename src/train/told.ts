@@ -38,7 +38,7 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
     const car = e?.carId ? numbers[e.carId] : undefined;
     if (e && car !== undefined) events.push({ kind: "left-car", item: item(e), car, reason });
   };
-  /** The default branch's commit that the line under an entry's car was built on. Of one in no car nobody knows what was there before it. */
+  /** The default branch's commit that the line under an entry's car was built on. Of one in no car it is not known. */
   const builtOn = (e: Entry): string => {
     const cars = new Map(rows.cars.map((c) => [c.id, c]));
     let car = cars.get(e.carId ?? "");
@@ -65,7 +65,7 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
       const e = entry.get(a.entry), read = reads[a.entry];
       if (e && read && read.state !== "merged" && read.head !== e.sha) {
         // The merge that brought it there is found in the history of the head.
-        events.push({ kind: "left-car", item: item(e), car: numbers[e.carId ?? ""] ?? 0, reason: "its approved version is in the default branch", landed: { head: e.sha, sha: head ?? rows.seenHead ?? e.sha, base: builtOn(e) } });
+        events.push({ kind: "left-car", item: item(e), car: numbers[e.carId ?? ""] ?? 0, reason: "its approved version is in the default branch", landed: { head: e.sha, sha: head ?? rows.seenHead ?? e.sha, base: builtOn(e) || (read.without ?? "") } });
       } else left(e, "its commit is in the default branch");
     } else if (a.do === "landed") {
       const landed = rows.cars.filter((c) => a.cars.includes(c.id));

@@ -579,10 +579,10 @@ test("an approved version that reaches the default branch outside the train is t
     const { read } = parts.world;
     parts.world.read = async (rows, now) => {
       const seen = await read(rows, now);
-      return { ...seen, prs: Object.fromEntries(Object.entries(seen.prs).map(([id, one]) => [id, one.is === "known" ? known({ ...one.value, head: "newer1", inDefault: known(true) }) : one])) };
+      return { ...seen, prs: Object.fromEntries(Object.entries(seen.prs).map(([id, one]) => [id, one.is === "known" ? known({ ...one.value, head: "newer1", inDefault: known(true), without: "before" }) : one])) };
     };
     const told = await passes(w, parts, gh, 1);
-    assert.deepEqual(told.flatMap((e) => (e.kind === "left-car" ? [e.landed] : [])), [{ head: "sha1", sha: "main0", base: before === 1 ? "" : "main0" }], "the merge is looked for in what the default branch has now");
+    assert.deepEqual(told.flatMap((e) => (e.kind === "left-car" ? [e.landed] : [])), [{ head: "sha1", sha: "main0", base: before === 1 ? "before" : "main0" }], "the merge is looked for in what the default branch has now");
   }
 });
 
