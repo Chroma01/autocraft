@@ -73,7 +73,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   const results = [...seen, ...did];
   if (results.length) await store.results(db, after, results, o.now());
   const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
-  const light = !before.length && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
+  const light = !before.length && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
   return { again, light, wakeAt: nextAt(rows, actions, started), cars, queue };
 }
 

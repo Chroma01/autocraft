@@ -106,7 +106,7 @@ async function setup(n: number, o: { conflicts?: number; person?: boolean; check
     ...(o.check ? [{ key: REPO_SETTINGS.mergeCheck.name, repo: "app", value: "on" }] : []),
   ], "test");
   const own = await connectDb(await testRedirect()!(w.file), { idleConnectionMs: 0 });
-  close.push(async () => { await own.close(); await w.close(); });
+  close.push(async () => { await own.close(); w.close(); });
   const ci: { state: "success" | "failure" | "running" | null } = { state: null };
   const github = outside(ci);
   const reach: Reach = { db: own, exec: github.exec, querier: github.querier as never, git: github.git as never, permission: async () => ({ kind: "ok", permission: "write" }) as never, log: (line) => console.log(line) };

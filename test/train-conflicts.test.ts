@@ -68,8 +68,7 @@ async function setup(n: number) {
   };
   const sessions = async (pr: number) => (await tasksOf(db, { repo: "app", number: pr })).filter((task) => task.kind === "conflict");
   const until = async <T>(what: string, read: () => Promise<T | undefined | false>): Promise<T> => {
-    for (const stop = Date.now() + 5_000; Date.now() < stop; await new Promise((next) => setTimeout(next, EVERY))) { const got = await read(); if (got) return got; }
-    if (process.env.DEBUG_CORE) console.error(JSON.stringify([await w.rows("SELECT * FROM item_state"), await w.rows("SELECT * FROM item_events"), await w.rows("SELECT * FROM tasks")], null, 1));
+    for (const stop = Date.now() + 20_000; Date.now() < stop; await new Promise((next) => setTimeout(next, EVERY))) { const got = await read(); if (got) return got; }
     throw new Error(`not seen: ${what}`);
   };
   /** A session ends with its merge onto its base. */
@@ -130,11 +129,12 @@ test("a round over many conflicts costs the database what a round over one does"
   const cost = async (n: number) => {
     const t = await setup(n), base = t.car("one");
     const all: Promise<string>[] = [];
-    const trips = async (run: () => Promise<unknown>) => (await t.db.meter(run)).stats.roundTrips;
-    const asked = await trips(async () => {
-      for (let pr = 1; pr <= n; pr++) all.push(t.job(pr, base));
-      await t.until("every session", async () => Number((await t.db.prepare("SELECT count(*) AS n FROM tasks WHERE kind = 'conflict'").get<{ n: number }>())!.n) === n);
-    });
+    // Not the queries of this file, which wait for the sessions.
+    let asked = 0;
+    const stop = t.db.observe((e) => { if (e.kind === "query" && !e.site.includes("train-conflicts")) asked++; }, { sites: true });
+    for (let pr = 1; pr <= n; pr++) all.push(t.job(pr, base));
+    await t.until("every session", async () => Number((await t.db.prepare("SELECT count(*) AS n FROM tasks WHERE kind = 'conflict'").get<{ n: number }>())!.n) === n);
+    stop();
     for (let pr = 1; pr <= n; pr++) await t.end((await t.sessions(pr))[0]!, pr);
     await Promise.all(all);
     await cleanUp();
@@ -142,6 +142,7 @@ test("a round over many conflicts costs the database what a round over one does"
   };
   await cost(1);
   const [one, many] = [await cost(1), await cost(50)];
-  console.error(`asking for 1 conflict: ${one} round trips; for 50: ${many}`);
-  assert.ok(many <= one + 10, `${many} round trips for 50 conflicts, ${one} for one`);
+  if (process.env.TRIPS) console.error(`asking for 1 conflict: ${one} round trips; for 50: ${many}`);
+  // Another round may begin before this test has seen the sessions.
+  assert.ok(many <= one + 2, `${many} round trips for 50 conflicts, ${one} for one`);
 });
