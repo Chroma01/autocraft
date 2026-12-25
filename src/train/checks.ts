@@ -90,6 +90,8 @@ export function goneSince(signature: string, tip: Tip | undefined, train: Train)
   const attempts = (want && expectedCheck(tip.checks.value, want)?.attempts) ?? [];
   // By when they ended: the attempts of several workflow runs are not in the order of time.
   const ended = (attempt: Attempt) => attempt.endedAt ?? Infinity;
+  // Without the time a run ended, nobody knows which was the last.
+  if (attempts.some((attempt) => finished(attempt) && attempt.endedAt === null)) return [];
   const last = attempts.filter(isOfTree(tip)).toSorted((a, b) => ended(a) - ended(b)).at(-1);
   // A later run that shows it, or that nobody has read yet, speaks against that, whatever it was merged with.
   return want && last && result(last)?.complete ? failuresIn(signature).filter((one) => !attempts.filter((attempt) => ended(attempt) >= ended(last)).some((attempt) => finished(attempt) && (hasFailure(one, want.name, attempt) || (attempt.state === "failed" && !result(attempt))))) : [];

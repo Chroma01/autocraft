@@ -10,7 +10,7 @@ import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
 import { guardTrain } from "../src/github/guard.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
-import { EngineRefused, engineAdapter, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
+import { EngineRefused, engineAdapter, engineText, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
 import type { Act, Result } from "../src/train/io.ts";
 import { learned, withRequired, type Ran } from "../src/train/expected.ts";
@@ -336,6 +336,17 @@ test("jobs that still say something are loaded: a day of diagnoses, and the test
   assert.ok(next.jobs.some((j) => j.kind === "build" && j.result?.tip.sha === car.tip.sha), "the build says how the commit is made again");
   assert.equal(await store.intents(w.db, next, [{ do: "cars", why: "", retire: [{ car: car.id, cause: "split" }], insert: [{ ...car, id: `${next.train.version}.1` }], waiting: [], losses: 0 }], gh.now), true);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE branch = 1"), 1);
+});
+
+test("the engine command says that a switch is not over while a pass holds the lane or the new engine still has the repo", async () => {
+  const w = await setup([], "old");
+  assert.equal(await engineText(w.db, "app"), "old");
+  await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, requested_at, state, hold_epoch) VALUES (77, 'merge', '{}', 'core', ?, 'running', 1)").run(T0);
+  await w.db.prepare("INSERT INTO merge_lanes (repo, holder_job, holder_epoch, lease_until) VALUES ('app', 77, 1, '2999-01-01T00:00:00.000Z')").run();
+  assert.match(await engineText(w.db, "app"), /^old \(a merge pass is under way/);
+  await setEngine(w.db, "app", "new", Date.parse(T0));
+  await w.db.prepare("UPDATE jobs SET state = 'done' WHERE id = 77").run();
+  assert.match(await engineText(w.db, "app"), /^old \(the new one still runs/);
 });
 
 test("no engine but the old one runs a repo without the operator's list of checks, and a proposal sets nothing", async () => {

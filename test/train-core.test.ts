@@ -903,12 +903,13 @@ test("a wrongly named PR comes back when the failure happens without it", () => 
   };
   assert.deepEqual([passed("nothing"), passed("content")], [1, 0]);
   // Runs of two workflows are listed one after the other: only a failure that ended after the pass speaks against it.
-  const listed = (failedAgo: number) => {
+  const listed = (failedAgo: number, dated = true) => {
     const old = tip("old", check("test", "ok", ["t1"]));
     if (old.checks.is === "known") old.checks.value[0]!.attempts[1]!.endedAt = NOW - failedAgo * MIN;
+    if (!dated && old.checks.is === "known") old.checks.value[0]!.attempts[0]!.endedAt = null;
     return pick(step(oneCar(2, ["runs"], { culprits, tips: [old] })), "admit again").length;
   };
-  assert.deepEqual([listed(1), listed(30)], [0, 1]);
+  assert.deepEqual([listed(1), listed(30), listed(30, false)], [0, 1, 0], "a pass without the time it ended may be the older one");
   const pinned = { culprits: [{ ...ninth!, needsPin: "p" }], cars: [car("1.1", [1, 2], "car1", { pin: "p" })] };
   assert.deepEqual(pick(step(oneCar(2, [["t1"]], pinned)), "admit again"), []);
   // With the entry still in the car it is no proof.

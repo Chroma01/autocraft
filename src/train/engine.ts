@@ -2,7 +2,7 @@
 // loop of this directory, `shadow` is the old one with the new one's decisions logged. A switch happens in the repo's next pass, under its lane.
 import type { Db } from "../db/index.ts";
 import { addAudit, freshConfig, loadTrackedRepos, REPO_SETTINGS, saveSettings, settingKey, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
-import { wakeMergeLane } from "../data/merge/index.ts";
+import { mergeLaneHeld, wakeMergeLane } from "../data/merge/index.ts";
 import { cleared, deliver, engineState, load, proposedChecks, retireAll, setEngine, type Loaded } from "../data/train/index.ts";
 import { repoDisabledText } from "../core/scope.ts";
 import { githubReadOnly } from "../github/read-only.ts";
@@ -44,10 +44,16 @@ export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: s
   await wakeMergeLane(db, repo, iso(Date.now()));
 }
 
-/** The engine set for the repo, and whether the new one still has it: a pass ends its cars first (engineAdapter). */
+/**
+ * The engine set for the repo, and whether the new one may still run: a pass ends its cars first (engineAdapter), and one under way may
+ * have read an earlier setting. Read in this order, so a pass that is not seen holding the lane has already left its engine to read.
+ */
 export async function engineText(db: Db, repo: string): Promise<string> {
-  const [set, state] = await db.together(() => Promise.all([mergeEngineOf(db, repo), engineState(db, repo)]));
-  return set !== "new" && state.engine === "new" ? `${set} (the new one still runs: its cars end at the next merge pass)` : set;
+  const set = await mergeEngineOf(db, repo);
+  if (set === "new") return set;
+  const held = await mergeLaneHeld(db, repo, iso(Date.now()));
+  if ((await engineState(db, repo)).engine === "new") return `${set} (the new one still runs: its cars end at the next merge pass)`;
+  return held ? `${set} (a merge pass is under way and may still run another engine: ask again when it has ended)` : set;
 }
 
 export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
