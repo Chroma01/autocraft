@@ -68,7 +68,7 @@ export class TrainWrites {
     return "refused" in got ? refused(got.refused) : known(got);
   }
   private async landing(entries: readonly Entry[]): Promise<Answer<GuardedLand>> {
-    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })), entries.some(isAutomatic));
+    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha, approvedAt: entry.approval.at, newer: this.rows.standing[entry.id]?.newer ?? null })), entries.some(isAutomatic));
     return "refused" in got ? refused(got.refused) : known(got);
   }
   /** What a person approved is told also in a repo whose automatic work is off. */
@@ -222,7 +222,7 @@ export class TrainWrites {
     return grant.is === "known" ? startProbe(this.reach, this.rows, this.w, grant.value, sha, wait) : grant;
   }
 
-  async merge({ sha, pull, over }: Of<"merge">): Promise<Answer<null>> {
+  async merge({ sha, pull, over, onto }: Of<"merge">): Promise<Answer<null>> {
     const { db, exec } = this.reach;
     const { repo } = this.rows;
     const now = await this.pulls(sha);
@@ -232,7 +232,7 @@ export class TrainWrites {
     if (state !== "OPEN") return state ? refused(`PR ${pull} is closed`) : unknown(`GitHub's answer does not have PR ${pull} at ${sha}`);
     const [grant, checkOn, posted] = await this.withIdentity(() => Promise.all([this.landing(this.chain(sha)), mergeCheckOn(db, repo), loadMergeCheck(db, repo, pull)]));
     if (grant.is !== "known") return grant;
-    const land = () => (over.length ? this.landOver(sha, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
+    const land = () => (over.length ? this.landOver(sha, onto, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
     if (!checkOn) return land();
     // A rule may let only a commit in that has AutoCraft's own merge check.
     const check = landingCheck(db, this.w, grant.value, exec, posted ?? null, { repo, number: pull, head: sha, text: "Merges now" });
@@ -246,15 +246,17 @@ export class TrainWrites {
 
   /**
    * Lands a car that fails only as the default branch does. GitHub does not merge a PR with a failed required check, so the merge commit is
-   * made here and pushed onto the head it was made on; GitHub refuses the push when the default branch has moved.
+   * made here and pushed onto the head it was judged by (`onto`): a newer one may have repaired what the car fails. GitHub refuses the push
+   * when the default branch has moved.
    */
-  private async landOver(sha: string, grant: GuardedLand): Promise<Answer<null>> {
+  private async landOver(sha: string, onto: string | null, grant: GuardedLand): Promise<Answer<null>> {
     const { git } = this.reach;
     const head = await readHead(this.reach, this.rows);
     if (head.is !== "known") return head;
     // The PR may still read as open when the push of an earlier try arrived and its answer did not.
     const landed = await git.contains(head.value.sha, sha);
     if (landed.is !== "known" || landed.value) return landed.is === "known" ? known(null) : landed;
+    if (head.value.sha !== onto) return unknown("the default branch moved after the car was judged");
     const [merge, date] = [await git.conflictOf(head.value.sha, sha), await git.dateOf([head.value.sha, sha])];
     if (merge.is !== "known") return merge;
     if (date.is !== "known") return date;

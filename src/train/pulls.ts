@@ -65,6 +65,8 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
     git.have(shas),
   ]);
   await restOfReviews(reach, nodes);
+  // Its age counts from the answer, not from the start of the step that asked: reading a large train takes a while.
+  const at = reach.now?.() ?? now;
   const landed = head.is === "known" ? await git.among(head.value.sha, shas.filter((sha) => have.get(sha)?.is === "known")) : head;
   for (const entry of entries) {
     const got = nodes.get(`p${entry.pr}`) ?? unknown("not read");
@@ -84,7 +86,7 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
       newest.set(key, updated);
       const { newer } = standing;
       answers.set(entry.id, known({
-        at: now, state, draft: node.isDraft, base: node.baseRefName, head: node.headRefOid, hold: standing.hold, changesRequested: changes,
+        at, state, draft: node.isDraft, base: node.baseRefName, head: node.headRefOid, hold: standing.hold, changesRequested: changes,
         approval: standing.approval === "stands" && access?.kind === "no" ? "approver lost access" : standing.approval,
         newerApproval: newer === null ? null : { sha: newer, containsThis: await git.contains(newer, entry.sha) },
         commitExists: exists.is === "known" ? known(true) : exists.is === "refused" ? known(false) : exists,

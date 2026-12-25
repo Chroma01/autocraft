@@ -13,7 +13,7 @@ import { itemsWithPending, loadItemRow, loadItemRows, loadSensitive } from "../d
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { AUTO_RULE, automatic, itemId, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
+import { AUTO_RULE, automatic, itemId, laterApproval, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoDisabledText, switchOffText, type AutoSwitch } from "../core/scope.ts";
@@ -323,22 +323,29 @@ export function guardTrainWrite(gates: TrainGates, repo: string, automatic: bool
   return trainRefusal(gates, repo, automatic) ?? { scope: "repo", need: "merge", repo, as: "app" } as unknown as GuardedRepo;
 }
 
+/** A pull request a car lands at `head`, approved there at `approvedAt` (ms). `newer`: the later approval of another commit that the step knew of. */
+export type TrainMember = { number: number; head: string; approvedAt: number; newer: string | null };
+
 /**
  * The grant of the merge train of src/train to land a car. The train itself checks each approval against a fresh read of its PR (src/train/eligible.ts),
  * so this checks what no PR shows: the item core, the repo and its merge train are on, and the switches that a merge nobody approved needs. All of it is read
  * here, and so are the items, since a hold or a withdrawn approval may have come after the step read its rows; one that waits in the item core's
- * inbox counts too. The train's own events there say nothing of an approval.
+ * inbox counts too. The train's own events there say nothing of an approval. An approved commit lands whatever is pushed after it; only an approval
+ * of another commit that the step has not seen (`newer`) refuses it, since that one may take its place.
  */
-export async function guardTrain(db: Db, repo: string, land: readonly LandMember[], automatic: boolean): Promise<GuardedLand | Refused> {
+export async function guardTrain(db: Db, repo: string, land: readonly TrainMember[], automatic: boolean): Promise<GuardedLand | Refused> {
   const items = land.map(({ number }) => ({ repo, number }));
   const [gates, rows, pending] = await db.together(() => Promise.all([trainGates(db, repo), loadItemRows(db, items), itemsWithPending(db, repo)]));
   const refusal = trainRefusal(gates, repo, automatic);
   if (refusal) return refusal;
-  for (const item of items) {
-    const row = rows.get(itemId(item)), name = shownRef(repo, item.number);
+  for (const { number, head, approvedAt, newer } of land) {
+    const item = { repo, number };
+    const row = rows.get(itemId(item)), name = shownRef(repo, number);
     if (row?.parked) return { refused: `${name}: held by ${row.parked.by}` };
     if (row?.goal !== "merge" || !row.approved) return { refused: `${name}: not approved for merge` };
-    if (pending.has(item.number)) return { refused: `${name}: an event of it is not handled yet` };
+    if (pending.has(number)) return { refused: `${name}: an event of it is not handled yet` };
+    const later = laterApproval(row, head, approvedAt);
+    if (later !== null && later !== newer) return { refused: `${name}: approved at ${short(later)} since` };
   }
   return { scope: "repo", need: "merge", repo, as: "app", land: land.map(({ number, head }) => ({ number, head })), moved: new Map() } as unknown as GuardedLand;
 }

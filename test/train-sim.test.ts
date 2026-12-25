@@ -143,7 +143,7 @@ const sabotage: Record<string, { rule: string; change: (s: Snapshot, acts: Actio
     const car = live(s)[0];
     const pull = car && s.tips.find((t) => t.sha === car.tip.sha)?.pull;
     if (!car || pull?.is !== "known" || !pull.value) return acts;
-    return [{ do: "merge", car: car.id, pull: pull.value.number, sha: car.tip.sha, over: [], wait: "sabotage", why: "" }];
+    return [{ do: "merge", car: car.id, pull: pull.value.number, sha: car.tip.sha, over: [], onto: null, wait: "sabotage", why: "" }];
   } },
   "drops a PR on an unknown answer": { rule: "false exit", change: (s, acts) => {
     const entry = s.entries.find((e) => s.prs[e.id]?.is === "unknown" && e.state !== "out" && e.state !== "landed");

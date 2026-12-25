@@ -246,7 +246,7 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal((await writes.open(open)).is, "known");
   assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha);
   assert.equal(s.github.pulls.length, 1);
-  const merge = { do: "merge" as const, why: "", car: "c1", pull: 900, sha, over: [] as string[], wait: "w" } satisfies Action;
+  const merge = { do: "merge" as const, why: "", car: "c1", pull: 900, sha, over: [] as string[], onto: null as string | null, wait: "w" } satisfies Action;
   s.github.break = (what) => (/\/merge /.test(what) ? "lost" : null);
   assert.equal((await writes.merge(merge)).is, "unknown");
   const landed = s.main();
@@ -281,14 +281,17 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   const again = new TrainWrites(two.reach, over.rows);
   await again.open({ ...open, sha: over.sha });
   two.github.break = (what) => { if (/^git push/.test(what)) two.commit("refs/heads/main", { "z.txt": "z\n" }, two.base); return null; };
-  assert.notEqual((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
+  const judged = { ...merge, sha: over.sha, over: ["test"], onto: two.main() };
+  assert.notEqual((await again.merge(judged)).is, "known");
   const moved = two.main();
   two.github.break = () => null;
-  assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
+  assert.equal((await again.merge(judged)).is, "unknown", "the head that came since may have repaired what the car fails");
+  assert.equal(two.main(), moved);
+  assert.equal((await again.merge({ ...judged, onto: moved })).is, "known");
   assert.equal(two.at(["log", "-1", "--format=%P", "refs/heads/main"]), `${moved} ${over.sha}`);
   const landedOnce = two.main();
   assert.equal(two.github.pulls[0]!.state, "OPEN", "GitHub has not noticed the merge yet");
-  assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
+  assert.equal((await again.merge({ ...judged, onto: moved })).is, "known");
   assert.equal(two.main(), landedOnce, "what the default branch has is not merged again");
 });
 

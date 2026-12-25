@@ -91,7 +91,7 @@ function readAgain(v: View, car: Car, entries: number[]): boolean {
 }
 
 function merge(v: View, car: Car, rule: Landing & { is: "yes" }, why: string): void {
-  v.acts.push({ do: "merge", car: car.id, pull: rule.pull, sha: car.tip.sha, over: rule.over, wait: `merge:${car.id}`, why });
+  v.acts.push({ do: "merge", car: car.id, pull: rule.pull, sha: car.tip.sha, over: rule.over, onto: v.s.head.is === "known" ? v.s.head.value.sha : null, wait: `merge:${car.id}`, why });
 }
 
 /** Land the highest car that may land: it carries every car below it. */

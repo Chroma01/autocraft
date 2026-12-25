@@ -2,7 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { AUTO_RULE, type ItemRow } from "../../item/contract.ts";
+import { AUTO_RULE, laterApproval, type ItemRow } from "../../item/contract.ts";
 import { learned, type Expected, type Ran } from "../../train/expected.ts";
 import type { Rows } from "../../train/io.ts";
 import { PERSON_ONLY } from "../../train/told.ts";
@@ -147,11 +147,10 @@ export const MERGE_OFF = { by: "the Merge switch", note: "Merge is off" };
 
 /** What the item core says of the approval an entry stands for. */
 function standingOf(e: Entry, row: ItemRow, automaticOff: boolean): Rows["standing"][number] {
-  const { approved, parked, mergeQueued: queued } = row;
-  const later = queued && queued.head !== e.sha ? queued.head : approved?.head && approved.head !== e.sha && Date.parse(approved.at) > e.approval.at ? approved.head : null;
+  const { approved, parked } = row;
   // A switch that is off holds the PRs that only the automatic rule approved. The core queues them again once it is on.
   const off = automaticOff && e.approval.how === "rule" ? MERGE_OFF : null;
-  return { hold: off ?? (parked && { by: parked.by, note: parked.kind === "hold" ? "on hold" : "in the backlog" }), approval: row.goal === "merge" && approved ? "stands" : "withdrawn", newer: later };
+  return { hold: off ?? (parked && { by: parked.by, note: parked.kind === "hold" ? "on hold" : "in the backlog" }), approval: row.goal === "merge" && approved ? "stands" : "withdrawn", newer: laterApproval(row, e.sha, e.approval.at) };
 }
 
 /** A stored read with what the item says now, which GitHub does not know. Null: a newer approval has to be compared first. */

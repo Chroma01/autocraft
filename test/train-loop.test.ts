@@ -339,10 +339,22 @@ test("no engine but the old one runs a repo without the operator's list of check
   assert.deepEqual(withRequired(all, ["gate"], []).map((c) => c.name), ["test", "new", "gate"]);
 });
 
+test("the health page says when the cars of the old train hold the switch up, and only then", async () => {
+  const w = await setup([1], "old");
+  const since = Date.parse(T0), switching = async () => (await loadTrainHealth(w.db, since + 20 * MIN)).find((t) => t.repo === "app")?.switching ?? null;
+  await w.db.prepare("INSERT INTO audit (at, login, action, target, details) VALUES (?, 'ola', 'merge-engine', 'app', ?)").run(T0, JSON.stringify({ was: "old", engine: "new" }));
+  assert.equal(await switching(), null, "no car is left");
+  await w.db.prepare("INSERT INTO merge_batches (repo, state, created_at, updated_at) VALUES ('app', 'open', ?, ?)").run(T0, T0);
+  assert.deepEqual(await switching(), { since, cars: 1 });
+  await setEngine(w.db, "app", "new", since);
+  assert.equal(await switching(), null);
+});
+
 test("the grant to land reads the items again: a hold, a withdrawn approval or an event not yet taken refuses it", async () => {
   const w = await setup([1, 2], "new");
   await w.db.prepare("DELETE FROM item_event_inbox").run();
-  const land = [{ number: 1, head: "sha1" }, { number: 2, head: "sha2" }];
+  const at = Date.parse(T0);
+  const land = [{ number: 1, head: "sha1", approvedAt: at, newer: null }, { number: 2, head: "sha2", approvedAt: at, newer: null as string | null }];
   const refused = async () => { const g = await guardTrain(w.db, "app", land, false); return "refused" in g ? g.refused : null; };
   assert.equal(await refused(), null);
   const event = (kind: string) => w.db.prepare("INSERT INTO item_event_inbox (event, event_key, next_at, created_at) VALUES (?, ?, ?, ?)").run(JSON.stringify({ item: { repo: "app", number: 2 }, at: T0, kind }), kind, T0, T0);
@@ -351,6 +363,11 @@ test("the grant to land reads the items again: a hold, a withdrawn approval or a
   await event("command");
   assert.match((await refused())!, /not handled yet/);
   await w.db.prepare("DELETE FROM item_event_inbox").run();
+  await w.db.prepare("UPDATE item_state SET merge_head = 'sha2b' WHERE number = 2").run();
+  assert.match((await refused())!, /approved at sha2b since/);
+  land[1]!.newer = "sha2b";
+  assert.equal(await refused(), null, "the step knew of the later approval and lands the earlier one");
+  await w.db.prepare("UPDATE item_state SET merge_head = 'sha2' WHERE number = 2").run();
   await w.db.prepare("UPDATE item_state SET approved_by = NULL, approved_at = NULL WHERE number = 2").run();
   assert.match((await refused())!, /not approved/);
   await w.db.prepare("UPDATE item_state SET state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, parked_kind = 'hold', parked_by = 'ola', parked_at = ? WHERE number = 1").run(T0);

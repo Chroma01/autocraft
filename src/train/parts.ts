@@ -30,7 +30,7 @@ export async function serviceParts(db: Db, repo: string): Promise<Parts> {
   const { name, email } = people.get(repo) ?? await pipelineActor(db, repo, deps.exec);
   people.set(repo, { name, email });
   const log = (line: string) => console.log(line);
-  const reach: Reach = { db, exec: deps.exec, querier: deps.querier, log, git: new TrainGit(new BatchGit(deps.exec, fixupDir(), repo), repo, { name, email }) };
+  const reach: Reach = { db, exec: deps.exec, querier: deps.querier, log, now: () => Date.now(), git: new TrainGit(new BatchGit(deps.exec, fixupDir(), repo), repo, { name, email }) };
   return {
     world: worldOf(reach), act: actOf({ reach, runs }), now: () => Date.now(),
     strict: async (at, name) => {

@@ -92,7 +92,7 @@ export async function readAttempts(reach: Reach, sha: string, had: readonly Chec
   const all = attemptsOf(runs.value, (suite) => { const run = by.get(suite); return run ? `${run.workflow_id} ${run.event}` : `suite ${suite}`; });
   return known(all.map((check) => {
     const starts = check.attempts.map(({ run }) => by.get(run.check_suite?.id ?? 0));
-    check.attempts.forEach(({ attempt }, at) => { if (starts[at] && !starts[at].event.startsWith("pull_request")) attempt.full = true; });
+    check.attempts.forEach(({ attempt }, at) => { if (starts[at] && ["push", "workflow_dispatch"].includes(starts[at].event)) attempt.full = true; });
     const last = starts.at(-1);
     const workflow = last && fileOf(last);
     return workflow ? { ...check, workflow } : check;

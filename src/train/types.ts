@@ -166,8 +166,8 @@ export type Action = { why: string } & (
   // Outside, each safe to repeat.
   /** Read the PRs of these entries completely, now. */
   | { do: "read"; entries: number[]; wait: string }
-  /** `over`: checks that failed only as the default branch does. */
-  | { do: "merge"; car: string; pull: number; sha: string; over: string[]; wait: string }
+  /** `over`: checks that failed only as the default branch does. `onto`: the head of the default branch that was judged by; null: not known. */
+  | { do: "merge"; car: string; pull: number; sha: string; over: string[]; onto: string | null; wait: string }
   | { do: "open"; car: string; sha: string; wait: string }
   /** `attempt` is the last one read; 0 starts a check that never appeared. */
   | { do: "rerun"; sha: string; checks: { name: string; attempt: number }[]; wait: string }

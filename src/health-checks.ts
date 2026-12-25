@@ -1065,9 +1065,12 @@ async function jobTripsChecks({ f }: CheckCtx): Promise<Check[]> {
   });
 }
 
+/** The old train ends its cars within a pass or two. */
+const SWITCH_MS = 10 * 60_000;
+
 /**
  * Each repo's merge train, old or new: no car landed for two car runs while approved PRs wait, or the oldest has waited for four
- * (fail); of the new one also each notice to the maintainers that is not over (warn), and an invariant that did not hold, which
+ * (fail); a switch to the new one that the old one's cars hold up (fail); of the new one also each notice to the maintainers that is not over (warn), and an invariant that did not hold, which
  * stops its landings (fail).
  */
 async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
@@ -1081,6 +1084,7 @@ async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
       ...(stalled !== null && nowMs - stalled >= 2 * t.runMs ? [check("stalled", "fail", stalled, `no car landed for ${minutes(nowMs - stalled)} while ${t.waiting} approved PR${t.waiting === 1 ? " waits" : "s wait"}`, "nothing lands")] : []),
       ...(t.waiting && t.oldest !== null && nowMs - t.oldest >= 4 * t.runMs ? [check("oldest", "fail", t.oldest, `the oldest approved PR has waited ${minutes(nowMs - t.oldest)} to land`, "an approved PR waits too long")] : []),
       ...(t.switchedOff ? [check("merge-off", "warn", null, `${t.switchedOff} approved PR${t.switchedOff === 1 ? "" : "s"} left the merge train because Merge is off; they come back once it is on`, "Merge is off")] : []),
+      ...(t.switching && nowMs - t.switching.since >= SWITCH_MS ? [check("switching", "fail", t.switching.since, `the old merge train has not ended ${t.switching.cars} car${t.switching.cars === 1 ? "" : "s"} ${minutes(nowMs - t.switching.since)} after the switch to the new one, so nothing lands. Setting its merge engine to old goes back`, "the switch of the merge train hangs")] : []),
       ...t.notices.map((n) => ({ ...check("notice", "warn", n.since, clip(n.text, 300), n.key.startsWith("wait:") ? "the merge train waits for an answer" : "the merge train found a fault"), id: `merge-train:notice:${t.repo}:${n.key.replace(/\s+/g, " ").slice(0, 160)}` })),
     ];
   });

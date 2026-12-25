@@ -1446,6 +1446,13 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
 /** The part of an item's row the Task Runner routing reads (src/runner/core-route.ts): an ItemRow is one. */
 export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "goal" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
 
+/** The other commit of a pull request that was approved or queued after the approval of `sha` at `approvedAt` (ms), or null. */
+export function laterApproval(row: Pick<ItemRow, "mergeQueued" | "approved">, sha: string, approvedAt: number): string | null {
+  const { approved, mergeQueued: queued } = row;
+  if (queued && queued.head !== sha) return queued.head;
+  return approved?.head && approved.head !== sha && Date.parse(approved.at) > approvedAt ? approved.head : null;
+}
+
 /** A pull request approved for merge: goal merge with a merge approval, a person's or the automatic merge rule's. */
 export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean => row.kind === "pr" && row.goal === "merge" && row.approved !== null;
 
