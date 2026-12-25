@@ -265,7 +265,7 @@ export class FakeGithub {
         else if (what === "pullRequest") repository[alias!] = p ? { state: p.state, isDraft: false, baseRefName: s.branch, headRefOid: now!.head, updatedAt: now!.updatedAt, asked: { nodes: p.reviews ?? [], pageInfo: { hasNextPage: false } } } : car ? { timelineItems: past(car.reopened) } : null;
         else {
           const branch = /headRefName: "([^"]+)"/.exec(args!)![1];
-          repository[alias!] = { nodes: Object.values(s.cars).filter((c) => c.branch === branch).toReversed().map((c) => ({ number: c.number, state: c.state, createdAt: c.createdAt, headRefOid: c.sha, isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: c.base, timelineItems: past(c.reopened) })) };
+          repository[alias!] = { nodes: Object.values(s.cars).filter((c) => c.branch === branch).toReversed().map((c) => ({ number: c.number, state: c.state, createdAt: c.createdAt, headRefOid: c.sha, isCrossRepository: false, mergeable: "MERGEABLE", baseRefName: s.branch, baseRefOid: c.base, timelineItems: past(c.reopened) })) };
         }
       }
       if (!Object.keys(repository).length) { this.counts.unknown.push(`graphql ${q.replace(/\s+/g, " ").slice(0, 120)}`); throw new Error("the replay has no answer for this query"); }
