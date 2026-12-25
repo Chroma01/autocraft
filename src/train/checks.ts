@@ -88,9 +88,11 @@ export function goneSince(signature: string, tip: Tip | undefined, train: Train)
   if (tip?.checks.is !== "known") return [];
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const attempts = (want && expectedCheck(tip.checks.value, want)?.attempts) ?? [];
-  const at = attempts.findLastIndex(isOfTree(tip)), last = attempts[at];
+  // By when they ended: the attempts of several workflow runs are not in the order of time.
+  const ended = (attempt: Attempt) => attempt.endedAt ?? Infinity;
+  const last = attempts.filter(isOfTree(tip)).toSorted((a, b) => ended(a) - ended(b)).at(-1);
   // A later run that shows it, or that nobody has read yet, speaks against that, whatever it was merged with.
-  return want && last && result(last)?.complete ? failuresIn(signature).filter((one) => !attempts.slice(at).some((attempt) => finished(attempt) && (hasFailure(one, want.name, attempt) || (attempt.state === "failed" && !result(attempt))))) : [];
+  return want && last && result(last)?.complete ? failuresIn(signature).filter((one) => !attempts.filter((attempt) => ended(attempt) >= ended(last)).some((attempt) => finished(attempt) && (hasFailure(one, want.name, attempt) || (attempt.state === "failed" && !result(attempt))))) : [];
 }
 
 /** Whether the last run of the check that failed so tested this commit itself. */

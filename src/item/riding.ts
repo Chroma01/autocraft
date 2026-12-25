@@ -3,7 +3,7 @@
 // with the newer commits, which are reviewed at once and land through a car of their own.
 import { settledFindings } from "../task/outside.ts";
 import type { Task, TaskSpec } from "../task/contract.ts";
-import { AUTO_RULE, askedByPerson, sameApproval, type By, type Facts, type ItemRow, type MergeLanded, type MergeRiding, type Next, type Part } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, sameApproval, type By, type Facts, type ItemRow, type LandedVersion, type MergeLanded, type MergeRiding, type Next, type Part } from "./contract.ts";
 import { sensitiveSays } from "./next.ts";
 
 type PrFacts = Extract<Facts, { kind: "pr" }>;
@@ -71,12 +71,13 @@ const listedIn = (parts: readonly Part[]): Part[] => parts.filter((p) => p.state
 
 /**
  * ItemRow.mergeLanded once car `car` landed the approved version `l`: by the ride in that car, the row's own or, when the row lost it
- * before it heard of the landing (closed meanwhile), the train's. With neither, the push came during the landing and nothing on the
- * row is of the newer commits yet.
+ * before it heard of the landing (closed meanwhile), the train's. With neither, by what the train says of the version: an approval on the
+ * row that is not the landed one's is of the newer commits, and work that covers the head now is theirs.
  */
-export function landedOf(row: ItemRow, car: number, l: { head: string; sha: string; base: string; ride?: MergeRiding }, at: string): MergeLanded {
+export function landedOf(row: ItemRow, car: number, l: LandedVersion, at: string): MergeLanded {
   const ride = row.mergeRiding?.car === car && row.mergeRiding.head === l.head ? row.mergeRiding : l.ride;
-  const { approved, since, newer, listed } = ride ?? { approved: row.approved, since: at, newer: [], listed: listedIn(row.parts) };
+  const own = l.approved && Date.parse(row.approved?.at ?? "") !== Date.parse(l.approved.at) ? { ...l.approved, via: l.approved.login === AUTO_RULE ? "auto" as const : "github" as const, head: l.head } : row.approved;
+  const { approved, since, newer, listed } = ride ?? { approved: own, since: at, newer: l.now ? [l.now] : [], listed: listedIn(row.parts) };
   return { head: l.head, sha: l.sha, base: l.base, at, approved, since, newer, listed };
 }
 

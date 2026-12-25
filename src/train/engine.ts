@@ -44,6 +44,12 @@ export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: s
   await wakeMergeLane(db, repo, iso(Date.now()));
 }
 
+/** The engine set for the repo, and whether the new one still has it: a pass ends its cars first (engineAdapter). */
+export async function engineText(db: Db, repo: string): Promise<string> {
+  const [set, state] = await db.together(() => Promise.all([mergeEngineOf(db, repo), engineState(db, repo)]));
+  return set !== "new" && state.engine === "new" ? `${set} (the new one still runs: its cars end at the next merge pass)` : set;
+}
+
 export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
   const old = deps.old ?? mergeAdapter, parts = deps.parts ?? serviceParts, log = deps.log ?? console.log;
   const drain = deps.drain ?? ((db, repo, o) => trainPass(db, repo, [], o));

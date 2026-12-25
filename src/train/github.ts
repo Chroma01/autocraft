@@ -268,8 +268,8 @@ export class TrainWrites {
     const done = await inGroup(group, check.post);
     const ended = await endGroup(this.w, group, { statements: check.rows(), locks: [] }).then(() => null, (error: unknown) => unknown(error));
     if (!done.ok) {
-      // GitHub may have it although its answer was lost.
-      if (!done.denied) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });
+      // GitHub may have it although its answer was lost. The run may be completed then, and only a new one is in progress again.
+      if (!done.denied) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: null });
       return unknown(`the merge check could not be posted: ${done.reason}`);
     }
     const merged = ended ?? await land().catch((error: unknown) => unknown(error));

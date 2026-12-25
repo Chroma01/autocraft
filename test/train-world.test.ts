@@ -330,11 +330,12 @@ test("a hold that comes while a landing is prepared stops it, and the merge chec
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
   await approve(s.w, rows.entries[0]!.pr);
   await saveSettings(s.w.db, [{ key: REPO_SETTINGS.mergeCheck.name, repo: "app", value: "on" }], "test");
-  const checks: string[] = [];
+  const checks: string[] = [], runs: boolean[] = [];
   let onSuccess = async () => {}, lost = false;
   const exec: Exec = async (cmd, args, opts) => {
     if (args.some((arg) => arg.endsWith("/check-runs") || arg.includes("/check-runs/")) && opts?.input) {
       checks.push((JSON.parse(String(opts.input)) as { status: string }).status);
+      runs.push(args.some((arg) => arg.endsWith("/check-runs")));
       if (checks.at(-1) === "completed") await onSuccess();
       if (checks.at(-1) === "completed" && lost) { await s.reach.exec(cmd, args, opts); return no(502); }
     }
@@ -355,6 +356,7 @@ test("a hold that comes while a landing is prepared stops it, and the merge chec
   lost = true;
   assert.equal((await writes.merge(merge)).is, "unknown", "GitHub's answer to the check was lost");
   assert.deepEqual([checks.splice(0).at(-1), s.main()], ["in_progress", s.base]);
+  assert.equal(runs.at(-1), true, "a run that may be completed is not reopened: a new one is made");
   lost = false;
   assert.equal((await writes.merge({ ...merge, over: ["test"], onto: sha })).is, "unknown", "the default branch is not where the car was judged");
   assert.deepEqual(checks.splice(0), ["completed", "in_progress"]);

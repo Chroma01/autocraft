@@ -779,6 +779,8 @@ export type MergeRiding = {
  * parts, and what tells its tasks from those of the newer commits (src/item/riding.ts ofLanded).
  */
 export type MergeLanded = { head: string; sha: string; base: string; at: string; approved: By | null } & Pick<MergeRiding, "since" | "newer" | "listed">;
+/** A version a car landed while the PR has newer commits (MergeEvent `left-car`). `now`: the PR's head; `approved`: whose approval the version landed on. */
+export type LandedVersion = { head: string; sha: string; base: string; ride?: MergeRiding; approved?: Pick<By, "login" | "at">; now?: string };
 
 /**
  * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the

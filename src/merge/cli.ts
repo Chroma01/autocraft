@@ -96,9 +96,9 @@ export const commands = {
       }
       if (a.sub === "engine" && a.rest.length <= 1 && ["old", "shadow", "new", undefined].includes(a.rest[0])) {
         // Loaded here: src/train is built on this directory.
-        const { mergeEngineOf, setMergeEngine } = await import("../train/engine.ts");
+        const { engineText, setMergeEngine } = await import("../train/engine.ts");
         if (a.rest[0]) await setMergeEngine(db, a.repo, a.rest[0] as "old" | "shadow" | "new", "cli");
-        console.log(`${shown}: merge engine ${await mergeEngineOf(db, a.repo)}`);
+        console.log(`${shown}: merge engine ${await engineText(db, a.repo)}`);
         return;
       }
       throw new Error(USAGE);

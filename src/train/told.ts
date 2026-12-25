@@ -25,6 +25,9 @@ function failing(signature: string): FailingTest[] {
   return tests.map((id) => ({ id: id.startsWith("(") ? check : id, check }));
 }
 
+/** What the item core cannot know of a landed version whose ride its row has lost (src/item/riding.ts landedOf). */
+const version = (e: Entry, now: string) => ({ approved: { login: e.approval.by, at: new Date(e.approval.at).toISOString() }, now });
+
 /** `reads`: the newest read of each entry's PR. */
 export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<number, PrRead>, head: string | null = null): Told {
   const made = actions.flatMap((a) => (a.do === "cars" ? a.insert.map((c) => c.id) : []));
@@ -65,7 +68,7 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
       const e = entry.get(a.entry), read = reads[a.entry];
       if (e && read && read.state !== "merged" && read.head !== e.sha) {
         // The merge that brought it there is found in the history of the head.
-        events.push({ kind: "left-car", item: item(e), car: numbers[e.carId ?? ""] ?? 0, reason: "its approved version is in the default branch", landed: { head: e.sha, sha: head ?? rows.seenHead ?? e.sha, base: builtOn(e) || (read.without ?? "") } });
+        events.push({ kind: "left-car", item: item(e), car: numbers[e.carId ?? ""] ?? 0, reason: "its approved version is in the default branch", landed: { head: e.sha, sha: head ?? rows.seenHead ?? e.sha, base: builtOn(e) || (read.without ?? ""), ...version(e, read.head) } });
       } else left(e, "its commit is in the default branch");
     } else if (a.do === "landed") {
       const landed = rows.cars.filter((c) => a.cars.includes(c.id));
@@ -76,7 +79,7 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
           const e = entry.get(id), read = reads[id], number = numbers[car.id];
           if (!e || e.state !== "riding" || out.has(id)) continue;
           if (read && read.state !== "merged" && read.head !== e.sha) {
-            if (number !== undefined) events.push({ kind: "left-car", item: item(e), car: number, reason: "its approved version landed", landed: { head: e.sha, sha, base } });
+            if (number !== undefined) events.push({ kind: "left-car", item: item(e), car: number, reason: "its approved version landed", landed: { head: e.sha, sha, base, ...version(e, read.head) } });
           } else events.push({ kind: "merged", item: item(e), head: e.sha, sha, by: null });
         }
       }
