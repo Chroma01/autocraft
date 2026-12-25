@@ -51,11 +51,11 @@ const git = (dir: string, args: string[], input = "", env: Record<string, string
 
 /** A bare repository that reads the objects of `from` where it has none of its own. */
 function bareOver(dir: string, from: string): void {
+  // Without the real merge bases git finds conflicts that the real train never met.
+  assert.ok(!existsSync(join(from, "shallow")), `${from} is a shallow clone: the replay needs its full history`);
   mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "--bare", "--quiet", dir]);
   writeFileSync(join(dir, "objects/info/alternates"), `${join(from, "objects")}\n`);
-  if (existsSync(join(from, "shallow"))) copyFileSync(join(from, "shallow"), join(dir, "shallow"));
-  git(dir, ["config", "receive.shallowUpdate", "true"]);
 }
 
 /** The tree of `at` with these files, each `mode blob`. */
@@ -318,13 +318,12 @@ async function check(r: Replay, ended: boolean, events: Event[]): Promise<string
   const entries = (await r.db.prepare("SELECT id, pr, sha, state, out_reason, out_evidence FROM train_entries WHERE repo = ? ORDER BY id").all(REPO) as { id: number; pr: number; sha: string; state: string; out_reason: string | null; out_evidence: string | null }[]).map((e) => ({ ...e, id: Number(e.id), pr: Number(e.pr) }));
   const cars = (await r.db.prepare("SELECT id, kind, members, state, end_cause, replaces FROM train_cars WHERE repo = ? ORDER BY created_at, id").all(REPO) as { id: string; kind: string; members: string; state: string; end_cause: string | null; replaces: string | null }[]).map((c) => ({ ...c, members: JSON.parse(c.members) as number[] }));
   const pr = new Map(entries.map((e) => [e.id, e.pr])), outs = entries.filter((e) => e.state === "out"), first = cars.find((c) => c.kind === "train"), culprit = entries.find((e) => e.pr === r.data.culprit)?.id;
-  // What conflicts in a file that only a person may write goes out for that, once.
-  const personal = new Set(outs.filter((e) => e.out_reason === "conflict" && e.out_evidence?.includes("only a person may write")).map((e) => e.pr));
   const names = (ids: number[]) => ids.map((id) => `#${pr.get(id)}`).slice(0, 12).join(", ");
   holds(ended, "the train is not empty at the end of the time");
   holds(!events.length && !s.kills.length, `the scenario did not happen in full: ${[...events.map((e) => e.name), ...s.kills.map((k) => `no process was killed at ${k.match}`)].join("; ")}`);
-  holds(outs.length === 1 + personal.size && outs.every((e) => e.pr === r.data.culprit || personal.has(e.pr)), `out: ${outs.map((e) => `#${e.pr} (${e.out_reason}: ${e.out_evidence?.slice(0, 80)})`).join("; ") || "nobody"}`);
-  const missing = entries.filter((e) => e.id !== culprit && !personal.has(e.pr) && e.state !== "landed");
+  // The real car's conflicts are in manifests and lockfiles, which a session or the train itself may write.
+  holds(outs.length === 1 && outs[0]!.pr === r.data.culprit, `out: ${outs.map((e) => `#${e.pr} (${e.out_reason}: ${e.out_evidence?.slice(0, 80)})`).join("; ") || "nobody"}`);
+  const missing = entries.filter((e) => e.id !== culprit && e.state !== "landed");
   holds(!missing.length && entries.length >= r.all.length, `not landed: ${names(missing.map((e) => e.id))} (${missing.length}); ${entries.length} entries for ${r.all.length} PRs`);
   const heirs = cars.filter((c) => c.kind === "train" && c.replaces === first?.id), rest = first?.members.filter((id) => id !== culprit) ?? [];
   holds(heirs.length === 1, `${heirs.length} successors of the first car`);
@@ -337,8 +336,11 @@ async function check(r: Replay, ended: boolean, events: Event[]): Promise<string
   holds((worst?.trips ?? 0) <= 20, `the job with the most database round trips made ${worst?.trips}`);
   r.say("==== summary");
   r.say(`${r.reports.length} jobs; longest: ${longest ? text(longest) : "-"}; most round trips: ${worst ? `${text(worst)} (${sites(worst)})` : "-"}`);
+  if (longest) r.say(`  the longest one's git: ${longest.git.slice(0, 6).map(([what, n, ms]) => `${n} ${what} ${(ms / 1000).toFixed(1)} s`).join(", ")}`);
   for (const c of cars) r.say(`  ${c.kind} ${c.id} ${c.state}${c.end_cause ? ` (${c.end_cause})` : ""}${c.replaces ? ` for ${c.replaces}` : ""}: ${c.members.length} PRs`);
   for (const l of s.landings) r.say(`  landed at ${l.at.slice(11, 19)}: ${l.prs.length} PRs (${l.sha.slice(0, 7)})`);
+  const asked = new Map((await r.db.prepare("SELECT number, count(*) AS n FROM tasks WHERE repo = ? AND kind = 'conflict' GROUP BY number").all(REPO) as { number: number; n: number }[]).map((t) => [Number(t.number), Number(t.n)]));
+  r.say(`conflict sessions: ${[...asked].map(([n, times]) => `#${n}${times > 1 ? ` ${times} times` : ""}`).join(", ") || "none"}`);
   const runs = Object.values(s.runs);
   r.say(`CI runs ${runs.length}, reruns ${runs.reduce((n, x) => n + x.attempts.length - 1, 0)}; model calls ${existsSync(join(r.dir, "asked.json")) ? Object.keys(JSON.parse(readFileSync(join(r.dir, "asked.json"), "utf8")) as object).length : 0}; comments ${s.comments.length}`);
   return wrong;
