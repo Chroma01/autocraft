@@ -529,6 +529,32 @@ test("a job that hangs beside the failure is cancelled first, and the rerun has 
   assert.deepEqual(pick(step(live), "rerun").flatMap((act) => act.checks.map((one) => one.name)), ["test", "e2e"]);
 });
 
+test("a check that only some cars run passes when its job is skipped, unless a job broke that it may stand behind", () => {
+  const name = "windows / test 1/2";
+  const lands = (checks: Check[], maySkip = true, want = name) => {
+    const s = oneCar(1, []);
+    s.train.expected.push({ name: want, app: "ci", usualMs: 60 * MIN, ...(maySkip ? { maySkip } : {}) });
+    s.tips = [tip("car1", checks)];
+    return landings(step(s)).length === 1;
+  };
+  const green = check("test", "ok");
+  assert.deepEqual([lands([...green, ...check(name, "ok")]), lands([...green, ...check(name, ["t1"])]), lands(green)], [true, false, false]);
+  assert.deepEqual([lands([...green, ...check("windows", "skipped")]), lands([...green, ...check("windows", "skipped")], false)], [true, false]);
+  assert.deepEqual([lands([...green, ...check("web", "skipped")], true, "web"), lands([...green, ...check("web", "skipped")], false, "web")], [true, false]);
+  assert.equal(lands([...green, ...check("windows", "skipped"), ...check("pick", "setup")]), false, "a job broke that is not on the list");
+  assert.equal(lands([...green, ...check("windows", "skipped"), ...check("windows / build", "runs")]), false, "the workflow was called after all");
+  // The rerun of the job before it has just passed: GitHub starts the skipped job in a moment.
+  const pick_ = (...ago: number[]) => { const one = tip("", check("pick", "setup", "ok")); endedAgo(one, ...ago); return one.checks.is === "known" ? one.checks.value : []; };
+  const old = (() => { const one = endedAgo(tip("", check("windows", "skipped")), 60); return one.checks.is === "known" ? one.checks.value : []; })();
+  assert.deepEqual([lands([...green, ...old, ...pick_(61, 1)]), lands([...green, ...old, ...pick_(61, 30)]), lands([...green, ...old, ...pick_(40, 1)])], [false, true, true]);
+});
+
+test("a run that was skipped says nothing about a failure", () => {
+  const s = oneCar(1, ["setup", "setup", "setup"], { verdicts: [unsure("car1", "test\n(setup)")], tips: [probed("skipped")] });
+  const acts = step(s);
+  assert.deepEqual([outs(acts), pick(acts, "tell")], [[], []]);
+});
+
 test("a wrongly named PR comes back when the failure happens without it", () => {
   const out = { reason: "culprit", evidence: "", failure: { sha: "old", signature: "test\nt1", source: "model" } } as const;
   const culprits = [entry(9, { state: "out", carId: null, out })];

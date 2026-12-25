@@ -1,5 +1,6 @@
 // Reads every attempt of every check on a commit.
 import { apiAll, repoPath, type Reach } from "./ask.ts";
+import { finished } from "./attempts.ts";
 import { known, unknown } from "./git.ts";
 import { readFailure, type CheckRun } from "./logs.ts";
 import type { Answer, Attempt, Check, Tip } from "./types.ts";
@@ -12,11 +13,11 @@ const CONCLUSIONS: Record<string, Attempt["state"]> = {
 };
 const BROKEN = ["failure", "cancelled", "timed_out", "startup_failure"];
 
-export const finished = (attempt: Attempt): boolean => attempt.state !== "queued" && attempt.state !== "running";
-/** Whether an answer lacks attempts that had ended before: an ended attempt never goes away, so the answer is an old one. */
+/** Whether an answer lacks attempts that had ended before: one that ran never goes away, so the answer is an old one. */
 const isOlder = (checks: readonly Check[], had: readonly Check[]): boolean => had.some((before) => {
   const now = checks.find((check) => check.name === before.name && check.app === before.app);
-  return (now?.attempts.filter(finished).length ?? 0) < before.attempts.filter(finished).length;
+  const ran = (check: Check | undefined) => check?.attempts.filter((one) => finished(one) && one.state !== "skipped").length ?? 0;
+  return ran(now) < ran(before);
 });
 const time = (text: string | null): number | null => (text && !Number.isNaN(Date.parse(text)) ? Date.parse(text) : null);
 
@@ -30,9 +31,15 @@ export type Attempts = { name: string; app: string; attempts: Ran[] }[];
  */
 export function attemptsOf(runs: readonly CheckRun[], kindOf: (suite: number) => string): Attempts {
   const kinds = new Map<string, { name: string; app: string; kind: string; attempts: Ran[] }>();
-  for (const run of runs.toSorted((a, b) => a.id - b.id)) {
+  const suiteOf = (run: CheckRun) => run.check_suite?.id ?? 0;
+  const broken = new Set(runs.filter((run) => BROKEN.includes(run.conclusion ?? "")).map(suiteOf));
+  // A label starts a workflow whose jobs are all skipped. That says nothing of a check that another workflow run really runs.
+  const elsewhere = Map.groupBy(runs.filter((run) => run.conclusion !== "skipped"), (run) => run.name);
+  const isIdle = (run: CheckRun) => run.conclusion === "skipped" && !broken.has(suiteOf(run))
+    && (elsewhere.get(run.name) ?? []).some((other) => other.app?.slug === run.app?.slug && suiteOf(other) !== suiteOf(run));
+  for (const run of runs.filter((one) => !isIdle(one)).toSorted((a, b) => a.id - b.id)) {
     const app = run.app?.slug === "github-actions" ? "github-actions" : "";
-    const kind = kindOf(run.check_suite?.id ?? 0);
+    const kind = kindOf(suiteOf(run));
     const key = `${kind}\n${app}\n${run.name}`;
     const check = kinds.get(key) ?? { name: run.name, app, kind, attempts: [] };
     kinds.set(key, check);
@@ -42,13 +49,7 @@ export function attemptsOf(runs: readonly CheckRun[], kindOf: (suite: number) =>
     const attempt = { n: check.attempts.length + 1, state, startedAt: state === "queued" ? null : time(run.started_at), endedAt: run.status === "completed" ? time(run.completed_at) : null, failure: null };
     check.attempts.push({ attempt, run });
   }
-  // A job is skipped behind one that broke, or because its own condition says it is not needed. GitHub counts the second as passed.
   const all = [...kinds.values()];
-  for (const { kind, attempts } of all)
-    for (const { attempt } of attempts) {
-      const beside = all.filter((other) => other.kind === kind).map((other) => other.attempts[Math.min(attempt.n, other.attempts.length) - 1]!.run);
-      if (attempt.state === "skipped" && !beside.some((other) => BROKEN.includes(other.conclusion ?? ""))) attempt.state = "success";
-    }
   const standing = ({ attempts }: { attempts: Ran[] }) => { const { state } = attempts.at(-1)!.attempt; return state === "success" ? 0 : state === "queued" || state === "running" ? 2 : 1; };
   return [...Map.groupBy(all, (check) => `${check.app}\n${check.name}`).values()].map((same) => {
     const attempts = same.toSorted((a, b) => standing(a) - standing(b)).flatMap((check) => check.attempts);

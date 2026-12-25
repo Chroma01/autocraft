@@ -1,7 +1,8 @@
 // Reads what only the outside knows: the default branch, the state of each commit of the train, the PRs. Never throws: what could not be
 // read completely, or is older than what we know, is unknown.
 import { api, graph, repoPath, type Reach } from "./ask.ts";
-import { finished, readChecks, type Statuses } from "./checks-read.ts";
+import { readChecks, type Statuses } from "./checks-read.ts";
+import { callerOf, finished } from "./attempts.ts";
 import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
 import { readPulls } from "./pulls.ts";
@@ -95,6 +96,7 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise
   const open = rows.tips.filter((tip) => live.has(tip.sha) || !settled(tip));
   const said = await graph<object>(reach, new Map(open.flatMap((tip) => tipParts(tip.sha))));
   const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
+  for (const { name, maySkip } of rows.train.expected) if (maySkip) wanted.add(callerOf(name));
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
     const { pull, clashes } = pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);
     const [now, state] = await Promise.all([readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted), againstHead(reach, tip, head, clashes)]);

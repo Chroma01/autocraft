@@ -10,7 +10,8 @@ import { landingCheck, mergeCheckOn, reopenMergeCheck } from "../merge/check.ts"
 import { slugOf } from "../owners.ts";
 import { apiAll, graph, repoPath, saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
-import { finished, readAttempts } from "./checks-read.ts";
+import { finished } from "./attempts.ts";
+import { readAttempts } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
 import { carBranch, type Rows } from "./io.ts";
 import { FOR_GOOD } from "./retry.ts";
