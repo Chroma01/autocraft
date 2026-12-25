@@ -202,6 +202,11 @@ export class Checker {
       // Also a failure that its log does not show must be one of the default branch.
       const fails = (test: string) => [...world.runs.values()].some((run) =>
         run.jobs.get(want.name)?.some((a) => root.has(a.tree) && a.end <= now && a.failure?.stage === "tests" && a.failure.tests.includes(test)));
+      // What the default branch has repaired for longer than anybody may take to see it, a landing must not break again.
+      const seen = world.main.filter((m, i) => m.at <= now && (world.main[i + 1]?.at ?? Infinity) >= now - (sim.faults.on.has("stale") ? LAG : 1.5 * MIN)).map((m) => m.commit.has);
+      const breaks = (has: bigint, test: string) => world.broken(has).some((d) => d.check === want.name && d.test === test);
+      const again = tests?.filter((test) => breaks(world.get(car.tip.sha).has | world.head().has, test) && !seen.some((has) => breaks(has, test))) ?? [];
+      if (again.length) this.fail("14 repaired", `car ${car.id} lands and breaks ${again.join()} of ${want.name}, which the default branch had repaired`);
       if (!tests || world.lacked(car.tip.sha, now) === "content" || !tests.every(fails)) this.fail("3 green", `car ${car.id} is merged with ${want.name} ${last?.state ?? "missing"}: ${tests?.join() ?? "it ran no tests"}`);
     }
   }
