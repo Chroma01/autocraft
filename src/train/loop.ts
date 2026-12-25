@@ -19,7 +19,7 @@ export type StepOptions = Parts & {
   cleanOnly?: boolean;
 };
 /** `again`: the next step has something to do at once. `wakeAt`: when it has at the latest, in ms. */
-export type Step = { again: boolean; wakeAt: number | null; cars: Told["cars"]; queue: Loaded["queue"] };
+export type Step = { again: boolean; /** It wrote little, so that the job has room for the next step. */ light: boolean; wakeAt: number | null; cars: Told["cars"]; queue: Loaded["queue"] };
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const SETTLE_MS = [2 * 60_000, 10 * 60_000] as const;
@@ -54,7 +54,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   if (broken) {
     o.log(`merge train ${repo}: ${broken}; nothing lands here until an operator sets the engine again`);
     await store.results(db, rows, [{ is: "violation", text: broken }], now);
-    return { again: false, wakeAt: null, cars: before, queue };
+    return { again: false, light: false, wakeAt: null, cars: before, queue };
   }
   let after: Rows = rows;
   let cars: Told["cars"] = before;
@@ -63,7 +63,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     const told = toldOf(rows, actions, reads);
     if (!(await store.intents(db, { ...rows, reads }, actions, now, told))) {
       o.log(`merge train ${repo}: another step was first`);
-      return { again: true, wakeAt: null, cars, queue };
+      return { again: true, light: false, wakeAt: null, cars, queue };
     }
     after = { ...rows, train: { ...rows.train, version: rows.train.version + 1 } };
     if (told.events.length || told.cars.length) cars = [...before, ...await deliver(db, repo, o.now())];
@@ -73,7 +73,8 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   const results = [...seen, ...did];
   if (results.length) await store.results(db, after, results, o.now());
   const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
-  return { again, wakeAt: nextAt(rows, actions, started), cars, queue };
+  const light = !before.length && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
+  return { again, light, wakeAt: nextAt(rows, actions, started), cars, queue };
 }
 
 /** The snapshot decide reads: the rows, with what the outside says now. */

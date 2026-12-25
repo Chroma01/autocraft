@@ -1,6 +1,7 @@
 // Carries out a step's actions, runs the jobs and sends the outbox. Never throws: a write that failed in a way nobody expected is
 // unknown, and the next step tries it again by the retry rule.
 import { claimWaits, jobWait } from "../data/train/index.ts";
+import type { Writer } from "../github/write.ts";
 import type { Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { known, unknown } from "./git.ts";
@@ -25,7 +26,7 @@ const SEND_MS = 5 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 
 export type { Runs };
-export type ActDeps = { reach: Reach; runs?: Runs; work?: typeof workOn; holdMs?: number };
+export type ActDeps = { reach: Reach; runs?: Runs; work?: typeof workOn; holdMs?: number; writer?: Partial<Writer> };
 
 /** Builds a car and pushes it, before any row names it. */
 async function buildJob(reach: Reach, rows: Rows, job: Extract<Job, { kind: "build" }>): Promise<Done> {
@@ -94,15 +95,16 @@ export const actOf = (deps: ActDeps): Act => {
       const told = actions.flatMap((action) => (action.do === "tell" && !rows.told.includes(action.row.key) ? [action.row] : []));
       const all = [...rows.unsent, ...told];
       for (const row of all) if (row.pr === null && isOver(rows, row, now)) results.push({ is: "sent", key: row.key });
-      const unsent = all.flatMap((row) => (row.pr !== null && due(waits.get(`send:${row.key}`), now) ? [{ ...row, pr: row.pr }] : [])).slice(0, COMMENTS);
+      const outside = actions.filter(isOutside).toSorted((a, b) => ORDER.indexOf(a.do) - ORDER.indexOf(b.do));
+      // A landing and the reads before it do not wait for comments: they go out with a later step.
+      const unsent = outside.some((action) => action.do === "read" || action.do === "merge") ? [] : all.flatMap((row) => (row.pr !== null && due(waits.get(`send:${row.key}`), now) ? [{ ...row, pr: row.pr }] : [])).slice(0, COMMENTS);
       // Two passes may run at once: each job has one process that runs it, each comment one that sends it.
       const from = Date.now(), until = from + running.holdMs;
       const mine = await claimWaits(reach.db, rows.repo, [...jobs.map((job) => ({ what: jobWait(job.key), until })), ...unsent.map((row) => ({ what: `send:${row.key}`, until: from + SEND_MS }))], from)
         .catch((error: unknown) => { reach.log?.(`merge train ${rows.repo}: no job was started and no comment sent: ${String(error)}`); return new Set<string>(); });
       const starting = jobs.filter((job) => mine.has(jobWait(job.key))), comments = unsent.filter((row) => mine.has(`send:${row.key}`));
       running.hold(rows.repo, starting, until);
-      const outside = actions.filter(isOutside).toSorted((a, b) => ORDER.indexOf(a.do) - ORDER.indexOf(b.do));
-      const writes = new TrainWrites(reach, rows);
+      const writes = new TrainWrites(reach, rows, deps.writer);
       await writes.together(outside, comments, async (within) => {
         for (const action of outside) {
           const { answer, results: more } = await within(() => carryOut(rows, writes, action, now)).catch((error: unknown) => ({ answer: unknown(error), results: [] }));

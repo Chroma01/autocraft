@@ -732,7 +732,8 @@ export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?
 /** Begins more writes of the group that the caller runs in (inGroup), once it is known which; without one, or for a single write, each begins on its own. */
 async function beginInGroup(w: Writer, rows: readonly PlannedWrite[]): Promise<void> {
   const group = sending.getStore()?.group;
-  if (group && rows.length > 1) await beginGroup(w, rows, undefined, group);
+  const more = group ? rows.filter((r) => !group.begun.has(plannedKey(r.action, r.target, r.details))) : [];
+  if (more.length > 1) await beginGroup(w, more, undefined, group);
 }
 
 /** Runs `fn`, whose writes take the group's rows and hold their results until endGroup. */

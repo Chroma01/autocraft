@@ -101,7 +101,7 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
         return { events: [], batches, wakeAt: iso(outside.now() + 5 * 60_000) };
       }
       batches.push(...did.cars.map((c) => ({ repo, batch: c.car, change: c.change })));
-      if (did.again && n < STEPS && !(await o.timeUp?.())) continue;
+      if (did.again && did.light && n < STEPS && !(await o.timeUp?.())) continue;
       return { events: [], batches, ...(did.again ? { left: true as const } : {}), queued: did.queue.map(queueMark), ...(did.wakeAt === null ? {} : { wakeAt: iso(did.wakeAt) }) };
     }
   }

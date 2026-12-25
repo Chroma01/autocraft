@@ -44,6 +44,10 @@ async function setup(n: number) {
     repo: "app", number: pr, kind: "pr", state: "waiting", goal: "merge", approved_by: "mira", approved_at: T0, accepted_head: head(pr), wait_kind: "ci", wait_ref: "queue:app", wait_since: T0,
     wait_detail: JSON.stringify({ head: head(pr), running: [], failed: [] }), merge_head: head(pr), merge_mode: "batch", merge_queued_at: T0, updated_at: T0,
   })) as never));
+  await db.prepare("UPDATE items SET base_ref = 'main'").run();
+  // A review of each has ended, or the core starts one before anything else.
+  for (const pr of prs) await db.prepare("INSERT INTO tasks (repo, number, kind, scope, head_at_start, state, outcome, result, created_at, ended_at) VALUES ('app', ?, 'review', 'full', ?, 'done', 'replied', ?, ?, ?)")
+    .run(pr, head(pr), JSON.stringify({ summary: "fine", findings: [], reviewedHead: head(pr) }), T0, T0);
   await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   await saveSettings(db, [{ key: REPO_SETTINGS.mergeEngine.name, repo: "app", value: "new" }], "test");
   const entries = prs.map((pr) => ({ id: pr, pr, sha: head(pr), seq: pr, state: "waiting" }) as Entry);
@@ -64,7 +68,8 @@ async function setup(n: number) {
   };
   const sessions = async (pr: number) => (await tasksOf(db, { repo: "app", number: pr })).filter((task) => task.kind === "conflict");
   const until = async <T>(what: string, read: () => Promise<T | undefined | false>): Promise<T> => {
-    for (const stop = Date.now() + 20_000; Date.now() < stop; await new Promise((next) => setTimeout(next, EVERY))) { const got = await read(); if (got) return got; }
+    for (const stop = Date.now() + 5_000; Date.now() < stop; await new Promise((next) => setTimeout(next, EVERY))) { const got = await read(); if (got) return got; }
+    if (process.env.DEBUG_CORE) console.error(JSON.stringify([await w.rows("SELECT * FROM item_state"), await w.rows("SELECT * FROM item_events"), await w.rows("SELECT * FROM tasks")], null, 1));
     throw new Error(`not seen: ${what}`);
   };
   /** A session ends with its merge onto its base. */

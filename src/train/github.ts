@@ -88,7 +88,14 @@ export class TrainWrites {
   private async plan(actions: readonly Action[], comments: readonly Telling[]): Promise<PlannedWrite[]> {
     const { repo } = this.rows, planned: Promise<PlannedWrite>[] = [];
     const about = actions.flatMap((one) => (one.do === "open" || one.do === "delete branch" ? [one] : []));
-    this.seen = about.length ? await this.pullsOf(about.map((one) => one.sha)) : new Map();
+    const ending = actions.flatMap((one) => (one.do === "cancel" ? [one.sha] : []));
+    const [seen, cleaning] = [about.length ? await this.pullsOf(about.map((one) => one.sha)) : new Map<string, Answer<Pull[]>>(), ending.length ? await this.cleaning() : null];
+    this.seen = seen;
+    if (cleaning?.is === "known") await Promise.all(ending.map(async (sha) => {
+      const open = await openRunsAt(this.w, cleaning.value, this.reach.exec, { repo, head: sha });
+      this.running.set(sha, open);
+      if ("runs" in open) planned.push(...open.runs.map((run) => plannedWrite.cancel(this.w, cleaning.value, { repo, head: sha }, run)));
+    }));
     for (const one of about) {
       const pulls = this.seen.get(one.sha)!;
       if (pulls.is !== "known") continue;
@@ -120,6 +127,7 @@ export class TrainWrites {
 
   /** What the plan of this step read of the branches it writes to: each write uses it once. */
   private seen = new Map<string, Answer<Pull[]>>();
+  private readonly running = new Map<string, Awaited<ReturnType<typeof openRunsAt>>>();
   /** The PRs of a commit's branch, the newest first. */
   private async pulls(sha: string): Promise<Answer<Pull[]>> {
     const seen = this.seen.get(sha);
@@ -309,7 +317,8 @@ export class TrainWrites {
     const cleaning = await this.cleaning();
     if (cleaning.is !== "known") return cleaning;
     const grant = cleaning.value;
-    const open = await openRunsAt(this.w, grant, this.reach.exec, { repo, head: sha });
+    const open = this.running.get(sha) ?? await openRunsAt(this.w, grant, this.reach.exec, { repo, head: sha });
+    this.running.delete(sha);
     if ("off" in open) return saidNo(open.off);
     const done = await ghCancelRuns(this.w, grant, this.reach.exec, { repo, head: sha }, open.runs.filter((run) => !only || only.includes(run)));
     return "off" in done ? saidNo(done.off) : known(null);
