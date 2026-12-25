@@ -576,6 +576,26 @@ test("a pull request's run proves a test broken, but fine only with a full run o
   assert.deepEqual(above(endedAgo(probed("ok"), 100)), [[], [["probe", "car1"]]]);
 });
 
+test("a car passed over a failure lands on a moved head only while that head has the failure too; else the head is merged in and tested", () => {
+  const moved = (run: Tip | null, own: Run[] = [["t1"], ["t1"]], waited = 0) => {
+    const s = oneCar(2, own, { head: known(commit("main1")), tips: [probed(["t1"]), ...(run ? [run] : [])] });
+    s.tips[0] = tip("car1", check("test", ...own), { behind: known("content") });
+    if (waited) s.waits = [tried(undefined, "still:car1", NOW - waited * MIN)];
+    return s;
+  };
+  const headRun = (...runs: Run[]) => probeOf("main1", check("test", ...runs), "main1");
+  const synced = (s: Snapshot) => untilCars(s).insert.map((one) => [one.on, one.sync?.sha, one.members]);
+  assert.deepEqual(landings(step(moved(headRun(["t1", "t2"])))), ["1.1"]);
+  assert.deepEqual([landings(step(moved(headRun("ok")))), synced(moved(headRun("ok")))], [[], [["car1", "main1", []]]]);
+  // Its run is to come, or did not reach the tests: wait for it as long as it usually takes, then test here.
+  for (const run of [null, headRun("runs"), headRun("setup"), tip("main1", check("test", ["t1"]))]) {
+    assert.deepEqual(step(moved(run)).filter((act) => act.do !== "tell").map((act) => act.do === "wait" && act.wait), ["still:car1"]);
+    assert.deepEqual([landings(step(moved(run, undefined, 61))), synced(moved(run, undefined, 61))], [[], [["car1", "main1", []]]]);
+  }
+  // A green car has nothing to pass over, and lands on any head.
+  assert.deepEqual(landings(step(moved(null, ["ok"]))), ["1.1"]);
+});
+
 test("over a base that breaks earlier a failed test is tried a few times more, not for ever, and a person hears what is known", () => {
   const acts = (times: number) => step(oneCar(2, Array.from({ length: times }, () => ["t1"]), { verdicts: [unsure("car1")], tips: [probed("build")] }));
   assert.deepEqual([pick(acts(2), "rerun").length, pick(acts(9), "rerun").length, outs(acts(9))], [1, 0, []]);

@@ -3,13 +3,14 @@
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
 import { baselineOf, failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
-import { conflictExit, culpritExit, exitOf, landingBar, mergedOutside } from "./eligible.ts";
+import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
+import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseTrees, baseUnknown, causes, codeUnder, entryOf, failsFromOutside, firstSeen, isLive, isOut, jobKey, logsGivenUp, look, mayTry,
-  nextId, no, proof, proofOn, pullOf, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
+  DAY_MS, ask, baseTrees, causes, codeUnder, entryOf, failsFromOutside, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof,
+  proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
@@ -29,92 +30,6 @@ export function decide(s: Snapshot, now: number): Action[] {
   startRuns(v);
   keepHouse(v, (at) => mayLand(v, at).is === "stale");
   return v.acts;
-}
-
-// ---- landing ----
-
-/** A merge was asked for: did it happen? The pull request's own state is the only proof. */
-function finishLanding(v: View): boolean {
-  const merged = v.line.findLastIndex(({ tip }) => pullOf(tip)?.state === "merged");
-  if (merged >= 0) {
-    const cars = v.line.slice(0, merged + 1).map(({ car }) => car);
-    v.acts.push({ do: "landed", cars: cars.map((car) => car.id), why: `the pull request of ${cars.at(-1)?.tip.sha} is merged` });
-    for (const id of cars.flatMap((car) => riders(v, car))) {
-      const [entry, read] = [entryOf(v, id), readOf(v, id)];
-      if (!entry || !read || read.state === "merged" || read.head === entry.sha) continue;
-      tell(v, `landed:${id}`, entry.pr, `${entry.sha} has landed. The PR stays open with the commits pushed after it.`, `its head is ${read.head}`);
-    }
-    return true;
-  }
-  const at = v.line.findIndex(({ car }) => car.state === "landing");
-  const landing = v.line[at];
-  if (!landing) return false;
-  if (landing.tip?.pull.is !== "known") return true;
-  const back = (why: string) => v.acts.push({ do: "car state", car: landing.car.id, to: "testing", why });
-  const last = v.s.waits.find((one) => one.what === `merge:${landing.car.id}`)?.last;
-  const rule = mayLand(v, at);
-  const due = mayTry(v, `merge:${landing.car.id}`);
-  if (last?.is === "refused") back(`GitHub refused the merge: ${last.text}`);
-  else if (rule.is === "no") back(rule.why);
-  else if (rule.is === "stale") readAgain(v, landing.car, rule.entries);
-  else if (rule.is === "unknown" && due) back("it is not merged, and something it needs cannot be read now");
-  else if (rule.is === "yes" && due) merge(v, landing.car, rule, "the merge was asked for and has not happened");
-  return true;
-}
-
-type Landing = { is: "yes"; pull: number; over: string[] } | { is: "no"; why: string } | { is: "stale"; entries: number[] } | { is: "unknown" };
-
-/** The five conditions of a landing. "No" is a known fact against it. */
-function mayLand(v: View, at: number): Landing {
-  const { train, rooted, landedToday, prs } = v.s;
-  const one = v.line[at];
-  if (!one?.reading || one.tip?.pull.is !== "known") return { is: "unknown" };
-  const pull = one.tip.pull.value;
-  const { conflict, behind } = one.tip;
-  const bars = v.line.slice(0, at + 1).flatMap(({ car }) => car.members).map((id) => {
-    const entry = entryOf(v, id);
-    return { id, bar: entry ? landingBar(entry, prs[id], train.branch, v.now) : ("unknown" as const) };
-  });
-  const exit = bars.find(({ id, bar }) => bar === "exit" || isOut(v, id));
-  if (!one.reading.passes && baseUnknown(v, at)) return { is: "unknown" };
-  if (!one.reading.passes) return { is: "no", why: "its checks do not pass" };
-  if (pull?.state !== "open") return { is: "no", why: "its pull request is not open" };
-  if (exit) return { is: "no", why: `entry ${exit.id} may not land` };
-  if (no(rooted)) return { is: "no", why: "the default branch was rewound under it" };
-  if (yes(conflict)) return { is: "no", why: "it conflicts with the default branch" };
-  if (train.paused) return { is: "no", why: "the train is paused" };
-  if (train.dailyLimit !== null && landedToday >= train.dailyLimit) return { is: "no", why: "the daily limit is reached" };
-  const upToDate = no(train.strict) || (behind.is === "known" && behind.value === "nothing");
-  if (yes(train.strict) && behind.is === "known" && !upToDate) return { is: "no", why: "GitHub wants it up to date" };
-  if (!yes(rooted) || !no(conflict) || !upToDate || bars.some(({ bar }) => bar === "unknown")) return { is: "unknown" };
-  const stale = bars.filter(({ bar }) => bar === "stale").map(({ id }) => id);
-  return stale.length ? { is: "stale", entries: stale } : { is: "yes", pull: pull.number, over: one.reading.over.map(({ check }) => check) };
-}
-
-function readAgain(v: View, car: Car, entries: number[]): boolean {
-  const wait = `read:${car.id}`;
-  if (!mayTry(v, wait)) return false;
-  v.acts.push({ do: "read", entries, wait, why: `car ${car.id} passes, and these reads are older than a minute` });
-  return true;
-}
-
-function merge(v: View, car: Car, rule: Landing & { is: "yes" }, why: string): void {
-  v.acts.push({ do: "merge", car: car.id, pull: rule.pull, sha: car.tip.sha, over: rule.over, wait: `merge:${car.id}`, why });
-}
-
-/** Land the highest car that may land: it carries every car below it. */
-function land(v: View): boolean {
-  for (const [at, { car }] of [...v.line.entries()].toReversed()) {
-    if (!mayTry(v, `merge:${car.id}`)) continue;
-    const rule = mayLand(v, at);
-    if (rule.is === "stale" && readAgain(v, car, rule.entries)) return true;
-    if (rule.is !== "yes") continue;
-    const why = rule.over.length ? `passes; ${rule.over.join(", ")} failed only as the default branch does` : "every expected check succeeded";
-    v.acts.push({ do: "car state", car: car.id, to: "landing", why });
-    merge(v, car, rule, why);
-    return true;
-  }
-  return false;
 }
 
 // ---- entries that go out ----
@@ -448,7 +363,8 @@ function formCar(v: View): boolean {
   // Whether GitHub wants the branch up to date decides what goes into the car.
   if (behind === "commits" && train.strict.is !== "known") return false;
   const sync = behind === "content" || (yes(train.strict) && behind === "commits") ? head.value.sha : null;
-  const syncAlone = sync !== null && v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes));
+  const held = v.line.some((_, at) => ["no", "late"].includes(headAgrees(v, at)));
+  const syncAlone = sync !== null && (held || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
   const ready = entries.filter((entry) => mayRide(v, entry, on)).toSorted((a, b) => a.seq - b.seq);
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
