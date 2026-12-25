@@ -1,7 +1,7 @@
 // Builds a car: one merge commit per entry, with the entry's commit as second parent, then a pin commit where dependency pins moved. A
 // commit depends only on what it merges, so the same input gives the same commits in every clone.
 import { GIT_READ_ERROR, repairClone } from "../build/clone-repair.ts";
-import { known, unknown, type Change, type TrainGit } from "./git.ts";
+import { known, unknown, type TrainGit } from "./git.ts";
 import { hash, keyOf, Merger, pathsOf, type Merge } from "./merge-tree.ts";
 import type { Answer, Built, BuildInput, Commit, Entry } from "./types.ts";
 
@@ -17,11 +17,13 @@ export type PinStep =
   | { is: "broken"; entry: number; key: string } | { is: "unknown"; why: string }
   /** The lockfile job gives no answer for so long that the car goes without these entries. */
   | { is: "wait"; entries: number[]; why: string };
+/** `commit` has the files of an entry's merge into `base`, with the conflict resolved. */
+export type Resolution = { base: string; commit: string };
 export type BuildHelp = {
   /** Added to the names of an entry's conflicts: a resolution that broke a car is not used again, and the conflict is a new one. */
   mark(entry: Entry): string;
-  /** The changes that resolve this conflict, if there is a resolution of it. */
-  resolution(entry: Entry, key: string): Promise<Change[] | null>;
+  /** The stored resolutions of this entry's commit, best first, with their commits in the clone. */
+  resolutions(entry: Entry): Promise<Answer<Resolution[]>>;
   personOnly(paths: string[]): boolean;
   /** The tree of a merge that conflicts only in pins, with the car's side of them; null for any other conflict. */
   pinOnly(onto: string, sha: string): Promise<string | null>;
@@ -84,7 +86,7 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
   const out = new Set<number>();
   for (;;) {
     const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha }) => (out.has(id) ? "" : `${sha}${plain.has(id) ? "!" : ""}`))).slice(0, 24)}`;
-    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), input.resolutions, plain, help, stopAt);
+    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, help, stopAt);
     const step = await help.pins({ on: input.on, base: base.sha, tip: line.tip.sha, placed: await withPaths(git, base.sha, line) });
     if (step.is === "unknown") return unknown(step.why);
     if (step.is === "broken") {
@@ -121,7 +123,7 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
       if (inside.has(entry.sha)) { built.contained.push(entry.id); continue; }
       const merge = await merger.merge(tip.sha, entry.sha);
       if (merge.clean) left.set(entry.id, "it conflicted where it came, and merges onto the finished car");
-      else built.conflicts.push({ entry: entry.id, key: keyOf(merge, tip.sha, entry.sha) + help.mark(entry), personOnly: help.personOnly(pathsOf(merge)) });
+      else built.conflicts.push({ entry: entry.id, key: keyOf(merge, tip.sha, entry.sha) + help.mark(entry), personOnly: line.person.has(entry.id) || help.personOnly(pathsOf(merge)) });
     }
     const listed = [...built.placed, ...built.contained, ...built.conflicts.map((one) => one.entry), ...left.keys()].toSorted((x, y) => x - y);
     const given = entries.map((entry) => entry.id).toSorted((x, y) => x - y);
@@ -132,9 +134,32 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
   }
 }
 
+/**
+ * The tree of merging `sha` into `onto` with one of its resolutions: git merges what the resolution changed on its base into `onto`, three
+ * ways. Null when none merges clean, so that no change of the car is lost. "person": it writes a file that only a person may.
+ */
+export async function reuse(git: TrainGit, merger: Merger, onto: string, sha: string, resolutions: readonly Resolution[], help: { personOnly: BuildHelp["personOnly"]; pinOnly: BuildHelp["pinOnly"] | null }): Promise<{ tree: string; from: Resolution; carSide: boolean } | "person" | null> {
+  let own: Merge | null = null;
+  for (const from of resolutions) {
+    // What the base had of `sha`'s own history is no change of the resolution. `onto` would count as having it, and lack its content.
+    const said = await git.git.git(["merge-base", "--all", from.base, sha]);
+    if (said.signal || said.code < 0 || said.code > 1) throw new Error(`git merge-base failed: ${said.stderr}`);
+    const shared = said.stdout.split("\n").filter(Boolean);
+    if ((await git.containedIn(onto, shared)).size < shared.length) continue;
+    const [ours, theirs] = await Promise.all([onto, from.commit].map(async (one) => git.write(await git.git.treeOf(one), [from.base], "A side of a merge", 0)));
+    const merge = await merger.merge(ours!, theirs!);
+    const tree = merge.clean ? merge.tree : (await help.pinOnly?.(ours!, theirs!)) ?? null;
+    if (!tree) continue;
+    own ??= await merger.merge(onto, sha);
+    const written = (await git.git.must(["diff-tree", "-r", "-z", "--name-only", "--no-renames", own.tree, tree])).split("\0").filter(Boolean);
+    return help.personOnly([...written, ...pathsOf(own)]) ? "person" : { tree, from, carSide: !merge.clean };
+  }
+  return null;
+}
+
 /** Merges the entries in order on `base`. `skipped`: those that conflict. `left`: those it did not come to, with the reason. */
-async function place(git: TrainGit, merger: Merger, state: string, base: Commit, entries: Entry[], resolutions: string[], plain: Set<number>, help: BuildHelp, stopAt: number) {
-  const line = { tip: base, placed: [] as Placed[], skipped: [] as Entry[], left: new Map<number, string>() };
+async function place(git: TrainGit, merger: Merger, state: string, base: Commit, entries: Entry[], plain: Set<number>, help: BuildHelp, stopAt: number) {
+  const line = { tip: base, placed: [] as Placed[], skipped: [] as Entry[], left: new Map<number, string>(), person: new Set<number>() };
   let from = 0;
   const saved = await git.git.git(["log", "-z", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B", state, `^${base.sha}`]);
   if (saved.code === 0 && !saved.signal) {
@@ -159,11 +184,13 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
     let note = "";
     if (!tree && !plain.has(entry.id)) carSide = (tree = await help.pinOnly(line.tip.sha, entry.sha)) !== null;
     if (!tree) {
-      const key = keyOf(merge, line.tip.sha, entry.sha) + help.mark(entry);
-      const changes = resolutions.includes(key) ? await help.resolution(entry, key) : null;
-      if (changes) {
-        tree = await git.resolve(merge, changes);
-        note = `\nWith AutoCraft's conflict resolution ${key.slice(0, 12)}.`;
+      const stored = await help.resolutions(entry);
+      if (stored.is !== "known") { line.left.set(entry.id, `its conflict resolution cannot be read: ${stored.is === "unknown" ? stored.why : stored.reason}`); continue; }
+      const found = await reuse(git, merger, line.tip.sha, entry.sha, stored.value, { personOnly: help.personOnly, pinOnly: plain.has(entry.id) ? null : help.pinOnly });
+      if (found === "person") line.person.add(entry.id);
+      else if (found) {
+        ({ tree, carSide } = found);
+        note = `\nWith AutoCraft's conflict resolution ${found.from.commit.slice(0, 12)}.`;
       }
     }
     if (!tree) { line.skipped.push(entry); continue; }
