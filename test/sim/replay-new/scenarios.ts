@@ -76,6 +76,6 @@ export const scenarios: Record<string, Scenario> = {
   culprit: { model: { afterMin: 6 } },
   busy: { model: { afterMin: 6 }, events: busy, lostLocks: 1 },
   silent: { model: { afterMin: null } },
-  big: { model: { afterMin: 6 }, prs: 500, events: () => [{ name: "the worker of the first build will be killed in the middle of it", when: () => true, run: async (r) => { r.gh.change((s) => { s.kills.push({ match: "^git .*commit-tree", at: 300 }); }); } }] },
+  big: { model: { afterMin: 6 }, prs: 500, events: () => [{ name: "the worker of the first build will be killed in the middle of it", when: () => true, run: async (r) => { r.gh.change((s) => { s.kills.push({ match: "^git .*commit-tree", at: Math.ceil(r.all.length * 0.6) }); }); } }] },
 };
 export type { Data };

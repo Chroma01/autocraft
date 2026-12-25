@@ -312,7 +312,7 @@ async function drive(r: Replay, o: Options, events: Event[]): Promise<boolean> {
 
 // ---- what must hold ----------------------------------------------------------------------------------------------------------------
 
-async function check(r: Replay, ended: boolean): Promise<string[]> {
+async function check(r: Replay, ended: boolean, events: Event[]): Promise<string[]> {
   const s = r.gh.state, wrong: string[] = [];
   const holds = (ok: boolean, what: string): void => { if (!ok) wrong.push(what); };
   const entries = (await r.db.prepare("SELECT id, pr, sha, state, out_reason, out_evidence FROM train_entries WHERE repo = ? ORDER BY id").all(REPO) as { id: number; pr: number; sha: string; state: string; out_reason: string | null; out_evidence: string | null }[]).map((e) => ({ ...e, id: Number(e.id), pr: Number(e.pr) }));
@@ -322,6 +322,7 @@ async function check(r: Replay, ended: boolean): Promise<string[]> {
   const personal = new Set(outs.filter((e) => e.out_reason === "conflict" && e.out_evidence?.includes("only a person may write")).map((e) => e.pr));
   const names = (ids: number[]) => ids.map((id) => `#${pr.get(id)}`).slice(0, 12).join(", ");
   holds(ended, "the train is not empty at the end of the time");
+  holds(!events.length && !s.kills.length, `the scenario did not happen in full: ${[...events.map((e) => e.name), ...s.kills.map((k) => `no process was killed at ${k.match}`)].join("; ")}`);
   holds(outs.length === 1 + personal.size && outs.every((e) => e.pr === r.data.culprit || personal.has(e.pr)), `out: ${outs.map((e) => `#${e.pr} (${e.out_reason}: ${e.out_evidence?.slice(0, 80)})`).join("; ") || "nobody"}`);
   const missing = entries.filter((e) => e.id !== culprit && !personal.has(e.pr) && e.state !== "landed");
   holds(!missing.length && entries.length >= r.all.length, `not landed: ${names(missing.map((e) => e.id))} (${missing.length}); ${entries.length} entries for ${r.all.length} PRs`);
@@ -358,7 +359,7 @@ async function main(): Promise<void> {
   };
   const r = await setUp(o), from = Date.now();
   r.say(`replay "${v.scenario}" of ${r.all.length} PRs in ${dir}`);
-  const wrong = await check(r, await drive(r, o, scenario.events?.() ?? []));
+  const events = scenario.events?.() ?? [], wrong = await check(r, await drive(r, o, events), events);
   r.say(`${wrong.length ? `DOES NOT HOLD:\n  ${wrong.join("\n  ")}` : "everything holds"}\n${Math.round((Date.now() - from) / MIN)} minutes of the clock in ${Math.round((performance.now() - began) / 1000)} s`);
   await r.db.close();
   process.exit(wrong.length ? 1 : 0);
