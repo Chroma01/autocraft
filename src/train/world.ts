@@ -16,7 +16,7 @@ const READ_AGAIN_MS = 10 * 60_000;
 /** GitHub's copies may lag behind its own webhook. */
 const LAG_MS = 30_000;
 
-type PullNode = { number: number; state: string; createdAt: string; headRefOid: string; isCrossRepository: boolean; mergeable: string; baseRefName: string; baseRefOid: string; timelineItems: { nodes: unknown[] } };
+type PullNode = { number: number; state: string; createdAt: string; headRefOid: string; isCrossRepository: boolean; mergeable: string; baseRefName: string; baseRefOid: string; timelineItems: { nodes: unknown[] }; turns: { nodes: unknown[] } };
 type Pulls = { nodes?: (PullNode | null)[] };
 
 /** The default branch's head. One that does not hold the head seen before is a rewind only when git and the API both name it. */
@@ -74,7 +74,8 @@ function pullOf(tip: Tip, answer: Answer<Pulls>, branch: string): Found {
   const state: Pull["state"] = node.baseRefName !== branch ? "closed" : node.state === "MERGED" ? "merged" : node.state === "OPEN" ? "open" : "closed";
   if (before && state !== "merged" && (node.number < before.number || before.state === "merged")) return no(unknown("GitHub's answer on the PR is older than what we know"));
   const lacked = (before?.number === node.number || isContent(before?.lacked) ? before?.lacked : null) ?? unknown("not read yet");
-  const turned = before?.turned || own.some((one) => one.baseRefName !== branch);
+  // The other branch may be gone again when we read: the runs of that time are of it all the same.
+  const turned = before?.turned || own.some((one) => one.baseRefName !== branch || one.turns?.nodes?.length);
   return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked, ...(turned ? { turned } : {}) }), clashes: node.mergeable === "CONFLICTING", node };
 }
 
@@ -89,7 +90,7 @@ async function withLacked(reach: Reach, tip: Tip, { pull, node }: Found, behind:
   if (isContent(pull.value.lacked)) return pull;
   // That branch is not the default one, whatever this commit lacks of it.
   if (pull.value.turned) return of(known("content"));
-  if (reopened === undefined) return of(unknown("GitHub's answer has no history of the PR"));
+  if (reopened === undefined || !node.turns?.nodes) return of(unknown("GitHub's answer has no history of the PR"));
   if (reopened) return of(behind.is === "known" && behind.value !== "nothing" ? known("content") : behind);
   if (pull.value.lacked.is === "known" || node.state === "MERGED") return pull;
   if (!node.baseRefOid) return of(unknown("GitHub's answer does not name the base of the PR"));
@@ -119,7 +120,7 @@ const settled = (tip: Tip): boolean => tip.pull.is === "known" && tip.pull.value
 
 /** The parts of a query that read one car: its PR and its commit's statuses. */
 export const tipParts = (sha: string): [string, string][] => [
-  [`p${sha}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable baseRefName baseRefOid timelineItems(itemTypes: [REOPENED_EVENT], first: 1) { nodes { __typename } } } }`],
+  [`p${sha}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable baseRefName baseRefOid timelineItems(itemTypes: [REOPENED_EVENT], first: 1) { nodes { __typename } } turns: timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], first: 1) { nodes { __typename } } } }`],
   [`s${sha}`, `object(oid: "${sha}") { ... on Commit { status { contexts { context state createdAt } } } }`],
 ];
 

@@ -37,7 +37,7 @@ afterEach(() => { for (const one of close) one(); close = []; });
 const ok = (value: unknown): ExecResult => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" });
 const no = (status: number, text = "no"): ExecResult => ({ code: 1, stdout: "", stderr: `gh: ${text} (HTTP ${status})` });
 const value = <T>(answer: Answer<T> | undefined): T => { assert.equal(answer?.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
-type Pull = { number: number; ref: string; head: string; state: string; base?: string; /** The branch it is for, where that is not main. */ into?: string };
+type Pull = { number: number; ref: string; head: string; state: string; base?: string; /** The branch it is for, where that is not main. */ into?: string; /** It was for another branch for a while. */ turns?: boolean };
 type Run = { id: number; name: string; conclusion: string | null; started: number; undated?: boolean };
 
 async function setup() {
@@ -111,7 +111,7 @@ async function setup() {
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
         if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({ __typename: "ReopenedEvent" })) } };
         else if (kind === "object") parts[alias!] = { status: null };
-        else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, baseRefName: pull.into ?? "main", isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: pull.base, timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({})) } })) };
+        else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, baseRefName: pull.into ?? "main", isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: pull.base, timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({})) }, turns: { nodes: pull.turns ? [{}] : [] } })) };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
       }
       return { repository: parts } as never;
@@ -323,6 +323,17 @@ test("a PR that somebody turned to another branch lands nothing, and its commit 
   assert.deepEqual(await seen(), [901, "open"]);
   const pull = value((await worldOf(s.reach).read(rows, NOW)).tips[0]!.pull)!;
   assert.equal(pull.turned, true, "the runs of the old one may have tested the other branch");
+});
+
+test("a PR that was turned to another branch and back between two reads is marked too", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  await approve(s.w, rows.entries[0]!.pr);
+  await new TrainWrites(s.reach, rows).open({ do: "open", why: "", car: "c1", sha, wait: "w" });
+  const seen = async () => { const { turned, lacked } = value((await worldOf(s.reach).read(rows, NOW)).tips[0]!.pull)!; return [turned, lacked.is === "known" ? lacked.value : lacked.is]; };
+  assert.deepEqual(await seen(), [undefined, "nothing"]);
+  s.github.pulls[0]!.turns = true;
+  assert.deepEqual(await seen(), [true, "content"], "its runs may be of the other branch");
 });
 
 test("a check that ended at no known time makes the answer incomplete: its order among the runs is not known", async () => {

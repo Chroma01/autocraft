@@ -8,7 +8,7 @@ import { countMerges, loadTrain, savePrHeadFailures } from "../src/data/merge/in
 import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
-import { landedOf } from "../src/item/riding.ts";
+import { landedOf, ofLanded } from "../src/item/riding.ts";
 import { views } from "../src/item/view.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
@@ -636,7 +636,10 @@ test("a version that landed after its row lost the ride keeps its own approval, 
   const landed = { head: headOf(1), sha: "s", base: "b", approved: { login: before.approved!.login, at: before.approved!.at }, now: NEW };
   assert.deepEqual(landedOf({ ...before, mergeRiding: null }, 1, landed, at(9)).approved, before.approved);
   const again = { ...before, mergeRiding: null, approved: { ...before.approved!, login: "ola", at: at(8), head: NEW } };
-  const { approved, newer } = landedOf(again, 1, landed, at(9));
+  const version = landedOf(again, 1, landed, at(9)), { approved, newer } = version;
   assert.deepEqual([approved?.login, approved?.head, newer], [before.approved!.login, headOf(1), [NEW]]);
+  const task = (headAtStart: string, createdAt: string) => ({ pushedHead: null, headAtStart, result: null, createdAt });
+  assert.ok(ofLanded(version, task(headOf(1), at(8))));
+  assert.ok(!ofLanded(version, task("a head between the two", at(8))), "nor is the work on a head that came and went");
   await w.db.close();
 });

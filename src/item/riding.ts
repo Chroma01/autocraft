@@ -72,12 +72,13 @@ const listedIn = (parts: readonly Part[]): Part[] => parts.filter((p) => p.state
 /**
  * ItemRow.mergeLanded once car `car` landed the approved version `l`: by the ride in that car, the row's own or, when the row lost it
  * before it heard of the landing (closed meanwhile), the train's. With neither, by what the train says of the version: an approval on the
- * row that is not the landed one's is of the newer commits, and work that covers the head now is theirs.
+ * row that is not the landed one's is of the newer commits, and work that covers the head now, or another one since the landed approval,
+ * is theirs.
  */
 export function landedOf(row: ItemRow, car: number, l: LandedVersion, at: string): MergeLanded {
   const ride = row.mergeRiding?.car === car && row.mergeRiding.head === l.head ? row.mergeRiding : l.ride;
   const own = l.approved && Date.parse(row.approved?.at ?? "") !== Date.parse(l.approved.at) ? { ...l.approved, via: l.approved.login === AUTO_RULE ? "auto" as const : "github" as const, head: l.head } : row.approved;
-  const { approved, since, newer, listed } = ride ?? { approved: own, since: at, newer: l.now ? [l.now] : [], listed: listedIn(row.parts) };
+  const { approved, since, newer, listed } = ride ?? { approved: own, since: l.approved?.at ?? at, newer: l.now ? [l.now] : [], listed: listedIn(row.parts) };
   return { head: l.head, sha: l.sha, base: l.base, at, approved, since, newer, listed };
 }
 
