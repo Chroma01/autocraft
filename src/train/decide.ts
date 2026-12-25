@@ -121,6 +121,16 @@ function replaceDeadCar(v: View): boolean {
   return true;
 }
 
+/**
+ * Whether one of these cars is done, and only waits because the default branch has moved and may have repaired what it is passed over. The
+ * new head is then merged in alone, before any other entry: what comes with it could keep cars from landing that have passed.
+ */
+function waitsOnHead(v: View, line: Placed[]): boolean {
+  const top = line.at(-1)?.tip;
+  return top?.behind.is === "known" && top.behind.value === "content" && no(top.conflict)
+    && line.some(({ reading }, at) => reading?.passes && ["no", "wait", "late"].includes(headAgrees(v, at)));
+}
+
 /** The same cars without what went out, in one transaction once all of them are built. After a second loss the bottom is halved. */
 function replace(v: View, from: number, cause: "conflict" | "member out", why: string): void {
   const placed = v.line.slice(from), old = placed.map(({ car }) => car);
@@ -139,6 +149,7 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
     const half = Math.ceil(bottom.members.length / 2);
     groups.splice(0, 1, { ...bottom, members: bottom.members.slice(0, half) }, { ...bottom, sync: null, members: bottom.members.slice(half) });
   }
+  if (head && waitsOnHead(v, v.line.slice(0, from))) groups.unshift({ members: [], sync: head, replaces: first.id });
   const cars = onHead && !below ? buildLine(v, groups, head ?? "", null) : buildLine(v, groups, first.on, first.parent);
   if (!cars) return;
   relink(v, old, cars, cause, from === 0 ? 1 : 0, why);
@@ -376,13 +387,13 @@ function formCar(v: View): boolean {
   // Whether GitHub wants the branch up to date decides what goes into the car.
   if (behind === "commits" && train.strict.is !== "known") return false;
   const sync = behind === "content" || (yes(train.strict) && behind === "commits") ? head.value.sha : null;
-  const held = v.line.some((_, at) => ["no", "late"].includes(headAgrees(v, at)));
-  const syncAlone = sync !== null && (held || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
+  const headFirst = sync !== null && waitsOnHead(v, v.line);
+  const syncAlone = sync !== null && (headFirst || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
   const ready = entries.filter((entry) => mayRide(v, entry, on)).toSorted((a, b) => a.seq - b.seq);
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
-    if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null) continue;
+    if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null || (headFirst && job.input.entries.length)) continue;
     const built = job.result;
     // A build of an entry that rides or went out meanwhile is of no use, and may never end.
     if (job.input.entries.some((id) => entryOf(v, id)?.state === "riding") || (!built && !stillWait(v, job.input.entries))) continue;
@@ -392,7 +403,7 @@ function formCar(v: View): boolean {
     v.acts.push({ do: "cars", retire: [], insert: [newCar(v, built, on, top?.car.id ?? null, null)], waiting: [], losses: 0, why });
     return true;
   }
-  const ids = settled(ready, v.now) ? ready.map((entry) => entry.id) : [];
+  const ids = !headFirst && settled(ready, v.now) ? ready.map((entry) => entry.id) : [];
   if (ids.length || syncAlone) build(v, { on, sync, entries: ids, probe: null, resolutions: resolutionsFor(v, ids) }, `${ids.length} entries wait`);
   return false;
 }

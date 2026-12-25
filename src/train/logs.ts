@@ -61,7 +61,7 @@ export function failureOf(name: string, log: FailedLog): Failure {
   const outside = read.signals?.infra && !read.signals.build;
   if (outside || log.steps.every((step) => SETUP_STEP.test(step.step))) return { stage: "setup", tests: [], complete: false };
   const errors = buildErrors(log.steps.map((step) => step.tail).join("\n"));
-  return { stage: "build", tests: errors, complete: false, ...(!errors.length && { repeats: !log.cut && log.steps.length === 1 ? repeatsOthers(log.steps[0]!.tail) : [] }) };
+  return { stage: "build", tests: errors, complete: false, ...(!errors.length && { repeats: !log.cut && !log.unrun && log.steps.length === 1 ? repeatsOthers(log.steps[0]!.tail) : [] }) };
 }
 
 const RESULTS = /^([\w-]+=(success|failure|cancelled|skipped)(\s+|$))+$/;

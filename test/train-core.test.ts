@@ -671,11 +671,20 @@ test("a car passed over a failure lands on a moved head only while that head has
     return s;
   };
   assert.deepEqual([landings(step(twice(["t1"], "ok"))), synced(twice(["t1"], "ok")), landings(step(twice("ok", ["t1"])))], [[], [["car1", "main1", []]], ["1.1"]]);
-  // Its run is to come, or did not reach the tests: wait for it as long as it usually takes, then test here.
+  // Its run is to come, or did not reach the tests: the head is merged in and tested here meanwhile.
   for (const run of [null, headRun("runs"), headRun("setup"), tip("main1", check("test", ["t1"]))]) {
-    assert.deepEqual(step(moved(run)).filter((act) => act.do !== "tell").map((act) => act.do === "wait" && act.wait), ["still:car1"]);
-    assert.deepEqual([landings(step(moved(run, undefined, 61))), synced(moved(run, undefined, 61))], [[], [["car1", "main1", []]]]);
+    assert.deepEqual(pick(step(moved(run)), "wait").map((act) => act.wait), ["still:car1"]);
+    for (const waited of [0, 61]) assert.deepEqual([landings(step(moved(run, undefined, waited))), synced(moved(run, undefined, waited))], [[], [["car1", "main1", []]]]);
   }
+  // Entries that wait come after the head, so that they cannot keep the car from landing: in a new car, and in one that is built again.
+  const more = (s: Snapshot, ...ids: number[]) => { for (const id of ids) { s.entries.push(entry(id)); s.prs[id] = known(read(id)); } return s; };
+  assert.deepEqual(synced(more(moved(null), 3, 4)), [["car1", "main1", []]]);
+  const again = more(moved(null), 3, 4);
+  for (const one of again.entries.slice(2)) Object.assign(one, { state: "riding", carId: "1.2" });
+  again.cars.push(car("1.2", [3, 4], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  again.tips.push(tip("car2", check("test", "ok"), { behind: known("content") }));
+  again.prs[4] = known(read(4, { state: "closed" }));
+  assert.deepEqual(synced(again).map(([, sync, members]) => [sync, members]), [["main1", []], [undefined, [3]]]);
   // Nobody waits for it once a car above holds the head.
   const above = moved(null, undefined, 20);
   above.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
