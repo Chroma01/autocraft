@@ -59,7 +59,7 @@ function snapshot(more: Partial<Snapshot> = {}): Snapshot {
   const entries = more.entries ?? [];
   return {
     train: {
-      version: 7, format: 1, paused: false, losses: 0, branch: "main", depth: 2,
+      version: 7, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 1000,
       expected: [{ name: "test", app: "ci", usualMs: 60 * MIN }], strict: known(false), dailyLimit: null,
     },
     culprits: [], cars: [], tips: [], verdicts: [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true),
@@ -695,6 +695,8 @@ test("a car passed over a failure lands on a moved head only while that head has
   twiceMoved.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
   twiceMoved.tips.push(tip("car2", check("test", "runs"), { behind: known("content") }));
   assert.deepEqual(synced(twiceMoved), [["car2", "main2", [3]]]);
+  twiceMoved.entries.pop();
+  assert.deepEqual(synced(twiceMoved), [["car2", "main2", []]]);
   // Nobody waits for it once a car above holds the head.
   const above = moved(null, undefined, 20);
   above.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
@@ -702,6 +704,18 @@ test("a car passed over a failure lands on a moved head only while that head has
   assert.deepEqual(pick(step(above), "answered").map((act) => act.wait), ["still:car1"]);
   // A green car has nothing to pass over, and lands on any head.
   assert.deepEqual(landings(step(moved(null, ["ok"]))), ["1.1"]);
+});
+
+test("a car takes the first entries up to its size, those that wait for a resolution last; an older car above it becomes several", () => {
+  const waiting = [1, 2, 3, 4].map((id) => entry(id, { state: "waiting", carId: null }));
+  const met: Built = { tip: commit("x"), base: commit("old"), sync: null, pin: null, placed: [], contained: [], conflicts: [{ entry: 2, key: "k", personOnly: false }] };
+  const s = snapshot({ entries: waiting, jobs: [{ key: "old", requestedAt: NOW - 90 * MIN, kind: "build", input: { on: "old", sync: null, entries: [1, 2], probe: null, resolutions: [] }, result: met }] });
+  s.train.carSize = 2;
+  assert.deepEqual(untilCars(s).insert.map((one) => one.members), [[1, 3]]);
+  const large = oneCar(6, ["runs"]);
+  large.train.carSize = 2;
+  large.prs[2] = known(read(2, { state: "closed" }));
+  assert.deepEqual(untilCars(large).insert.map((one) => one.members), [[1, 3], [4, 5], [6]]);
 });
 
 test("over a base that breaks earlier a failed test is tried a few times more, not for ever, and a person hears what is known", () => {

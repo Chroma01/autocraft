@@ -77,7 +77,7 @@ export class Sim {
     this.faults = new Faults(options.seed, options.faults, options.scale, options.until);
     this.seenHead = this.world.head();
     this.train = {
-      version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: options.depth ?? 2, expected: EXPECTED, strict: known(options.world.strict), dailyLimit: null,
+      version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: options.depth ?? 2, carSize: 1000, expected: EXPECTED, strict: known(options.world.strict), dailyLimit: null,
     };
     this.world.infra = this.faults.infra;
     this.world.foreign = this.faults.foreign;

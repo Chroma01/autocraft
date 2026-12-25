@@ -81,8 +81,8 @@ export type Verdict = {
 export type Train = {
   /** Goes up with every write, so a car made at a version has an id nobody else can make. */
   version: number; format: number; paused: boolean; losses: number; branch: string;
-  /** `maySkip`: a check that only some cars run. */
-  depth: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
+  /** `depth`: runs at a time. `carSize`: entries of a new car at most. `maySkip`: a check that only some cars run. */
+  depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
