@@ -12,7 +12,7 @@ export type CheckRun = {
   id: number; name: string; status: string; conclusion: string | null; started_at: string | null; completed_at: string | null; details_url?: string | null;
   app?: { slug?: string } | null; check_suite?: { id?: number } | null; output?: { title?: string | null; summary?: string | null; text?: string | null } | null;
 };
-type FailedLog = { steps: FailedStep[]; cut?: boolean; /** Test steps after the failed one, which never ran. */ unrun?: boolean };
+type FailedLog = { steps: FailedStep[]; cut?: boolean; /** Test steps after the failed one never ran, or may not have. */ unrun?: boolean };
 
 const SETUP_STEP = /^\s*(set ?up\b|checkout\b|check out\b|install\b|download\b|restore\b|cache\b|configure\b|initiali[sz]e\b|log ?in\b|run actions\/|post\b|complete job)/i;
 
@@ -25,7 +25,8 @@ export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap 
   try {
     if (run.app?.slug !== "github-actions") {
       const own = run.name === CI_CHECK_NAME ? await compareRead(reach.db, reach.git.repo, sha).ownLog?.({ name: run.name, checkId: run.id }) : null;
-      if (own) return own.bad ? unknown(own.bad) : known({ steps: own.steps, cut: own.cut });
+      // It ends at the step that failed, and nothing here says whether more tests were to come after that.
+      if (own) return own.bad ? unknown(own.bad) : known({ steps: own.steps, cut: own.cut, unrun: true });
       return known({ steps: [{ job: run.name, step: run.name, tail: [run.output?.title, run.output?.summary, run.output?.text].filter(Boolean).join("\n") }] });
     }
     // The id of a check run of GitHub Actions is the id of its job.

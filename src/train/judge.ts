@@ -12,10 +12,11 @@ import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/trai
 import { isLicenceOrOwnership } from "../task/protected.ts";
 import type { Reach } from "./ask.ts";
 import { reuse, type BuildHelp, type Resolution } from "./build.ts";
+import { hasFailure } from "./checks.ts";
 import { readAttempts } from "./checks-read.ts";
 import { known, unknown } from "./git.ts";
 import type { Result, Rows } from "./io.ts";
-import { failedSteps } from "./logs.ts";
+import { failedSteps, readFailure, type CheckRun } from "./logs.ts";
 import { Merger } from "./merge-tree.ts";
 import { LOCK_KEY, lockReason, pinOnlyOf, pinsOf } from "./pins.ts";
 import type { Answer, Entry, Job, Verdict } from "./types.ts";
@@ -65,9 +66,16 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   for (const answer of (await git.have([input.sha, chain.on])).values()) if (answer.is !== "known") return unknown("the commits of the car are not here");
   const runs = await readAttempts(reach, input.sha);
   if (runs.is !== "known") return runs;
-  const failed = runs.value.filter((check) => check.name === input.check).flatMap((check) => check.attempts).findLast(({ attempt }) => attempt.state === "failed" || attempt.state === "timed out");
-  if (!failed) return unknown(`GitHub shows no failed run of ${input.check}`);
-  const log = await failedSteps(reach, input.sha, failed.run, LOG_CHARS);
+  // A rerun may have failed in another way since the question was asked, and its log would answer another question.
+  let unread: Answer<never> | null = null, failed: CheckRun | null = null;
+  for (const { attempt, run } of runs.value.filter((check) => check.name === input.check).flatMap((check) => check.attempts).toReversed()) {
+    if (attempt.state !== "failed" && attempt.state !== "timed out") continue;
+    const failure = attempt.state === "failed" ? await readFailure(reach, input.sha, run) : null;
+    if (failure && failure.is !== "known") unread = failure;
+    else if (hasFailure(input.signature, input.check, { ...attempt, failure })) { failed = run; break; }
+  }
+  if (!failed) return unread ?? unknown(`GitHub shows no run of ${input.check} that failed this way`);
+  const log = await failedSteps(reach, input.sha, failed, LOG_CHARS);
   if (log.is !== "known") return log;
   const steps = log.value.steps.map((step) => ({ job: step.job, step: step.step, tail: step.tail.slice(-LOG_CHARS) }));
   const text = steps.map((step) => step.tail).join("\n");
