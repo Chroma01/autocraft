@@ -35,7 +35,7 @@ afterEach(() => { for (const one of close) one(); close = []; });
 const ok = (value: unknown): ExecResult => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" });
 const no = (status: number, text = "no"): ExecResult => ({ code: 1, stdout: "", stderr: `gh: ${text} (HTTP ${status})` });
 const value = <T>(answer: Answer<T> | undefined): T => { assert.equal(answer?.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
-type Pull = { number: number; ref: string; head: string; state: string };
+type Pull = { number: number; ref: string; head: string; state: string; base?: string };
 type Run = { id: number; name: string; conclusion: string | null; started: number };
 
 async function setup() {
@@ -44,7 +44,7 @@ async function setup() {
   close.push(() => { w.close(); rmSync(dir, { recursive: true, force: true }); });
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   const bare = join(dir, "github.git");
-  const at = (args: string[], input = "") => execFileSync("git", args, { encoding: "utf8", input, env: { ...process.env, GIT_DIR: bare } }).trim();
+  const at = (args: string[], input = "") => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { encoding: "utf8", input, env: { ...process.env, GIT_DIR: bare } }).trim();
   execFileSync("git", ["init", "-q", "--bare", bare]);
   at(["config", "uploadpack.allowAnySHA1InWant", "true"]);
   let mark = 0;
@@ -53,7 +53,7 @@ async function setup() {
     at(["fast-import", "--quiet", "--force"], `commit ${ref}\ncommitter A <a@example.com> ${1_700_000_000 + ++mark} +0000\n${data(`c${mark}`)}${parent ? `from ${parent}\n` : ""}${Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("")}\n`);
     return at(["rev-parse", ref]);
   };
-  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
+  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number; event?: string; path?: string; check_suite_id?: number; created_at?: string }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
   const main = () => at(["rev-parse", "refs/heads/main"]);
   const answer = (args: string[]): ExecResult => {
     const what = args.join(" ");
@@ -62,13 +62,21 @@ async function setup() {
     if (/\/logs --allow-escape-sequences$/.test(what)) return ok(github.log);
     if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
     if (/^run rerun/.test(what)) return ok("");
+    const deleted = /DELETE .*git\/refs\/heads\/(\S+)/.exec(what);
+    if (deleted) return ok(at(["update-ref", "-d", `refs/heads/${deleted[1]}`]));
+    const dispatched = /POST .*workflows\/(\S+)\/dispatches -f ref=(\S+)/.exec(what);
+    if (dispatched?.[1] === "docs.yml") return no(422, "Workflow does not have 'workflow_dispatch' trigger");
+    if (dispatched) {
+      github.workflows.push({ id: 700 + github.workflows.length, status: "in_progress", head_sha: at(["rev-parse", `refs/heads/${dispatched[2]}`]), run_attempt: 1, event: "workflow_dispatch", path: `.github/workflows/${dispatched[1]}@${dispatched[2]}`, check_suite_id: 1, created_at: iso(NOW) });
+      return ok("");
+    }
     if (/actions\/runs\?head_sha/.test(what)) return ok({ total_count: github.workflows.length, workflow_runs: github.workflows });
     if (/PATCH .*pulls\/\d+ -f state=/.test(what)) return ok({});
     if (/actions\/runs\/\d+( |$)/.test(what)) return ok({ head_sha: github.pulls[0]!.head, status: "completed", conclusion: "failure", run_attempt: 1 });
     if (/^pr create/.test(what)) {
       const ref = args[args.indexOf("--head") + 1]!;
       if (github.pulls.some((pull) => pull.ref === ref && pull.state === "OPEN")) return no(422, "a pull request already exists");
-      github.pulls.push({ number: 900 + github.pulls.length, ref, head: at(["rev-parse", `refs/heads/${ref}`]), state: "OPEN" });
+      github.pulls.push({ number: 900 + github.pulls.length, ref, head: at(["rev-parse", `refs/heads/${ref}`]), state: "OPEN", base: main() });
       return ok("https://github.com/x/y/pull/900");
     }
     if (/PUT .*\/merge/.test(what)) {
@@ -100,7 +108,7 @@ async function setup() {
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
         if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({ __typename: "ReopenedEvent" })) } };
         else if (kind === "object") parts[alias!] = { status: null };
-        else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE" })) };
+        else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: pull.base, timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({})) } })) };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
       }
       return { repository: parts } as never;
@@ -118,9 +126,9 @@ async function setup() {
     standing: Object.fromEntries(entries.map((one) => [one.id, { hold: null, approval: "stands", newer: null }])), numbers: {}, violation: null, expected: { checks: [], required: null } as unknown as Rows["expected"], seenHead: base, unsent: [],
   });
   /** A car of these entries, built and with its rows. */
-  const ride = async (entries: Entry[]) => {
+  const ride = async (entries: Entry[], probe: number | null = null) => {
     const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
-    const built = value(await build(reach.git, { on: base, sync: null, entries: entries.map((one) => one.id), probe: null, resolutions: [] }, entries, help));
+    const built = value(await build(reach.git, { on: base, sync: null, entries: entries.map((one) => one.id), probe, resolutions: [] }, entries, help));
     const car: Car = { id: "c1", kind: "train", parent: null, members: built.placed, tip: built.tip, createdAt: 0, replaces: null, on: base, sync: null, pin: null, base: built.base, state: "testing", endCause: null };
     const unread = { is: "unknown", why: "not read" } as const;
     return { sha: built.tip.sha, rows: rowsOf(entries, [{ ...built.tip, pull: unread, checks: unread, conflict: unread, behind: unread }], [car]) };
@@ -282,6 +290,83 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal(two.github.pulls[0]!.state, "OPEN", "GitHub has not noticed the merge yet");
   assert.equal((await again.merge({ ...merge, sha: over.sha, over: ["test"] })).is, "known");
   assert.equal(two.main(), landedOnce, "what the default branch has is not merged again");
+});
+
+test("a probe is started by hand on its own branch, each workflow once, and is taken down with its runs", async () => {
+  const s = await setup();
+  const { rows: before, sha } = await s.ride([], NOW);
+  const probe: Car = { ...before.cars[0]!, kind: "probe" };
+  const checks = (file: string): Tip["checks"] => known([{ name: "test", app: "github-actions", attempts: [], workflow: file }]);
+  const rows = (file = ".github/workflows/ci.yml"): Rows => ({ ...before, cars: [probe], tips: [...before.tips, { ...before.tips[0]!, sha: "f".repeat(40), checks: checks(file) }] });
+  const open = { do: "open", why: "", car: "c1", sha, wait: `open:${sha}` } as const;
+  const starts = () => s.github.calls.filter((what) => /dispatches/.test(what)).length;
+  const at = (now: number) => new TrainWrites(s.reach, rows(), { now: () => now });
+  assert.equal((await new TrainWrites(s.reach, { ...rows(), tips: before.tips }).open(open)).is, "unknown", "no run has shown the workflow of the check");
+  // The request is lost on its way: it may still have arrived, so it is made again only when no run has shown.
+  s.github.break = (what) => (/dispatches/.test(what) ? no(502) : null);
+  const now = Date.now();
+  assert.equal((await at(now).open(open)).is, "unknown");
+  s.github.break = () => null;
+  assert.equal((await at(now + 60_000).open(open)).is, "unknown");
+  assert.equal(starts(), 1);
+  assert.equal((await at(now + 5 * 60_000).open(open)).is, "known");
+  assert.deepEqual([starts(), s.github.workflows.length], [2, 1]);
+  // The rows know nothing of the run yet, as after a crash.
+  assert.equal((await at(now + 90 * 60_000).open(open)).is, "known");
+  assert.equal(starts(), 2);
+  s.github.runs.push({ id: 700, name: "test", conclusion: "success", started: NOW });
+  const read = async (from: Rows) => (await worldOf(s.reach).read(from, NOW)).tips[0]!;
+  const tip = await read(rows());
+  assert.deepEqual(value(tip.pull), { number: 0, state: "open", openedAt: NOW, lacked: known("nothing") });
+  const [check] = value(tip.checks);
+  assert.deepEqual([check!.workflow, check!.attempts[0]!.full], [".github/workflows/ci.yml", true]);
+  const over: Rows = { ...rows(), cars: [], tips: [tip] };
+  assert.equal(value((await read(over)).pull)!.state, "closed");
+  assert.equal((await new TrainWrites(s.reach, over).deleteBranch({ do: "delete branch", why: "", sha, wait: "w" })).is, "known");
+  assert.equal(s.at(["for-each-ref", `refs/heads/${carBranch(sha)}`]), "");
+  // A workflow that nobody can start by hand: said for good, and not asked again.
+  const docs = rows(".github/workflows/docs.yml");
+  const never = await new TrainWrites(s.reach, docs).open(open);
+  assert.match(JSON.stringify(never), /"refused","reason":"for good: /);
+  const waits: Rows["waits"] = [{ what: open.wait, firstAt: now, tries: 1, nextAt: 0, toldAt: null, last: { is: "refused", text: (never as { reason: string }).reason } }];
+  const asked = starts();
+  assert.equal((await new TrainWrites(s.reach, { ...docs, waits }).open(open)).is, "refused");
+  assert.equal(starts(), asked);
+});
+
+test("a car's PR tells what the default branch had at its opening that the car lacks, and keeps that answer", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  s.github.pulls.push({ number: 900, ref: carBranch(sha), head: sha, state: "OPEN", base: s.base });
+  const read = async (from = rows) => (await worldOf(s.reach).read(from, NOW)).tips[0]!;
+  const lacked = async (from = rows) => value((await read(from)).pull)!.lacked;
+  assert.deepEqual(await lacked(), known("nothing"));
+  const same = s.commit("refs/heads/main", {}, s.base);
+  const moved = s.commit("refs/heads/main", { "z.txt": "z\n" }, same);
+  s.github.pulls[0]!.base = same;
+  assert.deepEqual(await lacked(), known("commits"));
+  s.github.pulls[0]!.base = moved;
+  const tip = await read();
+  assert.deepEqual(value(tip.pull)!.lacked, known("content"));
+  s.github.break = (what) => (/merge-tree|merge-base/.test(what) ? { code: 1, stdout: "", stderr: "", signal: "SIGKILL" } : null);
+  assert.equal((await lacked()).is, "unknown");
+  s.github.break = () => null;
+  s.github.pulls[0]!.base = s.base;
+  assert.deepEqual(await lacked({ ...rows, tips: [tip] }), known("content"), "GitHub names another base after the merge");
+  s.github.reopened = 1;
+  assert.deepEqual(await lacked(), known("content"), "opened again, it is tested with a later head");
+});
+
+test("the head is read as a commit of its own while a live car stands on the same code", async () => {
+  const s = await setup();
+  const { rows } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const merged = s.commit("refs/heads/main", {}, s.base);
+  s.github.runs.push({ id: 5, name: "test", conclusion: "success", started: NOW });
+  s.github.workflows = [{ id: 5, status: "completed", head_sha: merged, run_attempt: 1, event: "push", path: ".github/workflows/ci.yml", check_suite_id: 1 }];
+  const tipOf = async (sha: string) => (await worldOf(s.reach).read(rows, NOW)).tips.find((tip) => tip.sha === sha);
+  const tip = await tipOf(merged);
+  assert.deepEqual([value(tip!.pull), value(tip!.checks)[0]!.attempts[0]!.full], [null, true]);
+  assert.equal(await tipOf(s.commit("refs/heads/main", { "z.txt": "z\n" }, merged)), undefined);
 });
 
 test("the lockfile is made again when a manifest changed, and the entry whose manifests allow none is named", async () => {

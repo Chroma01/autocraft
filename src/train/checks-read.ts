@@ -58,33 +58,55 @@ export function attemptsOf(runs: readonly CheckRun[], kindOf: (suite: number) =>
   });
 }
 
-/** Every attempt of every check of a commit, as GitHub has it now. */
-export async function readAttempts(reach: Reach, sha: string): Promise<Answer<Attempts>> {
+export type WorkflowRun = { id: number; status: string; head_sha: string; event: string; created_at: string; path?: string; workflow_id?: number; check_suite_id?: number; run_attempt?: number };
+export const runsOf = (reach: Reach, sha: string): Promise<Answer<WorkflowRun[]>> => apiAll<WorkflowRun>(reach, repoPath(reach, `actions/runs?head_sha=${sha}`), "workflow_runs");
+/** The path of a run's workflow file. GitHub may add the ref it was read at. */
+export const fileOf = (run: WorkflowRun): string | undefined => run.path?.split("@")[0];
+
+/**
+ * Every attempt of every check of a commit, as GitHub has it now. `had`: the checks as read before. What started an attempt never
+ * changes, so GitHub is asked for it only when there is a new one.
+ */
+export async function readAttempts(reach: Reach, sha: string, had: readonly Check[] = []): Promise<Answer<(Attempts[number] & { workflow?: string })[]>> {
   const runs = await apiAll<CheckRun>(reach, repoPath(reach, `commits/${sha}/check-runs?filter=all`), "check_runs");
   if (runs.is !== "known") return runs;
   if (runs.value.some((run) => typeof run?.id !== "number" || !run.name || !run.status || (run.status === "completed" && !run.conclusion))) return unknown("GitHub's answer on the checks is not complete");
   const suites = new Map<string, Set<number>>();
   for (const run of runs.value) if (run.app?.slug === "github-actions") suites.set(run.name, (suites.get(run.name) ?? new Set()).add(run.check_suite?.id ?? 0));
-  const kinds = new Map<number, string>();
-  // Only a name that several suites share makes it matter what started them.
-  if ([...suites.values()].some((of) => of.size > 1)) {
-    const started = await apiAll<{ check_suite_id?: number; workflow_id?: number; event?: string }>(reach, repoPath(reach, `actions/runs?head_sha=${sha}`), "workflow_runs");
-    if (started.is !== "known") return started;
-    for (const run of started.value) if (run.check_suite_id) kinds.set(run.check_suite_id, `${run.workflow_id} ${run.event}`);
-    const lost = [...suites].find(([, of]) => of.size > 1 && [...of].some((suite) => !kinds.has(suite)));
-    if (lost) return unknown(`GitHub does not say what started each run of ${lost[0]}`);
+  const shared = [...suites].filter(([, of]) => of.size > 1);
+  const before = (check: { name: string; app: string }) => had.find((one) => one.name === check.name && one.app === check.app);
+  if (!shared.length) {
+    const plain = attemptsOf(runs.value, (suite) => `suite ${suite}`);
+    if (plain.every((check) => check.app === "" || (before(check)?.workflow && before(check)!.attempts.length >= check.attempts.length))) return known(plain.map((check) => {
+      const { workflow, attempts = [] } = before(check) ?? {};
+      for (const { attempt } of check.attempts) if (attempts[attempt.n - 1]?.full) attempt.full = true;
+      return workflow ? { ...check, workflow } : check;
+    }));
   }
-  return known(attemptsOf(runs.value, (suite) => kinds.get(suite) ?? `suite ${suite}`));
+  // Only a name that several suites share makes what started them matter for the result.
+  const started = await runsOf(reach, sha);
+  if (started.is !== "known") return started;
+  const by = new Map(started.value.flatMap((run) => (run.check_suite_id ? [[run.check_suite_id, run] as const] : [])));
+  const lost = shared.find(([, of]) => [...of].some((suite) => !by.has(suite)));
+  if (lost) return unknown(`GitHub does not say what started each run of ${lost[0]}`);
+  const all = attemptsOf(runs.value, (suite) => { const run = by.get(suite); return run ? `${run.workflow_id} ${run.event}` : `suite ${suite}`; });
+  return known(all.map((check) => {
+    const starts = check.attempts.map(({ run }) => by.get(run.check_suite?.id ?? 0));
+    check.attempts.forEach(({ attempt }, at) => { if (starts[at] && !starts[at].event.startsWith("pull_request")) attempt.full = true; });
+    const last = starts.at(-1);
+    const workflow = last && fileOf(last);
+    return workflow ? { ...check, workflow } : check;
+  }));
 }
 
 /** The checks of a commit, with what the logs of the failed `wanted` checks say. A log that was read once is not read again. */
 export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Statuses>, wanted: ReadonlySet<string>): Promise<Answer<Check[]>> {
   const had = tip.checks.is === "known" ? tip.checks.value : [];
-  const now = await readAttempts(reach, tip.sha);
+  const now = await readAttempts(reach, tip.sha, had);
   if (now.is !== "known") return now;
   if (statuses.is !== "known") return statuses;
   const read = now.value;
-  const checks: Check[] = read.map(({ name, app, attempts }) => ({ name, app, attempts: attempts.map(({ attempt }) => attempt) }));
+  const checks: Check[] = read.map(({ name, app, attempts, workflow }) => ({ name, app, attempts: attempts.map(({ attempt }) => attempt), ...(workflow && { workflow }) }));
   for (const { context, state, createdAt } of statuses.value.status?.contexts ?? []) {
     if (checks.some((check) => check.name === context && check.app === "")) continue;
     const over = state !== "PENDING" && state !== "EXPECTED";

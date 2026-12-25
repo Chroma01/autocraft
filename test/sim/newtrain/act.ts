@@ -60,6 +60,8 @@ export class Sim {
   private readonly seenChecks = new Map<string, number>();
   private readonly seenPull = new Map<string, number>();
   private seenHead: GitCommit;
+  /** Heads of the default branch that were read as commits, because a live car stood on their tree. */
+  private readonly heads = new Set<GitCommit>();
   /** Tips of finished builds: a branch that only a running build knows is nobody's leftover yet. */
   private readonly stored = new Set<string>();
   private readonly mergedBefore = new Set<string>();
@@ -81,6 +83,8 @@ export class Sim {
     this.world.neverStarts = (sha) => this.faults.hits("norun", this.faults.nth(`run ${sha}`), this.now);
     this.world.logLost = (key) => this.faults.hits("loglost", key);
     this.world.stopsEarly = (key) => this.faults.hits("stopsearly", key);
+    this.world.pushed = (sha) => { if (!this.faults.hits("unrun", sha)) this.at(this.now, () => this.world.startAll(sha, this.now)); };
+    this.world.pushed(this.seenHead.sha);
     this.world.notify = (pr, at) => {
       for (const when of this.faults.hooks(String(pr), at)) {
         this.at(when, () => {
@@ -263,18 +267,22 @@ export class Sim {
       // The commit is in git whatever happened to its branch: both push it first, create-only.
       case "open": return this.write("open", () => {
         world.branches.add(action.sha);
-        const refused = world.open(action.sha, now);
-        if (!refused && this.faults.hits("pullclosed", this.faults.nth(`closed ${action.sha}`), now))
+        const probe = this.isProbe(action.sha);
+        const refused = probe ? world.dispatch(action.sha, now) : world.open(action.sha, now);
+        if (!refused && !probe && this.faults.hits("pullclosed", this.faults.nth(`closed ${action.sha}`), now))
           this.at(now + this.faults.roll(`closed ${action.sha}`) * HOUR, () => { world.closePull(action.sha, this.now); this.wake(); });
         if (!refused && this.faults.hits("branchgone", this.faults.nth(`gone ${action.sha}`), now))
           this.at(now + this.faults.roll(`gone ${action.sha}`) * HOUR, () => { world.deleteBranch(action.sha, this.now); this.wake(); });
         return refused;
       });
-      case "rerun": return this.write("rerun", () => { world.branches.add(action.sha); return world.rerun(action.sha, action.checks, now); });
+      case "rerun": return this.write("rerun", () => { world.branches.add(action.sha); return world.rerun(action.sha, action.checks, now, this.isProbe(action.sha)); });
       case "cancel": return this.write("cancel", () => { check.cancelling(action.sha); world.cancel(action.sha, now); return null; });
       case "delete branch": return this.write("delete", () => { check.deleting(action.sha); world.deleteBranch(action.sha, now); return null; });
       default: return known(null);
     }
+  }
+  private isProbe(sha: string): boolean {
+    return [...this.cars.values()].some((car) => car.kind === "probe" && car.tip.sha === sha);
   }
   private lag(call: string): number {
     return 10_000 + this.faults.roll(`lag ${call} ${this.now}`) * 8 * MIN;
@@ -328,9 +336,11 @@ export class Sim {
       return { sha, tree, pull: no, checks: no, conflict: no, behind };
     }
     const at = mode === "stale" ? this.now - this.lag("tip") : this.now;
-    const found = this.world.pull(sha, at);
-    const pull: Pull | null = found && {
-      number: found.number, openedAt: found.openedAt, lacked: known("nothing"), state: found.closedAt > at ? "open" : found.merged ? "merged" : "closed",
+    const probe = this.isProbe(sha);
+    const [found, run] = [this.world.pull(sha, at), this.world.runs.get(sha)];
+    const lacked: Pull["lacked"] = this.faults.hits("clone", this.faults.nth("clone"), this.now) ? unknown("not in this clone") : known(this.world.lacked(sha, at));
+    const pull: Pull | null = probe ? (run && run.at <= at ? { number: 0, openedAt: run.at, lacked: known("nothing"), state: this.liveCars().some((car) => car.tip.sha === sha) ? "open" : "closed" } : null) : found && {
+      number: found.number, openedAt: found.openedAt, lacked, state: found.closedAt > at ? "open" : found.merged ? "merged" : "closed",
     };
     const rank = pull ? pull.number * 2 + (pull.state === "open" ? 0 : 1) : 0;
     const all = this.world.checks(sha, at);
@@ -342,7 +352,7 @@ export class Sim {
     if (!oldChecks) { this.seenChecks.set(sha, progress); this.check.sawChecks(sha, checks); }
     return {
       sha, tree, behind, pull: oldPull ? unknown("older than what we know") : known(pull), checks: oldChecks ? unknown("older than what we know") : known(checks),
-      conflict: known(this.world.clash(commit.has, this.world.head(at).has).length > 0),
+      conflict: known(this.world.apart(commit.has, this.world.head(at).has)),
     };
   }
   private snapshot(): Snapshot {
@@ -363,6 +373,10 @@ export class Sim {
     const trees = new Set(cars.flatMap((c) => [c.base.tree, ...(c.sync ? [c.sync.tree] : [])]));
     const wanted = new Set([...tipShas, ...leftovers, ...this.verdicts.filter((v) => v.entries.some((id) => ids.has(id))).map((v) => v.sha), ...culprits.flatMap((e) => e.out?.failure?.sha ?? [])]);
     for (const car of this.cars.values()) if (trees.has(car.tip.tree)) wanted.add(car.tip.sha);
+    // The default branch's own runs: of the commits that live cars stand on or have merged in, and of a head seen with such a tree.
+    if (head.is === "known" && trees.has(head.value.tree)) this.heads.add(head.value);
+    for (const { sha, tree } of this.heads) if (trees.has(tree) && world.runs.has(sha)) wanted.add(sha);
+    for (const { sha } of cars.flatMap((c) => [c.base, ...(c.sync ? [c.sync] : [])])) if (world.runs.has(sha)) wanted.add(sha);
     const bottom = cars.find((c) => c.kind === "train" && !cars.some((b) => b.id === c.parent));
     const clone = this.faults.hits("clone", this.faults.nth("clone"), this.now);
     /** Work for entries that are gone is not read again. */
@@ -455,7 +469,7 @@ export class Sim {
     if (this.faults.hits("wrongoutside", key, this.now)) return say("outside", [], 0.9, "looks like the machine");
     if (this.faults.hits("strayentry", key, this.now)) return say("entry", [this.lastEntry + 50], 0.95, "names one that is not here");
     if (chain.length && this.faults.hits("wrongentry", key, this.now)) return say("entry", [chain[Math.floor(this.faults.roll(key) * chain.length)]!.id], 0.9, "a wrong name");
-    const guilty = this.world.broken(this.world.get(sha).has).filter((d) => d.check === check && signature.includes(d.test))
+    const guilty = this.world.broken(this.world.runs.get(sha)?.has ?? this.world.get(sha).has).filter((d) => d.check === check && signature.includes(d.test))
       // Everybody who needs a broken pin is named, otherwise the last one it takes.
       .flatMap((d) => (this.world.pins.some((pin) => this.world.get(pin).bit === d.needs) ? chain.filter((e) => this.check.guilty(e, d)) : chain.findLast((e) => this.check.guilty(e, d)) ?? []));
     return guilty.length ? say("entry", [...new Set(guilty.map((e) => e.id))], 0.95, "its change broke it") : say("outside", [], 0.9, "no pull request here did it");

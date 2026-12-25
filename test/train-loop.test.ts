@@ -397,3 +397,30 @@ test("a conflict in a file only a person may write asks a person, and the PR ret
   await passes(w, parts, gh, 1);
   assert.equal((await load(w.db, "app", gh.now))!.entries.length, 1);
 });
+
+test("the default branch's own run tells what fails without a red car: it is read like a car's, and is none", async () => {
+  const play = async (ran: boolean) => {
+    current?.close();
+    const w = await setup([1, 2], "new");
+    const { gh, parts } = outside({ red: (sha) => sha === gh.opened[0] });
+    const read = parts.world.read;
+    const run = (at: number, red: boolean, n = 1): Check["attempts"][number] => ({ n, state: red ? "failed" : "success", startedAt: at, endedAt: at + MIN, failure: red ? known({ stage: "tests", tests: ["t1"], complete: true }) : null, ...(!red && { full: true }) });
+    parts.world.read = async (rows, now) => {
+      const seen = await read(rows, now);
+      const since = gh.pulls.get(gh.opened[0] ?? "")?.openedAt ?? 0;
+      const checks = (sha: string, was: Check[]): Check[] => (sha === gh.opened[0] ? [{ ...was[0]!, attempts: [run(since, true), run(since + MIN, true, 2)] }] : sha === "main0" && ran ? [{ name: "test", app: "github-actions", attempts: [run(since + MIN, false)] }] : was);
+      return { ...seen, tips: seen.tips.map((t) => ({ ...t, checks: t.checks.is === "known" ? known(checks(t.sha, t.checks.value)) : t.checks })) };
+    };
+    await passes(w, parts, gh, 6);
+    const rows = (await load(w.db, "app", gh.now))!;
+    assert.deepEqual([rows.tips.some((t) => t.sha === "main0"), rows.leftovers.includes("main0"), gh.pulls.has("main0")], [true, false, false]);
+    await passes(w, parts, gh, 30);
+    const probes = await count(w, "SELECT COUNT(*) AS n FROM train_jobs WHERE kind = 'build' AND input LIKE '%\"on\":\"main0\"%' AND input NOT LIKE '%\"probe\":null%'");
+    assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE sha = 'main0' AND branch = 1"), 0);
+    // Once no car stands on it, it is not read any more.
+    await w.db.prepare("UPDATE train_cars SET state = 'retired', end_cause = 'split'").run();
+    assert.equal((await load(w.db, "app", gh.now))!.tips.some((t) => t.sha === "main0"), false);
+    return probes;
+  };
+  assert.deepEqual([await play(true), await play(false) > 0], [0, true]);
+});

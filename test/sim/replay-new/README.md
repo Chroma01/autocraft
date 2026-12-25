@@ -11,6 +11,8 @@ The scenarios are in `scenarios.ts`: culprit, busy, silent and big. Each job pri
 database round trips. At the end the replay says what does not hold, and exits with 1 if anything does not. The directory of the run holds
 `replay.log`, `train.log` with every line of the train, and `github.json`.
 
-`<data-dir>/rehearsal.json` holds the car (`Data` in `replay.ts`): a bare repository with the commits, the car's base, tip and PR heads, the
-cars above it, the PR that breaks the CI, the failed jobs' logs, the upstreams the PRs pin and the lockfile a lockfile job gives back. Keep
-real data out of this repository.
+`<data-dir>/rehearsal.json` holds the car (`Data` in `replay.ts`): a bare repository with the commits and their full history (a shallow one
+is refused), the car's base, tip and PR heads, the cars above it, the PR that breaks the CI, the failed jobs' logs, the upstreams the PRs
+pin and the lockfile a lockfile job gives back. Keep real data out of this repository.
+
+To replay with another git, such as the production image's, put it first on the PATH.

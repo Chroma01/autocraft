@@ -1,0 +1,54 @@
+// PRs that went out for a failure and turn out not to have caused it: they come back.
+import type { Entry } from "./types.ts";
+import { baselineOf, failedOnce, failuresIn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
+import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
+
+/**
+ * Everything the model named them for also fails without them: in the default branch, or in a car that holds them neither itself nor
+ * below. Then they did not cause it. One that went out by elimination was alone in its car, and did.
+ */
+export function clearByOtherCars(v: View): void {
+  // Also what was repaired since: it failed without them all the same.
+  const outside = baseTrees(v.line.map(({ car }) => car)).flatMap((tree) => [...baselineOf(v.s.tips, [tree], v.s.train).keys()]);
+  for (const culprit of v.s.culprits) {
+    const failure = culprit.out?.failure;
+    if (!failure || failure.source === "elimination") continue;
+    const elsewhere = new Set(outside);
+    for (const [at, { reading }] of v.line.entries()) {
+      const cars = v.line.slice(0, at + 1).map(({ car }) => car);
+      // With the same pin a car may fail by what the pin brings, and that is what they are blamed for.
+      if (cars.some((car) => car.members.includes(culprit.id) || (culprit.needsPin && car.pin))) continue;
+      for (const failed of reading?.failed ?? []) if (tellsApart(v, at, failed)) for (const one of failuresIn(failed.signature)) elsewhere.add(one);
+    }
+    if (!failuresIn(failure.signature).every((one) => elsewhere.has(one))) continue;
+    admitAgain(v, culprit, failure.signature, "the failure it went out for happens without it");
+  }
+}
+
+/** "(build)" and the like may be anybody's: without a name a failure counts only when it is proven where it comes from. */
+function tellsApart(v: View, at: number, failed: Failed): boolean {
+  if (!testsOwnCode(v.line[at]?.tip)) return false;
+  return failed.named || (failed.repeated && ["inside", "outside"].includes(proof(v, at, failed) ?? ""));
+}
+
+/** The model named them for a failure that then passed on the same commit: it was flaky. So the failed jobs always run once more. */
+export function clearByRerun(v: View): void {
+  for (const culprit of v.s.culprits) {
+    const failure = culprit.out?.failure;
+    const tip = v.s.tips.find((one) => one.sha === failure?.sha);
+    if (failure?.source !== "model" || tip?.checks.is !== "known") continue;
+    const again = rerunOf(failure.signature, tip.checks.value, v.s.train, v.now);
+    // While the commit is a car's, the rerun names what hangs. Later the clean-up cancels the run first.
+    if (again === "to start" || (again === "blocked" && !v.s.leftovers.includes(tip.sha)))
+      rerun(v, tip.sha, failedOnce(tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
+    if (again !== "passed") continue;
+    admitAgain(v, culprit, failure.signature, "the check it went out for passed when it ran again on the same commit");
+  }
+}
+
+function admitAgain(v: View, culprit: Entry, signature: string, why: string): void {
+  if (v.s.entries.some((entry) => entry.pr === culprit.pr && isLive(entry))) return;
+  if (v.acts.some((act) => act.do === "admit again" && act.culprit === culprit.id)) return;
+  v.acts.push({ do: "admit again", culprit: culprit.id, cleared: [...culprit.cleared, signature], why });
+  tell(v, `cleared:${culprit.id}`, culprit.pr, `Back in the merge train: ${why}.\n${signature}`, why);
+}

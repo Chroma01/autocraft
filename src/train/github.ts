@@ -8,12 +8,13 @@ import { loadMergeCheck } from "../data/merge/index.ts";
 import { FINAL_RERUN_REFUSAL } from "../merge/train/ci.ts";
 import { landingCheck, mergeCheckOn, reopenMergeCheck } from "../merge/check.ts";
 import { slugOf } from "../owners.ts";
-import { apiAll, graph, repoPath, saidNo, type Reach } from "./ask.ts";
+import { graph, saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { finished } from "./attempts.ts";
-import { readAttempts } from "./checks-read.ts";
+import { readAttempts, runsOf } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
 import { carBranch, type Rows } from "./io.ts";
+import { isProbe, startProbe } from "./probe.ts";
 import { FOR_GOOD } from "./retry.ts";
 import { helpFor } from "./judge.ts";
 import type { Action, Answer, Entry, OutboxRow } from "./types.ts";
@@ -181,7 +182,8 @@ export class TrainWrites {
     return built.value.tip.sha === sha ? known(null) : unknown(`building ${sha} again gave ${built.value.tip.sha}`);
   }
 
-  async open({ sha }: Of<"open">): Promise<Answer<null>> {
+  async open({ sha, wait }: Of<"open">): Promise<Answer<null>> {
+    if (isProbe(this.rows, sha)) return (await this.startProbe(sha, wait)) ?? known(null);
     const had = await this.pulls(sha);
     if (had.is !== "known") return had;
     if (had.value.some((pull) => pull.state !== "CLOSED")) return known(null);
@@ -192,13 +194,20 @@ export class TrainWrites {
     if (grant.is !== "known") return grant;
     const car = this.rows.cars.find((one) => one.tip.sha === sha);
     const own = car?.members.length ?? 0;
-    const title = car?.kind === "probe" ? "Merge train: test of the default branch alone" : `Merge train: ${own} pull request${own === 1 ? "" : "s"}`;
-    const body = [car?.kind === "probe" ? "Tests the commit under a failure without any pull request. It is not merged." : "Tests these approved pull requests together, and lands them when it passes:", "",
+    const title = `Merge train: ${own} pull request${own === 1 ? "" : "s"}`;
+    const body = ["Tests these approved pull requests together, and lands them when it passes:", "",
       ...entries.map((entry) => `- #${entry.pr} at ${entry.sha}`)].join("\n").slice(0, 60_000);
     return this.said(await ghOpenPr(this.w, grant.value, this.reach.exec, OPENS, { ...this.pullToOpen(sha, had.value.length), title, body }, { by: "fixed" }));
   }
   private pullToOpen(sha: string, had: number) {
     return { repo: this.rows.repo, target: `${this.rows.repo}:${carBranch(sha)}`, base: this.rows.train.branch, head: carBranch(sha), once: `${sha}:${had}` };
+  }
+
+  private async startProbe(sha: string, wait: string): Promise<Answer<null> | null> {
+    const pushed = await this.push(sha);
+    if (pushed.is !== "known") return pushed;
+    const grant = await this.grant([]);
+    return grant.is === "known" ? startProbe(this.reach, this.rows, this.w, grant.value, sha, wait) : grant;
   }
 
   async merge({ sha, pull, over }: Of<"merge">): Promise<Answer<null>> {
@@ -251,7 +260,7 @@ export class TrainWrites {
     if (answer.is !== "refused" || answer.reason.startsWith(FOR_GOOD)) return answer;
     return FINAL_RERUN_REFUSAL.test(answer.reason) ? refused(`${FOR_GOOD}${answer.reason}`) : unknown(answer.reason);
   }
-  private async runAgain({ sha, checks }: Of<"rerun">): Promise<Answer<null>> {
+  private async runAgain({ sha, checks, wait }: Of<"rerun">): Promise<Answer<null>> {
     const { repo } = this.rows;
     const pushed = await this.push(sha);
     if (pushed.is !== "known") return pushed;
@@ -276,7 +285,7 @@ export class TrainWrites {
     }
     const result = await ghRerunRuns(this.w, grant.value, this.reach.exec, { repo, head: sha, runIds: [...again] });
     if (result.code !== 0 || result.signal) return this.said(result);
-    if (missing && !again.size) return this.start(sha, grant.value);
+    if (missing && !again.size) return (isProbe(this.rows, sha) ? await this.startProbe(sha, wait) : null) ?? this.start(sha, grant.value);
     return never.length && !again.size ? refused(`${FOR_GOOD}${never.join(", ")} is no job of GitHub Actions, so it cannot be run again from here`) : known(null);
   }
 
@@ -286,7 +295,7 @@ export class TrainWrites {
    */
   private async start(sha: string, grant: GuardedRepo): Promise<Answer<null>> {
     const { repo } = this.rows;
-    const runs = await apiAll<{ id: number; status: string; head_sha: string; run_attempt?: number }>(this.reach, repoPath(this.reach, `actions/runs?head_sha=${sha}`), "workflow_runs");
+    const runs = await runsOf(this.reach, sha);
     if (runs.is !== "known") return runs;
     const here = runs.value.filter((run) => run.head_sha === sha);
     if (here.some((run) => run.status !== "completed")) return unknown("its workflows still run");

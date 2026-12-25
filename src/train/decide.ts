@@ -1,18 +1,22 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
-import type { Action, BuildInput, Built, Car, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
-import { baselineOf, failedOnce, failuresIn, failedSince, provesFailure, readChecks, rerunOf, type Failed } from "./checks.ts";
+import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
+import { baselineOf, failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
+import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, landingBar, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { overdue, settled } from "./retry.ts";
+import { deadCar, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseTrees, baseUnknown, causes, entryOf, failsFromOutside, firstSeen, isLive, isOut, jobKey, logsGivenUp, look, mayTry, nextId, no,
-  proof, proofOn, pullOf, readOf, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
+  DAY_MS, ask, baseTrees, baseUnknown, causes, codeUnder, entryOf, failsFromOutside, firstSeen, isLive, isOut, jobKey, logsGivenUp, look, mayTry,
+  nextId, no, proof, proofOn, pullOf, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
 
 const CONFIDENT = 0.8;
+/** A test that failed this often on one commit is not run again in the hope that it is flaky. */
+const FLAKY_TRIES = 4;
 
 export function decide(s: Snapshot, now: number): Action[] {
   const v = look(s, now);
@@ -172,7 +176,7 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
   const at = Math.max(found, 0);
   const tip = v.s.tips.find((one) => one.sha === verdict.sha);
   let reading = v.line[found]?.reading ?? null;
-  if (found < 0 && tip?.checks.is === "known") {
+  if (found < 0 && tip?.checks.is === "known" && testsOwnCode(tip)) {
     const baseline = baselineOf(v.s.tips, baseTrees(v.line.map((one) => one.car)), v.s.train);
     reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now));
   }
@@ -184,16 +188,6 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
 }
 
 // ---- replacing cars ----
-
-/** The lowest car with a member that is out, or that cannot be merged into the default branch. */
-function deadCar(v: View): { at: number; cause: "conflict" | "member out"; why: string } | null {
-  for (const [at, { car, tip }] of v.line.entries()) {
-    if (yes(tip?.conflict)) return { at, cause: "conflict", why: "it conflicts with the default branch" };
-    if (at === 0 && no(v.s.rooted)) return { at, cause: "conflict", why: "the default branch was rewound under it" };
-    if (car.members.some((id) => isOut(v, id))) return { at, cause: "member out", why: "a member went out" };
-  }
-  return null;
-}
 
 type Group = { members: number[]; sync: string | null; replaces: string };
 
@@ -271,7 +265,13 @@ function relink(v: View, old: Car[], insert: Car[], cause: RetireCause, losses: 
  * outside can do nothing but wait, and a car above it may hold the fix.
  */
 function actOnRedCar(v: View): boolean {
-  for (const [at, { car, reading }] of v.line.entries()) {
+  for (const [at, { car, tip, reading }] of v.line.entries()) {
+    const own = testsOwnCode(tip);
+    if (reading?.ended && !own && (reading.failed.length || reading.unread.length)) {
+      // Every rerun would test the same mix again, so only a new commit on the default branch as it is can tell.
+      if (own === false) replace(v, at, "conflict", "it failed merged with commits of the default branch that it does not have");
+      return own === false;
+    }
     if (!reading?.ended || !reading.failed.length) continue;
     if (!reading.running && actOn(v, at, car)) return true;
     if (reading.unread.length || causes(v, at).some(({ cause }) => cause !== "outside" && cause !== "not reached")) return false;
@@ -290,26 +290,51 @@ function actOn(v: View, at: number, car: Car): boolean {
     causeInside(v, at, car, inside[0], found.map(({ failed }) => failed));
     return true;
   }
-  // Against a base that breaks earlier nothing can be proven: the failure may only pass, or be named.
-  const again = found.filter(({ failed, cause }) => !failed.repeated || failed.stage === "setup" || cause === "not reached");
+  if (repairedSince(v, at, car, found)) return true;
+  // Against a base that breaks earlier nothing can be proven: the failure may only be named, or pass, which a flaky one does soon.
+  const again = found.filter(({ failed, cause }) =>
+    !failed.repeated || failed.stage === "setup" || (cause === "not reached" && failed.seen.length < FLAKY_TRIES));
   rerun(v, car.tip.sha, again.map(({ failed }) => failed), "a failure counts when it happens twice");
   for (const { failed, cause } of proven) {
-    if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature);
+    if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature, cause === "outside");
   }
-  // A setup failure is put to the base again after each time it comes back.
-  const open = proven.filter(({ cause }) => cause === null).map(({ failed }) => failed.seen.at(failed.stage === "setup" ? -1 : 0) ?? v.now);
-  if (open.length) probe(v, under(at, car).sha, Math.max(...open));
+  probe(v, under(at, car), proven.filter(({ cause }) => cause === null).map(({ failed }) => failed));
   return false;
 }
 
-/** The default branch is red. A person hears of each such failure once a day, whether or not cars can land over it. */
-function tellOutside(v: View, car: Car, signature: string): void {
-  const body = `The merge train's commit ${car.tip.sha} fails, and so does the code under it without any PR:\n${signature}`;
-  tell(v, `outside:${Math.floor(v.now / DAY_MS)}:${signature}`, null, body, "the base fails too");
+/**
+ * A car below fails like this one, and it is the default branch's doing or cannot be told, because the code under it breaks earlier. This
+ * car merged in a newer head. When that head is fine, an entry on the way brings the failure, and only a line on that head can tell which.
+ * True when the line changes.
+ */
+function repairedSince(v: View, at: number, car: Car, found: { failed: Failed; cause: Cause }[]): boolean {
+  const told = v.line.slice(0, at).every(({ reading }, i) => reading?.passes || (reading?.ended && !unexplained(v, i)));
+  if (at === 0 || !car.sync || !told) return false;
+  for (const { failed, cause } of found) {
+    if (!failed.repeated || failed.stage === "setup" || modelMayStillAnswer(v, car, failed)) continue;
+    const from = v.line.slice(0, at).findIndex(({ reading }) => reading?.failed.some((one) => sameFailure(one.signature, failed.signature)));
+    if (from < 0 && cause !== "outside") continue;
+    const there = proofOn(v, car.sync.tree, { ...failed, inBase: false });
+    if (there === null) probe(v, car.sync, [failed]);
+    if (there !== "inside" || from < 0) continue;
+    replace(v, from, "conflict", "a newer head of the default branch does not fail this way, and the line on it does");
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The default branch is red: with this failure or, when that is not `known`, before it comes to it. A person hears of each once a day,
+ * whether or not cars can land over it.
+ */
+function tellOutside(v: View, car: Car, signature: string, known = true): void {
+  const base = known ? "and so does the code under it without any PR" : "and the code under it breaks earlier without any PR, so nobody can tell yet whose failure this is";
+  const key = `${known ? "outside" : "unreached"}:${Math.floor(v.now / DAY_MS)}:${signature}`;
+  tell(v, key, null, `The merge train's commit ${car.tip.sha} fails, ${base}:\n${signature}`, known ? "the base fails too" : "the base breaks earlier");
 }
 
 function modelMayStillAnswer(v: View, car: Car, failed: Failed): boolean {
-  if (v.s.verdicts.some((verdict) => verdict.sha === car.tip.sha && verdict.signature === failed.signature)) return false;
+  if (v.s.verdicts.some(({ sha, signature, source }) => source !== "probe" && sha === car.tip.sha && signature === failed.signature)) return false;
   const { key } = diagnosis(v, car.tip.sha, failed);
   const job = v.s.jobs.find((one) => one.key === key);
   return isForModel(failed) && (!job || !overdue(job, v.now));
@@ -324,85 +349,59 @@ function causeInside(v: View, at: number, car: Car, failed: Failed, all: Failed[
   const own = at > 0 && car.sync && members.length ? proofOn(v, car.base.tree, failed) : "inside";
   if (!members.length || own === "outside" || own === "not reached")
     return replace(v, 0, "conflict", "it fails together with the default branch's new commits");
-  if (own === null) return probe(v, car.base.sha, failed.seen.at(failed.stage === "setup" ? -1 : 0) ?? v.now);
+  if (own === null) return probe(v, car.base, [failed]);
   if (own === "unknown") return;
   // One that landed by hand meanwhile is still in the commit, and may be what fails.
   const only = car.members.length === 1 ? entryOf(v, members[0] ?? 0) : undefined;
   // Out by elimination is out for good, so the failure must come back after the base was fine.
-  if (own === "again" || (only && !failed.final && !failedSince(firstSeen(v, failed), v.s.tips, car.base.tree, v.s.train)))
+  if (own === "again" || (only && !failed.final && !failedSince(firstSeen(v, failed), v.s.tips, { ...codeUnder(v, at, car), tree: car.base.tree }, v.s.train)))
     return rerun(v, car.tip.sha, all, "does it fail again, now that its base is fine?");
   if (only) {
     const reason = "It is the only PR of a car that failed twice, and the code under the car does not fail.";
     const found = { cause: "entry", source: "elimination", confidence: 1 } as const;
     v.acts.push({ do: "verdict", verdict: { ...found, sha: car.tip.sha, signature, entries: [only.id], reason, at: v.now }, why: reason });
     putOut(v, only, culpritExit(`${signature}\n${reason}`, { sha: car.tip.sha, signature, source: found.source }));
-  } else split(v, at, car);
+  } else split(v, at, car, failed);
 }
 
-/** The lower half gets a run; the upper half keeps the commit and its red result. */
-function split(v: View, at: number, car: Car): void {
+/**
+ * The lower half gets a run; the upper half keeps the commit and its red result. When that commit conflicts with the default branch, the
+ * lower half stands on its head: "rooted" says that the head holds what landed below, with which the failure was proven. That proof is
+ * written down for both commits, because the runs it rests on are not read any more once a lower half has landed.
+ */
+function split(v: View, at: number, car: Car, { signature, stage }: Failed): void {
   const half = car.members.slice(0, Math.ceil(car.members.length / 2));
-  const [low] = buildLine(v, [{ members: half, sync: car.sync?.sha ?? null, replaces: car.id }], car.on, car.parent) ?? [];
+  const conflict = yes(v.line[at]?.tip?.conflict);
+  const head = conflict && yes(v.s.rooted) && v.s.head.is === "known" ? v.s.head.value.sha : null;
+  if (conflict && !head) return;
+  const group = { members: half, sync: head ?? car.sync?.sha ?? null, replaces: car.id };
+  const cars = head && at === 0 ? buildLine(v, [{ ...group, sync: null }], head, null) : buildLine(v, [group], car.on, car.parent);
+  // Nothing of the half can be placed on the head: what conflicts is found when the whole is built there.
+  if (cars && !cars.length) return replace(v, at, "conflict", "it conflicts with the default branch");
+  const [low] = cars ?? [];
   if (!low) return;
   const again = (old: Car, parent: string): Car => ({ ...old, id: nextId(v), parent, replaces: old.id, createdAt: v.now, state: "testing" });
   const upper = { ...again(car, low.id), members: car.members.filter((id) => !low.members.includes(id)), on: low.tip.sha, sync: null, base: low.tip };
   const insert = [low, upper];
   const above = v.line.slice(at + 1).map((one) => one.car);
   for (const old of above) insert.push(again(old, insert.at(-1)?.id ?? upper.id));
-  relink(v, [car, ...above], insert, "split", 0, "it failed twice, its base does not fail, and nobody can name the PR");
-}
-
-/**
- * Everything the model named them for also fails without them: in the default branch, or in a car that holds them neither itself nor
- * below. Then they did not cause it. One that went out by elimination was alone in its car, and did.
- */
-function clearByOtherCars(v: View): void {
-  const baseline = baselineOf(v.s.tips, baseTrees(v.line.map(({ car }) => car)), v.s.train);
-  for (const culprit of v.s.culprits) {
-    const failure = culprit.out?.failure;
-    if (!failure || failure.source === "elimination") continue;
-    const elsewhere = new Set(baseline.keys());
-    for (const [at, { reading }] of v.line.entries()) {
-      const cars = v.line.slice(0, at + 1).map(({ car }) => car);
-      // With the same pin a car may fail by what the pin brings, and that is what they are blamed for.
-      if (cars.some((car) => car.members.includes(culprit.id) || (culprit.needsPin && car.pin))) continue;
-      for (const failed of reading?.failed ?? []) if (tellsApart(v, at, failed)) for (const one of failuresIn(failed.signature)) elsewhere.add(one);
-    }
-    if (!failuresIn(failure.signature).every((one) => elsewhere.has(one))) continue;
-    admitAgain(v, culprit, failure.signature, "the failure it went out for happens without it");
+  const why = "it failed twice, its base does not fail, and nobody can name the PR";
+  // On the head the lower half may stand on more than was proven.
+  for (const { tip: { sha }, members } of stage === "setup" ? [] : low.base.tree === car.base.tree ? [car, low] : [car]) {
+    if (v.s.verdicts.some((one) => one.source === "probe" && one.sha === sha && one.signature === signature)) continue;
+    const reason = "The code under the car does not fail this way. If the car does, one of these PRs is the cause.";
+    v.acts.push({ do: "verdict", verdict: { sha, signature, cause: "entry", entries: members, confidence: 0, reason, source: "probe", at: v.now }, why });
   }
+  relink(v, [car, ...above], insert, "split", 0, why);
 }
 
-/** "(build)" and the like may be anybody's: without a name a failure counts only when it is proven where it comes from. */
-function tellsApart(v: View, at: number, failed: Failed): boolean {
-  return failed.named || (failed.repeated && ["inside", "outside"].includes(proof(v, at, failed) ?? ""));
-}
-
-/** The model named them for a failure that then passed on the same commit: it was flaky. So the failed jobs always run once more. */
-function clearByRerun(v: View): void {
-  for (const culprit of v.s.culprits) {
-    const failure = culprit.out?.failure;
-    const tip = v.s.tips.find((one) => one.sha === failure?.sha);
-    if (failure?.source !== "model" || tip?.checks.is !== "known") continue;
-    const again = rerunOf(failure.signature, tip.checks.value, v.s.train, v.now);
-    // While the commit is a car's, the rerun names what hangs. Later the clean-up cancels the run first.
-    if (again === "to start" || (again === "blocked" && !v.s.leftovers.includes(tip.sha)))
-      rerun(v, tip.sha, failedOnce(tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
-    if (again !== "passed") continue;
-    admitAgain(v, culprit, failure.signature, "the check it went out for passed when it ran again on the same commit");
-  }
-}
-
-function admitAgain(v: View, culprit: Entry, signature: string, why: string): void {
-  if (v.s.entries.some((entry) => entry.pr === culprit.pr && isLive(entry))) return;
-  if (v.acts.some((act) => act.do === "admit again" && act.culprit === culprit.id)) return;
-  v.acts.push({ do: "admit again", culprit: culprit.id, cleared: [...culprit.cleared, signature], why });
-  tell(v, `cleared:${culprit.id}`, culprit.pr, `Back in the merge train: ${why}.\n${signature}`, why);
-}
-
-/** Test the commit under a car alone. It is no part of the line and never lands. */
-function probe(v: View, on: string, seen: number): void {
-  if (v.probes.some(({ car }) => car.on === on)) return;
+/** Test the commit under a car alone, for the failures it can tell about. It is no part of the line and never lands. */
+function probe(v: View, { sha: on, tree }: Commit, failures: Failed[]): void {
+  const live = v.probes.map(({ car }) => car.tip.sha);
+  const open = failures.filter(({ check }) => !neverRuns(check, v.s.tips, tree, v.s.train, live));
+  if (!open.length || v.probes.some(({ car }) => car.on === on)) return;
+  // A setup failure is put to the base again after each time it comes back.
+  const seen = Math.max(...open.map((failed) => failed.seen.at(failed.stage === "setup" ? -1 : 0) ?? v.now));
   const why = "is the failure there without any PR?";
   // A probe that is built and has not run answers any question asked by now.
   const unused = v.s.jobs.find((job) => job.kind === "build" && job.input.on === on && job.input.probe !== null && !wasCar(v, job.result));
@@ -417,15 +416,23 @@ function wasCar(v: View, built: Built | null): boolean {
   return tip !== undefined && (tip.pull.is !== "known" || tip.pull.value !== null);
 }
 
-/** A probe ends when every check came far enough to prove something. */
+/**
+ * A probe ends when every check came far enough to prove something, or can never run there. One that nothing can start stays while a car
+ * stands on its commit, so that no other is made for it.
+ */
 function readProbes(v: View): void {
-  for (const one of v.probes) {
-    if (!runIsOver(one) || !one.reading || one.reading.unread.length) continue;
-    const behind = one.tip?.checks.is === "known" && provesFailure(one.tip.checks.value);
-    const unproven = one.reading.failed.filter((failed) => failed.stage === "setup" && !(failed.skipped && behind));
-    const retire = [{ car: one.car.id, cause: "probe read" as const }];
-    if (unproven.length) rerun(v, one.car.tip.sha, unproven, "a failed setup proves nothing");
-    else v.acts.push({ do: "cars", retire, insert: [], waiting: [], losses: 0, why: "every check of it is read" });
+  for (const { car, tip, reading } of v.probes) {
+    const end = (why: string) => v.acts.push({ do: "cars", retire: [{ car: car.id, cause: "probe read" }], insert: [], waiting: [], losses: 0, why });
+    const [unstarted, never] = [`open:${car.tip.sha}`, `rerun:${car.tip.sha}`].map((wait) => refusedForGood(v.s, wait));
+    const said = unstarted ?? never;
+    if (said) tell(v, `untested:${said}`, null, `The merge train cannot test the default branch alone, so it cannot prove which PR breaks these checks: ${said}`, said);
+    if (unstarted && tip?.pull.is === "known" && !tip.pull.value && !v.line.some((one) => [one.car.base.sha, one.car.sync?.sha].includes(car.on))) end("no car needs it");
+    if (!reading?.ended || reading.running || reading.unread.length) continue;
+    const behind = tip?.checks.is === "known" && provesFailure(tip.checks.value);
+    const unproven = reading.failed.filter((failed) => failed.stage === "setup" && !(failed.skipped && behind));
+    // The rerun names all of them, so a refusal for good means that none can run again.
+    if ((unproven.length || reading.stuck.length) && !never) rerun(v, car.tip.sha, [...unproven, ...reading.stuck], "a failed setup, or a check without a result, proves nothing");
+    else end("every check of it is read, or can never run");
   }
 }
 
@@ -461,12 +468,6 @@ function formCar(v: View): boolean {
   return false;
 }
 
-/** It holds, or may hold, a failure that is not known to come from outside. */
-function unexplained(v: View, at: number): boolean {
-  const reading = v.line[at]?.reading;
-  return !reading || reading.unread.length > 0 || causes(v, at).some(({ cause }) => cause !== "outside" && cause !== "not reached");
-}
-
 const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));
 
 function mayRide(v: View, entry: Entry, on: string): boolean {
@@ -494,6 +495,6 @@ function startRuns(v: View): void {
     if (mayTry(v, wait)) v.acts.push({ do: "open", car: car.id, sha: car.tip.sha, wait, why: "it has no open pull request" });
   };
   const free = v.s.train.depth - v.line.filter((one) => !unstarted(one) && !runIsOver(one)).length;
-  v.line.filter((one, at) => at < dead && unstarted(one)).slice(0, Math.max(free, 0)).forEach(open);
+  v.line.filter((one, at) => at < dead && unstarted(one) && !yes(one.tip?.conflict)).slice(0, Math.max(free, 0)).forEach(open);
   v.probes.filter(unstarted).forEach(open);
 }

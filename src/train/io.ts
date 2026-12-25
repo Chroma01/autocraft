@@ -28,7 +28,7 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
   unsent: OutboxRow[];
 };
 
-/** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was. */
+/** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was, and the head when it has the tree that a live car stands on. */
 export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips">;
 
 /** What an act came to. */

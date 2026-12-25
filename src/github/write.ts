@@ -730,7 +730,7 @@ export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?
 }
 
 /** Begins more writes of the group that the caller runs in (inGroup), once it is known which; without one, or for a single write, each begins on its own. */
-async function beginInGroup(w: Writer, rows: readonly PlannedWrite[]): Promise<void> {
+export async function beginInGroup(w: Writer, rows: readonly PlannedWrite[]): Promise<void> {
   const group = sending.getStore()?.group;
   const more = group ? rows.filter((r) => !group.begun.has(plannedKey(r.action, r.target, r.details))) : [];
   if (more.length > 1) await beginGroup(w, more, undefined, group);
@@ -1849,6 +1849,10 @@ export const plannedWrite = {
     ({ action: "ci-cancel", target: tipTarget(o.repo, o.head), details: { ...details, run, head: o.head, identity: await idOf(w, g), writeKey: cancelKey(run) } }),
   forceCancel: async (w: Writer, g: Grant, o: { repo: string; head: string }, run: number, details: Details = {}): Promise<PlannedWrite> =>
     ({ action: "ci-force-cancel", target: tipTarget(o.repo, o.head), details: { ...details, run, head: o.head, identity: await idOf(w, g), writeKey: forceCancelKey(run) } }),
+  startTrainRun: async (w: Writer, g: Grant, o: { repo: string; branch: string; sha: string; workflow: string; nth: number }, details: Details = {}): Promise<PlannedWrite> => {
+    const { action, target, key } = trainRunWrite(o);
+    return { action, target, details: { ...details, workflow: o.workflow, head: o.sha, identity: await idOf(w, g), writeKey: key }, looks: true };
+  },
   editBatchPr: async (w: Writer, g: Grant, o: { repo: string; number: number; title: string }, details: Details = {}): Promise<PlannedWrite> =>
     ({ action: "batch-pr-edit", target: refOf(o.repo, o.number), details: { ...details, title: scrub(o.title), identity: await idOf(w, g) } }),
   push: async (w: Writer, g: Grant, action: string, o: { repo: string; remote: string; branch: string; sha: string }, details: Details = {}): Promise<PlannedWrite> =>
@@ -2102,6 +2106,31 @@ export async function ghMergeTrain(w: Writer, g: GuardedLand, exec: Exec, o: { r
   exec = await laneExec(w, g, exec);
   return viaGh(w, idOf(w, g), exec, "train-merge", refOf(o.repo, o.number), { ...details, head: o.sha, prs: g.land.map((m) => m.number) },
     ["api", "-X", "PUT", `repos/${slugOf(o.repo)}/pulls/${o.number}/merge`, "-f", "merge_method=merge", "-f", `sha=${o.sha}`]);
+}
+
+const WORKFLOW_FILE = /^\.github\/workflows\/([A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml)$/;
+/** A run shows in GitHub's list some seconds after it was asked for. */
+const RUN_SHOWS_MS = 2 * 60_000;
+const trainRunWrite = (o: { repo: string; branch: string; workflow: string; nth: number }) => ({ action: "train-run", target: `${o.repo}:${o.branch}`, key: onceKey("train-run", o.workflow, o.nth) });
+
+/**
+ * Starts a workflow on a car's own branch, where the caller found no run of it: made once per `nth`. Only on a branch named after its
+ * commit, so never on the default branch or anybody else's.
+ */
+export async function ghStartTrainRun(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; branch: string; sha: string; workflow: string; nth: number }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!TRAIN_BRANCH.test(o.branch) || !o.branch.endsWith(`/${o.sha}`)) throw new Error("not the branch of this car");
+  const file = WORKFLOW_FILE.exec(o.workflow)?.[1];
+  if (!file) throw new Error("not a workflow file");
+  exec = await laneExec(w, g, exec);
+  const { action, target, key } = trainRunWrite(o);
+  return viaGh(w, idOf(w, g), exec, action, target, { ...details, workflow: o.workflow, head: o.sha }, ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/workflows/${file}/dispatches`, "-f", `ref=${o.branch}`], undefined, {
+    key, lasting: true,
+    find: async (since) => {
+      if ((w.now ?? Date.now)() - Date.parse(since) < RUN_SHOWS_MS) throw new Error("its run may not show yet");
+      return null;
+    },
+  });
 }
 
 /** Opens or closes a car's own PR: closing and opening it again starts the workflows that never started. */
