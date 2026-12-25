@@ -9,7 +9,7 @@ import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseOf, baseTrees, causes, codeUnder, entryOf, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof,
+  DAY_MS, ask, baseOf, baseTrees, causes, codeUnder, entryOf, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
@@ -18,6 +18,8 @@ export { jobKey };
 const CONFIDENT = 0.8;
 /** A test that failed this often on one commit is not run again in the hope that it is flaky. */
 const FLAKY_TRIES = 4;
+/** Whether a job that stopped early may run again. Each run may stop at another failure, so the runs count too. */
+const triesAgain = (failed: Failed) => !failed.whole && failed.seen.length < FLAKY_TRIES && failed.attempt < 2 * FLAKY_TRIES;
 
 export function decide(s: Snapshot, now: number): Action[] {
   const v = look(s, now);
@@ -209,14 +211,17 @@ function actOn(v: View, at: number, car: Car): boolean {
   // Against a base that breaks earlier nothing can be proven: the failure may only be named, or pass, which a flaky one does soon. A job that
   // stopped early on a failure the base has too may run to its end next time, and then the car can land over it.
   const again = found.filter(({ failed, cause }) =>
-    !failed.repeated || failed.stage === "setup" || ((cause === "not reached" || (failed.inBase && !failed.whole)) && failed.seen.length < FLAKY_TRIES));
+    !failed.repeated || failed.stage === "setup" || (cause === "not reached" && failed.seen.length < FLAKY_TRIES) || (failed.inBase && triesAgain(failed)));
   rerun(v, car.tip.sha, again.map(({ failed }) => failed), "a failure counts when it happens twice");
   for (const { failed, cause } of proven) {
     if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature, cause === "outside");
   }
   probe(v, under(at, car), proven.filter(({ cause }) => cause === null).map(({ failed }) => failed));
-  // The car's own job showed every test, so it was the base's that stopped early. A car above with a newer head is judged by that one.
-  if (!v.line.slice(at + 1).some((one) => one.car.sync)) probe(v, baseOf(v, at), proven.filter(({ failed }) => failed.inBase && failed.whole).map(({ failed }) => failed));
+  // The car's own job showed every test, so it was the base's that stopped early. A car above with a newer head is judged by that one, and a
+  // probe of the base that is over has had its tries.
+  const base = baseOf(v, at);
+  const tried = v.s.tips.some((tip) => tip.tree === base.tree && pullOf(tip)?.number === 0);
+  if (!tried && !v.line.slice(at + 1).some((one) => one.car.sync)) probe(v, base, proven.filter(({ failed }) => failed.inBase && failed.whole).map(({ failed }) => failed));
   return false;
 }
 
@@ -347,7 +352,7 @@ function readProbes(v: View): void {
     if (!reading?.ended || reading.running || reading.unread.length) continue;
     const behind = tip?.checks.is === "known" && provesFailure(tip.checks.value);
     const unproven = reading.failed.filter((failed) =>
-      (failed.stage === "setup" && !(failed.skipped && behind)) || (failed.stage === "tests" && !failed.whole && failed.seen.length < FLAKY_TRIES));
+      (failed.stage === "setup" && !(failed.skipped && behind)) || (failed.stage === "tests" && triesAgain(failed)));
     // The rerun names all of them, so a refusal for good means that none can run again.
     if ((unproven.length || reading.stuck.length) && !never) rerun(v, car.tip.sha, [...unproven, ...reading.stuck], "a failed setup, a job that stopped early, or a check without a result does not prove enough");
     else end("every check of it is read, or can never run");

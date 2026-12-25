@@ -169,7 +169,7 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   assert.equal(whole(nextest("731/5502 tests run: 730 passed, 1 failed, 27721 skipped\nwarning: 4771/5502 tests were not run due to test failure")).complete, false);
   // A step that was skipped after the failure may have run more tests; one that keeps house may not.
   const after = async (name: string) => value(await readFailure({ ...s.reach, exec: async (_, args) => ok(args[1]!.endsWith("/logs") ? `2026-01-02T00:00:00Z ##[group]Run tests\n${nextest("5502 tests run: 5501 passed, 1 failed")}\n##[error]Process completed with exit code 1.` : { steps: [{ name: "Run tests", conclusion: "failure" }, { name, conclusion: "skipped" }] }) }, sha, { id: 5, name: "test", app: { slug: "github-actions" } } as never)).complete;
-  assert.deepEqual([await after("Trim the cache entry to this build"), await after("Doc tests")], [true, false]);
+  assert.deepEqual([await after("Trim the cache entry to this build"), await after("Doc tests"), await after("Post-merge tests")], [true, false, false]);
   assert.deepEqual([ranAll("error: 1 target failed:"), ranAll("error: test failed, to rerun pass `--lib`")], [true, false]);
   const broken = (line: number, dir: string) => failureOf("build", { steps: [{ job: "build", step: "Build", tail: `error[E0308]: mismatched types\n  --> ${dir}crates/a/src/lib.rs:${line}:5\nerror: could not compile \`a\` (lib) due to 1 previous error` }] });
   assert.deepEqual(broken(3, ""), { stage: "build", tests: ["crates/a/src/lib.rs: error[E0308]: mismatched types"], complete: false });

@@ -18,7 +18,7 @@ const SETUP_STEP = /^\s*(set ?up\b|checkout\b|check out\b|install\b|download\b|r
 
 const TEST_STEP = /test|check|lint|clippy|build|doc/i;
 /** Steps that only keep house, whatever they are about: "Trim the cache entry to this build". */
-const HOUSE_STEP = /^(trim|save|record|upload|restore|clear|delete|prune|post)\b/i;
+const HOUSE_STEP = /^(trim|save|upload|restore|clear|delete|prune|record the|post (run|set ?up))\b/i;
 
 /** The failed steps of a check run, with their logs. */
 export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap = Infinity): Promise<Answer<FailedLog>> {
