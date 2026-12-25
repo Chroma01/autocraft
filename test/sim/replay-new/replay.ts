@@ -326,10 +326,16 @@ async function check(r: Replay, ended: boolean, events: Event[]): Promise<string
   const missing = entries.filter((e) => e.id !== culprit && e.state !== "landed");
   holds(!missing.length && entries.length >= r.all.length, `not landed: ${names(missing.map((e) => e.id))} (${missing.length}); ${entries.length} entries for ${r.all.length} PRs`);
   const heirs = cars.filter((c) => c.kind === "train" && c.replaces === first?.id), rest = first?.members.filter((id) => id !== culprit) ?? [];
-  holds(heirs.length === 1, `${heirs.length} successors of the first car`);
-  holds(JSON.stringify(heirs[0]?.members) === JSON.stringify(rest), `the successor does not hold the others in the same order (${heirs[0]?.members.length} of ${rest.length})`);
-  const landed = s.landings[0]?.prs ?? [], late = rest.filter((id) => !landed.includes(pr.get(id)!) && !r.touched.has(pr.get(id)!));
-  holds(!!first && late.length === 0, `not in the first landing: ${names(late)} (${late.length})`);
+  if (r.scenario.model.afterMin === null) {
+    // Nobody names the culprit, so the car is halved: its parts hold what it held, in its order.
+    const all = first?.members ?? [], parts = heirs.flatMap((c) => [c.members]).toSorted((a, b) => all.indexOf(a[0]!) - all.indexOf(b[0]!));
+    holds(heirs.length === 2 && JSON.stringify(parts.flat()) === JSON.stringify(all), `the first car was not halved in its order: ${parts.map((x) => x.length).join(" and ")} of ${all.length}`);
+  } else {
+    holds(heirs.length === 1, `${heirs.length} successors of the first car`);
+    holds(JSON.stringify(heirs[0]?.members) === JSON.stringify(rest), `the successor does not hold the others in the same order (${heirs[0]?.members.length} of ${rest.length})`);
+    const landed = s.landings[0]?.prs ?? [], late = rest.filter((id) => !landed.includes(pr.get(id)!) && !r.touched.has(pr.get(id)!));
+    holds(!!first && late.length === 0, `not in the first landing: ${names(late)} (${late.length})`);
+  }
   for (const l of s.landings) holds(!l.wrong.length, `the landing ${l.sha.slice(0, 7)}: ${l.wrong.join(", ")}`);
   const worst = r.reports.toSorted((a, b) => b.trips - a.trips)[0], longest = r.reports.toSorted((a, b) => b.ms - a.ms)[0];
   holds(!r.reports.some((p) => p.error), "a job failed with an error");
