@@ -37,7 +37,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     rows = await load(db, repo, o.now());
     if (!rows) return null;
   }
-  if (o.cleanOnly) rows = { ...rows, culprits: [], train: { ...rows.train, paused: true } };
+  if (o.cleanOnly) rows = { ...rows, cleaning: true, culprits: [], train: { ...rows.train, paused: true } };
   const { queue } = rows;
   const started = o.now();
   const { outside, snapshot, expected } = await look(db, rows, o);
@@ -60,7 +60,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   let after: Rows = rows;
   if (actions.length) {
     for (const a of actions) if (a.do !== "wait" && a.do !== "answered") o.log(`merge train ${repo}: ${lineOf(a)}`);
-    const told = toldOf(rows, actions, reads);
+    const told = toldOf(rows, actions, reads, outside.head.is === "known" ? outside.head.value.sha : null);
     if (!(await store.intents(db, { ...rows, reads }, actions, now, told, seen))) {
       o.log(`merge train ${repo}: another step was first`);
       return { again: true, light: false, wakeAt: null, queue };
@@ -79,7 +79,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
 
 /** The snapshot decide reads: the rows, with what the outside says now. */
 export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict" | "now">): Promise<{ outside: Outside; snapshot: Snapshot; expected: Expected }> {
-  const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo).catch((e: unknown): Answer<boolean> => ({ is: "unknown", why: String(e) })) : { is: "unknown" as const, why: "nothing needs it" }]);
+  const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo, rows.train.branch).catch((e: unknown): Answer<boolean> => ({ is: "unknown", why: String(e) })) : { is: "unknown" as const, why: "nothing needs it" }]);
   // The rules are read with whether they want branches up to date. Until they were read once, no list is whole, so nothing passes.
   const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
   const required = names && [...names].toSorted();

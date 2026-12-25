@@ -18,7 +18,7 @@ import { worldOf } from "./world.ts";
 export type Parts = {
   world: World; act: Act; now(): number;
   /** Whether the repo's rules ask for branches that are up to date with the default branch. Unknown when they cannot be read. */
-  strict(db: Db, repo: string): Promise<Answer<boolean>>;
+  strict(db: Db, repo: string, branch: string): Promise<Answer<boolean>>;
 };
 
 /** The builds and model calls under way in this process, which outlive the pass that started them. */
@@ -35,9 +35,9 @@ export async function serviceParts(db: Db, repo: string): Promise<Parts> {
   const reach: Reach = { db, exec: deps.exec, querier: deps.querier, log, now: () => Date.now(), git: new TrainGit(new BatchGit(deps.exec, fixupDir(), repo), repo, { name, email }) };
   return {
     world: worldOf(reach), act: actOf({ reach, runs }), now: () => Date.now(),
-    strict: async (at, name) => {
+    strict: async (at, name, branch) => {
       try {
-        await githubCarCi(at, deps).upToDate!(name);
+        await githubCarCi(at, deps, { branch }).upToDate!(name);
         // upToDate says yes, or what it read before, where nothing could be read; the reading it keeps tells these apart.
         const read = recalledRequired(name);
         return read?.strictRead && read.strict !== null ? known(read.strict) : unknown("the rules of the default branch could not be read");

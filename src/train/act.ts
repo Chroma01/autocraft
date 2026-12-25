@@ -93,7 +93,8 @@ export const actOf = (deps: ActDeps): Act => {
       const rows: Rows = { ...before, cars: [...before.cars, ...actions.flatMap((action) => (action.do === "cars" ? action.insert : []))] };
       const results: Result[] = [];
       const waits = new Map(rows.waits.map((wait) => [wait.what, wait]));
-      const { ready: jobs, over } = running.due(rows, actions.flatMap((action) => (action.do === "job" ? [action.job] : [])), waits, now);
+      const { ready, over } = running.due(rows, actions.flatMap((action) => (action.do === "job" ? [action.job] : [])), waits, now);
+      const jobs = rows.cleaning ? [] : ready;
       results.push(...over);
       const told = actions.flatMap((action) => (action.do === "tell" && !rows.told.includes(action.row.key) ? [action.row] : []));
       const all = [...rows.unsent, ...told];

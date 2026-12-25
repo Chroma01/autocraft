@@ -178,7 +178,10 @@ async function rounds(reach: Reach, here: Waiting, every: number): Promise<void>
   while (here.all.size) {
     const seen = [...here.all];
     await round(reach, seen, end).catch((error: unknown) => { for (const one of seen) end(one, unknown(error)); });
-    if (here.all.size && [...here.all].every((one) => seen.includes(one))) await Promise.race([pause(every), new Promise<void>((next) => { here.hurry = next; })]);
+    if (!here.all.size || [...here.all].some((one) => !seen.includes(one))) continue;
+    let timer: NodeJS.Timeout | undefined;
+    await new Promise<void>((next) => { here.hurry = next; timer = setTimeout(next, every); });
+    clearTimeout(timer);
   }
   here.running = false;
 }

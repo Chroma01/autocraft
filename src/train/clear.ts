@@ -14,7 +14,7 @@ export function clearByOtherCars(v: View): void {
     const failure = culprit.out?.failure;
     if (!failure || failure.source === "elimination") continue;
     const tip = v.s.tips.find((one) => one.sha === failure.sha);
-    const elsewhere = new Set([...outside, ...(tip?.checks.is === "known" ? goneSince(failure.signature, tip.checks.value, v.s.train) : [])]);
+    const elsewhere = new Set([...outside, ...goneSince(failure.signature, tip, v.s.train)]);
     for (const [at, { reading }] of v.line.entries()) {
       const cars = v.line.slice(0, at + 1).map(({ car }) => car);
       // With the same pin a car may fail by what the pin brings, and that is what they are blamed for.

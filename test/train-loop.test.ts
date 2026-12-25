@@ -582,7 +582,7 @@ test("an approved version that reaches the default branch outside the train is t
       return { ...seen, prs: Object.fromEntries(Object.entries(seen.prs).map(([id, one]) => [id, one.is === "known" ? known({ ...one.value, head: "newer1", inDefault: known(true) }) : one])) };
     };
     const told = await passes(w, parts, gh, 1);
-    assert.deepEqual(told.flatMap((e) => (e.kind === "left-car" ? [e.landed] : [])), [{ head: "sha1", sha: "sha1", base: "main0" }]);
+    assert.deepEqual(told.flatMap((e) => (e.kind === "left-car" ? [e.landed] : [])), [{ head: "sha1", sha: "main0", base: before === 1 ? "" : "main0" }], "the merge is looked for in what the default branch has now");
   }
 });
 

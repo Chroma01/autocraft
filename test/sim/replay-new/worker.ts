@@ -84,7 +84,7 @@ const parts = async (): Promise<Parts> => {
         return did;
       } finally { working--; if (job.kind === "resolution") resolving--; }
     } }),
-    strict: (at, name) => githubCarCi(at, deps as never).upToDate!(name).then((value) => ({ is: "known" as const, value }), (error: unknown) => ({ is: "unknown" as const, why: String(error) })),
+    strict: (at, name, branch) => githubCarCi(at, deps as never, { branch }).upToDate!(name).then((value) => ({ is: "known" as const, value }), (error: unknown) => ({ is: "unknown" as const, why: String(error) })),
   };
 };
 const runs = new Set<string>();

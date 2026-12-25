@@ -186,7 +186,7 @@ export class FakeGithub {
     if (path === "user") return ok({ login: s.login, id: 7, node_id: "U_box" });
     if (!path.startsWith(of)) return null;
     const rest = path.slice(of.length);
-    if (rest === "") return ok({ full_name: s.slug });
+    if (rest === "") return ok(args.includes(".allow_merge_commit") ? "true" : { full_name: s.slug });
     if (rest.startsWith("/rules/branches/")) return ok([]);
     if (rest.endsWith("/protection/required_status_checks")) return no("gh: Branch not protected (HTTP 404)");
     if (rest === `/git/ref/heads/${s.branch}`) return ok({ object: { sha: this.mainHead() } });

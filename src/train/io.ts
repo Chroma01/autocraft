@@ -26,6 +26,8 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
   expected: Expected;
   /** Rows of the outbox that are not sent, oldest first. */
   unsent: OutboxRow[];
+  /** The step only ends what is under way: no job is started. */
+  cleaning?: true;
 };
 
 /** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was, and the head when it has the tree that a live car stands on. */

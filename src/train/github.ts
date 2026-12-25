@@ -264,9 +264,9 @@ export class TrainWrites {
     const check = landingCheck(db, this.w, grant.value, exec, posted ?? null, { repo, number: pull, head: sha, text: "Merges now" });
     const group = await beginGroup(this.w, [check.planned]);
     const done = await inGroup(group, check.post);
-    await endGroup(this.w, group, { statements: check.rows(), locks: [] });
+    const ended = await endGroup(this.w, group, { statements: check.rows(), locks: [] }).then(() => null, (error: unknown) => unknown(error));
     if (!done.ok) return unknown(`the merge check could not be posted: ${done.reason}`);
-    const merged = await land().catch((error: unknown) => unknown(error));
+    const merged = ended ?? await land().catch((error: unknown) => unknown(error));
     // Its success would let anybody merge the PR. After a write whose answer was lost it stays: the commit may have landed.
     if (merged.is === "refused" || (merged.is === "unknown" && !maybeSent)) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });
     return merged;

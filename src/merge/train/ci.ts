@@ -349,7 +349,8 @@ type JobJson = { name?: string; status?: string; conclusion?: string | null; sta
 const readsJobs = (r: TipRun): boolean => !awaitsApproval(r) && (r.status !== "completed" || !PASSED.has(r.conclusion ?? ""));
 
 /** `readHead`: reads a head's failed logs for its failing set (tests replace it). `reads`: what the pass this CarCi serves read first. */
-export type CarCiOptions = { log?: (line: string) => void; readHead?: HeadRead; reads?: FirstReads };
+/** `branch`: the default branch, when the caller knows it. */
+export type CarCiOptions = { log?: (line: string) => void; readHead?: HeadRead; reads?: FirstReads; branch?: string };
 
 /** The GitHub CarCi. Every read and write goes through `deps.exec`; writes go through src/github/write.ts. Reads throw when GitHub cannot be read. */
 export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarCi {
@@ -376,7 +377,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
     if (memo && now().getTime() - memo.at < (memo.strictRead ? REQUIRED_KEEP_MS : UNREAD_KEEP_MS)) return memo;
-    const branch = o.reads?.branch ?? await branchOf(db, repo);
+    const branch = o.branch ?? o.reads?.branch ?? await branchOf(db, repo);
     let names: Set<string> | null = null;
     let workflows: boolean | null = null;
     // Each side: true or false once read, null when it could not be read.

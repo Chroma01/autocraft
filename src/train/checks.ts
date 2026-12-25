@@ -83,10 +83,11 @@ export function hasFailure(signature: string, check: string, attempt: Attempt): 
   return failuresIn(signature).every((failure) => all.includes(failure));
 }
 
-/** The failures of a signature that the last run of the commit does not show, although every test ran: they come and go. */
-export function goneSince(signature: string, checks: Check[], train: Train): string[] {
+/** The failures of a signature that the last run of this commit itself does not show, although every test ran: they come and go. */
+export function goneSince(signature: string, tip: Tip | undefined, train: Train): string[] {
+  if (tip?.checks.is !== "known") return [];
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
-  const last = want && expectedCheck(checks, want)?.attempts.findLast(finished);
+  const last = want && expectedCheck(tip.checks.value, want)?.attempts.findLast(isOfTree(tip));
   return last && result(last)?.complete ? failuresIn(signature).filter((one) => !hasFailure(one, want.name, last)) : [];
 }
 

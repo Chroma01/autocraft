@@ -26,7 +26,7 @@ function failing(signature: string): FailingTest[] {
 }
 
 /** `reads`: the newest read of each entry's PR. */
-export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<number, PrRead>): Told {
+export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<number, PrRead>, head: string | null = null): Told {
   const made = actions.flatMap((a) => (a.do === "cars" ? a.insert.map((c) => c.id) : []));
   const numbers: Record<string, number> = { ...rows.numbers, ...Object.fromEntries(made.map((id, i) => [id, -i - 1])) };
   const events: MergeEvent[] = [];
@@ -38,12 +38,12 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
     const car = e?.carId ? numbers[e.carId] : undefined;
     if (e && car !== undefined) events.push({ kind: "left-car", item: item(e), car, reason });
   };
-  /** The default branch's commit that the line under an entry's car was built on, else the newest one seen. */
+  /** The default branch's commit that the line under an entry's car was built on. Of one in no car nobody knows what was there before it. */
   const builtOn = (e: Entry): string => {
     const cars = new Map(rows.cars.map((c) => [c.id, c]));
     let car = cars.get(e.carId ?? "");
     for (let below = car; below; below = cars.get(below.parent ?? "")) car = below;
-    return car?.on ?? rows.seenHead ?? "";
+    return car?.on ?? "";
   };
   const out = new Set(actions.flatMap((a) => (a.do === "out" || a.do === "landed outside" ? [a.entry] : [])));
   const gone = new Set(actions.flatMap((a) => (a.do === "cars" ? a.retire.map((r) => r.car) : a.do === "landed" ? a.cars : [])));
@@ -64,8 +64,8 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
     } else if (a.do === "landed outside") {
       const e = entry.get(a.entry), read = reads[a.entry];
       if (e && read && read.state !== "merged" && read.head !== e.sha) {
-        // Which commit brought it there is not read. Its own is in the default branch too.
-        events.push({ kind: "left-car", item: item(e), car: numbers[e.carId ?? ""] ?? 0, reason: "its approved version is in the default branch", landed: { head: e.sha, sha: e.sha, base: builtOn(e) } });
+        // The merge that brought it there is found in the history of the head.
+        events.push({ kind: "left-car", item: item(e), car: numbers[e.carId ?? ""] ?? 0, reason: "its approved version is in the default branch", landed: { head: e.sha, sha: head ?? rows.seenHead ?? e.sha, base: builtOn(e) } });
       } else left(e, "its commit is in the default branch");
     } else if (a.do === "landed") {
       const landed = rows.cars.filter((c) => a.cars.includes(c.id));
