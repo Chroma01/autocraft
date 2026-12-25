@@ -45,7 +45,7 @@ const busy = (): Event[] => [
     run: async (r) => {
       const rows = await r.db.prepare("SELECT pr, sha FROM train_entries WHERE repo = ? AND state = 'riding' ORDER BY id").all(REPO) as { pr: number; sha: string }[];
       const some = rows.filter((e) => Number(e.pr) !== r.data.culprit), step = Math.max(1, Math.floor(some.length / 10));
-      for (const [i, [what, act]] of Object.entries(routine).entries()) for (const e of [some[i * 2 * step]!, some[(i * 2 + 1) * step]!]) {
+      for (const [i, [what, act]] of Object.entries(routine).entries()) for (const e of [some[i * 2 * step], some[(i * 2 + 1) * step]].filter((one) => one !== undefined)) {
         const n = Number(e.pr);
         await act(r, n, e.sha);
         touched(r, n);

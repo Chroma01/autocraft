@@ -141,12 +141,13 @@ const overdue = (r: Replay, min: number) => iso(Date.now() - min * MIN);
 /** Ends the lockfile jobs whose time is over with the stored lockfile. Times of the open ones. */
 async function lockJobs(r: Replay, o: Options, left: { lost: number }): Promise<boolean> {
   const { storeArtifact, tempPath } = await import("../../../src/build/artifacts.ts");
+  const { artifactOf } = await import("../../../src/merge/train/repin.ts");
   const due = await r.db.prepare("SELECT id, plan FROM build_tasks WHERE step = 'merge-repin' AND state IN ('queued', 'claimed', 'running') AND queued_at <= ?").all(overdue(r, o.lockMin)) as { id: number; plan: string }[];
   for (const t of due) {
     const id = Number(t.id), lost = left.lost > 0;
     if (lost) { left.lost--; await r.db.prepare("UPDATE build_tasks SET state = 'lost', ended_at = ? WHERE id = ?").run(iso(Date.now()), id); } else {
       await r.db.prepare("UPDATE build_tasks SET state = 'running' WHERE id = ?").run(id);
-      for (const file of Object.values(r.data.locks)) { const tmp = await tempPath(id); copyFileSync(resolve(o.dataDir, file), tmp); await storeArtifact(r.db, id, file.split("/").pop()!, tmp); }
+      for (const [path, file] of Object.entries(r.data.locks)) { const tmp = await tempPath(id); copyFileSync(resolve(o.dataDir, file), tmp); await storeArtifact(r.db, id, artifactOf(path), tmp); }
       await r.db.prepare("UPDATE build_tasks SET state = 'done', ended_at = ?, results = ? WHERE id = ?").run(iso(Date.now()), JSON.stringify((JSON.parse(t.plan) as { name: string }[]).map((s) => ({ step: s.name, exitCode: 0, timedOut: false, durationMs: 60_000 }))), id);
     }
     r.say(`-- the lockfile job ${id} ${lost ? "is lost with its machine" : "ended"}`);

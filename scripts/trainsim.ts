@@ -1,5 +1,5 @@
 // Simulated days of the merge train: node scripts/trainsim.ts --seeds 1-1000 --jobs 4 --prs 600 --faults all|none|bare|<names>|only:<names> --scale 1
-// --killeach: one run for each action boundary of each seed, killed there. --decide: a file with another decide. --each: every fault alone, a line each. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it, or --rule.
+// --killeach: one run for each action boundary of each seed, killed there. --decide: a file with another decide. --each: every fault alone, a line each. --only: the pull requests by number, or none. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it, or --rule.
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -16,7 +16,7 @@ const { values: args } = parseArgs({ options: {
 } });
 const [first, last = first] = args.seeds.split("-").map(Number) as [number, number?];
 const prs = Number(args.prs);
-const only = args.only?.split(",").map(Number);
+const only = args.only === "none" ? [] : args.only?.split(",").map(Number);
 const other = args.decide ? ((await import(resolve(args.decide))) as { decide: RunOptions["decide"] }).decide : undefined;
 const options = (seed: number, faults: string): RunOptions => ({ seed, prs, faults: pick(faults), scale: Number(args.scale), only, decide: other,
   depth: args.depth ? Number(args.depth) : undefined, burst: args.burst ? Number(args.burst) : undefined, hours: args.hours ? Number(args.hours) : undefined });
@@ -32,6 +32,11 @@ else if (args.log) {
   report(args.faults, [result]);
 } else for (const faults of args.each ? ["bare", "none", ...Object.keys(FAULTS).map(alone), "all"] : [args.faults]) report(faults, await spread(faults));
 
+/** The options that change what a seed does, beside its pull requests and faults. */
+function load(): string[] {
+  return (["decide", "depth", "burst", "hours"] as const).flatMap((name) => (args[name] ? [`--${name}`, args[name]] : []));
+}
+
 /** Some faults show only when something else fails. */
 function alone(fault: string): string {
   if (fault === "stopsearly") return `culprit,redmain,${fault}`;
@@ -40,7 +45,7 @@ function alone(fault: string): string {
 
 async function spread(faults: string): Promise<RunResult[]> {
   const results: RunResult[] = [];
-  const passed = ["--seeds", args.seeds, "--jobs", args.jobs, "--prs", args.prs, "--scale", args.scale, "--faults", faults, ...(args.only ? ["--only", args.only] : []), ...(["decide", "depth", "burst", "hours"] as const).flatMap((name) => (args[name] ? [`--${name}`, args[name]] : [])), ...(args.killeach ? ["--killeach"] : [])];
+  const passed = ["--seeds", args.seeds, "--jobs", args.jobs, "--prs", args.prs, "--scale", args.scale, "--faults", faults, ...(args.only ? ["--only", args.only] : []), ...load(), ...(args.killeach ? ["--killeach"] : [])];
   await Promise.all(Array.from({ length: Number(args.jobs) }, async (_, part) => {
     const child = spawn(process.execPath, ["--no-warnings", import.meta.filename, ...passed, "--part", String(part)], { stdio: ["ignore", "pipe", "inherit"] });
     for await (const line of createInterface({ input: child.stdout })) results.push(JSON.parse(line) as RunResult);
@@ -92,5 +97,5 @@ function shrink(from: RunOptions): void {
   kept = fewest(kept, (some) => breaks({ ...from, faults, only: some }));
   const result = run({ ...from, faults, only: kept });
   console.log(`${rule}, seed ${from.seed}: ${kept.length} PRs, faults ${faults.join(",") || "none"}\n  ${result.broken.find((b) => b.rule === rule)!.text}`);
-  console.log(`  node scripts/trainsim.ts --seeds ${from.seed} --prs ${prs} --faults only:${faults.join(",")} --only ${kept.join(",")} --log`);
+  console.log(`  node scripts/trainsim.ts --seeds ${from.seed} --prs ${prs} --faults only:${faults.join(",")} --only ${kept.join(",") || "none"} ${["--scale", args.scale, ...load()].map((one) => (/^[\w./-]+$/.test(one) ? one : `'${one.replaceAll("'", "'\\''")}'`)).join(" ")} --log`);
 }

@@ -63,7 +63,7 @@ const resultOf = (all: readonly Result[]): string => all.map((r) => {
   return "placed" in r.result ? `${r.result.placed.length} placed, ${r.result.contained.length} contained, conflicts of ${r.result.conflicts.map((c) => c.entry).join(", ") || "none"}` : r.result.why;
 }).join("; ");
 
-let working = 0;
+let working = 0, resolving = 0;
 const parts = async (): Promise<Parts> => {
   const reach: Reach = {
     db, exec: gh.exec, querier: gh.querier, log, git: new TrainGit(new BatchGit(gh.exec, process.env.AUTOCRAFT_FIXUP_DIR!, REPO), REPO, { name: "replay", email: "replay@example.test" }),
@@ -75,13 +75,14 @@ const parts = async (): Promise<Parts> => {
     world: { read: (rows, now) => { steps++; return world.read(rows, now); } }, now: () => Date.now(),
     act: actOf({ reach, runs, async work(at, rows, job) {
       working++;
+      if (job.kind === "resolution") resolving++;
       const from = performance.now(), key = `${job.kind} ${job.key.slice(0, 24)}`;
       try {
         const said = job.kind === "diagnosis" ? await diagnose(at, rows, job, calls) : await workOn(at, rows, job);
         const did: typeof said = said.is === "known" && job.kind === "diagnosis" ? { is: "known", value: [...said.value, { is: "job", key: job.key, result: "verdict written" }] } : said;
         log(`  ${key} ended after ${((performance.now() - from) / 1000).toFixed(1)} s: ${did.is === "known" ? resultOf(did.value) : did.is === "refused" ? did.reason : did.why}`);
         return did;
-      } finally { working--; }
+      } finally { working--; if (job.kind === "resolution") resolving--; }
     } }),
     strict: (at, name) => githubCarCi(at, deps as never).upToDate!(name).then((value) => ({ is: "known" as const, value }), (error: unknown) => ({ is: "unknown" as const, why: String(error) })),
   };
@@ -111,7 +112,7 @@ async function job(id: number, resumes: number): Promise<Report> {
 const say = (m: FromWorker): void => { process.send!(m); };
 process.on("message", (m: ToWorker) => {
   if (m.op === "clock") setOffset(m.offset);
-  else if (m.op === "busy") say({ op: "busy", busy: working > waiting(), jobs: working });
+  else if (m.op === "busy") say({ op: "busy", busy: working - resolving > waiting(false) || (resolving > 0 && !waiting(true)), jobs: working });
   else void job(m.id, m.resumes).then((report) => say({ op: "done", report }));
 });
 process.on("disconnect", () => process.exit(0));
