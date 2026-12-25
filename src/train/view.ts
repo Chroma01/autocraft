@@ -1,6 +1,6 @@
 // What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
 import { createHash } from "node:crypto";
-import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
+import type { Action, Answer, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
 import { baselineOf, provenBy, readChecks, sameFailure, testsOwnCode, type Baseline, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
 import { FOR_GOOD, due, isLong } from "./retry.ts";
 
@@ -96,6 +96,11 @@ export function readOf(v: View, id: number): PrRead | null {
 
 /** The commit that tells whether a car's failure is its own: what its members stand on, or the head that a sync merged in. */
 export const under = (at: number, car: Car) => (at === 0 ? car.base : (car.sync ?? car.base));
+/** The newest commit of the default branch that this car holds: its failures excuse the car's (excused). */
+export const baseOf = (v: View, at: number): Commit => {
+  const cars = v.line.slice(0, at + 1).map(({ car }) => car);
+  return cars.slice(1).findLast((car) => car.sync)?.sync ?? cars[0]!.base;
+};
 /** The same as code to compare with. A car below brings the default branch's commit that it stands on. */
 export function codeUnder(v: View, at: number, car: Car): Under {
   if (at === 0 || car.sync) return { tree: under(at, car).tree, root: null };

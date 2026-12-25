@@ -59,14 +59,14 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
   const { git } = reach;
   const people = [...new Set(entries.map((entry) => entry.approval.by).filter((login) => login !== AUTO_RULE))];
   const shas = [...new Set(entries.map((entry) => entry.sha))];
+  // Its age counts from the question to GitHub, not from the start of the step that asks it.
+  const at = reach.now?.() ?? now;
   const [nodes, writers, have] = await Promise.all([
     graph<Node>(reach, new Map(entries.map((entry) => [`p${entry.pr}`, pullPart(entry.pr)]))),
     freshWrites(reach.db, people, git.repo, reach.permission).catch((error: unknown) => String(error)),
     git.have(shas),
   ]);
   await restOfReviews(reach, nodes);
-  // Its age counts from the answer, not from the start of the step that asked: reading a large train takes a while.
-  const at = reach.now?.() ?? now;
   const landed = head.is === "known" ? await git.among(head.value.sha, shas.filter((sha) => have.get(sha)?.is === "known")) : head;
   for (const entry of entries) {
     const got = nodes.get(`p${entry.pr}`) ?? unknown("not read");
@@ -75,7 +75,7 @@ export async function readPulls(reach: Reach, rows: Rows, entries: readonly Entr
     const key = `${git.repo}#${entry.pr}`;
     const updated = Date.parse(node.updatedAt);
     const [state, changes, standing] = [STATES[node.state], changesRequested(node), rows.standing[entry.id]];
-    const access = typeof writers === "string" ? { kind: "unknown", why: writers } as const : writers.get(entry.approval.by);
+    const access = typeof writers === "string" ? { kind: "unknown", why: writers } as const : writers.get(entry.approval.by.toLowerCase());
     const exists = have.get(entry.sha)!;
     const missing = Object.entries({ state: !state, reviews: changes === undefined, "update time": Number.isNaN(updated), "draft mark": typeof node.isDraft !== "boolean", base: !node.baseRefName, head: !node.headRefOid }).flatMap(([part, gone]) => (gone ? [part] : []));
     if (!state || changes === undefined || missing.length) answers.set(entry.id, unknown(`GitHub's answer on PR ${entry.pr} lacks its ${missing.join(", ")}`));

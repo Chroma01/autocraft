@@ -17,6 +17,8 @@ type FailedLog = { steps: FailedStep[]; cut?: boolean; /** Test steps after the 
 const SETUP_STEP = /^\s*(set ?up\b|checkout\b|check out\b|install\b|download\b|restore\b|cache\b|configure\b|initiali[sz]e\b|log ?in\b|run actions\/|post\b|complete job)/i;
 
 const TEST_STEP = /test|check|lint|clippy|build|doc/i;
+/** Steps that only keep house, whatever they are about: "Trim the cache entry to this build". */
+const HOUSE_STEP = /^(trim|save|record|upload|restore|clear|delete|prune|post)\b/i;
 
 /** The failed steps of a check run, with their logs. */
 export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap = Infinity): Promise<Answer<FailedLog>> {
@@ -37,7 +39,7 @@ export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap 
     if (!log.stdout.trim()) return unknown("the log is empty");
     const failed = parseJobLog(run.name, log.stdout, steps, cap);
     const after = steps.slice(steps.findIndex((step) => step.conclusion === "failure") + 1);
-    return known({ steps: failed, unrun: after.some((step) => step.conclusion === "skipped" && TEST_STEP.test(step.name ?? "")), cut: failed.reduce((sum, step) => sum + step.tail.length, 0) >= cap });
+    return known({ steps: failed, unrun: after.some((step) => step.conclusion === "skipped" && TEST_STEP.test(step.name ?? "") && !HOUSE_STEP.test(step.name ?? "")), cut: failed.reduce((sum, step) => sum + step.tail.length, 0) >= cap });
   } catch (error) {
     return unknown(error);
   }

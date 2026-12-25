@@ -21,7 +21,7 @@ import { known, TrainGit, unknown } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
 import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
-import { failureOf, ranAll } from "../src/train/logs.ts";
+import { failureOf, ranAll, readFailure } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
 import { PATIENCE_MS, pinsOf } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
@@ -119,7 +119,7 @@ async function setup() {
   const git = new BatchGit(run, join(dir, "clones"), "app");
   const reach: Reach = { db: w.db, exec: run, querier, git: new TrainGit(git, "app", { name: "A", email: "a@example.com" }), permission: async () => ({ kind: "ok", permission: "write" }) };
   const base = commit("refs/heads/main", { "a.txt": "a\n" });
-  const entry = (id: number, files: Record<string, string>, pr = 100 + id): Entry => ({ id, pr, sha: commit(`refs/pull/${id}/head`, files, base), seq: id, admittedAt: 0, approval: { by: "mira", at: 1000, how: "person" }, needsPin: null, state: "riding", carId: "c1", out: null, cleared: [] });
+  const entry = (id: number, files: Record<string, string>, pr = 100 + id): Entry => ({ id, pr, sha: commit(`refs/pull/${id}/head`, files, base), seq: id, admittedAt: 0, approval: { by: "Mira", at: 1000, how: "person" }, needsPin: null, state: "riding", carId: "c1", out: null, cleared: [] });
   const rowsOf = (entries: Entry[], tips: Tip[] = [], cars: Car[] = []): Rows => ({
     repo: "app", train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: [{ name: "test", app: "github-actions", usualMs: 60_000 }], strict: { is: "known", value: false }, dailyLimit: null },
     entries, culprits: [], cars, tips, verdicts: [], jobs: [], waits: [], told: [], landedToday: 0, leftovers: [], reads: {}, changed: {},
@@ -167,6 +167,9 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   const whole = (tail: string) => failureOf("test", { steps: [{ job: "test", step: "Run tests", tail }] });
   assert.deepEqual(whole(nextest("5502 tests run: 5501 passed, 1 failed, 27721 skipped")), { stage: "tests", tests: ["a::b"], complete: true });
   assert.equal(whole(nextest("731/5502 tests run: 730 passed, 1 failed, 27721 skipped\nwarning: 4771/5502 tests were not run due to test failure")).complete, false);
+  // A step that was skipped after the failure may have run more tests; one that keeps house may not.
+  const after = async (name: string) => value(await readFailure({ ...s.reach, exec: async (_, args) => ok(args[1]!.endsWith("/logs") ? `2026-01-02T00:00:00Z ##[group]Run tests\n${nextest("5502 tests run: 5501 passed, 1 failed")}\n##[error]Process completed with exit code 1.` : { steps: [{ name: "Run tests", conclusion: "failure" }, { name, conclusion: "skipped" }] }) }, sha, { id: 5, name: "test", app: { slug: "github-actions" } } as never)).complete;
+  assert.deepEqual([await after("Trim the cache entry to this build"), await after("Doc tests")], [true, false]);
   assert.deepEqual([ranAll("error: 1 target failed:"), ranAll("error: test failed, to rerun pass `--lib`")], [true, false]);
   const broken = (line: number, dir: string) => failureOf("build", { steps: [{ job: "build", step: "Build", tail: `error[E0308]: mismatched types\n  --> ${dir}crates/a/src/lib.rs:${line}:5\nerror: could not compile \`a\` (lib) due to 1 previous error` }] });
   assert.deepEqual(broken(3, ""), { stage: "build", tests: ["crates/a/src/lib.rs: error[E0308]: mismatched types"], complete: false });

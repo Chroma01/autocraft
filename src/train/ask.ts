@@ -8,7 +8,7 @@ import { known, refused, unknown, type TrainGit } from "./git.ts";
 import type { Answer } from "./types.ts";
 
 /** What world and act reach GitHub and git by. */
-export type Reach = { db: Db; exec: Exec; querier: Querier; git: TrainGit; permission?: PermissionFn; log?: (line: string) => void; /** The time when an answer arrives. Missing: that of the step. */ now?: () => number };
+export type Reach = { db: Db; exec: Exec; querier: Querier; git: TrainGit; permission?: PermissionFn; log?: (line: string) => void; /** The time when a question is asked. Missing: that of the step. */ now?: () => number };
 
 /** What gh's own result says: only GitHub's word on this request is a refusal; a limit, a server error or a broken line is no answer. */
 export function saidNo(result: ExecResult): Answer<never> {

@@ -344,7 +344,7 @@ test("the health page says when the cars of the old train hold the switch up, an
   const since = Date.parse(T0), switching = async () => (await loadTrainHealth(w.db, since + 20 * MIN)).find((t) => t.repo === "app")?.switching ?? null;
   await w.db.prepare("INSERT INTO audit (at, login, action, target, details) VALUES (?, 'ola', 'merge-engine', 'app', ?)").run(T0, JSON.stringify({ was: "old", engine: "new" }));
   assert.equal(await switching(), null, "no car is left");
-  await w.db.prepare("INSERT INTO merge_batches (repo, state, created_at, updated_at) VALUES ('app', 'open', ?, ?)").run(T0, T0);
+  await w.db.prepare("INSERT INTO merge_batches (repo, branch, state, base_sha, commit_sha, created_at, updated_at) VALUES ('app', 'integration-app-1', 'open', 'base', 'tip', ?, ?)").run(T0, T0);
   assert.deepEqual(await switching(), { since, cars: 1 });
   await setEngine(w.db, "app", "new", since);
   assert.equal(await switching(), null);

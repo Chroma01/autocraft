@@ -353,7 +353,7 @@ test("a job that stopped before its last test never passes by the baseline, give
   const [carRun, baseRun] = [() => tip("car1", check("test", ["t1"], ["t1"])), () => probed(["t1"])];
   for (const tips of [[stopped(carRun()), baseRun()], [carRun(), stopped(baseRun())]]) {
     const acts = step({ ...oneCar(1, []), tips });
-    assert.deepEqual([landings(acts), outs(acts), pick(acts, "job"), pick(acts, "tell").length], [[], [], [], 1]);
+    assert.deepEqual([landings(acts), outs(acts), pick(acts, "cars"), pick(acts, "tell").length], [[], [], [], 1]);
   }
   // The base may have stopped before t2, so t2 is not proven to be the car's own.
   const other = { ...oneCar(1, [], { verdicts: [unsure("car1", "test\nt2")] }), tips: [tip("car1", check("test", ["t2"], ["t2"])), stopped(baseRun())] };
@@ -624,6 +624,30 @@ test("a red car above one that only the base explains gets its base tested, so t
     probeOf("main0", [...check("test", "build"), ...broken(["l1"])]),
   ];
   assert.deepEqual(untilCars(s).insert.map((one) => [one.kind, one.on]), [["probe", "car1"]]);
+});
+
+test("a job that stops early on a failure of the default branch runs a few times more, until one run shows the rest", () => {
+  const runsOf = (...runs: Run[]) => {
+    const s = oneCar(2, runs, { tips: [probed(["t1"])], verdicts: [unsure("car1")] });
+    // Only the last run went to its end when there are four.
+    if (s.tips[0]!.checks.is === "known") for (const { n, failure } of s.tips[0]!.checks.value[0]!.attempts) if (n < 4 && failure?.is === "known") failure.value.complete = false;
+    return step(s);
+  };
+  assert.deepEqual(pick(runsOf(["t1"], ["t1"]), "rerun").map((act) => act.checks), [[{ name: "test", attempt: 2 }]]);
+  assert.deepEqual(landings(runsOf(["t1"], ["t1"], ["t1"], ["t1"])), ["1.1"]);
+  assert.deepEqual(pick(runsOf(["t1"], ["t1"], ["t1"], ["t1"]), "rerun"), []);
+
+  // The car's job ran to its end and the default branch's did not: that commit is tested alone, and the car does not run again.
+  const early = (one: Tip) => { if (one.checks.is === "known") for (const { failure } of one.checks.value[0]!.attempts) if (failure?.is === "known") failure.value.complete = false; return one; };
+  const push: Tip = { ...early(probed(["t1"])), sha: "main0", pull: known(null) };
+  const base = (...more: Tip[]) => oneCar(2, [["t1"], ["t1"]], { tips: [push, ...more], verdicts: [unsure("car1")] });
+  assert.deepEqual(untilCars(base()).insert.map((one) => [one.kind, one.on]), [["probe", "main0"]]);
+  assert.deepEqual(pick(step(base()), "rerun"), []);
+  assert.deepEqual(landings(step(base(probed(["t1"])))), ["1.1"]);
+  // That run may stop early too.
+  const again = base(early(probed(["t1"])));
+  again.cars.push(car("1.3", [], "probe", { kind: "probe" }));
+  assert.deepEqual(pick(step(again), "rerun").map((act) => act.checks), [[{ name: "test", attempt: 1 }]]);
 });
 
 test("a failure that the default branch has repaired since is no longer from outside: the line is judged on the repaired head", () => {

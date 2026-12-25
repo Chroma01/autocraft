@@ -82,7 +82,7 @@ function outside(ci: { state: "success" | "failure" | "running" | null }) {
   };
   const git = {
     repo: "app", async have(shas: string[]) { return new Map(shas.map((sha) => [sha, known(null)])); }, commitOf: async (sha: string) => known({ sha, tree: `tree-${sha}` }),
-    contains: async (_: string, sha: string) => known(sha === main.sha || landed.has(sha)), among: async () => known(new Set<string>()), remoteHead: async (ref: string) => known(ref.split("/")[1] ?? main.sha), git: {},
+    contains: async (_: string, sha: string) => known(sha === main.sha || landed.has(sha)), among: async () => known(new Set<string>()), keepHead: async () => {}, remoteHead: async (ref: string) => known(ref.split("/")[1] ?? main.sha), git: {},
   };
   return { exec, querier, git, pulls, said };
 }

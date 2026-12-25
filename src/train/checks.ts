@@ -12,6 +12,8 @@ export type Failed = {
   named: boolean; skipped: boolean;
   /** The base fails all of its tests too, but one of the two jobs did not run every test, so the check does not pass by that. */
   inBase: boolean;
+  /** Its last run shows that every test of the job ran. */
+  whole: boolean;
   /** Its log could not be read for long: nobody knows what failed, so it is only ever compared with a run that succeeded. */
   opaque: boolean;
   /** When this failure was seen, oldest first, and whether the last two finished attempts share it, or it cannot run again. */
@@ -170,7 +172,7 @@ export function readChecks(
     const before = attempts.filter(finished).at(-2);
     reading.failed.push({
       check: want.name, attempt: lastEnded.n, signature, stage: end.stage === "success" ? "setup" : end.stage,
-      named: fresh.length > 0, inBase, skipped: lastEnded.state === "skipped", opaque: !known,
+      named: fresh.length > 0, inBase, whole: end.complete, skipped: lastEnded.state === "skipped", opaque: !known,
       seen: same.map((attempt) => attempt.endedAt ?? now), repeated: before !== undefined && same.includes(before), final: false,
     });
   }

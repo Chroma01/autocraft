@@ -9,7 +9,7 @@ import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseTrees, causes, codeUnder, entryOf, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof,
+  DAY_MS, ask, baseOf, baseTrees, causes, codeUnder, entryOf, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof,
   proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
@@ -206,14 +206,17 @@ function actOn(v: View, at: number, car: Car): boolean {
     causeInside(v, at, car, inside[0], found.map(({ failed }) => failed));
     return true;
   }
-  // Against a base that breaks earlier nothing can be proven: the failure may only be named, or pass, which a flaky one does soon.
+  // Against a base that breaks earlier nothing can be proven: the failure may only be named, or pass, which a flaky one does soon. A job that
+  // stopped early on a failure the base has too may run to its end next time, and then the car can land over it.
   const again = found.filter(({ failed, cause }) =>
-    !failed.repeated || failed.stage === "setup" || (cause === "not reached" && failed.seen.length < FLAKY_TRIES));
+    !failed.repeated || failed.stage === "setup" || ((cause === "not reached" || (failed.inBase && !failed.whole)) && failed.seen.length < FLAKY_TRIES));
   rerun(v, car.tip.sha, again.map(({ failed }) => failed), "a failure counts when it happens twice");
   for (const { failed, cause } of proven) {
     if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature, cause === "outside");
   }
   probe(v, under(at, car), proven.filter(({ cause }) => cause === null).map(({ failed }) => failed));
+  // The car's own job showed every test, so it was the base's that stopped early. A car above with a newer head is judged by that one.
+  if (!v.line.slice(at + 1).some((one) => one.car.sync)) probe(v, baseOf(v, at), proven.filter(({ failed }) => failed.inBase && failed.whole).map(({ failed }) => failed));
   return false;
 }
 
@@ -313,7 +316,7 @@ function split(v: View, at: number, car: Car, { signature, stage }: Failed): voi
 function probe(v: View, { sha: on, tree }: Commit, failures: Failed[]): void {
   const live = v.probes.map(({ car }) => car.tip.sha);
   const open = failures.filter(({ check }) => !neverRuns(check, v.s.tips, tree, v.s.train, live));
-  if (!open.length || v.probes.some(({ car }) => car.on === on)) return;
+  if (!open.length || [...v.probes.map(({ car }) => car), ...v.acts.flatMap((act) => (act.do === "cars" ? act.insert : []))].some((car) => car.kind === "probe" && car.on === on)) return;
   // A setup failure is put to the base again after each time it comes back.
   const seen = Math.max(...open.map((failed) => failed.seen.at(failed.stage === "setup" ? -1 : 0) ?? v.now));
   const why = "is the failure there without any PR?";
@@ -343,9 +346,10 @@ function readProbes(v: View): void {
     if (unstarted && tip?.pull.is === "known" && !tip.pull.value && !v.line.some((one) => [one.car.base.sha, one.car.sync?.sha].includes(car.on))) end("no car needs it");
     if (!reading?.ended || reading.running || reading.unread.length) continue;
     const behind = tip?.checks.is === "known" && provesFailure(tip.checks.value);
-    const unproven = reading.failed.filter((failed) => failed.stage === "setup" && !(failed.skipped && behind));
+    const unproven = reading.failed.filter((failed) =>
+      (failed.stage === "setup" && !(failed.skipped && behind)) || (failed.stage === "tests" && !failed.whole && failed.seen.length < FLAKY_TRIES));
     // The rerun names all of them, so a refusal for good means that none can run again.
-    if ((unproven.length || reading.stuck.length) && !never) rerun(v, car.tip.sha, [...unproven, ...reading.stuck], "a failed setup, or a check without a result, proves nothing");
+    if ((unproven.length || reading.stuck.length) && !never) rerun(v, car.tip.sha, [...unproven, ...reading.stuck], "a failed setup, a job that stopped early, or a check without a result does not prove enough");
     else end("every check of it is read, or can never run");
   }
 }
