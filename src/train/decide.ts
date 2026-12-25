@@ -1,7 +1,7 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
-import { baselineOf, failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
+import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
@@ -9,7 +9,7 @@ import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseOf, baseTrees, causes, codeUnder, entryOf, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
+  DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
@@ -84,17 +84,21 @@ function named(v: View, entry: Entry): Exit | null {
 }
 
 /**
- * The run it speaks of has ended and still fails with one of these, and the default branch does not. Of a setup failure the model knows no
- * more than the machine: there its word only says which entry, once the base has proven that it is one.
+ * The run it speaks of has ended and still fails with one of these, and the default branch does not. The failure of a car that is gone is
+ * compared with a live car's base only when both stood on the same code: a base repaired since would make the old base's failure the
+ * entry's. Of a setup failure the model knows no more than the machine: there its word only says which entry, once the base has proven
+ * that it is one.
  */
 function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolean {
   const found = v.line.findIndex(({ car }) => car.tip.sha === verdict.sha);
   if (found >= 0 && !v.line.slice(0, found + 1).some(({ car }) => car.members.includes(entry.id))) return false;
-  const at = Math.max(found, 0);
+  const built = v.s.jobs.find((job) => job.kind === "build" && job.result?.tip.sha === verdict.sha);
+  const at = found >= 0 ? found : v.line.findIndex(({ car }) => built?.kind === "build" && car.base.tree === built.result?.base.tree);
+  if (at < 0) return false;
   const tip = v.s.tips.find((one) => one.sha === verdict.sha);
   let reading = v.line[found]?.reading ?? null;
   if (found < 0 && tip?.checks.is === "known" && testsOwnCode(tip)) {
-    const baseline = baselineOf(v.s.tips, baseTrees(v.line.map((one) => one.car)), v.s.train);
+    const baseline = excused(v.s.tips, v.line.slice(0, at + 1).map(({ car }) => car), v.s.train);
     reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now));
   }
   const same = reading?.ended ? reading.failed.filter((failed) => failuresIn(failed.signature).some((one) => open.includes(one))) : [];
