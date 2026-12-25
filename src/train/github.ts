@@ -1,6 +1,7 @@
 // The train's writes to GitHub. Each may be repeated: it looks first at what is there, and a write whose answer was lost is found done
 // by the next try. All go through src/github/write.ts.
 import { guardRepo, guardTrain, guardTrainWrite, trainGates, type GuardedLand, type GuardedRepo, type TrainGates } from "../github/guard.ts";
+import { githubIdentity, type GithubIdentity } from "../github/identity.ts";
 import { failReason, type ExecResult } from "../github/exec.ts";
 import { beginGroup, endGroup, ghCancelRuns, ghClosePr, ghComment, ghDeleteOwnBranch, ghMergeLanding, ghMergeTrain, ghOpenPr, ghRerunRuns, ghTrainPrState, inGroup, openRunsAt, plannedWrite, pushTrainBranch, type PlannedWrite, type WriteGroup, type Writer } from "../github/write.ts";
 import { AUTO_RULE } from "../item/contract.ts";
@@ -37,7 +38,7 @@ export class TrainWrites {
   private readonly rows: Rows;
   private readonly w: Writer;
   constructor(reach: Reach, rows: Rows, writer: Partial<Writer> = {}) {
-    [this.reach, this.rows, this.w] = [reach, rows, { db: reach.db, login: "train", ...writer }];
+    [this.reach, this.rows, this.w] = [reach, rows, { db: reach.db, login: "train", identity: () => this.identityOf(), ...writer }];
   }
 
   /** The entries a commit would land: those of its car and of the cars below. */
@@ -49,7 +50,18 @@ export class TrainWrites {
   /** Read once for the writes of one step. None of them lands anything: a merge reads what it needs itself (landing). */
   private gates: Promise<TrainGates> | null = null;
   private gatesOf(): Promise<TrainGates> {
-    return this.gates ??= trainGates(this.reach.db, this.rows.repo).catch((error: unknown) => { this.gates = null; throw error; });
+    return this.gates ??= this.withIdentity(() => trainGates(this.reach.db, this.rows.repo)).catch((error: unknown) => { this.gates = null; throw error; });
+  }
+  private identity: Promise<GithubIdentity> | null = null;
+  private identityOf(): Promise<GithubIdentity> {
+    return this.identity ??= githubIdentity(this.reach.db).catch((error: unknown) => { this.identity = null; throw error; });
+  }
+  /** What `read` reads, with the GitHub identity read anew beside it. */
+  private async withIdentity<T>(read: () => Promise<T>): Promise<T> {
+    const { db } = this.reach;
+    const [value, identity] = await db.together(() => Promise.all([read(), githubIdentity(db)]));
+    this.identity = Promise.resolve(identity);
+    return value;
   }
   private async grant(entries: readonly Entry[]): Promise<Answer<GuardedRepo>> {
     const got = guardTrainWrite(await this.gatesOf(), this.rows.repo, entries.some(isAutomatic));
@@ -157,7 +169,7 @@ export class TrainWrites {
       const made = await Promise.race([this.buildAgain(sha), new Promise<Answer<null>>((late) => setTimeout(late, REBUILD_MS, unknown(`${sha} is being built again`)).unref())]);
       if (made.is !== "known") return made;
       // That took a while.
-      this.gates = null;
+      [this.gates, this.identity] = [null, null];
     }
     const grant = await this.grant(entries);
     if (grant.is !== "known") return grant;
@@ -218,7 +230,7 @@ export class TrainWrites {
     const state = now.value.find((one) => one.number === pull)?.state;
     if (state === "MERGED") return known(null);
     if (state !== "OPEN") return state ? refused(`PR ${pull} is closed`) : unknown(`GitHub's answer does not have PR ${pull} at ${sha}`);
-    const [grant, checkOn, posted] = await db.together(() => Promise.all([this.landing(this.chain(sha)), mergeCheckOn(db, repo), loadMergeCheck(db, repo, pull)]));
+    const [grant, checkOn, posted] = await this.withIdentity(() => Promise.all([this.landing(this.chain(sha)), mergeCheckOn(db, repo), loadMergeCheck(db, repo, pull)]));
     if (grant.is !== "known") return grant;
     const land = () => (over.length ? this.landOver(sha, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
     if (!checkOn) return land();

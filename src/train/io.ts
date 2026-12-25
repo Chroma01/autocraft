@@ -58,7 +58,7 @@ export type Store = {
   /** Null: the rows have a newer format than this code knows, so it leaves the repo alone. */
   load(db: Db, repo: string, now: number): Promise<Rows | null>;
   /** One guarded transaction, with what the item core is to hear of it (`deliver` sends that). False: another step was first, and nothing is written. */
-  intents(db: Db, rows: Rows, actions: readonly Action[], now: number, told?: Told): Promise<boolean>;
+  intents(db: Db, rows: Rows, actions: readonly Action[], now: number, told?: Told, seen?: readonly Result[]): Promise<boolean>;
   /** The same, on the version after the intents. */
   results(db: Db, rows: Rows, results: readonly Result[], now: number): Promise<boolean>;
 };

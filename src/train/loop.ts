@@ -61,7 +61,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   if (actions.length) {
     for (const a of actions) if (a.do !== "wait" && a.do !== "answered") o.log(`merge train ${repo}: ${lineOf(a)}`);
     const told = toldOf(rows, actions, reads);
-    if (!(await store.intents(db, { ...rows, reads }, actions, now, told))) {
+    if (!(await store.intents(db, { ...rows, reads }, actions, now, told, seen))) {
       o.log(`merge train ${repo}: another step was first`);
       return { again: true, light: false, wakeAt: null, cars, queue };
     }
@@ -70,7 +70,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   }
   const wake = () => { void wakeMergeLane(db, repo, iso(o.now())).catch((e: unknown) => o.log(`merge train ${repo}: not woken: ${String(e)}`)); };
   const did = await o.act.perform(actions, rows, now, wake);
-  const results = [...seen, ...did];
+  const results = actions.length ? did : [...seen, ...did];
   if (results.length) await store.results(db, after, results, o.now());
   const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
   const light = !before.length && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));

@@ -85,7 +85,7 @@ export async function deliver(db: Db, repo: string, now: number): Promise<Told["
 
 const EJECTED_BY = { model: "model", elimination: "split", probe: "split" } as const;
 
-async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>[2], now: number, told?: Told): Promise<boolean> {
+async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>[2], now: number, told?: Told, seen: readonly Result[] = []): Promise<boolean> {
   const m = maker(db, rows.repo);
   const { k, insert, update } = m, { repo } = rows;
   const entry = new Map([...rows.entries, ...rows.culprits].map((e) => [e.id, e]));
@@ -132,10 +132,11 @@ async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>
     ...waitsEnded(m, the(actions, "answered").map((a) => a.wait)),
     ...toldRow(db, rows, told, now),
   ];
-  const done = await write(db, repo, rows.train.version, [...own, ...(landing?.write.statements ?? [])], numbered.flatMap((r) => r.members.map((e) => e.pr)), landed.length ? 0 : rows.train.losses + losses);
+  const { durable, read } = resultStatements(m, rows, seen, now);
+  const done = await write(db, repo, rows.train.version, [...own, ...(landing?.write.statements ?? []), ...durable, ...read], numbered.flatMap((r) => r.members.map((e) => e.pr)), landed.length ? 0 : rows.train.losses + losses);
   if (!done) return false;
   if (landing) {
-    landing.write.done?.(done.slice(own.length));
+    landing.write.done?.(done.slice(own.length, own.length + landing.write.statements.length));
     await landing.after();
   }
   return true;
@@ -148,8 +149,8 @@ const waitsEnded = (m: Maker, whats: readonly string[]): Query[] => (whats.lengt
 const verdictRows = (m: Maker, verdicts: readonly Verdict[]): Query[] => m.insert("train_verdicts", verdicts.map((v) => ({ ...v, entries: JSON.stringify(v.entries) })),
   { sha: "text", signature: "text", source: "text", cause: "text", entries: "text", confidence: "numeric", reason: "text", at: "bigint" });
 
-async function results(db: Db, rows: Rows, all: readonly Result[], now: number): Promise<boolean> {
-  const m = maker(db, rows.repo);
+/** `durable`: what holds whichever step writes it. `read`: what only the step that is first may write. */
+function resultStatements(m: Maker, rows: Rows, all: readonly Result[], now: number): { durable: Query[]; read: Query[] } {
   const { k, insert, update } = m, { repo } = rows;
   const waits = new Map(rows.waits.map((w) => [w.what, w]));
   const jobs = those(all, "job"), tips = those(all, "tip").map((r) => r.tip), said = those(all, "wait"), head = those(all, "head").at(-1), broken = those(all, "violation")[0], checks = those(all, "checks").at(-1);
@@ -184,6 +185,11 @@ async function results(db: Db, rows: Rows, all: readonly Result[], now: number):
       (eb) => ({ last: eb.ref("v.last"), next_at: eb.case().when("train_waits.next_at", "<", eb.ref("v.until")).then(eb.ref("v.until")).else(eb.ref("train_waits.next_at")).end() })),
     ...waitsEnded(m, said.filter((r) => r.answer.is === "known" && own(r.wait)).map((r) => r.wait)),
   ];
+  return { durable, read };
+}
+
+async function results(db: Db, rows: Rows, all: readonly Result[], now: number): Promise<boolean> {
+  const { repo } = rows, { durable, read } = resultStatements(maker(db, repo), rows, all, now);
   if (await write(db, repo, rows.train.version, [...durable, ...read])) return true;
   // Another step was first. What work came to, and what is done on GitHub, holds whoever writes it; the reads and tries are left to that step.
   if (durable.length) await write(db, repo, null, durable);

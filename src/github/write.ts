@@ -7,7 +7,7 @@
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
 import type { PrReview } from "../task/contract.ts";
 import { isBotLogin } from "./bots.ts";
-import { auditIdentity, githubIdentity, identityFor, ownLoginOf, ownLoginTest, plainLogin, type WriteKind } from "./identity.ts";
+import { githubIdentity, identityFor, ownLoginOf, ownLoginTest, plainLogin, type GithubIdentity, type WriteKind } from "./identity.ts";
 import { pipelineLogin } from "./pipeline-account.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
@@ -45,7 +45,7 @@ export { unclearWrite } from "./unsent.ts";
 export type { Note } from "./note.ts";
 
 /** Who writes (the audit login: the stage name, or the operator for manual actions) and where the row goes. */
-export type Writer = { db: Db; login: string; /** Replaces the clock (tests). */ now?: () => number; /** Replaces the pacing sleep (tests). */ sleep?: (ms: number) => Promise<void>; /** Replaces the installation-token minter (tests). */ mint?: (owner: string, repo: string, scope?: TokenScope) => Promise<string>; /** Replaces the app lane's GraphQL client (tests). */ appClient?: (env: Record<string, string>) => Pick<Querier, "query"> };
+export type Writer = { db: Db; login: string; /** The GitHub identity, where writes made together share one reading of it. */ identity?: () => Promise<GithubIdentity>; /** Replaces the clock (tests). */ now?: () => number; /** Replaces the pacing sleep (tests). */ sleep?: (ms: number) => Promise<void>; /** Replaces the installation-token minter (tests). */ mint?: (owner: string, repo: string, scope?: TokenScope) => Promise<string>; /** Replaces the app lane's GraphQL client (tests). */ appClient?: (env: Record<string, string>) => Pick<Querier, "query"> };
 type Details = Record<string, unknown>;
 type Retry = <T>(f: () => Promise<T>) => Promise<T>;
 
@@ -70,11 +70,12 @@ function opensOwnPr(g: Grant | Guarded<"implement">, repo: string): void {
   if (!ok) throw new Error(`a ${g.scope === "repo" ? `grant for ${g.need ?? "no approval"}` : `${g.action.kind} grant`} does not allow a push to a new branch or a new pull request`);
 }
 
+const identityNow = (w: Writer): Promise<GithubIdentity> => w.identity?.() ?? githubIdentity(w.db);
 /**
  * Who a write is made as, for the audit row's `identity`: `legacy` while the grant's repo is on the box account, else
  * the grant's identity (src/github/identity.ts). Every write takes it from its grant, so none goes unmapped.
  */
-const idOf = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<string> => await auditIdentity(w.db, g, kind);
+const idOf = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<string> => (await identityNow(w) === "box" ? "legacy" : identityFor(g, kind));
 
 /** The text a write puts on GitHub: the note line and the text, with anything that looks like a credential hidden. */
 const posted = (note: Note, text: string): string => withNote(note, scrub(text));
@@ -89,7 +90,7 @@ const posted = (note: Note, text: string): string => withNote(note, scrub(text))
 
 /** Read before the request a lane is chosen for, so a failure of it sent nothing. */
 const inAppLane = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<boolean> =>
-  await githubIdentity(w.db).catch((e) => { throw markUnsent(e); }) === "app" && identityFor(g, kind) === "app";
+  await identityNow(w).catch((e) => { throw markUnsent(e); }) === "app" && identityFor(g, kind) === "app";
 
 /**
  * The child environment for a grant's repo, holding an installation token that reaches that repo only (and `scope`'s).
