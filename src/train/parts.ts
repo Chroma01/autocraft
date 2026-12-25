@@ -2,12 +2,14 @@
 import type { Db } from "../db/index.ts";
 import { fixupDir } from "../github/git.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
+import type { Querier } from "../mirror.ts";
+import { ghRepo } from "../owners.ts";
 import { BatchGit } from "../merge/batch-git.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { githubCarCi } from "../merge/train/ci.ts";
 import { defaultTrainDeps } from "../merge/train/pass.ts";
 import { actOf, type Runs } from "./act.ts";
-import type { Reach } from "./ask.ts";
+import { partsQuery, type Reach } from "./ask.ts";
 import { known, TrainGit, unknown } from "./git.ts";
 import type { Act, World } from "./io.ts";
 import type { Answer } from "./types.ts";
@@ -36,12 +38,31 @@ export async function serviceParts(db: Db, repo: string): Promise<Parts> {
     strict: async (at, name) => {
       try {
         await githubCarCi(at, deps).upToDate!(name);
-        // upToDate says yes where nothing could be read; the reading it keeps tells the two apart.
-        const strict = recalledRequired(name)?.strict;
-        return typeof strict === "boolean" ? known(strict) : unknown("the rules of the default branch could not be read");
+        // upToDate says yes, or what it read before, where nothing could be read; the reading it keeps tells these apart.
+        const read = recalledRequired(name);
+        return read?.strictRead && read.strict !== null ? known(read.strict) : unknown("the rules of the default branch could not be read");
       } catch (error) {
         return unknown(error);
       }
     },
   };
+}
+
+type Rule = { type?: string; parameters?: { allowedMergeMethods?: string[] | null } | null } | null;
+type Merging = { allowed?: boolean; branch?: { refUpdateRule?: { requiresLinearHistory?: boolean } | null; rules?: { totalCount?: number; nodes?: Rule[] } | null } | null };
+
+/** Whether the default branch takes merge commits, by the repo's settings, its rulesets and its branch protection. A car lands in no other way. */
+export async function mergeCommitsAllowed(repo: string, querier?: Querier): Promise<Answer<boolean>> {
+  try {
+    const query = partsQuery([["allowed", "mergeCommitAllowed"], ["branch", "defaultBranchRef { refUpdateRule { requiresLinearHistory } rules(first: 100) { totalCount nodes { type parameters { ... on PullRequestParameters { allowedMergeMethods } } } } }"]]);
+    const { repository } = (await (querier ?? (await defaultTrainDeps()).querier).query(query, { ...ghRepo(repo) })) as { repository?: Merging | null };
+    const { refUpdateRule: classic, rules } = repository?.branch ?? {};
+    const linear = classic === null ? false : classic?.requiresLinearHistory;
+    const says = [repository?.allowed, linear === undefined ? undefined : !linear, ...(rules?.nodes ?? []).map((rule) =>
+      rule?.type === "PULL_REQUEST" ? rule.parameters?.allowedMergeMethods?.includes("MERGE") : rule?.type && rule.type !== "REQUIRED_LINEAR_HISTORY")];
+    if (says.includes(false)) return known(false);
+    return says.every((one) => one === true) && rules?.nodes?.length === rules?.totalCount && rules?.nodes ? known(true) : unknown("GitHub's answer on the repo's rules is not complete");
+  } catch (error) {
+    return unknown(error);
+  }
 }

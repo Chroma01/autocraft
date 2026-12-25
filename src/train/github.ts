@@ -31,7 +31,9 @@ const isAutomatic = (entry: Entry): boolean => entry.approval.by === AUTO_RULE;
 /** A row of the outbox that is told on a PR. */
 type Telling = OutboxRow & { pr: number };
 type Of<D extends Action["do"]> = Extract<Action, { do: D }>;
-type Pull = { number: number; state: string; headRefOid: string; isCrossRepository: boolean };
+type Pull = { number: number; state: string; headRefOid: string; baseRefName: string; isCrossRepository: boolean };
+/** Reads the grant of a landing and makes the write with it. An answer that is not known: nothing was sent. */
+type Send = (write: (grant: GuardedLand) => Promise<ExecResult>) => Promise<Answer<ExecResult>>;
 
 export class TrainWrites {
   private readonly reach: Reach;
@@ -115,7 +117,7 @@ export class TrainWrites {
       const grant = one.do === "open" ? await this.grant(this.chain(one.sha)) : await this.cleaning();
       if (grant.is !== "known") continue;
       if (one.do === "open") {
-        if (pulls.value.every((pull) => pull.state === "CLOSED")) planned.push(plannedWrite.openPr(this.w, grant.value, OPENS, this.pullToOpen(one.sha, pulls.value.length)));
+        if (pulls.value.every((pull) => !this.counts(pull))) planned.push(plannedWrite.openPr(this.w, grant.value, OPENS, this.pullToOpen(one.sha, pulls.value.length)));
         continue;
       }
       for (const { number } of pulls.value.filter((pull) => pull.state === "OPEN")) planned.push(plannedWrite.closePr(this.w, grant.value, { repo, number }, { by: "fixed" }, CLOSING));
@@ -148,15 +150,23 @@ export class TrainWrites {
     return seen ?? (await this.pullsOf([sha])).get(sha)!;
   }
   private async pullsOf(shas: readonly string[]): Promise<Map<string, Answer<Pull[]>>> {
-    const said = await graph<{ nodes?: (Pull | null)[] }>(this.reach, new Map(shas.map((sha, i) => [`found${i}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number state headRefOid isCrossRepository } }`])));
+    const said = await graph<{ nodes?: (Pull | null)[] }>(this.reach, new Map(shas.map((sha, i) => [`found${i}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number state headRefOid baseRefName isCrossRepository } }`])));
     const read = (sha: string, i: number): Answer<Pull[]> => {
       const found = said.get(`found${i}`)!;
       if (found.is !== "known") return found;
       const nodes = found.value.nodes;
-      if (!Array.isArray(nodes) || nodes.includes(null)) return unknown("GitHub's answer on the PR is not complete");
+      if (!Array.isArray(nodes) || nodes.some((node) => !node?.baseRefName)) return unknown("GitHub's answer on the PR is not complete");
       return known((nodes as Pull[]).filter((node) => !node.isCrossRepository && node.headRefOid === sha));
     };
     return new Map(shas.map((sha, i) => [sha, read(sha, i)]));
+  }
+
+  private isOnDefault(pull: Pull): boolean {
+    return pull.baseRefName === this.rows.train.branch;
+  }
+  /** Whether a PR stands for its commit: somebody may have turned one to another branch, and then the car needs a new one. */
+  private counts(pull: Pull): boolean {
+    return pull.state !== "CLOSED" && this.isOnDefault(pull);
   }
 
   /** Makes sure the branch of a commit is on GitHub. Refused: it is there at another commit. */
@@ -198,7 +208,7 @@ export class TrainWrites {
     if (isProbe(this.rows, sha)) return (await this.startProbe(sha, wait)) ?? known(null);
     const had = await this.pulls(sha);
     if (had.is !== "known") return had;
-    if (had.value.some((pull) => pull.state !== "CLOSED")) return known(null);
+    if (had.value.some((pull) => this.counts(pull))) return known(null);
     const pushed = await this.push(sha);
     if (pushed.is !== "known") return pushed;
     const entries = this.chain(sha);
@@ -224,23 +234,40 @@ export class TrainWrites {
 
   async merge({ sha, pull, over, onto }: Of<"merge">): Promise<Answer<null>> {
     const { db, exec } = this.reach;
-    const { repo } = this.rows;
+    const { repo } = this.rows, entries = this.chain(sha);
     const now = await this.pulls(sha);
     if (now.is !== "known") return now;
-    const state = now.value.find((one) => one.number === pull)?.state;
+    const found = now.value.find((one) => one.number === pull), state = found?.state;
+    if (found && !this.isOnDefault(found)) return refused(`PR ${pull} is for ${found.baseRefName}, not for ${this.rows.train.branch}`);
     if (state === "MERGED") return known(null);
     if (state !== "OPEN") return state ? refused(`PR ${pull} is closed`) : unknown(`GitHub's answer does not have PR ${pull} at ${sha}`);
-    const [grant, checkOn, posted] = await this.withIdentity(() => Promise.all([this.landing(this.chain(sha)), mergeCheckOn(db, repo), loadMergeCheck(db, repo, pull)]));
+    const [grant, checkOn, posted] = await this.withIdentity(() => Promise.all([this.landing(entries), mergeCheckOn(db, repo), loadMergeCheck(db, repo, pull)]));
     if (grant.is !== "known") return grant;
-    const land = () => (over.length ? this.landOver(sha, onto, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
+    let maybeSent = false;
+    // What comes before the write takes time, in which a hold or a withdrawn approval may arrive.
+    const send: Send = async (write) => {
+      const still = await this.landing(entries);
+      if (still.is !== "known") return still;
+      maybeSent = true;
+      const result = await write(still.value);
+      maybeSent = result.sent !== false;
+      return known(result);
+    };
+    const land = async (): Promise<Answer<null>> => {
+      if (over.length) return this.landOver(sha, onto, entries, send);
+      const result = await send((still) => ghMergeTrain(this.w, still, exec, { repo, number: pull, sha }));
+      return result.is === "known" ? this.said(result.value) : result;
+    };
     if (!checkOn) return land();
     // A rule may let only a commit in that has AutoCraft's own merge check.
     const check = landingCheck(db, this.w, grant.value, exec, posted ?? null, { repo, number: pull, head: sha, text: "Merges now" });
     const group = await beginGroup(this.w, [check.planned]);
     const done = await inGroup(group, check.post);
     await endGroup(this.w, group, { statements: check.rows(), locks: [] });
-    const merged = done.ok ? await land() : unknown(`the merge check could not be posted: ${done.reason}`);
-    if (merged.is === "refused") await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });
+    if (!done.ok) return unknown(`the merge check could not be posted: ${done.reason}`);
+    const merged = await land().catch((error: unknown) => unknown(error));
+    // Its success would let anybody merge the PR. After a write whose answer was lost it stays: the commit may have landed.
+    if (merged.is === "refused" || (merged.is === "unknown" && !maybeSent)) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });
     return merged;
   }
 
@@ -249,7 +276,7 @@ export class TrainWrites {
    * made here and pushed onto the head it was judged by (`onto`): a newer one may have repaired what the car fails. GitHub refuses the push
    * when the default branch has moved.
    */
-  private async landOver(sha: string, onto: string | null, grant: GuardedLand): Promise<Answer<null>> {
+  private async landOver(sha: string, onto: string | null, entries: readonly Entry[], send: Send): Promise<Answer<null>> {
     const { git } = this.reach;
     const head = await readHead(this.reach, this.rows);
     if (head.is !== "known") return head;
@@ -261,9 +288,11 @@ export class TrainWrites {
     if (merge.is !== "known") return merge;
     if (date.is !== "known") return date;
     if (!merge.value.clean) return refused("it conflicts with the default branch");
-    const text = `Merge ${grant.land.map(({ number }) => `#${number}`).join(", ")} into ${this.rows.train.branch}`;
+    const text = `Merge ${entries.map(({ pr }) => `#${pr}`).join(", ")} into ${this.rows.train.branch}`;
     const commit = await git.write(merge.value.tree, [head.value.sha, sha], text, date.value);
-    const pushed = await ghMergeLanding(this.w, grant, git.git, { repo: this.rows.repo, branch: this.rows.train.branch, expected: head.value.sha, tip: sha, merge: commit });
+    const said = await send((still) => ghMergeLanding(this.w, still, git.git, { repo: this.rows.repo, branch: this.rows.train.branch, expected: head.value.sha, tip: sha, merge: commit }));
+    if (said.is !== "known") return said;
+    const pushed = said.value;
     if (pushed.code === 0 && !pushed.signal) return known(null);
     return !pushed.signal && /\[(remote )?rejected\]|stale info|protected branch|GH\d{3}/i.test(pushed.stderr) ? refused(failReason(pushed)) : unknown(failReason(pushed));
   }
@@ -320,7 +349,8 @@ export class TrainWrites {
     if (here.length) return known(null);
     const pulls = await this.pulls(sha);
     if (pulls.is !== "known") return pulls;
-    const number = pulls.value.find((pull) => pull.state === "OPEN")?.number ?? pulls.value[0]?.number;
+    const own = pulls.value.filter((pull) => this.isOnDefault(pull));
+    const number = own.find((pull) => pull.state === "OPEN")?.number ?? own[0]?.number;
     if (!number) return unknown("it has no PR yet");
     // The total count of a timeline counts every event, whatever type was asked for.
     const past = (await graph<{ timelineItems?: { nodes?: unknown[] } }>(this.reach, new Map([["past", `pullRequest(number: ${number}) { timelineItems(itemTypes: [REOPENED_EVENT], first: 1) { nodes { __typename } } }`]]))).get("past")!;

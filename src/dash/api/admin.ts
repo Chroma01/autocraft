@@ -33,7 +33,7 @@ import type { Db } from "../../db/index.ts";
 import { readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type MergeSettingsPatch } from "../../merge/settings.ts";
 import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
-import { mergeEngineOf, setMergeEngine } from "../../train/engine.ts";
+import { EngineRefused, mergeEngineOf, setMergeEngine } from "../../train/engine.ts";
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
 import { repoKeyOf } from "./item-ref.ts";
@@ -634,7 +634,7 @@ export async function setMergeEngineRoute(db: Db, req: Req): Promise<{ repo: str
   const name = await mergeRepo(db, req);
   const engine = body(req).engine;
   if (engine !== "old" && engine !== "shadow" && engine !== "new") throw new HttpError(400, "engine must be old, shadow or new");
-  await setMergeEngine(db, name, engine, req.user.login);
+  await setMergeEngine(db, name, engine, req.user.login).catch((e: unknown) => { throw e instanceof EngineRefused ? new HttpError(409, e.message) : e; });
   return { repo: name, engine: await mergeEngineOf(db, name) };
 }
 

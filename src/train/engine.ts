@@ -11,8 +11,8 @@ import { trainPass } from "../merge/train/pass.ts";
 import { shownRepo } from "../owners.ts";
 import { decide } from "./decide.ts";
 import { lineOf, look, step } from "./loop.ts";
-import { serviceParts, type Parts } from "./parts.ts";
-import type { Entry, PrRead } from "./types.ts";
+import { mergeCommitsAllowed, serviceParts, type Parts } from "./parts.ts";
+import type { Answer, Entry, PrRead } from "./types.ts";
 
 export type Engine = "old" | "shadow" | "new";
 /** Steps of one pass: a step whose answers can be acted on at once is followed by the next. */
@@ -25,11 +25,17 @@ export async function mergeEngineOf(db: Db, repo: string): Promise<Engine> {
   return (await freshConfig(db, [settingKey(REPO_SETTINGS.mergeEngine.name, repo)])).repo(repo).mergeEngine;
 }
 
+/** The repo cannot be run by the new train until somebody changes what the text names. */
+export class EngineRefused extends Error {}
+
 /** Sets the repo's engine, audited as `merge-engine`, and wakes its lane. Setting `new` again ends a stop after a broken invariant. */
-export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: string, parts = serviceParts): Promise<void> {
+export async function setMergeEngine(db: Db, repo: string, engine: Engine, by: string, parts = serviceParts, allowed: (repo: string) => Promise<Answer<boolean>> = mergeCommitsAllowed): Promise<void> {
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   if (engine !== "old") {
-    if (!(await freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo)])).repo(repo).mergeExpected.length) throw new Error(`${shownRepo(repo)} has no list of checks its cars must pass: set it first (merge expected --repo ${repo} learn proposes one)`);
+    if (!(await freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo)])).repo(repo).mergeExpected.length) throw new EngineRefused(`${shownRepo(repo)} has no list of checks its cars must pass: set it first (merge expected --repo ${repo} learn proposes one)`);
+    const merges = await allowed(repo);
+    if (merges.is !== "known") throw new EngineRefused(`it could not be read whether ${shownRepo(repo)} allows merge commits, the only way the new merge engine lands: try again (${merges.is === "refused" ? merges.reason : merges.why})`);
+    if (!merges.value) throw new EngineRefused(`${shownRepo(repo)} does not allow merge commits, the only way the new merge engine lands: allow them in the repo's settings and in the rules of its default branch first`);
     await parts(db, repo);
   }
   const [was, state] = [await mergeEngineOf(db, repo), await engineState(db, repo)];
@@ -56,6 +62,11 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
       const got = looked?.repo === repo ? looked.got : await look(db, repo);
       looked = null;
       const [engine, state, off, tracked, dry] = got;
+      const frozen = dry.repo(repo).mergeDryRun || githubReadOnly();
+      if (engine !== "new" && state.engine === "new" && frozen) {
+        log(`merge ${repo}: dry run: the cars of the new train stay as they are, and the engine is switched when it is off`);
+        return { events: [], batches: [] };
+      }
       // The switch back: the cars of the new train end, and the old one takes the approvals up in this same pass.
       if (engine !== "new" && state.engine === "new") {
         const rows = await load(db, repo, Date.now());
@@ -75,14 +86,16 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
         log(`merge ${repo}: ${why}; its queue waits`);
         return { events: [], batches: [], off: true, ...(off?.expiresAt && tracked.get(repo)?.enabled !== false ? { wakeAt: off.expiresAt } : {}) };
       }
-      if (engine === "new" && !dry.repo(repo).mergeDryRun && !githubReadOnly()) return await runNew(db, repo, job, apply, o, state.engine);
+      if (engine === "new" && !frozen) return await runNew(db, repo, job, apply, o, state.engine);
       const pass = engine === "new" ? { events: [], batches: [] } : await old.run(db, repo, job, apply, o);
       if (why !== null || githubReadOnly()) return pass;
+      const cleaning = !frozen && (state.branches || state.engine === "new");
       // Beside the old train nothing here may disturb it.
       try {
-        if (engine !== "old") await shadow(db, repo, await parts(db, repo), log);
-        else if (state.branches || state.engine === "new") await step(db, repo, { ...await parts(db, repo), log, cleanOnly: true });
-      } catch (e) { log(`merge train ${repo}: ${engine === "old" ? "clean-up" : "shadow"}: ${e instanceof Error ? e.message : String(e)}`); }
+        // A job has room for one of the two: the shadow goes on once the branches of the ended cars are gone.
+        if (cleaning) await step(db, repo, { ...await parts(db, repo), log, cleanOnly: true });
+        else if (engine !== "old") await shadow(db, repo, await parts(db, repo), log);
+      } catch (e) { log(`merge train ${repo}: ${cleaning ? "clean-up" : "shadow"}: ${e instanceof Error ? e.message : String(e)}`); }
       return pass;
     },
   };
@@ -140,7 +153,7 @@ async function shadow(db: Db, repo: string, parts: Parts, log: (line: string) =>
 export async function expectedText(db: Db, repo: string, propose = false): Promise<string> {
   if (propose) {
     const found = await proposedChecks(db, repo);
-    return found.length ? `the newest landed cars ran these checks. Nothing is set; read the list, then: merge expected --repo ${repo} set '${JSON.stringify(found)}'` : "no landed car tells which checks ran: set the list by hand";
+    return found.length ? `the newest landed cars ran these checks. Nothing is set; read the list, then: merge expected --repo ${repo} set '${JSON.stringify(found)}'` : "a proposal needs two landed cars that tell which checks ran in both: set the list by hand";
   }
   const rows = await load(db, repo, Date.now());
   if (!rows) return "a newer version of the service runs this repo";
