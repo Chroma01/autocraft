@@ -506,8 +506,8 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const base = s.commit("refs/heads/main", { "Cargo.toml": "[workspace]\n", "Cargo.lock": "0\n" }, s.base);
   const entries = [1, 2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/head`, id === 1 ? { "x.txt": "x\n" } : { [`crates/c${id}/Cargo.toml`]: `[package]\nname = "c${id}"\n` }, base) }));
   let builds = 0;
-  const made = async (run: Parameters<typeof pinsOf>[2], some = entries, name = `build ${++builds}`, patienceMs?: number) => {
-    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, name, run, patienceMs) };
+  const made = async (run: Parameters<typeof pinsOf>[2], some = entries, key = `build ${++builds}`, patienceMs?: number, requestedAt = Date.now()) => {
+    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, { key, requestedAt }, run, patienceMs) };
     return build(s.reach.git, { on: base, sync: null, entries: some.map((one) => one.id), probe: null, resolutions: [] }, some, help);
   };
   const same = value(await made(async () => lock("0\n")));
@@ -519,6 +519,8 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const late = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, "late", 0));
   assert.deepEqual([late.placed, late.conflicts], [[1], []], "after 15 minutes the car goes without the entries that need a lockfile");
   assert.equal((await made(async () => ({ unknown: "the sandbox was lost" }), entries.slice(1), "late", 0)).is, "unknown", "and those alone wait on");
+  const tried = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, "tried by other processes", undefined, Date.now() - 60 * 60_000));
+  assert.deepEqual(tried.placed, [1], "a process that has not asked before does not start the wait of an old build again");
   assert.equal(value(await made(async () => lock("0\n"), entries.slice(1))).placed.length, 3);
   const has3 = async (tip: string) => (await s.reach.git.git.must(["ls-tree", "-r", "--name-only", tip])).includes("crates/c3/");
   const broken = value(await made(async (_env, tip) => (await has3(tip) ? { broken: "failed to select a version" } : lock("0\n"))));
@@ -547,7 +549,7 @@ test("a resolution that the item core had made on the default branch is used in 
   const rows = { ...s.rowsOf([one!, two!]), jobs: [{ kind: "build" as const, key: "b", requestedAt: NOW, input, result: met }] };
   const job = { kind: "resolution" as const, key: "r", requestedAt: NOW, input: { entry: 2, key: met.conflicts[0]!.key }, result: null };
   assert.deepEqual(value(await resolve(s.reach, rows, job)), [{ is: "job", key: "r", result: { resolved: true, why: "resolved by a session" } }]);
-  const car = value(await build(s.reach.git, input, [one!, two!], await helpFor(s.reach, [one!, two!], "b")));
+  const car = value(await build(s.reach.git, input, [one!, two!], await helpFor(s.reach, [one!, two!], job)));
   assert.deepEqual([car.placed, car.conflicts], [[1, 2], []]);
   assert.equal(await s.reach.git.git.must(["show", `${car.tip.sha}:a.txt`]), text([5, "main and two"], [30, "one"])["a.txt"]);
 
@@ -555,7 +557,7 @@ test("a resolution that the item core had made on the default branch is used in 
   const { git } = s.reach, have = git.have.bind(git);
   let fetches = 0;
   git.have = (shas) => { fetches++; return have(shas); };
-  const { resolutions } = await helpFor(s.reach, [one!, two!], "b");
+  const { resolutions } = await helpFor(s.reach, [one!, two!], job);
   assert.deepEqual([value(await resolutions(one!)).length, value(await resolutions(two!)).length, fetches], [1, 1, 1], "one fetch brings those of all entries");
 });
 

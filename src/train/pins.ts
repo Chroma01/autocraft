@@ -11,10 +11,13 @@ import { fixupDir } from "../github/git.ts";
 import type { Reach } from "./ask.ts";
 import type { Line, PinStep } from "./build.ts";
 import { hash } from "./merge-tree.ts";
+import type { Job } from "./types.ts";
 
 const LOOK_EVERY_MS = 10_000;
 /** How long a build waits for its lockfile, from when it first asked for one. After that the car goes without the entries that need one, which ride once the job answers. */
-export const PATIENCE_MS = 15 * 60_000;
+const PATIENCE_MS = 15 * 60_000;
+/** The same over all tries of the build, whose processes each count for themselves: this many times the patience since it was requested. */
+const TRIES_PATIENCE = 4;
 /** While the sandbox has given no answer for that long, each further job gets this time. */
 const PROBE_MS = 60_000;
 /** Since when the sandbox gives no answer, by repo. */
@@ -52,10 +55,9 @@ export const sandboxLock: LockRun = async (env, tip, targets, until) => {
   return { unknown: `the lockfile job ${id} has not ended` };
 };
 
-/** `name`: the build's own, the same in each of its tries. */
-export function pinsOf(reach: Reach, name: string, run: LockRun = sandboxLock, patienceMs = PATIENCE_MS) {
+export function pinsOf(reach: Reach, { key: name, requestedAt }: Pick<Job, "key" | "requestedAt">, run: LockRun = sandboxLock, patienceMs = PATIENCE_MS) {
   const { repo } = reach.git;
-  const patient = () => Math.min(firstAsked.get(name) ?? Date.now(), silent.get(repo) ?? Infinity) + patienceMs;
+  const patient = () => Math.min(Math.min(firstAsked.get(name) ?? Date.now(), silent.get(repo) ?? Infinity) + patienceMs, requestedAt + TRIES_PATIENCE * patienceMs);
   const git: BatchGit = reach.git.git;
   const isPart = (path: string) => path === cargo.lock || cargo.manifest(path);
   const env = (root: string, unread: string[]) => defaultRepinEnv({
@@ -66,6 +68,7 @@ export function pinsOf(reach: Reach, name: string, run: LockRun = sandboxLock, p
 
   /** The lockfile of the first `count` entries. */
   async function lockAt(car: Line, count: number): Promise<Lock> {
+    if (!firstAsked.has(name)) firstAsked.set(name, Date.now());
     const some = car.placed.slice(0, count);
     const tip = count === car.placed.length ? car.tip : some.at(-1)?.commit ?? car.base;
     const unread: string[] = [];
@@ -75,7 +78,6 @@ export function pinsOf(reach: Reach, name: string, run: LockRun = sandboxLock, p
     if (unread.length) return { is: "unknown", why: unread[0]! };
     if (plan.uncovered.length) return { is: "uncovered", entries: plan.uncovered };
     const since = Date.now();
-    if (!firstAsked.has(name)) firstAsked.set(name, since);
     const made = await run(seams, tip, plan.targets.length ? plan.targets : [NO_MOVE], Math.max(Date.now() + PROBE_MS, patient()));
     if (!("unknown" in made)) silent.delete(repo);
     else if (!silent.has(repo)) silent.set(repo, since);

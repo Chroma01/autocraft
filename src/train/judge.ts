@@ -113,7 +113,7 @@ const conflictRows = (reach: Reach, entries: readonly Entry[]) => reach.db.toget
 
 /**
  * Finds an entry's stored resolutions, newest first, with their commits in the clone. Those that broke a car are left out. The first
- * question brings the commits of all these entries with one fetch: a fetch takes seconds, and a long train has hundreds of resolutions.
+ * question brings those of all these entries in this repo with one fetch: a fetch takes seconds, and a long train has hundreds of resolutions.
  */
 function resolutionsOf(reach: Reach, entries: readonly Entry[], [blamed, stored]: Awaited<ReturnType<typeof conflictRows>>): BuildHelp["resolutions"] {
   const usable = (entry: Entry) => (stored.get(`${entry.pr}@${entry.sha}`) ?? []).filter(({ at }) => Date.parse(at) > (blamed.get(entry.pr)?.last ?? 0));
@@ -123,33 +123,31 @@ function resolutionsOf(reach: Reach, entries: readonly Entry[], [blamed, stored]
   const open = (sha: string) => (got.get(sha)?.is ?? "unknown") === "unknown";
   let fetches = 0;
   const bring = async () => {
-    const all = entries.flatMap(usable);
-    const shas = [...new Set(all.flatMap((one) => [one.base, ...(isHere(one) ? [one.commit] : [])]))].filter(open);
-    for (const [sha, answer] of await reach.git.have(shas)) got.set(sha, answer);
-    for (const { commit, remote, branch } of all.filter((one) => !isHere(one) && open(one.commit))) {
-      const kept = await reach.git.git.keptCommit(commit, remote, branch);
-      got.set(commit, kept === "kept" ? known(true) : kept === "gone" ? refused(`${remote} has no commit ${commit}`) : unknown(`the resolution ${commit} could not be fetched`));
-    }
+    const shas = new Set(entries.flatMap(usable).flatMap((one) => [one.base, ...(isHere(one) ? [one.commit] : [])]));
+    for (const [sha, answer] of await reach.git.have([...shas].filter(open))) got.set(sha, answer);
   };
   return async (entry) => {
     const own = usable(entry), shas = own.flatMap(({ base, commit }) => [base, commit]);
-    while (fetches < FETCHES && shas.some(open)) { fetches++; await bring(); }
-    for (const sha of shas) if (open(sha)) return got.get(sha) as Answer<never>;
+    for (const { commit, remote, branch } of own.filter((one) => !isHere(one) && open(one.commit))) {
+      const kept = await reach.git.git.keptCommit(commit, remote, branch);
+      got.set(commit, kept === "kept" ? known(true) : kept === "gone" ? refused(`${remote} has no commit ${commit}`) : unknown(`the resolution ${commit} could not be fetched`));
+    }
+    while (fetches < FETCHES && own.some((one) => open(one.base) || (isHere(one) && open(one.commit)))) { fetches++; await bring(); }
+    for (const sha of shas) if (open(sha)) return (got.get(sha) as Answer<never> | undefined) ?? unknown(`${sha} was not asked for`);
     return known(own.filter(({ base, commit }) => got.get(base)!.is === "known" && got.get(commit)!.is === "known").map(({ base, commit }): Resolution => ({ base, commit })));
   };
 }
 
 const personOnly = (paths: string[]): boolean => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path));
 
-/** `name`: the build's own, the same in each of its tries. */
-export async function helpFor(reach: Reach, entries: readonly Entry[], name: string): Promise<BuildHelp> {
+export async function helpFor(reach: Reach, entries: readonly Entry[], job: Pick<Job, "key" | "requestedAt">): Promise<BuildHelp> {
   const rows = await conflictRows(reach, entries), [blamed] = rows;
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
     resolutions: resolutionsOf(reach, entries, rows),
     personOnly,
     pinOnly: pinOnlyOf(reach),
-    pins: pinsOf(reach, name),
+    pins: pinsOf(reach, job),
     log: (line) => reach.log?.(`merge train ${reach.git.repo}: ${line}`),
   };
 }
