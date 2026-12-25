@@ -9,7 +9,23 @@ const FOLLOWS_MS = 15 * MIN_MS;
 export const finished = (attempt: Attempt) => attempt.state !== "queued" && attempt.state !== "running";
 export const broke = (attempt: Attempt | undefined) => ["failed", "timed out", "cancelled"].includes(attempt?.state ?? "");
 
-export const expectedCheck = (checks: Check[], want: Want) => checks.find((check) => check.name === want.name && check.app === want.app);
+/** The name of a job without the machine that a matrix puts behind it: "gate / test 1/4 (ubuntu-24.04)" is "gate / test 1/4". */
+const withoutMachine = (name: string) => name.replace(/ \([^()]*\)$/, "");
+/**
+ * Whether these are runs of the default branch itself of the job with this name. A repository may run it there on other machines than for
+ * a pull request, and the machine is part of the name.
+ */
+export const isSameJob = (name: string, attempts: Attempt[], wanted: string) =>
+  attempts.length > 0 && attempts.every(({ full }) => full === true) && withoutMachine(name) === withoutMachine(wanted);
+
+/** The check of this name; on a commit of the default branch also the only one of the same job on other machines. */
+export function expectedCheck(checks: Check[], want: Want): Check | undefined {
+  const own = checks.filter((check) => check.app === want.app);
+  const exact = own.find((check) => check.name === want.name);
+  if (exact) return exact;
+  const same = own.filter((check) => isSameJob(check.name, check.attempts, want.name));
+  return same.length === 1 ? same[0] : undefined;
+}
 
 /** The job that calls this one: when a reusable workflow is skipped, only the calling job has a check. */
 export const callerOf = (name: string): string => name.split(" / ")[0] ?? name;

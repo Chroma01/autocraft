@@ -23,7 +23,7 @@ import { TrainWrites } from "../src/train/github.ts";
 import { mergeCommitsAllowed } from "../src/train/parts.ts";
 import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
-import { failureOf, ranAll, readFailure } from "../src/train/logs.ts";
+import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
 import { pinsOf } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
@@ -629,4 +629,10 @@ test("a car's own PR is reviewed, labelled, triaged and queued by nobody, also b
   assert.deepEqual([(await loadOwnIntegration(s.reach.db, ["app"])).size, await idle()], [0, 1]);
   await s.w.db.prepare("INSERT INTO merge_batches (repo, branch, state, base_sha, commit_sha, train_car, created_at, updated_at) VALUES ('app', ?, 'checking', 'base', ?, 'c1', ?, ?)").run(carBranch(s.base), s.base, iso(NOW), iso(NOW));
   assert.deepEqual([[...await loadOwnIntegration(s.reach.db, ["app"])], await label(), await idle()], [["app#77"], false, 0]);
+});
+
+test("a log that only says how other jobs ended is told from one with an error of its own", () => {
+  const step = (...printed: string[]) => repeatsOthers(["##[group]Run echo", "test=failure", "##[endgroup]", ...printed, "##[error]Process completed with exit code 1."].map((line) => `2026-01-02T00:00:00.0Z ${line}`).join("\n"));
+  assert.deepEqual([step("lint=success build=success test=failure"), step("##[error]test 3/4 (linux) did not pass")], [true, true]);
+  assert.deepEqual([step(), step("lint=success"), step("test=failure", "disk full")], [false, false, false]);
 });

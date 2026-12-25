@@ -25,7 +25,7 @@ export function decide(s: Snapshot, now: number): Action[] {
   const v = look(s, now);
   // The first rule that changes the line, or needs it to stay as it is, ends the turn of the others.
   [finishLanding, takeOut, land, replaceDeadCar, actOnRedCar, formCar].some((rule) => rule(v));
-  for (const { car, reading } of v.line) for (const { signature } of reading?.over ?? []) tellOutside(v, car, signature);
+  for (const { car, reading } of v.line) for (const { signature, repeats } of reading?.over ?? []) if (!repeats) tellOutside(v, car, signature);
   clearByRerun(v);
   clearByOtherCars(v);
   readProbes(v);

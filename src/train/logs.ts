@@ -60,7 +60,17 @@ export function failureOf(name: string, log: FailedLog): Failure {
   if (read.tests.length) return { stage: "tests", tests: read.tests.toSorted(), complete: !log.cut && !log.unrun && log.steps.every((step) => ranAll(step.tail)) };
   const outside = read.signals?.infra && !read.signals.build;
   if (outside || log.steps.every((step) => SETUP_STEP.test(step.step))) return { stage: "setup", tests: [], complete: false };
-  return { stage: "build", tests: buildErrors(log.steps.map((step) => step.tail).join("\n")), complete: false };
+  const errors = buildErrors(log.steps.map((step) => step.tail).join("\n"));
+  return { stage: "build", tests: errors, complete: false, ...(!errors.length && { repeats: !log.cut && log.steps.length === 1 && repeatsOthers(log.steps[0]!.tail) }) };
+}
+
+const RESULTS = /^([\w-]+=(success|failure|cancelled|skipped)(\s+|$))+$/;
+/** Whether all that a step prints is how other jobs ended, "lint=success test=failure" or "test 3/4 did not pass", and one did not end well. */
+export function repeatsOthers(text: string): boolean {
+  const lines = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").split(/\r?\n/).map((line) => line.replace(/^\d{4}-\d\d-\d\dT\S+Z /, "").trim());
+  const printed = lines.slice(lines.lastIndexOf("##[endgroup]") + 1).map((line) => line.replace(/^##\[error\]/, "")).filter((line) => line && !/^Process completed with exit code 1\.?$/.test(line));
+  const missed = (line: string) => / did not pass$/.test(line);
+  return lines.includes("##[endgroup]") && printed.every((line) => RESULTS.test(line) || missed(line)) && printed.some((line) => /=(failure|cancelled)\b/.test(line) || missed(line));
 }
 
 /**

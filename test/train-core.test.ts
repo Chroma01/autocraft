@@ -1,6 +1,7 @@
 // The merge train's rules. Each test builds what one step knows, and looks at what decide does with it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
 import { FOR_GOOD, due, tried, unanswered } from "../src/train/retry.ts";
 import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
@@ -348,6 +349,19 @@ test("a red base: nobody goes out, a person is told once, and the car lands with
   // A build that names no error cannot be compared with a base that does not build either, so the model may still name the PR.
   const named = { ...verdict("car1", [2]), signature: "test\n(build)" };
   assert.deepEqual(outs(step(oneCar(3, ["build", "build"], { verdicts: [named], tips: [probed("build")] }))), [[2, "culprit"]]);
+  // The default branch may run the job on other machines, which GitHub puts into its name. Only a run of the branch itself counts so.
+  const onOther = (base: Tip, more: Check[] = []) => {
+    const s = oneCar(3, [["t1"], ["t1"]], { tips: [{ ...base, checks: known([...(base.checks.is === "known" ? base.checks.value : []).map((one) => ({ ...one, name: "test (own)" })), ...more]) }] });
+    const named = (name: string) => (name === "test" ? "test (hosted)" : name);
+    s.train.expected = s.train.expected.map((one) => ({ ...one, name: named(one.name) }));
+    s.tips = s.tips.map((one, i) => (i === 0 && one.checks.is === "known" ? { ...one, checks: known(one.checks.value.map((check) => ({ ...check, name: named(check.name) }))) } : one));
+    return landings(step(s));
+  };
+  const own = full(probed(["t1"]));
+  const byPull = structuredClone(own);
+  if (byPull.checks.is === "known") for (const { attempts } of byPull.checks.value) for (const attempt of attempts) delete attempt.full;
+  const third = own.checks.is === "known" ? own.checks.value.map((one) => ({ ...one, name: "test (third)" })) : [];
+  assert.deepEqual([onOther(own), onOther(byPull), onOther(own, third)], [["1.1"], [], []]);
   // A flaky test of the base that passed when it ran again is no part of the baseline.
   assert.deepEqual(landings(step(oneCar(3, [["t1"], ["t1"]], { tips: [probed(["t1"], "ok")] }))), []);
   // Of two runs of the same code the one that ended last counts, in whatever order they are read.
@@ -369,6 +383,17 @@ test("a job that stopped before its last test never passes by the baseline, give
   // The base may have stopped before t2, so t2 is not proven to be the car's own.
   const other = { ...oneCar(1, [], { verdicts: [unsure("car1", "test\nt2")] }), tips: [tip("car1", check("test", ["t2"], ["t2"])), stopped(baseRun())] };
   assert.deepEqual([outs(step(other)), pick(step(other), "rerun").length], [[], 1]);
+});
+
+test("a job that only repeats how others ended is judged by those", () => {
+  const passes = (tests: string[], ...more: Check[]) => {
+    const checks = check("ci / test", tests);
+    const gate = check("ci / gate", "build");
+    for (const { attempts } of gate) for (const attempt of attempts) attempt.failure = known({ stage: "build", tests: [], complete: false, repeats: true });
+    const train = { ...snapshot({}).train, expected: ["ci / gate", "ci / test"].map((name) => ({ name, app: checks[0]!.app, usualMs: MIN })) };
+    return readChecks([...gate, ...checks, ...more], null, train, new Map([["ci / test\nt1", true]]), NOW, () => false).passes;
+  };
+  assert.deepEqual([passes(["t1"]), passes(["t1", "t2"]), passes(["t1"], ...check("ci / lint", "build"))], [true, false, false]);
 });
 
 test("a failure beside one of the baseline still counts, and is the car's own", () => {

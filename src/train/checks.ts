@@ -1,5 +1,5 @@
 // What the CI of a commit says: against the expected checks, and against what the default branch already fails.
-import { attemptsFor, expectedCheck, finished, skipCounts } from "./attempts.ts";
+import { attemptsFor, broke, callerOf, expectedCheck, finished, skipCounts } from "./attempts.ts";
 import type { Attempt, Check, Pull, Tip, Train } from "./types.ts";
 
 /** How far a job came. A run further along proves the earlier stages fine. */
@@ -23,7 +23,7 @@ export type Failed = {
 export type Cause = "inside" | "outside" | "not reached" | "again" | "unknown" | null;
 export type Reading = {
   /** Every expected check succeeded, or failed only as the default branch does (`over`). */
-  passes: boolean; over: { check: string; signature: string }[];
+  passes: boolean; over: { check: string; signature: string; /** It only says so of the others. */ repeats?: true }[];
   failed: Failed[];
   /** Failed checks whose log is not read yet. */
   unread: string[];
@@ -35,7 +35,7 @@ export type Reading = {
 };
 
 /** The stage an attempt ended in, and the tests it failed. Null: not finished, or the log is not read. */
-function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]; complete: boolean } | null {
+function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]; complete: boolean; repeats?: boolean } | null {
   if (!finished(attempt)) return null;
   if (attempt.state === "success") return { stage: "success", tests: [], complete: true };
   if (attempt.state !== "failed") return { stage: "setup", tests: [], complete: false };
@@ -152,6 +152,13 @@ export function stillFails(signature: string, tips: Tip[], tree: string, train: 
   return ends.length ? shows(ends.findLast((end) => end?.complete || shows(end))) : null;
 }
 
+/** Whether the jobs that this one repeats, those of the same workflow call, broke only as the default branch does. */
+function repeatsOnly(checks: Check[], want: Train["expected"][number], over: Reading["over"]): boolean {
+  const caller = `${callerOf(want.name)} / `;
+  const broken = checks.filter(({ name, app, attempts }) => name !== want.name && app === want.app && name.startsWith(caller) && broke(attempts.findLast(finished)));
+  return broken.length > 0 && broken.every(({ name }) => over.some(({ check }) => check === name));
+}
+
 /**
  * Read one commit's checks. A missing check is running until its allowance (three times its usual time) is over. `givenUp` says
  * whether the log of a failed attempt was asked for long enough.
@@ -162,7 +169,9 @@ export function readChecks(
   // A repository whose expected checks are not known has nothing that could pass.
   const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
   const busy = checks.some(({ attempts }) => attempts.slice(-1).some((attempt) => !finished(attempt)));
-  for (const want of train.expected) {
+  // A job that only repeats how others ended is judged by those, so it comes after them.
+  const repeats = (want: Train["expected"][number]) => { const end = attemptsFor(checks, want).findLast(finished); return !!end && result(end)?.repeats === true; };
+  for (const want of train.expected.toSorted((a, b) => Number(repeats(a)) - Number(repeats(b)))) {
     const skip = skipCounts(checks, want, now);
     if (skip === "not yet") Object.assign(reading, { passes: false, running: true });
     if (skip !== "no") continue;
@@ -184,6 +193,10 @@ export function readChecks(
     if (!known && !givenUp(want.name, lastEnded.n)) {
       reading.passes = false;
       reading.unread.push(want.name);
+      continue;
+    }
+    if (repeats(want) && repeatsOnly(checks, want, reading.over)) {
+      reading.over.push({ check: want.name, signature: signatureOf(want.name, lastEnded, end.tests), repeats: true });
       continue;
     }
     const names = end.tests.map((test) => ({ test, shown: baseline.get(`${want.name}\n${test}`) }));

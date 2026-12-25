@@ -1,9 +1,9 @@
 // Reads every attempt of every check on a commit.
 import { apiAll, repoPath, type Reach } from "./ask.ts";
-import { finished } from "./attempts.ts";
+import { finished, isSameJob } from "./attempts.ts";
 import { known, unknown } from "./git.ts";
 import { readFailure, type CheckRun } from "./logs.ts";
-import type { Answer, Attempt, Check, Tip } from "./types.ts";
+import type { Answer, Attempt, Check, Failure, Tip } from "./types.ts";
 
 export type Statuses = { status: { contexts: { context: string; state: string; createdAt: string }[] } | null };
 
@@ -99,6 +99,9 @@ export async function readAttempts(reach: Reach, sha: string, had: readonly Chec
   }));
 }
 
+/** Whether everything was read that a failure without a name needs. */
+const isWhole = (failure: Failure) => failure.stage !== "build" || failure.tests.length > 0 || failure.repeats !== undefined;
+
 /** The checks of a commit, with what the logs of the failed `wanted` checks say. A log that was read once is not read again. */
 export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Statuses>, wanted: ReadonlySet<string>): Promise<Answer<Check[]>> {
   const had = tip.checks.is === "known" ? tip.checks.value : [];
@@ -114,10 +117,12 @@ export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Status
     checks.push({ name: context, app: "", attempts: [{ n: 1, state: !over ? "running" : failure ? "failed" : "success", startedAt: time(createdAt), endedAt: over ? time(createdAt) : null, failure }] });
   }
   if (isOlder(checks, had)) return unknown("GitHub's answer on the checks is older than what we know");
-  await Promise.all(read.filter(({ name }) => wanted.has(name)).flatMap(({ name, app, attempts }) => attempts.map(async ({ attempt, run }) => {
+  const isWanted = ({ name, attempts }: Attempts[number]) =>
+    wanted.has(name) || [...wanted].some((one) => isSameJob(name, attempts.map(({ attempt }) => attempt), one));
+  await Promise.all(read.filter(isWanted).flatMap(({ name, app, attempts }) => attempts.map(async ({ attempt, run }) => {
     if (attempt.state !== "failed") return;
     const before = had.find((one) => one.name === name && one.app === app)?.attempts.find((one) => one.startedAt === attempt.startedAt && one.endedAt === attempt.endedAt && one.state === attempt.state)?.failure;
-    attempt.failure = before?.is === "known" ? before : await readFailure(reach, tip.sha, run);
+    attempt.failure = before?.is === "known" && isWhole(before.value) ? before : await readFailure(reach, tip.sha, run);
   })));
   return known(checks);
 }
