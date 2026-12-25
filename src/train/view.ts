@@ -126,8 +126,8 @@ export function proof(v: View, at: number, failed: Failed): Cause {
 }
 
 /**
- * The failure was the car's own when it was split, and this is the upper half: it has the commit still. What has left it since stood in
- * cars below that passed, or the commit would be another. One entry alone needs a failure of its own on the present base.
+ * The code under this commit was fine when the car was split. An upper half has the commit still: what has left it since stood in cars
+ * below that passed, or the commit would be another. One entry alone needs a failure of its own on the present base.
  */
 function provenAtSplit(v: View, at: number, failed: Failed): boolean {
   const car = v.line[at]?.car;

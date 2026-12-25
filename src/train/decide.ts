@@ -338,7 +338,7 @@ function causeInside(v: View, at: number, car: Car, failed: Failed, all: Failed[
 /**
  * The lower half gets a run; the upper half keeps the commit and its red result. When that commit conflicts with the default branch, the
  * lower half stands on its head: "rooted" says that the head holds what landed below, with which the failure was proven. That proof is
- * written down, because the runs it rests on are not read any more once the lower half has landed.
+ * written down for both commits, because the runs it rests on are not read any more once a lower half has landed.
  */
 function split(v: View, at: number, car: Car, { signature, stage }: Failed): void {
   const half = car.members.slice(0, Math.ceil(car.members.length / 2));
@@ -357,9 +357,11 @@ function split(v: View, at: number, car: Car, { signature, stage }: Failed): voi
   const above = v.line.slice(at + 1).map((one) => one.car);
   for (const old of above) insert.push(again(old, insert.at(-1)?.id ?? upper.id));
   const why = "it failed twice, its base does not fail, and nobody can name the PR";
-  if (stage !== "setup" && !v.s.verdicts.some((one) => one.source === "probe" && one.sha === car.tip.sha && one.signature === signature)) {
-    const reason = "The code under the car does not fail, so one of these PRs does it.";
-    v.acts.push({ do: "verdict", verdict: { sha: car.tip.sha, signature, cause: "entry", entries: car.members, confidence: 0, reason, source: "probe", at: v.now }, why });
+  // On the head the lower half may stand on more than was proven.
+  for (const { tip: { sha }, members } of stage === "setup" ? [] : low.base.tree === car.base.tree ? [car, low] : [car]) {
+    if (v.s.verdicts.some((one) => one.source === "probe" && one.sha === sha && one.signature === signature)) continue;
+    const reason = "The code under the car does not fail this way. If the car does, one of these PRs is the cause.";
+    v.acts.push({ do: "verdict", verdict: { sha, signature, cause: "entry", entries: members, confidence: 0, reason, source: "probe", at: v.now }, why });
   }
   relink(v, [car, ...above], insert, "split", 0, why);
 }
