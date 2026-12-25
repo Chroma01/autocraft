@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { carBranch, type Rows } from "../../train/io.ts";
-import type { Action, Car, Tip } from "../../train/types.ts";
+import type { Action, Tip } from "../../train/types.ts";
 
 type Values = Parameters<typeof kx.valuesTable>[1];
 type Cols = Parameters<typeof kx.valuesTable>[2];
@@ -32,12 +32,6 @@ export const maker = (db: Db, repo: string) => {
   };
 };
 
-/** The rows of the cars' commits, and of what they stand on. No commit is named twice, and one that is a car's keeps its branch. */
-function tipsOf(cars: readonly Car[]) {
-  const tips = new Map([...cars.map((c) => ({ ...(c.sync ?? c.base), branch: 0 })), ...cars.map((c) => ({ ...c.tip, branch: 1 }))].map((c) => [c.sha, c]));
-  return [...tips.values()].map(({ sha, tree, branch }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch }));
-}
-
 /** The cars that end and those that take their place, with their rows in merge_batches. */
 export function carStatements(m: ReturnType<typeof maker>, rows: Rows, actions: readonly Action[], now: number): Query[] {
   const { k, insert, update } = m;
@@ -57,10 +51,9 @@ export function carStatements(m: ReturnType<typeof maker>, rows: Rows, actions: 
       id: "text", kind: "text", parent: "text", members: "text", tip_sha: "text", tip_tree: "text", built_on: "text", sync_sha: "text", sync_tree: "text",
       pin: "text", base_sha: "text", base_tree: "text", replaces: "text", created_at: "bigint", state: "text",
     }, (oc) => oc.columns(["repo", "id"]).doNothing()),
-    // Its branch is there, or is pushed again with its pull request when a deleted one's commit becomes a car. The commit of the default
-    // branch that it stands on is no branch of ours, but that commit's own run says what fails without the car.
-    ...insert("train_tips", tipsOf(cars), { sha: "text", tree: "text", answers: "text", branch: "bigint" }, (oc) => oc.columns(["repo", "sha"])
-      .doUpdateSet((eb: any) => ({ branch: eb.case().when("excluded.branch", "=", 1).then(1).else(eb.ref("train_tips.branch")).end() }))),
+    // Its branch is there, or is pushed again with its pull request when a deleted one's commit becomes a car.
+    ...insert("train_tips", [...new Map(cars.map((c) => [c.tip.sha, c.tip])).values()].map(({ sha, tree }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch: 1 })), { sha: "text", tree: "text", answers: "text", branch: "bigint" },
+      (oc) => oc.columns(["repo", "sha"]).doUpdateSet({ branch: 1 })),
     ...update("train_entries", "id", moves.flatMap((a) => a.waiting).map((key) => ({ key })), { key: "bigint" }, () => ({ state: "waiting", car_id: null }), (q) => q.where("train_entries.state", "=", "riding")),
     // A member that is out or landed stays a member; only a live one rides.
     ...update("train_entries", "id", members.map(({ key, car }) => ({ key, car })), { key: "bigint", car: "text" }, (eb) => ({
