@@ -13,6 +13,7 @@ export const refused = (reason: string): Answer<never> => ({ is: "refused", reas
 export const unknown = (why: unknown): Answer<never> => ({ is: "unknown", why: String((why as Error)?.message ?? why).replace(/\s+/g, " ").trim().slice(0, 300) });
 
 const NO_COMMIT = /not our ref|couldn't find remote ref|unadvertised object/i;
+const NAMED = /not our ref ([0-9a-f]{40,64})/i;
 
 export class TrainGit {
   readonly git: BatchGit;
@@ -37,9 +38,14 @@ export class TrainGit {
         this.git.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${slugOf(this.repo)}.git`, ...some]);
       const lacks = await this.git.missing(shas);
       for (let at = 0; at < lacks.length; at += 200) {
-        const some = lacks.slice(at, at + 200);
+        let some = lacks.slice(at, at + 200);
         let said = await fetch(some);
-        // One commit that is gone fails the fetch of all, so then each is asked for alone.
+        // One commit that is gone fails the fetch of all. GitHub names it, so the others are asked for without it.
+        for (let gone; some.length > 1 && !said.signal && said.code !== 0 && some.includes(gone = NAMED.exec(said.stderr)?.[1] ?? ""); said = await fetch(some)) {
+          answers.set(gone, refused(`GitHub has no commit ${gone}`));
+          some = some.filter((sha) => sha !== gone);
+        }
+        // Where it names none, each is asked for alone.
         const oneByOne = some.length > 1 && !said.signal && NO_COMMIT.test(said.stderr);
         for (const sha of await this.git.missing(some)) {
           if (oneByOne) said = await fetch([sha]);

@@ -202,7 +202,7 @@ export class TrainWrites {
     if (!input) return unknown(`${sha} is neither here nor on GitHub, and nothing says how it was built`);
     const some = input.entries.flatMap((id) => entries.find((entry) => entry.id === id) ?? []);
     if (some.length < input.entries.length) return unknown(`${sha} is neither here nor on GitHub, and an entry of it is gone`);
-    const built = await build(this.reach.git, input, some, await helpFor(this.reach, some));
+    const built = await build(this.reach.git, input, some, await helpFor(this.reach, some, sha));
     if (built.is !== "known") return built;
     return built.value.tip.sha === sha ? known(null) : unknown(`building ${sha} again gave ${built.value.tip.sha}`);
   }
