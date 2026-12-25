@@ -14,9 +14,40 @@ export const expectedCheck = (checks: Check[], want: Want) => checks.find((check
 /** The job that calls this one: when a reusable workflow is skipped, only the calling job has a check. */
 export const callerOf = (name: string): string => name.split(" / ")[0] ?? name;
 
-/** One that may be skipped has the attempts of its calling job when that was skipped, and no job of the called workflow exists. */
+const EXPRESSION = /\$\{\{.*?\}\}/;
+/** Whether the check with this name is a matrix job that got no legs: GitHub then lists one job, with the expressions still in its name. */
+function standsFor(name: string, leg: string): boolean {
+  if (!EXPRESSION.test(name)) return false;
+  const parts = name.split(new RegExp(EXPRESSION, "g")).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`^${parts.join(".+")}$`).test(leg);
+}
+
+/** GitHub skips a job in the second in which the one before it breaks. */
+const AT_ONCE_MS = 5_000;
+/**
+ * The matrix job that this leg would come from, when it was skipped behind a job that broke and is still broken. Once a rerun has repaired
+ * that one, GitHub creates the legs: until then they are missing.
+ */
+function skippedMatrix(ours: Check[], leg: string): Check | undefined {
+  const near = leg.includes(" / ") ? ours.filter(({ name }) => callerOf(name) === callerOf(leg)) : ours;
+  return near.find(({ name, attempts }) => {
+    const skip = attempts.at(-1);
+    if (skip?.state !== "skipped" || !standsFor(name, leg)) return false;
+    return near.some((check) => {
+      const last = check.attempts.findLast(finished);
+      return broke(last) && (last?.endedAt ?? Infinity) <= (skip.endedAt ?? 0) + AT_ONCE_MS;
+    });
+  });
+}
+
+/**
+ * The attempts of an expected check. A leg of a skipped matrix has those of the matrix job. One that may be skipped has the attempts of its calling job when that was skipped,
+ * and no job of the called workflow exists.
+ */
 export function attemptsFor(checks: Check[], want: Want): Attempt[] {
   const own = expectedCheck(checks, want)?.attempts ?? [];
+  const matrix = own.length ? undefined : skippedMatrix(checks.filter(({ app }) => app === want.app), want.name);
+  if (matrix) return matrix.attempts;
   const caller = callerOf(want.name);
   if (own.length || !want.maySkip || checks.some(({ name, app }) => app === want.app && name.startsWith(`${caller} / `))) return own;
   const calling = expectedCheck(checks, { ...want, name: caller })?.attempts ?? [];

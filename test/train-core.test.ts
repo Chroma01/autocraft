@@ -819,6 +819,28 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
 });
 
+test("a build that breaks before the test matrix gets its legs: the named entry goes out at once, and nothing passes by the skipped matrix", () => {
+  const [build, web] = ["win / build (w)", "web"];
+  const matrix = "win / ${{ matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, 2) || 'gate' }} (${{ matrix.os }})";
+  const reading = (...checks: Check[][]) => {
+    const s = oneCar(3, ["ok"]);
+    s.train.expected = [build, web, "win / test 1/2 (w)", "win / test 2/2 (w)"].map((name) => ({ name, app: "ci", usualMs: 60 * MIN }));
+    s.tips = [tip("car1", checks.flat())];
+    s.verdicts = [{ sha: "car1", signature: `${build}\n(build)`, source: "model", cause: "entry", entries: [2], confidence: 0.9, reason: "It does not compile.", at: NOW }];
+    s.waits = [tried(undefined, "rerun:car1", NOW - 40 * MIN)];
+    const acts = decide(s, NOW);
+    return { out: acts.flatMap((act) => (act.do === "out" ? [act.entry] : [])), replaced: acts.some((act) => act.do === "job" && act.job.kind === "build"), merged: acts.some((act) => act.do === "merge"), told: acts.some((act) => act.do === "tell" && act.row.key.startsWith("wait:")) };
+  };
+  const nothing = { out: [], replaced: false, merged: false, told: false };
+  const gone = { out: [2], replaced: true, merged: false, told: false };
+  assert.deepEqual(reading(check(build, "build"), check(web, "ok"), check(matrix, "skipped")), gone);
+  assert.deepEqual(reading(check(build, "build", "runs"), check(web, "ok"), check(matrix, "skipped", "skipped").map((one) => ({ ...one, attempts: one.attempts.slice(0, 1) }))), gone, "also while the build runs again");
+  assert.deepEqual(reading(check(build, "build"), check(web, "ok"), check("win / other ${{ matrix.os }}", "skipped")), nothing, "another matrix says nothing of these legs");
+  const old = check(matrix, "skipped", "skipped").map((one) => ({ ...one, attempts: one.attempts.slice(0, 1) }));
+  assert.deepEqual(reading(check(build, "build", "ok"), check(web, "ok"), old), nothing, "repaired: the legs are still to come");
+  assert.deepEqual(reading(check(build, "build", "ok"), check(web, "build"), old), nothing, "also while another job is broken");
+});
+
 test("a job that hangs beside the failure is cancelled first, and the rerun has its whole time from its own start", () => {
   const out = { reason: "culprit", evidence: "", failure: { sha: "old", signature: "test\nt1", source: "model" } } as const;
   const hour = 60 * MIN;
