@@ -1,6 +1,7 @@
 // Carries out a step's actions, runs the jobs and sends the outbox. Never throws: a write that failed in a way nobody expected is
 // unknown, and the next step tries it again by the retry rule.
 import { claimWaits, jobWait } from "../data/train/index.ts";
+import { EXEC_TIMEOUT_MS } from "../github/exec.ts";
 import type { Writer } from "../github/write.ts";
 import type { Reach } from "./ask.ts";
 import { build } from "./build.ts";
@@ -22,7 +23,9 @@ const isOutside = (action: Action): action is Outside => (ORDER as readonly stri
 /** Comments of one step. Many PRs may go out at once, and the step must end; the others follow with the next ones. */
 const COMMENTS = 10;
 /** How long a comment is held by the process that sends it: longer than ten of them take. */
-const SEND_MS = 5 * 60_000;
+const SEND_MS = 10 * 60_000;
+/** Another process may take a comment once its hold ends, so none is begun that may still be under way then. */
+const LAST_SEND_MS = SEND_MS - EXEC_TIMEOUT_MS;
 const DAY_MS = 24 * 60 * 60_000;
 
 export type { Runs };
@@ -113,6 +116,7 @@ export const actOf = (deps: ActDeps): Act => {
         }
         running.start(rows, starting, wake);
         for (const row of comments) {
+          if (Date.now() - from >= LAST_SEND_MS) break;
           const answer = await within(() => writes.comment(row)).catch((error: unknown) => unknown(error));
           if (answer.is === "known") results.push({ is: "sent", key: row.key });
           results.push({ is: "wait", wait: `send:${row.key}`, answer, ...retryAfter(answer) });

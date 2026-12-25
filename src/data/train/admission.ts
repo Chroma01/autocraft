@@ -32,11 +32,15 @@ export async function cleared(db: Db, repo: string, candidates: readonly Candida
   const clear = candidates.filter((c) => {
     const item = { repo, number: c.pr }, read = reads.get(itemId(item));
     const newest = read?.reviews.map((r) => r.at).toSorted().at(-1);
-    const worked = read?.open && read.head === c.sha && (newest === undefined || Date.parse(read.at ?? "") >= Date.parse(newest) + SKEW_MS);
+    const known = !!read?.open && read.head === c.sha, covers = newest === undefined ? 0 : Date.parse(newest) + SKEW_MS;
+    const worked = known && Date.parse(read.at ?? "") >= covers;
     const failures = read?.failedHead === c.sha ? read.failures : 0;
     if (later.has(c.pr)) return false;
     if (worked || failures >= FAILURES) return true;
-    asks.push({ item, as: null, key: `${OUTSIDE_READ_PREFIX}${itemId(item)}:${c.sha}:train:${failures}:${newest ?? ""}`, kind: "outside-read", head: c.sha, ...(read?.open && read.head === c.sha && newest !== undefined ? { after: newest } : {}) });
+    // A reading that came too early for a review is made again, once the time has come from which one covers it: then one is enough, however
+    // far GitHub's clock is ahead.
+    if (known && now < covers) return false;
+    asks.push({ item, as: null, key: `${OUTSIDE_READ_PREFIX}${itemId(item)}:${c.sha}:train:${failures}:${newest ?? ""}${known ? `:${read.at}` : ""}`, kind: "outside-read", head: c.sha, ...(known && newest !== undefined ? { after: newest } : {}) });
     return false;
   });
   // The commit of a tracked repo it pins that the default branch does not: what a failure of a car with that pin may come from.

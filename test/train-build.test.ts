@@ -132,3 +132,10 @@ test("a commit nobody can bring is unknown, and the build goes on without its en
   assert.equal((await build(c.train, c.input, [lost], help)).is, "unknown");
   assert.equal((await c.train.contains(c.main, lost.sha)).is, "unknown");
 });
+
+test("what a build placed is not used again for a new approval of the same commit, which gives other merge commits", async () => {
+  const [one, two] = [await clone(apart.slice(0, 3)), await clone(apart.slice(0, 3))];
+  assert.equal((await build(one.train, one.input, one.entries, { ...help, pins: async () => ({ is: "unknown", why: "no answer" }) })).is, "unknown");
+  const again = one.entries.map((entry) => ({ ...entry, approval: { ...entry.approval, at: entry.approval.at + 60_000 } }));
+  assert.deepEqual(value(await build(one.train, one.input, again, help)), value(await build(two.train, two.input, again, help)));
+});

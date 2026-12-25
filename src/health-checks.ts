@@ -1078,11 +1078,13 @@ async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const slug = shownSlug(t.repo);
     const check = (what: string, state: CheckState, since: number | null, text: string, brief: string): Check =>
       ({ id: `merge-train:${what}:${t.repo}`, group: "merge-trains", state, since: since === null ? null : new Date(since).toISOString(), repo: t.repo, to: "/merge-train", text: `${slug}: ${text}`, brief: `${slug}: ${brief}` });
-    const stalled = t.waiting && t.oldest !== null ? Math.max(t.oldest, t.landed ?? 0) : null;
+    // Neither train runs while the item core is off, which is somebody's choice.
+    const oldest = f.core.on && t.waiting ? t.oldest : null;
+    const stalled = oldest === null ? null : Math.max(oldest, t.landed ?? 0);
     return [
       ...(t.violation === null ? [] : [check("stopped", "fail", null, `the merge train stopped landing because its rows contradict each other: ${clip(t.violation, 200)}. Setting its merge engine again starts it`, "the merge train stopped")]),
       ...(stalled !== null && nowMs - stalled >= 2 * t.runMs ? [check("stalled", "fail", stalled, `no car landed for ${minutes(nowMs - stalled)} while ${t.waiting} approved PR${t.waiting === 1 ? " waits" : "s wait"}`, "nothing lands")] : []),
-      ...(t.waiting && t.oldest !== null && nowMs - t.oldest >= 4 * t.runMs ? [check("oldest", "fail", t.oldest, `the oldest approved PR has waited ${minutes(nowMs - t.oldest)} to land`, "an approved PR waits too long")] : []),
+      ...(oldest !== null && nowMs - oldest >= 4 * t.runMs ? [check("oldest", "fail", oldest, `the oldest approved PR has waited ${minutes(nowMs - oldest)} to land`, "an approved PR waits too long")] : []),
       ...(t.switchedOff ? [check("merge-off", "warn", null, `${t.switchedOff} approved PR${t.switchedOff === 1 ? "" : "s"} left the merge train because Merge is off; they come back once it is on`, "Merge is off")] : []),
       ...(t.switching && nowMs - t.switching.since >= SWITCH_MS ? [check("switching", "fail", t.switching.since, `the old merge train has not ended ${t.switching.cars} car${t.switching.cars === 1 ? "" : "s"} ${minutes(nowMs - t.switching.since)} after the switch to the new one, so nothing lands. Setting its merge engine to old goes back`, "the switch of the merge train hangs")] : []),
       ...t.notices.map((n) => ({ ...check("notice", "warn", n.since, clip(n.text, 300), n.key.startsWith("wait:") ? "the merge train waits for an answer" : "the merge train found a fault"), id: `merge-train:notice:${t.repo}:${n.key.replace(/\s+/g, " ").slice(0, 160)}` })),

@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { isTrainBranch } from "../../item/contract.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { refOf } from "./read.ts";
 import { ACTIVE_BATCH } from "./types.ts";
@@ -37,9 +38,9 @@ export function batchMembershipFrom(raw: readonly unknown[]): Map<RefKey, BatchM
 export async function loadOwnIntegration(db: Db, repos?: string[]): Promise<Set<RefKey>> {
   if (repos && repos.length === 0) return new Set();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_batches as b").select(["b.repo", "b.pr_number"]).where("b.pr_number", "is not", null).distinct()
+  const rows = await q.all(q.k.selectFrom("merge_batches as b").select((eb) => ["b.repo", "b.pr_number", eb.lit(null).$castTo<string | null>().as("head_ref")]).where("b.pr_number", "is not", null).distinct()
     .$if(!!repos, (s) => s.where(kx.inList(db, "b.repo", repos!)))
-    .union(q.k.selectFrom("items as i").select(["i.repo", "i.number as pr_number"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where("i.head_ref", "like", "autocraft-train/%")
-      .$if(!!repos, (s) => s.where(kx.inList(db, "i.repo", repos!))))) as { repo: string; pr_number: number }[];
-  return new Set(rows.map((r) => refOf(r.repo, r.pr_number)));
+    .union(q.k.selectFrom("items as i").select(["i.repo", "i.number as pr_number", "i.head_ref"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where("i.head_ref", "like", "autocraft-train/%")
+      .$if(!!repos, (s) => s.where(kx.inList(db, "i.repo", repos!))))) as { repo: string; pr_number: number; head_ref: string | null }[];
+  return new Set(rows.filter((r) => r.head_ref === null || isTrainBranch(r.head_ref)).map((r) => refOf(r.repo, r.pr_number)));
 }

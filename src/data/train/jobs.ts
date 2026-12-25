@@ -29,11 +29,12 @@ export async function holdJobs(db: Db, repo: string, held: ReadonlyMap<string, n
   return new Set(mine!.rows.map((row) => String(row.what).slice(JOB.length)));
 }
 
-/** Writes what a job came to, whichever step runs beside it. The first result stands. */
-export async function keepResults(db: Db, repo: string, results: readonly Result[], now: () => number): Promise<void> {
+/** Writes what a job came to, whichever step runs beside it. The first result stands. False: other steps were first each time, so its tries are not written. */
+export async function keepResults(db: Db, repo: string, results: readonly Result[], now: () => number): Promise<boolean> {
   // A step that writes in between makes this one read the rows again; what the work came to is written also when none of the tries is first.
   for (let tries = 0; tries < 5; tries++) {
     const rows = await load(db, repo, now());
-    if (!rows || await store.results(db, rows, results, now())) return;
+    if (!rows || await store.results(db, rows, results, now())) return true;
   }
+  return false;
 }

@@ -85,7 +85,8 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
   const plain = new Set<number>();
   const out = new Set<number>();
   for (;;) {
-    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha }) => (out.has(id) ? "" : `${sha}${plain.has(id) ? "!" : ""}`))).slice(0, 24)}`;
+    // All that the merge commits are made of: the same commit approved again gives others.
+    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha, pr, approval }) => (out.has(id) ? "" : `${sha} ${pr} ${approval.at}${plain.has(id) ? "!" : ""}`))).slice(0, 24)}`;
     const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, help, stopAt);
     const step = await help.pins({ on: input.on, base: base.sha, tip: line.tip.sha, placed: await withPaths(git, base.sha, line) });
     if (step.is === "unknown") return unknown(step.why);
