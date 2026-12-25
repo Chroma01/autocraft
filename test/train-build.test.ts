@@ -69,6 +69,20 @@ test("a build killed on the way answers unknown, and the next one goes on from w
   assert.deepEqual(built, value(await build(fresh.train, fresh.input, fresh.entries, help)));
 });
 
+test("a pass that the pins ask for has its own time, whatever the pass before it used", async () => {
+  const c = await clone(apart);
+  const ms = 3_000;
+  let passes = 0;
+  const pins: BuildHelp["pins"] = async () => {
+    if (++passes > 1) return { is: "none" };
+    await new Promise((next) => setTimeout(next, ms));
+    return { is: "conflict", entries: [c.entries[0]!.id] };
+  };
+  const built = value(await build(c.train, c.input, c.entries, { ...help, pins }, ms));
+  assert.equal(passes, 2);
+  assert.ok(built.placed.length > 0);
+});
+
 test("a merge process that is killed is unknown, not a conflict", async () => {
   const shim = join(root, "git-killed");
   writeFileSync(shim, "#!/bin/sh\nkill -9 $$\n");

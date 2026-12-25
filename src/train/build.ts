@@ -32,7 +32,7 @@ export type BuildHelp = {
   log?(line: string): void;
 };
 
-const BUILD_MS = 4 * 60_000;
+const PASS_MS = 4 * 60_000;
 const SAVE_EVERY = 25;
 const CAR_SIDE = "Its dependency pins take the car's side.";
 const READ_ERROR = (text: string): boolean => GIT_READ_ERROR.test(text) || /collecting merge info failed|failure to merge|not something we can merge/i.test(text);
@@ -41,10 +41,10 @@ const READ_ERROR = (text: string): boolean => GIT_READ_ERROR.test(text) || /coll
  * Builds a car. Known also when it ran out of time: with what it placed. What a build has placed is kept in the clone under the name
  * of its input, so one that was killed goes on from there.
  */
-export async function build(git: TrainGit, input: BuildInput, entries: readonly Entry[], help: BuildHelp, stopAt = Date.now() + BUILD_MS): Promise<Answer<Built>> {
+export async function build(git: TrainGit, input: BuildInput, entries: readonly Entry[], help: BuildHelp, passMs = PASS_MS): Promise<Answer<Built>> {
   const merger = new Merger(git.git.dir, git.command);
   try {
-    return await buildWith(git, merger, input, entries, help, stopAt);
+    return await buildWith(git, merger, input, entries, help, passMs);
   } catch (error) {
     return unknown(error);
   } finally {
@@ -52,7 +52,7 @@ export async function build(git: TrainGit, input: BuildInput, entries: readonly 
   }
 }
 
-async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entries: readonly Entry[], help: BuildHelp, stopAt: number): Promise<Answer<Built>> {
+async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entries: readonly Entry[], help: BuildHelp, passMs: number): Promise<Answer<Built>> {
   const needed = [input.on, ...(input.sync ? [input.sync] : [])];
   const have = await git.have([...needed, ...entries.map((entry) => entry.sha)]);
   for (const sha of needed) if (have.get(sha)!.is !== "known") return unknown((have.get(sha) as { why?: string }).why ?? `GitHub has no commit ${sha}`);
@@ -82,13 +82,14 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
     if (got.is !== "known") left.set(entry.id, got.is === "unknown" ? got.why : got.reason);
     return got.is === "known" && !contained.has(entry.sha);
   });
-  // Each pass leaves an entry out or turns a pin into a conflict, so there are at most as many as there are entries.
+  // Each pass leaves an entry out or turns a pin into a conflict, so there are at most as many as there are entries. Each has its own
+  // time: with only what the pass before it left, it could place nothing, and the build would fail.
   const plain = new Set<number>();
   const out = new Set<number>();
   for (;;) {
     // All that the merge commits are made of: the same commit approved again gives others.
     const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha, pr, approval }) => (out.has(id) ? "" : `${sha} ${pr} ${approval.at}${plain.has(id) ? "!" : ""}`))).slice(0, 24)}`;
-    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, help, stopAt);
+    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, help, Date.now() + passMs);
     const step = await help.pins({ on: input.on, base: base.sha, tip: line.tip.sha, placed: await withPaths(git, base.sha, line) });
     if (step.is === "unknown") return unknown(step.why);
     if (step.is === "broken") {
