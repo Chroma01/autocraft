@@ -11,7 +11,8 @@ import type { Answer, Pull, Tip } from "./types.ts";
 
 /** A start that GitHub took and that never showed is made again after this long. */
 const LOST_MS = 30 * 60_000;
-const NO_TRIGGER = /workflow_dispatch/;
+/** What GitHub answers when a workflow has no such trigger, or needs an input we do not know. */
+const NO_TRIGGER = /workflow_dispatch|required input/i;
 
 export const isProbe = (rows: Rows, sha: string): boolean => rows.cars.some((car) => car.kind === "probe" && car.tip.sha === sha);
 
@@ -36,9 +37,9 @@ export async function startProbe(reach: Reach, rows: Rows, w: Writer, grant: Gua
   const nth = Math.floor((now - (waited?.firstAt ?? now)) / LOST_MS);
   let worst: Answer<null> = known(null);
   for (const workflow of lacking) {
-    const sent = await ghStartTrainRun(w, grant, reach.exec, { repo: rows.repo, branch: carBranch(sha), sha, workflow, nth });
-    if (sent.code === 0 && !sent.signal) continue;
-    const no = saidNo(sent);
+    // It throws while an earlier start may still show. The other workflows do not wait for that.
+    const no = await ghStartTrainRun(w, grant, reach.exec, { repo: rows.repo, branch: carBranch(sha), sha, workflow, nth }).then((sent) => (sent.code === 0 && !sent.signal ? null : saidNo(sent)), unknown);
+    if (!no) continue;
     const why = no.is === "refused" ? no.reason : no.is === "unknown" ? no.why : "";
     // One that may still start is worth another try, whatever GitHub said of the others.
     if (worst.is !== "unknown") worst = no.is === "refused" && NO_TRIGGER.test(why) ? refused(`${FOR_GOOD}${workflow} cannot be started by hand, so nothing tests the code under the cars: ${why}`) : unknown(why);
@@ -55,5 +56,5 @@ export async function runOfProbe(reach: Reach, rows: Rows, tip: Tip): Promise<Ti
   const runs = await runsOf(reach, tip.sha);
   if (runs.is !== "known") return runs;
   const times = runs.value.filter((run) => run.event === "workflow_dispatch").map((run) => Date.parse(run.created_at)).filter(Number.isFinite);
-  return known(times.length ? { number: 0, state, openedAt: Math.min(...times) } : null);
+  return known(times.length ? { number: 0, state, openedAt: Math.min(...times), lacked: known("nothing") } : null);
 }
