@@ -68,6 +68,7 @@ export function mayLand(v: View, at: number): Landing {
   if (!one.reading.passes && baseUnknown(v, at)) return { is: "unknown" };
   if (!one.reading.passes) return { is: "no", why: "its checks do not pass" };
   if (pull?.state !== "open") return { is: "no", why: "its pull request is not open" };
+  if (pull.turned) return { is: "no", why: "its runs may have tested another branch" };
   if (exit) return { is: "no", why: `entry ${exit.id} may not land` };
   if (no(rooted)) return { is: "no", why: "the default branch was rewound under it" };
   if (yes(conflict)) return { is: "no", why: "it conflicts with the default branch" };

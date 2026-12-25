@@ -1,4 +1,5 @@
 // Which car has to be built again, and which stays although it can never land: it still tells whose failure it has.
+import type { Tip } from "./types.ts";
 import { causes, isOut, no, yes, type View } from "./view.ts";
 
 /** It holds, or may hold, a failure that is not known to come from outside. */
@@ -17,7 +18,10 @@ function isSearched(v: View, at: number): boolean {
   return causes(v, at).some(({ failed, cause }) => failed.repeated && (cause === "inside" || cause === "unknown" || (cause === null && at > 0)));
 }
 
-/** The lowest car with a member that is out, or that cannot be merged into the default branch. */
+/** Whether the runs of a commit may have tested it merged with another branch than the default one. */
+export const isTurned = (tip: Tip | null | undefined): boolean => tip?.pull.is === "known" && tip.pull.value?.turned === true;
+
+/** The lowest car with a member that is out, or that cannot be merged into the default branch, or whose runs do not count. */
 export function deadCar(v: View): { at: number; cause: "conflict" | "member out"; why: string } | null {
   // Built again on the head, a car that passes lands with everything below it, also what is red without it.
   const passing = v.line.findLastIndex(({ reading }) => reading?.passes);
@@ -28,6 +32,7 @@ export function deadCar(v: View): { at: number; cause: "conflict" | "member out"
     const stays = at > passing && (waits || (!out && isSearched(v, at)));
     if (yes(tip?.conflict) && !stays) return { at, cause: "conflict", why: "it conflicts with the default branch" };
     if (at === 0 && no(v.s.rooted)) return { at, cause: "conflict", why: "the default branch was rewound under it" };
+    if (isTurned(tip)) return { at, cause: "conflict", why: "its pull request was turned to another branch, which its runs may have tested" };
     if (out) return { at, cause: "member out", why: "a member went out" };
     waits ||= unexplained(v, at);
   }

@@ -37,10 +37,11 @@ export async function cleared(db: Db, repo: string, candidates: readonly Candida
     const failures = read?.failedHead === c.sha ? read.failures : 0;
     if (later.has(c.pr)) return false;
     if (worked || failures >= FAILURES) return true;
+    // One that met another head, as GitHub's copies may show for a while, is stored nowhere, so it is asked for again each hour.
     // A reading that came too early for a review is made again, once the time has come from which one covers it: then one is enough, however
     // far GitHub's clock is ahead.
     if (known && now < covers) return false;
-    asks.push({ item, as: null, key: `${OUTSIDE_READ_PREFIX}${itemId(item)}:${c.sha}:train:${failures}:${newest ?? ""}${known ? `:${read.at}` : ""}`, kind: "outside-read", head: c.sha, ...(known && newest !== undefined ? { after: newest } : {}) });
+    asks.push({ item, as: null, key: `${OUTSIDE_READ_PREFIX}${itemId(item)}:${c.sha}:train:${failures}:${newest ?? ""}${known ? `:${read.at}` : `:${Math.floor(now / 3_600_000)}`}`, kind: "outside-read", head: c.sha, ...(known && newest !== undefined ? { after: newest } : {}) });
     return false;
   });
   // The commit of a tracked repo it pins that the default branch does not: what a failure of a car with that pin may come from.

@@ -85,8 +85,8 @@ function endedAgo(one: Tip, ...minutes: number[]): Tip {
 function finishJobs(s: Snapshot): Snapshot {
   const jobs = s.jobs.map((job) => {
     if (job.kind !== "build" || job.result) return job;
-    const { on, sync, entries, probe } = job.input;
-    const sha = [on, sync, ...entries, probe].filter((part) => part !== null).join("+");
+    const { on, sync, entries, probe, again } = job.input;
+    const sha = [on, sync, ...entries, probe, again ?? null].filter((part) => part !== null).join("+");
     const base = sync ? commit(`${on}+${sync}`) : commit(on);
     const result: Built = { tip: probe === null ? commit(sha) : { sha, tree: commit(on).tree }, base, sync: sync ? commit(sync) : null, pin: null, placed: entries, contained: [], conflicts: [] };
     return { ...job, result };
@@ -408,6 +408,23 @@ function conflicting(count: number, low: Run[], more: Partial<Snapshot> = {}): S
   Object.assign(s.tips[0] ?? {}, { conflict: known(true) });
   return s;
 }
+
+test("a car whose PR was turned to another branch neither lands nor counts by its runs, and is replaced by another commit each time", () => {
+  for (const run of ["ok", ["t1"]] as Run[]) {
+    const s = oneCar(1, [run]);
+    const turned = (sha: string) => { const { pull } = s.tips.find((one) => one.sha === sha)!; if (pull.is === "known" && pull.value) Object.assign(pull.value, { turned: true, lacked: known("content") }); };
+    turned("car1");
+    const first = untilCars(s);
+    assert.deepEqual([pick(step(s), "merge"), first.retire.map((one) => one.car), members(first)], [[], ["1.1"], [[1]]]);
+    const next = apply(s, [first]), sha = first.insert[0]!.tip.sha;
+    Object.assign(s, next, { tips: [tip(sha, check("test", run))] });
+    turned(sha);
+    // Made in the same minute as this one, or later.
+    s.cars[0]!.createdAt = NOW + MIN;
+    const second = untilCars(s).insert[0]!.tip.sha;
+    assert.equal(new Set(["car1", sha, second]).size, 3);
+  }
+});
 
 test("a red car that conflicts with the default branch is halved without another run, once what stood below it was fine", () => {
   const s = conflicting(4, ["ok"]);

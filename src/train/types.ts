@@ -50,8 +50,9 @@ export type Check = { name: string; app: string; attempts: Attempt[]; workflow?:
 /**
  * What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on.
  * `lacked`: what the default branch had when the pull request was opened and the commit lacks. GitHub tests the two merged.
+ * `turned`: somebody turned one of its pull requests to another branch, so its runs may have tested it merged with that one.
  */
-export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content"> };
+export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content">; turned?: true };
 
 /** What is known about one commit. Cars with the same tip share it. */
 export type Tip = Commit & {
@@ -84,9 +85,10 @@ export type Wait = {
 
 /**
  * Build one car locally and push its branch, before any row names it. `probe` adds an empty commit instead of entries: the time
- * the failure in question was first seen, written into the commit so that each question gets a run of its own.
+ * the failure in question was first seen, written into the commit so that each question gets a run of its own. `again` (when the car it
+ * replaces was made): the runs of the same commit do not count, so an empty commit under the entries gives the car another one.
  */
-export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[] };
+export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[]; again?: number };
 /** Entries in none of the lists were left for a later car. A build that could place nothing for a passing reason is not done. */
 export type Built = {
   tip: Commit; base: Commit; sync: Commit | null; pin: string | null; placed: number[]; contained: number[];

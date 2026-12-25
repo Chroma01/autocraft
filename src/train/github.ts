@@ -3,6 +3,7 @@
 import { guardRepo, guardTrain, guardTrainWrite, trainGates, type GuardedLand, type GuardedRepo, type TrainGates } from "../github/guard.ts";
 import { githubIdentity, type GithubIdentity } from "../github/identity.ts";
 import { failReason, type ExecResult } from "../github/exec.ts";
+import { isUnsent } from "../github/unsent.ts";
 import { beginGroup, endGroup, ghCancelRuns, ghClosePr, ghComment, ghDeleteOwnBranch, ghMergeLanding, ghMergeTrain, ghOpenPr, ghRerunRuns, ghTrainPrState, inGroup, openRunsAt, plannedWrite, pushTrainBranch, type PlannedWrite, type WriteGroup, type Writer } from "../github/write.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadMergeCheck } from "../data/merge/index.ts";
@@ -249,7 +250,7 @@ export class TrainWrites {
       const still = await this.landing(entries);
       if (still.is !== "known") return still;
       maybeSent = true;
-      const result = await write(still.value);
+      const result = await write(still.value).catch((error: unknown) => { maybeSent = !isUnsent(error); throw error; });
       maybeSent = result.sent !== false;
       return known(result);
     };

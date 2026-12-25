@@ -67,6 +67,7 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
     if (date.is !== "known") return date;
     base = { sha: await git.write(merge.tree, [input.on, input.sync], "Merge the default branch", date.value), tree: merge.tree };
   }
+  if (input.again !== undefined) base = { sha: await git.write(base.tree, [base.sha], "Build the car again\n\nThe runs of its commit do not count.", input.again), tree: base.tree };
   const built: Built = { tip: base, base, sync, pin: null, placed: [], contained: [], conflicts: [] };
   if (input.probe !== null) {
     const message = `Test the commit under a failure\n\nThe failure was first seen at ${new Date(input.probe).toISOString()}.`;

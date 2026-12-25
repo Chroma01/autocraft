@@ -7,7 +7,7 @@ import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts"
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
-import { deadCar, unexplained } from "./search.ts";
+import { deadCar, isTurned, unexplained } from "./search.ts";
 import {
   DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
@@ -110,7 +110,7 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
 
 // ---- replacing cars ----
 
-type Group = { members: number[]; sync: string | null; replaces: string };
+type Group = { members: number[]; sync: string | null; replaces: string; again?: number };
 
 function replaceDeadCar(v: View): boolean {
   const dead = deadCar(v);
@@ -123,7 +123,7 @@ function replaceDeadCar(v: View): boolean {
 
 /** The same cars without what went out, in one transaction once all of them are built. After a second loss the bottom is halved. */
 function replace(v: View, from: number, cause: "conflict" | "member out", why: string): void {
-  const old = v.line.slice(from).map(({ car }) => car);
+  const placed = v.line.slice(from), old = placed.map(({ car }) => car);
   const below = v.line[from - 1]?.car;
   const head = v.s.head.is === "known" ? v.s.head.value.sha : null;
   const onHead = cause === "conflict";
@@ -132,6 +132,7 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
   const groups: Group[] = old.map((car, i) => ({
     members: riders(v, car), replaces: car.id,
     sync: onHead ? (i === 0 && below ? head : null) : (car.sync?.sha ?? null),
+    ...(isTurned(placed[i]?.tip) ? { again: car.createdAt } : {}),
   }));
   const bottom = groups[0];
   if (from === 0 && v.s.train.losses >= 1 && bottom && bottom.members.length > 1) {
@@ -147,9 +148,9 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
 function buildLine(v: View, groups: Group[], start: string, parent: string | null): Car[] | null {
   const cars: Car[] = [];
   let on = start;
-  for (const { members, sync, replaces } of groups) {
+  for (const { members, sync, replaces, again } of groups) {
     if (!members.length && !sync) continue;
-    const input = { on, sync, entries: members, probe: null, resolutions: resolutionsFor(v, members) };
+    const input = { on, sync, entries: members, probe: null, resolutions: resolutionsFor(v, members), ...(again === undefined ? {} : { again }) };
     const built = build(v, input, `successor of car ${replaces}`);
     if (!built) return null;
     if (!built.placed.length && !built.sync) continue;

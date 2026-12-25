@@ -4,6 +4,8 @@
 
 /** How long a reading serves the train before it reads the rules again: rules change rarely. */
 export const REQUIRED_KEEP_MS = 10 * 60_000;
+/** And how long one that could not tell `strict`: the train lands nothing that is behind meanwhile. */
+export const UNREAD_KEEP_MS = 60_000;
 
 /**
  * `names`: the required checks, null when GitHub could not be read then. `strict`: the rules require branches to be up to date

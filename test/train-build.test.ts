@@ -51,6 +51,8 @@ test("the same input gives the same commits in another clone, and a part of it t
   assert.equal(built.placed.length, 30);
   const half = value(await build(two.train, two.input, two.entries.slice(0, 10), help));
   assert.equal(two.at("rev-parse", `${built.tip.sha}~20`), half.tip.sha);
+  const again = value(await build(two.train, { ...two.input, again: 1_700_000_000_000 }, two.entries, help));
+  assert.deepEqual([again.tip.tree, again.placed, again.tip.sha === built.tip.sha], [built.tip.tree, built.placed, false], "the same content in another commit");
 });
 
 test("a build killed on the way answers unknown, and the next one goes on from what it had placed", async () => {

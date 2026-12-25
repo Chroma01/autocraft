@@ -300,7 +300,7 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal(two.main(), landedOnce, "what the default branch has is not merged again");
 });
 
-test("a PR that somebody turned to another branch lands nothing, and the car gets a new one", async () => {
+test("a PR that somebody turned to another branch lands nothing, and its commit stays marked", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
   await approve(s.w, rows.entries[0]!.pr);
@@ -317,6 +317,8 @@ test("a PR that somebody turned to another branch lands nothing, and the car get
   assert.deepEqual(await seen(), [900, "closed"], "merged there, it is no landing");
   assert.equal((await writes.open(open)).is, "known");
   assert.deepEqual(await seen(), [901, "open"]);
+  const pull = value((await worldOf(s.reach).read(rows, NOW)).tips[0]!.pull)!;
+  assert.equal(pull.turned, true, "the runs of the old one may have tested the other branch");
 });
 
 test("a hold that comes while a landing is prepared stops it, and the merge check is taken back when nothing was sent", async () => {

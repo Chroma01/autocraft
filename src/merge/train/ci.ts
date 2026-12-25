@@ -13,7 +13,7 @@
 // (pr-workflows.ts) do the other checks decide. GitHub starts no pull request CI on a PR that conflicts with its base, and every car's PR
 // has the default branch as its base: such a reading says whether GitHub finds that conflict (`conflicts`), and the pass rebuilds the
 // car or lets it wait (pass.ts readCars).
-import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, type RequiredReading } from "../required-checks.ts";
+import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, UNREAD_KEEP_MS, type RequiredReading } from "../required-checks.ts";
 import { cancelTasks, ciRunKey, loadCiRunsAt, loadTasks, type CiConclusion, type CiRunRow, type TaskRecord } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
@@ -375,7 +375,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
    */
   async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
-    if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo;
+    if (memo && now().getTime() - memo.at < (memo.strictRead ? REQUIRED_KEEP_MS : UNREAD_KEEP_MS)) return memo;
     const branch = o.reads?.branch ?? await branchOf(db, repo);
     let names: Set<string> | null = null;
     let workflows: boolean | null = null;

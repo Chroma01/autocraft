@@ -74,7 +74,8 @@ function pullOf(tip: Tip, answer: Answer<Pulls>, branch: string): Found {
   const state: Pull["state"] = node.baseRefName !== branch ? "closed" : node.state === "MERGED" ? "merged" : node.state === "OPEN" ? "open" : "closed";
   if (before && state !== "merged" && (node.number < before.number || before.state === "merged")) return no(unknown("GitHub's answer on the PR is older than what we know"));
   const lacked = (before?.number === node.number || isContent(before?.lacked) ? before?.lacked : null) ?? unknown("not read yet");
-  return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked }), clashes: node.mergeable === "CONFLICTING", node };
+  const turned = before?.turned || own.some((one) => one.baseRefName !== branch);
+  return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked, ...(turned ? { turned } : {}) }), clashes: node.mergeable === "CONFLICTING", node };
 }
 
 /**
@@ -86,8 +87,8 @@ async function withLacked(reach: Reach, tip: Tip, { pull, node }: Found, behind:
   const reopened = node.timelineItems?.nodes?.length;
   const of = (lacked: Tip["behind"]) => known({ ...pull.value!, lacked });
   if (isContent(pull.value.lacked)) return pull;
-  // Its runs may have tested the commit with that other branch.
-  if (node.baseRefName !== branch) return of(known("content"));
+  // That branch is not the default one, whatever this commit lacks of it.
+  if (pull.value.turned) return of(known("content"));
   if (reopened === undefined) return of(unknown("GitHub's answer has no history of the PR"));
   if (reopened) return of(behind.is === "known" && behind.value !== "nothing" ? known("content") : behind);
   if (pull.value.lacked.is === "known" || node.state === "MERGED") return pull;
