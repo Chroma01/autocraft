@@ -104,13 +104,16 @@ const use = (w: World, engine: "old" | "shadow" | "new") => saveSettings(w.db, [
 const count = async (w: World, sql: string): Promise<number> => Number((await w.db.prepare(sql).get<{ n: number }>())!.n);
 
 /** Runs passes a minute apart, collecting what the item core is told. */
-async function passes(w: World, parts: Parts, gh: { now: number }, n: number, old?: MergeAdapter): Promise<MergeEvent[]> {
+async function passes(w: World, parts: Parts, gh: { now: number }, n: number, old?: MergeAdapter, rechecked: number[] = []): Promise<MergeEvent[]> {
   const told: MergeEvent[] = [];
   const from = await count(w, "SELECT COALESCE(MAX(id), 0) AS n FROM item_event_inbox");
   const adapter = engineAdapter({ parts: async () => parts, log: () => {}, ...(old ? { old } : {}), drain: async () => { await w.db.prepare("UPDATE merge_batches SET state = 'superseded' WHERE train_car IS NULL").run(); } });
   for (let i = 0; i < n; i++, gh.now += MIN) await adapter.run(w.db, "app", JOB, undefined, { held: true });
   // The item core's inbox has what it is told.
-  for (const r of await w.db.prepare("SELECT event FROM item_event_inbox WHERE id > ? ORDER BY id").all<{ event: string }>(from)) told.push((JSON.parse(r.event) as { event: MergeEvent }).event);
+  for (const r of await w.db.prepare("SELECT event FROM item_event_inbox WHERE id > ? ORDER BY id").all<{ event: string }>(from)) {
+    const e = JSON.parse(r.event) as { kind: string; batch: number; event: MergeEvent };
+    if (e.kind === "batch-changed") rechecked.push(e.batch); else told.push(e.event);
+  }
   await w.db.prepare("DELETE FROM item_event_inbox").run();
   return told;
 }
@@ -290,8 +293,9 @@ test("a process that dies right after the intents loses no event: the next pass 
   const car: Car = { id: `${rows.train.version}.1`, kind: "train", parent: null, members: [rows.entries[0]!.id], tip: commit, createdAt: gh.now, replaces: null, on: "main0", sync: null, pin: null, base: main, state: "testing", endCause: null };
   const actions: Action[] = [{ do: "cars", why: "", retire: [], insert: [car], waiting: [], losses: 0 }];
   assert.equal(await store.intents(w.db, rows, actions, gh.now, toldOf(rows, actions, {})), true);
-  const told = await passes(w, parts, gh, 1);
+  const rechecked: number[] = [], told = await passes(w, parts, gh, 1, undefined, rechecked);
   const id = await count(w, "SELECT id AS n FROM merge_batches WHERE train_car IS NOT NULL");
+  assert.ok(rechecked.includes(id), "who waits for the car is re-checked");
   assert.deepEqual(told.filter((e) => e.kind === "joined-car").map((e) => [e.item.number, e.car, e.place.car]), [[1, id, id]]);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_told"), 0);
 });

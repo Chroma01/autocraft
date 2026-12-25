@@ -1930,6 +1930,10 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  *   registered poll when the limit resets.
  * - `time-due`: the items `waitsDue` returns (backoff, paused with a limit, infra at its `until` and every INFRA_RECHECK_MS); no keys.
  */
+/** What re-checks the items that wait for a car or ride in it. */
+export const carChanged = (repo: string, batch: number, change: BatchChange, at: string): RecheckEvent =>
+  ({ kind: "batch-changed", repo, batch, change, at, keys: [{ kind: "ci", ref: refs.batch(batch) }, { kind: "item", ref: refs.batch(batch) }] });
+
 export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "item-moved"; other: ItemKey; state: State }
   | { kind: "batch-changed"; repo: string; batch: number; change: BatchChange }

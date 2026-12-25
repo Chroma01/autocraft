@@ -73,8 +73,8 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
         // A merge was asked for, and GitHub may have done it: its PRs are recorded as landed before the cars end.
         if (rows?.cars.some((c) => c.state === "landing")) {
           log(`merge ${repo}: the landing under way ends before the engine is switched`);
-          const did = await step(db, repo, { ...await parts(db, repo), log, cleanOnly: true });
-          return { events: [], batches: (did?.cars ?? []).map((c) => ({ repo, batch: c.car, change: c.change })), wakeAt: iso(Date.now() + 5_000) };
+          await step(db, repo, { ...await parts(db, repo), log, cleanOnly: true });
+          return { events: [], batches: [], wakeAt: iso(Date.now() + 5_000) };
         }
         const left = (rows?.entries ?? []).flatMap((e): MergeEvent[] => { const car = rows!.numbers[e.carId ?? ""]; return e.state === "riding" && car !== undefined ? [{ kind: "left-car", item: { repo, number: e.pr }, car, reason: "the merge engine was switched" }] : []; });
         if (!rows || !(await retireAll(db, rows, Date.now(), { events: left, cars: [], made: [] }))) return { events: [], batches: [], wakeAt: iso(Date.now() + 30_000) };
@@ -112,16 +112,14 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
       }
       if (rows) await setEngine(db, repo, "new", outside.now());
     }
-    const batches: MergePass["batches"] = [];
     for (let n = 1; ; n++) {
       const did = await step(db, repo, { ...outside, log });
       if (!did) {
         log(`merge ${repo}: a newer version of the service runs its merge train`);
-        return { events: [], batches, wakeAt: iso(outside.now() + 5 * 60_000) };
+        return { events: [], batches: [], wakeAt: iso(outside.now() + 5 * 60_000) };
       }
-      batches.push(...did.cars.map((c) => ({ repo, batch: c.car, change: c.change })));
       if (did.again && did.light && n < STEPS && !(await o.timeUp?.())) continue;
-      return { events: [], batches, ...(did.again ? { left: true as const } : {}), queued: did.queue.map(queueMark), ...(did.wakeAt === null ? {} : { wakeAt: iso(did.wakeAt) }) };
+      return { events: [], batches: [], ...(did.again ? { left: true as const } : {}), queued: did.queue.map(queueMark), ...(did.wakeAt === null ? {} : { wakeAt: iso(did.wakeAt) }) };
     }
   }
 }

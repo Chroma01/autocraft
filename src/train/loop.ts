@@ -10,7 +10,7 @@ import { landingBar } from "./eligible.ts";
 import { withRequired, type Expected } from "./expected.ts";
 import type { Outside, Result, Rows } from "./io.ts";
 import type { Parts } from "./parts.ts";
-import { toldOf, type Told } from "./told.ts";
+import { toldOf } from "./told.ts";
 import type { Action, Answer, PrRead, Snapshot, Tip } from "./types.ts";
 
 export type StepOptions = Parts & {
@@ -19,7 +19,7 @@ export type StepOptions = Parts & {
   cleanOnly?: boolean;
 };
 /** `again`: the next step has something to do at once. `wakeAt`: when it has at the latest, in ms. */
-export type Step = { again: boolean; /** It wrote little, so that the job has room for the next step. */ light: boolean; wakeAt: number | null; cars: Told["cars"]; queue: Loaded["queue"] };
+export type Step = { again: boolean; /** It wrote little, so that the job has room for the next step. */ light: boolean; wakeAt: number | null; queue: Loaded["queue"] };
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const SETTLE_MS = [2 * 60_000, 10 * 60_000] as const;
@@ -28,7 +28,8 @@ const SETTLE_MS = [2 * 60_000, 10 * 60_000] as const;
 export async function step(db: Db, repo: string, o: StepOptions): Promise<Step | null> {
   let rows = await load(db, repo, o.now());
   if (!rows) return null;
-  const before = rows.undelivered ? await deliver(db, repo, o.now()) : [];
+  const { undelivered } = rows;
+  if (undelivered) await deliver(db, repo, o.now());
   const ready = o.cleanOnly ? [] : await cleared(db, repo, rows.candidates, o.now(), true);
   if (ready.length) {
     // Another step was first, or not: the rows say who is in.
@@ -54,27 +55,26 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   if (broken) {
     o.log(`merge train ${repo}: ${broken}; nothing lands here until an operator sets the engine again`);
     await store.results(db, rows, [{ is: "violation", text: broken }], now);
-    return { again: false, light: false, wakeAt: null, cars: before, queue };
+    return { again: false, light: false, wakeAt: null, queue };
   }
   let after: Rows = rows;
-  let cars: Told["cars"] = before;
   if (actions.length) {
     for (const a of actions) if (a.do !== "wait" && a.do !== "answered") o.log(`merge train ${repo}: ${lineOf(a)}`);
     const told = toldOf(rows, actions, reads);
     if (!(await store.intents(db, { ...rows, reads }, actions, now, told, seen))) {
       o.log(`merge train ${repo}: another step was first`);
-      return { again: true, light: false, wakeAt: null, cars, queue };
+      return { again: true, light: false, wakeAt: null, queue };
     }
     after = { ...rows, train: { ...rows.train, version: rows.train.version + 1 } };
-    if (told.events.length || told.cars.length) cars = [...before, ...await deliver(db, repo, o.now())];
+    if (told.events.length || told.cars.length) await deliver(db, repo, o.now());
   }
   const wake = () => { void wakeMergeLane(db, repo, iso(o.now())).catch((e: unknown) => o.log(`merge train ${repo}: not woken: ${String(e)}`)); };
   const did = await o.act.perform(actions, rows, now, wake);
   const results = actions.length ? did : [...seen, ...did];
   if (results.length) await store.results(db, after, results, o.now());
   const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
-  const light = !before.length && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
-  return { again, light, wakeAt: nextAt(rows, actions, started), cars, queue };
+  const light = !undelivered && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
+  return { again, light, wakeAt: nextAt(rows, actions, started), queue };
 }
 
 /** The snapshot decide reads: the rows, with what the outside says now. */
