@@ -184,11 +184,13 @@ test("a hold takes the PR out with a reason and rebuilds its car without it; rel
 
 test("a culprit goes out with an ejection the item core reads, and does not come back at the same commit", async () => {
   const w = await setup([1], "new");
-  const { gh, parts } = outside();
+  let red = false;
+  const { gh, parts } = outside({ red: () => red });
   await passes(w, parts, gh, 4);
   const rows = (await load(w.db, "app", gh.now))!;
   const entry = rows.entries[0]!;
   assert.equal(entry.state, "riding");
+  red = true;
   assert.equal(await store.intents(w.db, rows, [{ do: "out", why: "", entry: entry.id, exit: { reason: "culprit", evidence: "test\nt1\nit broke it", failure: { sha: rows.cars[0]!.tip.sha, signature: "test\nt1", source: "model" } } }], gh.now), true);
   await passes(w, parts, gh, 3);
   const later = (await load(w.db, "app", gh.now))!;
