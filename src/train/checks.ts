@@ -261,6 +261,9 @@ export function rerunOf(signature: string, checks: Check[], train: Train, now: n
   }
   if (!finished(last) || last.state === "success") return null;
   const lasts = checks.flatMap((check) => check.attempts.slice(-1));
-  if (!lasts.every(finished)) return "blocked";
+  const going = lasts.filter((attempt) => !finished(attempt));
+  // The jobs of a rerun appear one after the other: one that has begun is no hang, and brings this check too.
+  if (going.some((attempt) => attempt.n > 1 && (attempt.startedAt === null || recent(attempt.startedAt)))) return "running";
+  if (going.length) return "blocked";
   return recent(Math.max(...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
 }

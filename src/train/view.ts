@@ -121,7 +121,18 @@ export function proof(v: View, at: number, failed: Failed): Cause {
   };
   const comparable = v.line.slice(0, at).map(({ tip, reading }) => (testsOwnCode(tip) ? (reading?.failed ?? []) : []));
   const same = comparable.map((all) => all.find((one) => sameFailure(one.signature, failed.signature)));
-  return same.some((one, below) => one && own(below, one) === "outside") ? "outside" : own(at, failed);
+  if (same.some((one, below) => one && own(below, one) === "outside")) return "outside";
+  return own(at, failed) ?? (provenAtSplit(v, at, failed) ? "inside" : null);
+}
+
+/**
+ * The failure was the car's own when it was split, and this is the upper half: it has the commit still. What has left it since stood in
+ * cars below that passed, or the commit would be another. One entry alone needs a failure of its own on the present base.
+ */
+function provenAtSplit(v: View, at: number, failed: Failed): boolean {
+  const car = v.line[at]?.car;
+  if (!car || car.members.length < 2 || failed.stage === "setup" || !v.line.slice(0, at).every(({ reading }) => reading?.passes)) return false;
+  return v.s.verdicts.some((one) => one.source === "probe" && one.sha === car.tip.sha && sameFailure(one.signature, failed.signature));
 }
 /** Every failure of the car comes from outside, so it waits for a fix from there. */
 export const failsFromOutside = (v: View, at: number) => {

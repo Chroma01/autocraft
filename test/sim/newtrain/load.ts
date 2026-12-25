@@ -56,12 +56,23 @@ export function load(sim: Sim, total: number, indexes: number[], inBurst?: numbe
   /** By index: a pull request that breaks the very test that the default branch breaks for some hours. */
   const same = new Map(Array.from({ length: some("redmain") }, (_, i) => i).filter((i) => roll(`same red ${i}`) < faults.rate("samered")).map((i) => [Math.floor(roll(`same red who ${i}`) * total), i]));
   const base = world.head().has;
+  const approvedAt = (i: number) => {
+    const r = (key: string) => roll(`pr ${FIRST_PR + i} ${key}`);
+    return r("in burst") < burst.share ? burst.from + r("when") * 10 * MIN : r("when") * 0.92 * until;
+  };
+  // The later approved needs the newer one.
+  const repins = new Map<number, string>();
+  for (const i of indexes.filter((one) => faults.hits("repins", `pr ${FIRST_PR + one} `)).toSorted((a, b) => approvedAt(a) - approvedAt(b))) {
+    const commit = world.commit(`repin-${i}`, world.get(world.pins.at(-1) ?? "main-0").has, true);
+    world.pins.push(commit.sha);
+    repins.set(i, commit.sha);
+  }
   for (const i of indexes) {
     const n = FIRST_PR + i;
     const r = (key: string) => roll(`pr ${n} ${key}`);
     const hits = (name: string, key = "") => faults.hits(name, `pr ${n} ${key}`);
-    const approved = r("in burst") < burst.share ? burst.from + r("when") * 10 * MIN : r("when") * 0.92 * until;
-    const pr = pullRequest(sim, n, base, pin.find((p) => i >= p.from && i < p.from + 3)?.sha ?? null);
+    const approved = approvedAt(i);
+    const pr = pullRequest(sim, n, base, repins.get(i) ?? pin.find((p) => i >= p.from && i < p.from + 3)?.sha ?? null);
     const head = world.get(`pr-${n}`);
     const partner = world.commits.get(`pr-${n - 1 - Math.floor(r("partner") * 20)}`);
     if (hits("culprit")) breaks(head.bit, `culprit ${n}`);

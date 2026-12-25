@@ -22,6 +22,8 @@ export const FAULTS: Record<string, number> = {
   norun: 0.05, hang: 0.005, jobcancelled: 0.01, setupfails: 0.01, absent: 0.005, flaky: 0.02, foreign: 0.3, loglost: 0.05, stopsearly: 0.2, pullclosed: 0.02, branchgone: 0.02,
   // Per pull request.
   culprit: 0.01, pair: 0.004, hidden: 0.003, badresolution: 0.2,
+  /** Pull requests that need a craft-libs commit of their own, so that most cars have a pin commit. Only by name: "all,repins". */
+  repins: 0.1,
   // Per day; samered: per red default branch, a pull request that breaks the same test; strict: per seed.
   pinbreaks: 1, redmain: 1.5, samered: 0.4, rewind: 0.5, strict: 0.3,
   // Per action boundary, per step or per build; pods: a second pod runs; depth: changes a day.
@@ -31,9 +33,11 @@ export const FAULTS: Record<string, number> = {
 };
 export const NAMES = [...Object.keys(LOAD), ...Object.keys(FAULTS)];
 
-/** all, none (only the load), bare (nothing), or names, which come on top of the load; "only:a,b" is exactly these. */
+/** all, "all,repins", none (only the load), bare (nothing), or names, which come on top of the load; "only:a,b" is exactly these. */
 export function pick(text: string): string[] {
-  if (text === "all") return NAMES;
+  const all = NAMES.filter((name) => name !== "repins");
+  if (text === "all") return all;
+  if (text === "all,repins") return NAMES;
   if (text === "none") return Object.keys(LOAD);
   if (text === "bare" || text === "only:") return [];
   const names = text.replace("only:", "").split(",");

@@ -89,6 +89,8 @@ export class World {
   stats = { runs: 0, reruns: 0, cancelled: 0, cancelledMs: 0 };
   /** Commits people put on the default branch: no pull request is guilty of them, also when its branch has them merged in. */
   foreigners = 1n;
+  /** The pin commits of cars. */
+  private repins = 0n;
   private bits = 0n;
   private content = 0n;
   private readonly trees = new Map<bigint, string>();
@@ -136,6 +138,10 @@ export class World {
     return this.clashes.filter((c) => ((x | y) & c.resolution) === 0n &&
       (((x & c.a) !== 0n && (y & c.b) !== 0n && (x & c.b) === 0n && (y & c.a) === 0n) || ((x & c.b) !== 0n && (y & c.a) !== 0n && (x & c.a) === 0n && (y & c.b) === 0n)));
   }
+  /** Whether git merges the two. Two pin commits that do not know of each other change the same lines. */
+  apart(x: bigint, y: bigint): boolean {
+    return this.clash(x, y).length > 0 || ((x & ~y & this.repins) !== 0n && (y & ~x & this.repins) !== 0n);
+  }
   /** What the default branch has that the commit lacks. */
   behind(tip: GitCommit, head: GitCommit): "nothing" | "commits" | "content" {
     const lacks = head.has & ~tip.has;
@@ -150,7 +156,7 @@ export class World {
     let base = on;
     if (input.sync && !this.contains(on, input.sync)) {
       const sync = this.get(input.sync);
-      if (this.clash(on.has, sync.has).length) return null;
+      if (this.apart(on.has, sync.has)) return null;
       base = this.commit(`${on.sha}+${sync.sha}`, on.has | sync.has, false);
     }
     const out: Built = { tip: base, base: { sha: base.sha, tree: base.tree }, sync: null, pin: null, placed: [], contained: [], conflicts: [] };
@@ -176,6 +182,7 @@ export class World {
       const name = `${input.probe === null ? "car" : `probe ${input.probe}`}(${base.sha}|${order.join(",")}|${input.resolutions.length ? has.toString(36) : ""}|${out.pin ?? ""})`;
       const short = `${input.probe === null ? "c" : "p"}${Math.floor(roll(name) * 2 ** 32).toString(36)}${Math.floor(roll(`${name}.`) * 2 ** 32).toString(36)}`;
       const made = this.commit(short, has, false, { on: on.sha, sync: out.sync?.sha ?? null, order, pin: out.pin });
+      if (out.pin) this.repins |= made.bit;
       out.tip = { sha: made.sha, tree: made.tree };
     } else out.tip = out.base;
     if (!this.get(out.tip.sha).made) this.get(out.tip.sha).made = { on: on.sha, sync: out.sync?.sha ?? null, order, pin: out.pin };
@@ -256,7 +263,7 @@ export class World {
   }
   private startPull(sha: string, at: number): void {
     const [{ has }, head] = [this.get(sha), this.head()];
-    if (this.clash(has, head.has).length || this.neverStarts(sha)) return;
+    if (this.apart(has, head.has) || this.neverStarts(sha)) return;
     this.stats.runs++;
     const brings = has & ~head.has & this.content & ~this.foreigners;
     this.start(sha, at, has | head.has, [...this.commits.values()].filter((commit) => (brings & commit.bit) !== 0n).map((commit) => commit.sha));
@@ -294,7 +301,7 @@ export class World {
     if (!pull) return "the pull request is not open";
     const tip = this.get(sha);
     const head = this.head();
-    if (this.clash(tip.has, head.has).length) return "the pull request conflicts with the base";
+    if (this.apart(tip.has, head.has)) return "the pull request conflicts with the base";
     if (this.options.strict && (head.has & ~tip.has) !== 0n) return "the head branch is not up to date with the base branch";
     pull.closedAt = at;
     pull.merged = true;
