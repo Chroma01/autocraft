@@ -58,6 +58,8 @@ export class Running {
       void holdJobs(this.reach.db, repo, from, next).then((mine) => { for (const key of mine) if (u.held.get(key) === from.get(key)) u.held.set(key, next); })
         .catch((error: unknown) => this.reach.log?.(`merge train ${repo}: ${from.size} jobs are not held: ${String(error)}`));
     }, this.holdMs / 3);
+    // The work keeps the process up, not the hold on it.
+    u.timer.unref();
   }
 
   /** Runs jobs that are held. */
