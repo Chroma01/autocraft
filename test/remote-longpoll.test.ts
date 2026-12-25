@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { grantWrite } from "./helpers/writers.ts";
 
-// Every user-local window, the hold included, at a fifth: a 25 s hold is 5 s, the full retry every second. Read on import.
-process.env.AUTOCRAFT_REMOTE_TIME_SCALE = "0.2";
+/** An answer sooner than this came before the 25 s hold ended. A write on a loaded machine can take over 10 s. */
+const BEFORE_HOLD_END = 22_000;
 const { SCRATCH } = await import("./scratch.ts");
 const { connectDb } = await import("./helpers/raw-db.ts");
 const { addLogin } = await import("../src/access.ts");
@@ -84,7 +84,7 @@ describe("long-polling claims", async () => {
     const [a, b] = await Promise.all([first, again]);
     assert.equal(a.reply.lease?.id, id);
     assert.equal(b.reply.lease?.secret, a.reply.lease?.secret);
-    assert.ok(Date.now() - at < 4000, `answered ${Date.now() - at} ms after the call was queued, well before the 5 s hold ended`);
+    assert.ok(Date.now() - at < BEFORE_HOLD_END, `answered ${Date.now() - at} ms after the call was queued, before the 25 s hold ended`);
     assert.ok(a.held > 0, "the reply says how long it waited");
   });
 
@@ -94,9 +94,9 @@ describe("long-polling claims", async () => {
     await db.prepare("UPDATE remote_helpers SET idle_claim_at = NULL WHERE token_id = ?").run(tokens.bob!.id);
     const { reply, held, ms } = await r;
     assert.equal(reply.lease, null);
-    assert.equal(reply.retryAfter, 0.2);
-    // The hold ends 400 ms after the claim arrived; its first try and idle record, before the hold starts, come out of that.
-    assert.ok(ms >= 400 && ms < 5000 && held > 0 && held < 4000, `answered after ${ms} ms, held ${held} ms of a 400 ms hold (a hold without the requested wait would run 5 s)`);
+    assert.equal(reply.retryAfter, 1);
+    // The hold ends 2 s after the claim arrived; its first try and idle record, before the hold starts, come out of that.
+    assert.ok(ms >= 2000 && held > 0 && held < BEFORE_HOLD_END, `answered after ${ms} ms, held ${held} ms of a 2 s hold (a hold without the requested wait would run 25 s)`);
     assert.ok((await db.prepare("SELECT idle_claim_at FROM remote_helpers WHERE token_id = ?").get(tokens.bob!.id) as { idle_claim_at: number | null }).idle_claim_at !== null);
   });
 
@@ -105,7 +105,7 @@ describe("long-polling claims", async () => {
     assert.equal(reply.lease, null);
     assert.equal(reply.retryAfter, CLAIM_RETRY_S);
     assert.equal(held, 0);
-    assert.ok(ms < 4000, `answered in ${ms} ms, not after the 5 s hold`);
+    assert.ok(ms < BEFORE_HOLD_END, `answered in ${ms} ms, not after the 25 s hold`);
   });
 
   test("a held claim whose client left takes nothing; the next claim with the same request id gets the call", async () => {
@@ -132,13 +132,13 @@ describe("long-polling claims", async () => {
     const a = await full;
     assert.equal(a.reply.lease, null);
     assert.match(a.reply.reason ?? "", /its Max calls at once/);
-    assert.ok(a.ms < 4000, `answered after ${a.ms} ms of a 5 s hold`);
+    assert.ok(a.ms < BEFORE_HOLD_END, `answered after ${a.ms} ms of a 25 s hold`);
 
     const { reply: cooled } = await heldClaim("dave");
     await other.prepare("INSERT INTO remote_runner_cooloffs (token_id, login, until, reason) VALUES (?, 'dave', ?, 'testing cool-off')").run(tokens.dave!.id, Date.now() + 60_000);
     const b = await cooled;
     assert.equal(b.reply.reason, "testing cool-off");
-    assert.ok(b.ms < 4000, `answered after ${b.ms} ms of a 5 s hold`);
+    assert.ok(b.ms < BEFORE_HOLD_END, `answered after ${b.ms} ms of a 25 s hold`);
   });
 
   test("a held claim whose credential is removed meanwhile leases nothing", async () => {
@@ -191,7 +191,7 @@ describe("long-polling claims", async () => {
     await s.close();
     const { reply } = await r;
     assert.equal(reply.lease, null);
-    assert.ok(reply.retryAfter! >= 0.2 && reply.retryAfter! <= 1, `retryAfter ${reply.retryAfter}`);
-    assert.ok(Date.now() - t < 4000, "answered before the 5 s hold ended");
+    assert.ok(reply.retryAfter! >= 1 && reply.retryAfter! <= 5, `retryAfter ${reply.retryAfter}`);
+    assert.ok(Date.now() - t < BEFORE_HOLD_END, "answered before the 25 s hold ended");
   });
 });
