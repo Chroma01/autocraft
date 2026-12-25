@@ -371,6 +371,52 @@ test("a green base: the car is split, and the upper half keeps its commit", () =
   assert.deepEqual([outs(step(two)), members(untilCars(two))], [[], [[1], [2]]]);
 });
 
+/** A red car of `count` on what landed as "low", whose commit conflicts with the head: each half of a split car has a pin commit. */
+function conflicting(count: number, low: Run[], more: Partial<Snapshot> = {}): Snapshot {
+  const s = oneCar(count, [["t1"], ["t1"]], { verdicts: [unsure("car1")], head: known(commit("main1")), ...more, tips: [tip("low", check("test", ...low))] });
+  Object.assign(s.cars[0] ?? {}, { parent: "1.0", on: "low", base: commit("low") });
+  Object.assign(s.tips[0] ?? {}, { conflict: known(true) });
+  return s;
+}
+
+test("a red car that conflicts with the default branch is halved without another run, once what stood below it was fine", () => {
+  const s = conflicting(4, ["ok"]);
+  const cars = untilCars(s);
+  assert.deepEqual([cars.retire, members(cars)], [[{ car: "1.1", cause: "split" }], [[1, 2], [3, 4]]]);
+  assert.deepEqual(cars.insert.map((one) => [one.on, one.parent, one.tip.sha]), [["main1", null, "main1+1+2"], ["main1+1+2", cars.insert[0]?.id, "car1"]]);
+  // The lower half fails: the upper one is no reason to build anything before it is known why.
+  const next = apply(s, [cars]);
+  Object.assign(next.tips.find((one) => one.sha === "main1+1+2") ?? {}, tip("main1+1+2", check("test", ["t1"])));
+  assert.deepEqual([...new Set(step(next).map((act) => act.do))].filter((act) => ["cars", "open"].includes(act)), []);
+  assert.deepEqual(pick(step(next), "job").filter(({ job }) => job.kind === "build"), []);
+  // Below it stands a car that passes and may not land yet: the halves stand on that one, with the head merged in.
+  const above = conflicting(4, ["ok"]);
+  above.train.paused = true;
+  above.entries.push(entry(5, { carId: "1.0" }));
+  above.prs[5] = known(read(5));
+  above.cars.unshift(car("1.0", [5], "low"));
+  assert.deepEqual(untilCars(above).insert.map((one) => [one.on, one.sync?.sha, one.members]), [["low", "main1", [1, 2]], ["low+main1+1+2", undefined, [3, 4]]]);
+});
+
+test("a red car that conflicts is built again on the head when its failure is not proven, one PR is left, one went out, or a car above passes", () => {
+  const rebuilt = (s: Snapshot) => {
+    const cars = untilCars(s);
+    assert.deepEqual([cars.retire[0], cars.insert[0]?.on], [{ car: "1.1", cause: "conflict" }, "main1"]);
+    return members(cars);
+  };
+  assert.deepEqual(rebuilt(conflicting(4, ["runs"])), [[1, 2, 3, 4]]);
+  assert.deepEqual(rebuilt(conflicting(1, ["ok"])), [[1]]);
+  const gone = conflicting(4, ["ok"]);
+  Object.assign(gone.entries[2] ?? {}, { state: "out", carId: null });
+  assert.deepEqual(rebuilt(gone), [[1, 2, 4]]);
+  const fixed = conflicting(4, ["ok"]);
+  fixed.entries.push(entry(5, { carId: "1.2" }));
+  fixed.prs[5] = known(read(5));
+  fixed.cars.push(car("1.2", [5], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  fixed.tips.push(tip("car2", check("test", "ok"), { conflict: known(true) }));
+  assert.deepEqual(rebuilt(fixed), [[1, 2, 3, 4], [5]]);
+});
+
 test("in a strict repository a red car on passing cars is acted on, first by a probe of the head it merged in", () => {
   const s = oneCar(1, ["ok"], { head: known(commit("main1")), verdicts: [unsure("car2")] });
   s.train.strict = known(true);

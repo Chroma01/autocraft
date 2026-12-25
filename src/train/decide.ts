@@ -5,6 +5,7 @@ import { baselineOf, failedOnce, failuresIn, failedSince, provesFailure, readChe
 import { conflictExit, culpritExit, exitOf, landingBar, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { overdue, settled } from "./retry.ts";
+import { deadCar, unexplained } from "./search.ts";
 import {
   DAY_MS, ask, baseTrees, baseUnknown, causes, entryOf, failsFromOutside, firstSeen, isLive, isOut, jobKey, logsGivenUp, look, mayTry, nextId, no,
   proof, proofOn, pullOf, readOf, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
@@ -185,16 +186,6 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
 
 // ---- replacing cars ----
 
-/** The lowest car with a member that is out, or that cannot be merged into the default branch. */
-function deadCar(v: View): { at: number; cause: "conflict" | "member out"; why: string } | null {
-  for (const [at, { car, tip }] of v.line.entries()) {
-    if (yes(tip?.conflict)) return { at, cause: "conflict", why: "it conflicts with the default branch" };
-    if (at === 0 && no(v.s.rooted)) return { at, cause: "conflict", why: "the default branch was rewound under it" };
-    if (car.members.some((id) => isOut(v, id))) return { at, cause: "member out", why: "a member went out" };
-  }
-  return null;
-}
-
 type Group = { members: number[]; sync: string | null; replaces: string };
 
 function replaceDeadCar(v: View): boolean {
@@ -339,10 +330,20 @@ function causeInside(v: View, at: number, car: Car, failed: Failed, all: Failed[
   } else split(v, at, car);
 }
 
-/** The lower half gets a run; the upper half keeps the commit and its red result. */
+/**
+ * The lower half gets a run; the upper half keeps the commit and its red result. When that commit conflicts with the default branch, the
+ * lower half stands on its head: "rooted" says that the head holds what landed below, with which the failure was proven.
+ */
 function split(v: View, at: number, car: Car): void {
   const half = car.members.slice(0, Math.ceil(car.members.length / 2));
-  const [low] = buildLine(v, [{ members: half, sync: car.sync?.sha ?? null, replaces: car.id }], car.on, car.parent) ?? [];
+  const conflict = yes(v.line[at]?.tip?.conflict);
+  const head = conflict && yes(v.s.rooted) && v.s.head.is === "known" ? v.s.head.value.sha : null;
+  if (conflict && !head) return;
+  const group = { members: half, sync: head ?? car.sync?.sha ?? null, replaces: car.id };
+  const cars = head && at === 0 ? buildLine(v, [{ ...group, sync: null }], head, null) : buildLine(v, [group], car.on, car.parent);
+  // Nothing of the half can be placed on the head: what conflicts is found when the whole is built there.
+  if (cars && !cars.length) return replace(v, at, "conflict", "it conflicts with the default branch");
+  const [low] = cars ?? [];
   if (!low) return;
   const again = (old: Car, parent: string): Car => ({ ...old, id: nextId(v), parent, replaces: old.id, createdAt: v.now, state: "testing" });
   const upper = { ...again(car, low.id), members: car.members.filter((id) => !low.members.includes(id)), on: low.tip.sha, sync: null, base: low.tip };
@@ -461,12 +462,6 @@ function formCar(v: View): boolean {
   return false;
 }
 
-/** It holds, or may hold, a failure that is not known to come from outside. */
-function unexplained(v: View, at: number): boolean {
-  const reading = v.line[at]?.reading;
-  return !reading || reading.unread.length > 0 || causes(v, at).some(({ cause }) => cause !== "outside" && cause !== "not reached");
-}
-
 const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));
 
 function mayRide(v: View, entry: Entry, on: string): boolean {
@@ -494,6 +489,6 @@ function startRuns(v: View): void {
     if (mayTry(v, wait)) v.acts.push({ do: "open", car: car.id, sha: car.tip.sha, wait, why: "it has no open pull request" });
   };
   const free = v.s.train.depth - v.line.filter((one) => !unstarted(one) && !runIsOver(one)).length;
-  v.line.filter((one, at) => at < dead && unstarted(one)).slice(0, Math.max(free, 0)).forEach(open);
+  v.line.filter((one, at) => at < dead && unstarted(one) && !yes(one.tip?.conflict)).slice(0, Math.max(free, 0)).forEach(open);
   v.probes.filter(unstarted).forEach(open);
 }
