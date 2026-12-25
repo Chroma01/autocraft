@@ -1,5 +1,5 @@
-// The conflicts a merge train waits for (src/train/judge.ts resolve), asked of the real item core: its reducer and next() start the
-// sessions, which the tests end by hand.
+// The jobs of a model (src/train/judge.ts). The conflicts a merge train waits for are asked of the real item core: its reducer and next()
+// start the sessions, which the tests end by hand.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -15,7 +15,8 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
-import { resolve } from "../src/train/judge.ts";
+import { diagnose, resolve } from "../src/train/judge.ts";
+import type { CulpritAsk } from "../src/merge/train/culprit-ask.ts";
 import type { Entry, Job } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 
@@ -76,7 +77,7 @@ async function setup(n: number) {
     await addResolution(db, { repo: "app", number: pr, head: head(pr) }, { base: task.trigger.base!, commit: commit(`pr ${pr} on ${task.trigger.base}\n`, task.trigger.base!), taskId: task.id, at: new Date().toISOString() });
     await moveTask(db, task.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "pushed", result: { summary: "resolved" } });
   };
-  return { db, car, job, processOf, sessions, until, end };
+  return { db, git, main, head, car, job, processOf, sessions, until, end };
 }
 
 test("a PR whose second conflict comes while its first session runs gets a second session, on the second base", async () => {
@@ -145,4 +146,22 @@ test("a round over many conflicts costs the database what a round over one does"
   if (process.env.TRIPS) console.error(`asking for 1 conflict: ${one} round trips; for 50: ${many}`);
   // Another round may begin before this test has seen the sessions.
   assert.ok(many <= one + 2, `${many} round trips for 50 conflicts, ${one} for one`);
+});
+
+test("the model reads the log of the run that failed as asked, not of a rerun that failed in another way", async () => {
+  const t = await setup(1), env = { ...process.env, GIT_DIR: t.git.git.dir, GIT_AUTHOR_NAME: "A", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "A", GIT_COMMITTER_EMAIL: "a@example.com" };
+  const sha = execFileSync("git", ["commit-tree", `${t.head(1)}^{tree}`, "-p", t.main, "-p", t.head(1), "-m", "car"], { env, encoding: "utf8" }).trim();
+  const run = (id: number) => ({ id, name: "test", status: "completed", conclusion: "failure", started_at: `2026-01-02T0${id}:00:00Z`, completed_at: `2026-01-02T0${id}:30:00Z`, app: { slug: "github-actions" }, check_suite: { id: 1 } });
+  const answer = (path: string): unknown => {
+    if (path.includes("check-runs")) return { total_count: 2, check_runs: [run(1), run(2)] };
+    if (path.includes("actions/runs")) return { total_count: 0, workflow_runs: [] };
+    const test = path.includes("/jobs/1") ? "one" : "two";
+    return path.endsWith("/logs") ? `2026-01-02T00:00:00Z ##[group]Run tests\n        FAIL [   0.246s] (1/9) app a::${test}\n     Summary [ 1.0s] 9 tests run: 8 passed, 1 failed\n##[error]Process completed with exit code 1.` : { steps: [{ name: "Run tests", conclusion: "failure" }] };
+  };
+  const exec = async (_: string, args: string[]) => { const said = answer(args[1]!); return { code: 0, stdout: typeof said === "string" ? said : JSON.stringify(said), stderr: "", signal: null }; };
+  const rows = { repo: "app", entries: [{ id: 1, pr: 1, sha: t.head(1), seq: 1 }], culprits: [], cars: [{ id: "1.1", parent: null, members: [1], tip: { sha }, on: t.main }] } as unknown as Rows;
+  const asked: string[] = [];
+  const calls = { ask: async (_: unknown, ask: CulpritAsk) => asked.push(...ask.checks.flatMap(({ steps }) => steps.map(({ tail }) => /a::(\w+)/.exec(tail)![1]!))), read: async () => ({ state: "done", answer: null }) as never };
+  const said = async (test: string) => (await diagnose({ db: t.db, git: t.git, exec, log: () => {} } as unknown as Reach, rows, { input: { sha, check: "test", signature: `test\na::${test}` } } as never, calls)).is;
+  assert.deepEqual([await said("one"), await said("two"), await said("three"), asked], ["known", "known", "unknown", ["one", "two"]]);
 });

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decide, jobKey } from "../src/train/decide.ts";
 import { FOR_GOOD, due, tried, unanswered } from "../src/train/retry.ts";
-import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
+import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
 
 const MIN = 60_000;
 const NOW = 1_000 * MIN;
@@ -317,9 +317,16 @@ test("a base run that cannot be read proves nothing: nobody goes out, no probe s
   assert.deepEqual(pick(step(landing), "car state").map((act) => act.to), ["testing"]);
 });
 
-test("a late verdict on a retired car's commit takes the entry out of the car it rides now", () => {
-  const s = oneCar(3, ["runs"], { verdicts: [verdict("old", [2])], tips: [tip("old", check("test", ["t1"]))] });
-  assert.deepEqual(outs(step(s)), [[2, "culprit"]]);
+test("a late verdict on a retired car's commit takes the entry out of the car it rides now, unless that one stands on another base", () => {
+  const late = (on: string, ...tips: Tip[]) => {
+    const input = { on, sync: null, entries: [1, 2], probe: null, resolutions: [] };
+    const result: Built = { tip: commit("old"), base: commit(on), sync: null, pin: null, placed: [1, 2], contained: [], conflicts: [] };
+    const jobs: Job[] = [{ key: jobKey({ kind: "build", input }), requestedAt: NOW - 90 * MIN, kind: "build", input, result }];
+    return outs(step(oneCar(3, ["runs"], { verdicts: [verdict("old", [2])], jobs, tips: [tip("old", check("test", ["t1"])), ...tips] })));
+  };
+  assert.deepEqual(late("main0"), [[2, "culprit"]]);
+  // The default branch may have failed so under the old car, and was repaired since.
+  assert.deepEqual(late("main-1", probed("ok")), []);
 });
 
 test("a red car without a verdict: run again, then test the base alone, and wait for the model at most 20 min", () => {
@@ -343,6 +350,10 @@ test("a red base: nobody goes out, a person is told once, and the car lands with
   assert.deepEqual(outs(step(oneCar(3, ["build", "build"], { verdicts: [named], tips: [probed("build")] }))), [[2, "culprit"]]);
   // A flaky test of the base that passed when it ran again is no part of the baseline.
   assert.deepEqual(landings(step(oneCar(3, [["t1"], ["t1"]], { tips: [probed(["t1"], "ok")] }))), []);
+  // Of two runs of the same code the one that ended last counts, in whatever order they are read.
+  const twice = (older: Run, newer: Run) => [endedAgo(probed(newer), 5), { ...endedAgo(probed(older), 50), sha: "probe2" }];
+  for (const tips of [twice(["t1"], "ok"), twice(["t1"], "ok").reverse()]) assert.deepEqual(landings(step(oneCar(3, [["t1"], ["t1"]], { tips }))), []);
+  assert.deepEqual(landings(step(oneCar(3, [["t1"], ["t1"]], { tips: twice("ok", ["t1"]) }))), ["1.1"]);
 });
 
 test("a job that stopped before its last test never passes by the baseline, gives none, and blames nobody", () => {
@@ -587,6 +598,13 @@ test("a car passed over a failure lands on a moved head only while that head has
   const synced = (s: Snapshot) => untilCars(s).insert.map((one) => [one.on, one.sync?.sha, one.members]);
   assert.deepEqual(landings(step(moved(headRun(["t1", "t2"])))), ["1.1"]);
   assert.deepEqual([landings(step(moved(headRun("ok")))), synced(moved(headRun("ok")))], [[], [["car1", "main1", []]]]);
+  // Of two runs of the head's code the later one counts.
+  const twice = (older: Run, newer: Run) => {
+    const s = moved(endedAgo(headRun(older), 50));
+    s.tips.push({ ...endedAgo(headRun(newer), 5), sha: "again" });
+    return s;
+  };
+  assert.deepEqual([landings(step(twice(["t1"], "ok"))), synced(twice(["t1"], "ok")), landings(step(twice("ok", ["t1"])))], [[], [["car1", "main1", []]], ["1.1"]]);
   // Its run is to come, or did not reach the tests: wait for it as long as it usually takes, then test here.
   for (const run of [null, headRun("runs"), headRun("setup"), tip("main1", check("test", ["t1"]))]) {
     assert.deepEqual(step(moved(run)).filter((act) => act.do !== "tell").map((act) => act.do === "wait" && act.wait), ["still:car1"]);
@@ -759,6 +777,8 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(acts(NOW, ["t1"], ["t1"]), ["delete branch"]);
   assert.deepEqual(acts(NOW, ["t1"]), ["rerun"]);
   assert.deepEqual(acts(NOW - 200 * MIN, ["t1"], "runs"), ["cancel"]);
+  // An attempt before the failure is no first run of it.
+  for (const before of ["skipped", "setup"] as const) assert.deepEqual([acts(NOW, before, ["t1"]), acts(NOW, before, ["t1"], ["t1"])], [["rerun"], ["delete branch"]]);
   // A rerun whose setup failed proves nothing: it runs once more, from the attempt it is at now.
   assert.deepEqual(acts(NOW, ["t1"], "setup"), ["rerun"]);
   assert.deepEqual(acts(NOW, ["t1"], "setup", "ok"), ["admit again", "tell", "delete branch"]);
@@ -835,6 +855,14 @@ test("a wrongly named PR comes back when the failure happens without it", () => 
   const both = [{ ...ninth!, out: { ...out, failure: { ...out.failure, signature: "test\nt1\nt2" } } }];
   assert.deepEqual(pick(step(oneCar(2, [["t1"]], { culprits: both })), "admit again"), []);
   assert.deepEqual(pick(step(oneCar(2, [["t1", "t2"]], { culprits: both })), "admit again").length, 1);
+  // The other of the two did not come back when every test ran again on its commit; in a run that stopped early it may hide.
+  const again = (complete: boolean) => {
+    const old = tip("old", check("test", ["t1", "t2"], ["t1", "t3"]));
+    const { failure } = (old.checks.is === "known" && old.checks.value[0]!.attempts[1]) || {};
+    if (failure?.is === "known") failure.value.complete = complete;
+    return pick(step(oneCar(2, [["t1"]], { culprits: both, tips: [old] })), "admit again").length;
+  };
+  assert.deepEqual([again(true), again(false)], [1, 0]);
   const pinned = { culprits: [{ ...ninth!, needsPin: "p" }], cars: [car("1.1", [1, 2], "car1", { pin: "p" })] };
   assert.deepEqual(pick(step(oneCar(2, [["t1"]], pinned)), "admit again"), []);
   // With the entry still in the car it is no proof.

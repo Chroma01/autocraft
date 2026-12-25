@@ -77,12 +77,25 @@ const isOfTree = (tip: Tip) => (attempt: Attempt) => finished(attempt) && (attem
 /** A rerun whose setup failed says nothing about the failure before it. */
 const provesNothing = (attempt: Attempt) => attempt.state === "failed" && result(attempt)?.stage === "setup";
 
-/** The expected checks of this commit that failed and did not run again, or not far enough to tell. */
-export function failedOnce(checks: Check[], train: Train): { check: string; attempt: number }[] {
+/** Whether this attempt has every failure of a signature. It may have more: a signature leaves out what the default branch fails too. */
+export function hasFailure(signature: string, check: string, attempt: Attempt): boolean {
+  const all = failuresIn(signatureOf(check, attempt, result(attempt)?.tests ?? []));
+  return failuresIn(signature).every((failure) => all.includes(failure));
+}
+
+/** The failures of a signature that the last run of the commit does not show, although every test ran: they come and go. */
+export function goneSince(signature: string, checks: Check[], train: Train): string[] {
+  const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
+  const last = want && expectedCheck(checks, want)?.attempts.findLast(finished);
+  return last && result(last)?.complete ? failuresIn(signature).filter((one) => !hasFailure(one, want.name, last)) : [];
+}
+
+/** The expected checks of this commit that failed and did not run again, or not far enough to tell; and the one of this signature. */
+export function failedOnce(signature: string, checks: Check[], train: Train): { check: string; attempt: number }[] {
   return train.expected.flatMap((want) => {
     const attempts = expectedCheck(checks, want)?.attempts ?? [];
     const last = attempts.at(-1);
-    const open = last && finished(last) && last.state !== "success" && (attempts.length === 1 || provesNothing(last));
+    const open = last && finished(last) && last.state !== "success" && (attempts.length === 1 || provesNothing(last) || want.name === signature.split("\n")[0]);
     return open ? [{ check: want.name, attempt: last.n }] : [];
   });
 }
@@ -90,21 +103,25 @@ export function failedOnce(checks: Check[], train: Train): { check: string; atte
 /** Failures, as check and test, and whether a job that ran all its tests has shown them. */
 export type Baseline = Map<string, boolean>;
 
+/** The last run that counts of each commit with this tree, in the order they ended. */
+function lastRuns(tips: Tip[], tree: string, want: Train["expected"][number], counts: (tip: Tip) => (attempt: Attempt) => boolean): Attempt[] {
+  return tips
+    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(counts(tip)).slice(-1) : []))
+    .toSorted((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
+}
+
 /**
  * The failures of these trees, oldest first, in jobs that ran their tests. Only the last finished attempt counts: a flaky test is not
- * broken. What a full run of a newer tree does not show any more is repaired there.
+ * broken. What a later full run, of the same tree or a newer one, does not show any more is repaired.
  */
 export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline {
   const failures: Baseline = new Map();
   for (const tree of trees) {
     for (const want of train.expected) {
-      const runs = tips.flatMap((tip) =>
-        tip.tree === tree && tip.checks.is === "known" ? (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(isOfTree(tip)).slice(-1) : [],
-      );
-      if (runs.some((attempt) => attempt.full && result(attempt)?.complete))
-        for (const name of [...failures.keys()].filter((one) => one.startsWith(`${want.name}\n`))) failures.delete(name);
-      for (const attempt of runs) {
+      for (const attempt of lastRuns(tips, tree, want, isOfTree)) {
         const ended = result(attempt);
+        if (attempt.full && ended?.complete)
+          for (const name of [...failures.keys()].filter((one) => one.startsWith(`${want.name}\n`))) failures.delete(name);
         const names = ended?.stage === "tests" ? ended.tests.map((test) => `${want.name}\n${test}`) : [];
         for (const name of names) failures.set(name, ended?.complete || failures.get(name) === true);
       }
@@ -117,9 +134,10 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline
 export function stillFails(signature: string, tips: Tip[], tree: string, train: Train): boolean | null {
   const [name, ...tests] = signature.split("\n");
   const want = train.expected.find((one) => one.name === name);
-  const runs = tips.flatMap((tip) => (want && tip.tree === tree && tip.checks.is === "known" ? (expectedCheck(tip.checks.value, want)?.attempts ?? []) : []).filter(({ full }) => full).slice(-1));
-  const ends = runs.map(result).filter((end) => end !== null && end.stage !== "setup");
-  return ends.length ? ends.some((end) => tests.every((test) => end?.tests.includes(test))) : null;
+  const ends = (want ? lastRuns(tips, tree, want, () => ({ full }) => full === true) : []).map(result).filter((end) => end !== null && end.stage !== "setup");
+  const shows = (end: (typeof ends)[number] | undefined) => tests.every((test) => end?.tests.includes(test));
+  // One that stopped early and does not show them says nothing against a run before it that does.
+  return ends.length ? shows(ends.findLast((end) => end?.complete || shows(end))) : null;
 }
 
 /**
@@ -274,7 +292,9 @@ export function provenBy(failed: Failed, tips: Tip[], under: Under, train: Train
  */
 export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | "blocked" | "to start" | null {
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
-  const attempts = (want && expectedCheck(checks, want)?.attempts) ?? [];
+  const all = (want && expectedCheck(checks, want)?.attempts) ?? [];
+  // What came before this failure, as a skipped job or a failed setup, is no first run of it.
+  const attempts = all.slice(Math.max(all.findIndex((attempt) => want && finished(attempt) && hasFailure(signature, want.name, attempt)), 0));
   const last = attempts.at(-1);
   if (!want || !last) return null;
   const recent = (since: number) => now - since < 3 * want.usualMs;

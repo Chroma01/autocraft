@@ -1,19 +1,20 @@
 // PRs that went out for a failure and turn out not to have caused it: they come back.
 import type { Entry } from "./types.ts";
-import { baselineOf, failedOnce, failuresIn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
+import { baselineOf, failedOnce, failuresIn, goneSince, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
 
 /**
- * Everything the model named them for also fails without them: in the default branch, or in a car that holds them neither itself nor
- * below. Then they did not cause it. One that went out by elimination was alone in its car, and did.
+ * Everything the model named them for passed when the same commit ran again, or also fails without them: in the default branch, or in a
+ * car that holds them neither itself nor below. Then they did not cause it. One that went out by elimination was alone in its car, and did.
  */
 export function clearByOtherCars(v: View): void {
-  // Also what was repaired since: it failed without them all the same.
-  const outside = baseTrees(v.line.map(({ car }) => car)).flatMap((tree) => [...baselineOf(v.s.tips, [tree], v.s.train).keys()]);
+  // Also what was repaired since, or passed in a later run: it failed without them all the same.
+  const outside = baseTrees(v.line.map(({ car }) => car)).flatMap((tree) => v.s.tips.flatMap((tip) => [...baselineOf([tip], [tree], v.s.train).keys()]));
   for (const culprit of v.s.culprits) {
     const failure = culprit.out?.failure;
     if (!failure || failure.source === "elimination") continue;
-    const elsewhere = new Set(outside);
+    const tip = v.s.tips.find((one) => one.sha === failure.sha);
+    const elsewhere = new Set([...outside, ...(tip?.checks.is === "known" ? goneSince(failure.signature, tip.checks.value, v.s.train) : [])]);
     for (const [at, { reading }] of v.line.entries()) {
       const cars = v.line.slice(0, at + 1).map(({ car }) => car);
       // With the same pin a car may fail by what the pin brings, and that is what they are blamed for.
@@ -40,7 +41,7 @@ export function clearByRerun(v: View): void {
     const again = rerunOf(failure.signature, tip.checks.value, v.s.train, v.now);
     // While the commit is a car's, the rerun names what hangs. Later the clean-up cancels the run first.
     if (again === "to start" || (again === "blocked" && !v.s.leftovers.includes(tip.sha)))
-      rerun(v, tip.sha, failedOnce(tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
+      rerun(v, tip.sha, failedOnce(failure.signature, tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
     if (again !== "passed") continue;
     admitAgain(v, culprit, failure.signature, "the check it went out for passed when it ran again on the same commit");
   }

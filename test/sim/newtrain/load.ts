@@ -183,7 +183,7 @@ export function admission(sim: Sim, repair: (pr: Pr, entry: Entry) => void = () 
       if ((why !== "culprit" && why !== "conflict") || repaired.has(e.id)) continue;
       repaired.add(e.id);
       // The author of a pull request that was named wrongly has nothing to repair.
-      if (!sim.check.wronged.includes(e) && faults.roll(`repairs ${e.pr}`) < 0.7) repair(world.prs.get(e.pr)!, e);
+      if (!sim.check.wronged.some(({ id }) => id === e.id) && faults.roll(`repairs ${e.pr}`) < 0.7) repair(world.prs.get(e.pr)!, e);
     }
   };
   const every = () => { admit(); sim.at(sim.now + MIN, every); };
