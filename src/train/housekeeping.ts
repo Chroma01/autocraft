@@ -1,6 +1,7 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
 import type { Answer, Job, Tip } from "./types.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
+import { headAgrees } from "./landing.ts";
 import { shouldTell } from "./retry.ts";
 import {
   ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, refusedForGood, rerun, tell, type View,
@@ -123,6 +124,8 @@ function unknowns(v: View): Map<string, string> {
     const pull = pullOf(tip);
     if (red && pull) need(`lacked:${sha}`, pull.lacked);
   }
+  for (const [at, { car }] of v.line.entries())
+    if (["wait", "late"].includes(headAgrees(v, at))) open.set(`still:${car.tip.sha}`, "the default branch's own run has not ended");
   return open;
 }
 
@@ -146,7 +149,7 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
   return stuck.length > 0 || failed.some(({ final }) => final) || (running && unproven);
 }
 
-const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind", "lacked"];
+const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind", "lacked", "still"];
 
 /** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
 function keepWaits(v: View, isStale: (at: number) => boolean): void {
@@ -158,7 +161,8 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
     if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });
     // Of a probe that nothing can start a person hears from the rule that reads it.
     const isProbe = v.probes.some(({ car }) => wait.what === `open:${car.tip.sha}`);
-    if (open === false || !shouldTell(wait, v.now) || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
+    // The default branch's run takes its time, and the train goes on without it.
+    if (open === false || !shouldTell(wait, v.now) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
     const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
     const since = new Date(wait.firstAt).toISOString();
     const body = `The merge train has waited for ${wait.what} since ${since}. Last answer: ${last}. It goes on trying.`;

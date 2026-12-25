@@ -111,6 +111,15 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline
   return failures;
 }
 
+/** Whether the last full run of this tree has all failures of a signature too. Null: it has not ended, was not read, or proves nothing. */
+export function stillFails(signature: string, tips: Tip[], tree: string, train: Train): boolean | null {
+  const [name, ...tests] = signature.split("\n");
+  const want = train.expected.find((one) => one.name === name);
+  const runs = tips.flatMap((tip) => (want && tip.tree === tree && tip.checks.is === "known" ? (expectedCheck(tip.checks.value, want)?.attempts ?? []) : []).filter(({ full }) => full).slice(-1));
+  const ends = runs.map(result).filter((end) => end !== null && end.stage !== "setup");
+  return ends.length ? ends.some((end) => tests.every((test) => end?.tests.includes(test))) : null;
+}
+
 /**
  * Read one commit's checks. A missing check is running until its allowance (three times its usual time) is over. `givenUp` says
  * whether the log of a failed attempt was asked for long enough.
