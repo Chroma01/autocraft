@@ -1,5 +1,5 @@
 // What the CI of a commit says: against the expected checks, and against what the default branch already fails.
-import { attemptsFor, expectedCheck, finished, skipCounts } from "./attempts.ts";
+import { attemptsFor, broke, callerOf, expectedCheck, finished, onOwnMachine, skipCounts } from "./attempts.ts";
 import type { Attempt, Check, Pull, Tip, Train } from "./types.ts";
 
 /** How far a job came. A run further along proves the earlier stages fine. */
@@ -23,7 +23,7 @@ export type Failed = {
 export type Cause = "inside" | "outside" | "not reached" | "again" | "unknown" | null;
 export type Reading = {
   /** Every expected check succeeded, or failed only as the default branch does (`over`). */
-  passes: boolean; over: { check: string; signature: string }[];
+  passes: boolean; over: { check: string; signature: string; /** It only says so of the others. */ repeats?: true }[];
   failed: Failed[];
   /** Failed checks whose log is not read yet. */
   unread: string[];
@@ -35,7 +35,7 @@ export type Reading = {
 };
 
 /** The stage an attempt ended in, and the tests it failed. Null: not finished, or the log is not read. */
-function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]; complete: boolean } | null {
+function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]; complete: boolean; repeats?: string[] } | null {
   if (!finished(attempt)) return null;
   if (attempt.state === "success") return { stage: "success", tests: [], complete: true };
   if (attempt.state !== "failed") return { stage: "setup", tests: [], complete: false };
@@ -115,11 +115,13 @@ export function failedOnce(signature: string, checks: Check[], train: Train): { 
 /** Failures, as check and test, and whether a job that ran all its tests has shown them. */
 export type Baseline = Map<string, boolean>;
 
-/** The last run that counts of each commit with this tree, in the order they ended. */
-function lastRuns(tips: Tip[], tree: string, want: Train["expected"][number], counts: (tip: Tip) => (attempt: Attempt) => boolean): Attempt[] {
-  return tips
-    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(counts(tip)).slice(-1) : []))
+/** The last run that counts of each commit with this tree, in the order they ended. Runs on other machines count only when the check itself has none. */
+function lastRuns(tips: Tip[], tree: string, want: Train["expected"][number], train: Train, counts: (tip: Tip) => (attempt: Attempt) => boolean): Attempt[] {
+  const runs = (find: (checks: Check[]) => Check | undefined) => tips
+    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? (find(tip.checks.value)?.attempts ?? []).filter(counts(tip)).slice(-1) : []))
     .toSorted((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
+  const own = runs((checks) => expectedCheck(checks, want));
+  return own.length ? own : runs((checks) => onOwnMachine(checks, want, train.expected));
 }
 
 /**
@@ -130,7 +132,7 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline
   const failures: Baseline = new Map();
   for (const tree of trees) {
     for (const want of train.expected) {
-      for (const attempt of lastRuns(tips, tree, want, isOfTree)) {
+      for (const attempt of lastRuns(tips, tree, want, train, isOfTree)) {
         const ended = result(attempt);
         if (attempt.full && ended?.complete)
           for (const name of [...failures.keys()].filter((one) => one.startsWith(`${want.name}\n`))) failures.delete(name);
@@ -146,10 +148,21 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline
 export function stillFails(signature: string, tips: Tip[], tree: string, train: Train): boolean | null {
   const [name, ...tests] = signature.split("\n");
   const want = train.expected.find((one) => one.name === name);
-  const ends = (want ? lastRuns(tips, tree, want, () => ({ full }) => full === true) : []).map(result).filter((end) => end !== null && end.stage !== "setup");
+  const ends = (want ? lastRuns(tips, tree, want, train, () => ({ full }) => full === true) : []).map(result).filter((end) => end !== null && end.stage !== "setup");
   const shows = (end: (typeof ends)[number] | undefined) => tests.every((test) => end?.tests.includes(test));
   // One that stopped early and does not show them says nothing against a run before it that does.
   return ends.length ? shows(ends.findLast((end) => end?.complete || shows(end))) : null;
+}
+
+/**
+ * Whether the jobs that this one says did not end well, `named`, broke only as the default branch does, and no other job of the same
+ * workflow call broke. A name is that of a check, or of the job that a matrix made several checks of.
+ */
+function repeatsOnly(checks: Check[], want: Train["expected"][number], named: string[], over: Reading["over"]): boolean {
+  const caller = `${callerOf(want.name)} / `;
+  const broken = checks.filter(({ name, app, attempts }) => name !== want.name && app === want.app && name.startsWith(caller) && broke(attempts.findLast(finished)));
+  const jobs = broken.map(({ name }) => name.slice(caller.length));
+  return broken.every(({ name }) => over.some(({ check }) => check === name)) && named.every((one) => jobs.some((job) => job === one || job.startsWith(`${one} `)));
 }
 
 /**
@@ -162,7 +175,9 @@ export function readChecks(
   // A repository whose expected checks are not known has nothing that could pass.
   const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
   const busy = checks.some(({ attempts }) => attempts.slice(-1).some((attempt) => !finished(attempt)));
-  for (const want of train.expected) {
+  // A job that only repeats how others ended is judged by those, so it comes after them.
+  const repeats = (want: Train["expected"][number]) => { const end = attemptsFor(checks, want).findLast(finished); return (end && result(end)?.repeats) || []; };
+  for (const want of train.expected.toSorted((a, b) => repeats(a).length - repeats(b).length)) {
     const skip = skipCounts(checks, want, now);
     if (skip === "not yet") Object.assign(reading, { passes: false, running: true });
     if (skip !== "no") continue;
@@ -184,6 +199,10 @@ export function readChecks(
     if (!known && !givenUp(want.name, lastEnded.n)) {
       reading.passes = false;
       reading.unread.push(want.name);
+      continue;
+    }
+    if (repeats(want).length && repeatsOnly(checks, want, repeats(want), reading.over)) {
+      reading.over.push({ check: want.name, signature: signatureOf(want.name, lastEnded, end.tests), repeats: true });
       continue;
     }
     const names = end.tests.map((test) => ({ test, shown: baseline.get(`${want.name}\n${test}`) }));

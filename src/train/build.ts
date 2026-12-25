@@ -15,8 +15,8 @@ export type Line = { on: string; base: string; tip: string; placed: (Placed & { 
 export type PinStep =
   | { is: "none" } | { is: "commit"; tree: string; pin: string | null; message: string } | { is: "conflict"; entries: number[] }
   | { is: "broken"; entry: number; key: string } | { is: "unknown"; why: string }
-  /** The lockfile job gives no answer for so long that the car goes without these entries. */
-  | { is: "wait"; entries: number[]; why: string };
+  /** The lockfile job gives no answer for so long that the car goes without these entries, and without any other that changes such a path. */
+  | { is: "wait"; entries: number[]; needsLock: (path: string) => boolean; why: string };
 /** `commit` has the files of an entry's merge into `base`, with the conflict resolved. */
 export type Resolution = { base: string; commit: string };
 export type BuildHelp = {
@@ -87,10 +87,12 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
   // time: with only what the pass before it left, it could place nothing, and the build would fail.
   const plain = new Set<number>();
   const out = new Set<number>();
+  // Without one that has to wait, others merge that conflicted before. Those that need a lockfile too wait at once, not each time for a pass.
+  let waits: Waits | null = null;
   for (;;) {
     // All that the merge commits are made of: the same commit approved again gives others.
-    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha, pr, approval }) => (out.has(id) ? "" : `${sha} ${pr} ${approval.at}${plain.has(id) ? "!" : ""}`))).slice(0, 24)}`;
-    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, help, Date.now() + passMs);
+    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha, pr, approval }) => (out.has(id) ? "" : `${sha} ${pr} ${approval.at}${plain.has(id) ? "!" : ""}`)), waits ? "no lockfile" : "").slice(0, 24)}`;
+    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, waits, help, Date.now() + passMs);
     const step = await help.pins({ on: input.on, base: base.sha, tip: line.tip.sha, placed: await withPaths(git, base.sha, line) });
     if (step.is === "unknown") return unknown(step.why);
     if (step.is === "broken") {
@@ -103,6 +105,7 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
       const fresh = step.entries.filter((id) => !out.has(id));
       if (!fresh.length) return unknown(step.why);
       for (const id of fresh) { out.add(id); left.set(id, step.why); }
+      waits = step;
       continue;
     }
     if (step.is === "conflict") {
@@ -162,8 +165,10 @@ export async function reuse(git: TrainGit, merger: Merger, onto: string, sha: st
   return null;
 }
 
+type Waits = Extract<PinStep, { is: "wait" }>;
+
 /** Merges the entries in order on `base`. `skipped`: those that conflict. `left`: those it did not come to, with the reason. */
-async function place(git: TrainGit, merger: Merger, state: string, base: Commit, entries: Entry[], plain: Set<number>, help: BuildHelp, stopAt: number) {
+async function place(git: TrainGit, merger: Merger, state: string, base: Commit, entries: Entry[], plain: Set<number>, waits: Waits | null, help: BuildHelp, stopAt: number) {
   const line = { tip: base, placed: [] as Placed[], skipped: [] as Entry[], left: new Map<number, string>(), person: new Set<number>() };
   let from = 0;
   const saved = await git.git.git(["log", "-z", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B", state, `^${base.sha}`]);
@@ -174,6 +179,8 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
     for (const entry of entries.slice(0, from)) {
       const had = kept.get(entry.sha);
       if (had) line.placed.push({ entry, carSide: had.carSide });
+      // It conflicted, or needs a lockfile: which of the two was not saved, and a later car finds a conflict again.
+      else if (waits) line.left.set(entry.id, waits.why);
       else line.skipped.push(entry);
     }
     const last = made.at(-1)?.[0];
@@ -199,6 +206,10 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
       }
     }
     if (!tree) { line.skipped.push(entry); continue; }
+    if (waits && (carSide || (await git.git.must(["diff", "--name-only", "--no-renames", "-z", line.tip.tree, tree])).split("\0").some(waits.needsLock))) {
+      line.left.set(entry.id, waits.why);
+      continue;
+    }
     const message = `Merge pull request #${entry.pr}\n${note}${carSide ? `\n${CAR_SIDE}` : ""}`.trimEnd();
     line.tip = { sha: await git.write(tree, [line.tip.sha, entry.sha], message, entry.approval.at), tree };
     line.placed.push({ entry, carSide });

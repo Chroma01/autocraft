@@ -23,7 +23,7 @@ import { TrainWrites } from "../src/train/github.ts";
 import { mergeCommitsAllowed } from "../src/train/parts.ts";
 import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
-import { failureOf, ranAll, readFailure } from "../src/train/logs.ts";
+import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
 import { pinsOf } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
@@ -506,8 +506,8 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const base = s.commit("refs/heads/main", { "Cargo.toml": "[workspace]\n", "Cargo.lock": "0\n" }, s.base);
   const entries = [1, 2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/head`, id === 1 ? { "x.txt": "x\n" } : { [`crates/c${id}/Cargo.toml`]: `[package]\nname = "c${id}"\n` }, base) }));
   let builds = 0;
-  const made = async (run: Parameters<typeof pinsOf>[2], some = entries, key = `build ${++builds}`, patienceMs?: number, requestedAt = Date.now()) => {
-    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, { key, requestedAt }, run, patienceMs) };
+  const made = async (run: Parameters<typeof pinsOf>[2], some = entries, key = `build ${++builds}`, patienceMs?: number) => {
+    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, { key }, run, patienceMs) };
     return build(s.reach.git, { on: base, sync: null, entries: some.map((one) => one.id), probe: null, resolutions: [] }, some, help);
   };
   const same = value(await made(async () => lock("0\n")));
@@ -519,12 +519,29 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const late = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, "late", 0));
   assert.deepEqual([late.placed, late.conflicts], [[1], []], "after 15 minutes the car goes without the entries that need a lockfile");
   assert.equal((await made(async () => ({ unknown: "the sandbox was lost" }), entries.slice(1), "late", 0)).is, "unknown", "and those alone wait on");
-  const tried = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, "tried by other processes", undefined, Date.now() - 60 * 60_000));
-  assert.deepEqual(tried.placed, [1], "a process that has not asked before does not start the wait of an old build again");
+  // The second conflicts with the first, and the third with the second: each would merge once the one before it is left out.
+  const chain = [2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/chain`, { "Cargo.toml": `[workspace]\nresolver = "${id}"\n` }, base) }));
+  const chained = value(await made(async () => ({ unknown: "the sandbox was lost" }), [entries[0]!, ...chain], "chain", 0));
+  assert.deepEqual([chained.placed, chained.conflicts], [[1], []], "all that need a lockfile are left out");
+  const slow = value(await made(async (_env, _tip, _targets, until) => (until - Date.now() > 8 * 60_000 ? lock("0\n") : { unknown: "the job has not ended" })));
+  assert.equal(slow.placed.length, 4, "a job has the time that one takes, also after others gave no answer");
   assert.equal(value(await made(async () => lock("0\n"), entries.slice(1))).placed.length, 3);
   const has3 = async (tip: string) => (await s.reach.git.git.must(["ls-tree", "-r", "--name-only", tip])).includes("crates/c3/");
   const broken = value(await made(async (_env, tip) => (await has3(tip) ? { broken: "failed to select a version" } : lock("0\n"))));
   assert.deepEqual([broken.placed, broken.conflicts.map((one) => one.entry)], [[1, 2, 4], [3]]);
+});
+
+test("a build that goes on after it was stopped tells an entry that waits for a lockfile from a conflict", async () => {
+  const s = await setup();
+  const files: Record<string, string>[] = [{ "Cargo.toml": "one\n" }, { "Cargo.toml": "two\n", "y.txt": "two\n" }, { "y.txt": "three\n" }];
+  const entries = files.map((changed, i) => ({ ...s.entry(i + 1, {}), sha: s.commit(`refs/pull/${i + 1}/head`, changed, s.base) }));
+  const wait: Awaited<ReturnType<BuildHelp["pins"]>> = { is: "wait", entries: [1], needsLock: (path) => path === "Cargo.toml", why: "no lockfile" };
+  const run = (...steps: Awaited<ReturnType<BuildHelp["pins"]>>[]) => build(s.reach.git, { on: s.base, sync: null, entries: [1, 2, 3], probe: null, resolutions: [] }, entries,
+    { mark: () => "", resolutions: async () => known([]), personOnly: () => false, pinOnly: async () => null, pins: async () => steps.shift()! });
+  assert.equal((await run(wait, { is: "unknown", why: "stopped" })).is, "unknown");
+  const resumed = value(await run(wait, { is: "none" }));
+  assert.deepEqual([resumed.placed, resumed.conflicts], [[3], []]);
+  assert.deepEqual(value(await run(wait, { is: "none" })), resumed, "as one that was never stopped");
 });
 
 test("a model names only entries of the car, and only those it is sure of", () => {
@@ -572,22 +589,26 @@ test("a job runs in one of the processes: another one waits for it, reads its re
   assert.equal(await store.intents(s.reach.db, first, [{ do: "job", why: "", job }], Date.now()), true);
   let started = 0;
   const process = (work: () => Promise<Done>) => {
-    const act = actOf({ reach: s.reach, holdMs: 300, work: () => { started++; return work(); } });
-    return async () => { let wake = () => {}; const woken = new Promise<void>((done) => { wake = done; }); await act.perform([], await rows(), Date.now(), wake); return woken; };
+    const act = actOf({ reach: s.reach, holdMs: 1000, work: () => { started++; return work(); } });
+    // Ends with the pass; `ended`, once a job that it started has written its result.
+    return async () => { let wake = () => {}; const ended = new Promise<void>((done) => { wake = done; }); await act.perform([], await rows(), Date.now(), wake); return { ended }; };
   };
   const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
   let end: (done: Done) => void = () => {};
   const [one, two] = [process(() => new Promise((done) => { end = done; })), process(async () => known([{ is: "job", key: "k", result }]))];
   const result = { tip: { sha: s.base, tree: "t" }, base: { sha: s.base, tree: "t" }, sync: null, pin: null, placed: [], contained: [], conflicts: [] };
-  const woken = await Promise.race([one().then(() => "ended"), later(700).then(() => "runs")]);
-  await Promise.race([two(), later(50)]);
+  const { ended } = await one();
+  const woken = await Promise.race([ended.then(() => "ended"), later(1500).then(() => "runs")]);
+  await two();
   assert.deepEqual([woken, started], ["runs", 1], "it is held for as long as it runs");
   end(unknown("killed"));
-  await later(200);
+  await ended;
   const failed = (await rows()).waits.find((wait) => wait.what === "job:k")!;
   assert.deepEqual([failed.tries, failed.last?.text, failed.nextAt > Date.now() + 10_000], [1, "killed", true], "its try is written by itself");
   await s.w.db.prepare("UPDATE train_waits SET next_at = 0").run();
-  await two();
+  const again = await two();
+  assert.equal(started, 2, "the other one takes it over");
+  await again.ended;
   const done = await rows();
   assert.deepEqual([started, done.jobs[0]!.result, done.waits], [2, result, []]);
 });
@@ -608,4 +629,10 @@ test("a car's own PR is reviewed, labelled, triaged and queued by nobody, also b
   assert.deepEqual([(await loadOwnIntegration(s.reach.db, ["app"])).size, await idle()], [0, 1]);
   await s.w.db.prepare("INSERT INTO merge_batches (repo, branch, state, base_sha, commit_sha, train_car, created_at, updated_at) VALUES ('app', ?, 'checking', 'base', ?, 'c1', ?, ?)").run(carBranch(s.base), s.base, iso(NOW), iso(NOW));
   assert.deepEqual([[...await loadOwnIntegration(s.reach.db, ["app"])], await label(), await idle()], [["app#77"], false, 0]);
+});
+
+test("a log that only says how other jobs ended is told from one with an error of its own", () => {
+  const step = (...printed: string[]) => repeatsOthers(["##[group]Run echo", "test=failure", "##[endgroup]", ...printed, "##[error]Process completed with exit code 1."].map((line) => `2026-01-02T00:00:00.0Z ${line}`).join("\n"));
+  assert.deepEqual([step("lint=success build=cancelled test=failure"), step("##[error]test 3/4 (linux) did not pass", "test 4/4 (linux) did not run: the change selects none of its tests")], [["build", "test"], ["test 3/4 (linux)"]]);
+  assert.deepEqual([step(), step("lint=success"), step("test=failure", "disk full"), step("##[group]docs", "disk full", "##[endgroup]", "test=failure")], [[], [], [], []]);
 });

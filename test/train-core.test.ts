@@ -1,6 +1,7 @@
 // The merge train's rules. Each test builds what one step knows, and looks at what decide does with it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
 import { FOR_GOOD, due, tried, unanswered } from "../src/train/retry.ts";
 import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
@@ -348,6 +349,25 @@ test("a red base: nobody goes out, a person is told once, and the car lands with
   // A build that names no error cannot be compared with a base that does not build either, so the model may still name the PR.
   const named = { ...verdict("car1", [2]), signature: "test\n(build)" };
   assert.deepEqual(outs(step(oneCar(3, ["build", "build"], { verdicts: [named], tips: [probed("build")] }))), [[2, "culprit"]]);
+  // The default branch may run the job on other machines, which GitHub puts into its name. Only a run of the branch itself counts so.
+  const onOther = (base: Tip, more: Check[] = [], wants: string[] = []) => {
+    const s = oneCar(3, [["t1"], ["t1"]], { tips: [{ ...base, checks: known([...(base.checks.is === "known" ? base.checks.value : []).map((one) => ({ ...one, name: "test (own)" })), ...more]) }] });
+    const named = (name: string) => (name === "test" ? "test (ubuntu-24.04)" : name);
+    s.train.expected = s.train.expected.map((one) => ({ ...one, name: named(one.name) }));
+    s.train.expected.push(...wants.map((name) => ({ ...s.train.expected[0]!, name, maySkip: true })));
+    s.tips = s.tips.map((one, i) => (i === 0 && one.checks.is === "known" ? { ...one, checks: known(one.checks.value.map((check) => ({ ...check, name: named(check.name) }))) } : one));
+    return landings(step(s));
+  };
+  const own = full(probed(["t1"]));
+  const byPull = structuredClone(own);
+  if (byPull.checks.is === "known") for (const { attempts } of byPull.checks.value) for (const attempt of attempts) delete attempt.full;
+  const as = (tip: Tip, name: string) => (tip.checks.is === "known" ? tip.checks.value.map((one) => ({ ...one, name })) : []);
+  assert.deepEqual([onOther(own), onOther(byPull), onOther(own, as(own, "test (third)"))], [["1.1"], [], []]);
+  // Nor does it count when it could be the job on another system, or when the job itself ran there and passed.
+  assert.deepEqual([onOther(own, [], ["test (windows-latest)"]), onOther(own, as(full(probed("ok")), "test (ubuntu-24.04)"))], [[], []]);
+  // It never stands for a check of the car.
+  const want = { ...snapshot({}).train, expected: [{ name: "test (ubuntu-24.04)", app: as(own, "x")[0]!.app, usualMs: MIN }] };
+  assert.equal(readChecks(as(full(probed("ok")), "test (own)"), null, want, new Map(), NOW, () => false).passes, false);
   // A flaky test of the base that passed when it ran again is no part of the baseline.
   assert.deepEqual(landings(step(oneCar(3, [["t1"], ["t1"]], { tips: [probed(["t1"], "ok")] }))), []);
   // Of two runs of the same code the one that ended last counts, in whatever order they are read.
@@ -369,6 +389,20 @@ test("a job that stopped before its last test never passes by the baseline, give
   // The base may have stopped before t2, so t2 is not proven to be the car's own.
   const other = { ...oneCar(1, [], { verdicts: [unsure("car1", "test\nt2")] }), tips: [tip("car1", check("test", ["t2"], ["t2"])), stopped(baseRun())] };
   assert.deepEqual([outs(step(other)), pick(step(other), "rerun").length], [[], 1]);
+});
+
+test("a job that only repeats how others ended is judged by those", () => {
+  const passes = (tests: string[], repeats: string[], ...more: Check[]) => {
+    const checks = check("ci / test 1/2 (linux)", tests);
+    const gate = check("ci / gate", "build");
+    for (const { attempts } of gate) for (const attempt of attempts) attempt.failure = known({ stage: "build", tests: [], complete: false, repeats });
+    const train = { ...snapshot({}).train, expected: ["ci / gate", "ci / test 1/2 (linux)"].map((name) => ({ name, app: checks[0]!.app, usualMs: MIN })) };
+    return readChecks([...gate, ...checks, ...more], null, train, new Map([["ci / test 1/2 (linux)\nt1", true]]), NOW, () => false).passes;
+  };
+  assert.deepEqual([passes(["t1"], ["test"]), passes(["t1"], ["test 1/2 (linux)"])], [true, true]);
+  assert.deepEqual([passes(["t1", "t2"], ["test"]), passes(["t1"], ["test"], ...check("ci / lint", "build"))], [false, false]);
+  // It names something that no broken job is: an error of its own, or a job that is not read yet.
+  assert.deepEqual([passes(["t1"], []), passes(["t1"], ["docs"]), passes(["t1"], ["test", "test 2/2 (linux)"])], [false, false, false]);
 });
 
 test("a failure beside one of the baseline still counts, and is the car's own", () => {
@@ -817,6 +851,28 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   const refused = snapshot({ culprits: [entry(9, { state: "out", carId: null, out })], leftovers: ["old"], tips: [tip("old", check("test", ["t1"]))] });
   refused.waits = [tried(undefined, "rerun:old", NOW - 5 * MIN)];
   assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
+});
+
+test("a build that breaks before the test matrix gets its legs: the named entry goes out at once, and nothing passes by the skipped matrix", () => {
+  const [build, web] = ["win / build (w)", "web"];
+  const matrix = "win / ${{ matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, 2) || 'gate' }} (${{ matrix.os }})";
+  const reading = (...checks: Check[][]) => {
+    const s = oneCar(3, ["ok"]);
+    s.train.expected = [build, web, "win / test 1/2 (w)", "win / test 2/2 (w)"].map((name) => ({ name, app: "ci", usualMs: 60 * MIN }));
+    s.tips = [tip("car1", checks.flat())];
+    s.verdicts = [{ sha: "car1", signature: `${build}\n(build)`, source: "model", cause: "entry", entries: [2], confidence: 0.9, reason: "It does not compile.", at: NOW }];
+    s.waits = [tried(undefined, "rerun:car1", NOW - 40 * MIN)];
+    const acts = decide(s, NOW);
+    return { out: acts.flatMap((act) => (act.do === "out" ? [act.entry] : [])), replaced: acts.some((act) => act.do === "job" && act.job.kind === "build"), merged: acts.some((act) => act.do === "merge"), told: acts.some((act) => act.do === "tell" && act.row.key.startsWith("wait:")) };
+  };
+  const nothing = { out: [], replaced: false, merged: false, told: false };
+  const gone = { out: [2], replaced: true, merged: false, told: false };
+  assert.deepEqual(reading(check(build, "build"), check(web, "ok"), check(matrix, "skipped")), gone);
+  assert.deepEqual(reading(check(build, "build", "runs"), check(web, "ok"), check(matrix, "skipped", "skipped").map((one) => ({ ...one, attempts: one.attempts.slice(0, 1) }))), gone, "also while the build runs again");
+  assert.deepEqual(reading(check(build, "build"), check(web, "ok"), check("win / other ${{ matrix.os }}", "skipped")), nothing, "another matrix says nothing of these legs");
+  const old = check(matrix, "skipped", "skipped").map((one) => ({ ...one, attempts: one.attempts.slice(0, 1) }));
+  assert.deepEqual(reading(check(build, "build", "ok"), check(web, "ok"), old), nothing, "repaired: the legs are still to come");
+  assert.deepEqual(reading(check(build, "build", "ok"), check(web, "build"), old), nothing, "also while another job is broken");
 });
 
 test("a job that hangs beside the failure is cancelled first, and the rerun has its whole time from its own start", () => {

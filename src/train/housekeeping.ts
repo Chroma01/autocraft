@@ -160,7 +160,9 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
   if (!one.reading) return true;
   // The pauses between reruns grow only while the wait stays open, so also while one of them runs.
   const { stuck, failed, running } = one.reading;
-  const unproven = failed.some(({ stage }) => stage === "setup") || causes(v, v.line.indexOf(one)).some(({ cause }) => cause === "not reached");
+  // What was skipped behind a failure is no failed setup of its own.
+  const real = failed.filter(({ skipped }) => !skipped);
+  const unproven = (real.length ? real : failed).some(({ stage }) => stage === "setup") || causes(v, v.line.indexOf(one)).some(({ cause }) => cause === "not reached");
   return stuck.length > 0 || failed.some(({ final }) => final) || (running && unproven);
 }
 

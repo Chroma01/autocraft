@@ -283,11 +283,11 @@ test("a statement whose answer is lost fails after the statement timeout and its
 
 test("writes queued on a job's one connection all commit, however long the queue waits in all", { skip: needsPg, timeout: 30_000 }, async () => {
   const t = await testDatabase(SCHEMA);
-  // Each write holds the connection for under the statement timeout; the last waits for the four before it, over twice as long.
-  const db = await connectDb(t.target, { role: "job", migrate: false, statementTimeoutMs: 1_000 });
+  // Each write holds the connection for about half the statement timeout, which leaves a busy machine a second; the last waits for the four before it, over twice as long.
+  const db = await connectDb(t.target, { role: "job", migrate: false, statementTimeoutMs: 2_500 });
   try {
     const writes = Array.from({ length: 5 }, (_, i) => db.write(async () => {
-      await db.prepare("SELECT pg_sleep(0.6)").get();
+      await db.prepare("SELECT pg_sleep(1.3)").get();
       await db.prepare("INSERT INTO t (v) VALUES (?)").run(`w${i}`);
     }));
     const failed = (await Promise.allSettled(writes)).filter((r) => r.status === "rejected").map((r) => String((r as PromiseRejectedResult).reason));

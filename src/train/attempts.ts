@@ -11,12 +11,76 @@ export const broke = (attempt: Attempt | undefined) => ["failed", "timed out", "
 
 export const expectedCheck = (checks: Check[], want: Want) => checks.find((check) => check.name === want.name && check.app === want.app);
 
+/** A job and the machine that a matrix puts behind its name: "gate / test 1/4 (ubuntu-24.04)". */
+const ON_MACHINE = /^(.*) \(([\w.-]+)\)$/;
+const HOSTED = /^(ubuntu|windows|macos)-/;
+const jobOf = (name: string) => ON_MACHINE.exec(name)?.[1] ?? name;
+/**
+ * Whether these are runs of the default branch itself of the job with the name `wanted`, on machines of the repository's owner. It may run
+ * its jobs there instead of on GitHub's machines, and the machine is part of the name.
+ */
+export function isOnOwnMachine(name: string, attempts: Attempt[], wanted: string): boolean {
+  const [here, there] = [ON_MACHINE.exec(name), ON_MACHINE.exec(wanted)];
+  return !!here && !!there && here[1] === there[1] && !HOSTED.test(here[2]!) && HOSTED.test(there[2]!)
+    && attempts.length > 0 && attempts.every(({ full }) => full === true);
+}
+
+/**
+ * The check on a commit of the default branch that ran the job of an expected check on other machines. Only when nothing else could be
+ * meant: one such check, which is not expected itself, and one expected check of that job. It never says that a car's own check ran.
+ */
+export function onOwnMachine(checks: Check[], want: Want, expected: Want[]): Check | undefined {
+  const same = checks.filter(({ app, name, attempts }) => app === want.app && isOnOwnMachine(name, attempts, want.name));
+  const wants = expected.filter(({ app, name }) => app === want.app && jobOf(name) === jobOf(want.name));
+  return same.length === 1 && wants.length === 1 && !expected.some(({ name }) => name === same[0]!.name) ? same[0] : undefined;
+}
+
 /** The job that calls this one: when a reusable workflow is skipped, only the calling job has a check. */
 export const callerOf = (name: string): string => name.split(" / ")[0] ?? name;
 
-/** One that may be skipped has the attempts of its calling job when that was skipped, and no job of the called workflow exists. */
+const EXPRESSION = /\$\{\{.*?\}\}/;
+/** Whether the check with this name is a matrix job that got no legs: GitHub then lists one job, with the expressions still in its name. */
+function standsFor(name: string, leg: string): boolean {
+  const parts = name.split(EXPRESSION);
+  if (parts.length < 2) return false;
+  const [first, last] = [parts[0]!, parts.at(-1)!];
+  if (!leg.startsWith(first)) return false;
+  // Each expression stands for at least one character. The first place where a part fits is the best one, so nothing is tried twice.
+  let at = first.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = leg.indexOf(part, at + 1);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return leg.length - last.length > at && leg.endsWith(last);
+}
+
+/** GitHub skips a job in the second in which the one before it breaks. */
+const AT_ONCE_MS = 5_000;
+/**
+ * The matrix job that this leg would come from, when it was skipped behind a job that broke and is still broken. Once a rerun has repaired
+ * that one, GitHub creates the legs: until then they are missing.
+ */
+function skippedMatrix(ours: Check[], leg: string): Check | undefined {
+  const near = leg.includes(" / ") ? ours.filter(({ name }) => callerOf(name) === callerOf(leg)) : ours;
+  return near.find(({ name, attempts }) => {
+    const skip = attempts.at(-1);
+    if (skip?.state !== "skipped" || !standsFor(name, leg)) return false;
+    return near.some((check) => {
+      const last = check.attempts.findLast(finished);
+      return broke(last) && (last?.endedAt ?? Infinity) <= (skip.endedAt ?? 0) + AT_ONCE_MS;
+    });
+  });
+}
+
+/**
+ * The attempts of an expected check. A leg of a skipped matrix has those of the matrix job. One that may be skipped has the attempts of its calling job when that was skipped,
+ * and no job of the called workflow exists.
+ */
 export function attemptsFor(checks: Check[], want: Want): Attempt[] {
   const own = expectedCheck(checks, want)?.attempts ?? [];
+  const matrix = own.length ? undefined : skippedMatrix(checks.filter(({ app }) => app === want.app), want.name);
+  if (matrix) return matrix.attempts;
   const caller = callerOf(want.name);
   if (own.length || !want.maySkip || checks.some(({ name, app }) => app === want.app && name.startsWith(`${caller} / `))) return own;
   const calling = expectedCheck(checks, { ...want, name: caller })?.attempts ?? [];

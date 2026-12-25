@@ -41,7 +41,7 @@ type Landing = { is: "yes"; pull: number; over: string[] } | { is: "no"; why: st
  */
 export function headAgrees(v: View, at: number): "yes" | "no" | "wait" | "late" | "unknown" {
   const [one, { head, tips, train, waits }] = [v.line[at], v.s];
-  const over = one?.reading?.over ?? [];
+  const over = (one?.reading?.over ?? []).filter(({ repeats }) => !repeats);
   if (!one || !over.length) return "yes";
   if (one.tip?.behind.is !== "known" || head.is !== "known") return "unknown";
   if (one.tip.behind.value !== "content") return "yes";
