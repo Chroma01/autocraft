@@ -5,6 +5,7 @@ import { readChecks, type Statuses } from "./checks-read.ts";
 import { callerOf, finished } from "./attempts.ts";
 import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
+import { runOfProbe } from "./probe.ts";
 import { readPulls } from "./pulls.ts";
 import type { Answer, Commit, Pull, Tip } from "./types.ts";
 
@@ -98,7 +99,8 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise
   const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
   for (const { name, maySkip } of rows.train.expected) if (maySkip) wanted.add(callerOf(name));
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
-    const { pull, clashes } = pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);
+    const probe = await runOfProbe(reach, rows, tip);
+    const { pull, clashes } = probe ? { pull: probe, clashes: false } : pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);
     const [now, state] = await Promise.all([readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted), againstHead(reach, tip, head, clashes)]);
     // A run that has ended keeps its result, also while GitHub does not answer.
     const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;

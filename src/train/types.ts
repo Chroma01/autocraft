@@ -42,9 +42,12 @@ export type Attempt = {
   startedAt: number | null; endedAt: number | null;
   /** Read from the log; null unless the state is "failed". */
   failure: Answer<Failure> | null;
+  /** The run chose no jobs or tests by changed files (an event other than pull_request). Missing: it may have left some out. */
+  full?: true;
 };
-/** Every attempt of one check on one commit, oldest first. */
-export type Check = { name: string; app: string; attempts: Attempt[] };
+/** Every attempt of one check on one commit, oldest first. `workflow` is the path of the workflow file that runs it, once known. */
+export type Check = { name: string; app: string; attempts: Attempt[]; workflow?: string };
+/** What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on. */
 export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number };
 
 /** What is known about one commit. Cars with the same tip share it. */
