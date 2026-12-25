@@ -201,16 +201,16 @@ export class TrainWrites {
     const state = now.value.find((one) => one.number === pull)?.state;
     if (state === "MERGED") return known(null);
     if (state !== "OPEN") return state ? refused(`PR ${pull} is closed`) : unknown(`GitHub's answer does not have PR ${pull} at ${sha}`);
-    const grant = await this.landing(this.chain(sha));
+    const [grant, checkOn, posted] = await db.together(() => Promise.all([this.landing(this.chain(sha)), mergeCheckOn(db, repo), loadMergeCheck(db, repo, pull)]));
     if (grant.is !== "known") return grant;
     const land = () => (over.length ? this.landOver(sha, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
-    if (!await mergeCheckOn(db, repo)) return land();
+    if (!checkOn) return land();
     // A rule may let only a commit in that has AutoCraft's own merge check.
-    const check = landingCheck(db, this.w, grant.value, exec, (await loadMergeCheck(db, repo, pull)) ?? null, { repo, number: pull, head: sha, text: "Merges now" });
+    const check = landingCheck(db, this.w, grant.value, exec, posted ?? null, { repo, number: pull, head: sha, text: "Merges now" });
     const group = await beginGroup(this.w, [check.planned]);
-    const posted = await inGroup(group, check.post);
+    const done = await inGroup(group, check.post);
     await endGroup(this.w, group, { statements: check.rows(), locks: [] });
-    const merged = posted.ok ? await land() : unknown(`the merge check could not be posted: ${posted.reason}`);
+    const merged = done.ok ? await land() : unknown(`the merge check could not be posted: ${done.reason}`);
     if (merged.is === "refused") await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });
     return merged;
   }

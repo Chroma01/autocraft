@@ -16,6 +16,8 @@ import { engineAdapter } from "../src/train/engine.ts";
 import { known } from "../src/train/git.ts";
 import type { Built } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
+import { UNREAD } from "../src/data/train/cars.ts";
+import { carBranch } from "../src/train/io.ts";
 import { current as step } from "./budgets/job-worlds.ts";
 import { warmHandle } from "./budgets/budget.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -37,13 +39,14 @@ afterEach(async () => { step.run = null; for (const one of close.splice(0)) awai
 
 /** GitHub and git over the commits that a test makes; every check of a car's commit ends as `ci` says. */
 function outside(ci: { state: "success" | "failure" | null }) {
-  const main = { sha: hash("main") };
+  const main = { sha: hash("main") }, landed = new Set<string>();
   const pulls: { number: number; ref: string; head: string; state: string }[] = [];
   const said: string[] = [];
   const exec: Exec = async (cmd, args) => {
     const what = `${cmd} ${args.join(" ")}`;
     said.push(what);
     if (/git\/ref\/heads\/main$/.test(what)) return ok({ object: { sha: main.sha } });
+    if (/-X (POST|PATCH) .*check-runs/.test(what)) return ok({ id: 7 });
     if (/check-runs/.test(what)) {
       const runs = ci.state === null ? [] : [{ id: 1, name: "test", status: "completed", conclusion: ci.state, started_at: new Date(Date.now() - 20 * MIN).toISOString(), completed_at: new Date(Date.now() - 10 * MIN).toISOString(), details_url: "https://github.com/x/y/actions/runs/1/job/1", app: { slug: "github-actions" }, check_suite: { id: 1 } }];
       return ok({ total_count: runs.length, check_runs: runs });
@@ -53,7 +56,13 @@ function outside(ci: { state: "success" | "failure" | null }) {
       pulls.push({ number: 900 + pulls.length, ref, head: ref.split("/")[1]!, state: "OPEN" });
       return ok("https://github.com/x/y/pull/900");
     }
-    if (/PUT .*\/merge/.test(what)) { pulls.find((one) => what.includes(`/pulls/${one.number}/merge`))!.state = "MERGED"; return ok({ merged: true }); }
+    if (/PUT .*\/merge/.test(what)) {
+      const pull = pulls.find((one) => what.includes(`/pulls/${one.number}/merge`))!;
+      pull.state = "MERGED";
+      landed.add(pull.head);
+      main.sha = hash("main", pull.head);
+      return ok({ merged: true });
+    }
     return ok(/comment/.test(what) ? "https://github.com/x/y/pull/1#issuecomment-1" : {});
   };
   const querier = {
@@ -70,17 +79,17 @@ function outside(ci: { state: "success" | "failure" | null }) {
   };
   const git = {
     repo: "app", async have(shas: string[]) { return new Map(shas.map((sha) => [sha, known(null)])); }, commitOf: async (sha: string) => known({ sha, tree: `tree-${sha}` }),
-    contains: async (_: string, sha: string) => known(sha === main.sha), among: async () => known(new Set<string>()), remoteHead: async (ref: string) => known(ref.split("/")[1] ?? main.sha), git: {},
+    contains: async (_: string, sha: string) => known(sha === main.sha || landed.has(sha)), among: async () => known(new Set<string>()), remoteHead: async (ref: string) => known(ref.split("/")[1] ?? main.sha), git: {},
   };
   return { exec, querier, git, pulls, said };
 }
 
 /** Repo "app" run by the new train, with `n` approved PRs. `pass` runs one whole merge job and tells what it cost. */
-async function setup(n: number, o: { conflicts?: number } = {}) {
+async function setup(n: number, o: { conflicts?: number; person?: boolean; check?: boolean } = {}) {
   const w = await (await world()).repo(), prs = Array.from({ length: n }, (_, i) => i + 1);
   const { db } = w;
   for (const pr of prs) await w.pr(pr, { head: commit(pr) });
-  await db.run(db.k.insertInto("item_state").values(prs.map((pr) => ({
+  if (n) await db.run(db.k.insertInto("item_state").values(prs.map((pr) => ({
     repo: "app", number: pr, kind: "pr", state: "waiting", goal: "merge", approved_by: "mira", approved_at: T0, accepted_head: commit(pr), wait_kind: "ci", wait_ref: "queue:app", wait_since: T0,
     wait_detail: JSON.stringify({ head: commit(pr), running: [], failed: [] }), merge_head: commit(pr), merge_mode: "batch", merge_queued_at: T0, updated_at: T0,
   })) as never));
@@ -90,6 +99,7 @@ async function setup(n: number, o: { conflicts?: number } = {}) {
   await saveSettings(db, [
     { key: REPO_SETTINGS.mergeEngine.name, repo: "app", value: "new" },
     { key: REPO_SETTINGS.mergeExpected.name, repo: "app", value: JSON.stringify([{ name: "test", app: "github-actions", usualMs: 10 * MIN }]) },
+    ...(o.check ? [{ key: REPO_SETTINGS.mergeCheck.name, repo: "app", value: "on" }] : []),
   ], "test");
   const own = await connectDb(await testRedirect()!(w.file), { idleConnectionMs: 0 });
   close.push(async () => { await own.close(); await w.close(); });
@@ -100,7 +110,7 @@ async function setup(n: number, o: { conflicts?: number } = {}) {
   const act = actOf({ reach, async work(_, rows, job) {
     if (job.kind !== "build") return new Promise(() => {});
     const { on, entries } = job.input, sha = hash(on, entries), bad = entries.slice(entries.length - (o.conflicts ?? 0));
-    const result: Built = { tip: { sha, tree: `tree-${sha}` }, base: { sha: on, tree: `tree-${on}` }, sync: null, pin: null, placed: entries.filter((id) => !bad.includes(id)), contained: [], conflicts: bad.map((entry) => ({ entry, key: `k${entry}`, paths: ["a.txt"], withEntries: [], personOnly: false })) as never };
+    const result: Built = { tip: { sha, tree: `tree-${sha}` }, base: { sha: on, tree: `tree-${on}` }, sync: null, pin: null, placed: entries.filter((id) => !bad.includes(id)), contained: [], conflicts: bad.map((entry) => ({ entry, key: `k${entry}`, paths: ["a.txt"], withEntries: [], personOnly: !!o.person })) as never };
     return known([{ is: "job", key: job.key, result }]);
   } });
   const adapter = engineAdapter({ parts: async () => ({ act, world: worldOf(reach), now: () => clock.now, strict: async () => known(false) }), log: (line) => console.log(line) });
@@ -132,16 +142,45 @@ async function setup(n: number, o: { conflicts?: number } = {}) {
   return { w, db, own, reach, ci, github, clock, pass };
 }
 
-test("no job of a car's life costs more round trips than a job may, with one PR and with many", { skip }, async () => {
-  for (const n of [3, 100]) {
-    const t = await setup(n);
-    const seen = new Set<string>();
-    for (let i = 0; i < 12 && !t.github.pulls.some((pull) => pull.state === "MERGED"); i++) {
-      const { trips, log, text } = await t.pass();
-      for (const [, what] of log.matchAll(/merge train app: ([a-z ]+) \{/g)) seen.add(what!);
-      if (seen.has("open")) t.ci.state = "success";
-      assert.ok(trips <= JOB_TRIPS_LIMIT, `${n} PRs, job ${i + 1}: ${text}`);
-    }
-    for (const what of ["job", "cars", "open", "merge"]) assert.ok(seen.has(what), `no job did "${what}"`);
+/** Runs jobs until one did `last`, or a car landed; every one of them must stay within the limit. Tells what they did, with what each cost. */
+async function live(t: Awaited<ReturnType<typeof setup>>, name: string, last: string): Promise<Set<string>> {
+  const all = new Set<string>();
+  for (let i = 0; i < 14 && !all.has(last); i++) {
+    const { trips, log, text } = await t.pass();
+    const did = new Set([...log.matchAll(/merge train app: ([a-z ]+) \{/g)].map(([, what]) => what!));
+    for (const what of did) all.add(what);
+    if (did.has("open")) t.ci.state = "success";
+    console.error(`${name}, job ${i + 1}: ${trips} round trips: ${[...did].join(", ") || "nothing"}`);
+    assert.ok(trips <= JOB_TRIPS_LIMIT, `${name}, job ${i + 1}: ${text}`);
   }
+  return all;
+}
+
+test("no job of a car's life costs more round trips than a job may, with few PRs and with many", { skip }, async () => {
+  for (const o of [{ n: 3 }, { n: 3, check: true }, { n: 224 }]) {
+    const did = await live(await setup(o.n, o), JSON.stringify(o), "delete branch");
+    for (const what of ["job", "cars", "open", "merge", "landed", "delete branch"]) assert.ok(did.has(what), `no job did "${what}"`);
+  }
+});
+
+test("nor does one whose build met many conflicts, for sessions or for people", { skip }, async () => {
+  for (const conflicts of [16, 50]) {
+    const did = await live(await setup(conflicts + 10, { conflicts }), `${conflicts} conflicts`, "open");
+    assert.ok(did.has("open"), "no car was made of the others");
+  }
+  const t = await setup(60, { conflicts: 50, person: true });
+  const did = await live(t, "50 PRs out", "delete branch");
+  assert.ok(did.has("tell") && did.has("out"), [...did].join());
+  assert.ok(t.github.said.filter((what) => /comment/.test(what)).length > 10, "comments were sent");
+});
+
+test("nor does one that deletes many branches with an open pull request", { skip }, async () => {
+  const t = await setup(0);
+  for (const n of [1, 2, 3]) {
+    const sha = hash("old", n);
+    await t.db.prepare("INSERT INTO train_tips (repo, sha, tree, answers, branch) VALUES ('app', ?, 't', ?, 1)").run(sha, JSON.stringify(UNREAD));
+    t.github.pulls.push({ number: 800 + n, ref: carBranch(sha), head: sha, state: "OPEN" });
+  }
+  t.ci.state = "success";
+  assert.ok((await live(t, "3 branches", "delete branch")).has("delete branch"));
 });

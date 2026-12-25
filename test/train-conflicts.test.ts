@@ -1,41 +1,63 @@
 // The conflicts a merge train waits for (src/train/judge.ts resolve), asked of the real item core: its reducer and next() start the
-// sessions, which the tests end by hand. git is faked.
+// sessions, which the tests end by hand.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { addResolution } from "../src/data/landing/index.ts";
 import { moveTask, tasksOf } from "../src/data/task/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { testRedirect } from "../src/db/role.ts";
+import { exec } from "../src/github/git.ts";
+import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
-import { known } from "../src/train/git.ts";
+import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
 import { resolve } from "../src/train/judge.ts";
 import type { Entry, Job } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 const EVERY = 30;
-const sha = (letter: string, n: number) => `${n}`.padStart(8, "0").padEnd(40, letter);
-let w: World | null = null;
-afterEach(() => w?.close());
+let close: (() => unknown)[] = [];
+const cleanUp = async () => { for (const one of close.splice(0)) await one(); };
+afterEach(cleanUp);
 
-/** Queued PRs 1 to n whose entries conflict with cars; `job` waits for the resolution of the conflict of a PR with a car's base. */
+/** Queued PRs 1 to n, which all write the same line. `car(x)`: a commit that writes it too. `job` waits for the resolution of a PR's conflict with one. */
 async function setup(n: number) {
-  w = await (await world()).repo();
+  const w: World = await (await world()).repo(), dir = mkdtempSync(join(tmpdir(), "train-conflicts-"));
+  close.push(() => w.close(), () => rmSync(dir, { recursive: true, force: true }));
   const { db } = w, prs = Array.from({ length: n }, (_, i) => i + 1);
-  for (const pr of prs) await w.pr(pr, { head: sha("a", pr) });
+  const clone = new BatchGit(exec, dir, "app");
+  await clone.init();
+  let mark = 0;
+  const commit = (text: string, parent?: string): string => {
+    const env = { ...process.env, GIT_DIR: clone.dir }, ref = `refs/heads/c${++mark}`;
+    execFileSync("git", ["fast-import", "--quiet"], { env, input: `commit ${ref}\ncommitter A <a@example.com> ${1_700_000_000 + mark} +0000\ndata 1\nc\n${parent ? `from ${parent}\n` : ""}M 100644 inline a.txt\ndata ${text.length}\n${text}\n` });
+    return execFileSync("git", ["rev-parse", ref], { env, encoding: "utf8" }).trim();
+  };
+  const main = commit("main\n"), heads = new Map(prs.map((pr) => [pr, commit(`pr ${pr}\n`, main)])), head = (pr: number) => heads.get(pr)!;
+  const car = (text: string) => commit(`car ${text}\n`, main);
+  for (const pr of prs) await w.pr(pr, { head: head(pr) });
   await db.run(db.k.insertInto("item_state").values(prs.map((pr) => ({
-    repo: "app", number: pr, kind: "pr", state: "waiting", goal: "merge", approved_by: "mira", approved_at: T0, accepted_head: sha("a", pr), wait_kind: "ci", wait_ref: "queue:app", wait_since: T0,
-    wait_detail: JSON.stringify({ head: sha("a", pr), running: [], failed: [] }), merge_head: sha("a", pr), merge_mode: "batch", merge_queued_at: T0, updated_at: T0,
+    repo: "app", number: pr, kind: "pr", state: "waiting", goal: "merge", approved_by: "mira", approved_at: T0, accepted_head: head(pr), wait_kind: "ci", wait_ref: "queue:app", wait_since: T0,
+    wait_detail: JSON.stringify({ head: head(pr), running: [], failed: [] }), merge_head: head(pr), merge_mode: "batch", merge_queued_at: T0, updated_at: T0,
   })) as never));
   await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   await saveSettings(db, [{ key: REPO_SETTINGS.mergeEngine.name, repo: "app", value: "new" }], "test");
-  const entries = prs.map((pr) => ({ id: pr, pr, sha: sha("a", pr), seq: pr, state: "waiting" }) as Entry);
+  const entries = prs.map((pr) => ({ id: pr, pr, sha: head(pr), seq: pr, state: "waiting" }) as Entry);
   const jobs: Job[] = [];
-  // A resolution fits the conflict it was made for: the one with its base.
-  const git = { repo: "app", git: { keptCommit: async () => "kept" }, conflictOf: async (base: string, head: string) => known({ clean: false, key: `${base}@${head}`, changes: [] }) };
-  const reach = { db, git, log: () => {} } as unknown as Reach;
-  const job = (pr: number, base: string): Promise<string> => {
-    const key = `${base}@${sha("a", pr)}`, requestedAt = Date.now() - 1;
+  const git = new TrainGit(clone, "app", { name: "AutoCraft", email: "autocraft@example.com" });
+  /** One process of the service. A killed one hears nothing of the database any more. */
+  const processOf = () => {
+    let dead = false;
+    const own = new Proxy(db, { get: (at, name) => { const is = Reflect.get(at, name, at); return dead ? () => new Promise(() => {}) : typeof is === "function" ? is.bind(at) : is; } });
+    return { reach: { db: own, git, log: () => {} } as unknown as Reach, kill: () => { dead = true; } };
+  };
+  const only = processOf();
+  const job = (pr: number, base: string, { reach } = only): Promise<string> => {
+    const key = `${base}@${head(pr)}`, requestedAt = Date.now() - 1;
     jobs.push({ key: `build:${key}`, requestedAt, kind: "build", input: {}, result: { tip: { sha: base }, conflicts: [{ entry: pr, key }] } } as unknown as Job);
     const rows = { repo: "app", entries, jobs } as unknown as Rows;
     return resolve(reach, rows, { key: `resolution:${key}`, requestedAt, kind: "resolution", input: { entry: pr, key }, result: null } as never, EVERY).then((done) => JSON.stringify(done));
@@ -47,15 +69,15 @@ async function setup(n: number) {
   };
   /** A session ends with its merge onto its base. */
   const end = async (task: { id: number; trigger: { base?: string | null } }, pr: number) => {
-    await addResolution(db, { repo: "app", number: pr, head: sha("a", pr) }, { base: task.trigger.base!, commit: sha("c", task.id), taskId: task.id, at: new Date().toISOString() });
+    await addResolution(db, { repo: "app", number: pr, head: head(pr) }, { base: task.trigger.base!, commit: commit(`pr ${pr} on ${task.trigger.base}\n`, task.trigger.base!), taskId: task.id, at: new Date().toISOString() });
     await moveTask(db, task.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "pushed", result: { summary: "resolved" } });
   };
-  return { db, reach, job, sessions, until, end };
+  return { db, car, job, processOf, sessions, until, end };
 }
 
 test("a PR whose second conflict comes while its first session runs gets a second session, on the second base", async () => {
   const t = await setup(1);
-  const [one, two] = [sha("d", 1), sha("d", 2)];
+  const [one, two] = [t.car("one"), t.car("two")];
   const first = t.job(1, one);
   const running = await t.until("the first session", async () => (await t.sessions(1))[0]);
   const second = t.job(1, two);
@@ -65,29 +87,56 @@ test("a PR whose second conflict comes while its first session runs gets a secon
   assert.match(await first, /"resolved":true/);
   const next = await t.until("the second session", async () => (await t.sessions(1))[1]);
   assert.equal(next.trigger.base, two);
-  // A process that died after it asked asks again: the core has heard it.
-  await new Promise((later) => setTimeout(later, 5 * EVERY));
   await t.end(next, 1);
   assert.match(await second, /"resolved":true/);
   assert.equal((await t.sessions(1)).length, 2);
 });
 
+test("a process that dies between two rounds leaves the conflict to the next one, which starts no session twice", async () => {
+  const t = await setup(1);
+  const [one, two] = [t.car("one"), t.car("two")], [first, next] = [t.processOf(), t.processOf()];
+  void t.job(1, one, first);
+  void t.job(1, two, first);
+  const running = await t.until("the first session", async () => (await t.sessions(1))[0]);
+  first.kill();
+  const other = running.trigger.base === one ? two : one;
+  await t.end(running, 1);
+  assert.match(await t.job(1, running.trigger.base!, next), /"resolved":true/);
+  const [again, twice] = [t.job(1, other, next), t.job(1, other, t.processOf())];
+  const last = await t.until("the second session", async () => (await t.sessions(1))[1]);
+  await new Promise((later) => setTimeout(later, 5 * EVERY));
+  await t.end(last, 1);
+  for (const done of [again, twice]) assert.match(await done, /"resolved":true/);
+  assert.equal((await t.sessions(1)).length, 2);
+});
+
+test("a conflict whose sessions end without a resolution that fits goes to a person after two", async () => {
+  const t = await setup(1), base = t.car("one");
+  const done = t.job(1, base);
+  for (const i of [0, 1]) {
+    const session = await t.until(`session ${i + 1}`, async () => (await t.sessions(1))[i]);
+    await moveTask(t.db, session.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "nothing-to-do", result: { summary: "nothing" } });
+  }
+  assert.match(await done, /"resolved":false/);
+  assert.equal((await t.sessions(1)).length, 2);
+});
+
 test("a round over many conflicts costs the database what a round over one does", { skip: testRedirect() ? false : "round trips are counted on Postgres only" }, async () => {
   const cost = async (n: number) => {
-    const t = await setup(n);
+    const t = await setup(n), base = t.car("one");
     const all: Promise<string>[] = [];
     const trips = async (run: () => Promise<unknown>) => (await t.db.meter(run)).stats.roundTrips;
     const asked = await trips(async () => {
-      for (let pr = 1; pr <= n; pr++) all.push(t.job(pr, sha("d", 1)));
+      for (let pr = 1; pr <= n; pr++) all.push(t.job(pr, base));
       await t.until("every session", async () => Number((await t.db.prepare("SELECT count(*) AS n FROM tasks WHERE kind = 'conflict'").get<{ n: number }>())!.n) === n);
     });
     for (let pr = 1; pr <= n; pr++) await t.end((await t.sessions(pr))[0]!, pr);
     await Promise.all(all);
-    await w!.close(); w = null;
+    await cleanUp();
     return asked;
   };
   await cost(1);
-  const [one, many] = [await cost(1), await cost(16)];
-  console.error(`asking for 1 conflict: ${one} round trips; for 16: ${many}`);
-  assert.ok(many <= one + 10, `${many} round trips for 16 conflicts, ${one} for one`);
+  const [one, many] = [await cost(1), await cost(50)];
+  console.error(`asking for 1 conflict: ${one} round trips; for 50: ${many}`);
+  assert.ok(many <= one + 10, `${many} round trips for 50 conflicts, ${one} for one`);
 });
