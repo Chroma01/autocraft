@@ -464,6 +464,17 @@ export async function loadWriteTries(db: Db, w: { action: string; target: string
   return rows.map((r) => ({ id: Number(r.id), at: r.at, details: parseDetails(r.details) ?? {} }));
 }
 
+/** loadWriteTries of several writes with one key each, in their order. 1 statement. */
+export async function loadWriteTriesMany(db: Db, writes: readonly { action: string; target: string; key: string }[]): Promise<{ id: number; at: string; details: Details }[][]> {
+  if (!writes.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom(AUDIT).select((eb) => [kx.rowid(AUDIT).as("id"), "at", "action", "target", "details", kx.jsonText(db, valid(db, eb), "$.writeKey").as("key")]).$narrowType<{ details: string }>()
+    .where((eb) => kx.inList(db, "target", [...new Set(writes.map((w) => w.target))])).where((eb) => kx.inList(db, "action", [...new Set(writes.map((w) => w.action))]))
+    .where((eb) => kx.inList(db, kx.jsonText(db, valid(db, eb), "$.writeKey"), [...new Set(writes.map((w) => w.key))]))
+    .orderBy(kx.rowid(AUDIT), "desc"));
+  return writes.map((w) => rows.filter((r) => r.action === w.action && r.target === w.target && r.key === w.key).map((r) => ({ id: Number(r.id), at: r.at, details: parseDetails(r.details) ?? {} })));
+}
+
 /**
  * The URLs and ids of what the writes on `target`, or of the action on any target, made since `since` (and a little earlier: a row holds
  * the time its write began): a write whose answer was lost made none of them.

@@ -3,9 +3,10 @@
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { resolutionsOfHeads } from "../data/landing/index.ts";
 import { loadBlames } from "../data/train/index.ts";
-import { tasksOf } from "../data/task/index.ts";
+import { allTasksOf } from "../data/task/index.ts";
 import { isTrustPath } from "../core/trust-paths.ts";
-import { emit } from "../item/events.ts";
+import type { ItemEvent } from "../item/contract.ts";
+import { emitTogether } from "../item/events.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
 import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/train/culprit-ask.ts";
 import { isLicenceOrOwnership } from "../task/protected.ts";
@@ -22,6 +23,8 @@ type Of<K extends Job["kind"]> = Extract<Job, { kind: K }>;
 export type Done = Answer<Result[]>;
 
 const LOOK_EVERY_MS = 10_000;
+/** A session takes minutes, so the conflicts that wait for one are looked at less often. */
+const RESOLUTIONS_EVERY_MS = 60_000;
 /** A resolution is a session's work. After this long its wait is written, so that people hear of one that never comes. */
 const RESOLUTION_MS = 30 * 60_000;
 const LOG_CHARS = 6000;
@@ -90,10 +93,18 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   }
 }
 
+type Stored = Awaited<ReturnType<typeof resolutionsOfHeads>>;
+const headOf = (entry: Entry) => `${entry.pr}@${entry.sha}`;
+
+/** What the rows say of the conflicts of these entries: when each went out as a culprit, and the resolutions stored at its commit. 1 round trip. */
+const conflictRows = (reach: Reach, entries: readonly Entry[]) => reach.db.together(() => Promise.all([
+  loadBlames(reach.db, reach.git.repo, entries.map((entry) => entry.pr)),
+  resolutionsOfHeads(reach.db, reach.git.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha }))),
+]));
+
 /** The stored resolution of this conflict, made on any commit: its changes, or null. */
-async function resolutionOf(reach: Reach, entry: Entry, key: string, blamedAt: number) {
-  const stored = (await resolutionsOfHeads(reach.db, reach.git.repo, [{ number: entry.pr, head: entry.sha }])).get(`${entry.pr}@${entry.sha}`) ?? [];
-  for (const one of stored) {
+async function resolutionOf(reach: Reach, entry: Entry, key: string, blamedAt: number, stored: Stored) {
+  for (const one of stored.get(headOf(entry)) ?? []) {
     if (Date.parse(one.at) <= blamedAt || await reach.git.git.keptCommit(one.commit, one.remote, one.branch) !== "kept") continue;
     const found = await reach.git.conflictOf(one.base, entry.sha, `${one.commit}^{tree}`);
     if (found.is === "known" && !found.value.clean && key.startsWith(found.value.key)) return found.value.changes;
@@ -102,10 +113,10 @@ async function resolutionOf(reach: Reach, entry: Entry, key: string, blamedAt: n
 }
 
 export async function helpFor(reach: Reach, entries: readonly Entry[], asked = Date.now()): Promise<BuildHelp> {
-  const blamed = await loadBlames(reach.db, reach.git.repo, entries.map((entry) => entry.pr));
+  const [blamed, stored] = await conflictRows(reach, entries);
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
-    resolution: (entry, key) => resolutionOf(reach, entry, key, blamed.get(entry.pr)?.last ?? 0),
+    resolution: (entry, key) => resolutionOf(reach, entry, key, blamed.get(entry.pr)?.last ?? 0, stored),
     personOnly: (paths) => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path)),
     pinOnly: pinOnlyOf(reach),
     pins: pinsOf(reach, asked),
@@ -113,25 +124,61 @@ export async function helpFor(reach: Reach, entries: readonly Entry[], asked = D
   };
 }
 
+/** A conflict whose resolution a job waits for. */
+type Conflict = { key: string; conflict: string; entry: Entry; base: string | null; requestedAt: number; stop: number; end: (done: Done) => void };
+/** The conflicts of a repo that this process waits for. One loop asks for all of them, so that what it reads does not grow with them. */
+type Waiting = { all: Set<Conflict>; running: boolean; hurry: () => void };
+const waiting = new WeakMap<Reach["db"], Map<string, Waiting>>();
+const resolved = (key: string, ok: boolean, why: string): Done => known([{ is: "job", key, result: { resolved: ok, why } }]);
+
 /** Asks the item core for a session that resolves the conflict, and waits for it. */
-export async function resolve(reach: Reach, rows: Rows, { key, input, requestedAt }: Of<"resolution">): Promise<Done> {
-  const { db } = reach;
-  const done = (resolved: boolean, why: string): Done => known([{ is: "job", key, result: { resolved, why } }]);
-  if (input.key.startsWith(LOCK_KEY)) return done(false, lockReason(input.key));
+export async function resolve(reach: Reach, rows: Rows, { key, input, requestedAt }: Of<"resolution">, every = RESOLUTIONS_EVERY_MS): Promise<Done> {
+  if (input.key.startsWith(LOCK_KEY)) return resolved(key, false, lockReason(input.key));
   const entry = rows.entries.find((one) => one.id === input.entry);
   if (!entry) return unknown(`entry ${input.entry} is not in the train any more`);
-  const base = rows.jobs.flatMap((job) => (job.kind === "build" && job.result?.conflicts.some((one) => one.entry === entry.id && one.key === input.key) ? [job.result.tip.sha] : [])).at(-1);
-  const blamedAt = (await loadBlames(reach.db, reach.git.repo, [entry.pr])).get(entry.pr)?.last ?? 0;
-  const item = { repo: rows.repo, number: entry.pr };
-  for (const stop = Date.now() + RESOLUTION_MS; ; await pause(LOOK_EVERY_MS)) {
-    if (await resolutionOf(reach, entry, input.key, blamedAt)) return done(true, "resolved by a session");
-    if (!base) return unknown("the build that met the conflict is gone");
-    const tasks = (await tasksOf(db, item)).filter((task) => task.kind === "conflict" && task.trigger.base === base && Date.parse(task.createdAt) >= requestedAt);
-    const failed = tasks.filter((task) => task.outcome === "failed").length;
-    const live = tasks.some((task) => task.state === "queued" || task.state === "running");
-    if (!live && failed >= TRIES) return done(false, `${failed} sessions could not resolve the conflict with the PRs before it.`);
-    // The key makes the event one of its kind, so asking again changes nothing.
-    if (!tasks.length) await emit(db, { item, at: new Date().toISOString(), key: `train-resolution:${key}`, kind: "merge-event", event: { kind: "needs-resolution", item, head: entry.sha, base } });
-    if (Date.now() >= stop) return unknown("the session that resolves the conflict has not ended");
+  const base = rows.jobs.flatMap((job) => (job.kind === "build" && job.result?.conflicts.some((one) => one.entry === entry.id && one.key === input.key) ? [job.result.tip.sha] : [])).at(-1) ?? null;
+  const repos = waiting.get(reach.db) ?? waiting.set(reach.db, new Map()).get(reach.db)!;
+  const here = repos.get(rows.repo) ?? repos.set(rows.repo, { all: new Set(), running: false, hurry: () => {} }).get(rows.repo)!;
+  return new Promise((end) => {
+    here.all.add({ key, conflict: input.key, entry, base, requestedAt, stop: Date.now() + RESOLUTION_MS, end });
+    here.hurry();
+    if (!here.running) void rounds(reach, here, every);
+  });
+}
+
+async function rounds(reach: Reach, here: Waiting, every: number): Promise<void> {
+  here.running = true;
+  const end = (one: Conflict, done: Done) => { if (here.all.delete(one)) one.end(done); };
+  // The jobs of one step are all here before the first round.
+  await pause(0);
+  while (here.all.size) {
+    const seen = [...here.all];
+    await round(reach, seen, end).catch((error: unknown) => { for (const one of seen) end(one, unknown(error)); });
+    if (here.all.size && [...here.all].every((one) => seen.includes(one))) await Promise.race([pause(every), new Promise<void>((next) => { here.hurry = next; })]);
   }
+  here.running = false;
+}
+
+/** One look at all of them, in 1 round trip beside those of the events for the ones nobody works on. */
+async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict, done: Done) => void): Promise<void> {
+  const { db } = reach, { repo } = reach.git;
+  const item = (one: Conflict) => ({ repo, number: one.entry.pr });
+  const [[blamed, stored], tasks] = await db.together(() => Promise.all([conflictRows(reach, all.map((one) => one.entry)), allTasksOf(db, [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()])]));
+  const asks = new Map<number, ItemEvent>();
+  for (const one of all) {
+    const found = await resolutionOf(reach, one.entry, one.conflict, blamed.get(one.entry.pr)?.last ?? 0, stored).then((changes) => known(changes !== null), unknown);
+    if (found.is !== "known") { end(one, found); continue; }
+    if (found.value) { end(one, resolved(one.key, true, "resolved by a session")); continue; }
+    if (!one.base) { end(one, unknown("the build that met the conflict is gone")); continue; }
+    const sessions = (tasks.get(`${repo}#${one.entry.pr}`) ?? []).filter((task) => task.kind === "conflict");
+    // A PR has one session at a time. An ask while it works on another conflict is stored as refused without a resolution, and the
+    // one it makes then counts as the answer to this conflict too. Of two conflicts that wait, the newer is asked for.
+    const live = sessions.some((task) => task.state === "queued" || task.state === "running");
+    const failed = sessions.filter((task) => task.trigger.base === one.base && Date.parse(task.createdAt) >= one.requestedAt && task.outcome === "failed").length;
+    if (!live && failed >= TRIES) { end(one, resolved(one.key, false, `${failed} sessions could not resolve the conflict with the PRs before it.`)); continue; }
+    if (Date.now() >= one.stop) { end(one, unknown("the session that resolves the conflict has not ended")); continue; }
+    // The core takes an event once by its key, so asking again changes nothing until another session has ended.
+    if (!live) asks.set(one.entry.pr, { item: item(one), at: new Date().toISOString(), key: `train-resolution:${one.key}:${sessions.at(-1)?.id ?? "none"}`, kind: "merge-event", event: { kind: "needs-resolution", item: item(one), head: one.entry.sha, base: one.base } });
+  }
+  if (asks.size) await emitTogether(db, [...asks.values()]);
 }

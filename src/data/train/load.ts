@@ -218,10 +218,11 @@ export async function proposedChecks(db: Db, repo: string): Promise<Train["expec
   return learned(landings.map((l) => l.checks), optionalMatcher(config.repo(repo).optionalChecks));
 }
 
-/** The numbers of cars just made (merge_batches.id), by car id. */
-export async function carNumbers(db: Db, repo: string, ids: readonly string[]): Promise<Record<string, number>> {
-  const q = queryDb(db);
-  const rows = await q.all((q.k as any).selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where("train_car", "in", ids), { label: "train.carNumbers" }) as R[];
+/** The numbers (merge_batches.id) of the cars that the undelivered rows made, by car id. */
+export async function toldNumbers(db: Db, repo: string): Promise<Record<string, number>> {
+  const q = queryDb(db), k = q.k as any;
+  const rows = await q.all(k.selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where("train_car", "in",
+    k.selectFrom(["train_told as t", kx.jsonEach(db, kx.jsonText(db, "t.body", "$.made"), "m")]).select("m.value").where("t.repo", "=", repo)), { label: "train.toldNumbers" }) as R[];
   return Object.fromEntries(rows.map((r) => [r.train_car, Number(r.id)]));
 }
 

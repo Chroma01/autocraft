@@ -13,7 +13,7 @@ import { numbered, type Told } from "../../train/told.ts";
 import { addInbox } from "../item/index.ts";
 import { carsLanded } from "../merge/index.ts";
 import { ACTIVE, carStatements, iso, LIVE, maker, the, UNREAD, type Query } from "./cars.ts";
-import { carNumbers, type Candidate, FORMAT, load } from "./load.ts";
+import { type Candidate, FORMAT, load, toldNumbers } from "./load.ts";
 
 const RUN = "merge-train";
 const those = <I extends Result["is"]>(results: readonly Result[], kind: I) => results.filter((r): r is Extract<Result, { is: I }> => r.is === kind);
@@ -64,21 +64,23 @@ const toldRow = (db: Db, rows: Rows, told: Told | undefined, at: number): Query[
 
 /**
  * Puts what earlier writes tell into the item core's inbox, which tries each event until the reducer took it. The rows leave in the same
- * write, so a kill loses none. Returns the cars that changed.
+ * write, so a kill loses none. Returns the cars that changed. 2 round trips.
  */
 export async function deliver(db: Db, repo: string, now: number): Promise<Told["cars"]> {
   const q = queryDb(db), k = q.k as any;
   return await db.write(async () => {
-    const rows = await q.all(k.selectFrom("train_told").select(["version", "body"]).where("repo", "=", repo).orderBy("version")) as { version: number; body: string }[];
+    const [rows, numbers] = await Promise.all([
+      q.all(k.selectFrom("train_told").select(["version", "body"]).where("repo", "=", repo).orderBy("version")) as Promise<{ version: number; body: string }[]>,
+      toldNumbers(db, repo),
+    ]);
     if (!rows.length) return [];
-    const all = rows.map((r) => JSON.parse(r.body) as Told & { at: number }), made = all.flatMap((t) => t.made);
-    const numbers = made.length ? await carNumbers(db, repo, made) : {};
-    const told = all.map((t) => ({ ...numbered(t, numbers), at: iso(t.at) }));
+    const told = rows.map((r) => JSON.parse(r.body) as Told & { at: number }).map((t) => ({ ...numbered(t, numbers), at: iso(t.at) }));
     // With the time of the step, an event told twice is one to the inbox.
     await addInbox(db, told.flatMap((t) => t.events.map((event) => ({ item: event.item, at: t.at, kind: "merge-event" as const, event }))), iso(now), iso(now));
-    await q.run(k.deleteFrom("train_told").where("repo", "=", repo).where("version", "in", rows.map((r) => Number(r.version))));
+    const gone = k.deleteFrom("train_told").where("repo", "=", repo).where("version", "in", rows.map((r) => Number(r.version)));
+    await (q.defers() ? q.defer(gone) : q.run(gone));
     return told.flatMap((t) => t.cars);
-  }, { locks: [mergeDomain(repo)] });
+  }, { locks: [mergeDomain(repo)], pipeline: true });
 }
 
 const EJECTED_BY = { model: "model", elimination: "split", probe: "split" } as const;

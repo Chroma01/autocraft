@@ -342,7 +342,7 @@ test("the grant to land reads the items again: a hold, a withdrawn approval or a
   const w = await setup([1, 2], "new");
   await w.db.prepare("DELETE FROM item_event_inbox").run();
   const land = [{ number: 1, head: "sha1" }, { number: 2, head: "sha2" }];
-  const refused = async () => { const g = await guardTrain(w.db, "app", land, false, true); return "refused" in g ? g.refused : null; };
+  const refused = async () => { const g = await guardTrain(w.db, "app", land, false); return "refused" in g ? g.refused : null; };
   assert.equal(await refused(), null);
   const event = (kind: string) => w.db.prepare("INSERT INTO item_event_inbox (event, event_key, next_at, created_at) VALUES (?, ?, ?, ?)").run(JSON.stringify({ item: { repo: "app", number: 2 }, at: T0, kind }), kind, T0, T0);
   await event("merge-event");

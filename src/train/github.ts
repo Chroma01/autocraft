@@ -1,8 +1,8 @@
 // The train's writes to GitHub. Each may be repeated: it looks first at what is there, and a write whose answer was lost is found done
 // by the next try. All go through src/github/write.ts.
-import { guardRepo, guardTrain, type GuardedLand } from "../github/guard.ts";
+import { guardRepo, guardTrain, guardTrainWrite, trainGates, type GuardedLand, type GuardedRepo, type TrainGates } from "../github/guard.ts";
 import { failReason, type ExecResult } from "../github/exec.ts";
-import { beginGroup, endGroup, ghCancelRuns, ghClosePr, ghDeleteOwnBranch, ghMergeLanding, ghMergeTrain, ghOpenPr, ghRerunMainFailed, ghTrainPrState, inGroup, openRunsAt, pushTrainBranch, type Writer } from "../github/write.ts";
+import { beginGroup, endGroup, ghCancelRuns, ghClosePr, ghComment, ghDeleteOwnBranch, ghMergeLanding, ghMergeTrain, ghOpenPr, ghRerunRuns, ghTrainPrState, inGroup, openRunsAt, plannedWrite, pushTrainBranch, type PlannedWrite, type WriteGroup, type Writer } from "../github/write.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadMergeCheck } from "../data/merge/index.ts";
 import { FINAL_RERUN_REFUSAL } from "../merge/train/ci.ts";
@@ -15,12 +15,18 @@ import { known, refused, unknown } from "./git.ts";
 import { carBranch, type Rows } from "./io.ts";
 import { FOR_GOOD } from "./retry.ts";
 import { helpFor } from "./judge.ts";
-import type { Action, Answer, Entry } from "./types.ts";
+import type { Action, Answer, Entry, OutboxRow } from "./types.ts";
 import { readHead } from "./world.ts";
 
 /** A build that takes longer goes on beside the step, and the next try finds the commit here. */
 const REBUILD_MS = 60_000;
 
+/** The audit actions of a car's PR and of the train's comments, and what a PR is told that nobody needs any more. */
+const OPENS = "batch-pr", TELLS = "train-comment", CLOSING = "Closing: the merge train does not need this test any more.";
+const isAutomatic = (entry: Entry): boolean => entry.approval.by === AUTO_RULE;
+
+/** A row of the outbox that is told on a PR. */
+type Telling = OutboxRow & { pr: number };
 type Of<D extends Action["do"]> = Extract<Action, { do: D }>;
 type Pull = { number: number; state: string; headRefOid: string; isCrossRepository: boolean };
 
@@ -38,22 +44,97 @@ export class TrainWrites {
     for (let car = this.rows.cars.find((one) => one.tip.sha === sha); car; car = this.rows.cars.find((one) => one.id === car!.parent)) ids.unshift(...car.members);
     return ids.flatMap((id) => this.rows.entries.find((entry) => entry.id === id && entry.state !== "landed") ?? []);
   }
-  private async grant(entries: readonly Entry[], merge = false): Promise<Answer<GuardedLand>> {
-    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })), entries.some((entry) => entry.approval.by === AUTO_RULE), merge);
+  /** Read once for the writes of one step. None of them lands anything: a merge reads what it needs itself (landing). */
+  private gates: Promise<TrainGates> | null = null;
+  private gatesOf(): Promise<TrainGates> {
+    return this.gates ??= trainGates(this.reach.db, this.rows.repo).catch((error: unknown) => { this.gates = null; throw error; });
+  }
+  private async grant(entries: readonly Entry[]): Promise<Answer<GuardedRepo>> {
+    const got = guardTrainWrite(await this.gatesOf(), this.rows.repo, entries.some(isAutomatic));
     return "refused" in got ? refused(got.refused) : known(got);
+  }
+  private async landing(entries: readonly Entry[]): Promise<Answer<GuardedLand>> {
+    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })), entries.some(isAutomatic));
+    return "refused" in got ? refused(got.refused) : known(got);
+  }
+  /** What a person approved is told also in a repo whose automatic work is off. */
+  private async telling(pr: number): Promise<Answer<GuardedRepo>> {
+    const { repo, entries, culprits } = this.rows;
+    const person = [...entries, ...culprits].some((entry) => entry.pr === pr && !isAutomatic(entry));
+    const repoGate = async () => (await this.gatesOf()).gate ?? { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false };
+    const got = await guardRepo(this.reach.db, repo, "comment", "pipeline", undefined, { members: person ? [{ ok: true }] : [], reads: { repoGate } });
+    return "refused" in got ? refused(got.refused) : known(got);
+  }
+
+  /**
+   * Runs the writes of one step as one group (src/github/write.ts beginGroup): the audit rows of those known beforehand begin in one insert, a
+   * later one begins when it is made, and all results are recorded at the end. `within` runs a write in the group; work that outlives the step
+   * must start outside it.
+   */
+  async together(actions: readonly Action[], comments: readonly Telling[], run: (within: <T>(fn: () => Promise<T>) => Promise<T>) => Promise<void>): Promise<void> {
+    const failed = (error: unknown) => this.reach.log?.(`merge train ${this.rows.repo}: the audit of this step's writes: ${String(error)}`);
+    let group: WriteGroup | null = null;
+    // Without the group each write begins and ends its own row.
+    if (actions.length || comments.length) group = await this.plan(actions, comments).then((rows) => beginGroup(this.w, rows)).catch((error: unknown) => { failed(error); return null; });
+    try {
+      await run((fn) => (group ? inGroup(group, fn) : fn()));
+    } finally {
+      if (group) await endGroup(this.w, group).catch(failed);
+    }
+  }
+
+  /** The writes that these actions and comments make, as far as GitHub tells now. */
+  private async plan(actions: readonly Action[], comments: readonly Telling[]): Promise<PlannedWrite[]> {
+    const { repo } = this.rows, planned: Promise<PlannedWrite>[] = [];
+    const about = actions.flatMap((one) => (one.do === "open" || one.do === "delete branch" ? [one] : []));
+    this.seen = about.length ? await this.pullsOf(about.map((one) => one.sha)) : new Map();
+    for (const one of about) {
+      const pulls = this.seen.get(one.sha)!;
+      if (pulls.is !== "known") continue;
+      const grant = one.do === "open" ? await this.grant(this.chain(one.sha)) : await this.cleaning();
+      if (grant.is !== "known") continue;
+      if (one.do === "open") {
+        if (pulls.value.every((pull) => pull.state === "CLOSED")) planned.push(plannedWrite.openPr(this.w, grant.value, OPENS, this.pullToOpen(one.sha, pulls.value.length)));
+        continue;
+      }
+      for (const { number } of pulls.value.filter((pull) => pull.state === "OPEN")) planned.push(plannedWrite.closePr(this.w, grant.value, { repo, number }, { by: "fixed" }, CLOSING));
+      planned.push(plannedWrite.deleteBranch(this.w, grant.value, "branch-delete", { repo, remote: slugOf(repo), branch: carBranch(one.sha) }));
+    }
+    for (const row of comments) {
+      const grant = await this.telling(row.pr);
+      if (grant.is === "known") planned.push(plannedWrite.comment(this.w, grant.value, TELLS, { repo, number: row.pr }, { by: "fixed" }, row.body, { trainKey: row.key }));
+    }
+    return Promise.all(planned);
+  }
+
+  /** Sends a row of the outbox. ghComment looks for the same text before it sends one again whose answer was lost. */
+  async comment(row: Telling): Promise<Answer<null>> {
+    const grant = await this.telling(row.pr);
+    if (grant.is !== "known") return grant;
+    return this.said(await ghComment(this.w, grant.value, this.reach.exec, TELLS, { repo: this.rows.repo, number: row.pr, pr: true }, { by: "fixed" }, row.body, { trainKey: row.key }));
   }
   private said(result: ExecResult): Answer<null> {
     return result.code === 0 && !result.signal ? known(null) : saidNo(result);
   }
 
+  /** What the plan of this step read of the branches it writes to: each write uses it once. */
+  private seen = new Map<string, Answer<Pull[]>>();
   /** The PRs of a commit's branch, the newest first. */
   private async pulls(sha: string): Promise<Answer<Pull[]>> {
-    const said = await graph<{ nodes?: (Pull | null)[] }>(this.reach, new Map([["found", `pullRequests(headRefName: "${carBranch(sha)}", first: 20, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number state headRefOid isCrossRepository } }`]]));
-    const found = said.get("found")!;
-    if (found.is !== "known") return found;
-    const nodes = found.value.nodes;
-    if (!Array.isArray(nodes) || nodes.includes(null)) return unknown("GitHub's answer on the PR is not complete");
-    return known((nodes as Pull[]).filter((node) => !node.isCrossRepository && node.headRefOid === sha));
+    const seen = this.seen.get(sha);
+    this.seen.delete(sha);
+    return seen ?? (await this.pullsOf([sha])).get(sha)!;
+  }
+  private async pullsOf(shas: readonly string[]): Promise<Map<string, Answer<Pull[]>>> {
+    const said = await graph<{ nodes?: (Pull | null)[] }>(this.reach, new Map(shas.map((sha, i) => [`found${i}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number state headRefOid isCrossRepository } }`])));
+    const read = (sha: string, i: number): Answer<Pull[]> => {
+      const found = said.get(`found${i}`)!;
+      if (found.is !== "known") return found;
+      const nodes = found.value.nodes;
+      if (!Array.isArray(nodes) || nodes.includes(null)) return unknown("GitHub's answer on the PR is not complete");
+      return known((nodes as Pull[]).filter((node) => !node.isCrossRepository && node.headRefOid === sha));
+    };
+    return new Map(shas.map((sha, i) => [sha, read(sha, i)]));
   }
 
   /** Makes sure the branch of a commit is on GitHub. Refused: it is there at another commit. */
@@ -65,6 +146,8 @@ export class TrainWrites {
     if ((await git.have([sha])).get(sha)!.is !== "known") {
       const made = await Promise.race([this.buildAgain(sha), new Promise<Answer<null>>((late) => setTimeout(late, REBUILD_MS, unknown(`${sha} is being built again`)).unref())]);
       if (made.is !== "known") return made;
+      // That took a while.
+      this.gates = null;
     }
     const grant = await this.grant(entries);
     if (grant.is !== "known") return grant;
@@ -103,7 +186,10 @@ export class TrainWrites {
     const title = car?.kind === "probe" ? "Merge train: test of the default branch alone" : `Merge train: ${own} pull request${own === 1 ? "" : "s"}`;
     const body = [car?.kind === "probe" ? "Tests the commit under a failure without any pull request. It is not merged." : "Tests these approved pull requests together, and lands them when it passes:", "",
       ...entries.map((entry) => `- #${entry.pr} at ${entry.sha}`)].join("\n").slice(0, 60_000);
-    return this.said(await ghOpenPr(this.w, grant.value, this.reach.exec, "batch-pr", { repo: this.rows.repo, target: `${this.rows.repo}:${carBranch(sha)}`, base: this.rows.train.branch, head: carBranch(sha), title, body, once: `${sha}:${had.value.length}` }, { by: "fixed" }));
+    return this.said(await ghOpenPr(this.w, grant.value, this.reach.exec, OPENS, { ...this.pullToOpen(sha, had.value.length), title, body }, { by: "fixed" }));
+  }
+  private pullToOpen(sha: string, had: number) {
+    return { repo: this.rows.repo, target: `${this.rows.repo}:${carBranch(sha)}`, base: this.rows.train.branch, head: carBranch(sha), once: `${sha}:${had}` };
   }
 
   async merge({ sha, pull, over }: Of<"merge">): Promise<Answer<null>> {
@@ -114,7 +200,7 @@ export class TrainWrites {
     const state = now.value.find((one) => one.number === pull)?.state;
     if (state === "MERGED") return known(null);
     if (state !== "OPEN") return state ? refused(`PR ${pull} is closed`) : unknown(`GitHub's answer does not have PR ${pull} at ${sha}`);
-    const grant = await this.grant(this.chain(sha), true);
+    const grant = await this.landing(this.chain(sha));
     if (grant.is !== "known") return grant;
     const land = () => (over.length ? this.landOver(sha, grant.value) : ghMergeTrain(this.w, grant.value, exec, { repo, number: pull, sha }).then((result) => this.said(result)));
     if (!await mergeCheckOn(db, repo)) return land();
@@ -179,10 +265,8 @@ export class TrainWrites {
       const ended = await this.cancelRuns(sha, [...hung]);
       return ended.is === "known" ? unknown("a check that hangs was cancelled; it runs again once GitHub has ended it") : ended;
     }
-    for (const runId of again) {
-      const result = await ghRerunMainFailed(this.w, grant.value, this.reach.exec, { repo, head: sha, runId });
-      if (result.code !== 0 || result.signal) return this.said(result);
-    }
+    const result = await ghRerunRuns(this.w, grant.value, this.reach.exec, { repo, head: sha, runIds: [...again] });
+    if (result.code !== 0 || result.signal) return this.said(result);
     if (missing && !again.size) return this.start(sha, grant.value);
     return never.length && !again.size ? refused(`${FOR_GOOD}${never.join(", ")} is no job of GitHub Actions, so it cannot be run again from here`) : known(null);
   }
@@ -191,7 +275,7 @@ export class TrainWrites {
    * Starts a check that never appeared, once: its workflows again, or, when GitHub started none, the PR closed and opened again. GitHub
    * itself says whether that was done before: by the attempts of the runs, and by the PR's history.
    */
-  private async start(sha: string, grant: GuardedLand): Promise<Answer<null>> {
+  private async start(sha: string, grant: GuardedRepo): Promise<Answer<null>> {
     const { repo } = this.rows;
     const runs = await apiAll<{ id: number; status: string; head_sha: string; run_attempt?: number }>(this.reach, repoPath(this.reach, `actions/runs?head_sha=${sha}`), "workflow_runs");
     if (runs.is !== "known") return runs;
@@ -199,10 +283,8 @@ export class TrainWrites {
     if (here.some((run) => run.status !== "completed")) return unknown("its workflows still run");
     const once = here.filter((run) => (run.run_attempt ?? 1) === 1);
     if (here.length && !once.length) return refused(`${FOR_GOOD}the check did not appear when all workflows ran again`);
-    for (const { id } of once) {
-      const result = await ghRerunMainFailed(this.w, grant, this.reach.exec, { repo, head: sha, runId: id, all: true });
-      if (result.code !== 0 || result.signal) return this.said(result);
-    }
+    const rerun = await ghRerunRuns(this.w, grant, this.reach.exec, { repo, head: sha, runIds: once.map(({ id }) => id), all: true });
+    if (rerun.code !== 0 || rerun.signal) return this.said(rerun);
     if (here.length) return known(null);
     const pulls = await this.pulls(sha);
     if (pulls.is !== "known") return pulls;
@@ -223,8 +305,9 @@ export class TrainWrites {
 
   private async cancelRuns(sha: string, only: number[] | null): Promise<Answer<null>> {
     const { repo } = this.rows;
-    const grant = await guardRepo(this.reach.db, repo, "close-own", "pipeline");
-    if ("refused" in grant) return refused(grant.refused);
+    const cleaning = await this.cleaning();
+    if (cleaning.is !== "known") return cleaning;
+    const grant = cleaning.value;
     const open = await openRunsAt(this.w, grant, this.reach.exec, { repo, head: sha });
     if ("off" in open) return saidNo(open.off);
     const done = await ghCancelRuns(this.w, grant, this.reach.exec, { repo, head: sha }, open.runs.filter((run) => !only || only.includes(run)));
@@ -234,15 +317,21 @@ export class TrainWrites {
     return this.cancelRuns(sha, null);
   }
 
+  private async cleaning(): Promise<Answer<GuardedRepo>> {
+    const got = await guardRepo(this.reach.db, this.rows.repo, "close-own", "pipeline");
+    return "refused" in got ? refused(got.refused) : known(got);
+  }
+
   /** Closes the PR that is still open, then deletes the branch. */
   async deleteBranch({ sha }: Of<"delete branch">): Promise<Answer<null>> {
     const { repo } = this.rows;
     const pulls = await this.pulls(sha);
     if (pulls.is !== "known") return pulls;
-    const grant = await guardRepo(this.reach.db, repo, "close-own", "pipeline");
-    if ("refused" in grant) return refused(grant.refused);
+    const cleaning = await this.cleaning();
+    if (cleaning.is !== "known") return cleaning;
+    const grant = cleaning.value;
     for (const { number } of pulls.value.filter((pull) => pull.state === "OPEN")) {
-      const closed = this.said(await ghClosePr(this.w, grant, this.reach.exec, { repo, number }, { by: "fixed" }, "Closing: the merge train does not need this test any more."));
+      const closed = this.said(await ghClosePr(this.w, grant, this.reach.exec, { repo, number }, { by: "fixed" }, CLOSING));
       if (closed.is !== "known") return closed;
     }
     return this.said(await ghDeleteOwnBranch(this.w, grant, this.reach.exec, { repo, remote: slugOf(repo), branch: carBranch(sha) }));
