@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { isFork } from "../../github/pushable.ts";
 import { isTrainBranch } from "../../item/contract.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { refOf } from "./read.ts";
@@ -32,15 +33,15 @@ export function batchMembershipFrom(raw: readonly unknown[]): Map<RefKey, BatchM
 }
 
 /**
- * Integration PRs we opened, optionally of some repos: those a car's row names, and the open ones on a car's own branch, whose row learns
- * their number only at the train's next step. 1 statement.
+ * Integration PRs we opened, optionally of some repos: those a car's row names, and the open ones on a car's own branch of the repo itself,
+ * whose row learns their number only at the train's next step. A fork's branch may have any name. 1 statement.
  */
 export async function loadOwnIntegration(db: Db, repos?: string[]): Promise<Set<RefKey>> {
   if (repos && repos.length === 0) return new Set();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_batches as b").select((eb) => ["b.repo", "b.pr_number", eb.lit(null).$castTo<string | null>().as("head_ref")]).where("b.pr_number", "is not", null).distinct()
+  const rows = await q.all(q.k.selectFrom("merge_batches as b").select((eb) => ["b.repo", "b.pr_number", eb.lit(null).$castTo<string | null>().as("head_ref"), eb.lit(null).$castTo<string | null>().as("head_repo")]).where("b.pr_number", "is not", null).distinct()
     .$if(!!repos, (s) => s.where(kx.inList(db, "b.repo", repos!)))
-    .union(q.k.selectFrom("items as i").select(["i.repo", "i.number as pr_number", "i.head_ref"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where("i.head_ref", "like", "autocraft-train/%")
-      .$if(!!repos, (s) => s.where(kx.inList(db, "i.repo", repos!))))) as { repo: string; pr_number: number; head_ref: string | null }[];
-  return new Set(rows.filter((r) => r.head_ref === null || isTrainBranch(r.head_ref)).map((r) => refOf(r.repo, r.pr_number)));
+    .union(q.k.selectFrom("items as i").select(["i.repo", "i.number as pr_number", "i.head_ref", "i.head_repo"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where("i.head_ref", "like", "autocraft-train/%")
+      .$if(!!repos, (s) => s.where(kx.inList(db, "i.repo", repos!))))) as { repo: string; pr_number: number; head_ref: string | null; head_repo: string | null }[];
+  return new Set(rows.filter((r) => r.head_ref === null || (isTrainBranch(r.head_ref) && !isFork(r))).map((r) => refOf(r.repo, r.pr_number)));
 }

@@ -267,7 +267,11 @@ export class TrainWrites {
     const group = await beginGroup(this.w, [check.planned]);
     const done = await inGroup(group, check.post);
     const ended = await endGroup(this.w, group, { statements: check.rows(), locks: [] }).then(() => null, (error: unknown) => unknown(error));
-    if (!done.ok) return unknown(`the merge check could not be posted: ${done.reason}`);
+    if (!done.ok) {
+      // GitHub may have it although its answer was lost.
+      if (!done.denied) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });
+      return unknown(`the merge check could not be posted: ${done.reason}`);
+    }
     const merged = ended ?? await land().catch((error: unknown) => unknown(error));
     // Its success would let anybody merge the PR. After a write whose answer was lost it stays: the commit may have landed.
     if (merged.is === "refused" || (merged.is === "unknown" && !maybeSent)) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });

@@ -7,7 +7,7 @@ import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts"
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
-import { deadCar, isTurned, unexplained } from "./search.ts";
+import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
   DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
@@ -191,8 +191,8 @@ function actOnRedCar(v: View): boolean {
     const own = testsOwnCode(tip);
     if (reading?.ended && !own && (reading.failed.length || reading.unread.length)) {
       // Every rerun would test the same mix again, so only a new commit on the default branch as it is can tell.
-      if (own === false) replace(v, at, "conflict", "it failed merged with commits of the default branch that it does not have");
-      return own === false;
+      if (own === false && !isBlocked(v, at)) replace(v, at, "conflict", "it failed merged with commits of the default branch that it does not have");
+      return own === false && !isBlocked(v, at);
     }
     if (!reading?.ended || !reading.failed.length) continue;
     if (!reading.running && actOn(v, at, car)) return true;

@@ -16,6 +16,7 @@ import { loadOwnIntegration } from "../src/data/merge/index.ts";
 import { admit, load, setEngine, store } from "../src/data/train/index.ts";
 import { idlePrs } from "../src/item/auto-rule.ts";
 import { planLabels } from "../src/labels/plan.ts";
+import { slugOf } from "../src/owners.ts";
 import { build, type BuildHelp } from "../src/train/build.ts";
 import { known, TrainGit, unknown } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
@@ -330,11 +331,12 @@ test("a hold that comes while a landing is prepared stops it, and the merge chec
   await approve(s.w, rows.entries[0]!.pr);
   await saveSettings(s.w.db, [{ key: REPO_SETTINGS.mergeCheck.name, repo: "app", value: "on" }], "test");
   const checks: string[] = [];
-  let onSuccess = async () => {};
+  let onSuccess = async () => {}, lost = false;
   const exec: Exec = async (cmd, args, opts) => {
     if (args.some((arg) => arg.endsWith("/check-runs") || arg.includes("/check-runs/")) && opts?.input) {
       checks.push((JSON.parse(String(opts.input)) as { status: string }).status);
       if (checks.at(-1) === "completed") await onSuccess();
+      if (checks.at(-1) === "completed" && lost) { await s.reach.exec(cmd, args, opts); return no(502); }
     }
     return s.reach.exec(cmd, args, opts);
   };
@@ -350,6 +352,10 @@ test("a hold that comes while a landing is prepared stops it, and the merge chec
     await approved("mira");
   }
   onSuccess = async () => {};
+  lost = true;
+  assert.equal((await writes.merge(merge)).is, "unknown", "GitHub's answer to the check was lost");
+  assert.deepEqual([checks.splice(0).at(-1), s.main()], ["in_progress", s.base]);
+  lost = false;
   assert.equal((await writes.merge({ ...merge, over: ["test"], onto: sha })).is, "unknown", "the default branch is not where the car was judged");
   assert.deepEqual(checks.splice(0), ["completed", "in_progress"]);
   s.github.break = (what) => (/\/merge /.test(what) ? "lost" : null);
@@ -560,6 +566,10 @@ test("a car's own PR is reviewed, labelled, triaged and queued by nobody, also b
   const idle = async () => (await idlePrs(s.reach.db, "app", [{ repo: "app", number: 77 }])).length;
   await s.w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 77, 'pr', 'idle', ?)").run(iso(NOW));
   assert.deepEqual([own, await idle()], [0, 1]);
-  await s.w.db.prepare("UPDATE items SET head_ref = ? WHERE number = 77").run(carBranch(s.base));
+  // A contributor may name a branch of a fork so.
+  const from = (repo: string) => s.w.db.prepare("UPDATE items SET head_ref = ?, head_repo = ? WHERE number = 77").run(carBranch(s.base), repo);
+  await from("someone/app");
+  assert.deepEqual([(await loadOwnIntegration(s.reach.db, ["app"])).size, await idle()], [0, 1]);
+  await from(slugOf("app"));
   assert.deepEqual([[...await loadOwnIntegration(s.reach.db, ["app"])], await label(), await idle()], [["app#77"], false, 0]);
 });

@@ -435,6 +435,10 @@ test("a car whose PR was turned waits while a conflicting car below it is halved
   if (above.pull.is === "known" && above.pull.value) Object.assign(above.pull.value, { turned: true, lacked: known("content") });
   s.tips.push(above);
   assert.deepEqual(untilCars(s).retire[0], { car: "1.1", cause: "split" });
+  // Red too, and nobody knows yet what the car below fails by.
+  s.train.expected.push({ name: "lint", app: "ci", usualMs: 60 * MIN });
+  for (const [sha, lint] of [["car1", "runs"], ["car2", "ok"]] as const) Object.assign(s.tips.find((one) => one.sha === sha)!, { checks: known([...check("test", ["t1"]), ...check("lint", lint)]) });
+  assert.deepEqual(pick(step(s), "job").filter(({ job }) => job.kind === "build"), []);
 });
 
 test("a red car that conflicts with the default branch is halved without another run, once what stood below it was fine", () => {

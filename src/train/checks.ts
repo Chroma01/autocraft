@@ -89,8 +89,8 @@ export function goneSince(signature: string, tip: Tip | undefined, train: Train)
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const attempts = (want && expectedCheck(tip.checks.value, want)?.attempts) ?? [];
   const at = attempts.findLastIndex(isOfTree(tip)), last = attempts[at];
-  // A later run that shows it speaks against that, whatever it was merged with.
-  return want && last && result(last)?.complete ? failuresIn(signature).filter((one) => !attempts.slice(at).some((attempt) => finished(attempt) && hasFailure(one, want.name, attempt))) : [];
+  // A later run that shows it, or that nobody has read yet, speaks against that, whatever it was merged with.
+  return want && last && result(last)?.complete ? failuresIn(signature).filter((one) => !attempts.slice(at).some((attempt) => finished(attempt) && (hasFailure(one, want.name, attempt) || (attempt.state === "failed" && !result(attempt))))) : [];
 }
 
 /** Whether the last run of the check that failed so tested this commit itself. */
