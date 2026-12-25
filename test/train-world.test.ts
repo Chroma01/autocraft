@@ -589,22 +589,26 @@ test("a job runs in one of the processes: another one waits for it, reads its re
   assert.equal(await store.intents(s.reach.db, first, [{ do: "job", why: "", job }], Date.now()), true);
   let started = 0;
   const process = (work: () => Promise<Done>) => {
-    const act = actOf({ reach: s.reach, holdMs: 300, work: () => { started++; return work(); } });
-    return async () => { let wake = () => {}; const woken = new Promise<void>((done) => { wake = done; }); await act.perform([], await rows(), Date.now(), wake); return woken; };
+    const act = actOf({ reach: s.reach, holdMs: 1000, work: () => { started++; return work(); } });
+    // Ends with the pass; `ended`, once a job that it started has written its result.
+    return async () => { let wake = () => {}; const ended = new Promise<void>((done) => { wake = done; }); await act.perform([], await rows(), Date.now(), wake); return { ended }; };
   };
   const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
   let end: (done: Done) => void = () => {};
   const [one, two] = [process(() => new Promise((done) => { end = done; })), process(async () => known([{ is: "job", key: "k", result }]))];
   const result = { tip: { sha: s.base, tree: "t" }, base: { sha: s.base, tree: "t" }, sync: null, pin: null, placed: [], contained: [], conflicts: [] };
-  const woken = await Promise.race([one().then(() => "ended"), later(700).then(() => "runs")]);
-  await Promise.race([two(), later(50)]);
+  const { ended } = await one();
+  const woken = await Promise.race([ended.then(() => "ended"), later(1500).then(() => "runs")]);
+  await two();
   assert.deepEqual([woken, started], ["runs", 1], "it is held for as long as it runs");
   end(unknown("killed"));
-  await later(200);
+  await ended;
   const failed = (await rows()).waits.find((wait) => wait.what === "job:k")!;
   assert.deepEqual([failed.tries, failed.last?.text, failed.nextAt > Date.now() + 10_000], [1, "killed", true], "its try is written by itself");
   await s.w.db.prepare("UPDATE train_waits SET next_at = 0").run();
-  await two();
+  const again = await two();
+  assert.equal(started, 2, "the other one takes it over");
+  await again.ended;
   const done = await rows();
   assert.deepEqual([started, done.jobs[0]!.result, done.waits], [2, result, []]);
 });

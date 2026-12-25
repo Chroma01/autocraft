@@ -17,9 +17,18 @@ export const callerOf = (name: string): string => name.split(" / ")[0] ?? name;
 const EXPRESSION = /\$\{\{.*?\}\}/;
 /** Whether the check with this name is a matrix job that got no legs: GitHub then lists one job, with the expressions still in its name. */
 function standsFor(name: string, leg: string): boolean {
-  if (!EXPRESSION.test(name)) return false;
-  const parts = name.split(new RegExp(EXPRESSION, "g")).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  return new RegExp(`^${parts.join(".+")}$`).test(leg);
+  const parts = name.split(EXPRESSION);
+  if (parts.length < 2) return false;
+  const [first, last] = [parts[0]!, parts.at(-1)!];
+  if (!leg.startsWith(first)) return false;
+  // Each expression stands for at least one character. The first place where a part fits is the best one, so nothing is tried twice.
+  let at = first.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = leg.indexOf(part, at + 1);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return leg.length - last.length > at && leg.endsWith(last);
 }
 
 /** GitHub skips a job in the second in which the one before it breaks. */
