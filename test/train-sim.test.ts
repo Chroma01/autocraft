@@ -20,6 +20,7 @@ type Scene = { sim: Sim; world: World; landed: () => number; out: () => string[]
 function scene(prs: number, options: { within?: number; model?: (right: Verdict) => Verdict | null; pins?: Record<number, string>; decide?: Decide } = {}): Scene {
   const sim = new Sim({ seed: "scene", faults: [], scale: 1, decide: options.decide ?? decide, until: 0, world: { waitMs: WAIT, machines: 24, strict: false }, model: options.model });
   const { world } = sim;
+  world.reaches = () => true;
   world.pins.push(world.commit("pin-b", world.head().has, true).sha);
   for (let n = 1; n <= prs; n++) {
     const pr = pullRequest(sim, n, world.head().has, options.pins?.[n] ?? null);

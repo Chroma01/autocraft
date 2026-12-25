@@ -114,9 +114,11 @@ export class Checker {
       });
       // GitHub tested it with content of the default branch that it lacks, so its failure is compared with nothing.
       const mixed = snapshot.cars.some((c) => c.kind === "train" && world.lacked(c.tip.sha, now) === "content" && world.checks(c.tip.sha, now).some((check) => check.attempts.some((a) => a.state === "failed" || a.state === "timed out" || a.state === "cancelled")));
+      // Whoever is left of it landed by hand, so nobody rides in it any more.
+      const empty = car.members.length > 0 && !car.members.some((m) => this.sim.live.has(m));
       const real = cause === "member out" ? car.members.some((m) => out.has(m) || entries.get(m)!.state === "out")
         : cause === "car below replaced" ? car.parent !== null && retired.has(car.parent)
-        : cause === "conflict" ? together || mixed || heads.some((h) => world.clash(world.get(car.tip.sha).has, h.has).length > 0 || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
+        : cause === "conflict" ? together || mixed || empty || heads.some((h) => world.clash(world.get(car.tip.sha).has, h.has).length > 0 || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
         : cause === "probe read" ? car.kind === "probe"
         : world.checks(car.tip.sha, now).some((c) => c.attempts.some((a) => a.state === "failed" || a.state === "timed out" || a.state === "cancelled"));
       if (!CAUSES.includes(cause) || !real) this.fail("6 cause", `car ${id} is retired as "${cause}", which is not true`);
@@ -200,6 +202,8 @@ export class Checker {
   }
   cancelling(sha: string): void {
     const { world, now } = this.sim;
+    // A run that has ended meanwhile is not cancelled, and its logs stay.
+    if (!world.checks(sha, now).some((c) => c.attempts.some((a) => a.endedAt === null))) return;
     // A log that nobody can read is no reason to keep the run for ever.
     for (const c of world.checks(sha, now - MIN)) for (const a of c.attempts)
       if (a.state === "failed" && a.failure?.is === "known" && !this.read.has(`${sha} ${c.name} ${a.n}`)) this.fail("8 unread", `the run of ${sha} is cancelled before the failure of ${c.name} was read`);

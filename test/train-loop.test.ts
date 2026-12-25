@@ -415,7 +415,7 @@ test("the default branch's own run tells what fails without a red car: it is rea
     const rows = (await load(w.db, "app", gh.now))!;
     assert.deepEqual([rows.tips.some((t) => t.sha === "main0"), rows.leftovers.includes("main0"), gh.pulls.has("main0")], [true, false, false]);
     await passes(w, parts, gh, 30);
-    const probes = await count(w, "SELECT COUNT(*) AS n FROM train_jobs WHERE kind = 'build' AND input NOT LIKE '%\"probe\":null%'");
+    const probes = await count(w, "SELECT COUNT(*) AS n FROM train_jobs WHERE kind = 'build' AND input LIKE '%\"on\":\"main0\"%' AND input NOT LIKE '%\"probe\":null%'");
     assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE sha = 'main0' AND branch = 1"), 0);
     // Once no car stands on it, it is not read any more.
     await w.db.prepare("UPDATE train_cars SET state = 'retired', end_cause = 'split'").run();

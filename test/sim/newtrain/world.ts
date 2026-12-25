@@ -79,6 +79,8 @@ export class World {
   /** The job ends at its first failing test, and its log does not show the others. */
   stopsEarly: (key: string) => boolean = () => false;
   neverStarts: (sha: string) => boolean = () => false;
+  /** Whether a change makes a pull request's run have a test it does not break. Some tests are reached by many changes, most by few. */
+  reaches: (sha: string, test: string) => boolean = (sha, test) => roll(`${this.options.seed} ${sha} reaches ${test}`) < 0.5 * roll(`${this.options.seed} reached ${test}`) ** 2;
   /** GitHub tells of a change: a pull request's number, or null for anything else. */
   notify: (pr: number | null, at: number) => void = () => {};
   /** The run of a commit of the default branch: it starts when whoever moved the branch is done. */
@@ -306,10 +308,8 @@ export class World {
     this.runs.set(sha, run);
     for (const job of JOBS) if (job.needs === null) this.schedule(run, job.name, at);
   }
-  /** Whether the run has this test: some change in it must reach it. Some tests are reached by many changes, most by few. */
   private runsTest(run: Run, test: string, needs: bigint): boolean {
-    const share = 0.5 * roll(`${this.options.seed} reached ${test}`) ** 2;
-    return run.changes?.some((sha) => (this.get(sha).bit & needs) !== 0n || roll(`${this.options.seed} ${sha} reaches ${test}`) < share) ?? true;
+    return run.changes?.some((sha) => (this.get(sha).bit & needs) !== 0n || this.reaches(sha, test)) ?? true;
   }
   private schedule(run: Run, name: string, at: number): void {
     const job = JOBS.find((j) => j.name === name)!;
