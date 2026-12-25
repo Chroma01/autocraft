@@ -1,18 +1,17 @@
 // Git for the train, in AutoCraft's bare clone: questions about commits, and the writing of them. Every answer is known, refused
 // (GitHub says it has no such commit) or unknown: a killed process or a missing object says nothing about the code.
-import { rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { failReason } from "../github/exec.ts";
 import type { BatchGit } from "../merge/batch-git.ts";
 import { slugOf } from "../owners.ts";
-import { hash, keyOf, Merger, pathsOf, type Merge } from "./merge-tree.ts";
+import { Merger } from "./merge-tree.ts";
 import type { Answer, Commit } from "./types.ts";
 
 export const known = <T>(value: T): Answer<T> => ({ is: "known", value });
 export const refused = (reason: string): Answer<never> => ({ is: "refused", reason });
 export const unknown = (why: unknown): Answer<never> => ({ is: "unknown", why: String((why as Error)?.message ?? why).replace(/\s+/g, " ").trim().slice(0, 300) });
 
-/** One path of a resolved conflict: the file that takes the place of `was` (null: there is none). */
-export type Change = { path: string; was: string | null; mode: string; blob: string | null };
 const NO_COMMIT = /not our ref|couldn't find remote ref|unadvertised object/i;
 
 export class TrainGit {
@@ -25,8 +24,12 @@ export class TrainGit {
     [this.git, this.repo, this.who, this.command] = [git, repo, who, command];
   }
 
-  /** Brings these commits into the clone by id. Known: the clone has it. Refused: GitHub has no such commit. */
+  /**
+   * Brings these commits into the clone by id. Known: the clone has it. Refused: GitHub has no such commit. In a shallow clone all are
+   * unknown: git takes the commits at the cut for beginnings, so ancestors look like strangers and merges conflict that would not.
+   */
   async have(shas: readonly string[]): Promise<Map<string, Answer<true>>> {
+    if (existsSync(join(this.git.dir, "shallow"))) return new Map(shas.map((sha) => [sha, unknown(`the clone of ${this.repo} is shallow: without its whole history git's answers about it cannot be trusted`)]));
     const answers = new Map<string, Answer<true>>(shas.map((sha) => [sha, known(true)]));
     try {
       const fetch = (some: string[]) =>
@@ -112,48 +115,17 @@ export class TrainGit {
   write(tree: string, parents: string[], message: string, at: number): Promise<string> {
     return this.git.mergeCommit(tree, parents, `${message}\n`, this.who, `@${Math.max(0, Math.floor(at / 1000))} +0000`);
   }
-
-  /** `tree` with these files in it. */
-  private async withChanges(tree: string, changes: Change[]): Promise<string> {
-    const env = { GIT_INDEX_FILE: `${this.git.dir}/train-${process.pid}-${hash(tree, String(performance.now())).slice(0, 16)}` };
-    try {
-      await this.git.must(["read-tree", tree], { env });
-      const lines = changes.map(({ mode, blob, path }) => (blob ? `${mode} ${blob}\t${path}\0` : `0 ${"0".repeat(tree.length)}\t${path}\0`));
-      await this.git.must(["update-index", "-z", "--index-info"], { env, input: lines.join("") });
-      return (await this.git.must(["write-tree"], { env })).trim();
-    } finally {
-      await rm(env.GIT_INDEX_FILE, { force: true });
-    }
-  }
-
-  /** The conflict of merging `sha` into `onto`, and what the tree `resolved` changes to resolve it. */
-  async conflictOf(onto: string, sha: string, resolved: string | null): Promise<Answer<{ key: string; tree: string; clean: boolean; paths: string[]; changes: Change[] }>> {
+  /** The tree of merging `sha` into `onto`, and whether they merge without a conflict. */
+  async conflictOf(onto: string, sha: string): Promise<Answer<{ tree: string; clean: boolean }>> {
     const merger = new Merger(this.git.dir, this.command);
     try {
       for (const answer of (await this.have([onto, sha])).values()) if (answer.is !== "known") return answer;
-      const merge = await merger.merge(onto, sha);
-      const paths = pathsOf(merge);
-      const raw = resolved ? (await this.git.must(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--full-index", merge.tree, resolved])).split("\0") : [];
-      const changes: Change[] = [];
-      for (let i = 0; i + 1 < raw.length; i += 2) {
-        const [, mode = "", was = "", blob = ""] = raw[i]!.split(" ");
-        const none = (id: string) => (/^0+$/.test(id) ? null : id);
-        // Conflicting files are named by the key; any other file must be as it was.
-        changes.push({ path: raw[i + 1]!, was: paths.includes(raw[i + 1]!) ? "" : none(was), mode, blob: none(blob) });
-      }
-      return known({ key: keyOf(merge, onto, sha), tree: merge.tree, clean: merge.clean, paths, changes });
+      const { tree, clean } = await merger.merge(onto, sha);
+      return known({ tree, clean });
     } catch (error) {
       return unknown(error);
     } finally {
       merger.close();
     }
-  }
-
-  /** The merge with this resolution. A file outside the conflict is changed only where it still is what the resolution changed. */
-  async resolve(merge: Merge, changes: Change[]): Promise<string> {
-    const others = changes.filter((change) => change.was !== "").map((change) => change.path);
-    const rows = others.length ? (await this.git.must(["ls-tree", "-z", merge.tree, "--", ...others])).split("\0").filter(Boolean) : [];
-    const now = new Map(rows.map((row) => [row.slice(row.indexOf("\t") + 1), row.split(/[ \t]/)[2]]));
-    return this.withChanges(merge.tree, changes.filter((change) => change.was === "" || (now.get(change.path) ?? null) === change.was));
   }
 }

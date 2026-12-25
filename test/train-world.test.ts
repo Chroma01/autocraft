@@ -11,6 +11,7 @@ import type { Querier } from "../src/mirror.ts";
 import { actOf } from "../src/train/act.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
+import { addResolution } from "../src/data/landing/index.ts";
 import { loadOwnIntegration } from "../src/data/merge/index.ts";
 import { admit, load, setEngine, store } from "../src/data/train/index.ts";
 import { idlePrs } from "../src/item/auto-rule.ts";
@@ -21,7 +22,7 @@ import { TrainWrites } from "../src/train/github.ts";
 import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll } from "../src/train/logs.ts";
-import { verdictOf, type Done } from "../src/train/judge.ts";
+import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
 import { PATIENCE_MS, pinsOf } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
@@ -126,13 +127,13 @@ async function setup() {
   });
   /** A car of these entries, built and with its rows. */
   const ride = async (entries: Entry[], probe: number | null = null) => {
-    const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
     const built = value(await build(reach.git, { on: base, sync: null, entries: entries.map((one) => one.id), probe, resolutions: [] }, entries, help));
     const car: Car = { id: "c1", kind: "train", parent: null, members: built.placed, tip: built.tip, createdAt: 0, replaces: null, on: base, sync: null, pin: null, base: built.base, state: "testing", endCause: null };
     const unread = { is: "unknown", why: "not read" } as const;
     return { sha: built.tip.sha, rows: rowsOf(entries, [{ ...built.tip, pull: unread, checks: unread, conflict: unread, behind: unread }], [car]) };
   };
-  return { w, github, reach, base, main, commit, entry, ride, at };
+  return { w, github, reach, base, main, commit, entry, ride, rowsOf, at, slug };
 }
 
 /** The item core has the PR approved for merge. */
@@ -341,7 +342,7 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const base = s.commit("refs/heads/main", { "Cargo.toml": "[workspace]\n", "Cargo.lock": "0\n" }, s.base);
   const entries = [1, 2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/head`, id === 1 ? { "x.txt": "x\n" } : { [`crates/c${id}/Cargo.toml`]: `[package]\nname = "c${id}"\n` }, base) }));
   const made = async (run: Parameters<typeof pinsOf>[2], some = entries, asked = Date.now()) => {
-    const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, asked, run) };
+    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, asked, run) };
     return build(s.reach.git, { on: base, sync: null, entries: some.map((one) => one.id), probe: null, resolutions: [] }, some, help);
   };
   const same = value(await made(async () => lock("0\n")));
@@ -364,6 +365,26 @@ test("a model names only entries of the car, and only those it is sure of", () =
   const say = (...suspects: [number, number][]) => verdictOf({ suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: null }, entries, { sha: "s", signature: "g", check: "c" }, 0);
   assert.deepEqual([say([101, 0.9], [102, 0.3]).entries, say([101, 0.9], [102, 0.3]).confidence], [[1], 0.9]);
   assert.deepEqual([say([999, 0.95]).cause, say().cause, verdictOf(null, entries, { sha: "s", signature: "g", check: "c" }, 0).cause], ["unknown", "unknown", "unknown"]);
+});
+
+test("a resolution that the item core had made on the default branch is used in a car, and no session is asked again", async () => {
+  const s = await setup();
+  const text = (...changed: [number, string][]) => ({ "a.txt": Array.from({ length: 40 }, (_, i) => `${changed.find(([at]) => at === i)?.[1] ?? i}\n`).join("") });
+  const start = s.commit("refs/heads/main", text(), s.base);
+  const [one, two] = [text([30, "one"]), text([5, "two"])].map((files, i) => ({ ...s.entry(i + 1, {}), state: "waiting" as const, sha: s.commit(`refs/pull/${i + 1}/head`, files, start) }));
+  const head = s.commit("refs/heads/main", text([5, "main"]), start);
+  const input = { on: head, sync: null, entries: [1, 2], probe: null, resolutions: [] };
+  const none: BuildHelp = { mark: () => "", resolutions: async () => known([]), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+  const met = value(await build(s.reach.git, input, [one!, two!], none));
+  assert.deepEqual([met.placed, met.conflicts.map((conflict) => conflict.entry)], [[1], [2]]);
+  await addResolution(s.reach.db, { repo: "app", number: two!.pr, head: two!.sha }, { base: head, commit: s.commit("refs/heads/resolved", text([5, "main and two"]), head), remote: s.slug, branch: "resolved", taskId: 1, at: iso(NOW) });
+
+  const rows = { ...s.rowsOf([one!, two!]), jobs: [{ kind: "build" as const, key: "b", requestedAt: NOW, input, result: met }] };
+  const job = { kind: "resolution" as const, key: "r", requestedAt: NOW, input: { entry: 2, key: met.conflicts[0]!.key }, result: null };
+  assert.deepEqual(value(await resolve(s.reach, rows, job)), [{ is: "job", key: "r", result: { resolved: true, why: "resolved by a session" } }]);
+  const car = value(await build(s.reach.git, input, [one!, two!], await helpFor(s.reach, [one!, two!])));
+  assert.deepEqual([car.placed, car.conflicts], [[1, 2], []]);
+  assert.equal(await s.reach.git.git.must(["show", `${car.tip.sha}:a.txt`]), text([5, "main and two"], [30, "one"])["a.txt"]);
 });
 
 test("a job runs in one of the processes: another one waits for it, reads its result from the rows, and takes over when it dies", async () => {
