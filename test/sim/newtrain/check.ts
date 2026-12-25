@@ -126,17 +126,25 @@ export class Checker {
     }
   }
 
-  /** What the tip merges since the line's root must be the members of the car and of those below it, in order. */
+  /**
+   * What the tip merges since the line's root must be the members of the car and of those below it, in order. An upper half keeps a commit
+   * of before the split, and what the lower half could not place on the head is now listed after it: there only the order may differ.
+   */
   private contents(car: Car, find: (id: string) => Car | undefined): void {
     const { world, entries } = this.sim;
     let bottom = car;
     const members = [...car.members];
-    for (let c: Car | undefined = car; c; c = c.parent === null ? undefined : find(c.parent)) if (c !== car) { members.unshift(...c.members); bottom = c; }
+    let kept = false;
+    for (let c: Car | undefined = car; c; c = c.parent === null ? undefined : find(c.parent)) {
+      if (c !== car) { members.unshift(...c.members); bottom = c; }
+      kept ||= [...this.sim.cars.values()].some((old) => old.tip.sha === c.tip.sha && old.id !== c.id);
+    }
     const root = world.get(bottom.on);
     const merged: string[] = [];
     for (let c = world.get(car.tip.sha); c.made && !world.contains(root, c.sha); c = world.get(c.made.on)) merged.unshift(...c.made.order);
     const wanted = members.map((m) => entries.get(m)!.sha).filter((sha) => !world.contains(root, sha));
-    if (merged.filter((sha) => !world.contains(root, sha)).join() !== wanted.join())
+    const list = (shas: string[]) => (kept ? shas.toSorted() : shas).join();
+    if (list(merged.filter((sha) => !world.contains(root, sha))) !== list(wanted))
       this.fail("1 contents", `car ${car.id} and those below name ${wanted.length} members, its commit merges ${merged.length}, or in another order`);
   }
 
