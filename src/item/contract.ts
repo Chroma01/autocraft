@@ -30,6 +30,8 @@ export const carryKey = (pr: ItemKey, head: string, at: string): string => `carr
 export const carryEndedKey = (pr: ItemKey, head: string, at: string): string => `carry-ended:${itemId(pr)}@${head}@${at}`;
 /** Whether `ref` is one of AutoCraft's carry branches (carryBranch). */
 export const isCarryBranch = (ref: string | null | undefined): boolean => /^autocraft\/carry-\d+$/.test(ref ?? "");
+/** Whether `ref` is the branch of a merge train car (src/train/io.ts carBranch): its PR is no work of anybody's to review, queue or label. */
+export const isTrainBranch = (ref: string | null | undefined): boolean => /^autocraft-train\/[0-9a-f]{40,64}$/.test(ref ?? "");
 /** Where a person acted. */
 export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
 /** Where an intent came from: a person on a surface, the automatic merge rule, the Fix red main approval, or the cut-over. */
@@ -777,6 +779,8 @@ export type MergeRiding = {
  * parts, and what tells its tasks from those of the newer commits (src/item/riding.ts ofLanded).
  */
 export type MergeLanded = { head: string; sha: string; base: string; at: string; approved: By | null } & Pick<MergeRiding, "since" | "newer" | "listed">;
+/** A version a car landed while the PR has newer commits (MergeEvent `left-car`). `now`: the PR's head; `approved`: whose approval the version landed on; `since`: when the train took it. */
+export type LandedVersion = { head: string; sha: string; base: string; ride?: MergeRiding; approved?: Pick<By, "login" | "at">; since?: string; now?: string };
 
 /**
  * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
@@ -1444,6 +1448,13 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
 /** The part of an item's row the Task Runner routing reads (src/runner/core-route.ts): an ItemRow is one. */
 export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "goal" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
 
+/** The other commit of a pull request that was approved or queued after the approval of `sha` at `approvedAt` (ms), or null. */
+export function laterApproval(row: Pick<ItemRow, "mergeQueued" | "approved">, sha: string, approvedAt: number): string | null {
+  const { approved, mergeQueued: queued } = row;
+  if (queued && queued.head !== sha) return queued.head;
+  return approved?.head && approved.head !== sha && Date.parse(approved.at) > approvedAt ? approved.head : null;
+}
+
 /** A pull request approved for merge: goal merge with a merge approval, a person's or the automatic merge rule's. */
 export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean => row.kind === "pr" && row.goal === "merge" && row.approved !== null;
 
@@ -1921,6 +1932,10 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  *   registered poll when the limit resets.
  * - `time-due`: the items `waitsDue` returns (backoff, paused with a limit, infra at its `until` and every INFRA_RECHECK_MS); no keys.
  */
+/** What re-checks the items that wait for a car or ride in it. */
+export const carChanged = (repo: string, batch: number, change: BatchChange, at: string): RecheckEvent =>
+  ({ kind: "batch-changed", repo, batch, change, at, keys: [{ kind: "ci", ref: refs.batch(batch) }, { kind: "item", ref: refs.batch(batch) }] });
+
 export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "item-moved"; other: ItemKey; state: State }
   | { kind: "batch-changed"; repo: string; batch: number; change: BatchChange }

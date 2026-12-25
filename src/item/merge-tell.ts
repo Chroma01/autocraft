@@ -20,7 +20,7 @@ import { MERGE_LANE_LEASE_MS } from "../data/merge/index.ts";
 import type { MergeEvent } from "../merge/train/events.ts";
 import type { BatchChange } from "../merge/adapter.ts";
 import { reduceRound, roundsApply, type RoundUnit } from "./batch.ts";
-import { INBOX_LEASE_MS, itemId, refs, type ItemEvent, type RecheckEvent, type RecheckKey } from "./contract.ts";
+import { carChanged, INBOX_LEASE_MS, itemId, type ItemEvent, type RecheckEvent } from "./contract.ts";
 import { emitOn, keepFailed } from "./events.ts";
 import { applyPlaces, type PlaceEvent } from "./place.ts";
 import { noteEmit } from "./step-stats.ts";
@@ -115,10 +115,7 @@ export function mergeTeller(db: Db, o: { now: () => string; log: (line: string) 
 
   const finish: MergeTeller["finish"] = async (cars = []) => {
     const at = o.now();
-    const checks = cars.map((c): RecheckEvent => {
-      const keys: RecheckKey[] = [{ kind: "ci", ref: refs.batch(c.batch) }, { kind: "item", ref: refs.batch(c.batch) }];
-      return { kind: "batch-changed", repo: c.repo, batch: c.batch, change: c.change, at, keys };
-    });
+    const checks = cars.map((c) => carChanged(c.repo, c.batch, c.change, at));
     let hs = held;
     held = [];
     if (!hs.length && !checks.length) return;

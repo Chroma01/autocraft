@@ -23,7 +23,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
-export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, itemsWithPending, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { loadSensitive, saveSensitive, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "./sensitive.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
@@ -162,6 +162,16 @@ export async function loadItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
 export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where("merge_head", "is not", null));
+  return rows.map((r) => itemRowOf(r as StateDbRow));
+}
+
+/** The repo's rows the merge train of src/train reads: those in the merge queue and those of its live entries. */
+export async function trainItemRows(db: Db, repo: string): Promise<ItemRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where((eb) => eb.or([
+    eb("merge_head", "is not", null),
+    eb("number", "in", eb.selectFrom("train_entries").select("pr").where("train_entries.repo", "=", repo).where("train_entries.state", "in", ["waiting", "riding"])),
+  ])));
   return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 

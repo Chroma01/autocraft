@@ -26,7 +26,7 @@ const BULK_SHARE = 0.5;
 export const CONTENT_ACTIONS: ReadonlySet<string> = new Set([
   "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment", "groom-comment",
   "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-pr-review", "core-reply", "core-close-comment", "core-ask-author",
-  "github-command-reply", "review-post",
+  "github-command-reply", "review-post", "train-comment",
   "core-followup", "eval-issue", "postmerge-file", "act-open-issue", "premerge-followup", "discord-issue-open", "discord-issue-bot",
   "batch-pr", "fixissue-pr", "implement-pr", "carry-pr", "red-main-pr",
   "label-create", "act-transfer",
@@ -462,6 +462,17 @@ export async function loadWriteTries(db: Db, w: { action: string; target: string
     .where("target", "=", w.target).where("action", "=", w.action).where((eb) => kx.inList(db, kx.jsonText(db, valid(db, eb), "$.writeKey"), w.keys))
     .orderBy(kx.rowid(AUDIT), "desc").limit(20));
   return rows.map((r) => ({ id: Number(r.id), at: r.at, details: parseDetails(r.details) ?? {} }));
+}
+
+/** loadWriteTries of several writes with one key each, in their order. 1 statement. */
+export async function loadWriteTriesMany(db: Db, writes: readonly { action: string; target: string; key: string }[]): Promise<{ id: number; at: string; details: Details }[][]> {
+  if (!writes.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom(AUDIT).select((eb) => [kx.rowid(AUDIT).as("id"), "at", "action", "target", "details", kx.jsonText(db, valid(db, eb), "$.writeKey").as("key")]).$narrowType<{ details: string }>()
+    .where((eb) => kx.inList(db, "target", [...new Set(writes.map((w) => w.target))])).where((eb) => kx.inList(db, "action", [...new Set(writes.map((w) => w.action))]))
+    .where((eb) => kx.inList(db, kx.jsonText(db, valid(db, eb), "$.writeKey"), [...new Set(writes.map((w) => w.key))]))
+    .orderBy(kx.rowid(AUDIT), "desc"));
+  return writes.map((w) => rows.filter((r) => r.action === w.action && r.target === w.target && r.key === w.key).map((r) => ({ id: Number(r.id), at: r.at, details: parseDetails(r.details) ?? {} })));
 }
 
 /**

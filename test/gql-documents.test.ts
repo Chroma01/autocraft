@@ -20,6 +20,10 @@ import { checksField } from "../src/item/ci-poll.ts";
 import { MERGED_PRS_FIELD } from "../src/deps/on-default.ts";
 import { timelineQuery } from "../src/groom/candidates.ts";
 
+import { partsQuery } from "../src/train/ask.ts";
+import { pullPart, reviews } from "../src/train/pulls.ts";
+import { tipParts } from "../src/train/world.ts";
+
 const SRC = new URL("../src", import.meta.url).pathname;
 
 type Found = { file: string; line: number; text: string; exprs: string[] };
@@ -97,6 +101,7 @@ const BUILT: Record<string, string[]> = {
   "dupes/compare.ts": [liveQuery([1, 2])],
   "groom/candidates.ts": [timelineQuery([1, 2]), timelineQuery([1, 2], new Map([[2, "Y3Vyc29yOjEwMA"]]))],
   "author-ids.ts": [authorIdsQuery(1), authorIdsQuery(3)],
+  "train/ask.ts": [partsQuery([["p1", pullPart(1)], ["p2", `pullRequest(number: 2) { ${reviews("Y3Vyc29yOjEwMA")} }`], ...tipParts("0123abcd")])],
   "github/aliased.ts": [
     aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,
     aliasedQuery([checksField("app", [1, 2], "a"), checksField("lib", [3], "a")]).query,

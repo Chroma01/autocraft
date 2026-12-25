@@ -213,6 +213,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "car_fixes", "TEXT"],
   // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
   ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
+  // The car of src/train this row shows (train_cars.id): the core, the queue page and the counts read cars here.
+  ["merge_batches", "train_car", "TEXT"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
@@ -533,6 +535,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
 const BASE_INDEXES = [
+  // The row of a car of src/train.
+  "CREATE INDEX IF NOT EXISTS main.merge_batches_train_car ON merge_batches(repo, train_car) WHERE train_car IS NOT NULL",
   // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
   // answeredQuestionsSince).
   "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",

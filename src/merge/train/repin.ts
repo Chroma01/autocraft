@@ -90,7 +90,7 @@ const ECOSYSTEMS: Record<string, Ecosystem> = {
 };
 
 const quote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
-const artifactOf = (lock: string): string => lock.split("/").pop()!;
+export const artifactOf = (lock: string): string => lock.split("/").pop()!;
 
 /** The readers whose pins the train moves. */
 const movers = (): DepReader[] => READERS.filter((r) => r.repin && ECOSYSTEMS[r.ecosystem]);

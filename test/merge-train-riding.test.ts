@@ -8,6 +8,7 @@ import { countMerges, loadTrain, savePrHeadFailures } from "../src/data/merge/in
 import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
+import { landedOf, ofLanded } from "../src/item/riding.ts";
 import { views } from "../src/item/view.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
@@ -626,5 +627,20 @@ test("a PR whose author only took commits back is recorded merged: the landing h
   assert.deepEqual(events.filter((e) => e.kind === "merged").map((e) => e.item.number), [1, 2]);
   assert.deepEqual(await w.rows("SELECT number FROM merges ORDER BY number"), [{ number: 1 }, { number: 2 }]);
   assert.equal((await row(w)).state, "merged");
+  await w.db.close();
+});
+
+test("a version that landed after its row lost the ride keeps its own approval, and the newer head's work is not its", async () => {
+  const w = await carWorld(1);
+  const before = await row(w);
+  const landed = { head: headOf(1), sha: "s", base: "b", approved: { login: before.approved!.login, at: before.approved!.at }, since: at(7), now: NEW };
+  assert.deepEqual(landedOf({ ...before, mergeRiding: null }, 1, landed, at(9)).approved, before.approved);
+  const again = { ...before, mergeRiding: null, approved: { ...before.approved!, login: "ola", at: at(8), head: NEW } };
+  const version = landedOf(again, 1, landed, at(9)), { approved, newer } = version;
+  assert.deepEqual([approved?.login, approved?.head, newer], [before.approved!.login, headOf(1), [NEW]]);
+  const task = (headAtStart: string, createdAt: string) => ({ pushedHead: null, headAtStart, result: null, createdAt });
+  assert.ok(ofLanded(version, task(headOf(1), at(8))));
+  assert.ok(!ofLanded(version, task("a head between the two", at(8))), "nor is the work on a head that came and went");
+  assert.ok(ofLanded(version, task("an earlier fix under the same approval", at(6))));
   await w.db.close();
 });

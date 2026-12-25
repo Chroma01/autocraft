@@ -83,7 +83,9 @@ function stacked(cars: Car[]): Car[] {
 export async function loadTrain(db: Db, repo: string): Promise<Train> {
   const q = queryDb(db);
   const [rows, state] = await db.together(() => Promise.all([
-    q.all(carViews(db).where("b.repo", "=", repo).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id")),
+    // A car of src/train is one only while that engine runs the repo.
+    q.all(carViews(db).where("b.repo", "=", repo).where("b.state", "in", ACTIVE_BATCH)
+      .where((eb) => eb.or([eb("b.train_car", "is", null), eb.exists(eb.selectFrom("train_state as s").select(eb.lit(1).as("one")).whereRef("s.repo", "=", "b.repo").where("s.engine", "=", "new"))])).orderBy("b.id")),
     q.get(q.k.selectFrom("merge_repo_state").select(["main_sha", "main_by", "main_at"]).where("repo", "=", repo)),
   ]));
   const main: MainMark | null = state?.main_sha && state.main_at ? { sha: state.main_sha, by: state.main_by === "outside" ? "outside" : "train", at: state.main_at } : null;
@@ -99,7 +101,7 @@ export async function loadCars(db: Db, ids: readonly number[]): Promise<Map<numb
 
 /** The ended car of `repo` with tip `tip`: the landed one, else the newest replaced one (its PRs merged by hand), or null. 1 statement. */
 export async function loadEndedCarAt(db: Db, repo: string, tip: string): Promise<Car | null> {
-  const rows = await queryDb(db).all(carViews(db).where("b.repo", "=", repo).where("b.state", "in", ["merged", "superseded"]).where("b.commit_sha", "=", tip)
+  const rows = await queryDb(db).all(carViews(db).where("b.repo", "=", repo).where("b.state", "in", ["merged", "superseded"]).where("b.commit_sha", "=", tip).where("b.train_car", "is", null)
     .orderBy("b.state").orderBy("b.id", "desc").limit(1), { label: "merge.endedCarAt" });
   return rows[0] ? toCar(rows[0]) : null;
 }

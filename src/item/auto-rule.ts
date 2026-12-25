@@ -8,13 +8,14 @@
 import type { Db } from "../db/index.ts";
 import { freshConfig, loadTrackedRepos, repoGates, SETTINGS } from "../data/control/index.ts";
 import { itemsInStates, loadItemRows, loadSensitive, type SensitiveRow, type SensitiveStored } from "../data/item/index.ts";
+import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { classifyRun, loadDupeState, loadSettled, prDuplicates } from "../data/triage/index.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
 import { autoEligible, sizeOf } from "../core/rules.ts";
 import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
-import { isCarryBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
+import { isCarryBranch, isTrainBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
 import { keepSensitive, loadFactsMany } from "./facts.ts";
 
@@ -50,9 +51,10 @@ export async function idlePrs(db: Db, repo: string, items?: readonly ItemKey[]):
   });
   if (!keys.length) return [];
   const prs = await loadItems(db, keys, "pr");
+  const own = [...prs.values()].some((p) => isTrainBranch(p.head_ref)) ? await loadOwnIntegration(db, [repo]) : null;
   return keys.flatMap((k) => {
     const p = prs.get(itemId(k));
-    if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref)) return [];
+    if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref) || own?.has(`${k.repo}#${k.number}`)) return [];
     return [{ item: k, head: p.head_oid, base: p.base_ref ?? "", author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0), autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null, createdAt: p.created_at ?? null }];
   });
 }

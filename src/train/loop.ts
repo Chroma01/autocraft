@@ -1,0 +1,142 @@
+// One step of the merge train: read the rows, read the world, decide, write the intents, act, write the results. A step holds nothing
+// that a later one needs, so it may die anywhere. It runs under the repo's merge lane (src/data/merge/lanes.ts), which only saves work:
+// what makes two steps safe is the version each write names.
+import type { Db } from "../db/index.ts";
+import { admit, cleared, MERGE_OFF, deliver, load, store, type Loaded } from "../data/train/index.ts";
+import { wakeMergeLane } from "../data/merge/index.ts";
+import { recalledRequired } from "../merge/required-checks.ts";
+import { decide } from "./decide.ts";
+import { landingBar } from "./eligible.ts";
+import { withRequired, type Expected } from "./expected.ts";
+import type { Outside, Result, Rows } from "./io.ts";
+import type { Parts } from "./parts.ts";
+import { toldOf } from "./told.ts";
+import type { Action, Answer, PrRead, Snapshot, Tip } from "./types.ts";
+
+export type StepOptions = Parts & {
+  log: (line: string) => void;
+  /** The old train runs the repo, or is about to: nothing becomes an entry and nothing new lands; a landing under way ends, and what is left of ended cars is cleaned up. */
+  cleanOnly?: boolean;
+};
+/** `again`: the next step has something to do at once. `wakeAt`: when it has at the latest, in ms. */
+export type Step = { again: boolean; /** It wrote little, so that the job has room for the next step. */ light: boolean; wakeAt: number | null; queue: Loaded["queue"] };
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const SETTLE_MS = [2 * 60_000, 10 * 60_000] as const;
+
+/** One wave, the reads that let approvals in, and the writes of the intents, of what the item core hears and of the results. Null: a newer version of the service runs this repo. */
+export async function step(db: Db, repo: string, o: StepOptions): Promise<Step | null> {
+  let rows = await load(db, repo, o.now());
+  if (!rows) return null;
+  const { undelivered } = rows;
+  if (undelivered) await deliver(db, repo, o.now());
+  const ready = o.cleanOnly ? [] : await cleared(db, repo, rows.candidates, o.now(), true);
+  if (ready.length) {
+    // Another step was first, or not: the rows say who is in.
+    await admit(db, rows, ready, o.now());
+    rows = await load(db, repo, o.now());
+    if (!rows) return null;
+  }
+  if (o.cleanOnly) rows = { ...rows, cleaning: true, culprits: [], train: { ...rows.train, paused: true } };
+  const { queue } = rows;
+  const started = o.now();
+  const { outside, snapshot, expected } = await look(db, rows, o);
+  const reads = { ...rows.reads, ...knownReads(outside.prs) };
+  const seen: Result[] = [
+    ...newTips(rows, outside), ...Object.entries(knownReads(outside.prs)).flatMap(([id, read]) => (rows!.reads[Number(id)]?.at === read.at ? [] : [{ is: "read", entry: Number(id), read } as const])),
+    ...(JSON.stringify(expected) === rows.storedChecks ? [] : [{ is: "checks", expected } as const]),
+    ...(outside.head.is === "known" && outside.head.value.sha !== rows.seenHead ? [{ is: "head", sha: outside.head.value.sha } as const] : []),
+  ];
+  const now = o.now();
+  // Whom the Merge switch takes out gets no comment: Health says it once for the repo.
+  const switched = new Set(Object.entries(rows.standing).flatMap(([id, now]) => (now.hold?.note === MERGE_OFF.note ? [`out:${id}`] : [])));
+  const actions = decide(snapshot, now).filter((a) => a.do !== "tell" || !switched.has(a.row.key));
+  const broken = rows.violation === null ? brokenBy(snapshot, actions, now) : null;
+  if (broken) {
+    o.log(`merge train ${repo}: ${broken}; nothing lands here until an operator sets the engine again`);
+    await store.results(db, rows, [{ is: "violation", text: broken }], now);
+    return { again: false, light: false, wakeAt: null, queue };
+  }
+  let after: Rows = rows;
+  if (actions.length) {
+    for (const a of actions) if (a.do !== "wait" && a.do !== "answered") o.log(`merge train ${repo}: ${lineOf(a)}`);
+    const told = toldOf(rows, actions, reads, outside.head.is === "known" ? outside.head.value.sha : null);
+    if (!(await store.intents(db, { ...rows, reads }, actions, now, told, seen))) {
+      o.log(`merge train ${repo}: another step was first`);
+      return { again: true, light: false, wakeAt: null, queue };
+    }
+    after = { ...rows, train: { ...rows.train, version: rows.train.version + 1 } };
+    if (told.events.length || told.cars.length) await deliver(db, repo, o.now());
+  }
+  const wake = () => { void wakeMergeLane(db, repo, iso(o.now())).catch((e: unknown) => o.log(`merge train ${repo}: not woken: ${String(e)}`)); };
+  const did = await o.act.perform(actions, rows, now, wake);
+  const results = actions.length ? did : [...seen, ...did];
+  if (results.length) await store.results(db, after, results, o.now());
+  const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
+  const light = !undelivered && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
+  return { again, light, wakeAt: nextAt(rows, actions, started), queue };
+}
+
+/** The snapshot decide reads: the rows, with what the outside says now. */
+export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict" | "now">): Promise<{ outside: Outside; snapshot: Snapshot; expected: Expected }> {
+  const [outside, strict] = await Promise.all([o.world.read(rows, o.now()), rows.entries.length || rows.cars.length ? o.strict(db, rows.repo, rows.train.branch).catch((e: unknown): Answer<boolean> => ({ is: "unknown", why: String(e) })) : { is: "unknown" as const, why: "nothing needs it" }]);
+  // The rules are read with whether they want branches up to date. Until they were read once, no list is whole, so nothing passes.
+  const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
+  const required = names && [...names].toSorted();
+  const expected: Expected = { ...rows.expected, required, checks: required ? withRequired(rows.expected.checks, required, outside.tips) : rows.expected.checks };
+  const { entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, train } = rows;
+  return { outside, expected, snapshot: { train: { ...train, strict, expected: required ? expected.checks : [] }, entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
+}
+
+const knownReads = (prs: Outside["prs"]): Record<number, PrRead> => Object.fromEntries(Object.entries(prs).flatMap(([id, a]) => (a.is === "known" ? [[Number(id), a.value]] : [])));
+
+/** The tips that say something new. An unknown answer never takes the place of a known one: that is how an older answer is told from a newer. */
+function newTips(rows: Rows, outside: Outside): Result[] {
+  const stored = new Map(rows.tips.map((t) => [t.sha, t]));
+  const newer = <T>(now: Answer<T>, was: Answer<T> | undefined): Answer<T> => (now.is === "known" || was?.is !== "known" ? now : was);
+  return outside.tips.flatMap((t) => {
+    const was = stored.get(t.sha);
+    const tip: Tip = { sha: t.sha, tree: t.tree, pull: newer(t.pull, was?.pull), checks: newer(t.checks, was?.checks), conflict: newer(t.conflict, was?.conflict), behind: newer(t.behind, was?.behind) };
+    const said = (x: Tip | undefined) => x && JSON.stringify([x.pull, x.checks, x.conflict, x.behind]);
+    return said(tip) === said(was) ? [] : [{ is: "tip", tip } as const];
+  });
+}
+
+/** What must hold whatever the outside does (design 9.1). A text: it does not, so nothing may land. */
+export function brokenBy(s: Snapshot, actions: readonly Action[], now: number): string | null {
+  const line = s.cars.filter((c) => c.kind === "train");
+  const ids = new Set(line.map((c) => c.id));
+  if (line.filter((c) => c.parent === null || !ids.has(c.parent)).length > 1) return "the cars in flight are not one line";
+  for (const e of s.entries) {
+    if (e.state === "riding" && !line.some((c) => c.id === e.carId && c.members.includes(e.id))) return `entry ${e.id} rides in a car that does not have it`;
+  }
+  for (const a of actions) {
+    if (a.do !== "merge") continue;
+    const below = new Map(line.map((c) => [c.id, c]));
+    for (let car = below.get(a.car); car; car = below.get(car.parent ?? "")) for (const id of car.members) {
+      const e = s.entries.find((x) => x.id === id);
+      const bar = e ? landingBar(e, s.prs[id], s.train.branch, now) : "not loaded";
+      if (bar !== "none") return `a merge of car ${a.car} was decided although entry ${id} may not land (${bar})`;
+    }
+  }
+  return null;
+}
+
+/** The earliest time something is due by the clock alone. */
+function nextAt(rows: Rows, actions: readonly Action[], now: number): number | null {
+  const waiting = rows.entries.filter((e) => e.state === "waiting").map((e) => e.admittedAt);
+  const times = [
+    ...rows.waits.map((w) => w.nextAt), ...(actions.some((a) => "wait" in a && a.wait !== null) ? [now + 30_000] : []),
+    ...(waiting.length ? [Math.max(...waiting) + SETTLE_MS[0], Math.min(...waiting) + SETTLE_MS[1]] : []),
+  ].filter((at) => at > now);
+  return times.length ? Math.min(...times) : null;
+}
+
+/** An action in one line of the log. */
+export function lineOf(a: Action): string {
+  const { do: what, why, ...rest } = a;
+  const short = a.do === "cars" ? { retire: a.retire.map((r) => r.car), insert: a.insert.map((c) => `${c.id} ${c.tip.sha.slice(0, 7)} (${c.members.length} PRs)`), waiting: a.waiting.length, losses: a.losses }
+    : a.do === "job" ? { kind: a.job.kind, key: a.job.key, ...(a.job.kind === "build" ? { on: a.job.input.on.slice(0, 7), entries: a.job.input.entries.length } : {}) }
+    : a.do === "tell" ? { key: a.row.key, pr: a.row.pr } : rest;
+  return `${what} ${JSON.stringify(short)}: ${why}`.slice(0, 500);
+}

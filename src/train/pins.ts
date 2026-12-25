@@ -1,0 +1,127 @@
+// The dependency pins and the lockfile of a car. git merges Cargo.lock without a conflict into something that does not match the
+// manifests, so the old train's sandbox job makes the lockfile again whenever a manifest or a lockfile changed. The same file back means
+// that nothing is to do.
+import { createTaskOnce } from "../build/tasks.ts";
+import type { BatchGit } from "../merge/batch-git.ts";
+import { defaultRepinEnv, jobInput, locksOf, pinnedTree, pinOnlyMerge, planRepin, readLockTask, REPIN_STEP, type RepinEnv } from "../merge/train/repin.ts";
+import type { PassCtx } from "../merge/train/types.ts";
+import type { RepinTarget } from "../data/merge/index.ts";
+import { READERS } from "../deps/reader.ts";
+import { fixupDir } from "../github/git.ts";
+import type { Reach } from "./ask.ts";
+import type { Line, PinStep } from "./build.ts";
+import { hash } from "./merge-tree.ts";
+
+const LOOK_EVERY_MS = 10_000;
+/** How long a car waits for its lockfile. After that it goes without the entries that need one, which ride once the job answers. */
+export const PATIENCE_MS = 15 * 60_000;
+/** While the sandbox has given no answer for that long, each further job gets this time. */
+const PROBE_MS = 60_000;
+/** Since when the sandbox gives no answer, by repo. */
+const silent = new Map<string, number>();
+/** Makes the job's steps without moving a pin: no dependency has this name. */
+const NO_MOVE: RepinTarget = { ecosystem: "cargo", upstream: "", slug: "", commit: "", crates: [] };
+const cargo = READERS.find((reader) => reader.ecosystem === "cargo")!.repin!;
+/** cargo's words when the manifests themselves do not fit together. Any other failure says nothing about a PR. */
+const MANIFESTS_AT_FAULT = /failed to select a version|no matching package|failed to parse manifest|failed to load manifest|two packages named|cyclic package dependency|does not have (?:these|this|that) features?|perhaps a crate was (?:updated|removed)|multiple workspace roots|was not found in `workspace\.dependencies`/i;
+const OUTSIDE = /failed to download|could not resolve|couldn't connect|connection|timed? ?out|spurious|http (?:status )?[45]\d\d|status code: [45]\d\d|ssl|failed to fetch|unable to update registry|no space left/i;
+
+/** Why no lockfile could be made for a conflict of this name, for the PR's comment. Another process says it in general words. */
+const reasons = new Map<string, string>();
+export const LOCK_KEY = "lockfile:";
+export const lockReason = (key: string): string => reasons.get(key) ?? "cargo cannot make one Cargo.lock for its manifests together with those of the PRs before it.";
+
+type Lock = { is: "same" } | { is: "made"; tree: string; pin: string | null; names: string } | { is: "uncovered"; entries: number[] } | { is: "broken"; why: string } | { is: "unknown"; why: string };
+
+/** Makes the lockfile at `tip` with these pins; tests replace it. */
+export type LockRun = (env: RepinEnv, tip: string, targets: RepinTarget[], until: number) => Promise<{ locks: Map<string, string> } | { broken: string } | { unknown: string }>;
+
+export const sandboxLock: LockRun = async (env, tip, targets, until) => {
+  const plan = { targets };
+  const input = await jobInput(env, tip, plan);
+  if ("why" in input) return { unknown: input.why };
+  const { id } = await createTaskOnce(env.db, { step: REPIN_STEP, repo: env.repo, headSha: env.root, baseSha: env.root, requires: { os: "linux", toolchains: [input.toolchain] }, plan: input.steps, ...(input.patch && { patch: input.patch }) },
+    async (old) => (await env.jobs.read(old, locksOf(plan))).state === "passed");
+  for (; Date.now() < until; await new Promise((next) => setTimeout(next, LOOK_EVERY_MS))) {
+    const said = await readLockTask(env.db, id, locksOf(plan), () => {});
+    if (said.state === "passed") return { locks: said.locks };
+    if (said.state === "failed") return MANIFESTS_AT_FAULT.test(said.why) && !OUTSIDE.test(said.why) ? { broken: said.why } : { unknown: said.why };
+  }
+  return { unknown: `the lockfile job ${id} has not ended` };
+};
+
+/** `asked`: when the build was asked for. */
+export function pinsOf(reach: Reach, asked = Date.now(), run: LockRun = sandboxLock) {
+  const { repo } = reach.git;
+  const patient = () => Math.min(asked, silent.get(repo) ?? Infinity) + PATIENCE_MS;
+  const git: BatchGit = reach.git.git;
+  const isPart = (path: string) => path === cargo.lock || cargo.manifest(path);
+  const env = (root: string, unread: string[]) => defaultRepinEnv({
+    db: reach.db, repo: reach.git.repo, git, now: new Date(), dryRun: false, deps: { exec: reach.exec, root: fixupDir() },
+    // Said only when the history of an upstream could not be fetched: the plan would then leave its pins as git merged them.
+    log: (line: string) => { unread.push(line); },
+  } as unknown as PassCtx, root, reach.git.who);
+
+  /** The lockfile of the first `count` entries. */
+  async function lockAt(car: Line, count: number): Promise<Lock> {
+    const some = car.placed.slice(0, count);
+    const tip = count === car.placed.length ? car.tip : some.at(-1)?.commit ?? car.base;
+    const unread: string[] = [];
+    const seams = await env(car.on, unread);
+    const movers = some.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => ({ number: one.entry.id, head: one.entry.sha, carSide: one.carSide }));
+    const plan = movers.length ? await planRepin(git, { base: car.base, tip, members: movers, carSide: new Set(movers.filter((one) => one.carSide).map((one) => one.number)) }, seams.upstreams) : { targets: [], uncovered: [] };
+    if (unread.length) return { is: "unknown", why: unread[0]! };
+    if (plan.uncovered.length) return { is: "uncovered", entries: plan.uncovered };
+    const since = Date.now();
+    const made = await run(seams, tip, plan.targets.length ? plan.targets : [NO_MOVE], Math.max(Date.now() + PROBE_MS, patient()));
+    if (!("unknown" in made)) silent.delete(repo);
+    else if (!silent.has(repo)) silent.set(repo, since);
+    if ("unknown" in made) return { is: "unknown", why: made.unknown };
+    if ("broken" in made) return { is: "broken", why: made.broken };
+    const tree = await pinnedTree(git, tip, plan.targets, [...made.locks].map(([path, content]) => ({ path, content })));
+    if (tree === await git.treeOf(tip)) return { is: "same" };
+    return { is: "made", tree, pin: plan.targets[0]?.commit ?? null, names: plan.targets.map((one) => `${one.upstream} to ${one.commit.slice(0, 8)}`).join(", ") };
+  }
+
+  const settle = async (car: Line): Promise<PinStep> => {
+    if (car.tip === car.on) return { is: "none" };
+    const changed = (await git.must(["diff", "--name-only", "--no-renames", "-z", car.on, car.tip])).split("\0").filter(Boolean);
+    if (!changed.some(isPart) && !car.placed.some((one) => one.carSide)) return { is: "none" };
+    if (!(await git.must(["ls-tree", "--name-only", car.tip, "--", cargo.lock])).trim()) return { is: "none" };
+    const whole = await lockAt(car, car.placed.length);
+    if (whole.is === "same") return { is: "none" };
+    if (whole.is === "unknown") return whole;
+    if (whole.is === "uncovered") return { is: "conflict", entries: whole.entries };
+    if (whole.is === "made") return { is: "commit", tree: whole.tree, pin: whole.pin, message: whole.names ? `Repin ${whole.names}` : cargo.lock };
+    const under = await lockAt(car, 0);
+    if (under.is === "unknown") return under;
+    // The code under the entries is broken already: no entry is at fault, and CI will say what is wrong.
+    if (under.is === "broken") return { is: "none" };
+    // The entry at fault is the first with which it fails.
+    const touching = car.placed.flatMap((one, at) => (one.carSide || one.paths.some(isPart) ? [at + 1] : []));
+    if (!touching.length) return { is: "unknown", why: whole.why };
+    let [good, bad, why] = [0, touching.length, whole.why];
+    while (bad - good > 1) {
+      const middle = (good + bad) >> 1;
+      const half = await lockAt(car, touching[middle - 1]!);
+      if (half.is === "unknown") return half;
+      if (half.is === "uncovered") return { is: "conflict", entries: half.entries };
+      if (half.is === "broken") [bad, why] = [middle, half.why];
+      else good = middle;
+    }
+    const { entry } = car.placed[touching[bad - 1]! - 1]!;
+    const key = `${LOCK_KEY}${hash(car.base, entry.sha).slice(0, 32)}`;
+    reasons.set(key, `No Cargo.lock can be made for its manifests together with those of the PRs before it: ${why}`);
+    return { is: "broken", entry: entry.id, key };
+  };
+  return async (car: Line): Promise<PinStep> => {
+    const step = await settle(car);
+    if (step.is !== "unknown" || Date.now() < patient()) return step;
+    const entries = car.placed.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => one.entry.id);
+    if (entries.length) return { is: "wait", entries, why: `no lockfile for it: ${step.why}` };
+    // Only the default branch's own manifests are left: CI says whether its lockfile fits.
+    reach.log?.(`merge train ${repo}: a car is built without its lockfile checked: ${step.why}`);
+    return { is: "none" };
+  };
+}
+export const pinOnlyOf = (reach: Reach) => (onto: string, sha: string): Promise<string | null> => pinOnlyMerge(reach.git.git, onto, sha);

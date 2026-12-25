@@ -1,0 +1,181 @@
+// The objects of the merge train, what one step knows, and what it can do. All rows belong to one repository; times are ms.
+
+/** What the outside said. Unknown is every answer that is not a complete yes or no, also one older than what we know. */
+export type Answer<T> = { is: "known"; value: T } | { is: "refused"; reason: string } | { is: "unknown"; why: string };
+
+/** The only nine reasons that take an entry out. */
+export type ExitReason = "held" | "closed" | "draft" | "changes requested" | "approval gone" | "base changed" | "superseded" | "conflict" | "culprit";
+/** `failure` is set for a culprit: the commit and the signature it went out for, and who named it. */
+export type Exit = { reason: ExitReason; evidence: string; failure: { sha: string; signature: string; source: Verdict["source"] } | null };
+
+/** One approval of one PR at one commit. Only state, carId, out and cleared ever change; "landed" and "out" are final. */
+export type Entry = {
+  id: number; pr: number; sha: string; seq: number; admittedAt: number; approval: { by: string; at: number; how: string };
+  /** The craft-libs commit it needs. */
+  needsPin: string | null;
+  state: "waiting" | "riding" | "landed" | "out"; carId: string | null; out: Exit | null;
+  /** Signatures it was shown not to cause: only elimination can put it out for them. */
+  cleared: string[];
+};
+
+export type RetireCause = "member out" | "car below replaced" | "split" | "conflict" | "probe read";
+export type Commit = { sha: string; tree: string };
+
+/** A fixed list of entries merged in order. Only state and endCause ever change. A probe is no part of the line and its parent is null. */
+export type Car = {
+  id: string; kind: "train" | "probe"; parent: string | null; members: number[]; tip: Commit; createdAt: number; replaces: string | null;
+  /** The commit it was built on: the parent's tip, or a default branch commit. The bottom car's is the root of the chain. */
+  on: string;
+  /** The default branch head merged in first, the pin commit's craft-libs commit, and the commit its members stand on. */
+  sync: Commit | null; pin: string | null; base: Commit;
+  state: "testing" | "landing" | "landed" | "retired"; endCause: RetireCause | null;
+};
+
+/**
+ * `stage` is how far the job came: a setup failure proves nothing, and only "tests" (it ran its tests) can be in a baseline. For a
+ * failed build, `tests` holds the errors it names, worded so that the same error reads the same in every run; empty if unknown.
+ * `complete`: the log proves that every test ran. Without it more may be broken than is named, so no baseline covers it.
+ */
+export type Failure = { stage: "setup" | "build" | "tests"; tests: string[]; complete: boolean };
+export type Attempt = {
+  n: number; state: "queued" | "running" | "success" | "failed" | "cancelled" | "timed out" | "skipped";
+  /** Known of every attempt that ended (readAttempts): the order of the runs of two workflows goes by it. */
+  startedAt: number | null; endedAt: number | null;
+  /** Read from the log; null unless the state is "failed". */
+  failure: Answer<Failure> | null;
+  /** The run chose no jobs or tests by changed files (an event other than pull_request). Missing: it may have left some out. */
+  full?: true;
+};
+/** Every attempt of one check on one commit, oldest first. `workflow` is the path of the workflow file that runs it, once known. */
+export type Check = { name: string; app: string; attempts: Attempt[]; workflow?: string };
+/**
+ * What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on.
+ * `lacked`: what the default branch had when the pull request was opened and the commit lacks. GitHub tests the two merged.
+ * `turned`: somebody turned one of its pull requests to another branch, so its runs may have tested it merged with that one.
+ */
+export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content">; turned?: true };
+
+/** What is known about one commit. Cars with the same tip share it. */
+export type Tip = Commit & {
+  /** The pull request opened for it; null when there is none. */
+  pull: Answer<Pull | null>; checks: Answer<Check[]>;
+  /** Whether it conflicts with the default branch. */
+  conflict: Answer<boolean>;
+  /** What the default branch has that it lacks: nothing, only commits (merging changes no file), or content. */
+  behind: Answer<"nothing" | "commits" | "content">;
+};
+
+/** One finding about one failure on one commit. Never edited. The judge writes the model's, also "unknown" when it cannot say. */
+export type Verdict = {
+  sha: string; signature: string; cause: "entry" | "outside" | "unknown"; entries: number[]; confidence: number; reason: string;
+  source: "model" | "elimination" | "probe"; at: number;
+};
+
+export type Train = {
+  /** Goes up with every write, so a car made at a version has an id nobody else can make. */
+  version: number; format: number; paused: boolean; losses: number; branch: string;
+  /** `maySkip`: a check that only some cars run. */
+  depth: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
+};
+
+/** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
+export type Wait = {
+  what: string; firstAt: number; tries: number; nextAt: number; toldAt: number | null;
+  last: { is: "refused" | "unknown"; text: string } | null;
+};
+
+/**
+ * Build one car locally and push its branch, before any row names it. `probe` adds an empty commit instead of entries: the time
+ * the failure in question was first seen, written into the commit so that each question gets a run of its own. `again` (when the car it
+ * replaces was made): the runs of the same commit do not count, so an empty commit under the entries gives the car another one.
+ */
+export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[]; again?: number };
+/** Entries in none of the lists were left for a later car. A build that could place nothing for a passing reason is not done. */
+export type Built = {
+  tip: Commit; base: Commit; sync: Commit | null; pin: string | null; placed: number[]; contained: number[];
+  /** `key` is the hash of the conflicting contents; `personOnly`: only a person may write one of the files. */
+  conflicts: { entry: number; key: string; personOnly: boolean }[];
+};
+/** Work of a model, a sandbox or git, keyed by content. Results never change; an unknown leaves the job wanted. */
+export type Job = { key: string; requestedAt: number } & (
+  | { kind: "build"; input: BuildInput; result: Built | null }
+  | { kind: "resolution"; input: { entry: number; key: string }; result: { resolved: boolean; why: string } | null }
+  | { kind: "diagnosis"; input: { sha: string; signature: string; check: string }; result: "verdict written" | null }
+);
+
+/** Comments (`pr` set) and notices to the maintainers. The key is unique, so each is sent once. */
+export type OutboxRow = { key: string; pr: number | null; body: string; sentAt: number | null };
+
+/** One complete read of an entry's PR, and how the PR stands to this entry. */
+export type PrRead = {
+  at: number; state: "open" | "closed" | "merged"; draft: boolean; base: string; head: string;
+  hold: { by: string; note: string } | null;
+  /** The newest standing one by someone who may write to the repository. */
+  changesRequested: { by: string; at: number } | null;
+  approval: "stands" | "withdrawn" | "dismissed" | "approver lost access";
+  newerApproval: { sha: string; containsThis: Answer<boolean> } | null;
+  commitExists: Answer<boolean>; inDefault: Answer<boolean>;
+  /** The head of the default branch that `inDefault` speaks of, and the newest one that was read not to have the commit. */
+  onHead?: string | null; without?: string | null;
+};
+
+/** Everything decide reads. */
+export type Snapshot = {
+  train: Train;
+  /** All waiting and riding entries, and every member of a live car whatever its state. */
+  entries: Entry[];
+  /** Entries out as culprits whose PR has no later entry. */
+  culprits: Entry[];
+  /** Cars that are testing or landing. */
+  cars: Car[];
+  /**
+   * Tips of the live cars, of `leftovers`, of verdicts on live entries, of the failures of `culprits`, and every tip with the tree
+   * of a live car's base or sync.
+   */
+  tips: Tip[];
+  verdicts: Verdict[]; jobs: Job[]; waits: Wait[];
+  /** Keys of the outbox. */
+  told: string[];
+  /** By entry id. */
+  prs: Record<number, Answer<PrRead>>;
+  head: Answer<Commit>;
+  /** Whether the bottom car's `on` and every `sync` of the line are in the default branch. "No" needs two reads by different routes. */
+  rooted: Answer<boolean>;
+  landedToday: number;
+  /**
+   * Commits whose car branch still exists, that are the tip of a retired or landed car or of a finished build, and that no live
+   * car has as tip. Never a branch that only a running build knows. decide spares a build that can still become a car.
+   */
+  leftovers: string[];
+};
+
+/** `why` names the fact an action rests on. An action with `wait` is one try of it, written with the intent; `tell` sets its toldAt instead. */
+export type Action = { why: string } & (
+  // Rows, written in one transaction.
+  | { do: "out"; entry: number; exit: Exit }
+  | { do: "landed outside"; entry: number }
+  /**
+   * Retire and insert together. Members of an inserted car ride in it, except one that has landed: it stays landed. `waiting` go
+   * back to waiting; `losses` is added to the train's.
+   */
+  | { do: "cars"; retire: { car: string; cause: RetireCause }[]; insert: Car[]; waiting: number[]; losses: 0 | 1 }
+  | { do: "car state"; car: string; to: "testing" | "landing" }
+  /** The cars and their riding entries landed; losses go to 0. */
+  | { do: "landed"; cars: string[] }
+  | { do: "admit again"; culprit: number; cleared: string[] }
+  | { do: "job"; job: Job }
+  | { do: "verdict"; verdict: Verdict }
+  | { do: "tell"; row: OutboxRow; wait: string | null }
+  | { do: "wait"; wait: string }
+  | { do: "answered"; wait: string }
+  // Outside, each safe to repeat.
+  /** Read the PRs of these entries completely, now. */
+  | { do: "read"; entries: number[]; wait: string }
+  /** `over`: checks that failed only as the default branch does. `onto`: the head of the default branch that was judged by; null: not known. */
+  | { do: "merge"; car: string; pull: number; sha: string; over: string[]; onto: string | null; wait: string }
+  | { do: "open"; car: string; sha: string; wait: string }
+  /** `attempt` is the last one read; 0 starts a check that never appeared. */
+  | { do: "rerun"; sha: string; checks: { name: string; attempt: number }[]; wait: string }
+  | { do: "cancel"; sha: string; wait: string }
+  | { do: "delete branch"; sha: string; wait: string }
+);
