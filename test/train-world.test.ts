@@ -38,7 +38,7 @@ const ok = (value: unknown): ExecResult => ({ code: 0, stdout: typeof value === 
 const no = (status: number, text = "no"): ExecResult => ({ code: 1, stdout: "", stderr: `gh: ${text} (HTTP ${status})` });
 const value = <T>(answer: Answer<T> | undefined): T => { assert.equal(answer?.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
 type Pull = { number: number; ref: string; head: string; state: string; base?: string; /** The branch it is for, where that is not main. */ into?: string };
-type Run = { id: number; name: string; conclusion: string | null; started: number };
+type Run = { id: number; name: string; conclusion: string | null; started: number; undated?: boolean };
 
 async function setup() {
   const w: World = await (await world()).repo();
@@ -61,7 +61,7 @@ async function setup() {
     const what = args.join(" ");
     if (/git\/ref\/heads\/main$/.test(what)) return ok({ object: { sha: github.older ?? main() } });
     if (/-X (POST|PATCH) .*check-runs/.test(what)) return ok({ id: 77 });
-    if (/check-runs/.test(what)) return ok({ total_count: github.runs.length, check_runs: github.runs.map((run) => ({ id: run.id, name: run.name, status: run.conclusion ? "completed" : "in_progress", conclusion: run.conclusion, started_at: iso(run.started), completed_at: run.conclusion ? iso(run.started + 60_000) : null, details_url: `https://github.com/x/y/actions/runs/${run.id}/job/${run.id}`, app: { slug: "github-actions" }, check_suite: { id: 1 } })) });
+    if (/check-runs/.test(what)) return ok({ total_count: github.runs.length, check_runs: github.runs.map((run) => ({ id: run.id, name: run.name, status: run.conclusion ? "completed" : "in_progress", conclusion: run.conclusion, started_at: iso(run.started), completed_at: run.conclusion && !run.undated ? iso(run.started + 60_000) : null, details_url: `https://github.com/x/y/actions/runs/${run.id}/job/${run.id}`, app: { slug: "github-actions" }, check_suite: { id: 1 } })) });
     if (/\/logs --allow-escape-sequences$/.test(what)) return ok(github.log);
     if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
     if (/^run rerun/.test(what)) return ok("");
@@ -126,7 +126,7 @@ async function setup() {
   const rowsOf = (entries: Entry[], tips: Tip[] = [], cars: Car[] = []): Rows => ({
     repo: "app", train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, expected: [{ name: "test", app: "github-actions", usualMs: 60_000 }], strict: { is: "known", value: false }, dailyLimit: null },
     entries, culprits: [], cars, tips, verdicts: [], jobs: [], waits: [], told: [], landedToday: 0, leftovers: [], reads: {}, changed: {},
-    standing: Object.fromEntries(entries.map((one) => [one.id, { hold: null, approval: "stands", newer: null }])), numbers: {}, violation: null, expected: { checks: [], required: null } as unknown as Rows["expected"], seenHead: base, unsent: [],
+    standing: Object.fromEntries(entries.map((one) => [one.id, { hold: null, approval: "stands", newer: null }])), numbers: {}, violation: null, expected: { checks: [], required: null } as unknown as Rows["expected"], seenHead: base, unsent: [], successes: [],
   });
   /** A car of these entries, built and with its rows. */
   const ride = async (entries: Entry[], probe: number | null = null) => {
@@ -325,6 +325,16 @@ test("a PR that somebody turned to another branch lands nothing, and its commit 
   assert.equal(pull.turned, true, "the runs of the old one may have tested the other branch");
 });
 
+test("a check that ended at no known time makes the answer incomplete: its order among the runs is not known", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const checks = async (undated: boolean) => {
+    s.github.runs = [{ id: 5, name: "test", conclusion: "success", started: NOW, undated }];
+    return (await worldOf(s.reach).read(rows, NOW)).tips.find((one) => one.sha === sha)!.checks.is;
+  };
+  assert.deepEqual([await checks(false), await checks(true)], ["known", "unknown"]);
+});
+
 test("a hold that comes while a landing is prepared stops it, and the merge check is taken back when nothing was sent", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
@@ -352,7 +362,8 @@ test("a hold that comes while a landing is prepared stops it, and the merge chec
     assert.deepEqual(checks.splice(0), ["completed", "in_progress"]);
     await approved("mira");
   }
-  onSuccess = async () => {};
+  const kept = () => s.w.db.prepare("SELECT status FROM merge_checks WHERE number = 900").get<{ status: string }>();
+  onSuccess = async () => { assert.equal((await kept())?.status, "success", "it is recorded before GitHub has it, for a step that comes after a stop"); };
   lost = true;
   assert.equal((await writes.merge(merge)).is, "unknown", "GitHub's answer to the check was lost");
   assert.deepEqual([checks.splice(0).at(-1), s.main()], ["in_progress", s.base]);
@@ -568,10 +579,12 @@ test("a car's own PR is reviewed, labelled, triaged and queued by nobody, also b
   const idle = async () => (await idlePrs(s.reach.db, "app", [{ repo: "app", number: 77 }])).length;
   await s.w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 77, 'pr', 'idle', ?)").run(iso(NOW));
   assert.deepEqual([own, await idle()], [0, 1]);
-  // A contributor may name a branch of a fork so.
+  // Anybody may name a branch so, in a fork or in the repo itself: a car of that branch has a row.
   const from = (repo: string) => s.w.db.prepare("UPDATE items SET head_ref = ?, head_repo = ? WHERE number = 77").run(carBranch(s.base), repo);
   await from("someone/app");
   assert.deepEqual([(await loadOwnIntegration(s.reach.db, ["app"])).size, await idle()], [0, 1]);
   await from(slugOf("app"));
+  assert.deepEqual([(await loadOwnIntegration(s.reach.db, ["app"])).size, await idle()], [0, 1]);
+  await s.w.db.prepare("INSERT INTO merge_batches (repo, branch, state, base_sha, commit_sha, train_car, created_at, updated_at) VALUES ('app', ?, 'checking', 'base', ?, 'c1', ?, ?)").run(carBranch(s.base), s.base, iso(NOW), iso(NOW));
   assert.deepEqual([[...await loadOwnIntegration(s.reach.db, ["app"])], await label(), await idle()], [["app#77"], false, 0]);
 });

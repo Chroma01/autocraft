@@ -63,6 +63,13 @@ function isOver(rows: Rows, row: OutboxRow, now: number): boolean {
   return day !== undefined && Math.floor(now / DAY_MS) > Number(day);
 }
 
+/** The merge check's successes that no landing goes on with: the process stopped, or the answer was lost. They would let anybody merge the PR. */
+function lostSuccesses(rows: Rows, actions: readonly Action[]): Rows["successes"] {
+  const back = new Set(actions.flatMap((action) => (action.do === "car state" && action.to === "testing" ? [action.car] : [])));
+  const landing = new Set([...rows.cars.filter((car) => car.state === "landing" && !back.has(car.id)).map((car) => car.id), ...actions.flatMap((action) => (action.do === "merge" ? [action.car] : []))]);
+  return rows.successes.filter(({ car }) => !landing.has(car));
+}
+
 const retryAfter = (answer: Answer<null>): { retryAfter?: number } => {
   const seconds = Number(/retry[- ]after:? *(\d+)/i.exec(answer.is === "unknown" ? answer.why : "")?.[1]);
   return seconds ? { retryAfter: seconds * 1000 } : {};
@@ -100,6 +107,8 @@ export const actOf = (deps: ActDeps): Act => {
       const told = actions.flatMap((action) => (action.do === "tell" && !rows.told.includes(action.row.key) ? [action.row] : []));
       const all = [...rows.unsent, ...told];
       for (const row of all) if (row.pr === null && isOver(rows, row, now)) results.push({ is: "sent", key: row.key });
+      const lost = lostSuccesses(rows, actions);
+      for (const { what } of rows.waits) if (what.startsWith("recheck:") && !lost.some(({ number }) => what === `recheck:${number}`)) results.push({ is: "wait", wait: what, answer: known(null) });
       const outside = actions.filter(isOutside).toSorted((a, b) => ORDER.indexOf(a.do) - ORDER.indexOf(b.do));
       // A landing and the reads before it do not wait for comments: they go out with a later step.
       const unsent = outside.some((action) => action.do === "read" || action.do === "merge") ? [] : all.flatMap((row) => (row.pr !== null && due(waits.get(`send:${row.key}`), now) ? [{ ...row, pr: row.pr }] : [])).slice(0, COMMENTS);
@@ -111,6 +120,10 @@ export const actOf = (deps: ActDeps): Act => {
       running.hold(rows.repo, starting, until);
       const writes = new TrainWrites(reach, rows, deps.writer, setting === undefined ? null : identityOf(setting));
       await writes.together(outside, comments, async (within) => {
+        for (const { number, head } of lost) {
+          const what = `recheck:${number}`;
+          if (due(waits.get(what), now)) results.push({ is: "wait", wait: what, answer: await within(() => writes.recheck(number, head)).catch((error: unknown) => unknown(error)) });
+        }
         for (const action of outside) {
           const { answer, results: more } = await within(() => carryOut(rows, writes, action, now)).catch((error: unknown) => ({ answer: unknown(error), results: [] }));
           if (answer.is !== "known") reach.log?.(`merge train ${rows.repo}: ${action.do}: ${answer.is === "refused" ? answer.reason : answer.why}`);

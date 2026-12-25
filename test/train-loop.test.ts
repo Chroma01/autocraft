@@ -540,6 +540,30 @@ test("what a job came to is kept and the job held until it is written, also when
   assert.equal(started, 1);
 });
 
+test("a merge check left as passed by a pass that stopped is taken back, tried again while GitHub fails, and stays while its car lands", async () => {
+  const { w, rows, reach } = await acting(), TIP = "a".repeat(40);
+  await w.db.prepare("INSERT INTO merge_batches (repo, branch, state, base_sha, commit_sha, train_car, pr_number, created_at, updated_at) VALUES ('app', 'b', 'open', 'base', ?, 'c1', 900, ?, ?)").run(TIP, T0, T0);
+  await w.db.prepare("INSERT INTO merge_checks (repo, number, head, status, text, final, updated_at) VALUES ('app', 900, ?, 'success', 'Merges now', 0, ?)").run(TIP, T0);
+  const posted: string[] = [];
+  let down = true;
+  const exec: Reach["exec"] = async (_cmd, args, opts) => {
+    if (!args.some((arg) => arg.includes("/check-runs"))) return { code: 0, stdout: "{}", stderr: "" };
+    posted.push((JSON.parse(String(opts?.input)) as { status: string }).status);
+    return down ? { code: 1, stdout: "", stderr: "HTTP 502" } : { code: 0, stdout: '{"id":78}', stderr: "" };
+  };
+  const car: Car = { id: "c1", kind: "train", parent: null, members: [], tip: { sha: TIP, tree: "t" }, createdAt: 0, replaces: null, on: "base", sync: null, pin: null, base: { sha: "base", tree: "b" }, state: "landing", endCause: null };
+  const pass = async (cars: Car[], at = Date.now()) => { const now = { ...await rows(), cars }; await store.results(w.db, now, await actOf({ reach: { ...reach, exec }, writer: { mint: async () => "ghs_app" } }).perform([], now, at, () => {}), at); };
+  await pass([car]);
+  assert.deepEqual([posted, (await rows()).successes.length], [[], 1], "its merge was asked for");
+  await pass([]);
+  await pass([]);
+  assert.deepEqual([posted.length, (await rows()).successes.length], [1, 1], "the next try waits");
+  down = false;
+  await pass([], Date.now() + 60 * MIN);
+  const after = await rows();
+  assert.deepEqual([posted, after.successes, after.waits.filter((one) => one.what.startsWith("recheck:"))], [["in_progress", "in_progress"], [], []]);
+});
+
 test("a comment is sent only while no other process may have taken it", async (t) => {
   const { w, rows, reach } = await acting();
   await w.db.prepare("INSERT INTO train_outbox (repo, key, pr, body, made_at) VALUES ('app', 'a', 1, 'first', 1), ('app', 'b', 1, 'second', 2)").run();

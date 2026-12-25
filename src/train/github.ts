@@ -6,7 +6,7 @@ import { failReason, type ExecResult } from "../github/exec.ts";
 import { isUnsent } from "../github/unsent.ts";
 import { beginGroup, endGroup, ghCancelRuns, ghClosePr, ghComment, ghDeleteOwnBranch, ghMergeLanding, ghMergeTrain, ghOpenPr, ghRerunRuns, ghTrainPrState, inGroup, openRunsAt, plannedWrite, pushTrainBranch, type PlannedWrite, type WriteGroup, type Writer } from "../github/write.ts";
 import { AUTO_RULE } from "../item/contract.ts";
-import { loadMergeCheck } from "../data/merge/index.ts";
+import { loadMergeCheck, mergeCheckRows } from "../data/merge/index.ts";
 import { FINAL_RERUN_REFUSAL } from "../merge/train/ci.ts";
 import { landingCheck, mergeCheckOn, reopenMergeCheck } from "../merge/check.ts";
 import { slugOf } from "../owners.ts";
@@ -264,9 +264,10 @@ export class TrainWrites {
     if (!checkOn) return land();
     // A rule may let only a commit in that has AutoCraft's own merge check.
     const check = landingCheck(db, this.w, grant.value, exec, posted ?? null, { repo, number: pull, head: sha, text: "Merges now" });
-    const group = await beginGroup(this.w, [check.planned]);
+    // Its row comes first: should this process stop, a later step finds it and takes the success back (recheck).
+    const group = await beginGroup(this.w, [check.planned], { statements: mergeCheckRows(db, check.intent), locks: [] });
     const done = await inGroup(group, check.post);
-    const ended = await endGroup(this.w, group, { statements: check.rows(), locks: [] }).then(() => null, (error: unknown) => unknown(error));
+    const ended = await endGroup(this.w, group, { statements: done.ok || done.denied ? check.rows() : [], locks: [] }).then(() => null, (error: unknown) => unknown(error));
     if (!done.ok) {
       // GitHub may have it although its answer was lost. The run may be completed then, and only a new one is in progress again.
       if (!done.denied) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: null });
@@ -276,6 +277,13 @@ export class TrainWrites {
     // Its success would let anybody merge the PR. After a write whose answer was lost it stays: the commit may have landed.
     if (merged.is === "refused" || (merged.is === "unknown" && !maybeSent)) await reopenMergeCheck(db, this.w, grant.value, exec, { repo, number: pull, head: sha, prev: check.now() });
     return merged;
+  }
+
+  /** Puts the merge check of a car's PR back in progress. The success may be on GitHub although its row has no run, so it is always a new run. */
+  async recheck(number: number, head: string): Promise<Answer<null>> {
+    const { db, exec } = this.reach, grant = await this.cleaning();
+    if (grant.is !== "known") return grant;
+    return (await reopenMergeCheck(db, this.w, grant.value, exec, { repo: this.rows.repo, number, head, prev: null })) ? known(null) : unknown("the merge check could not be put back in progress");
   }
 
   /**

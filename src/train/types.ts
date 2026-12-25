@@ -39,6 +39,7 @@ export type Car = {
 export type Failure = { stage: "setup" | "build" | "tests"; tests: string[]; complete: boolean };
 export type Attempt = {
   n: number; state: "queued" | "running" | "success" | "failed" | "cancelled" | "timed out" | "skipped";
+  /** Known of every attempt that ended (readAttempts): the order of the runs of two workflows goes by it. */
   startedAt: number | null; endedAt: number | null;
   /** Read from the log; null unless the state is "failed". */
   failure: Answer<Failure> | null;

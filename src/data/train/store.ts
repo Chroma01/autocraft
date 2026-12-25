@@ -156,7 +156,7 @@ function resultStatements(m: Maker, rows: Rows, all: readonly Result[], now: num
   const { k, insert, update } = m, { repo } = rows;
   const waits = new Map(rows.waits.map((w) => [w.what, w]));
   const jobs = those(all, "job"), tips = those(all, "tip").map((r) => r.tip), said = those(all, "wait"), head = those(all, "head").at(-1), broken = those(all, "violation")[0], checks = those(all, "checks").at(-1);
-  const own = (what: string) => what.startsWith("job:") || what.startsWith("send:");
+  const own = (what: string) => ["job", "send", "recheck"].includes(what.split(":")[0] ?? "");
   const failed = said.flatMap((r) => (r.answer.is === "known" ? [] : [{ what: r.wait, last: { is: r.answer.is, text: r.answer.is === "refused" ? r.answer.reason : r.answer.why }, retryAfter: r.retryAfter ?? 0 }]));
   // A build that placed nothing ends on the commit it began on, which is no branch of ours.
   const pushed = jobs.flatMap((r) => ("tip" in Object(r.result) ? [{ ...(r.result as Built).tip, job: r.key }] : []))

@@ -1,7 +1,8 @@
 // Which train lands a repo's PRs (setting merge_engine), behind the one adapter the merge job calls: `old` is src/merge, `new` is the
 // loop of this directory, `shadow` is the old one with the new one's decisions logged. A switch happens in the repo's next pass, under its lane.
 import type { Db } from "../db/index.ts";
-import { addAudit, freshConfig, loadTrackedRepos, REPO_SETTINGS, saveSettings, settingKey, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
+import { queryDb } from "../db/query-db.ts";
+import { addAudit, configOf, freshConfig, loadTrackedRepos, REPO_SETTINGS, saveSettings, settingKey, settingsQuery, snapshotTrackedRepos, trainBreak, trainOffText } from "../data/control/index.ts";
 import { mergeLaneHeld, wakeMergeLane } from "../data/merge/index.ts";
 import { cleared, deliver, engineState, load, proposedChecks, retireAll, setEngine, type Loaded } from "../data/train/index.ts";
 import { repoDisabledText } from "../core/scope.ts";
@@ -21,8 +22,10 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 export type EngineDeps = { old?: MergeAdapter; parts?: typeof serviceParts; /** One pass of the old train over an empty queue: its cars end, nothing new starts. */ drain?: (db: Db, repo: string, o: Parameters<typeof trainPass>[3]) => Promise<unknown>; log?: (line: string) => void };
 
+/** From the table, never from what the process holds: a pass that begins after a switch must not run the engine set before it. */
 export async function mergeEngineOf(db: Db, repo: string): Promise<Engine> {
-  return (await freshConfig(db, [settingKey(REPO_SETTINGS.mergeEngine.name, repo)])).repo(repo).mergeEngine;
+  const rows = await queryDb(db).all(settingsQuery(db, [settingKey(REPO_SETTINGS.mergeEngine.name, repo)]));
+  return configOf(new Map(rows.map((r) => [r.key, r.value]))).repo(repo).mergeEngine;
 }
 
 /** The repo cannot be run by the new train until somebody changes what the text names. */

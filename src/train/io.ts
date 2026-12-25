@@ -26,6 +26,8 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
   expected: Expected;
   /** Rows of the outbox that are not sent, oldest first. */
   unsent: OutboxRow[];
+  /** Successes of AutoCraft's own merge check, posted or about to be, on the pull requests of cars that have not landed (`car`: its id). */
+  successes: { number: number; head: string; car: string }[];
   /** The step only ends what is under way: no job is started. */
   cleaning?: true;
 };
@@ -36,8 +38,8 @@ export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips">;
 /** What an act came to. */
 export type Result =
   /**
-   * The answer to one try of a wait. For an action's own wait the intent has written the try. Two kinds of wait are act's: `job:<key>`
-   * and `send:<outbox key>`. For those this result writes the try, and "known" ends the wait. `retryAfter` is in ms.
+   * The answer to one try of a wait. For an action's own wait the intent has written the try. Three kinds of wait are act's: `job:<key>`,
+   * `send:<outbox key>` and `recheck:<PR number>`. For those this result writes the try, and "known" ends the wait. `retryAfter` is in ms.
    */
   | { is: "wait"; wait: string; answer: Answer<null>; retryAfter?: number }
   /** The first result of a job stands. */

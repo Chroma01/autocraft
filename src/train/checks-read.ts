@@ -70,7 +70,7 @@ export const fileOf = (run: WorkflowRun): string | undefined => run.path?.split(
 export async function readAttempts(reach: Reach, sha: string, had: readonly Check[] = []): Promise<Answer<(Attempts[number] & { workflow?: string })[]>> {
   const runs = await apiAll<CheckRun>(reach, repoPath(reach, `commits/${sha}/check-runs?filter=all`), "check_runs");
   if (runs.is !== "known") return runs;
-  if (runs.value.some((run) => typeof run?.id !== "number" || !run.name || !run.status || (run.status === "completed" && !run.conclusion))) return unknown("GitHub's answer on the checks is not complete");
+  if (runs.value.some((run) => typeof run?.id !== "number" || !run.name || !run.status || (run.status === "completed" && (!run.conclusion || time(run.completed_at) === null)))) return unknown("GitHub's answer on the checks is not complete");
   const suites = new Map<string, Set<number>>();
   for (const run of runs.value) if (run.app?.slug === "github-actions") suites.set(run.name, (suites.get(run.name) ?? new Set()).add(run.check_suite?.id ?? 0));
   const shared = [...suites].filter(([, of]) => of.size > 1);
