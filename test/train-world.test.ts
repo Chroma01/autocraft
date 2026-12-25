@@ -125,7 +125,7 @@ async function setup() {
     const unread = { is: "unknown", why: "not read" } as const;
     return { sha: built.tip.sha, rows: rowsOf(entries, [{ ...built.tip, pull: unread, checks: unread, conflict: unread, behind: unread }], [car]) };
   };
-  return { w, github, reach, base, main, commit, entry, ride, rowsOf, at };
+  return { w, github, reach, base, main, commit, entry, ride, rowsOf, at, slug };
 }
 
 /** The item core has the PR approved for merge. */
@@ -292,7 +292,7 @@ test("a resolution that the item core had made on the default branch is used in 
   const none: BuildHelp = { mark: () => "", resolutions: async () => known([]), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
   const met = value(await build(s.reach.git, input, [one!, two!], none));
   assert.deepEqual([met.placed, met.conflicts.map((conflict) => conflict.entry)], [[1], [2]]);
-  await addResolution(s.reach.db, { repo: "app", number: two!.pr, head: two!.sha }, { base: head, commit: s.commit("refs/heads/resolved", text([5, "main and two"]), head), taskId: 1, at: iso(NOW) });
+  await addResolution(s.reach.db, { repo: "app", number: two!.pr, head: two!.sha }, { base: head, commit: s.commit("refs/heads/resolved", text([5, "main and two"]), head), remote: s.slug, branch: "resolved", taskId: 1, at: iso(NOW) });
 
   const rows = { ...s.rowsOf([one!, two!]), jobs: [{ kind: "build" as const, key: "b", requestedAt: NOW, input, result: met }] };
   const job = { kind: "resolution" as const, key: "r", requestedAt: NOW, input: { entry: 2, key: met.conflicts[0]!.key }, result: null };
