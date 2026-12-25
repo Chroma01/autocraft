@@ -9,14 +9,14 @@ import { exec, type Exec } from "../src/github/git.ts";
 import { loadOwners } from "../src/owners.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { build, type BuildHelp } from "../src/train/build.ts";
-import { TrainGit } from "../src/train/git.ts";
+import { known, TrainGit } from "../src/train/git.ts";
 import type { Answer, BuildInput, Entry } from "../src/train/types.ts";
 
 const root = mkdtempSync(join(tmpdir(), "train-build-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const who = { name: "AutoCraft", email: "autocraft@example.com" };
 const lines = (n: number, change: Record<number, string> = {}) => Array.from({ length: n }, (_, i) => `${change[i] ?? `line ${i}`}\n`).join("");
-const help: BuildHelp = { mark: () => "", resolution: async () => null, personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
 const value = <T>(answer: Answer<T>): T => { assert.equal(answer.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
 let clones = 0;
 loadOwners(() => ({ rows: Array.from({ length: 20 }, (_, i) => ({ name: `repo-${i}`, owner: "acme" })), home: "acme" }));
@@ -26,7 +26,7 @@ async function clone(prs: Record<string, string>[], run: Exec = exec, command?: 
   const name = `repo-${++clones}`;
   const git = new BatchGit(run, root, name);
   await git.init();
-  const at = (...args: string[]) => execFileSync("git", args, { cwd: git.dir, encoding: "utf8", env: { ...process.env, GIT_DIR: git.dir } }).trim();
+  const at = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: git.dir, encoding: "utf8", env: { ...process.env, GIT_DIR: git.dir } }).trim();
   const commit = (files: Record<string, string>, parent: string | null, mark: number) => {
     const data = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
     const changes = Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("");
@@ -75,7 +75,7 @@ test("a merge process that is killed is unknown, not a conflict", async () => {
   assert.equal((await build(c.train, c.input, c.entries, help)).is, "unknown");
 });
 
-test("a conflict is named by its contents; its resolution applies where the contents are the same, on another commit too", async () => {
+test("each entry is in one list, or left for later with its reason", async () => {
   const c = await clone([{ "a.txt": lines(40, { 5: "one" }) }, { "a.txt": lines(40, { 5: "two" }) }, { "c.txt": "c\n" }]);
   // The fourth had merged the second and resolved the conflict; the fifth is nowhere.
   const four = { ...c.entries[0]!, id: 4, pr: 104, sha: c.at("commit-tree", c.at("rev-parse", `${c.entries[1]!.sha}^{tree}`), "-p", c.commit({ "a.txt": lines(40, { 5: "one" }) }, c.entries[0]!.sha, 49), "-p", c.entries[1]!.sha, "-m", "m") };
@@ -83,17 +83,38 @@ test("a conflict is named by its contents; its resolution applies where the cont
   const every = value(await build(c.train, c.input, [...c.entries, four, { ...four, id: 5, sha: "5".repeat(40) }], { ...help, log: (line) => { told.push(line); } }));
   assert.deepEqual([every.placed, every.contained, every.conflicts], [[1, 3, 4], [2], []], "each entry is in one list, or left for later with its reason");
   assert.match(told.join("\n"), /^the build on \w+ leaves entry 5 for a later car: 5+ could not be fetched/);
-  const built = value(await build(c.train, c.input, c.entries, help));
-  assert.deepEqual([built.placed, built.conflicts.map((x) => x.entry)], [[1, 3], [2]]);
-  const { key } = built.conflicts[0]!;
-  const resolved = c.commit({ "a.txt": lines(40, { 5: "one and two" }) }, built.tip.sha, 50);
-  const found = value(await c.train.conflictOf(built.tip.sha, c.entries[1]!.sha, `${resolved}^{tree}`));
-  assert.equal(found.key, key);
-  const main = c.commit({ "d.txt": "d\n" }, c.main, 51);
-  const again = value(await build(c.train, { ...c.input, on: main, resolutions: [key] }, c.entries, { ...help, resolution: async (_, asked) => (asked === key ? found.changes : null) }));
-  assert.deepEqual([again.placed, again.conflicts], [[1, 2, 3], []]);
-  assert.equal(c.at("show", `${again.tip.sha}:a.txt`), lines(40, { 5: "one and two" }).trim());
-  assert.equal(c.at("show", `${again.tip.sha}:d.txt`), "d");
+});
+
+test("the resolutions made on one car all go into the next, and one that would lose a change is not used", async () => {
+  const text = (five: string, thirty: string) => ({ "a.txt": lines(40, { 5: five, 30: thirty }) });
+  const c = await clone([text("one", "one"), { "a.txt": lines(40, { 5: "two" }) }, { "a.txt": lines(40, { 30: "three" }) }, { "d.txt": "d\n" }]);
+  // The fifth is made on top of the fourth.
+  const five = { ...c.entries[1]!, id: 5, pr: 105, sha: c.commit({ "a.txt": lines(40, { 5: "five" }) }, c.entries[3]!.sha, 60) };
+  const first = value(await build(c.train, c.input, [...c.entries, five], help));
+  assert.deepEqual([first.placed, first.conflicts.map((x) => x.entry)], [[1, 4], [2, 3, 5]]);
+  const on = first.tip.sha, answers = (made: Record<number, Record<string, string>>): BuildHelp => {
+    const commits = Object.fromEntries(Object.entries(made).map(([id, files]) => [id, c.commit(files, on, 70 + Number(id))]));
+    return { ...help, resolutions: async ({ id }) => known(commits[id] ? [{ base: on, commit: commits[id] }] : []) };
+  };
+  const good = answers({ 2: text("one and two", "one"), 3: text("one", "one and three"), 5: text("one and five", "one") });
+  const at = (tip: string) => ["a.txt", "d.txt"].map((path) => c.at("show", `${tip}:${path}`));
+  const both = [text("one and two", "one and three")["a.txt"].trim(), "d"];
+  const next = value(await build(c.train, { ...c.input, on }, c.entries.slice(1, 3), good));
+  assert.deepEqual([next.placed, next.conflicts, at(next.tip.sha)], [[2, 3], [], both]);
+  const again = value(await build(c.train, { ...c.input, on: c.commit({ "d.txt": "d\n" }, c.main, 61) }, c.entries.slice(0, 3), good));
+  assert.deepEqual([again.placed, again.conflicts, at(again.tip.sha)], [[1, 2, 3], [], both], "also on a commit the sessions never saw");
+
+  const clash = value(await build(c.train, { ...c.input, on }, c.entries.slice(1, 3), answers({ 2: text("one and two", "two too"), 3: text("one", "one and three") })));
+  assert.deepEqual([clash.placed, clash.conflicts.map((x) => x.entry)], [[2], [3]], "both changed one line, so a session is asked");
+  const without = value(await build(c.train, c.input, [c.entries[0]!, five], good));
+  assert.deepEqual([without.placed, without.conflicts.map((x) => x.entry)], [[1], [5]], "the resolution's base had the fourth, which this car lacks");
+});
+
+test("in a shallow clone nothing is known, least of all a conflict", async () => {
+  const c = await clone([{ "a.txt": lines(40, { 5: "one" }) }]);
+  writeFileSync(join(c.train.git.dir, "shallow"), `${c.main}\n`);
+  const answer = await build(c.train, c.input, c.entries, help);
+  assert.match(answer.is === "unknown" ? answer.why : "", /is shallow/);
 });
 
 test("the default branch is merged first, and what it already has is contained", async () => {

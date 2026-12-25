@@ -93,7 +93,7 @@ async function withLacked(reach: Reach, tip: Tip, { pull, node }: Found, behind:
 async function against(reach: Reach, tip: Tip, head: string, clashes: boolean): Promise<Pick<Tip, "conflict" | "behind">> {
   const holds = await reach.git.contains(tip.sha, head);
   if (holds.is === "known" && holds.value) return { conflict: known(false), behind: known("nothing") };
-  const merge = holds.is === "known" ? await reach.git.conflictOf(tip.sha, head, null) : holds;
+  const merge = holds.is === "known" ? await reach.git.conflictOf(tip.sha, head) : holds;
   if (merge.is !== "known") return { conflict: merge, behind: merge };
   if (!merge.value.clean) return { conflict: known(true), behind: known("content") };
   // git merges them, so GitHub's word is of another head: nothing lands on it, and no car is rebuilt for it.
