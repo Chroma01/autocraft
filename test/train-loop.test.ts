@@ -328,7 +328,8 @@ test("no engine but the old one runs a repo without the operator's list of check
   for (const engine of ["shadow", "new"] as const) await assert.rejects(setMergeEngine(w.db, "app", engine, "ola", async () => parts), /no list of checks/);
   await expectedText(w.db, "app", true);
   await assert.rejects(setMergeEngine(w.db, "app", "new", "ola", async () => parts), /no list of checks/);
-  await setExpected(w.db, "app", '[{"name":"test","app":"github-actions","usualMs":600000}]', "ola");
+  await setExpected(w.db, "app", '[{"name":"test","app":"github-actions","usualMs":600000},{"name":"win / test","app":"github-actions","usualMs":600000,"maySkip":true}]', "ola");
+  assert.match(await expectedText(w.db, "app"), /win \/ test .*may be skipped/);
   await setMergeEngine(w.db, "app", "new", "ola", async () => parts);
   assert.equal(await mergeEngineOf(w.db, "app"), "new");
 
