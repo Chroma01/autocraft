@@ -20,7 +20,8 @@ export class Checker {
   longestIdle = 0;
   /** Named by a wrong verdict of the model: these must be cleared. */
   readonly wronged: Entry[] = [];
-  neverCleared = 0;
+  /** The PRs of those that never can be. */
+  readonly neverCleared: number[] = [];
   private idleSince: number | null = null;
   private readonly sim: Sim;
   private readonly once = new Set<string>();
@@ -43,12 +44,20 @@ export class Checker {
     return (has & defect.fix) === 0n && ((has | pin | resolved) & defect.needs & ~world.foreigners) !== 0n;
   }
 
+  /** How long a wait may be open before a person hears of it. For the head's own run that begins after the usual time of what it waits for. */
+  private patience(what: string): number {
+    if (!what.startsWith("still:")) return 45 * MIN;
+    const checks = this.sim.world.checks(what.slice("still:".length), this.sim.now);
+    const failed = this.sim.train.expected.filter((want) => checks.some((c) => c.name === want.name && c.app === want.app && c.attempts.findLast((a) => a.endedAt !== null)?.state === "failed"));
+    return 45 * MIN + Math.max(0, ...failed.map((want) => want.usualMs));
+  }
+
   /** Every step, before its actions are applied. */
   actions(snapshot: Snapshot, actions: Action[]): void {
     const { sim } = this;
     const { world, now } = sim;
     for (const wait of sim.waits.values())
-      if (now - wait.firstAt > 45 * MIN && wait.toldAt === null) this.fail("9 told", `nobody was told of ${wait.what}, open for ${Math.round((now - wait.firstAt) / MIN)} min`);
+      if (now - wait.firstAt > this.patience(wait.what) && wait.toldAt === null) this.fail("9 told", `nobody was told of ${wait.what}, open for ${Math.round((now - wait.firstAt) / MIN)} min`);
     if (!sim.live.size) this.idleSince = null;
     else this.longestIdle = Math.max(this.longestIdle, now - (this.idleSince ??= now));
     const out = new Set(actions.flatMap((a) => (a.do === "out" ? [a.entry] : [])));
@@ -237,7 +246,7 @@ export class Checker {
       if (again || world.contains(world.head(), e.sha) || world.reasons(world.state(world.prs.get(e.pr)!), e).length) continue;
       // Known and accepted: another PR went out for the same failure, so it is gone and nothing can show who was innocent.
       const tests = (o: Entry) => entries.get(o.id)!.out?.failure?.signature.split("\n").slice(1) ?? [];
-      if ([...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared++;
+      if ([...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared.push(e.pr);
       else this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
     }
     // A default branch that was rewound lost commits by the hand of a person.

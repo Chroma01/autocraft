@@ -59,7 +59,9 @@ function report(name: string, results: RunResult[]): void {
     + `landed ${Math.round(sum((r) => r.perDay) / results.length)}/day, ${(sum((r) => r.runs) / sum((r) => r.landed)).toFixed(3)} runs per PR, `
     + `to landing ${hours(waited[Math.floor(waited.length / 2)])} h median ${hours(waited[Math.floor(waited.length * 0.95)])} h 95%, `
     + `longest without a landing ${hours(Math.max(...results.map((r) => r.longestIdle)))} h, cancelled ${hours(sum((r) => r.cancelledMs) / results.length)} h/seed, `
-    + `${Math.round(sum((r) => r.ms) / results.length)} ms/seed, ${(1000 * sum((r) => r.neverCleared) / sum((r) => r.landed)).toFixed(2)} wrongly out per 1000; out ${JSON.stringify(outs)}`);
+    + `${Math.round(sum((r) => r.ms) / results.length)} ms/seed, ${(1000 * sum((r) => r.neverCleared.length) / sum((r) => r.landed)).toFixed(2)} wrongly out per 1000; out ${JSON.stringify(outs)}`);
+  const wrong = results.filter((r) => r.neverCleared.length).map((r) => `${r.seed}: PR ${r.neverCleared.join(" ")}`);
+  if (wrong.length) console.log(`  wrongly out by seed: ${wrong.join(", ")}`);
   const rules = new Map<string, RunResult[]>();
   for (const r of results) for (const b of r.broken) rules.set(b.rule, [...(rules.get(b.rule) ?? []), r]);
   for (const [rule, seeds] of [...rules].toSorted((a, b) => b[1].length - a[1].length))

@@ -336,6 +336,32 @@ test("the head is read as a commit of its own while a live car stands on the sam
   assert.equal(await tipOf(s.commit("refs/heads/main", { "z.txt": "z\n" }, merged)), undefined);
 });
 
+test("the head is read while a car fails only as its base does, and the log of its failure once", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const moved = s.commit("refs/heads/main", { "z.txt": "z\n" }, s.base);
+  const car = rows.cars[0]!;
+  const unread = unknown("not read");
+  const from: Rows = { ...rows, seenHead: moved, expected: { checks: rows.train.expected, required: [] }, tips: [...rows.tips, { ...car.base, pull: unread, checks: unread, conflict: unread, behind: unread }] };
+  s.github.pulls.push({ number: 900, ref: carBranch(sha), head: sha, state: "OPEN", base: s.base });
+  s.github.runs.push({ id: 5, name: "test", conclusion: "failure", started: NOW });
+  s.github.log = "2026-01-02T00:00:00Z ##[group]Run tests\n2026-01-02T00:00:00Z      Starting 5502 tests across 52 binaries\n2026-01-02T00:00:00Z         FAIL [   0.246s] ( 1/5502) app a::b\n2026-01-02T00:00:00Z      Summary [ 803.081s] 5502 tests run: 5501 passed, 1 failed, 0 skipped\n2026-01-02T00:00:00Z error: test run failed\n2026-01-02T00:00:00Z ##[error]Process completed with exit code 100.\n";
+  const read = async (some: Tip[]) => {
+    const before = s.github.calls.length;
+    const { tips } = await worldOf(s.reach).read({ ...from, tips: some }, NOW);
+    const calls = s.github.calls.slice(before);
+    return { tips, asked: calls.filter((what) => what.includes(`commits/${moved}/check-runs`)).length, logs: calls.filter((what) => what.includes("/logs")).length };
+  };
+  const first = await read(from.tips);
+  assert.deepEqual([first.tips.length, first.asked], [2, 0], "nothing is known to fail yet");
+  const second = await read(first.tips);
+  assert.deepEqual([second.tips.length, second.asked, second.logs], [3, 1, 1]);
+  const third = await read(second.tips);
+  assert.deepEqual([third.asked, third.logs], [1, 0]);
+  const green = second.tips.map((tip): Tip => (tip.sha === sha ? { ...tip, checks: known([]) } : tip));
+  assert.equal((await read(green)).asked, 0, "no car needs it any more");
+});
+
 test("the lockfile is made again when a manifest changed, and the entry whose manifests allow none is named", async () => {
   const s = await setup();
   const lock = (text: string) => ({ locks: new Map([["Cargo.lock", text]]) });

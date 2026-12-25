@@ -4,6 +4,7 @@ import type {
   Action, Answer, BuildInput, Car, Check, Entry, Job, OutboxRow, PrRead, Pull, Snapshot, Tip, Train, Verdict, Wait,
 } from "../../../src/train/types.ts";
 import { tried, unanswered } from "../../../src/train/retry.ts";
+import { look } from "../../../src/train/view.ts";
 import { Checker } from "./check.ts";
 import { Faults } from "./faults.ts";
 import { EXPECTED, HOUR, MIN, World, type GitCommit, type WorldOptions } from "./world.ts";
@@ -383,7 +384,7 @@ export class Sim {
     const matters = (job: Job) => job.result === null || (job.kind === "build" ? !job.input.entries.length || job.input.entries.some((id) => ids.has(id))
       : job.kind === "resolution" ? ids.has(job.input.entry) : wanted.has(job.input.sha));
     const day = Math.floor(this.now / (24 * HOUR));
-    return Object.freeze({
+    const snapshot: Snapshot = {
       train: Object.freeze(this.train), entries, culprits, cars,
       tips: [...wanted].map((sha) => this.readTip(world.get(sha), head)), verdicts: [...this.verdicts], jobs: [...this.jobs.values()].filter(matters), waits: [...this.waits.values()],
       told: [...this.outbox.keys()],
@@ -391,7 +392,11 @@ export class Sim {
       head: head.is === "known" ? known({ sha: head.value.sha, tree: head.value.tree }) : head,
       rooted: !bottom ? known(true) : head.is !== "known" ? head : clone ? unknown("not in this clone") : known([bottom.on, ...cars.flatMap((c) => c.sync?.sha ?? [])].every((sha) => world.contains(head.value, sha))),
       landedToday: this.check.landings.filter((l) => Math.floor(l.at / (24 * HOUR)) === day).reduce((sum, l) => sum + l.prs, 0), leftovers,
-    });
+    };
+    // While a car fails only as the default branch did, the head's own run tells whether it still does.
+    if (head.is === "known" && world.runs.has(head.value.sha) && !wanted.has(head.value.sha) && look(snapshot, this.now).line.some(({ reading }) => reading?.over.length))
+      snapshot.tips.push(this.readTip(head.value, head));
+    return Object.freeze(snapshot);
   }
   liveCars(): Car[] {
     return [...this.cars.values()].filter((c) => c.state === "testing" || c.state === "landing");
