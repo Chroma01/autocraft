@@ -26,7 +26,7 @@ async function clone(prs: Record<string, string>[], run: Exec = exec, command?: 
   const name = `repo-${++clones}`;
   const git = new BatchGit(run, root, name);
   await git.init();
-  const at = (...args: string[]) => execFileSync("git", args, { cwd: git.dir, encoding: "utf8", env: { ...process.env, GIT_DIR: git.dir } }).trim();
+  const at = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: git.dir, encoding: "utf8", env: { ...process.env, GIT_DIR: git.dir } }).trim();
   const commit = (files: Record<string, string>, parent: string | null, mark: number) => {
     const data = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
     const changes = Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("");

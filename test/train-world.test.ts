@@ -43,7 +43,7 @@ async function setup() {
   close.push(() => { w.close(); rmSync(dir, { recursive: true, force: true }); });
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   const bare = join(dir, "github.git");
-  const at = (args: string[], input = "") => execFileSync("git", args, { encoding: "utf8", input, env: { ...process.env, GIT_DIR: bare } }).trim();
+  const at = (args: string[], input = "") => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { encoding: "utf8", input, env: { ...process.env, GIT_DIR: bare } }).trim();
   execFileSync("git", ["init", "-q", "--bare", bare]);
   at(["config", "uploadpack.allowAnySHA1InWant", "true"]);
   let mark = 0;
