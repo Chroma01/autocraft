@@ -568,6 +568,32 @@ test("a pull request's run proves a test broken, but fine only with a full run o
   assert.deepEqual(above(endedAgo(probed("ok"), 100)), [[], [["probe", "car1"]]]);
 });
 
+test("a failure that the default branch has repaired since is no longer from outside: the line is judged on the repaired head", () => {
+  const line = (base: Tip, ...tips: Tip[]) => {
+    const s = oneCar(2, [["t1"], ["t1"]], { head: known(commit("main1")), verdicts: [unsure("car1"), unsure("car2")] });
+    s.entries.push(entry(3, { carId: "1.2" }));
+    s.prs[3] = known(read(3));
+    s.cars.push(car("1.2", [3], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
+    s.tips.push(tip("car2", check("test", ["t1"], ["t1"])), base, ...tips);
+    return s;
+  };
+  // The base stopped early, so no car passes by it, and what it names is from outside all the same.
+  const early = probed(["t1"]);
+  if (early.checks.is === "known") for (const { failure } of early.checks.value[0]?.attempts ?? []) if (failure?.is === "known") failure.value.complete = false;
+  const newer = (...runs: Run[]) => probeOf("main1", check("test", ...runs), "probe1");
+  assert.deepEqual(untilCars(line(early)).insert.map((one) => [one.kind, one.on]), [["probe", "main1"]]);
+  const cars = untilCars(line(early, newer("ok")));
+  assert.deepEqual([cars.retire[0], cars.insert.map((one) => [one.on, one.members])], [{ car: "1.1", cause: "conflict" }, [["main1", [1, 2]], ["main1+1+2", [3]]]]);
+  assert.deepEqual(pick(step(line(early, newer(["t1", "t2"]))), "cars"), []);
+  // The old base names it in a complete run: a car with the repaired head in it does not pass by that, only by a failure of the new one.
+  const landsOver = (...runs: Run[]) => {
+    const s = line(probed(["t1"]), newer(...runs));
+    s.tips[0] = tip("car1", check("test", ["t1", "t3"], ["t1", "t3"]));
+    return landings(step(s));
+  };
+  assert.deepEqual([landsOver("ok"), landsOver(["t1"])], [[], ["1.2"]]);
+});
+
 test("a probe with a workflow that nothing can start is read for the others, and is not made again", () => {
   const never = (kind: "open" | "rerun") => unanswered(tried(undefined, `${kind}:probe`, NOW - 5 * MIN), { is: "refused", text: `${FOR_GOOD}web.yml cannot be started by hand` }, NOW - 5 * MIN);
   const start = (failing: string, probe: Tip, live: boolean, waits: Wait[]) => {
@@ -630,6 +656,9 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(acts(NOW, ["t1"], ["t1"]), ["delete branch"]);
   assert.deepEqual(acts(NOW, ["t1"]), ["rerun"]);
   assert.deepEqual(acts(NOW - 200 * MIN, ["t1"], "runs"), ["cancel"]);
+  // A rerun whose setup failed proves nothing: it runs once more, from the attempt it is at now.
+  assert.deepEqual(acts(NOW, ["t1"], "setup"), ["rerun"]);
+  assert.deepEqual(acts(NOW, ["t1"], "setup", "ok"), ["admit again", "tell", "delete branch"]);
   const refused = snapshot({ culprits: [entry(9, { state: "out", carId: null, out })], leftovers: ["old"], tips: [tip("old", check("test", ["t1"]))] });
   refused.waits = [tried(undefined, "rerun:old", NOW - 5 * MIN)];
   assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);

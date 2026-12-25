@@ -8,11 +8,12 @@ import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
  * below. Then they did not cause it. One that went out by elimination was alone in its car, and did.
  */
 export function clearByOtherCars(v: View): void {
-  const baseline = baselineOf(v.s.tips, baseTrees(v.line.map(({ car }) => car)), v.s.train);
+  // Also what was repaired since: it failed without them all the same.
+  const outside = baseTrees(v.line.map(({ car }) => car)).flatMap((tree) => [...baselineOf(v.s.tips, [tree], v.s.train).keys()]);
   for (const culprit of v.s.culprits) {
     const failure = culprit.out?.failure;
     if (!failure || failure.source === "elimination") continue;
-    const elsewhere = new Set(baseline.keys());
+    const elsewhere = new Set(outside);
     for (const [at, { reading }] of v.line.entries()) {
       const cars = v.line.slice(0, at + 1).map(({ car }) => car);
       // With the same pin a car may fail by what the pin brings, and that is what they are blamed for.
