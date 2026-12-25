@@ -66,8 +66,9 @@ function isOver(rows: Rows, row: OutboxRow, now: number): boolean {
 /** The merge check's successes that no landing goes on with: the process stopped, or the answer was lost. They would let anybody merge the PR. */
 function lostSuccesses(rows: Rows, actions: readonly Action[]): Rows["successes"] {
   const back = new Set(actions.flatMap((action) => (action.do === "car state" && action.to === "testing" ? [action.car] : [])));
-  const landing = new Set([...rows.cars.filter((car) => car.state === "landing" && !back.has(car.id)).map((car) => car.id), ...actions.flatMap((action) => (action.do === "merge" ? [action.car] : []))]);
-  return rows.successes.filter(({ car }) => !landing.has(car));
+  const merged = new Set(actions.flatMap((action) => (action.do === "merge" ? [action.car] : [])));
+  const landing = new Set(rows.cars.filter((car) => merged.has(car.id) || (car.state === "landing" && !back.has(car.id))).map((car) => car.tip.sha));
+  return rows.successes.filter(({ head }) => !landing.has(head));
 }
 
 const retryAfter = (answer: Answer<null>): { retryAfter?: number } => {

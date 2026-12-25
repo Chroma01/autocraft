@@ -553,8 +553,13 @@ test("a merge check left as passed by a pass that stopped is taken back, tried a
   };
   const car: Car = { id: "c1", kind: "train", parent: null, members: [], tip: { sha: TIP, tree: "t" }, createdAt: 0, replaces: null, on: "base", sync: null, pin: null, base: { sha: "base", tree: "b" }, state: "landing", endCause: null };
   const pass = async (cars: Car[], at = Date.now()) => { const now = { ...await rows(), cars }; await store.results(w.db, now, await actOf({ reach: { ...reach, exec }, writer: { mint: async () => "ghs_app" } }).perform([], now, at, () => {}), at); };
+  // The car was made anew at the same commit, with the PR of the one before.
+  await w.db.prepare("INSERT INTO merge_batches (repo, branch, state, base_sha, commit_sha, train_car, pr_number, created_at, updated_at) VALUES ('app', 'b0', 'superseded', 'base', ?, 'c0', 900, ?, ?)").run(TIP, T0, T0);
   await pass([car]);
   assert.deepEqual([posted, (await rows()).successes.length], [[], 1], "its merge was asked for");
+  await w.db.prepare("UPDATE merge_batches SET state = 'merged' WHERE train_car = 'c1'").run();
+  assert.deepEqual((await rows()).successes, [], "a landed car's check stays");
+  await w.db.prepare("UPDATE merge_batches SET state = 'open' WHERE train_car = 'c1'").run();
   await pass([]);
   await pass([]);
   assert.deepEqual([posted.length, (await rows()).successes.length], [1, 1], "the next try waits");

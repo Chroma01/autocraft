@@ -27,7 +27,7 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
   /** Rows of the outbox that are not sent, oldest first. */
   unsent: OutboxRow[];
   /** Successes of AutoCraft's own merge check, posted or about to be, on the pull requests of cars that have not landed (`car`: its id). */
-  successes: { number: number; head: string; car: string }[];
+  successes: { number: number; head: string }[];
   /** The step only ends what is under way: no job is started. */
   cleaning?: true;
 };

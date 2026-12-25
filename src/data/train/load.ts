@@ -67,6 +67,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     // The commit a culprit went out for: its rerun may still pass.
     eb("t.sha", "in", k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit)),
   ]);
+  const carPrs = () => k.selectFrom("merge_batches").select("pr_number").where("repo", "=", repo).where("train_car", "is not", null).where("pr_number", "is not", null);
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
   const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, repos, told, successes] = await db.together(() => Promise.all([
     all(k.selectFrom("train_state").selectAll().where("repo", "=", repo), "state"),
@@ -99,9 +100,9 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     loadRepoGuards(db, [repo]), loadStageLimits(db, { merge: 2_000 }), countMerges(db, { since: day }),
     all(k.selectFrom("repos").select("default_branch").where("name", "=", repo), "repo"),
     all(k.selectFrom("train_told").select("version").where("repo", "=", repo).limit(1), "told"),
-    all(k.selectFrom("merge_checks as c").innerJoin("merge_batches as b", (j: any) => j.onRef("b.repo", "=", "c.repo").onRef("b.pr_number", "=", "c.number"))
-      .select(["c.number", "c.head", "b.train_car"]).where("c.repo", "=", repo).where("c.status", "=", "success").where("c.final", "=", 0)
-      .where("b.train_car", "is not", null).where("b.state", "!=", "merged"), "successes"),
+    // Several cars may have had one PR: a car that is made anew keeps the PR of its commit.
+    all(k.selectFrom("merge_checks").select(["number", "head"]).where("repo", "=", repo).where("status", "=", "success").where("final", "=", 0)
+      .where("number", "in", carPrs()).where("number", "not in", carPrs().where("state", "=", "merged")), "successes"),
   ]));
   const st = state[0];
   if (st && Number(st.format) > FORMAT) return null;
@@ -136,7 +137,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     jobs: jobs.map((r) => ({ key: r.key, requestedAt: Number(r.requested_at), kind: r.kind, input: json(r.input), result: r.result === null ? null : json(r.result) }) as Job),
     waits: waits.map((r) => ({ what: r.what, firstAt: Number(r.first_at), tries: Number(r.tries), nextAt: Number(r.next_at), toldAt: num(r.told_at), last: r.last === null ? null : json(r.last) })),
     told: outbox.map((r) => r.key), unsent: outbox.filter((r) => r.sent_at === null).map((r) => ({ key: r.key, pr: num(r.pr), body: r.body, sentAt: null })),
-    successes: successes.map((r) => ({ number: Number(r.number), head: r.head, car: r.train_car })),
+    successes: successes.map((r) => ({ number: Number(r.number), head: r.head })),
     landedToday: counted, leftovers: tips.filter((r) => Number(r.branch) === 1 && !liveTips.has(r.sha)).map((r) => r.sha),
     reads: Object.fromEntries(entries.filter((r) => r.read !== null).flatMap((r) => { const read = asItStands(json<PrRead>(r.read), standing[Number(r.id)]); return read ? [[Number(r.id), read]] : []; })),
     changed: Object.fromEntries(changed.map((r) => [Number(r.number), Date.parse(r.updated_at)])),
