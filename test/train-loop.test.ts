@@ -29,7 +29,7 @@ const ENTRY = "in ('waiting','riding')";
 
 /** GitHub, git and CI: a car's branch gets a pull request, its check succeeds unless `red` says otherwise, and a merge merges. */
 function outside(o: { red?: (sha: string) => boolean } = {}) {
-  const pulls = new Map<string, { number: number; state: "open" | "merged"; openedAt: number }>();
+  const pulls = new Map<string, { number: number; state: "open" | "merged"; openedAt: number; lacked: Answer<"nothing"> }>();
   const heads = new Map<number, string>();
   const merged: string[] = [], opened: string[] = [], jobs = new Set<string>();
   const main = { sha: "main0", tree: "tree-main0" };
@@ -52,7 +52,7 @@ function outside(o: { red?: (sha: string) => boolean } = {}) {
           results.push({ is: "job", key: a.job.key, result });
         } else if (a.do === "open" && !pulls.has(a.sha)) {
           opened.push(a.sha);
-          pulls.set(a.sha, { number: 900 + pulls.size, state: "open", openedAt: gh.now });
+          pulls.set(a.sha, { number: 900 + pulls.size, state: "open", openedAt: gh.now, lacked: known("nothing") });
         } else if (a.do === "merge") {
           merged.push(a.sha);
           pulls.get(a.sha)!.state = "merged";

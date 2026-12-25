@@ -47,8 +47,11 @@ export type Attempt = {
 };
 /** Every attempt of one check on one commit, oldest first. `workflow` is the path of the workflow file that runs it, once known. */
 export type Check = { name: string; app: string; attempts: Attempt[]; workflow?: string };
-/** What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on. */
-export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number };
+/**
+ * What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on.
+ * `lacked`: what the default branch had when the pull request was opened and the commit lacks. GitHub tests the two merged.
+ */
+export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content"> };
 
 /** What is known about one commit. Cars with the same tip share it. */
 export type Tip = Commit & {

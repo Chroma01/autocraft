@@ -179,7 +179,7 @@ test("a broken, short or old answer is unknown, and none makes the read throw", 
   const later = { ...rows, tips: whole.tips };
   assert.deepEqual((await read((what) => (what.includes("check-runs") ? no(502) : null), later)).tips[0]!.checks, whole.tips[0]!.checks, "a run that has ended keeps its result");
   s.github.runs.push({ id: 9, name: "test", conclusion: null, started: NOW + 90_000 });
-  const gone = { ...rows, cars: [], tips: [{ ...whole.tips[0]!, pull: { is: "known", value: { number: 900, state: "closed", openedAt: NOW } } } satisfies Tip] };
+  const gone = { ...rows, cars: [], tips: [{ ...whole.tips[0]!, pull: { is: "known", value: { number: 900, state: "closed", openedAt: NOW, lacked: { is: "known", value: "nothing" } } } } satisfies Tip] };
   const attempts = async (from: Rows) => value((await read(() => null, from)).tips[0]!.checks)[0]!.attempts.length;
   const culprit: Entry = { ...rows.entries[0]!, state: "out", out: { reason: "culprit", evidence: "", failure: { sha, signature: "test", source: "model" } } };
   assert.deepEqual([await attempts(gone), await attempts({ ...gone, culprits: [culprit] })], [1, 2], "the commit a culprit went out for is read on");

@@ -63,7 +63,7 @@ function pullOf(tip: Tip, answer: Answer<Pulls>): { pull: Tip["pull"]; clashes: 
   if (!node) return no(before ? unknown("GitHub's answer does not have the PR we know") : known(null));
   const state: Pull["state"] = node.state === "MERGED" ? "merged" : node.state === "OPEN" ? "open" : "closed";
   if (before && state !== "merged" && (node.number < before.number || before.state === "merged")) return no(unknown("GitHub's answer on the PR is older than what we know"));
-  return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt) }), clashes: node.mergeable === "CONFLICTING" };
+  return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked: unknown("not read yet") }), clashes: node.mergeable === "CONFLICTING" };
 }
 
 async function againstHead(reach: Reach, tip: Tip, head: Answer<Commit>, clashes: boolean): Promise<Pick<Tip, "conflict" | "behind">> {
