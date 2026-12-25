@@ -1,6 +1,6 @@
 // Reads every attempt of every check on a commit.
 import { apiAll, repoPath, type Reach } from "./ask.ts";
-import { finished, isSameJob } from "./attempts.ts";
+import { finished, isOnOwnMachine } from "./attempts.ts";
 import { known, unknown } from "./git.ts";
 import { readFailure, type CheckRun } from "./logs.ts";
 import type { Answer, Attempt, Check, Failure, Tip } from "./types.ts";
@@ -118,11 +118,14 @@ export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Status
   }
   if (isOlder(checks, had)) return unknown("GitHub's answer on the checks is older than what we know");
   const isWanted = ({ name, attempts }: Attempts[number]) =>
-    wanted.has(name) || [...wanted].some((one) => isSameJob(name, attempts.map(({ attempt }) => attempt), one));
+    wanted.has(name) || [...wanted].some((one) => isOnOwnMachine(name, attempts.map(({ attempt }) => attempt), one));
   await Promise.all(read.filter(isWanted).flatMap(({ name, app, attempts }) => attempts.map(async ({ attempt, run }) => {
     if (attempt.state !== "failed") return;
     const before = had.find((one) => one.name === name && one.app === app)?.attempts.find((one) => one.startedAt === attempt.startedAt && one.endedAt === attempt.endedAt && one.state === attempt.state)?.failure;
-    attempt.failure = before?.is === "known" && isWhole(before.value) ? before : await readFailure(reach, tip.sha, run);
+    if (before?.is === "known" && isWhole(before.value)) return void (attempt.failure = before);
+    const again = await readFailure(reach, tip.sha, run);
+    // GitHub does not keep a log for ever: what was read of it once stays.
+    attempt.failure = again.is === "known" || before?.is !== "known" ? again : before;
   })));
   return known(checks);
 }

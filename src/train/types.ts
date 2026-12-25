@@ -38,8 +38,11 @@ export type Car = {
  */
 export type Failure = {
   stage: "setup" | "build" | "tests"; tests: string[]; complete: boolean;
-  /** The job only says how the jobs before it ended (repeatsOthers). Given for each failure without a name; missing there: not looked at. */
-  repeats?: boolean;
+  /**
+   * The jobs that did not end well, when all this one says is how the jobs before it ended (repeatsOthers); else empty. Given for each
+   * failure without a name; missing there: not looked at.
+   */
+  repeats?: string[];
 };
 export type Attempt = {
   n: number; state: "queued" | "running" | "success" | "failed" | "cancelled" | "timed out" | "skipped";

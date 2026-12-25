@@ -633,6 +633,6 @@ test("a car's own PR is reviewed, labelled, triaged and queued by nobody, also b
 
 test("a log that only says how other jobs ended is told from one with an error of its own", () => {
   const step = (...printed: string[]) => repeatsOthers(["##[group]Run echo", "test=failure", "##[endgroup]", ...printed, "##[error]Process completed with exit code 1."].map((line) => `2026-01-02T00:00:00.0Z ${line}`).join("\n"));
-  assert.deepEqual([step("lint=success build=success test=failure"), step("##[error]test 3/4 (linux) did not pass")], [true, true]);
-  assert.deepEqual([step(), step("lint=success"), step("test=failure", "disk full")], [false, false, false]);
+  assert.deepEqual([step("lint=success build=cancelled test=failure"), step("##[error]test 3/4 (linux) did not pass", "test 4/4 (linux) did not run: the change selects none of its tests")], [["build", "test"], ["test 3/4 (linux)"]]);
+  assert.deepEqual([step(), step("lint=success"), step("test=failure", "disk full"), step("##[group]docs", "disk full", "##[endgroup]", "test=failure")], [[], [], [], []]);
 });

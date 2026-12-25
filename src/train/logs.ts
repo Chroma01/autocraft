@@ -61,16 +61,24 @@ export function failureOf(name: string, log: FailedLog): Failure {
   const outside = read.signals?.infra && !read.signals.build;
   if (outside || log.steps.every((step) => SETUP_STEP.test(step.step))) return { stage: "setup", tests: [], complete: false };
   const errors = buildErrors(log.steps.map((step) => step.tail).join("\n"));
-  return { stage: "build", tests: errors, complete: false, ...(!errors.length && { repeats: !log.cut && log.steps.length === 1 && repeatsOthers(log.steps[0]!.tail) }) };
+  return { stage: "build", tests: errors, complete: false, ...(!errors.length && { repeats: !log.cut && log.steps.length === 1 ? repeatsOthers(log.steps[0]!.tail) : [] }) };
 }
 
 const RESULTS = /^([\w-]+=(success|failure|cancelled|skipped)(\s+|$))+$/;
-/** Whether all that a step prints is how other jobs ended, "lint=success test=failure" or "test 3/4 did not pass", and one did not end well. */
-export function repeatsOthers(text: string): boolean {
-  const lines = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").split(/\r?\n/).map((line) => line.replace(/^\d{4}-\d\d-\d\dT\S+Z /, "").trim());
-  const printed = lines.slice(lines.lastIndexOf("##[endgroup]") + 1).map((line) => line.replace(/^##\[error\]/, "")).filter((line) => line && !/^Process completed with exit code 1\.?$/.test(line));
-  const missed = (line: string) => / did not pass$/.test(line);
-  return lines.includes("##[endgroup]") && printed.every((line) => RESULTS.test(line) || missed(line)) && printed.some((line) => /=(failure|cancelled)\b/.test(line) || missed(line));
+/** A shard that has no tests for this change. */
+const NOT_NEEDED = / did not run: the change selects none of its tests$/;
+/**
+ * The jobs that did not end well, when all that a step prints is how other jobs ended: "lint=success test=failure" or "test 3/4 (linux) did
+ * not pass". Empty when it prints anything else, or names none.
+ */
+export function repeatsOthers(text: string): string[] {
+  const lines = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").split(/\r?\n/).map((line) => line.replace(/^\d{4}-\d\d-\d\dT\S+Z /, "").trim()).filter(Boolean);
+  // The one group is the command itself: a group of its own could hide an error.
+  const end = lines.indexOf("##[endgroup]");
+  if (end < 0 || !lines[0]!.startsWith("##[group]Run ") || lines.filter((line) => line.startsWith("##[group]")).length > 1) return [];
+  const printed = lines.slice(end + 1).map((line) => line.replace(/^##\[error\]/, "")).filter((line) => !/^Process completed with exit code 1\.?$/.test(line) && !NOT_NEEDED.test(line));
+  const named = printed.map((line) => (RESULTS.test(line) ? [...line.matchAll(/([\w-]+)=(?:failure|cancelled)\b/g)].map((found) => found[1]!) : /^(.+) did not pass$/.exec(line)?.slice(1) ?? null));
+  return named.includes(null) ? [] : named.flatMap((one) => one ?? []);
 }
 
 /**

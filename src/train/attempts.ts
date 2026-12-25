@@ -9,22 +9,30 @@ const FOLLOWS_MS = 15 * MIN_MS;
 export const finished = (attempt: Attempt) => attempt.state !== "queued" && attempt.state !== "running";
 export const broke = (attempt: Attempt | undefined) => ["failed", "timed out", "cancelled"].includes(attempt?.state ?? "");
 
-/** The name of a job without the machine that a matrix puts behind it: "gate / test 1/4 (ubuntu-24.04)" is "gate / test 1/4". */
-const withoutMachine = (name: string) => name.replace(/ \([^()]*\)$/, "");
-/**
- * Whether these are runs of the default branch itself of the job with this name. A repository may run it there on other machines than for
- * a pull request, and the machine is part of the name.
- */
-export const isSameJob = (name: string, attempts: Attempt[], wanted: string) =>
-  attempts.length > 0 && attempts.every(({ full }) => full === true) && withoutMachine(name) === withoutMachine(wanted);
+export const expectedCheck = (checks: Check[], want: Want) => checks.find((check) => check.name === want.name && check.app === want.app);
 
-/** The check of this name; on a commit of the default branch also the only one of the same job on other machines. */
-export function expectedCheck(checks: Check[], want: Want): Check | undefined {
-  const own = checks.filter((check) => check.app === want.app);
-  const exact = own.find((check) => check.name === want.name);
-  if (exact) return exact;
-  const same = own.filter((check) => isSameJob(check.name, check.attempts, want.name));
-  return same.length === 1 ? same[0] : undefined;
+/** A job and the machine that a matrix puts behind its name: "gate / test 1/4 (ubuntu-24.04)". */
+const ON_MACHINE = /^(.*) \(([\w.-]+)\)$/;
+const HOSTED = /^(ubuntu|windows|macos)-/;
+const jobOf = (name: string) => ON_MACHINE.exec(name)?.[1] ?? name;
+/**
+ * Whether these are runs of the default branch itself of the job with the name `wanted`, on machines of the repository's owner. It may run
+ * its jobs there instead of on GitHub's machines, and the machine is part of the name.
+ */
+export function isOnOwnMachine(name: string, attempts: Attempt[], wanted: string): boolean {
+  const [here, there] = [ON_MACHINE.exec(name), ON_MACHINE.exec(wanted)];
+  return !!here && !!there && here[1] === there[1] && !HOSTED.test(here[2]!) && HOSTED.test(there[2]!)
+    && attempts.length > 0 && attempts.every(({ full }) => full === true);
+}
+
+/**
+ * The check on a commit of the default branch that ran the job of an expected check on other machines. Only when nothing else could be
+ * meant: one such check, which is not expected itself, and one expected check of that job. It never says that a car's own check ran.
+ */
+export function onOwnMachine(checks: Check[], want: Want, expected: Want[]): Check | undefined {
+  const same = checks.filter(({ app, name, attempts }) => app === want.app && isOnOwnMachine(name, attempts, want.name));
+  const wants = expected.filter(({ app, name }) => app === want.app && jobOf(name) === jobOf(want.name));
+  return same.length === 1 && wants.length === 1 && !expected.some(({ name }) => name === same[0]!.name) ? same[0] : undefined;
 }
 
 /** The job that calls this one: when a reusable workflow is skipped, only the calling job has a check. */
