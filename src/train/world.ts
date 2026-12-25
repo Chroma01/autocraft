@@ -36,7 +36,9 @@ export async function readHead(reach: Reach, rows: Rows): Promise<Answer<Commit>
       if (second.value !== sha) return unknown("GitHub's answer on the default branch is older than what we know");
     }
   }
-  return git.commitOf(sha);
+  const head = await git.commitOf(sha);
+  if (head.is === "known") await git.keepHead(sha);
+  return head;
 }
 
 /** Whether the default branch holds what the line stands on. "No" needs git and GitHub's own comparison to agree. */

@@ -20,6 +20,7 @@ export class TrainGit {
   /** The fixed author and committer of every commit of the train. */
   readonly who: { name: string; email: string };
   readonly command: string;
+  private kept = "";
   constructor(git: BatchGit, repo: string, who: { name: string; email: string }, command = "git") {
     [this.git, this.repo, this.who, this.command] = [git, repo, who, command];
   }
@@ -110,6 +111,14 @@ export class TrainGit {
     } catch (error) {
       return unknown(error);
     }
+  }
+
+  /** Keeps the default branch's head under a ref. A fetch names what the clone has by its refs: without one it brings the whole history. */
+  async keepHead(sha: string): Promise<void> {
+    if (this.kept === sha) return;
+    // Another process that sets it at the same time does as well.
+    const said = await this.git.git(["update-ref", "refs/train/head", sha]);
+    if (said.code === 0) this.kept = sha;
   }
 
   write(tree: string, parents: string[], message: string, at: number): Promise<string> {
