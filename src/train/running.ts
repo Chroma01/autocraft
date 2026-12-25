@@ -13,6 +13,8 @@ import type { Job, Wait } from "./types.ts";
 export type Runs = Set<string>;
 /** A process that runs a job holds it for this long at a time, so that one that dies leaves it to the next soon. */
 const HOLD_MS = 60_000;
+/** Tries to write results, with pauses that double from a 60th of the hold to half of it: two and a half minutes in all. */
+const WRITES = 10;
 
 /** Whether anybody still waits for a job: one about an entry or a car that is gone is not started again. */
 function wanted(rows: Rows, job: Job): boolean {
@@ -53,11 +55,12 @@ export class Running {
     const u = this.of(repo);
     for (const job of jobs) { u.held.set(job.key, until); this.runs.add(nameOf(repo, job)); }
     if (!u.held.size) return;
-    u.timer ??= setInterval(() => {
+    // The hold outlives the pass that began it, as the work does.
+    u.timer ??= outsideJob(() => setInterval(() => {
       const next = Date.now() + this.holdMs, from = new Map(u.held);
       void holdJobs(this.reach.db, repo, from, next).then((mine) => { for (const key of mine) if (u.held.get(key) === from.get(key)) u.held.set(key, next); })
         .catch((error: unknown) => this.reach.log?.(`merge train ${repo}: ${from.size} jobs are not held: ${String(error)}`));
-    }, this.holdMs / 3);
+    }, this.holdMs / 3));
     // The work keeps the process up, not the hold on it.
     u.timer.unref();
   }
@@ -73,17 +76,29 @@ export class Running {
   private async run(rows: Rows, job: Job, wake: () => void): Promise<void> {
     const { repo } = rows, wait = jobWait(job.key), u = this.of(repo);
     const done = await this.work(this.reach, rows, job).catch((error: unknown): Done => unknown(error));
+    if (done.is !== "known") this.reach.log?.(`merge train ${repo}: ${job.kind}: ${done.is === "refused" ? done.reason : done.why}`);
+    const last: Result = { is: "wait", wait, answer: done.is === "known" ? known(null) : done };
+    u.ended.push(...(done.is === "known" ? done.value : []), last);
+    // One write at a time, or they would refuse each other's version; what ends meanwhile goes with the next.
+    while (u.ended.includes(last)) await (u.writing ??= this.write(repo, u, wake).finally(() => { u.writing = null; }));
+    // Held until its result is written, so that no other process does the work again meanwhile.
     u.held.delete(job.key);
     if (!u.held.size && u.timer) { clearInterval(u.timer); u.timer = null; }
-    if (done.is !== "known") this.reach.log?.(`merge train ${repo}: ${job.kind}: ${done.is === "refused" ? done.reason : done.why}`);
-    u.ended.push(...(done.is === "known" ? done.value : []), { is: "wait", wait, answer: done.is === "known" ? known(null) : done });
-    // One write at a time, or they would refuse each other's version; what ends meanwhile goes with the next.
-    while (u.ended.length || u.writing) {
-      u.writing ??= new Promise<void>((next) => setImmediate(next)).then(async () => {
-        await keepResults(this.reach.db, repo, u.ended.splice(0), Date.now);
-        wake();
-      }).finally(() => { u.writing = null; });
-      await u.writing;
+  }
+
+  /** Writes the results that wait; they stay until they are written or the tries are used up. */
+  private async write(repo: string, u: Under, wake: () => void): Promise<void> {
+    await new Promise<void>((next) => setImmediate(next));
+    for (let tries = 1; ; tries++) {
+      const batch = [...u.ended];
+      const failed = await keepResults(this.reach.db, repo, batch, Date.now).then((written) => (written ? null : "other steps wrote first"), String);
+      if (failed !== null && tries < WRITES) {
+        await new Promise((next) => setTimeout(next, Math.min(this.holdMs / 60 * 2 ** (tries - 1), this.holdMs / 2)));
+        continue;
+      }
+      if (failed !== null) this.reach.log?.(`merge train ${repo}: what ${batch.filter((one) => one.is === "wait").length} jobs came to was not written: ${failed}`);
+      u.ended.splice(0, batch.length);
+      return wake();
     }
   }
 }
