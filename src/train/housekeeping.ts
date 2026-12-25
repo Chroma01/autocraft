@@ -77,7 +77,7 @@ function cleanUp(v: View): void {
   for (const sha of v.s.leftovers) {
     const tip = v.s.tips.find((one) => one.sha === sha);
     if (tip?.checks.is !== "known" || wanted.has(sha) || (building && !isRunning(tip))) continue;
-    // The rerun tells whether an entry that went out by the model's word was named rightly.
+    // The rerun tells whether an entry that went out by the model's word was named rightly. What blocks it is cancelled.
     const failures = v.s.culprits.flatMap(({ out }) => (out?.failure?.source === "model" && out.failure.sha === sha ? [out.failure] : []));
     const checks = checksOf(tip);
     const reruns = failures.map(({ signature }) => rerunOf(signature, checks, v.s.train, v.now));

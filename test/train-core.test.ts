@@ -503,6 +503,32 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
 });
 
+test("a job that hangs beside the failure is cancelled first, and the rerun has its whole time from its own start", () => {
+  const out = { reason: "culprit", evidence: "", failure: { sha: "old", signature: "test\nt1", source: "model" } } as const;
+  const hour = 60 * MIN;
+  const run = (n: number, state: Attempt["state"], startedAt: number | null, endedAt: number | null): Attempt =>
+    ({ n, state, startedAt, endedAt, failure: state === "failed" ? known({ stage: "tests", tests: ["t1"], complete: true }) : null });
+  const failed = run(1, "failed", NOW - 6 * hour, NOW - 5 * hour);
+  const old = (tests: Attempt[], other: Attempt, more: Partial<Snapshot> = {}) => {
+    const s = snapshot({ culprits: [entry(9, { state: "out", carId: null, out })], leftovers: ["old"], ...more });
+    s.tips = [tip("old", [{ name: "test", app: "ci", attempts: tests }, { name: "e2e", app: "ci", attempts: [other] }])];
+    s.train.expected.push({ name: "e2e", app: "ci", usualMs: hour });
+    return s;
+  };
+  const acts = (s: Snapshot) => step(s).map((act) => act.do);
+  const hangs = run(1, "running", NOW - 6 * hour, null);
+  assert.deepEqual(acts(old([failed], hangs)), ["cancel"]);
+  const cancelled = run(1, "cancelled", NOW - 6 * hour, NOW - MIN);
+  assert.deepEqual(acts(old([failed], cancelled)), ["rerun"]);
+  assert.deepEqual(acts(old([failed, run(2, "queued", null, null)], cancelled)), []);
+  assert.deepEqual(acts(old([failed, run(2, "running", NOW - 2 * hour, null)], cancelled)), []);
+  assert.deepEqual(acts(old([failed, run(2, "success", NOW - 2 * hour, NOW)], cancelled)), ["admit again", "tell", "delete branch"]);
+  assert.deepEqual(acts(old([failed], { ...cancelled, endedAt: NOW - 4 * hour })), ["delete branch"]);
+  // While a car has the commit, the rerun names the job that hangs too, for that is what gets it cancelled.
+  const live = old([failed], hangs, { entries: [entry(1)], cars: [car("1.1", [1], "old")], leftovers: [], culprits: [] });
+  assert.deepEqual(pick(step(live), "rerun").flatMap((act) => act.checks.map((one) => one.name)), ["test", "e2e"]);
+});
+
 test("a wrongly named PR comes back when the failure happens without it", () => {
   const out = { reason: "culprit", evidence: "", failure: { sha: "old", signature: "test\nt1", source: "model" } } as const;
   const culprits = [entry(9, { state: "out", carId: null, out })];
