@@ -123,11 +123,12 @@ function replaceDeadCar(v: View): boolean {
 
 /**
  * Whether one of these cars is done, and only waits because the default branch has moved and may have repaired what it is passed over. The
- * new head is then merged in alone, before any other entry: what comes with it could keep cars from landing that have passed.
+ * new head is then merged in alone, before any other entry: what comes with it could keep cars from landing that have passed. Once at a
+ * time, or entries would wait for as long as the default branch goes on moving.
  */
 function waitsOnHead(v: View, line: Placed[]): boolean {
   const top = line.at(-1)?.tip;
-  return top?.behind.is === "known" && top.behind.value === "content" && no(top.conflict)
+  return top?.behind.is === "known" && top.behind.value === "content" && no(top.conflict) && line.every(({ car }) => car.members.length > 0)
     && line.some(({ reading }, at) => reading?.passes && ["no", "wait", "late"].includes(headAgrees(v, at)));
 }
 
@@ -149,7 +150,11 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
     const half = Math.ceil(bottom.members.length / 2);
     groups.splice(0, 1, { ...bottom, members: bottom.members.slice(0, half) }, { ...bottom, sync: null, members: bottom.members.slice(half) });
   }
-  if (head && waitsOnHead(v, v.line.slice(0, from))) groups.unshift({ members: [], sync: head, replaces: first.id });
+  if (head && waitsOnHead(v, v.line.slice(0, from))) {
+    // It holds every older head, and nothing can be built from one that is merged in already.
+    for (const group of groups) group.sync = null;
+    groups.unshift({ members: [], sync: head, replaces: first.id });
+  }
   const cars = onHead && !below ? buildLine(v, groups, head ?? "", null) : buildLine(v, groups, first.on, first.parent);
   if (!cars) return;
   relink(v, old, cars, cause, from === 0 ? 1 : 0, why);

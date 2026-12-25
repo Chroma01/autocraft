@@ -677,7 +677,7 @@ test("a car passed over a failure lands on a moved head only while that head has
     for (const waited of [0, 61]) assert.deepEqual([landings(step(moved(run, undefined, waited))), synced(moved(run, undefined, waited))], [[], [["car1", "main1", []]]]);
   }
   // Entries that wait come after the head, so that they cannot keep the car from landing: in a new car, and in one that is built again.
-  const more = (s: Snapshot, ...ids: number[]) => { for (const id of ids) { s.entries.push(entry(id)); s.prs[id] = known(read(id)); } return s; };
+  const more = (s: Snapshot, ...ids: number[]) => { for (const id of ids) { s.entries.push(entry(id, { state: "waiting", carId: null })); s.prs[id] = known(read(id)); } return s; };
   assert.deepEqual(synced(more(moved(null), 3, 4)), [["car1", "main1", []]]);
   const again = more(moved(null), 3, 4);
   for (const one of again.entries.slice(2)) Object.assign(one, { state: "riding", carId: "1.2" });
@@ -685,6 +685,16 @@ test("a car passed over a failure lands on a moved head only while that head has
   again.tips.push(tip("car2", check("test", "ok"), { behind: known("content") }));
   again.prs[4] = known(read(4, { state: "closed" }));
   assert.deepEqual(synced(again).map(([, sync, members]) => [sync, members]), [["main1", []], [undefined, [3]]]);
+  // A car above that held the head alone is not built a second time: git would find nothing to merge.
+  again.cars.push(car("1.3", [], "car3", { parent: "1.2", on: "car2", sync: commit("main1"), base: commit("car2+main1") }));
+  again.tips.push(tip("car3", check("test", "runs")));
+  assert.deepEqual(synced(again).map(([, sync, members]) => [sync, members]), [["main1", []], [undefined, [3]]]);
+  // While one car tests a head alone, the entries come with the next head.
+  const twiceMoved = more(moved(null), 3);
+  twiceMoved.head = known(commit("main2"));
+  twiceMoved.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
+  twiceMoved.tips.push(tip("car2", check("test", "runs"), { behind: known("content") }));
+  assert.deepEqual(synced(twiceMoved), [["car2", "main2", [3]]]);
   // Nobody waits for it once a car above holds the head.
   const above = moved(null, undefined, 20);
   above.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
