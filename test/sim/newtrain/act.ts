@@ -60,6 +60,8 @@ export class Sim {
   private readonly seenChecks = new Map<string, number>();
   private readonly seenPull = new Map<string, number>();
   private seenHead: GitCommit;
+  /** Heads of the default branch that were read as commits, because a live car stood on their tree. */
+  private readonly heads = new Set<GitCommit>();
   /** Tips of finished builds: a branch that only a running build knows is nobody's leftover yet. */
   private readonly stored = new Set<string>();
   private readonly mergedBefore = new Set<string>();
@@ -371,7 +373,9 @@ export class Sim {
     const trees = new Set(cars.flatMap((c) => [c.base.tree, ...(c.sync ? [c.sync.tree] : [])]));
     const wanted = new Set([...tipShas, ...leftovers, ...this.verdicts.filter((v) => v.entries.some((id) => ids.has(id))).map((v) => v.sha), ...culprits.flatMap((e) => e.out?.failure?.sha ?? [])]);
     for (const car of this.cars.values()) if (trees.has(car.tip.tree)) wanted.add(car.tip.sha);
-    // The default branch's own runs, of the commits that live cars stand on or have merged in.
+    // The default branch's own runs: of the commits that live cars stand on or have merged in, and of a head seen with such a tree.
+    if (head.is === "known" && trees.has(head.value.tree)) this.heads.add(head.value);
+    for (const { sha, tree } of this.heads) if (trees.has(tree) && world.runs.has(sha)) wanted.add(sha);
     for (const { sha } of cars.flatMap((c) => [c.base, ...(c.sync ? [c.sync] : [])])) if (world.runs.has(sha)) wanted.add(sha);
     const bottom = cars.find((c) => c.kind === "train" && !cars.some((b) => b.id === c.parent));
     const clone = this.faults.hits("clone", this.faults.nth("clone"), this.now);

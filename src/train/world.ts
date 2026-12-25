@@ -115,9 +115,14 @@ export const tipParts = (sha: string): [string, string][] => [
 
 async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise<Tip[]> {
   // The commit a culprit went out for is tested once more, also when its car and its PR are gone.
+  const stoodOn = new Set(rows.cars.flatMap((car) => [car.base.tree, ...(car.sync ? [car.sync.tree] : [])]));
+  // A landing makes a merge commit with the tree of the car that landed, and only its run on the default branch leaves no test out.
+  const isMerged = head.is === "known" && stoodOn.has(head.value.tree) && !rows.tips.some((tip) => tip.sha === head.value.sha);
+  const unread = unknown("not read yet");
+  const tips: Tip[] = isMerged ? [...rows.tips, { ...head.value, pull: unread, checks: unread, conflict: unread, behind: unread }] : rows.tips;
   const live = new Set([...rows.cars.map((car) => car.tip.sha), ...rows.culprits.flatMap((entry) => entry.out?.failure?.sha ?? [])]);
   // The run of any other commit whose PR is closed does not change any more.
-  const open = rows.tips.filter((tip) => live.has(tip.sha) || !settled(tip));
+  const open = tips.filter((tip) => live.has(tip.sha) || !settled(tip));
   const said = await graph<object>(reach, new Map(open.flatMap((tip) => tipParts(tip.sha))));
   const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
   for (const { name, maySkip } of rows.train.expected) if (maySkip) wanted.add(callerOf(name));
@@ -133,7 +138,7 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise
     const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;
     return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state }];
   })));
-  return rows.tips.map((tip) => read.get(tip.sha) ?? tip);
+  return tips.map((tip) => read.get(tip.sha) ?? tip);
 }
 
 const isLive = (entry: Rows["entries"][number]) => entry.state === "waiting" || entry.state === "riding";

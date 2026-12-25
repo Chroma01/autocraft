@@ -107,7 +107,7 @@ async function setup() {
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
         if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({ __typename: "ReopenedEvent" })) } };
         else if (kind === "object") parts[alias!] = { status: null };
-        else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: pull.base, timelineItems: { nodes: Array(github.reopened).fill({}) } })) };
+        else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: pull.base, timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({})) } })) };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
       }
       return { repository: parts } as never;
@@ -321,6 +321,18 @@ test("a car's PR tells what the default branch had at its opening that the car l
   assert.deepEqual(await lacked({ ...rows, tips: [tip] }), known("content"), "GitHub names another base after the merge");
   s.github.reopened = 1;
   assert.deepEqual(await lacked(), known("content"), "opened again, it is tested with a later head");
+});
+
+test("the head is read as a commit of its own while a live car stands on the same code", async () => {
+  const s = await setup();
+  const { rows } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const merged = s.commit("refs/heads/main", {}, s.base);
+  s.github.runs.push({ id: 5, name: "test", conclusion: "success", started: NOW });
+  s.github.workflows = [{ id: 5, status: "completed", head_sha: merged, run_attempt: 1, event: "push", path: ".github/workflows/ci.yml", check_suite_id: 1 }];
+  const tipOf = async (sha: string) => (await worldOf(s.reach).read(rows, NOW)).tips.find((tip) => tip.sha === sha);
+  const tip = await tipOf(merged);
+  assert.deepEqual([value(tip!.pull), value(tip!.checks)[0]!.attempts[0]!.full], [null, true]);
+  assert.equal(await tipOf(s.commit("refs/heads/main", { "z.txt": "z\n" }, merged)), undefined);
 });
 
 test("the lockfile is made again when a manifest changed, and the entry whose manifests allow none is named", async () => {
