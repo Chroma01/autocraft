@@ -359,6 +359,7 @@ const ALLOWED: Record<string, string> = {
   "train/judge.ts:waiting": "per database and repo: the resolution jobs that wait in this process share one round of reads",
   "train/pins.ts:reasons": "by lockfile job key: why no lockfile can be made, a text for the comment",
   "train/pins.ts:silent": "per repo: since when the lockfile job gives no answer; lost with the process, the wait begins again",
+  "train/pins.ts:firstAsked": "by build job key: when it first asked for a lockfile; lost with the process, the wait begins again, but ends an hour after the build was asked for",
   "train/pulls.ts:newest": "by repo and PR: the newest update GitHub has shown, which only grows",
 };
 

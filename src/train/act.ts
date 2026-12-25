@@ -36,7 +36,7 @@ export type ActDeps = { reach: Reach; runs?: Runs; work?: typeof workOn; holdMs?
 async function buildJob(reach: Reach, rows: Rows, job: Extract<Job, { kind: "build" }>): Promise<Done> {
   const entries = job.input.entries.map((id) => rows.entries.find((entry) => entry.id === id));
   if (entries.includes(undefined)) return unknown("an entry of this build is not in the train any more");
-  const built = await build(reach.git, job.input, entries as Entry[], await helpFor(reach, entries as Entry[], job.requestedAt));
+  const built = await build(reach.git, job.input, entries as Entry[], await helpFor(reach, entries as Entry[], job));
   if (built.is !== "known") return built;
   if (built.value.tip.sha !== job.input.on) {
     const pushed = await new TrainWrites(reach, rows).push(built.value.tip.sha, (entries as Entry[]).filter((entry) => built.value.placed.includes(entry.id)));

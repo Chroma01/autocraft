@@ -11,14 +11,19 @@ import { fixupDir } from "../github/git.ts";
 import type { Reach } from "./ask.ts";
 import type { Line, PinStep } from "./build.ts";
 import { hash } from "./merge-tree.ts";
+import type { Job } from "./types.ts";
 
 const LOOK_EVERY_MS = 10_000;
-/** How long a car waits for its lockfile. After that it goes without the entries that need one, which ride once the job answers. */
-export const PATIENCE_MS = 15 * 60_000;
+/** How long a build waits for its lockfile, from when it first asked for one. After that the car goes without the entries that need one, which ride once the job answers. */
+const PATIENCE_MS = 15 * 60_000;
+/** The same over all tries of the build, whose processes each count for themselves: this many times the patience since it was requested. */
+const TRIES_PATIENCE = 4;
 /** While the sandbox has given no answer for that long, each further job gets this time. */
 const PROBE_MS = 60_000;
 /** Since when the sandbox gives no answer, by repo. */
 const silent = new Map<string, number>();
+/** When each build that has no lockfile yet first asked for one, by the build's name. A build that failed is tried again under its name. */
+const firstAsked = new Map<string, number>();
 /** Makes the job's steps without moving a pin: no dependency has this name. */
 const NO_MOVE: RepinTarget = { ecosystem: "cargo", upstream: "", slug: "", commit: "", crates: [] };
 const cargo = READERS.find((reader) => reader.ecosystem === "cargo")!.repin!;
@@ -50,10 +55,9 @@ export const sandboxLock: LockRun = async (env, tip, targets, until) => {
   return { unknown: `the lockfile job ${id} has not ended` };
 };
 
-/** `asked`: when the build was asked for. */
-export function pinsOf(reach: Reach, asked = Date.now(), run: LockRun = sandboxLock) {
+export function pinsOf(reach: Reach, { key: name, requestedAt }: Pick<Job, "key" | "requestedAt">, run: LockRun = sandboxLock, patienceMs = PATIENCE_MS) {
   const { repo } = reach.git;
-  const patient = () => Math.min(asked, silent.get(repo) ?? Infinity) + PATIENCE_MS;
+  const patient = () => Math.min(Math.min(firstAsked.get(name) ?? Date.now(), silent.get(repo) ?? Infinity) + patienceMs, requestedAt + TRIES_PATIENCE * patienceMs);
   const git: BatchGit = reach.git.git;
   const isPart = (path: string) => path === cargo.lock || cargo.manifest(path);
   const env = (root: string, unread: string[]) => defaultRepinEnv({
@@ -64,6 +68,7 @@ export function pinsOf(reach: Reach, asked = Date.now(), run: LockRun = sandboxL
 
   /** The lockfile of the first `count` entries. */
   async function lockAt(car: Line, count: number): Promise<Lock> {
+    if (!firstAsked.has(name)) firstAsked.set(name, Date.now());
     const some = car.placed.slice(0, count);
     const tip = count === car.placed.length ? car.tip : some.at(-1)?.commit ?? car.base;
     const unread: string[] = [];
@@ -116,6 +121,7 @@ export function pinsOf(reach: Reach, asked = Date.now(), run: LockRun = sandboxL
   };
   return async (car: Line): Promise<PinStep> => {
     const step = await settle(car);
+    if (step.is === "none" || step.is === "commit") firstAsked.delete(name);
     if (step.is !== "unknown" || Date.now() < patient()) return step;
     const entries = car.placed.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => one.entry.id);
     if (entries.length) return { is: "wait", entries, why: `no lockfile for it: ${step.why}` };
@@ -124,4 +130,5 @@ export function pinsOf(reach: Reach, asked = Date.now(), run: LockRun = sandboxL
     return { is: "none" };
   };
 }
-export const pinOnlyOf = (reach: Reach) => (onto: string, sha: string): Promise<string | null> => pinOnlyMerge(reach.git.git, onto, sha);
+const holdsPins = (path: string): boolean => READERS.some(({ repin }) => repin && (repin.lock === path || repin.manifest(path)));
+export const pinOnlyOf = (reach: Reach) => async (onto: string, sha: string, paths: string[]): Promise<string | null> => (paths.every(holdsPins) ? pinOnlyMerge(reach.git.git, onto, sha) : null);

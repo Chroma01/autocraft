@@ -25,8 +25,8 @@ export type BuildHelp = {
   /** The stored resolutions of this entry's commit, best first, with their commits in the clone. */
   resolutions(entry: Entry): Promise<Answer<Resolution[]>>;
   personOnly(paths: string[]): boolean;
-  /** The tree of a merge that conflicts only in pins, with the car's side of them; null for any other conflict. */
-  pinOnly(onto: string, sha: string): Promise<string | null>;
+  /** The tree of a merge that conflicts only in pins, with the car's side of them; null for any other conflict. `paths`: where it conflicts. */
+  pinOnly(onto: string, sha: string, paths: string[]): Promise<string | null>;
   pins(car: Line): Promise<PinStep>;
   /** Is told of each entry that the build leaves for a later car, with the reason. */
   log?(line: string): void;
@@ -53,6 +53,7 @@ export async function build(git: TrainGit, input: BuildInput, entries: readonly 
 }
 
 async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entries: readonly Entry[], help: BuildHelp, passMs: number): Promise<Answer<Built>> {
+  const started = Date.now();
   const needed = [input.on, ...(input.sync ? [input.sync] : [])];
   const have = await git.have([...needed, ...entries.map((entry) => entry.sha)]);
   for (const sha of needed) if (have.get(sha)!.is !== "known") return unknown((have.get(sha) as { why?: string }).why ?? `GitHub has no commit ${sha}`);
@@ -132,6 +133,7 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
     const given = entries.map((entry) => entry.id).toSorted((x, y) => x - y);
     if (listed.join() !== given.join()) return unknown(`the build lost count of its entries: given ${given.join(", ")}; listed ${listed.join(", ")}`);
     for (const [id, why] of left) help.log?.(`the build on ${input.on.slice(0, 8)} leaves entry ${id} for a later car: ${why}`);
+    help.log?.(`the build on ${input.on.slice(0, 8)} placed ${built.placed.length} of ${entries.length} entries in ${Math.round((Date.now() - started) / 1000)} s, with ${built.conflicts.length} conflicts and ${left.size} left`);
     const nothing = !built.placed.length && !built.sync && !built.conflicts.length && !built.contained.length;
     return nothing ? unknown([...left.values()][0] ?? "nothing could be placed") : known(built);
   }
@@ -151,7 +153,7 @@ export async function reuse(git: TrainGit, merger: Merger, onto: string, sha: st
     if ((await git.containedIn(onto, shared)).size < shared.length) continue;
     const [ours, theirs] = await Promise.all([onto, from.commit].map(async (one) => git.write(await git.git.treeOf(one), [from.base], "A side of a merge", 0)));
     const merge = await merger.merge(ours!, theirs!);
-    const tree = merge.clean ? merge.tree : (await help.pinOnly?.(ours!, theirs!)) ?? null;
+    const tree = merge.clean ? merge.tree : (await help.pinOnly?.(ours!, theirs!, pathsOf(merge))) ?? null;
     if (!tree) continue;
     own ??= await merger.merge(onto, sha);
     const written = (await git.git.must(["diff-tree", "-r", "-z", "--name-only", "--no-renames", own.tree, tree])).split("\0").filter(Boolean);
@@ -185,7 +187,7 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
     let tree = merge.clean ? merge.tree : null;
     let carSide = false;
     let note = "";
-    if (!tree && !plain.has(entry.id)) carSide = (tree = await help.pinOnly(line.tip.sha, entry.sha)) !== null;
+    if (!tree && !plain.has(entry.id)) carSide = (tree = await help.pinOnly(line.tip.sha, entry.sha, pathsOf(merge))) !== null;
     if (!tree) {
       const stored = await help.resolutions(entry);
       if (stored.is !== "known") { line.left.set(entry.id, `its conflict resolution cannot be read: ${stored.is === "unknown" ? stored.why : stored.reason}`); continue; }

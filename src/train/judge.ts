@@ -9,12 +9,13 @@ import type { ItemEvent } from "../item/contract.ts";
 import { emitTogether } from "../item/events.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
 import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/train/culprit-ask.ts";
+import { slugOf } from "../owners.ts";
 import { isLicenceOrOwnership } from "../task/protected.ts";
 import type { Reach } from "./ask.ts";
 import { reuse, type BuildHelp, type Resolution } from "./build.ts";
 import { hasFailure } from "./checks.ts";
 import { readAttempts } from "./checks-read.ts";
-import { known, unknown } from "./git.ts";
+import { known, refused, unknown } from "./git.ts";
 import type { Result, Rows } from "./io.ts";
 import { failedSteps, readFailure, type CheckRun } from "./logs.ts";
 import { Merger } from "./merge-tree.ts";
@@ -34,6 +35,8 @@ const LOG_CHARS = 6000;
 const SUSPECTS = 60;
 /** Sessions for one conflict after which a person is asked, whatever they ended with: none left a resolution that fits. */
 const TRIES = 2;
+/** Fetches of one build for the resolutions of its entries: more than one only while GitHub gives no answer. */
+const FETCHES = 3;
 const pause = (ms: number) => new Promise<void>((next) => setTimeout(next, ms));
 
 /** The entries that a commit holds beside the default branch, in order. */
@@ -102,45 +105,56 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   }
 }
 
-type Stored = Awaited<ReturnType<typeof resolutionsOfHeads>>;
-
 /** What the rows say of the conflicts of these entries: when each went out as a culprit, and the resolutions stored at its commit. 1 round trip. */
 const conflictRows = (reach: Reach, entries: readonly Entry[]) => reach.db.together(() => Promise.all([
   loadBlames(reach.db, reach.git.repo, entries.map((entry) => entry.pr)),
   resolutionsOfHeads(reach.db, reach.git.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha }))),
 ]));
 
-/** The entry's stored resolutions, newest first, with their commits brought into the clone. Those that broke a car are left out. */
-async function resolutionsFor(reach: Reach, entry: Entry, stored: Stored, blamedAt: number): Promise<Answer<Resolution[]>> {
-  const usable: Resolution[] = [];
-  for (const { base, commit, remote, branch, at } of stored.get(`${entry.pr}@${entry.sha}`) ?? []) {
-    if (Date.parse(at) <= blamedAt) continue;
-    const kept = await reach.git.git.keptCommit(commit, remote, branch);
-    if (kept === "unknown") return unknown(`the resolution ${commit} could not be fetched`);
-    const had = (await reach.git.have([base])).get(base)!;
-    if (had.is === "unknown") return had;
-    if (kept === "kept" && had.is === "known") usable.push({ base, commit });
-  }
-  return known(usable);
+/**
+ * Finds an entry's stored resolutions, newest first, with their commits in the clone. Those that broke a car are left out. The first
+ * question brings those of all these entries in this repo with one fetch: a fetch takes seconds, and a long train has hundreds of resolutions.
+ */
+function resolutionsOf(reach: Reach, entries: readonly Entry[], [blamed, stored]: Awaited<ReturnType<typeof conflictRows>>): BuildHelp["resolutions"] {
+  const usable = (entry: Entry) => (stored.get(`${entry.pr}@${entry.sha}`) ?? []).filter(({ at }) => Date.parse(at) > (blamed.get(entry.pr)?.last ?? 0));
+  const home = slugOf(reach.git.repo).toLowerCase();
+  const isHere = ({ remote }: { remote?: string | null }) => !remote || remote.toLowerCase() === home;
+  const got = new Map<string, Answer<true>>();
+  const open = (sha: string) => (got.get(sha)?.is ?? "unknown") === "unknown";
+  let fetches = 0;
+  const bring = async () => {
+    const shas = new Set(entries.flatMap(usable).flatMap((one) => [one.base, ...(isHere(one) ? [one.commit] : [])]));
+    for (const [sha, answer] of await reach.git.have([...shas].filter(open))) got.set(sha, answer);
+  };
+  return async (entry) => {
+    const own = usable(entry), shas = own.flatMap(({ base, commit }) => [base, commit]);
+    for (const { commit, remote, branch } of own.filter((one) => !isHere(one) && open(one.commit))) {
+      const kept = await reach.git.git.keptCommit(commit, remote, branch);
+      got.set(commit, kept === "kept" ? known(true) : kept === "gone" ? refused(`${remote} has no commit ${commit}`) : unknown(`the resolution ${commit} could not be fetched`));
+    }
+    while (fetches < FETCHES && own.some((one) => open(one.base) || (isHere(one) && open(one.commit)))) { fetches++; await bring(); }
+    for (const sha of shas) if (open(sha)) return (got.get(sha) as Answer<never> | undefined) ?? unknown(`${sha} was not asked for`);
+    return known(own.filter(({ base, commit }) => got.get(base)!.is === "known" && got.get(commit)!.is === "known").map(({ base, commit }): Resolution => ({ base, commit })));
+  };
 }
 
 const personOnly = (paths: string[]): boolean => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path));
 
-export async function helpFor(reach: Reach, entries: readonly Entry[], asked = Date.now()): Promise<BuildHelp> {
-  const [blamed, stored] = await conflictRows(reach, entries);
+export async function helpFor(reach: Reach, entries: readonly Entry[], job: Pick<Job, "key" | "requestedAt">): Promise<BuildHelp> {
+  const rows = await conflictRows(reach, entries), [blamed] = rows;
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
-    resolutions: (entry) => resolutionsFor(reach, entry, stored, blamed.get(entry.pr)?.last ?? 0),
+    resolutions: resolutionsOf(reach, entries, rows),
     personOnly,
     pinOnly: pinOnlyOf(reach),
-    pins: pinsOf(reach, asked),
+    pins: pinsOf(reach, job),
     log: (line) => reach.log?.(`merge train ${reach.git.repo}: ${line}`),
   };
 }
 
 /** Whether a stored resolution resolves the entry's conflict with `base`. Its pins must fit too: the build has tried to settle them. */
-async function resolvedOnto(reach: Reach, merger: Merger, entry: Entry, base: string, stored: Stored, blamedAt: number): Promise<Answer<"yes" | "no" | "person">> {
-  const usable = await resolutionsFor(reach, entry, stored, blamedAt);
+async function resolvedOnto(reach: Reach, merger: Merger, entry: Entry, base: string, resolutions: BuildHelp["resolutions"]): Promise<Answer<"yes" | "no" | "person">> {
+  const usable = await resolutions(entry);
   if (usable.is !== "known") return usable;
   if (!usable.value.length) return known("no");
   for (const answer of (await reach.git.have([base, entry.sha])).values()) if (answer.is !== "known") return answer;
@@ -191,7 +205,8 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
   const { db } = reach, { repo } = reach.git;
   const item = (one: Conflict) => ({ repo, number: one.entry.pr });
   // The sessions are read first: the resolution of one that is seen ended is then among those read after it.
-  const [tasks, [blamed, stored]] = await db.together(() => Promise.all([tasksOfAll(db, [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()]), conflictRows(reach, all.map((one) => one.entry))]));
+  const [tasks, stored] = await db.together(() => Promise.all([tasksOfAll(db, [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()]), conflictRows(reach, all.map((one) => one.entry))]));
+  const resolutions = resolutionsOf(reach, all.map((one) => one.entry), stored);
   const asks = new Map<number, ItemEvent>();
   const merger = new Merger(reach.git.git.dir, reach.git.command);
   try {
@@ -203,7 +218,7 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
 
   async function look(one: Conflict): Promise<void> {
     if (!one.base) return end(one, unknown("the build that met the conflict is gone"));
-    const fits = await resolvedOnto(reach, merger, one.entry, one.base, stored, blamed.get(one.entry.pr)?.last ?? 0).catch(unknown);
+    const fits = await resolvedOnto(reach, merger, one.entry, one.base, resolutions).catch(unknown);
     if (fits.is !== "known") return end(one, fits);
     if (fits.value === "yes") return end(one, resolved(one.key, true, "resolved by a session"));
     if (fits.value === "person") return end(one, resolved(one.key, false, "its resolution writes a file that only a person may write"));

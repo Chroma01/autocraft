@@ -149,6 +149,25 @@ test("a commit nobody can bring is unknown, and the build goes on without its en
   assert.equal((await c.train.contains(c.main, lost.sha)).is, "unknown");
 });
 
+test("commits that are gone are named, and the others come without a fetch for each", async () => {
+  const from = await clone(apart.slice(0, 6));
+  let fetches = 0;
+  const gone = ["1", "2"].map((digit) => digit.repeat(40));
+  const to = await clone([], async (cmd, args, opts) => {
+    if (!args.includes("fetch")) return exec(cmd, args, opts);
+    fetches++;
+    const named = gone.find((sha) => args.includes(sha));
+    if (named) return { code: 128, stdout: "", stderr: `fatal: remote error: upload-pack: not our ref ${named}` };
+    const wanted = args.filter((arg) => /^[0-9a-f]{40}$/.test(arg));
+    execFileSync("git", ["unpack-objects", "-q"], { cwd: to.train.git.dir, env: { ...process.env, GIT_DIR: to.train.git.dir }, input:
+      execFileSync("git", ["pack-objects", "--revs", "--stdout", "-q"], { cwd: from.train.git.dir, env: { ...process.env, GIT_DIR: from.train.git.dir }, input: `${wanted.join("\n")}\n` }) });
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  const shas = from.entries.map((entry) => entry.sha);
+  const got = await to.train.have([gone[0]!, ...shas, gone[1]!]);
+  assert.deepEqual([shas.map((sha) => got.get(sha)!.is), gone.map((sha) => got.get(sha)!.is), fetches], [shas.map(() => "known"), ["refused", "refused"], 3]);
+});
+
 test("what a build placed is not used again for a new approval of the same commit, which gives other merge commits", async () => {
   const [one, two] = [await clone(apart.slice(0, 3)), await clone(apart.slice(0, 3))];
   assert.equal((await build(one.train, one.input, one.entries, { ...help, pins: async () => ({ is: "unknown", why: "no answer" }) })).is, "unknown");
