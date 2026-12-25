@@ -114,7 +114,7 @@ export class Checker {
       });
       const real = cause === "member out" ? car.members.some((m) => out.has(m) || entries.get(m)!.state === "out")
         : cause === "car below replaced" ? car.parent !== null && retired.has(car.parent)
-        : cause === "conflict" ? together || heads.some((h) => world.clash(world.get(car.tip.sha).has, h.has).length > 0 || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
+        : cause === "conflict" ? together || heads.some((h) => world.apart(world.get(car.tip.sha).has, h.has) || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
         : cause === "probe read" ? car.kind === "probe"
         : world.checks(car.tip.sha, now).some((c) => c.attempts.some((a) => a.state === "failed" || a.state === "timed out" || a.state === "cancelled"));
       if (!CAUSES.includes(cause) || !real) this.fail("6 cause", `car ${id} is retired as "${cause}", which is not true`);

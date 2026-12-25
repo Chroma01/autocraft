@@ -342,7 +342,7 @@ export class Sim {
     if (!oldChecks) { this.seenChecks.set(sha, progress); this.check.sawChecks(sha, checks); }
     return {
       sha, tree, behind, pull: oldPull ? unknown("older than what we know") : known(pull), checks: oldChecks ? unknown("older than what we know") : known(checks),
-      conflict: known(this.world.clash(commit.has, this.world.head(at).has).length > 0),
+      conflict: known(this.world.apart(commit.has, this.world.head(at).has)),
     };
   }
   private snapshot(): Snapshot {
