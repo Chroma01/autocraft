@@ -10,11 +10,12 @@ import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts"
 import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/train/culprit-ask.ts";
 import { isLicenceOrOwnership } from "../task/protected.ts";
 import type { Reach } from "./ask.ts";
-import type { BuildHelp } from "./build.ts";
+import { reuse, type BuildHelp, type Resolution } from "./build.ts";
 import { readAttempts } from "./checks-read.ts";
 import { known, unknown } from "./git.ts";
 import type { Result, Rows } from "./io.ts";
 import { failedSteps } from "./logs.ts";
+import { Merger } from "./merge-tree.ts";
 import { LOCK_KEY, lockReason, pinOnlyOf, pinsOf } from "./pins.ts";
 import type { Answer, Entry, Job, Verdict } from "./types.ts";
 
@@ -90,27 +91,53 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   }
 }
 
-/** The stored resolution of this conflict, made on any commit: its changes, or null. */
-async function resolutionOf(reach: Reach, entry: Entry, key: string, blamedAt: number) {
-  const stored = (await resolutionsOfHeads(reach.db, reach.git.repo, [{ number: entry.pr, head: entry.sha }])).get(`${entry.pr}@${entry.sha}`) ?? [];
-  for (const one of stored) {
-    if (Date.parse(one.at) <= blamedAt || await reach.git.git.keptCommit(one.commit, one.remote, one.branch) !== "kept") continue;
-    const found = await reach.git.conflictOf(one.base, entry.sha, `${one.commit}^{tree}`);
-    if (found.is === "known" && !found.value.clean && key.startsWith(found.value.key)) return found.value.changes;
+type Stored = Awaited<ReturnType<typeof resolutionsOfHeads>>;
+const storedFor = (reach: Reach, entries: readonly Entry[]): Promise<Stored> => resolutionsOfHeads(reach.db, reach.git.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha })));
+
+/** The entry's stored resolutions, newest first, with their commits brought into the clone. Those that broke a car are left out. */
+async function resolutionsFor(reach: Reach, entry: Entry, stored: Stored, blamedAt: number): Promise<Answer<Resolution[]>> {
+  const usable: Resolution[] = [];
+  for (const { base, commit, remote, branch, at } of stored.get(`${entry.pr}@${entry.sha}`) ?? []) {
+    if (Date.parse(at) <= blamedAt) continue;
+    const kept = await reach.git.git.keptCommit(commit, remote, branch);
+    if (kept === "unknown") return unknown(`the resolution ${commit} could not be fetched`);
+    const had = (await reach.git.have([base])).get(base)!;
+    if (had.is === "unknown") return had;
+    if (kept === "kept" && had.is === "known") usable.push({ base, commit });
   }
-  return null;
+  return known(usable);
 }
+
+const personOnly = (paths: string[]): boolean => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path));
 
 export async function helpFor(reach: Reach, entries: readonly Entry[], asked = Date.now()): Promise<BuildHelp> {
   const blamed = await loadBlames(reach.db, reach.git.repo, entries.map((entry) => entry.pr));
+  let stored: Promise<Stored> | null = null;
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
-    resolution: (entry, key) => resolutionOf(reach, entry, key, blamed.get(entry.pr)?.last ?? 0),
-    personOnly: (paths) => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path)),
+    resolutions: async (entry) => resolutionsFor(reach, entry, await (stored ??= storedFor(reach, entries)), blamed.get(entry.pr)?.last ?? 0),
+    personOnly,
     pinOnly: pinOnlyOf(reach),
     pins: pinsOf(reach, asked),
     log: (line) => reach.log?.(`merge train ${reach.git.repo}: ${line}`),
   };
+}
+
+/** Whether a stored resolution resolves the entry's conflict with `base`. Its pins must fit too: the build has tried to settle them. */
+async function resolvedOnto(reach: Reach, entry: Entry, base: string, blamedAt: number): Promise<Answer<"yes" | "no" | "person">> {
+  const merger = new Merger(reach.git.git.dir, reach.git.command);
+  try {
+    const stored = await resolutionsFor(reach, entry, await storedFor(reach, [entry]), blamedAt);
+    if (stored.is !== "known") return stored;
+    if (!stored.value.length) return known("no");
+    for (const answer of (await reach.git.have([base, entry.sha])).values()) if (answer.is !== "known") return answer;
+    const found = await reuse(reach.git, merger, base, entry.sha, stored.value, { personOnly, pinOnly: null });
+    return known(found === "person" ? found : found ? "yes" : "no");
+  } catch (error) {
+    return unknown(error);
+  } finally {
+    merger.close();
+  }
 }
 
 /** Asks the item core for a session that resolves the conflict, and waits for it. */
@@ -121,11 +148,14 @@ export async function resolve(reach: Reach, rows: Rows, { key, input, requestedA
   const entry = rows.entries.find((one) => one.id === input.entry);
   if (!entry) return unknown(`entry ${input.entry} is not in the train any more`);
   const base = rows.jobs.flatMap((job) => (job.kind === "build" && job.result?.conflicts.some((one) => one.entry === entry.id && one.key === input.key) ? [job.result.tip.sha] : [])).at(-1);
+  if (!base) return unknown("the build that met the conflict is gone");
   const blamedAt = (await loadBlames(reach.db, reach.git.repo, [entry.pr])).get(entry.pr)?.last ?? 0;
   const item = { repo: rows.repo, number: entry.pr };
   for (const stop = Date.now() + RESOLUTION_MS; ; await pause(LOOK_EVERY_MS)) {
-    if (await resolutionOf(reach, entry, input.key, blamedAt)) return done(true, "resolved by a session");
-    if (!base) return unknown("the build that met the conflict is gone");
+    const resolved = await resolvedOnto(reach, entry, base, blamedAt);
+    if (resolved.is !== "known") return resolved;
+    if (resolved.value === "yes") return done(true, "resolved by a session");
+    if (resolved.value === "person") return done(false, "its resolution writes a file that only a person may write");
     const tasks = (await tasksOf(db, item)).filter((task) => task.kind === "conflict" && task.trigger.base === base && Date.parse(task.createdAt) >= requestedAt);
     const failed = tasks.filter((task) => task.outcome === "failed").length;
     const live = tasks.some((task) => task.state === "queued" || task.state === "running");

@@ -68,7 +68,7 @@ async function againstHead(reach: Reach, tip: Tip, head: Answer<Commit>, clashes
   if (head.is !== "known") return { conflict: head, behind: head };
   const holds = await reach.git.contains(tip.sha, head.value.sha);
   if (holds.is === "known" && holds.value) return { conflict: known(false), behind: known("nothing") };
-  const merge = holds.is === "known" ? await reach.git.conflictOf(tip.sha, head.value.sha, null) : holds;
+  const merge = holds.is === "known" ? await reach.git.conflictOf(tip.sha, head.value.sha) : holds;
   if (merge.is !== "known") return { conflict: merge, behind: merge };
   if (!merge.value.clean) return { conflict: known(true), behind: known("content") };
   // git merges them, so GitHub's word is of another head: nothing lands on it, and no car is rebuilt for it.
