@@ -64,7 +64,7 @@ function pullOf(tip: Tip, answer: Answer<Pulls>, branch: string): Found {
   const no = (pull: Tip["pull"]): Found => ({ pull, clashes: false });
   if (answer.is !== "known") return no(answer);
   const nodes = answer.value.nodes;
-  if (!Array.isArray(nodes) || nodes.some((node) => !node?.number || !node.state || !node.headRefOid || !node.baseRefName)) return no(unknown("GitHub's answer on the PR is not complete"));
+  if (!Array.isArray(nodes) || nodes.some((node) => !node?.number || !node.state || !node.headRefOid || !node.baseRefName || !node.turns?.nodes)) return no(unknown("GitHub's answer on the PR is not complete"));
   const own = (nodes as PullNode[]).filter((node) => !node.isCrossRepository && node.headRefOid === tip.sha).toSorted((a, b) => b.number - a.number);
   // One that somebody turned to another branch lands nothing, whatever becomes of it: it is as good as closed, and the car gets a new one.
   const stands = (state: string) => own.find((one) => one.state === state && one.baseRefName === branch);
@@ -75,7 +75,7 @@ function pullOf(tip: Tip, answer: Answer<Pulls>, branch: string): Found {
   if (before && state !== "merged" && (node.number < before.number || before.state === "merged")) return no(unknown("GitHub's answer on the PR is older than what we know"));
   const lacked = (before?.number === node.number || isContent(before?.lacked) ? before?.lacked : null) ?? unknown("not read yet");
   // The other branch may be gone again when we read: the runs of that time are of it all the same.
-  const turned = before?.turned || own.some((one) => one.baseRefName !== branch || one.turns?.nodes?.length);
+  const turned = before?.turned || own.some((one) => one.baseRefName !== branch || one.turns.nodes.length);
   return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked, ...(turned ? { turned } : {}) }), clashes: node.mergeable === "CONFLICTING", node };
 }
 
@@ -90,7 +90,7 @@ async function withLacked(reach: Reach, tip: Tip, { pull, node }: Found, behind:
   if (isContent(pull.value.lacked)) return pull;
   // That branch is not the default one, whatever this commit lacks of it.
   if (pull.value.turned) return of(known("content"));
-  if (reopened === undefined || !node.turns?.nodes) return of(unknown("GitHub's answer has no history of the PR"));
+  if (reopened === undefined) return of(unknown("GitHub's answer has no history of the PR"));
   if (reopened) return of(behind.is === "known" && behind.value !== "nothing" ? known("content") : behind);
   if (pull.value.lacked.is === "known" || node.state === "MERGED") return pull;
   if (!node.baseRefOid) return of(unknown("GitHub's answer does not name the base of the PR"));

@@ -74,7 +74,7 @@ function outside(ci: { state: "success" | "failure" | "running" | null }) {
       const parts: Record<string, unknown> = {};
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
         if (kind === "object") parts[alias!] = { status: null };
-        else if (kind === "pullRequests") parts[alias!] = { nodes: pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: T0, headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE", baseRefName: "main" })) };
+        else if (kind === "pullRequests") parts[alias!] = { nodes: pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: T0, headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE", baseRefName: "main", turns: { nodes: [] } })) };
         else parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: commit(Number(arg)), updatedAt: T0, asked: { nodes: [], pageInfo: { hasNextPage: false } } };
       }
       return { repository: parts } as never;

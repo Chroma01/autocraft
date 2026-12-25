@@ -26,7 +26,7 @@ function failing(signature: string): FailingTest[] {
 }
 
 /** What the item core cannot know of a landed version whose ride its row has lost (src/item/riding.ts landedOf). */
-const version = (e: Entry, now: string) => ({ approved: { login: e.approval.by, at: new Date(e.approval.at).toISOString() }, now });
+const version = (e: Entry, now: string) => ({ approved: { login: e.approval.by, at: new Date(e.approval.at).toISOString() }, since: new Date(e.admittedAt).toISOString(), now });
 
 /** `reads`: the newest read of each entry's PR. */
 export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<number, PrRead>, head: string | null = null): Told {
