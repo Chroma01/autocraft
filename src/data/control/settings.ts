@@ -697,10 +697,12 @@ export const settingsQuery = (db: Db, keys: readonly string[]) => queryDb(db).k.
  */
 export async function freshConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {
   const held = processSettings(db, keys)?.value;
-  if (held) return makeConfig((k) => held.get(k) ?? undefined);
-  const q = queryDb(db);
-  const rows = new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", [...keys])))).map((r) => [r.key, r.value] as const));
-  return makeConfig((k) => rows.get(k) ?? undefined);
+  return held ? makeConfig((k) => held.get(k) ?? undefined) : await storedConfig(db, keys);
+}
+
+/** `keys` from the table, whatever the process holds: for a switch that another process may have set a moment ago. */
+export async function storedConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {
+  return configOf(new Map((await queryDb(db).all(settingsQuery(db, keys))).map((r) => [r.key, r.value] as const)));
 }
 
 const LIVE_KEYS = [...new Set(Object.values(SETTINGS).filter((d) => d.live).map((d) => d.name))];
