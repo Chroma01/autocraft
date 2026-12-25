@@ -819,6 +819,24 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
 });
 
+test("a build that breaks before the test matrix gets its legs: the named entry goes out at once, and nothing passes by the skipped matrix", () => {
+  const expected = ["win / build (w)", "win / test 1/2 (w)", "win / test 2/2 (w)"].map((name) => ({ name, app: "ci", usualMs: 60 * MIN }));
+  const matrix = "win / ${{ matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, 2) || 'gate' }} (${{ matrix.os }})";
+  const acts = (...checks: Check[][]) => {
+    const s = oneCar(3, ["ok"]);
+    s.train.expected = expected;
+    s.tips = [tip("car1", checks.flat())];
+    s.verdicts = [{ sha: "car1", signature: "win / build (w)\n(build)", source: "model", cause: "entry", entries: [2], confidence: 0.9, reason: "It does not compile.", at: NOW }];
+    return decide(s, NOW);
+  };
+  const out = (made: Action[]) => made.flatMap((act) => (act.do === "out" ? [act.entry] : []));
+  const red = acts(check("win / build (w)", "build"), check(matrix, "skipped"));
+  assert.deepEqual([out(red), red.some((act) => act.do === "job" && act.job.kind === "build")], [[2], true]);
+  assert.deepEqual(out(acts(check("win / build (w)", "build"), check("other ${{ matrix.os }}", "skipped"))), [], "another matrix says nothing of these legs");
+  const green = acts(check("win / build (w)", "build", "ok"), check(matrix, "skipped"));
+  assert.deepEqual([out(green), green.some((act) => act.do === "merge")], [[], false], "the legs are still to come");
+});
+
 test("a job that hangs beside the failure is cancelled first, and the rerun has its whole time from its own start", () => {
   const out = { reason: "culprit", evidence: "", failure: { sha: "old", signature: "test\nt1", source: "model" } } as const;
   const hour = 60 * MIN;

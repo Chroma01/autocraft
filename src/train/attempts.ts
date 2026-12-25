@@ -14,9 +14,26 @@ export const expectedCheck = (checks: Check[], want: Want) => checks.find((check
 /** The job that calls this one: when a reusable workflow is skipped, only the calling job has a check. */
 export const callerOf = (name: string): string => name.split(" / ")[0] ?? name;
 
-/** One that may be skipped has the attempts of its calling job when that was skipped, and no job of the called workflow exists. */
+const EXPRESSION = /\$\{\{.*?\}\}/;
+/** Whether the check with this name is a matrix job that got no legs: GitHub then lists one job, with the expressions still in its name. */
+function standsFor(name: string, leg: string): boolean {
+  if (!EXPRESSION.test(name)) return false;
+  const parts = name.split(new RegExp(EXPRESSION, "g")).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`^${parts.join(".+")}$`).test(leg);
+}
+
+/**
+ * The attempts of an expected check. A leg of a matrix that was skipped behind a job that broke has those of the matrix job; when nothing
+ * broke, a leg without a check of its own is missing. One that may be skipped has the attempts of its calling job when that was skipped,
+ * and no job of the called workflow exists.
+ */
 export function attemptsFor(checks: Check[], want: Want): Attempt[] {
   const own = expectedCheck(checks, want)?.attempts ?? [];
+  const ours = checks.filter(({ app }) => app === want.app);
+  if (!own.length && ours.some(({ attempts }) => broke(attempts.findLast(finished)))) {
+    const matrix = ours.find(({ name, attempts }) => attempts.at(-1)?.state === "skipped" && standsFor(name, want.name));
+    if (matrix) return matrix.attempts;
+  }
   const caller = callerOf(want.name);
   if (own.length || !want.maySkip || checks.some(({ name, app }) => app === want.app && name.startsWith(`${caller} / `))) return own;
   const calling = expectedCheck(checks, { ...want, name: caller })?.attempts ?? [];
