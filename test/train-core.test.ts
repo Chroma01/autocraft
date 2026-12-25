@@ -606,6 +606,9 @@ test("a job that hangs beside the failure is cancelled first, and the rerun has 
   assert.deepEqual(acts(old([failed, run(2, "running", NOW - 2 * hour, null)], cancelled)), []);
   assert.deepEqual(acts(old([failed, run(2, "success", NOW - 2 * hour, NOW)], cancelled)), ["admit again", "tell", "delete branch"]);
   assert.deepEqual(acts(old([failed], { ...cancelled, endedAt: NOW - 4 * hour })), ["delete branch"]);
+  // The rerun of the other job is there first: it is left to go on, until it hangs in its turn.
+  assert.deepEqual(acts(old([failed], run(2, "queued", null, null))), []);
+  assert.deepEqual(acts(old([failed], run(2, "running", NOW - 4 * hour, null))), ["cancel"]);
   // While a car has the commit, the rerun names the job that hangs too, for that is what gets it cancelled.
   const live = old([failed], hangs, { entries: [entry(1)], cars: [car("1.1", [1], "old")], leftovers: [], culprits: [] });
   assert.deepEqual(pick(step(live), "rerun").flatMap((act) => act.checks.map((one) => one.name)), ["test", "e2e"]);
