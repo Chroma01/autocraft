@@ -1,7 +1,7 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
-import { baselineOf, failuresIn, failedSince, neverRuns, provesFailure, readChecks, testsOwnCode, type Failed } from "./checks.ts";
+import { baselineOf, failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, landingBar, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
@@ -297,6 +297,7 @@ function actOn(v: View, at: number, car: Car): boolean {
     causeInside(v, at, car, inside[0], found.map(({ failed }) => failed));
     return true;
   }
+  if (repairedSince(v, at, car, proven)) return true;
   // Against a base that breaks earlier nothing can be proven: the failure may only pass, or be named.
   const again = found.filter(({ failed, cause }) => !failed.repeated || failed.stage === "setup" || cause === "not reached");
   rerun(v, car.tip.sha, again.map(({ failed }) => failed), "a failure counts when it happens twice");
@@ -304,6 +305,24 @@ function actOn(v: View, at: number, car: Car): boolean {
     if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature);
   }
   probe(v, under(at, car), proven.filter(({ cause }) => cause === null).map(({ failed }) => failed));
+  return false;
+}
+
+/**
+ * A car below has these failures from the default branch, and this one merged in a newer head. When that head does not have them any more,
+ * an entry on the way brings them too, and only a line on the repaired head can tell which. True when the line changes.
+ */
+function repairedSince(v: View, at: number, car: Car, proven: { failed: Failed; cause: Cause }[]): boolean {
+  if (at === 0 || !car.sync) return false;
+  for (const { failed, cause } of proven) {
+    if (cause !== "outside" || failed.stage === "setup") continue;
+    const there = proofOn(v, car.sync.tree, { ...failed, inBase: false });
+    if (there === null) probe(v, car.sync, [failed]);
+    if (there !== "inside") continue;
+    const from = v.line.findIndex(({ reading }) => reading?.failed.some((one) => sameFailure(one.signature, failed.signature)));
+    replace(v, from, "conflict", "the default branch has repaired what it fails with, and it fails all the same");
+    return true;
+  }
   return false;
 }
 

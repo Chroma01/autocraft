@@ -72,28 +72,41 @@ export function testsOwnCode(tip: Tip | undefined): boolean | null {
 }
 const isOfTree = (tip: Tip) => (attempt: Attempt) => finished(attempt) && (attempt.full || testsOwnCode(tip) === true);
 
-/** The expected checks of this commit that failed and never ran again. */
+/** A rerun whose setup failed says nothing about the failure before it. */
+const provesNothing = (attempt: Attempt) => attempt.state === "failed" && result(attempt)?.stage === "setup";
+
+/** The expected checks of this commit that failed and did not run again, or not far enough to tell. */
 export function failedOnce(checks: Check[], train: Train): { check: string; attempt: number }[] {
   return train.expected.flatMap((want) => {
-    const [only, second] = expectedCheck(checks, want)?.attempts ?? [];
-    return only && !second && finished(only) && only.state !== "success" ? [{ check: want.name, attempt: only.n }] : [];
+    const attempts = expectedCheck(checks, want)?.attempts ?? [];
+    const last = attempts.at(-1);
+    const open = last && finished(last) && last.state !== "success" && (attempts.length === 1 || provesNothing(last));
+    return open ? [{ check: want.name, attempt: last.n }] : [];
   });
 }
 
 /** Failures, as check and test, and whether a job that ran all its tests has shown them. */
 export type Baseline = Map<string, boolean>;
 
-/** The failures of these trees in jobs that ran their tests. Only the last finished attempt counts: a flaky test is not broken. */
+/**
+ * The failures of these trees, oldest first, in jobs that ran their tests. Only the last finished attempt counts: a flaky test is not
+ * broken. What a full run of a newer tree does not show any more is repaired there.
+ */
 export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline {
   const failures: Baseline = new Map();
-  for (const tip of tips) {
-    if (!trees.includes(tip.tree) || tip.checks.is !== "known") continue;
-    for (const want of train.expected)
-      for (const attempt of (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(isOfTree(tip)).slice(-1)) {
+  for (const tree of trees) {
+    for (const want of train.expected) {
+      const runs = tips.flatMap((tip) =>
+        tip.tree === tree && tip.checks.is === "known" ? (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(isOfTree(tip)).slice(-1) : [],
+      );
+      if (runs.some((attempt) => attempt.full && result(attempt)?.complete))
+        for (const name of [...failures.keys()].filter((one) => one.startsWith(`${want.name}\n`))) failures.delete(name);
+      for (const attempt of runs) {
         const ended = result(attempt);
         const names = ended?.stage === "tests" ? ended.tests.map((test) => `${want.name}\n${test}`) : [];
         for (const name of names) failures.set(name, ended?.complete || failures.get(name) === true);
       }
+    }
   }
   return failures;
 }
@@ -254,7 +267,8 @@ export function rerunOf(signature: string, checks: Check[], train: Train, now: n
   const last = attempts.at(-1);
   if (!want || !last) return null;
   const recent = (since: number) => now - since < 3 * want.usualMs;
-  if (attempts.length > 1) {
+  const failedAgain = !provesNothing(last) || sameFailure(signature, signatureOf(want.name, last, []));
+  if (attempts.length > 1 && failedAgain) {
     if (last.state === "success") return "passed";
     // One that waits for a machine does not hang.
     return !finished(last) && (last.startedAt === null || recent(last.startedAt)) ? "running" : null;
