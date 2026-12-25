@@ -15,6 +15,8 @@ import {
 export { jobKey };
 
 const CONFIDENT = 0.8;
+/** A test that failed this often on one commit is not run again in the hope that it is flaky. */
+const FLAKY_TRIES = 4;
 
 export function decide(s: Snapshot, now: number): Action[] {
   const v = look(s, now);
@@ -288,39 +290,48 @@ function actOn(v: View, at: number, car: Car): boolean {
     causeInside(v, at, car, inside[0], found.map(({ failed }) => failed));
     return true;
   }
-  if (repairedSince(v, at, car, proven)) return true;
-  // Against a base that breaks earlier nothing can be proven: the failure may only pass, or be named.
-  const again = found.filter(({ failed, cause }) => !failed.repeated || failed.stage === "setup" || cause === "not reached");
+  if (repairedSince(v, at, car, found)) return true;
+  // Against a base that breaks earlier nothing can be proven: the failure may only be named, or pass, which a flaky one does soon.
+  const again = found.filter(({ failed, cause }) =>
+    !failed.repeated || failed.stage === "setup" || (cause === "not reached" && failed.seen.length < FLAKY_TRIES));
   rerun(v, car.tip.sha, again.map(({ failed }) => failed), "a failure counts when it happens twice");
   for (const { failed, cause } of proven) {
-    if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature);
+    if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature, cause === "outside");
   }
   probe(v, under(at, car), proven.filter(({ cause }) => cause === null).map(({ failed }) => failed));
   return false;
 }
 
 /**
- * A car below has these failures from the default branch, and this one merged in a newer head. When that head does not have them any more,
- * an entry on the way brings them too, and only a line on the repaired head can tell which. True when the line changes.
+ * A car below fails like this one, and it is the default branch's doing or cannot be told, because the code under it breaks earlier. This
+ * car merged in a newer head. When that head is fine, an entry on the way brings the failure, and only a line on that head can tell which.
+ * True when the line changes.
  */
-function repairedSince(v: View, at: number, car: Car, proven: { failed: Failed; cause: Cause }[]): boolean {
-  if (at === 0 || !car.sync) return false;
-  for (const { failed, cause } of proven) {
-    if (cause !== "outside" || failed.stage === "setup") continue;
-    const there = proofOn(v, car.sync.tree, { ...failed, inBase: false });
-    if (there === null) probe(v, car.sync, [failed]);
-    if (there !== "inside") continue;
-    const from = v.line.findIndex(({ reading }) => reading?.failed.some((one) => sameFailure(one.signature, failed.signature)));
-    replace(v, from, "conflict", "the default branch has repaired what it fails with, and it fails all the same");
+function repairedSince(v: View, at: number, car: Car, found: { failed: Failed; cause: Cause }[]): boolean {
+  const { sync } = car;
+  if (at === 0 || !sync) return false;
+  if (!v.line.slice(0, at).every(({ reading }, i) => reading?.passes || (reading?.ended && !unexplained(v, i)))) return false;
+  for (const { failed, cause } of found) {
+    if (!failed.repeated || failed.stage === "setup" || modelMayStillAnswer(v, car, failed)) continue;
+    const from = v.line.slice(0, at).findIndex(({ reading }) => reading?.failed.some((one) => sameFailure(one.signature, failed.signature)));
+    if (from < 0 && cause !== "outside") continue;
+    const there = proofOn(v, sync.tree, { ...failed, inBase: false });
+    if (there === null) probe(v, sync, [failed]);
+    if (there !== "inside" || from < 0) continue;
+    replace(v, from, "conflict", "a newer head of the default branch does not fail this way, and the line on it does");
     return true;
   }
   return false;
 }
 
-/** The default branch is red. A person hears of each such failure once a day, whether or not cars can land over it. */
-function tellOutside(v: View, car: Car, signature: string): void {
-  const body = `The merge train's commit ${car.tip.sha} fails, and so does the code under it without any PR:\n${signature}`;
-  tell(v, `outside:${Math.floor(v.now / DAY_MS)}:${signature}`, null, body, "the base fails too");
+/**
+ * The default branch is red: with this failure or, when that is not `known`, before it comes to it. A person hears of each once a day,
+ * whether or not cars can land over it.
+ */
+function tellOutside(v: View, car: Car, signature: string, known = true): void {
+  const base = known ? "and so does the code under it without any PR" : "and the code under it breaks earlier without any PR, so nobody can tell yet whose failure this is";
+  const key = `${known ? "outside" : "unreached"}:${Math.floor(v.now / DAY_MS)}:${signature}`;
+  tell(v, key, null, `The merge train's commit ${car.tip.sha} fails, ${base}:\n${signature}`, known ? "the base fails too" : "the base breaks earlier");
 }
 
 function modelMayStillAnswer(v: View, car: Car, failed: Failed): boolean {

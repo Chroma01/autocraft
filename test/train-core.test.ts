@@ -576,6 +576,12 @@ test("a pull request's run proves a test broken, but fine only with a full run o
   assert.deepEqual(above(endedAgo(probed("ok"), 100)), [[], [["probe", "car1"]]]);
 });
 
+test("over a base that breaks earlier a failed test is tried a few times more, not for ever, and a person hears what is known", () => {
+  const acts = (times: number) => step(oneCar(2, Array.from({ length: times }, () => ["t1"]), { verdicts: [unsure("car1")], tips: [probed("build")] }));
+  assert.deepEqual([pick(acts(2), "rerun").length, pick(acts(9), "rerun").length, outs(acts(9))], [1, 0, []]);
+  assert.match(pick(acts(9), "tell")[0]!.row.body, /breaks earlier/);
+});
+
 test("a failure that the default branch has repaired since is no longer from outside: the line is judged on the repaired head", () => {
   const line = (base: Tip, ...tips: Tip[]) => {
     const s = oneCar(2, [["t1"], ["t1"]], { head: known(commit("main1")), verdicts: [unsure("car1"), unsure("car2")] });
@@ -593,6 +599,14 @@ test("a failure that the default branch has repaired since is no longer from out
   const cars = untilCars(line(early, newer("ok")));
   assert.deepEqual([cars.retire[0], cars.insert.map((one) => [one.on, one.members])], [{ car: "1.1", cause: "conflict" }, [["main1", [1, 2]], ["main1+1+2", [3]]]]);
   assert.deepEqual(pick(step(line(early, newer(["t1", "t2"]))), "cars"), []);
+  // The old base broke before it came to the test: what the new head says counts all the same.
+  assert.deepEqual(untilCars(line(probed("build"))).insert.map((one) => [one.kind, one.on]), [["probe", "main1"]]);
+  assert.deepEqual(untilCars(line(probed("build"), newer("ok"))).retire[0], { car: "1.1", cause: "conflict" });
+  // While the car below still runs nothing is built again.
+  const runs = line(probed("build"), newer("ok"));
+  runs.train.expected.push({ name: "lint", app: "ci", usualMs: 60 * MIN });
+  runs.tips[0] = tip("car1", [...check("test", ["t1"], ["t1"]), ...check("lint", "runs")]);
+  assert.deepEqual(pick(step(runs), "cars"), []);
   // The old base names it in a complete run: a car with the repaired head in it does not pass by that, only by a failure of the new one.
   const landsOver = (...runs: Run[]) => {
     const s = line(probed(["t1"]), newer(...runs));
