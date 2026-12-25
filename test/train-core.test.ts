@@ -29,7 +29,7 @@ function check(name: string, ...runs: Run[]): Check[] {
 }
 
 function tip(sha: string, checks: Check[], more: Partial<Tip> = {}): Tip {
-  const pull = known({ number: 900, state: "open" as const, openedAt: NOW - 60 * MIN });
+  const pull = known({ number: 900, state: "open" as const, openedAt: NOW - 60 * MIN, lacked: known("nothing" as const) });
   return { ...commit(sha), pull, checks: known(checks), conflict: known(false), behind: known("nothing"), ...more };
 }
 
@@ -269,7 +269,7 @@ test("a landing without an answer is settled by the pull request itself", () => 
     if (change) s.prs[2] = known(read(2, change));
     return step(s).filter((act) => act.do !== "wait" && act.do !== "tell");
   };
-  const pull = (state: "open" | "merged") => known({ number: 900, state, openedAt: NOW });
+  const pull = (state: "open" | "merged") => known({ number: 900, state, openedAt: NOW, lacked: known("nothing" as const) });
   assert.deepEqual(landing(pull("merged"), null).map((act) => act.do), ["landed"]);
   assert.deepEqual(landing(unknown, null), []);
   assert.deepEqual(landing(pull("open"), null).map((act) => act.do), ["merge"]);
@@ -606,7 +606,7 @@ test("a conflict with the default branch or a rewind rebuilds the line on the he
 test("a missing expected check never passes and takes nobody out; after its allowance it is started again", () => {
   const s = oneCar(2, ["missing"]);
   assert.deepEqual(step(s), []);
-  s.tips = [tip("car1", [], { pull: known({ number: 900, state: "open", openedAt: NOW - 200 * MIN }) })];
+  s.tips = [tip("car1", [], { pull: known({ number: 900, state: "open", openedAt: NOW - 200 * MIN, lacked: known("nothing") }) })];
   assert.deepEqual(pick(step(s), "rerun").map((act) => act.checks), [[{ name: "test", attempt: 0 }]]);
   // While another job runs it may only be waiting for that one.
   s.tips = s.tips.map((one) => ({ ...one, checks: known(check("build", "runs")) }));
