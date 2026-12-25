@@ -532,6 +532,19 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   assert.deepEqual([broken.placed, broken.conflicts.map((one) => one.entry)], [[1, 2, 4], [3]]);
 });
 
+test("a build that goes on after it was stopped tells an entry that waits for a lockfile from a conflict", async () => {
+  const s = await setup();
+  const files: Record<string, string>[] = [{ "Cargo.toml": "one\n" }, { "Cargo.toml": "two\n", "y.txt": "two\n" }, { "y.txt": "three\n" }];
+  const entries = files.map((changed, i) => ({ ...s.entry(i + 1, {}), sha: s.commit(`refs/pull/${i + 1}/head`, changed, s.base) }));
+  const wait: Awaited<ReturnType<BuildHelp["pins"]>> = { is: "wait", entries: [1], needsLock: (path) => path === "Cargo.toml", why: "no lockfile" };
+  const run = (...steps: Awaited<ReturnType<BuildHelp["pins"]>>[]) => build(s.reach.git, { on: s.base, sync: null, entries: [1, 2, 3], probe: null, resolutions: [] }, entries,
+    { mark: () => "", resolutions: async () => known([]), personOnly: () => false, pinOnly: async () => null, pins: async () => steps.shift()! });
+  assert.equal((await run(wait, { is: "unknown", why: "stopped" })).is, "unknown");
+  const resumed = value(await run(wait, { is: "none" }));
+  assert.deepEqual([resumed.placed, resumed.conflicts], [[3], []]);
+  assert.deepEqual(value(await run(wait, { is: "none" })), resumed, "as one that was never stopped");
+});
+
 test("a model names only entries of the car, and only those it is sure of", () => {
   const entries = [{ id: 1, pr: 101 }, { id: 2, pr: 102 }] as Entry[];
   const say = (...suspects: [number, number][]) => verdictOf({ suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: null }, entries, { sha: "s", signature: "g", check: "c" }, 0);

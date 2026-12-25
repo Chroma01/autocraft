@@ -179,6 +179,8 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
     for (const entry of entries.slice(0, from)) {
       const had = kept.get(entry.sha);
       if (had) line.placed.push({ entry, carSide: had.carSide });
+      // It conflicted, or needs a lockfile: which of the two was not saved, and a later car finds a conflict again.
+      else if (waits) line.left.set(entry.id, waits.why);
       else line.skipped.push(entry);
     }
     const last = made.at(-1)?.[0];
