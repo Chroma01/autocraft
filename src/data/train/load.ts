@@ -61,6 +61,8 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     eb("t.branch", "=", 1),
     eb("t.sha", "in", liveCars().select("tip_sha")),
     eb("t.tree", "in", liveCars().select("base_tree")), eb("t.tree", "in", liveCars().select("sync_tree").where("sync_tree", "is not", null)),
+    // The head tells whether a failure that a car would be passed over is still there.
+    eb("t.sha", "in", k.selectFrom("train_state").select("seen_head").where("repo", "=", repo).where("seen_head", "is not", null)),
     eb("t.sha", "in", verdictsOf().select("train_verdicts.sha")),
     // The commit a culprit went out for: its rerun may still pass.
     eb("t.sha", "in", k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit)),

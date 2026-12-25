@@ -417,10 +417,27 @@ test("the default branch's own run tells what fails without a red car: it is rea
     await passes(w, parts, gh, 30);
     const probes = await count(w, "SELECT COUNT(*) AS n FROM train_jobs WHERE kind = 'build' AND input LIKE '%\"on\":\"main0\"%' AND input NOT LIKE '%\"probe\":null%'");
     assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE sha = 'main0' AND branch = 1"), 0);
-    // Once no car stands on it, it is not read any more.
+    // Once no car stands on it and the head has moved on, it is not read any more.
+    await w.db.prepare("UPDATE train_state SET seen_head = 'main1'").run();
     await w.db.prepare("UPDATE train_cars SET state = 'retired', end_cause = 'split'").run();
     assert.equal((await load(w.db, "app", gh.now))!.tips.some((t) => t.sha === "main0"), false);
     return probes;
   };
   assert.deepEqual([await play(true), await play(false) > 0], [0, true]);
+});
+
+test("the head last seen is loaded with its checks, as no car's commit, until the head moves on", async () => {
+  const w = await setup([1], "new");
+  const { gh, parts } = outside();
+  await passes(w, parts, gh, 4);
+  const rows = (await load(w.db, "app", gh.now))!;
+  const none = known<null>(null), checks: Check[] = [{ name: "test", app: "github-actions", attempts: [{ n: 1, state: "success", startedAt: 1, endedAt: 2, failure: null, full: true }] }];
+  const tip = { sha: "main1", tree: "tree-main1", pull: none, checks: known(checks), conflict: known(false), behind: known("nothing" as const) };
+  const branches = await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE branch = 1");
+  assert.equal(await store.results(w.db, rows, [{ is: "tip", tip }, { is: "head", sha: "main1" }], gh.now), true);
+  const next = (await load(w.db, "app", gh.now))!;
+  assert.deepEqual([next.tips.find((t) => t.sha === "main1")?.checks, next.leftovers.includes("main1")], [known(checks), false]);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_tips WHERE branch = 1"), branches);
+  assert.equal(await store.results(w.db, next, [{ is: "head", sha: "main2" }], gh.now), true);
+  assert.equal((await load(w.db, "app", gh.now))!.tips.some((t) => t.sha === "main1"), false);
 });
