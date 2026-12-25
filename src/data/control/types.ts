@@ -62,8 +62,8 @@ export type ControlSnapshot = {
   trips: Map<string, TripRow>;
   limits: Map<string, LimitRow>;
 };
-/** A check every merge car must pass, the app that reports it, and how long it usually takes. */
-export type ExpectedCheck = { name: string; app: string; usualMs: number };
+/** A check every merge car must pass, the app that reports it, and how long it usually takes. `maySkip`: only some cars run it. */
+export type ExpectedCheck = { name: string; app: string; usualMs: number; maySkip?: boolean };
 export type RepoConfig = { readonly optionalChecks: string[]; readonly prBuildsScope: "all" | "outside"; readonly mergeQuietMinutes: number; readonly mergeHoldMinutes: number | null; readonly mergeRuns: number; readonly mergeBeta: number; readonly mergeDryRun: boolean; readonly mergeEngine: "old" | "shadow" | "new"; readonly mergeExpected: ExpectedCheck[]; readonly mergeCheck: boolean; readonly reviewTakeoverHours: number; readonly testRepo: boolean; readonly toolchain: string | null; readonly ci: "autocraft" | null; readonly ciScripts: ExtraScript[]; readonly sourceMaxMib: number | null; buildFeature(feature: string): boolean };
 /** Typed instance properties of the registry (`SETTINGS` in settings.ts) plus the per-repo accessor. */
 export type Config = InstanceConfig & { repo(repo: string): RepoConfig };

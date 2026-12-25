@@ -42,10 +42,16 @@ export type Attempt = {
   startedAt: number | null; endedAt: number | null;
   /** Read from the log; null unless the state is "failed". */
   failure: Answer<Failure> | null;
+  /** The run chose no jobs or tests by changed files (an event other than pull_request). Missing: it may have left some out. */
+  full?: true;
 };
-/** Every attempt of one check on one commit, oldest first. */
-export type Check = { name: string; app: string; attempts: Attempt[] };
-export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number };
+/** Every attempt of one check on one commit, oldest first. `workflow` is the path of the workflow file that runs it, once known. */
+export type Check = { name: string; app: string; attempts: Attempt[]; workflow?: string };
+/**
+ * What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on.
+ * `lacked`: what the default branch had when the pull request was opened and the commit lacks. GitHub tests the two merged.
+ */
+export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content"> };
 
 /** What is known about one commit. Cars with the same tip share it. */
 export type Tip = Commit & {
@@ -66,7 +72,8 @@ export type Verdict = {
 export type Train = {
   /** Goes up with every write, so a car made at a version has an id nobody else can make. */
   version: number; format: number; paused: boolean; losses: number; branch: string;
-  depth: number; expected: { name: string; app: string; usualMs: number }[]; strict: Answer<boolean>; dailyLimit: number | null;
+  /** `maySkip`: a check that only some cars run. */
+  depth: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */

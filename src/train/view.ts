@@ -1,7 +1,7 @@
 // What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
 import { createHash } from "node:crypto";
 import type { Action, Answer, Car, Entry, Job, PrRead, Snapshot, Tip } from "./types.ts";
-import { baselineOf, provenBy, readChecks, sameFailure, type Cause, type Failed, type Reading } from "./checks.ts";
+import { baselineOf, provenBy, readChecks, sameFailure, testsOwnCode, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
 import { FOR_GOOD, due, isLong } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
@@ -36,10 +36,10 @@ export function look(s: Snapshot, now: number): View {
   const read = (car: Car, trees: string[]): Placed => {
     const tip = s.tips.find((one) => one.sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return { car, tip, reading: null };
-    const baseline = baselineOf(s.tips, trees, s.train);
+    const baseline = baselineOf(s.tips, testsOwnCode(tip) ? trees : [], s.train);
     const reading = readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now));
     // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be.
-    const final = s.waits.some((wait) => wait.what === `rerun:${tip.sha}` && wait.last?.is === "refused" && wait.last.text.startsWith(FOR_GOOD));
+    const final = refusedForGood(s, `rerun:${tip.sha}`) !== null;
     return { car, tip, reading: final ? { ...reading, failed: reading.failed.map((one) => ({ ...one, repeated: true, final })) } : reading };
   };
   return {
@@ -47,6 +47,12 @@ export function look(s: Snapshot, now: number): View {
     line: cars.map((car, i) => read(car, baseTrees(cars.slice(0, i + 1)))),
     probes: s.cars.filter((car) => car.kind === "probe").map((car) => read(car, [])),
   };
+}
+
+/** What was said when this was refused in a way that no later try can change. */
+export function refusedForGood(s: Snapshot, what: string): string | null {
+  const last = s.waits.find((wait) => wait.what === what)?.last;
+  return last?.is === "refused" && last.text.startsWith(FOR_GOOD) ? last.text.slice(FOR_GOOD.length) : null;
 }
 
 export const logWait = (sha: string, check: string, attempt: number) => `log:${sha}:${check}:${attempt}`;
@@ -78,9 +84,16 @@ export function readOf(v: View, id: number): PrRead | null {
 
 /** The commit that tells whether a car's failure is its own: what its members stand on, or the head that a sync merged in. */
 export const under = (at: number, car: Car) => (at === 0 ? car.base : (car.sync ?? car.base));
+/** The same as code to compare with. A car below brings the default branch's commit that it stands on. */
+export function codeUnder(v: View, at: number, car: Car): Under {
+  if (at === 0 || car.sync) return { tree: under(at, car).tree, root: null };
+  const synced = v.line.slice(1, at).findLast((one) => one.car.sync)?.car.sync;
+  return { tree: car.base.tree, root: (synced ?? v.line[0]?.car.base)?.tree ?? null };
+}
 /** Whether a run of the code under this car could not be read now: then its baseline may be larger than it looks. */
 export function baseUnknown(v: View, at: number): boolean {
   const car = v.line[at]?.car;
+  if (v.line.slice(0, at + 1).some(({ tip }) => testsOwnCode(tip) === null)) return true;
   const trees = [...baseTrees(v.line.slice(0, at + 1).map((one) => one.car)), ...(car ? [under(at, car).tree] : [])];
   return v.s.tips.some((tip) => tip.checks.is !== "known" && trees.includes(tip.tree));
 }
@@ -96,18 +109,30 @@ export function firstSeen(v: View, failed: Failed): Failed {
 /** Where a failure comes from, by the runs of this tree alone. */
 export function proofOn(v: View, tree: string, failed: Failed): Cause {
   if (v.s.tips.some((tip) => tip.checks.is !== "known" && tip.tree === tree)) return "unknown";
-  return provenBy(firstSeen(v, failed), v.s.tips, tree, v.s.train);
+  return provenBy(firstSeen(v, failed), v.s.tips, { tree, root: null }, v.s.train);
 }
 
 /** Where a failure of the car at this place comes from. What a car below has from outside, this one has too. */
 export function proof(v: View, at: number, failed: Failed): Cause {
-  if (baseUnknown(v, at)) return "unknown";
+  if (baseUnknown(v, at) || (v.line[at] && !testsOwnCode(v.line[at].tip))) return "unknown";
   const own = (place: number, one: Failed) => {
     const car = v.line[place]?.car;
-    return car ? provenBy(firstSeen(v, one), v.s.tips, under(place, car).tree, v.s.train) : null;
+    return car ? provenBy(firstSeen(v, one), v.s.tips, codeUnder(v, place, car), v.s.train) : null;
   };
-  const same = v.line.slice(0, at).map(({ reading }) => reading?.failed.find((one) => sameFailure(one.signature, failed.signature)));
-  return same.some((one, below) => one && own(below, one) === "outside") ? "outside" : own(at, failed);
+  const comparable = v.line.slice(0, at).map(({ tip, reading }) => (testsOwnCode(tip) ? (reading?.failed ?? []) : []));
+  const same = comparable.map((all) => all.find((one) => sameFailure(one.signature, failed.signature)));
+  if (same.some((one, below) => one && own(below, one) === "outside")) return "outside";
+  return own(at, failed) ?? (provenAtSplit(v, at, failed) ? "inside" : null);
+}
+
+/**
+ * The code under this commit was fine when the car was split. An upper half has the commit still: what has left it since stood in cars
+ * below that passed, or the commit would be another. One entry alone needs a failure of its own on the present base.
+ */
+function provenAtSplit(v: View, at: number, failed: Failed): boolean {
+  const car = v.line[at]?.car;
+  if (!car || car.members.length < 2 || failed.stage === "setup" || !v.line.slice(0, at).every(({ reading }) => reading?.passes)) return false;
+  return v.s.verdicts.some((one) => one.source === "probe" && one.sha === car.tip.sha && sameFailure(one.signature, failed.signature));
 }
 /** Every failure of the car comes from outside, so it waits for a fix from there. */
 export const failsFromOutside = (v: View, at: number) => {
@@ -131,9 +156,12 @@ export function ask(v: View, job: Job, why: string): void {
   v.acts.push({ do: "job", job, why });
 }
 
+/** With what hangs on the same commit: GitHub reruns nothing before that is cancelled, and the rerun cancels only what it names. */
 export function rerun(v: View, sha: string, checks: { check: string; attempt: number }[], why: string): void {
   const wait = `rerun:${sha}`;
   if (checks.length) v.reruns.add(sha);
   if (!checks.length || !mayTry(v, wait) || v.acts.some((act) => act.do === "rerun" && act.sha === sha)) return;
-  v.acts.push({ do: "rerun", sha, checks: checks.map(({ check, attempt }) => ({ name: check, attempt })), wait, why });
+  const stuck = [...v.line, ...v.probes].find(({ car }) => car.tip.sha === sha)?.reading?.stuck ?? [];
+  const all = [...checks, ...stuck.filter((one) => !checks.some(({ check }) => check === one.check))];
+  v.acts.push({ do: "rerun", sha, checks: all.map(({ check, attempt }) => ({ name: check, attempt })), wait, why });
 }

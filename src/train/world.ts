@@ -1,9 +1,11 @@
 // Reads what only the outside knows: the default branch, the state of each commit of the train, the PRs. Never throws: what could not be
 // read completely, or is older than what we know, is unknown.
 import { api, graph, repoPath, type Reach } from "./ask.ts";
-import { finished, readChecks, type Statuses } from "./checks-read.ts";
+import { readChecks, type Statuses } from "./checks-read.ts";
+import { callerOf, finished } from "./attempts.ts";
 import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
+import { runOfProbe } from "./probe.ts";
 import { readPulls } from "./pulls.ts";
 import type { Answer, Commit, Pull, Tip } from "./types.ts";
 
@@ -11,7 +13,7 @@ const READ_AGAIN_MS = 10 * 60_000;
 /** GitHub's copies may lag behind its own webhook. */
 const LAG_MS = 30_000;
 
-type PullNode = { number: number; state: string; createdAt: string; headRefOid: string; isCrossRepository: boolean; mergeable: string };
+type PullNode = { number: number; state: string; createdAt: string; headRefOid: string; isCrossRepository: boolean; mergeable: string; baseRefOid: string; timelineItems: { nodes: unknown[] } };
 type Pulls = { nodes?: (PullNode | null)[] };
 
 /** The default branch's head. One that does not hold the head seen before is a rewind only when git and the API both name it. */
@@ -50,8 +52,11 @@ async function readRooted(reach: Reach, rows: Rows, head: Answer<Commit>): Promi
   return known(true);
 }
 
-function pullOf(tip: Tip, answer: Answer<Pulls>): { pull: Tip["pull"]; clashes: boolean } {
-  const no = (pull: Tip["pull"]) => ({ pull, clashes: false });
+/** The runs of an earlier PR of the same commit still count, so what that one lacked does too. */
+const isContent = (lacked: Pull["lacked"] | undefined): boolean => lacked?.is === "known" && lacked.value === "content";
+type Found = { pull: Tip["pull"]; clashes: boolean; node?: PullNode };
+function pullOf(tip: Tip, answer: Answer<Pulls>): Found {
+  const no = (pull: Tip["pull"]): Found => ({ pull, clashes: false });
   if (answer.is !== "known") return no(answer);
   const nodes = answer.value.nodes;
   if (!Array.isArray(nodes) || nodes.some((node) => !node?.number || !node.state || !node.headRefOid)) return no(unknown("GitHub's answer on the PR is not complete"));
@@ -61,14 +66,34 @@ function pullOf(tip: Tip, answer: Answer<Pulls>): { pull: Tip["pull"]; clashes: 
   if (!node) return no(before ? unknown("GitHub's answer does not have the PR we know") : known(null));
   const state: Pull["state"] = node.state === "MERGED" ? "merged" : node.state === "OPEN" ? "open" : "closed";
   if (before && state !== "merged" && (node.number < before.number || before.state === "merged")) return no(unknown("GitHub's answer on the PR is older than what we know"));
-  return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt) }), clashes: node.mergeable === "CONFLICTING" };
+  const lacked = (before?.number === node.number || isContent(before?.lacked) ? before?.lacked : null) ?? unknown("not read yet");
+  return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked }), clashes: node.mergeable === "CONFLICTING", node };
 }
 
-async function againstHead(reach: Reach, tip: Tip, head: Answer<Commit>, clashes: boolean): Promise<Pick<Tip, "conflict" | "behind">> {
-  if (head.is !== "known") return { conflict: head, behind: head };
-  const holds = await reach.git.contains(tip.sha, head.value.sha);
+/**
+ * Fills in what the default branch had at the opening that the commit lacks: GitHub names that head as the base of the PR until it is
+ * merged. A PR that was opened again is tested with a later head that nobody names, so only a commit that holds them all lacks nothing.
+ */
+async function withLacked(reach: Reach, tip: Tip, { pull, node }: Found, behind: Tip["behind"]): Promise<Tip["pull"]> {
+  if (pull.is !== "known" || !pull.value || !node) return pull;
+  const reopened = node.timelineItems?.nodes?.length;
+  const of = (lacked: Tip["behind"]) => known({ ...pull.value!, lacked });
+  if (isContent(pull.value.lacked)) return pull;
+  if (reopened === undefined) return of(unknown("GitHub's answer has no history of the PR"));
+  if (reopened) return of(behind.is === "known" && behind.value !== "nothing" ? known("content") : behind);
+  if (pull.value.lacked.is === "known" || node.state === "MERGED") return pull;
+  if (!node.baseRefOid) return of(unknown("GitHub's answer does not name the base of the PR"));
+  const { behind: lacked } = await against(reach, tip, node.baseRefOid, false);
+  // GitHub has no such commit any more, so it is in the history of no commit that GitHub has.
+  const isGone = lacked.is === "refused" && (await reach.git.have([node.baseRefOid])).get(node.baseRefOid)?.is === "refused";
+  return of(isGone ? known("content") : lacked);
+}
+
+/** How a commit stands to another one of the default branch. `clashes`: GitHub says that it conflicts. */
+async function against(reach: Reach, tip: Tip, head: string, clashes: boolean): Promise<Pick<Tip, "conflict" | "behind">> {
+  const holds = await reach.git.contains(tip.sha, head);
   if (holds.is === "known" && holds.value) return { conflict: known(false), behind: known("nothing") };
-  const merge = holds.is === "known" ? await reach.git.conflictOf(tip.sha, head.value.sha, null) : holds;
+  const merge = holds.is === "known" ? await reach.git.conflictOf(tip.sha, head, null) : holds;
   if (merge.is !== "known") return { conflict: merge, behind: merge };
   if (!merge.value.clean) return { conflict: known(true), behind: known("content") };
   // git merges them, so GitHub's word is of another head: nothing lands on it, and no car is rebuilt for it.
@@ -84,25 +109,36 @@ const settled = (tip: Tip): boolean => tip.pull.is === "known" && tip.pull.value
 
 /** The parts of a query that read one car: its PR and its commit's statuses. */
 export const tipParts = (sha: string): [string, string][] => [
-  [`p${sha}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable } }`],
+  [`p${sha}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable baseRefOid timelineItems(itemTypes: [REOPENED_EVENT], first: 1) { nodes { __typename } } } }`],
   [`s${sha}`, `object(oid: "${sha}") { ... on Commit { status { contexts { context state createdAt } } } }`],
 ];
 
 async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>): Promise<Tip[]> {
   // The commit a culprit went out for is tested once more, also when its car and its PR are gone.
+  const stoodOn = new Set(rows.cars.flatMap((car) => [car.base.tree, ...(car.sync ? [car.sync.tree] : [])]));
+  // A landing makes a merge commit with the tree of the car that landed, and only its run on the default branch leaves no test out.
+  const isMerged = head.is === "known" && stoodOn.has(head.value.tree) && !rows.tips.some((tip) => tip.sha === head.value.sha);
+  const unread = unknown("not read yet");
+  const tips: Tip[] = isMerged ? [...rows.tips, { ...head.value, pull: unread, checks: unread, conflict: unread, behind: unread }] : rows.tips;
   const live = new Set([...rows.cars.map((car) => car.tip.sha), ...rows.culprits.flatMap((entry) => entry.out?.failure?.sha ?? [])]);
   // The run of any other commit whose PR is closed does not change any more.
-  const open = rows.tips.filter((tip) => live.has(tip.sha) || !settled(tip));
+  const open = tips.filter((tip) => live.has(tip.sha) || !settled(tip));
   const said = await graph<object>(reach, new Map(open.flatMap((tip) => tipParts(tip.sha))));
   const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
+  for (const { name, maySkip } of rows.train.expected) if (maySkip) wanted.add(callerOf(name));
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
-    const { pull, clashes } = pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);
-    const [now, state] = await Promise.all([readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted), againstHead(reach, tip, head, clashes)]);
+    const probe = await runOfProbe(reach, rows, tip);
+    const found: Found = probe ? { pull: probe, clashes: false } : pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>);
+    const [now, state] = await Promise.all([
+      readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted),
+      head.is === "known" ? against(reach, tip, head.value.sha, found.clashes) : { conflict: head, behind: head },
+    ]);
+    const pull = await withLacked(reach, tip, found, state.behind);
     // A run that has ended keeps its result, also while GitHub does not answer.
     const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;
     return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state }];
   })));
-  return rows.tips.map((tip) => read.get(tip.sha) ?? tip);
+  return tips.map((tip) => read.get(tip.sha) ?? tip);
 }
 
 const isLive = (entry: Rows["entries"][number]) => entry.state === "waiting" || entry.state === "riding";

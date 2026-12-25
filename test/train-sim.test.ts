@@ -20,6 +20,7 @@ type Scene = { sim: Sim; world: World; landed: () => number; out: () => string[]
 function scene(prs: number, options: { within?: number; model?: (right: Verdict) => Verdict | null; pins?: Record<number, string>; decide?: Decide } = {}): Scene {
   const sim = new Sim({ seed: "scene", faults: [], scale: 1, decide: options.decide ?? decide, until: 0, world: { waitMs: WAIT, machines: 24, strict: false }, model: options.model });
   const { world } = sim;
+  world.reaches = () => true;
   world.pins.push(world.commit("pin-b", world.head().has, true).sha);
   for (let n = 1; n <= prs; n++) {
     const pr = pullRequest(sim, n, world.head().has, options.pins?.[n] ?? null);
@@ -51,6 +52,17 @@ test("7.1 without any answer of the model half of the car lands after two more r
   assert.ok(s.landed() >= 121, `${s.landed()} landed`);
   s.until(((3 + Math.log2(242)) * T) / HOUR);
   assert.equal(s.landed(), 241);
+});
+
+test("7.1 with a pin commit in both halves of each split car the search is no longer than without", () => {
+  const search = (pins: Record<number, string>) => {
+    const s = scene(16, { model: () => null, pins });
+    breaks(s.world, "pr-14", "one");
+    s.until(8 * T / HOUR);
+    assert.deepEqual([s.landed(), s.out()], [15, ["14 culprit"]]);
+    return s.sim.world.stats.runs;
+  };
+  assert.ok(search({ 1: "pin-b", 16: "pin-b" }) <= search({}));
 });
 
 test("7.2 three culprits in a car of 300, one of them unnamed", () => {

@@ -1,4 +1,5 @@
 // What the CI of a commit says: against the expected checks, and against what the default branch already fails.
+import { attemptsFor, expectedCheck, finished, skipCounts } from "./attempts.ts";
 import type { Attempt, Check, Pull, Tip, Train } from "./types.ts";
 
 /** How far a job came. A run further along proves the earlier stages fine. */
@@ -31,8 +32,6 @@ export type Reading = {
   stuck: { check: string; attempt: number }[];
 };
 
-const finished = (attempt: Attempt) => attempt.state !== "queued" && attempt.state !== "running";
-
 /** The stage an attempt ended in, and the tests it failed. Null: not finished, or the log is not read. */
 function result(attempt: Attempt): { stage: keyof typeof STAGES; tests: string[]; complete: boolean } | null {
   if (!finished(attempt)) return null;
@@ -61,31 +60,53 @@ export function sameFailure(a: string, b: string): boolean {
   return failuresIn(a).some((failure) => others.includes(failure));
 }
 
-/** The expected checks of this commit that failed and never ran again. */
+/**
+ * Whether the run of a commit's pull request tested the commit itself. GitHub merges it with the default branch as that was when the pull
+ * request was opened, in every rerun too: what the commit lacked of it then can cause a failure, or hide one. Null: nobody knows.
+ */
+export function testsOwnCode(tip: Tip | undefined): boolean | null {
+  if (tip?.pull.is !== "known") return null;
+  const lacked = tip.pull.value?.lacked;
+  if (!lacked) return true;
+  return lacked.is === "known" ? lacked.value !== "content" : null;
+}
+const isOfTree = (tip: Tip) => (attempt: Attempt) => finished(attempt) && (attempt.full || testsOwnCode(tip) === true);
+
+/** A rerun whose setup failed says nothing about the failure before it. */
+const provesNothing = (attempt: Attempt) => attempt.state === "failed" && result(attempt)?.stage === "setup";
+
+/** The expected checks of this commit that failed and did not run again, or not far enough to tell. */
 export function failedOnce(checks: Check[], train: Train): { check: string; attempt: number }[] {
   return train.expected.flatMap((want) => {
-    const [only, second] = expectedCheck(checks, want)?.attempts ?? [];
-    return only && !second && finished(only) && only.state !== "success" ? [{ check: want.name, attempt: only.n }] : [];
+    const attempts = expectedCheck(checks, want)?.attempts ?? [];
+    const last = attempts.at(-1);
+    const open = last && finished(last) && last.state !== "success" && (attempts.length === 1 || provesNothing(last));
+    return open ? [{ check: want.name, attempt: last.n }] : [];
   });
 }
-
-const expectedCheck = (checks: Check[], want: Train["expected"][number]) =>
-  checks.find((check) => check.name === want.name && check.app === want.app);
 
 /** Failures, as check and test, and whether a job that ran all its tests has shown them. */
 export type Baseline = Map<string, boolean>;
 
-/** The failures of these trees in jobs that ran their tests. Only the last finished attempt counts: a flaky test is not broken. */
+/**
+ * The failures of these trees, oldest first, in jobs that ran their tests. Only the last finished attempt counts: a flaky test is not
+ * broken. What a full run of a newer tree does not show any more is repaired there.
+ */
 export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline {
   const failures: Baseline = new Map();
-  for (const tip of tips) {
-    if (!trees.includes(tip.tree) || tip.checks.is !== "known") continue;
-    for (const want of train.expected)
-      for (const attempt of (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(finished).slice(-1)) {
+  for (const tree of trees) {
+    for (const want of train.expected) {
+      const runs = tips.flatMap((tip) =>
+        tip.tree === tree && tip.checks.is === "known" ? (expectedCheck(tip.checks.value, want)?.attempts ?? []).filter(isOfTree(tip)).slice(-1) : [],
+      );
+      if (runs.some((attempt) => attempt.full && result(attempt)?.complete))
+        for (const name of [...failures.keys()].filter((one) => one.startsWith(`${want.name}\n`))) failures.delete(name);
+      for (const attempt of runs) {
         const ended = result(attempt);
         const names = ended?.stage === "tests" ? ended.tests.map((test) => `${want.name}\n${test}`) : [];
         for (const name of names) failures.set(name, ended?.complete || failures.get(name) === true);
       }
+    }
   }
   return failures;
 }
@@ -101,7 +122,10 @@ export function readChecks(
   const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
   const busy = checks.some(({ attempts }) => attempts.slice(-1).some((attempt) => !finished(attempt)));
   for (const want of train.expected) {
-    const attempts = expectedCheck(checks, want)?.attempts ?? [];
+    const skip = skipCounts(checks, want, now);
+    if (skip === "not yet") Object.assign(reading, { passes: false, running: true });
+    if (skip !== "no") continue;
+    const attempts = attemptsFor(checks, want);
     const last = attempts.at(-1);
     const lastEnded = attempts.findLast(finished);
     if (!last || !finished(last)) {
@@ -155,7 +179,7 @@ export function provesFailure(checks: Check[]): boolean {
 
 /** What one finished run of the tree under a car says about a failure of the car. "Not reached": it broke before. Null: nothing. */
 function runSays(failed: Failed, attempt: Attempt, checks: Check[]): "fine" | "fails too" | "not reached" | null {
-  if (attempt.state === "skipped" && provesFailure(checks)) return "not reached";
+  if (attempt.state === "skipped") return provesFailure(checks) ? "not reached" : null;
   const base = result(attempt);
   if (failed.opaque) return base?.stage === "success" ? "fine" : "fails too";
   if (!base) return null;
@@ -170,23 +194,40 @@ function runSays(failed: Failed, attempt: Attempt, checks: Check[]): "fine" | "f
   return names.length && base.tests.length && here === STAGES.tests && base.complete ? "fine" : "not reached";
 }
 
+/** The code under a car: its tree and, when that is a car's too, the tree of the newest default branch commit in it. */
+export type Under = { tree: string; root: string | null };
+
 /** The runs of this tree that say something about a failure and ended after it was first seen, oldest first. */
-function runsUnder(failed: Failed, tips: Tip[], tree: string, train: Train): { at: number; says: ReturnType<typeof runSays> }[] {
+function runsUnder(failed: Failed, tips: Tip[], { tree, root }: Under, train: Train): { at: number; says: ReturnType<typeof runSays> }[] {
   const app = train.expected.find((want) => want.name === failed.check)?.app;
   const [first = 0] = failed.seen;
+  // A pull request's run leaves out the tests its files do not reach. Those do as they do in the default branch's commit under it.
+  const below = root === null ? undefined : runsUnder(failed, tips, { tree: root, root: null }, train).at(-1);
   return tips
-    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? [tip.checks.value] : []))
-    .flatMap((checks) => {
-      const same = checks.filter((check) => check.name === failed.check && check.app === app).flatMap((check) => check.attempts.filter(finished));
-      return same.map((attempt) => ({ at: attempt.endedAt ?? 0, says: runSays(failed, attempt, checks) }));
+    .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? [{ tip, checks: tip.checks.value }] : []))
+    .flatMap(({ tip, checks }) => {
+      const same = checks.filter((check) => check.name === failed.check && check.app === app).flatMap((check) => check.attempts.filter(isOfTree(tip)));
+      return same.map((attempt) => ({ at: attempt.endedAt ?? 0, says: runSays(failed, attempt, checks), full: attempt.full }));
     })
     .filter((run) => run.at > first && run.says !== null)
+    .flatMap(({ at, says, full }) => {
+      if (full || says !== "fine") return [{ at, says }];
+      return below?.says === "fine" ? [{ at: Math.max(at, below.at), says }] : [];
+    })
     .toSorted((a, b) => a.at - b.at);
 }
 
-/** Whether the car failed this way again after the last run of this tree that was fine. */
-export function failedSince(failed: Failed, tips: Tip[], tree: string, train: Train): boolean {
-  const fine = runsUnder(failed, tips, tree, train).findLast(({ says }) => says === "fine");
+/** Whether a probe of this tree is over and never ran this check: nothing can start it there. `live`: the commits of the live probes. */
+export function neverRuns(check: string, tips: Tip[], tree: string, train: Train, live: string[]): boolean {
+  const want = train.expected.find((one) => one.name === check);
+  const probes = tips.filter((tip) => tip.tree === tree && tip.pull.is === "known" && tip.pull.value?.number === 0 && !live.includes(tip.sha));
+  const ran = (checks: Check[]) => want && expectedCheck(checks, want)?.attempts.some((attempt) => finished(attempt) && attempt.state !== "skipped");
+  return probes.some((tip) => tip.checks.is === "known" && !ran(tip.checks.value));
+}
+
+/** Whether the car failed this way again after the last run of the code under it that was fine. */
+export function failedSince(failed: Failed, tips: Tip[], under: Under, train: Train): boolean {
+  const fine = runsUnder(failed, tips, under, train).findLast(({ says }) => says === "fine");
   return fine !== undefined && failed.seen.some((at) => at > fine.at);
 }
 
@@ -195,10 +236,10 @@ export function failedSince(failed: Failed, tips: Tip[], tree: string, train: Tr
  * the last one fails too, "inside" when it does not. "Not reached": that tree breaks earlier, so nobody can compare. "Again": the
  * car has to fail once more. Null: that tree needs a run.
  */
-export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train): Cause {
+export function provenBy(failed: Failed, tips: Tip[], under: Under, train: Train): Cause {
   if (failed.inBase) return "outside";
   const [first = 0] = failed.seen;
-  const runs = runsUnder(failed, tips, tree, train);
+  const runs = runsUnder(failed, tips, under, train);
   const last = runs.at(-1);
   if (!last) return null;
   if (last.says === "fails too") return "outside";
@@ -216,15 +257,27 @@ export function provenBy(failed: Failed, tips: Tip[], tree: string, train: Train
   return rounds >= 2 ? "inside" : null;
 }
 
-/** What became of the rerun of a failed check. Null: it failed again, hangs, or could not be started for as long as a hang takes. */
-export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | "to start" | null {
+/**
+ * What became of the rerun of a failed check. "Blocked": other jobs of the commit go on, and GitHub starts no rerun beside them.
+ * Null: it failed again, hangs, or could not be started for as long as a hang takes.
+ */
+export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | "blocked" | "to start" | null {
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const attempts = (want && expectedCheck(checks, want)?.attempts) ?? [];
   const last = attempts.at(-1);
-  const before = attempts.at(-2);
-  if (!want || !last || (!before && !finished(last))) return null;
-  const recent = (since: number | null | undefined) => now - (since ?? 0) < 3 * want.usualMs;
-  if (!before) return last.state !== "success" && recent(last.endedAt) ? "to start" : null;
-  if (last.state === "success") return "passed";
-  return !finished(last) && recent(last.startedAt ?? before.endedAt) ? "running" : null;
+  if (!want || !last) return null;
+  const recent = (since: number) => now - since < 3 * want.usualMs;
+  const failedAgain = !provesNothing(last) || sameFailure(signature, signatureOf(want.name, last, []));
+  if (attempts.length > 1 && failedAgain) {
+    if (last.state === "success") return "passed";
+    // One that waits for a machine does not hang.
+    return !finished(last) && (last.startedAt === null || recent(last.startedAt)) ? "running" : null;
+  }
+  if (!finished(last) || last.state === "success") return null;
+  const lasts = checks.flatMap((check) => check.attempts.slice(-1));
+  const going = lasts.filter((attempt) => !finished(attempt));
+  // The jobs of a rerun appear one after the other: one that has begun is no hang, and brings this check too.
+  if (going.some((attempt) => attempt.n > 1 && (attempt.startedAt === null || recent(attempt.startedAt)))) return "running";
+  if (going.length) return "blocked";
+  return recent(Math.max(...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
 }
