@@ -305,7 +305,7 @@ function tellOutside(v: View, car: Car, signature: string): void {
 }
 
 function modelMayStillAnswer(v: View, car: Car, failed: Failed): boolean {
-  if (v.s.verdicts.some((verdict) => verdict.sha === car.tip.sha && verdict.signature === failed.signature)) return false;
+  if (v.s.verdicts.some(({ sha, signature, source }) => source !== "probe" && sha === car.tip.sha && signature === failed.signature)) return false;
   const { key } = diagnosis(v, car.tip.sha, failed);
   const job = v.s.jobs.find((one) => one.key === key);
   return isForModel(failed) && (!job || !overdue(job, v.now));
@@ -332,14 +332,15 @@ function causeInside(v: View, at: number, car: Car, failed: Failed, all: Failed[
     const found = { cause: "entry", source: "elimination", confidence: 1 } as const;
     v.acts.push({ do: "verdict", verdict: { ...found, sha: car.tip.sha, signature, entries: [only.id], reason, at: v.now }, why: reason });
     putOut(v, only, culpritExit(`${signature}\n${reason}`, { sha: car.tip.sha, signature, source: found.source }));
-  } else split(v, at, car);
+  } else split(v, at, car, failed);
 }
 
 /**
  * The lower half gets a run; the upper half keeps the commit and its red result. When that commit conflicts with the default branch, the
- * lower half stands on its head: "rooted" says that the head holds what landed below, with which the failure was proven.
+ * lower half stands on its head: "rooted" says that the head holds what landed below, with which the failure was proven. That proof is
+ * written down, because the runs it rests on are not read any more once the lower half has landed.
  */
-function split(v: View, at: number, car: Car): void {
+function split(v: View, at: number, car: Car, { signature, stage }: Failed): void {
   const half = car.members.slice(0, Math.ceil(car.members.length / 2));
   const conflict = yes(v.line[at]?.tip?.conflict);
   const head = conflict && yes(v.s.rooted) && v.s.head.is === "known" ? v.s.head.value.sha : null;
@@ -355,7 +356,12 @@ function split(v: View, at: number, car: Car): void {
   const insert = [low, upper];
   const above = v.line.slice(at + 1).map((one) => one.car);
   for (const old of above) insert.push(again(old, insert.at(-1)?.id ?? upper.id));
-  relink(v, [car, ...above], insert, "split", 0, "it failed twice, its base does not fail, and nobody can name the PR");
+  const why = "it failed twice, its base does not fail, and nobody can name the PR";
+  if (stage !== "setup" && !v.s.verdicts.some((one) => one.source === "probe" && one.sha === car.tip.sha && one.signature === signature)) {
+    const reason = "The code under the car does not fail, so one of these PRs does it.";
+    v.acts.push({ do: "verdict", verdict: { sha: car.tip.sha, signature, cause: "entry", entries: car.members, confidence: 0, reason, source: "probe", at: v.now }, why });
+  }
+  relink(v, [car, ...above], insert, "split", 0, why);
 }
 
 /** Test the commit under a car alone, for the failures it can tell about. It is no part of the line and never lands. */

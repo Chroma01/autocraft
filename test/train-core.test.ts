@@ -371,6 +371,9 @@ test("a green base: the car is split, and the upper half keeps its commit", () =
   const cars = untilCars(s);
   assert.deepEqual([cars.retire, members(cars), cars.losses], [[{ car: "1.1", cause: "split" }], [[1, 2], [3, 4]], 0]);
   const [low, up] = cars.insert;
+  // The proof stays with the commit: it is no word against anybody.
+  const split = decide(finishJobs(apply(s, step(s))), NOW);
+  assert.deepEqual(pick(split, "verdict").map(({ verdict: one }) => [one.sha, one.source, one.confidence]), [["car1", "probe", 0]]);
   assert.deepEqual([up?.tip.sha, up?.parent, up?.on], ["car1", low?.id, low?.tip.sha]);
   // One of two landed by hand: it is still in the commit, so the other is not the only suspect.
   const two = oneCar(2, [["t1"], ["t1"]], { verdicts: [unsure("car1")], tips: [probed("ok")] });
@@ -380,7 +383,8 @@ test("a green base: the car is split, and the upper half keeps its commit", () =
 
 /** A red car of `count` on what landed as "low", whose commit conflicts with the head: each half of a split car has a pin commit. */
 function conflicting(count: number, low: Run[], more: Partial<Snapshot> = {}): Snapshot {
-  const s = oneCar(count, [["t1"], ["t1"]], { verdicts: [unsure("car1")], head: known(commit("main1")), ...more, tips: [tip("low", check("test", ...low))] });
+  const proof = { ...unsure("car1"), cause: "entry", source: "probe" } as const;
+  const s = oneCar(count, [["t1"], ["t1"]], { verdicts: [unsure("car1"), proof], head: known(commit("main1")), ...more, tips: [tip("low", check("test", ...low))] });
   Object.assign(s.cars[0] ?? {}, { parent: "1.0", on: "low", base: commit("low") });
   Object.assign(s.tips[0] ?? {}, { conflict: known(true) });
   return s;
@@ -411,7 +415,7 @@ test("a red car that conflicts is built again on the head when its failure is no
     assert.deepEqual([cars.retire[0], cars.insert[0]?.on], [{ car: "1.1", cause: "conflict" }, "main1"]);
     return members(cars);
   };
-  assert.deepEqual(rebuilt(conflicting(4, ["runs"])), [[1, 2, 3, 4]]);
+  assert.deepEqual(rebuilt(conflicting(4, ["ok"], { verdicts: [unsure("car1")] })), [[1, 2, 3, 4]]);
   assert.deepEqual(rebuilt(conflicting(1, ["ok"])), [[1]]);
   const gone = conflicting(4, ["ok"]);
   Object.assign(gone.entries[2] ?? {}, { state: "out", carId: null });
