@@ -140,7 +140,7 @@ function resolutionsOf(reach: Reach, entries: readonly Entry[], [blamed, stored]
 
 const personOnly = (paths: string[]): boolean => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path));
 
-export async function helpFor(reach: Reach, entries: readonly Entry[], job: Pick<Job, "key" | "requestedAt">): Promise<BuildHelp> {
+export async function helpFor(reach: Reach, entries: readonly Entry[], job: Pick<Job, "key">): Promise<BuildHelp> {
   const rows = await conflictRows(reach, entries), [blamed] = rows;
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),

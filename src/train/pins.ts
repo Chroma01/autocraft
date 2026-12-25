@@ -14,13 +14,11 @@ import { hash } from "./merge-tree.ts";
 import type { Job } from "./types.ts";
 
 const LOOK_EVERY_MS = 10_000;
-/** How long a build waits for its lockfile, from when it first asked for one. After that the car goes without the entries that need one, which ride once the job answers. */
+/** How long a build waits for one lockfile job, or tries again without an answer. After that the car goes without the entries that need a lockfile. */
 const PATIENCE_MS = 15 * 60_000;
-/** The same over all tries of the build, whose processes each count for themselves: this many times the patience since it was requested. */
-const TRIES_PATIENCE = 4;
-/** While the sandbox has given no answer for that long, each further job gets this time. */
-const PROBE_MS = 60_000;
-/** Since when the sandbox gives no answer, by repo. */
+/** All jobs of one build together have this many times the patience: one that names the entry at fault asks for several. */
+const JOBS_PATIENCE = 4;
+/** Since when a build gets no answer about its lockfile, by the build's name. */
 const silent = new Map<string, number>();
 /** When each build that has no lockfile yet first asked for one, by the build's name. A build that failed is tried again under its name. */
 const firstAsked = new Map<string, number>();
@@ -55,9 +53,10 @@ export const sandboxLock: LockRun = async (env, tip, targets, until) => {
   return { unknown: `the lockfile job ${id} has not ended` };
 };
 
-export function pinsOf(reach: Reach, { key: name, requestedAt }: Pick<Job, "key" | "requestedAt">, run: LockRun = sandboxLock, patienceMs = PATIENCE_MS) {
+export function pinsOf(reach: Reach, { key: name }: Pick<Job, "key">, run: LockRun = sandboxLock, patienceMs = PATIENCE_MS) {
   const { repo } = reach.git;
-  const patient = () => Math.min(Math.min(firstAsked.get(name) ?? Date.now(), silent.get(repo) ?? Infinity) + patienceMs, requestedAt + TRIES_PATIENCE * patienceMs);
+  const last = () => (firstAsked.get(name) ?? Date.now()) + JOBS_PATIENCE * patienceMs;
+  const patient = () => Math.min((silent.get(name) ?? Date.now()) + patienceMs, last());
   const git: BatchGit = reach.git.git;
   const isPart = (path: string) => path === cargo.lock || cargo.manifest(path);
   const env = (root: string, unread: string[]) => defaultRepinEnv({
@@ -68,6 +67,13 @@ export function pinsOf(reach: Reach, { key: name, requestedAt }: Pick<Job, "key"
 
   /** The lockfile of the first `count` entries. */
   async function lockAt(car: Line, count: number): Promise<Lock> {
+    const since = Date.now();
+    const said = await askAt(car, count);
+    if (said.is !== "unknown") silent.delete(name);
+    else if (!silent.has(name)) silent.set(name, since);
+    return said;
+  }
+  async function askAt(car: Line, count: number): Promise<Lock> {
     if (!firstAsked.has(name)) firstAsked.set(name, Date.now());
     const some = car.placed.slice(0, count);
     const tip = count === car.placed.length ? car.tip : some.at(-1)?.commit ?? car.base;
@@ -77,10 +83,8 @@ export function pinsOf(reach: Reach, { key: name, requestedAt }: Pick<Job, "key"
     const plan = movers.length ? await planRepin(git, { base: car.base, tip, members: movers, carSide: new Set(movers.filter((one) => one.carSide).map((one) => one.number)) }, seams.upstreams) : { targets: [], uncovered: [] };
     if (unread.length) return { is: "unknown", why: unread[0]! };
     if (plan.uncovered.length) return { is: "uncovered", entries: plan.uncovered };
-    const since = Date.now();
-    const made = await run(seams, tip, plan.targets.length ? plan.targets : [NO_MOVE], Math.max(Date.now() + PROBE_MS, patient()));
-    if (!("unknown" in made)) silent.delete(repo);
-    else if (!silent.has(repo)) silent.set(repo, since);
+    if (Date.now() > last()) return { is: "unknown", why: "the lockfile jobs of this car took too long" };
+    const made = await run(seams, tip, plan.targets.length ? plan.targets : [NO_MOVE], Date.now() + patienceMs);
     if ("unknown" in made) return { is: "unknown", why: made.unknown };
     if ("broken" in made) return { is: "broken", why: made.broken };
     const tree = await pinnedTree(git, tip, plan.targets, [...made.locks].map(([path, content]) => ({ path, content })));
@@ -121,7 +125,7 @@ export function pinsOf(reach: Reach, { key: name, requestedAt }: Pick<Job, "key"
   };
   return async (car: Line): Promise<PinStep> => {
     const step = await settle(car);
-    if (step.is === "none" || step.is === "commit") firstAsked.delete(name);
+    if (step.is === "none" || step.is === "commit") for (const known of [firstAsked, silent]) known.delete(name);
     if (step.is !== "unknown" || Date.now() < patient()) return step;
     const entries = car.placed.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => one.entry.id);
     if (entries.length) return { is: "wait", entries, needsLock: isPart, why: `no lockfile for it: ${step.why}` };

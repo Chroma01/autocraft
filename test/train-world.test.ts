@@ -506,8 +506,8 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const base = s.commit("refs/heads/main", { "Cargo.toml": "[workspace]\n", "Cargo.lock": "0\n" }, s.base);
   const entries = [1, 2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/head`, id === 1 ? { "x.txt": "x\n" } : { [`crates/c${id}/Cargo.toml`]: `[package]\nname = "c${id}"\n` }, base) }));
   let builds = 0;
-  const made = async (run: Parameters<typeof pinsOf>[2], some = entries, key = `build ${++builds}`, patienceMs?: number, requestedAt = Date.now()) => {
-    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, { key, requestedAt }, run, patienceMs) };
+  const made = async (run: Parameters<typeof pinsOf>[2], some = entries, key = `build ${++builds}`, patienceMs?: number) => {
+    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, { key }, run, patienceMs) };
     return build(s.reach.git, { on: base, sync: null, entries: some.map((one) => one.id), probe: null, resolutions: [] }, some, help);
   };
   const same = value(await made(async () => lock("0\n")));
@@ -521,11 +521,10 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   assert.equal((await made(async () => ({ unknown: "the sandbox was lost" }), entries.slice(1), "late", 0)).is, "unknown", "and those alone wait on");
   // The second conflicts with the first, and the third with the second: each would merge once the one before it is left out.
   const chain = [2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/chain`, { "Cargo.toml": `[workspace]\nresolver = "${id}"\n` }, base) }));
-  let asked = 0;
-  const chained = value(await made(async () => { asked++; return { unknown: "the sandbox was lost" }; }, [entries[0]!, ...chain], "chain", 0));
-  assert.deepEqual([chained.placed, chained.conflicts, asked], [[1], [], 1], "all that need a lockfile are left out at once");
-  const tried = value(await made(async () => ({ unknown: "the sandbox was lost" }), entries, "tried by other processes", undefined, Date.now() - 60 * 60_000));
-  assert.deepEqual(tried.placed, [1], "a process that has not asked before does not start the wait of an old build again");
+  const chained = value(await made(async () => ({ unknown: "the sandbox was lost" }), [entries[0]!, ...chain], "chain", 0));
+  assert.deepEqual([chained.placed, chained.conflicts], [[1], []], "all that need a lockfile are left out");
+  const slow = value(await made(async (_env, _tip, _targets, until) => (until - Date.now() > 8 * 60_000 ? lock("0\n") : { unknown: "the job has not ended" })));
+  assert.equal(slow.placed.length, 4, "a job has the time that one takes, also after others gave no answer");
   assert.equal(value(await made(async () => lock("0\n"), entries.slice(1))).placed.length, 3);
   const has3 = async (tip: string) => (await s.reach.git.git.must(["ls-tree", "-r", "--name-only", tip])).includes("crates/c3/");
   const broken = value(await made(async (_env, tip) => (await has3(tip) ? { broken: "failed to select a version" } : lock("0\n"))));
