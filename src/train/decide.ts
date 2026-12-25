@@ -308,15 +308,14 @@ function actOn(v: View, at: number, car: Car): boolean {
  * True when the line changes.
  */
 function repairedSince(v: View, at: number, car: Car, found: { failed: Failed; cause: Cause }[]): boolean {
-  const { sync } = car;
-  if (at === 0 || !sync) return false;
-  if (!v.line.slice(0, at).every(({ reading }, i) => reading?.passes || (reading?.ended && !unexplained(v, i)))) return false;
+  const told = v.line.slice(0, at).every(({ reading }, i) => reading?.passes || (reading?.ended && !unexplained(v, i)));
+  if (at === 0 || !car.sync || !told) return false;
   for (const { failed, cause } of found) {
     if (!failed.repeated || failed.stage === "setup" || modelMayStillAnswer(v, car, failed)) continue;
     const from = v.line.slice(0, at).findIndex(({ reading }) => reading?.failed.some((one) => sameFailure(one.signature, failed.signature)));
     if (from < 0 && cause !== "outside") continue;
-    const there = proofOn(v, sync.tree, { ...failed, inBase: false });
-    if (there === null) probe(v, sync, [failed]);
+    const there = proofOn(v, car.sync.tree, { ...failed, inBase: false });
+    if (there === null) probe(v, car.sync, [failed]);
     if (there !== "inside" || from < 0) continue;
     replace(v, from, "conflict", "a newer head of the default branch does not fail this way, and the line on it does");
     return true;
