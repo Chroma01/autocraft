@@ -373,7 +373,15 @@ test("a green base: the car is split, and the upper half keeps its commit", () =
   const [low, up] = cars.insert;
   // The proof stays with the commit: it is no word against anybody.
   const split = decide(finishJobs(apply(s, step(s))), NOW);
-  assert.deepEqual(pick(split, "verdict").map(({ verdict: one }) => [one.sha, one.source, one.confidence]), [["car1", "probe", 0]]);
+  assert.deepEqual(pick(split, "verdict").map(({ verdict: one }) => [one.sha, one.source, one.confidence]), [["car1", "probe", 0], ["main0+1+2", "probe", 0]]);
+  // So a lower half that fails the same way is halved at once, and one that fails in another way is not.
+  const below = (test: string) => {
+    const next = apply(finishJobs(apply(s, step(s))), split);
+    next.tips = [...next.tips.filter((one) => !["probe", "main0+1+2"].includes(one.sha)), tip("main0+1+2", check("test", [test], [test]))];
+    next.verdicts.push(unsure("main0+1+2", `test\n${test}`));
+    return untilCars(next).insert.map((one) => [one.kind, one.members]);
+  };
+  assert.deepEqual([below("t1"), below("t2")], [[["train", [1]], ["train", [2]], ["train", [3, 4]]], [["probe", []]]]);
   assert.deepEqual([up?.tip.sha, up?.parent, up?.on], ["car1", low?.id, low?.tip.sha]);
   // One of two landed by hand: it is still in the commit, so the other is not the only suspect.
   const two = oneCar(2, [["t1"], ["t1"]], { verdicts: [unsure("car1")], tips: [probed("ok")] });
