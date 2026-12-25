@@ -25,12 +25,12 @@ if (process.env.REPLAY_WORKER) {
   often(() => setOffset(offset), 1000).unref();
   const isFrom = (file: RegExp): boolean => file.test(new Error().stack ?? "");
   globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms = 0, ...a: unknown[]) => {
-    if (ms !== 10_000 || !isFrom(/src\/train\/(judge|pins)\.ts/)) return later(fn, ms, ...a);
+    if (ms < 10_000 || !isFrom(/src\/train\/(judge|pins)\.ts/)) return later(fn, ms, ...a);
     polls.add({ at: Date.now() + ms, every: ms, go: () => fn(...a) });
     return { unref() {}, ref() {} };
   }) as unknown as typeof setTimeout;
   globalThis.setInterval = ((fn: () => void, ms: number, ...a: unknown[]) => {
-    if (!isFrom(/src\/train\/act\.ts/)) return often(fn, ms, ...(a as []));
+    if (!isFrom(/src\/train\/running\.ts/)) return often(fn, ms, ...(a as []));
     const hold = { at: Date.now() + ms, every: ms, go: fn };
     holds.add(hold);
     return hold;
