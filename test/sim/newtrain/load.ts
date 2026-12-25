@@ -53,6 +53,8 @@ export function load(sim: Sim, total: number, indexes: number[], inBurst?: numbe
     return { sha: commit.sha, from: Math.floor(roll(`pin from ${i}`) * total) };
   });
 
+  /** By index: a pull request that breaks the very test that the default branch breaks for some hours. */
+  const same = new Map(Array.from({ length: some("redmain") }, (_, i) => i).filter((i) => roll(`same red ${i}`) < faults.rate("samered")).map((i) => [Math.floor(roll(`same red who ${i}`) * total), i]));
   const base = world.head().has;
   const approvedAt = (i: number) => {
     const r = (key: string) => roll(`pr ${FIRST_PR + i} ${key}`);
@@ -74,6 +76,8 @@ export function load(sim: Sim, total: number, indexes: number[], inBurst?: numbe
     const head = world.get(`pr-${n}`);
     const partner = world.commits.get(`pr-${n - 1 - Math.floor(r("partner") * 20)}`);
     if (hits("culprit")) breaks(head.bit, `culprit ${n}`);
+    const red = same.get(i);
+    if (red !== undefined) breaks(head.bit, `outside red ${red}`, roll(`red main build ${red}`) < 0.3);
     if (hits("hidden")) { breaks(head.bit, `hidden ${n}`); if (partner) breaks(partner.bit, `hiding ${n}`, true); }
     if (hits("pair") && partner) breaks(head.bit | partner.bit, `pair ${n}`);
     if (hits("conflicts") && partner) clash(head.bit, partner.bit, `${n}`);
@@ -136,10 +140,10 @@ export function load(sim: Sim, total: number, indexes: number[], inBurst?: numbe
     const victim = world.commits.get(`pr-${FIRST_PR + Math.floor(roll(`outside victim ${i}`) * total)}`);
     if (faults.rate("conflicts") && roll(`outside clash ${i}`) < 0.3 && victim && !world.contains(commit, victim.sha)) clash(commit.bit, victim.bit, `outside-${i}`);
   });
-  if (roll("red main") < faults.rate("redmain")) at(roll("red main when") * 0.7 * until, () => {
-    const commit = world.outside("outside-red", sim.now);
-    const defect = breaks(commit.bit, "outside red", roll("red main build") < 0.3);
-    at(sim.now + (1 + roll("red main fixed") * 5) * HOUR, () => { defect.fix |= world.outside("outside-fix", sim.now).bit; });
+  for (let i = 0; i < some("redmain"); i++) at(roll(`red main when ${i}`) * 0.7 * until, () => {
+    const commit = world.outside(`outside-red-${i}`, sim.now);
+    const defect = breaks(commit.bit, `outside red ${i}`, roll(`red main build ${i}`) < 0.3);
+    at(sim.now + (1 + roll(`red main fixed ${i}`) * 5) * HOUR, () => { defect.fix |= world.outside(`outside-fix-${i}`, sim.now).bit; });
   });
   if (roll("rewind") < faults.rate("rewind")) at(roll("rewind when") * 0.9 * until, () => {
     const before = world.head();

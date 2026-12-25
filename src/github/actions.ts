@@ -62,6 +62,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "ci-cancel": "Cancelled a CI run",
   "ci-force-cancel": "Force-cancelled a CI run",
   "ci-restart": "Reran a CI run",
+  "train-run": "Started a CI run for the merge train",
   "cifix-push": "Pushed",
   "cifix-comment": "Commented",
   "autorepin-push": "Pushed",

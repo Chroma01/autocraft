@@ -5,6 +5,8 @@ import type { Attempt, BuildInput, Built, Check, Entry, ExitReason, Failure, PrR
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
 const APP = "github-actions";
+/** A start by hand that does not show is made again after this long. */
+const LOST_MS = 30 * MIN;
 
 /** A number in [0, 1) that depends only on the text, so taking one event away moves no other. */
 export function roll(text: string): number {
@@ -37,9 +39,16 @@ export type Pr = { n: number; log: PrState[]; needsPin: string | null };
 type RealAttempt = { n: number; at: number; start: number | null; end: number; result: Attempt["state"]; failure: Failure | null; logLost: boolean;
   /** Every test it would have failed, also those it did not get to. */
   all: string[];
+  /** The tree it tested, and whether it ran every test. */
+  tree: string; full: boolean;
 };
-type Run = { sha: string; at: number; jobs: Map<string, RealAttempt[]>; foreign: Check[] };
-export type CarPull = { number: number; sha: string; openedAt: number; closedAt: number; merged: boolean };
+/** `has` is what it tests: a pull request's run tests the commit merged with the default branch of its opening, and reruns keep that. */
+type Run = { sha: string; at: number; jobs: Map<string, RealAttempt[]>; foreign: Check[]; has: bigint;
+  /** The commits whose files it chooses its tests by; null: it runs all. */
+  changes: string[] | null;
+};
+/** `base`: the default branch at the opening. `again`: it was closed and opened again, so its run has a later one. */
+export type CarPull = { number: number; sha: string; openedAt: number; closedAt: number; merged: boolean; base: GitCommit; again: boolean };
 
 const JOBS = [
   { name: "build", min: 35, needs: null }, { name: "lint", min: 12, needs: null }, { name: "windows", min: 45, needs: null },
@@ -72,6 +81,9 @@ export class World {
   neverStarts: (sha: string) => boolean = () => false;
   /** GitHub tells of a change: a pull request's number, or null for anything else. */
   notify: (pr: number | null, at: number) => void = () => {};
+  /** The run of a commit of the default branch: it starts when whoever moved the branch is done. */
+  pushed: (sha: string) => void = () => {};
+  private readonly dispatched = new Map<string, number>();
   stats = { runs: 0, reruns: 0, cancelled: 0, cancelledMs: 0 };
   /** Commits people put on the default branch: no pull request is guilty of them, also when its branch has them merged in. */
   foreigners = 1n;
@@ -96,12 +108,15 @@ export class World {
     const bit = 1n << this.bits++;
     if (content) this.content |= bit;
     const has = parents | bit;
+    const made_ = { sha, bit, has, tree: this.treeOf(has), made };
+    this.commits.set(sha, made_);
+    return made_;
+  }
+  private treeOf(has: bigint): string {
     const files = has & this.content;
     let tree = this.trees.get(files);
     if (!tree) this.trees.set(files, (tree = `tree-${this.trees.size}`));
-    const made_ = { sha, bit, has, tree, made };
-    this.commits.set(sha, made_);
-    return made_;
+    return tree;
   }
   get(sha: string): GitCommit {
     const found = this.commits.get(sha);
@@ -179,6 +194,7 @@ export class World {
 
   moveMain(commit: GitCommit, at: number): void {
     this.main.push({ at, commit });
+    this.pushed(commit.sha);
     for (const pr of this.prs.values()) if (this.state(pr).state === "open" && this.contains(commit, this.state(pr).head)) this.change(pr, at, { state: "merged" });
     this.notify(null, at);
   }
@@ -239,9 +255,36 @@ export class World {
   open(sha: string, at: number): string | null {
     if (!this.branches.has(sha)) return "the branch does not exist";
     if (this.pulls.some((p) => p.sha === sha && p.closedAt > at)) return "a pull request exists for this branch";
-    this.pulls.push({ number: 100_000 + this.pulls.length, sha, openedAt: at, closedAt: Infinity, merged: false });
-    if (!this.apart(this.get(sha).has, this.head().has) && !this.neverStarts(sha)) this.start(sha, at);
+    this.pulls.push({ number: 100_000 + this.pulls.length, sha, openedAt: at, closedAt: Infinity, merged: false, base: this.head(), again: false });
+    this.startPull(sha, at);
     return null;
+  }
+  private startPull(sha: string, at: number): void {
+    const [{ has }, head] = [this.get(sha), this.head()];
+    if (this.apart(has, head.has) || this.neverStarts(sha)) return;
+    this.stats.runs++;
+    const brings = has & ~head.has & this.content & ~this.foreigners;
+    this.start(sha, at, has | head.has, [...this.commits.values()].filter((commit) => (brings & commit.bit) !== 0n).map((commit) => commit.sha));
+  }
+  /** Starts the workflows by hand on the commit's own branch, unless they were started: a run of every test on the commit itself. */
+  dispatch(sha: string, at: number): string | null {
+    if (!this.branches.has(sha)) return "the branch does not exist";
+    if (this.runs.has(sha) || at - (this.dispatched.get(sha) ?? -Infinity) < LOST_MS) return null;
+    this.dispatched.set(sha, at);
+    if (this.neverStarts(sha)) return null;
+    this.stats.runs++;
+    this.startAll(sha, at);
+    return null;
+  }
+  startAll(sha: string, at: number): void {
+    this.start(sha, at, this.get(sha).has, null);
+  }
+  /** What the default branch had at the opening of the commit's pull requests that the commit lacks. */
+  lacked(sha: string, at: number): "nothing" | "commits" | "content" {
+    const tip = this.get(sha);
+    const all = this.pulls.filter((p) => p.sha === sha && p.openedAt <= at)
+      .map((p) => (!p.again ? this.behind(tip, p.base) : this.behind(tip, this.head(at)) === "nothing" ? "nothing" : "content"));
+    return all.includes("content") ? "content" : (all.at(-1) ?? "nothing");
   }
   closePull(sha: string, at: number): void {
     const open = this.pulls.find((p) => p.sha === sha && p.closedAt > at);
@@ -264,11 +307,16 @@ export class World {
     return null;
   }
 
-  private start(sha: string, at: number): void {
-    this.stats.runs++;
-    const run = this.runs.get(sha) ?? { sha, at, jobs: new Map(), foreign: this.foreign(sha) };
+  private start(sha: string, at: number, has: bigint, changes: string[] | null): void {
+    const run: Run = this.runs.get(sha) ?? { sha, at, jobs: new Map(), foreign: this.foreign(sha), has, changes };
+    Object.assign(run, { has, changes });
     this.runs.set(sha, run);
     for (const job of JOBS) if (job.needs === null) this.schedule(run, job.name, at);
+  }
+  /** Whether the run has this test: some change in it must reach it. Some tests are reached by many changes, most by few. */
+  private runsTest(run: Run, test: string, needs: bigint): boolean {
+    const share = 0.5 * roll(`${this.options.seed} reached ${test}`) ** 2;
+    return run.changes?.some((sha) => (this.get(sha).bit & needs) !== 0n || roll(`${this.options.seed} ${sha} reaches ${test}`) < share) ?? true;
   }
   private schedule(run: Run, name: string, at: number): void {
     const job = JOBS.find((j) => j.name === name)!;
@@ -280,10 +328,10 @@ export class World {
     const start = Math.max(at + roll(`${key} wait`) * this.options.waitMs, this.free[machine]!);
     const infra = this.infra(run.sha, name, n, start);
     const took = job.min * MIN * (0.85 + 0.3 * roll(`${key} took`));
-    const real: RealAttempt = { n, at, start, end: start + took, result: "success", failure: null, logLost: this.logLost(key), all: [] };
-    const broken = this.broken(this.get(run.sha).has).filter((d) => d.check === name);
+    const real: RealAttempt = { n, at, start, end: start + took, result: "success", failure: null, logLost: this.logLost(key), all: [], tree: this.treeOf(run.has), full: run.changes === null };
+    const broken = this.broken(run.has).filter((d) => d.check === name && this.runsTest(run, d.test, d.needs));
     const tests = broken.map((d) => d.test);
-    if (infra?.kind === "flaky") tests.push(infra.test);
+    if (infra?.kind === "flaky" && this.runsTest(run, infra.test, 0n)) tests.push(infra.test);
     if (infra?.kind === "setup") Object.assign(real, { end: start + 15 * MIN, result: "failed", failure: { stage: "setup", tests: [], complete: false } });
     else if (infra?.kind === "hang") Object.assign(real, { end: start + 6 * HOUR, result: "timed out" });
     else if (infra?.kind === "cancelled") Object.assign(real, { end: start + took / 2, result: "cancelled" });
@@ -304,16 +352,23 @@ export class World {
       if (real.result === "success") this.schedule(run, next.name, real.end);
       else {
         const list = run.jobs.get(next.name) ?? [];
-        list.push({ n: list.length + 1, at: real.end, start: null, end: real.end, result: "skipped", failure: null, logLost: false, all: [] });
+        list.push({ n: list.length + 1, at: real.end, start: null, end: real.end, result: "skipped", failure: null, logLost: false, all: [], tree: real.tree, full: real.full });
         run.jobs.set(next.name, list);
       }
     }
   }
   /** GitHub refuses while the run goes on, and when the attempt is not the last one. */
-  rerun(sha: string, checks: { name: string; attempt: number }[], at: number): string | null {
+  rerun(sha: string, checks: { name: string; attempt: number }[], at: number, probe = false): string | null {
     if (!this.branches.has(sha)) return "the branch does not exist";
     const run = this.runs.get(sha);
-    if (!run) { this.start(sha, at); return null; }
+    if (!run && probe) return this.dispatch(sha, at);
+    if (!run) {
+      const pull = this.pulls.find((p) => p.sha === sha && p.closedAt > at);
+      if (!pull) return "it has no open pull request";
+      pull.again = true;
+      this.startPull(sha, at);
+      return null;
+    }
     if ([...run.jobs.values()].some((list) => list.some((a) => a.end > at))) return "the workflow run is already running";
     if (checks.some((c) => (run.jobs.get(c.name)?.at(-1)?.n ?? 0) !== c.attempt)) return "the attempt is not the last one";
     const names = new Set<string>(checks.map((c) => c.name));
@@ -338,12 +393,12 @@ export class World {
     const run = this.runs.get(sha);
     if (!run || run.at > at) return [];
     const own = [...run.jobs].map(([name, list]): Check => ({
-      name, app: APP,
+      name, app: APP, workflow: ".github/workflows/ci.yml",
       attempts: list.filter((a) => a.at <= at).map((a): Attempt => {
         const state = a.end <= at ? a.result : a.start !== null && a.start <= at ? "running" : "queued";
         const failure = state !== "failed" ? null : a.logLost && at < a.end + HOUR ? ({ is: "unknown", why: "the log cannot be read" } as const)
           : ({ is: "known", value: a.failure! } as const);
-        return { n: a.n, state, startedAt: a.start !== null && a.start <= at ? a.start : null, endedAt: a.end <= at ? a.end : null, failure };
+        return { n: a.n, state, startedAt: a.start !== null && a.start <= at ? a.start : null, endedAt: a.end <= at ? a.end : null, failure, ...(a.full && { full: true }) };
       }),
     }));
     return [...run.foreign, ...own.filter((c) => c.attempts.length)];
