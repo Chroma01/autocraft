@@ -56,7 +56,8 @@ export class Checker {
   actions(snapshot: Snapshot, actions: Action[]): void {
     const { sim } = this;
     const { world, now } = sim;
-    for (const wait of sim.waits.values())
+    // Nobody is told of a head that is not tested yet: a car of the line tests it.
+    for (const wait of [...sim.waits.values()].filter(({ what }) => !what.startsWith("still:")))
       if (now - wait.firstAt > this.patience(wait.what) && wait.toldAt === null) this.fail("9 told", `nobody was told of ${wait.what}, open for ${Math.round((now - wait.firstAt) / MIN)} min`);
     if (!sim.live.size) this.idleSince = null;
     else this.longestIdle = Math.max(this.longestIdle, now - (this.idleSince ??= now));

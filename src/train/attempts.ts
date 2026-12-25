@@ -32,7 +32,7 @@ export function isOnOwnMachine(name: string, attempts: Attempt[], wanted: string
 export function onOwnMachine(checks: Check[], want: Want, expected: Want[]): Check | undefined {
   const same = checks.filter(({ app, name, attempts }) => app === want.app && isOnOwnMachine(name, attempts, want.name));
   const wants = expected.filter(({ app, name }) => app === want.app && jobOf(name) === jobOf(want.name));
-  return same.length === 1 && wants.length === 1 && !expected.some(({ name }) => name === same[0]!.name) ? same[0] : undefined;
+  return same.length === 1 && wants.length === 1 && !expected.some(({ app, name }) => app === want.app && name === same[0]!.name) ? same[0] : undefined;
 }
 
 /** The job that calls this one: when a reusable workflow is skipped, only the calling job has a check. */

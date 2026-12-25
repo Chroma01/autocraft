@@ -59,7 +59,7 @@ function snapshot(more: Partial<Snapshot> = {}): Snapshot {
   const entries = more.entries ?? [];
   return {
     train: {
-      version: 7, format: 1, paused: false, losses: 0, branch: "main", depth: 2,
+      version: 7, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 1000,
       expected: [{ name: "test", app: "ci", usualMs: 60 * MIN }], strict: known(false), dailyLimit: null,
     },
     culprits: [], cars: [], tips: [], verdicts: [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true),
@@ -82,11 +82,12 @@ function endedAgo(one: Tip, ...minutes: number[]): Tip {
 
 // ---- a store and a builder, just enough to go on from a step ----
 
-/** Every build places everything. The commit is named after what is in it. */
+/** Every build places all it has room for. The commit is named after what is in it. */
 function finishJobs(s: Snapshot): Snapshot {
   const jobs = s.jobs.map((job) => {
     if (job.kind !== "build" || job.result) return job;
-    const { on, sync, entries, probe, again } = job.input;
+    const { on, sync, probe, again } = job.input;
+    const entries = job.input.entries.slice(0, job.input.max);
     const sha = [on, sync, ...entries, probe, again ?? null].filter((part) => part !== null).join("+");
     const base = sync ? commit(`${on}+${sync}`) : commit(on);
     const result: Built = { tip: probe === null ? commit(sha) : { sha, tree: commit(on).tree }, base, sync: sync ? commit(sync) : null, pin: null, placed: entries, contained: [], conflicts: [] };
@@ -671,11 +672,32 @@ test("a car passed over a failure lands on a moved head only while that head has
     return s;
   };
   assert.deepEqual([landings(step(twice(["t1"], "ok"))), synced(twice(["t1"], "ok")), landings(step(twice("ok", ["t1"])))], [[], [["car1", "main1", []]], ["1.1"]]);
-  // Its run is to come, or did not reach the tests: wait for it as long as it usually takes, then test here.
+  // Its run is to come, or did not reach the tests: the head is merged in and tested here meanwhile.
   for (const run of [null, headRun("runs"), headRun("setup"), tip("main1", check("test", ["t1"]))]) {
-    assert.deepEqual(step(moved(run)).filter((act) => act.do !== "tell").map((act) => act.do === "wait" && act.wait), ["still:car1"]);
-    assert.deepEqual([landings(step(moved(run, undefined, 61))), synced(moved(run, undefined, 61))], [[], [["car1", "main1", []]]]);
+    assert.deepEqual(pick(step(moved(run)), "wait").map((act) => act.wait), ["still:car1"]);
+    for (const waited of [0, 61]) assert.deepEqual([landings(step(moved(run, undefined, waited))), synced(moved(run, undefined, waited))], [[], [["car1", "main1", []]]]);
   }
+  // Entries that wait come after the head, so that they cannot keep the car from landing: in a new car, and in one that is built again.
+  const more = (s: Snapshot, ...ids: number[]) => { for (const id of ids) { s.entries.push(entry(id, { state: "waiting", carId: null })); s.prs[id] = known(read(id)); } return s; };
+  assert.deepEqual(synced(more(moved(null), 3, 4)), [["car1", "main1", []]]);
+  const again = more(moved(null), 3, 4);
+  for (const one of again.entries.slice(2)) Object.assign(one, { state: "riding", carId: "1.2" });
+  again.cars.push(car("1.2", [3, 4], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  again.tips.push(tip("car2", check("test", "ok"), { behind: known("content") }));
+  again.prs[4] = known(read(4, { state: "closed" }));
+  assert.deepEqual(synced(again).map(([, sync, members]) => [sync, members]), [["main1", []], [undefined, [3]]]);
+  // A car above that held the head alone is not built a second time: git would find nothing to merge.
+  again.cars.push(car("1.3", [], "car3", { parent: "1.2", on: "car2", sync: commit("main1"), base: commit("car2+main1") }));
+  again.tips.push(tip("car3", check("test", "runs")));
+  assert.deepEqual(synced(again).map(([, sync, members]) => [sync, members]), [["main1", []], [undefined, [3]]]);
+  // While one car tests a head alone, the entries come with the next head.
+  const twiceMoved = more(moved(null), 3);
+  twiceMoved.head = known(commit("main2"));
+  twiceMoved.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
+  twiceMoved.tips.push(tip("car2", check("test", "runs"), { behind: known("content") }));
+  assert.deepEqual(synced(twiceMoved), [["car2", "main2", [3]]]);
+  twiceMoved.entries.pop();
+  assert.deepEqual(synced(twiceMoved), [["car2", "main2", []]]);
   // Nobody waits for it once a car above holds the head.
   const above = moved(null, undefined, 20);
   above.cars.push(car("1.2", [], "car2", { parent: "1.1", on: "car1", sync: commit("main1"), base: commit("car1+main1") }));
@@ -683,6 +705,17 @@ test("a car passed over a failure lands on a moved head only while that head has
   assert.deepEqual(pick(step(above), "answered").map((act) => act.wait), ["still:car1"]);
   // A green car has nothing to pass over, and lands on any head.
   assert.deepEqual(landings(step(moved(null, ["ok"]))), ["1.1"]);
+});
+
+test("a car takes entries up to its size, and an older one above it keeps so many when it is built again", () => {
+  const s = snapshot({ entries: [1, 2, 3].map((id) => entry(id, { state: "waiting", carId: null })) });
+  s.train.carSize = 2;
+  assert.deepEqual(untilCars(s).insert.map((one) => one.members), [[1, 2]]);
+  const large = oneCar(5, ["runs"]);
+  large.train.carSize = 2;
+  large.prs[2] = known(read(2, { state: "closed" }));
+  const { insert, waiting } = untilCars(large);
+  assert.deepEqual([insert.map((one) => one.members), waiting], [[[1, 3]], [4, 5]]);
 });
 
 test("over a base that breaks earlier a failed test is tried a few times more, not for ever, and a person hears what is known", () => {

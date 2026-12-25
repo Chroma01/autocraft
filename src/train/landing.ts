@@ -37,7 +37,7 @@ type Landing = { is: "yes"; pull: number; over: string[] } | { is: "no"; why: st
 
 /**
  * Whether the default branch still has every failure that this car is passed over. By a head that has moved since, only a full run of that
- * head can say so. "Wait": the run is to come. "Late": it did not come within its usual time, so the head is merged in and tested here.
+ * head can say so. "Wait": the run is to come. "Late": it did not come within its usual time. Meanwhile the head is merged in and tested here.
  */
 export function headAgrees(v: View, at: number): "yes" | "no" | "wait" | "late" | "unknown" {
   const [one, { head, tips, train, waits }] = [v.line[at], v.s];

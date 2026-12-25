@@ -81,8 +81,8 @@ export type Verdict = {
 export type Train = {
   /** Goes up with every write, so a car made at a version has an id nobody else can make. */
   version: number; format: number; paused: boolean; losses: number; branch: string;
-  /** `maySkip`: a check that only some cars run. */
-  depth: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
+  /** `depth`: runs at a time. `carSize`: entries of a new car at most. `maySkip`: a check that only some cars run. */
+  depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
@@ -94,9 +94,10 @@ export type Wait = {
 /**
  * Build one car locally and push its branch, before any row names it. `probe` adds an empty commit instead of entries: the time
  * the failure in question was first seen, written into the commit so that each question gets a run of its own. `again` (when the car it
- * replaces was made): the runs of the same commit do not count, so an empty commit under the entries gives the car another one.
+ * replaces was made): the runs of the same commit do not count, so an empty commit under the entries gives the car another one. `max`:
+ * how many entries to place; the others are left for a later car.
  */
-export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[]; again?: number };
+export type BuildInput = { on: string; sync: string | null; entries: number[]; probe: number | null; resolutions: string[]; again?: number; max?: number };
 /** Entries in none of the lists were left for a later car. A build that could place nothing for a passing reason is not done. */
 export type Built = {
   tip: Commit; base: Commit; sync: Commit | null; pin: string | null; placed: number[]; contained: number[];
