@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import "./scratch.ts";
+import { diffSize } from "../src/core/diff-size.ts";
 import { sensitiveReasons } from "../src/core/sensitive.ts";
 import { sensitiveReader } from "../src/core/sensitive-read.ts";
 import { loadOwners } from "../src/owners.ts";
@@ -47,4 +48,12 @@ test("an oversize change and a whole-file line-ending rewrite are off the merge 
   assert.ok(reasons.some((r) => r.includes("rewrites the line endings or formatting") && r.includes("src/big.rs")), "a CRLF conversion is churn");
   assert.ok(!reasons.some((r) => r.includes("cap")), "a line-ending change is no size");
   assert.deepEqual(sensitiveReasons(diff("src/lib.rs", ...lines(40, (i) => `x${i}();`)), "home-org"), [], "a small fix passes");
+});
+
+test("a line moved across unchanged context counts as a removal and an addition", () => {
+  const header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n";
+  const moved = header + "-start();\n finish();\n+start();\n";
+  const reindented = header + "-start();\n+  start();\n finish();\n";
+  assert.equal(diffSize(moved).lines, 2);
+  assert.equal(diffSize(reindented).lines, 0);
 });

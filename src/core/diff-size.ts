@@ -29,7 +29,11 @@ export function fileSize(f: FileDiff): { real: number; wsOnly: number } {
     removed = []; added = [];
   };
   for (const l of f.body) {
-    if (l.startsWith("@@ ")) { flush(); continue; }
+    // Only pair lines within a single run of edits. Moving a line past unchanged context changes the file.
+    if (l.startsWith("@@ ") || l.startsWith(" ")) {
+      if (removed.length || added.length) flush();
+      continue;
+    }
     const side = l[0];
     if (side !== "+" && side !== "-") continue;
     const norm = l.slice(1).replace(/\s+/g, "");
