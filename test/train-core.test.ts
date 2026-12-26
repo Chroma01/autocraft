@@ -1362,7 +1362,10 @@ test("in a repository that wants branches up to date, a green car lands behind c
   assert.deepEqual(synced(), [["car1", "main1", []]]);
   s.tips = [tip("car1", check("test", "ok"), { behind: known("commits") })];
   assert.deepEqual(landings(step(s)), ["1.1"]);
-  s.waits = [{ what: "merge:1.1", firstAt: NOW, tries: 1, nextAt: NOW + 60 * MIN, toldAt: null, last: { is: "refused", text: "not up to date" } }];
+  const refused = (tries: number) => [{ what: "merge:1.1", firstAt: NOW, tries, nextAt: NOW + 60 * MIN, toldAt: null, last: { is: "refused" as const, text: "not up to date" } }];
+  s.waits = refused(1);
+  assert.deepEqual(step(s), []);
+  s.waits = refused(2);
   assert.deepEqual(landings(step(s)), []);
   assert.deepEqual(synced(), [["car1", "main1", []]]);
 });

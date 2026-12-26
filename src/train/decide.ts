@@ -417,8 +417,8 @@ function formCar(v: View): boolean {
   if (train.paused || head.is !== "known" || (top && (!yes(v.s.rooted) || top.tip?.behind.is !== "known"))) return false;
   if (v.line.filter((one) => !runIsOver(one)).length >= train.depth || v.line.some((_, at) => unexplained(v, at))) return false;
   const behind = top?.tip?.behind.is === "known" ? top.tip.behind.value : "nothing";
-  // Commits that change no file count as up to date, unless GitHub has refused to merge a car that lacks them.
-  const refused = v.line.some(({ car }) => v.s.waits.some(({ what, last }) => what === `merge:${car.id}` && last?.is === "refused"));
+  // Commits that change no file count as up to date, unless the merge of a car that lacks them was refused twice: one refusal may pass.
+  const refused = v.line.some(({ car }) => v.s.waits.some(({ what, tries, last }) => what === `merge:${car.id}` && tries > 1 && last?.is === "refused"));
   const sync = behind === "content" || (yes(train.strict) && behind === "commits" && refused) ? head.value.sha : null;
   const alone = sync !== null && headFirst(v, v.line);
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
