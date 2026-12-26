@@ -121,9 +121,9 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     version: Number(st?.version ?? 0), format: FORMAT, losses: Number(st?.losses ?? 0), branch: repos[0]?.default_branch ?? "main",
     // The pipeline off is a pause: nothing lands, and nobody goes out for it.
     paused: !!st?.violation || !guard?.pipelineOn,
-    // Two runs in flight (design section 12); whether branches must be up to date is GitHub's to say (src/train/loop.ts).
+    // Three runs in flight: with a backlog, simulated days land about a fifth more than with two, for a fifth more runs per PR. Whether branches must be up to date is GitHub's to say (src/train/loop.ts).
     // PRs that pass alone can break each other, and each such pair costs its car a run: the more PRs, the more pairs.
-    depth: 2, carSize: 25, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null,
+    depth: 3, carSize: 25, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null,
   };
   // The commits the live cars stand on count too, also before anything was read of them.
   for (const { sha, tree } of lines.flatMap((c) => [c.tip, c.base, ...(c.sync ? [c.sync] : [])]))
