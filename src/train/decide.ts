@@ -49,9 +49,15 @@ function takeOut(v: View): boolean {
     const exit = read && exitOf(entry, read, v.s.train.branch);
     if (exit) putOut(v, entry, exit);
   }
+  const rest = () => v.s.entries.filter((one) => isLive(one) && !v.leaving.has(one.id));
+  // The culprits first: a conflict met on a car that holds one of them is no reason to go out.
+  for (const entry of rest()) {
+    const exit = named(v, entry);
+    if (exit) putOut(v, entry, exit);
+  }
   const met = eachOnce(usedNow(v).flatMap(({ result }) => result.conflicts));
-  for (const entry of v.s.entries.filter((one) => isLive(one) && !v.leaving.has(one.id))) {
-    const exit = unresolvable(v, entry, met) ?? named(v, entry);
+  for (const entry of rest()) {
+    const exit = unresolvable(v, entry, met);
     if (exit) putOut(v, entry, exit);
   }
   return false;
