@@ -41,6 +41,9 @@ function fakeCtx(db: Db, sliceMs: number, lines: string[]): StepContext {
 const tally = () => ({ sent: () => {}, answered: () => {}, asked: () => 0 });
 const jevFailedRows = async (db: Db) => (await db.all(db.k.selectFrom("classify_state").select("number").where("kind", "=", "jev_failed"))).length;
 
+/** A wait that ends after midnight UTC names its day too. */
+const WAIT_LINE = /Jev is rate limiting; retry at (\d{4}-\d\d-\d\d )?\d\d:\d\d/;
+
 test("a rate-limited classify pass sends no chunk until the wait ends, then Jev classifies the items it left", { timeout: 30_000 }, async () => {
   const db = await fresh();
   const calls: { at: number; waitEnd: number | null }[] = [];
@@ -63,7 +66,7 @@ test("a rate-limited classify pass sends no chunk until the wait ends, then Jev 
   const verdicts = await db.all(db.k.selectFrom("classifications").select(["number", "classifier"]));
   assert.deepEqual(verdicts.map((v) => v.classifier), ["jev", "jev", "jev"]);
   assert.equal(await jevFailedRows(db), 0, "a rate-limited item is not a failed one");
-  assert.ok(lines.some((l) => /Jev is rate limiting; retry at \d\d:\d\d/.test(l)), "the wait is logged by name");
+  assert.ok(lines.some((l) => WAIT_LINE.test(l)), "the wait is logged by name");
   assert.equal(await jevRateLimit(db), null, "a call that answered ends the wait's series");
 });
 
@@ -81,7 +84,7 @@ test("a wait past the job's slice ends the pass, leaving the items for Jev in th
   assert.equal(calls, 1, "no further call after the 429");
   assert.equal(await jevFailedRows(db), 0);
   assert.equal(await jevAvailable(db), true, "a rate limit is not an outage, so nothing goes to Haiku alone");
-  assert.ok(lines.some((l) => /Jev is rate limiting; retry at \d\d:\d\d/.test(l)));
+  assert.ok(lines.some((l) => WAIT_LINE.test(l)));
 });
 
 test("a wait lengthened past the slice while the job sleeps ends the pass instead of sleeping on", { timeout: 30_000 }, async () => {
