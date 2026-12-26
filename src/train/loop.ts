@@ -7,11 +7,13 @@ import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { decide } from "./decide.ts";
 import { landingBar } from "./eligible.ts";
+import { heldNotes } from "./landing.ts";
 import { withRequired, type Expected } from "./expected.ts";
 import type { Outside, Result, Rows } from "./io.ts";
 import type { Parts } from "./parts.ts";
 import { toldOf } from "./told.ts";
 import type { Action, Answer, PrRead, Snapshot, Tip } from "./types.ts";
+import { look as lineOfCars } from "./view.ts";
 
 export type StepOptions = Parts & {
   log: (line: string) => void;
@@ -57,6 +59,8 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     await store.results(db, rows, [{ is: "violation", text: broken }], now);
     return { again: false, light: false, wakeAt: null, queue };
   }
+  const { notes } = rows;
+  for (const [car, text] of heldNotes(lineOfCars(snapshot, now), actions)) if (car in notes && text !== notes[car]) seen.push({ is: "note", car, text });
   let after: Rows = rows;
   if (actions.length) {
     for (const a of actions) if (a.do !== "wait" && a.do !== "answered") o.log(`merge train ${repo}: ${lineOf(a)}`);

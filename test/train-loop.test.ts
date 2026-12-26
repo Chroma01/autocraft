@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, test } from "node:test";
-import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
+import { REPO_SETTINGS, saveSettings, setStageLimit } from "../src/data/control/index.ts";
 import { getBatch, loadTrain, openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { admit, load, loadTrainHealth, setEngine, store, type Loaded } from "../src/data/train/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
@@ -133,6 +133,34 @@ test("approved PRs ride in one car that lands with one merge, and the merge reco
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_batches WHERE state = 'merged' AND train_car IS NOT NULL"), 1);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_batch_prs"), 3);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_entries WHERE state = 'landed'"), 3);
+});
+
+test("a car that passed and does not land says why on its row, written once, until it lands", async () => {
+  const w = await setup([1], "new");
+  const { gh, parts } = outside();
+  let refuses = true;
+  const act: Act = {
+    perform: async (actions, ...rest) => {
+      const merges = refuses ? actions.filter((a) => a.do === "merge") : [];
+      return [...await parts.act.perform(actions.filter((a) => !merges.includes(a as never)), ...rest), ...merges.map((a) => ({ is: "wait", wait: a.wait, answer: { is: "refused", reason: "a review is missing" } }) as const)];
+    },
+  };
+  const on = { ...parts, act };
+  const row = async () => (await w.db.prepare("SELECT state, summary FROM merge_batches WHERE train_car IS NOT NULL").get<{ state: string; summary: string | null }>())!;
+  const version = () => count(w, "SELECT version AS n FROM train_state");
+  await setStageLimit(w.db, "merge", 0, "test");
+  await passes(w, on, gh, 6);
+  assert.match((await row()).summary ?? "", /daily limit/);
+  assert.match(await queueText(w.db, "app", new Date(gh.now)), /does not land: the daily limit/);
+  const before = await version();
+  await passes(w, on, gh, 3);
+  assert.equal(await version(), before, "a pass that learns nothing new writes nothing");
+  await setStageLimit(w.db, "merge", null, "test");
+  await passes(w, on, gh, 3);
+  assert.match((await row()).summary ?? "", /GitHub refused the merge: a review is missing/);
+  refuses = false;
+  await passes(w, on, gh, 8);
+  assert.deepEqual({ ...await row() }, { state: "merged", summary: null });
 });
 
 test("a step that read before another one wrote writes nothing, but what its finished work came to is kept", async () => {

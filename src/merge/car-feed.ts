@@ -1,10 +1,11 @@
 // What a merge car shows beside its checks: its timeline (oldest first) and the one line saying what it waits on now. Both are worked
 // out when read, from the car's row, its stored checks, its ejections and the members' `left-car` events, so neither can go stale the
-// way a stored summary can. Pure except `carFeeds`, which reads. Read by the dashboard's queue (src/dash/api/v2/queue.ts), the
+// way a stored summary can; only why a car that passed does not land is the note its train keeps current (`held`). Pure except `carFeeds`, which reads. Read by the dashboard's queue (src/dash/api/v2/queue.ts), the
 // MCP tool list_merge_queue and `merge queue` (src/merge/cli.ts).
 import type { Db } from "../db/index.ts";
 import { loadCarLeaves, loadEjections } from "../data/merge/index.ts";
 import { ciReportBoundMs } from "../item/contract.ts";
+import { HELD_NOTE } from "../train/landing.ts";
 import { CONFLICT_NOTE, SILENT_NOTE, UNREPORTED_NOTE } from "./train/ci.ts";
 import type { Car, CarCheck, Ejection } from "./train/types.ts";
 
@@ -13,7 +14,7 @@ import type { Car, CarCheck, Ejection } from "./train/types.ts";
  * `no-report` (no check reported yet, or only ones that are not the car's CI; the report bound ends at `until`, null while the car's
  * PR conflicts with the default branch, which no bound ends), `checks` (the checks in `pending` have not ended, required
  * ones first), `unreported` (the repo's required checks `names` never report on cars), `landing` (every check ended; the next pass
- * decides), `culprit` (a job failed and the train finds which PR caused it), `fixing` (a job failed with no PR named in the log, and
+ * decides), `held` (its checks pass, and `why` keeps it from landing; null: not for this reader), `culprit` (a job failed and the train finds which PR caused it), `fixing` (a job failed with no PR named in the log, and
  * the model triage of the car, which fixes it where the fix is clear, runs in task `task`), `failed` (a job failed), `green` (it lands next).
  */
 export type CarWait =
@@ -22,6 +23,7 @@ export type CarWait =
   | { kind: "checks"; pending: string[] }
   | { kind: "unreported"; names: string[] }
   | { kind: "landing" }
+  | { kind: "held"; why: string | null }
   | { kind: "culprit"; job: string | null }
   | { kind: "fixing"; job: string | null; task: number | null }
   | { kind: "failed"; job: string | null }
@@ -31,6 +33,7 @@ const done = (c: CarCheck): boolean => c.status === "completed";
 
 /** What the car waits on now. `phase` is the car's phase (queue-view.ts carPhase); `ciMs` the repo's CI time. Pure. */
 export function waitOf(car: Pick<Car, "state" | "prAt" | "createdAt" | "summary" | "failedJob" | "fixTask">, phase: "building" | "running" | "green" | "failed" | "culprit" | "fixing", checks: readonly CarCheck[], ciMs: number): CarWait {
+  if (car.summary?.startsWith(HELD_NOTE)) return { kind: "held", why: car.summary.slice(HELD_NOTE.length).replace(/^: /, "") };
   if (phase === "culprit") return { kind: "culprit", job: car.failedJob };
   if (phase === "fixing") return { kind: "fixing", job: car.failedJob, task: car.fixTask };
   if (phase === "failed") return { kind: "failed", job: car.failedJob };
@@ -55,6 +58,7 @@ export function waitText(w: CarWait): string {
     case "checks": return `waiting for ${w.pending.slice(0, 3).join(", ")}${w.pending.length > 3 ? ` and ${w.pending.length - 3} more` : ""}`;
     case "unreported": return `a required check never reports on cars: ${w.names.join(", ")}`;
     case "landing": return "every check ended; the next pass lands it";
+    case "held": return w.why === null ? HELD_NOTE : `${HELD_NOTE}: ${w.why}`;
     case "culprit": return `${w.job ?? "a job"} failed; finding which PR caused it`;
     case "fixing": return `${w.job ?? "a job"} failed with no PR named in the log; ${w.task !== null ? `a model triages it in task #${w.task}` : "a model triage is asked"}`;
     case "failed": return `${w.job ?? "a job"} failed`;

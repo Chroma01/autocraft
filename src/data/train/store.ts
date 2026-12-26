@@ -179,6 +179,7 @@ function resultStatements(m: Maker, rows: Rows, all: readonly Result[], now: num
     ...update("merge_batches", "commit_sha", pulls, { key: "text", number: "bigint", opened: "text" }, (eb) => ({ state: eb.case().when("merge_batches.state", "=", "checking").then("open").else(eb.ref("merge_batches.state")).end(), pr_number: eb.ref("v.number"), pr_at: eb.ref("v.opened") }),
       // Also of a car that ended meanwhile: the intake knows a car's pull request by this row.
       (q) => q.where("merge_batches.train_car", "is not", null).where("merge_batches.pr_number", "is", null)),
+    ...update("merge_batches", "train_car", those(all, "note").map((r) => ({ key: r.car, text: r.text })), { key: "text", text: "text" }, (eb) => ({ summary: eb.ref("v.text") }), (q) => q.where("merge_batches.state", "in", ACTIVE)),
     ...update("train_entries", "id", those(all, "read").map((r) => ({ key: r.entry, read: JSON.stringify(r.read) })), { key: "bigint", read: "text" }, (eb) => ({ read: eb.ref("v.read") })),
     ...(checks ? [k.updateTable("train_state").set({ checks: JSON.stringify(checks.expected) }).where("repo", "=", repo)] : []),
     ...(head ? [k.updateTable("train_state").set({ seen_head: head.sha }).where("repo", "=", repo)] : []),

@@ -53,6 +53,8 @@ export type Result =
   /** The loop's own: the head, the checks a car must pass, and an invariant that did not hold. */
   | { is: "checks"; expected: Expected }
   | { is: "head"; sha: string }
+  /** Why a car whose checks pass does not land (landing.ts heldNotes), where that differs from what its row says. */
+  | { is: "note"; car: string; text: string | null }
   | { is: "violation"; text: string };
 
 /** The branch of a car, named after its tip, so that pushing it twice changes nothing. */
