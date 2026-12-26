@@ -74,7 +74,8 @@ export function mayLand(v: View, at: number): Landing {
   if (yes(conflict)) return { is: "no", why: "it conflicts with the default branch" };
   if (train.paused) return { is: "no", why: "the train is paused" };
   if (train.dailyLimit !== null && landedToday >= train.dailyLimit) return { is: "no", why: "the daily limit is reached" };
-  const upToDate = no(train.strict) || (behind.is === "known" && behind.value === "nothing");
+  // A rule that wants branches up to date compares files: GitHub merges a pull request that lacks only commits which change none.
+  const upToDate = no(train.strict) || (behind.is === "known" && behind.value !== "content");
   if (yes(train.strict) && behind.is === "known" && !upToDate) return { is: "no", why: "GitHub wants it up to date" };
   const agrees = headAgrees(v, at);
   if (agrees === "no" || agrees === "late") return { is: "no", why: "the default branch may have repaired what it is passed over" };
