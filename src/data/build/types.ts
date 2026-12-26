@@ -33,6 +33,8 @@ export const WARM_STEP = "warm";
 export const BUILD_CHECK_STEP = "ci-build-test";
 /** The step of AutoCraft CI's build tasks (src/autoci): a repo's CI on a PR or default-branch head. */
 export const AUTOCRAFT_CI_STEP = "autocraft-ci";
+/** The merge train's check of a car's tip (src/train/car-check.ts). */
+export const CAR_CHECK_STEP = "car-check";
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */

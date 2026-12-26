@@ -106,12 +106,21 @@ export type Built = {
   /** `key` is the hash of the conflicting contents; `personOnly`: only a person may write one of the files. */
   conflicts: { entry: number; key: string; personOnly: boolean }[];
 };
+export type CarChecked = {
+  /** Steps that ran to their end. */
+  ran: ("fmt" | "lint" | "tests")[];
+  /** `file`: path in the repository, null if the log names none. `name`: the test, lint or error code. `text`: the first lines, at most 1000 characters. */
+  failed: { step: "fmt" | "lint" | "tests"; file: string | null; line: number | null; name: string; text: string }[];
+  /** build_tasks.id, for the log. */
+  task: number;
+};
 /** Work of a model, a sandbox or git, keyed by content. Results never change; an unknown leaves the job wanted. */
 export type Job = { key: string; requestedAt: number } & (
   | { kind: "build"; input: BuildInput; result: Built | null }
   /** `after`: the build that met the conflict again although it was given the resolution before. */
   | { kind: "resolution"; input: { entry: number; key: string; after?: string }; result: { resolved: boolean; why: string } | null }
   | { kind: "diagnosis"; input: { sha: string; signature: string; check: string }; result: "verdict written" | null }
+  | { kind: "car check"; input: { sha: string; on: string }; result: CarChecked | null }
 );
 
 /** Comments (`pr` set) and notices to the maintainers. The key is unique, so each is sent once. */
