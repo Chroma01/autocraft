@@ -36,6 +36,15 @@ export function decide(s: Snapshot, now: number): Action[] {
   return v.acts;
 }
 
+/** Where the check of the build pods is only watched: whom it would take out in this step if it counted. */
+export function watchedOuts(s: Snapshot, now: number): { entry: Entry; exit: Exit }[] {
+  if (s.train.carCheck !== "watch") return [];
+  return decide({ ...s, train: { ...s.train, carCheck: "on" } }, now).flatMap((act) => {
+    const entry = act.do === "out" && act.exit.failure && isCarCheck(act.exit.failure.signature) ? s.entries.find(({ id }) => id === act.entry) : undefined;
+    return entry && act.do === "out" ? [{ entry, exit: act.exit }] : [];
+  });
+}
+
 // ---- entries that go out ----
 
 /** The nine reasons, and PRs merged by hand. The line itself changes in replaceDeadCar. */

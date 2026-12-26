@@ -33,7 +33,10 @@ const failureOf = (one: Found) => `\n${nameOf(one)}`;
 
 /** One check per commit, whatever became of the cars that had it. */
 export const checkOf = (jobs: readonly Job[], sha: string): Checking | undefined => jobs.find((job): job is Checking => job.kind === "car check" && job.input.sha === sha);
-const foundIn = (v: View, { tip }: Car): Found[] => checkOf(v.s.jobs, tip.sha)?.result?.failed ?? [];
+/** All that failed in the check of this car, whoever brought it. */
+const foundIn = (v: View, { tip }: Car): Found[] => { const { failed = [], others = [] } = checkOf(v.s.jobs, tip.sha)?.result ?? {}; return [...failed, ...others]; };
+/** The jobs that nobody asks for without the check. */
+export const isOfCheck = (job: Job): boolean => job.kind === "car check" || (job.kind === "diagnosis" && isCarCheck(job.input.signature));
 /** What the check found in this car, in the form of failuresIn. */
 export const checkedFailures = (v: View, car: Car): string[] => (v.s.train.carCheck === "on" ? foundIn(v, car).map(failureOf) : []);
 
@@ -109,9 +112,10 @@ const place = ({ file, line }: Found) => (file ? `${file}${line === null ? "" : 
 /** One failure in a few words. */
 export const inShort = (one: Found): string => [`${STEPS[one.step]}:`, place(one), one.step === "fmt" ? null : one.name].filter(Boolean).join(" ").replace(/\s+/g, " ").slice(0, 200);
 
+/** For a place between backticks in a comment: what a pull request wrote cannot end it. */
+export const code = (text: string): string => text.replace(/`+/g, "'");
 /** For the author: where each failure is, and how its error begins. */
 function textOf(found: readonly Found[]): string {
-  const code = (text: string) => text.replace(/`+/g, "'");
   const shown = found.slice(0, SHOWN).map((one) => `- \`${code(inShort(one))}\`\n\n  \`\`\`text\n${code(one.text).split("\n").slice(0, LINES).map((line) => `  ${line}`).join("\n")}\n  \`\`\``);
   const more = found.length > SHOWN ? [`and ${found.length - SHOWN} more`] : [];
   return ["A check of its car found:", ...shown, ...more].join("\n");

@@ -3,7 +3,7 @@
 import { holdJobs, jobWait, keepResults } from "../data/train/index.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 import type { Reach } from "./ask.ts";
-import { isCarCheck } from "./car-check-rules.ts";
+import { isOfCheck } from "./car-check-rules.ts";
 import { known, unknown } from "./git.ts";
 import type { Result, Rows } from "./io.ts";
 import type { Done } from "./judge.ts";
@@ -22,7 +22,6 @@ const WRITES = 10;
 function wantedIn(rows: Rows): (job: Job) => boolean {
   const conflicts = new Set(usedBuilds(rows, rows.seenHead).flatMap(({ result }) => result.conflicts).map(({ entry, key }) => `${entry} ${key}`));
   const live = (id: number) => rows.entries.some((entry) => entry.id === id && (entry.state === "waiting" || entry.state === "riding"));
-  const isOfCheck = (job: Job) => job.kind === "car check" || (job.kind === "diagnosis" && isCarCheck(job.input.signature));
   return (job) => isOfCheck(job) && !rows.train.carCheck ? false : job.kind === "build" ? job.input.entries.every(live) : job.kind === "resolution" ? live(job.input.entry) && conflicts.has(`${job.input.entry} ${job.input.key}`) : rows.cars.some((car) => car.tip.sha === job.input.sha);
 }
 

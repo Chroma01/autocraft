@@ -88,14 +88,16 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   const suspects = chain.entries.flatMap((entry) => { const own = made.get(entry.sha); return own ? [{ entry, commit: own.commit, files: own.files, near: near(own.files) }] : []; }).toSorted((a, b) => b.near - a.near || b.files.length - a.files.length).slice(0, SUSPECTS);
   if (!suspects.length) return known([{ is: "verdict", verdict: verdictOf({ suspects: [], flake: null }, [], input, Date.now()) }]);
   const items = await loadItems(db, suspects.map(({ entry }) => ({ repo: rows.repo, number: entry.pr })), "card");
-  const prs: CulpritAsk["prs"] = [];
+  const prs: CulpritAsk["prs"] = [], unseen = new Set<number>();
   for (const { entry, commit, files } of suspects.toSorted((a, b) => a.entry.seq - b.entry.seq)) {
     const diff = await git.git.git(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", `${commit}^1`, commit]);
+    if (diff.code !== 0 || diff.signal) unseen.add(entry.id);
     prs.push({ number: entry.pr, car: 1, title: items.get(refKey(rows.repo, entry.pr))?.title ?? "", files, diff: diff.code === 0 && !diff.signal ? diff.stdout : "[diff unavailable]" });
   }
-  const id = await calls.ask(db, { ref: `${rows.repo}#${prs.map((pr) => pr.number).join("+")}`, repo: rows.repo, checks: [{ car: 1, name: input.check, steps }], prs });
+  const id = await calls.ask(db, { ref: `${rows.repo}#${prs.map((pr) => pr.number).join("+")}`, repo: rows.repo, checks: [{ car: 1, name: input.check, steps }], prs, ...(ofPods && { forgeable: true }) });
   // The PRs below are read too, so that the model may say that the car brought the failure with it: then none of its own is named.
-  const blamable = ofPods ? ownEntries(rows, input.sha, chain.entries, merges) : suspects.map(({ entry }) => entry);
+  // Their log is no evidence by itself, so nobody is named whose diff the model was not shown.
+  const blamable = ofPods ? ownEntries(rows, input.sha, chain.entries, merges).filter(({ id }) => !unseen.has(id)) : suspects.map(({ entry }) => entry);
   for (;; await pause(LOOK_EVERY_MS)) {
     const read = await calls.read(db, id, prs.map((pr) => pr.number));
     if (read.state === "waiting") continue;

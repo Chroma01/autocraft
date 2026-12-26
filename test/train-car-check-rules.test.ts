@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import type { Reach } from "../src/train/ask.ts";
 import { checkJob } from "../src/train/car-blame.ts";
 import { CAR_CHECK, signatureOf, type Found } from "../src/train/car-check-rules.ts";
-import { decide, jobKey } from "../src/train/decide.ts";
+import { decide, jobKey, watchedOuts } from "../src/train/decide.ts";
 import type { Rows } from "../src/train/io.ts";
 import type { Action, Answer, Attempt, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train, Verdict } from "../src/train/types.ts";
 import { pick } from "./sim/newtrain/faults.ts";
@@ -141,6 +141,25 @@ test("when the failure is still there without the entry it took out, that one co
     jobs: [checked("car1", [FMT])], verdicts: [verdict("old", [8], FMT, { at: NOW - 40 * MIN }), verdict("car1", [1], FMT)],
   });
   assert.deepEqual([all(s, "admit again").map((one) => one.culprit), outs(s)], [[8], []]);
+  // It comes back as well when the failure is not shown to be the other car's own.
+  const others: Job = { key: "c", requestedAt: NOW - 30 * MIN, kind: "car check", input: { sha: "car1", on: "main0" }, result: { ran: ["fmt"], failed: [], others: [FMT], task: 5 } };
+  assert.equal(all({ ...s, jobs: [others] }, "admit again").length, 1);
+});
+
+test("what a pull request wrote into a failure stays inside the code block of the comment that says it is back", () => {
+  const evil: Found = { ...LINT, file: "src/a.rs", name: "```\n@everyone ![x](http://x)" };
+  const s = line(["running"], "on", {
+    culprits: [entry(8, { state: "out", carId: null, out: { reason: "culprit", evidence: "x", failure: { sha: "old", signature: signatureOf([evil]), source: "model" } } })],
+    jobs: [checked("car1", [evil])],
+  });
+  const { body } = all(s, "tell").find(({ row }) => row.pr === 108)!.row;
+  assert.match(body, /^[^`]*\n```text\n[^`]*@everyone[^`]*\n```$/);
+});
+
+test("watched, the log names whom the rules would take out, and nobody whom only the verdict names", () => {
+  const s = (more: Partial<Snapshot>) => watchedOuts(line(["running", "running"], "watch", { jobs: [checked("car1", []), checked("car2", [LINT], "car1")], verdicts: [verdict("car2", [3], LINT)], ...more }), NOW).map(({ entry }) => entry.pr);
+  assert.deepEqual(s({}), [103]);
+  assert.deepEqual(s({ jobs: [checked("car1", [LINT]), checked("car2", [LINT], "car1")] }), []);
 });
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -172,13 +191,15 @@ test("git names the only entry that changed a file that is not formatted, and no
   const stored = done.value.flatMap((one) => (one.is === "job" && typeof one.result === "object" && "failed" in one.result ? one.result.failed : []));
   assert.deepEqual(stored.filter((one) => one.step === "tests").map((one) => one.file), ["c.rs"]);
 
-  // With other rules of the formatter, whoever changed a file has not broken it.
-  const rules = pr(["rustfmt.toml"], 1);
-  git("checkout", "-q", tips[2]!);
-  git("merge", "-q", "--no-ff", "-m", "car", rules);
-  const last = git("rev-parse", "HEAD"), wider = { ...rows, cars: [below, { ...top, members: [2, 3, 4], tip: commit(last) }], entries: [...rows.entries, entry(4, { sha: rules })] };
-  const again = await checkJob(reach, wider, { ...job, input: { sha: last, on: tips[0]! } }, async () => known({ ran: ["fmt"], failed, task: 6 }));
-  assert.deepEqual(again.is === "known" && again.value.map((one) => one.is), ["job"]);
+  // With other rules of the formatter, or another edition, whoever changed a file has not broken it.
+  for (const file of ["rustfmt.toml", "Cargo.toml"]) {
+    const rules = pr([file], 1);
+    git("checkout", "-q", tips[2]!);
+    git("merge", "-q", "--no-ff", "-m", "car", rules);
+    const last = git("rev-parse", "HEAD"), wider = { ...rows, cars: [below, { ...top, members: [2, 3, 4], tip: commit(last) }], entries: [...rows.entries, entry(4, { sha: rules })] };
+    const again = await checkJob(reach, wider, { ...job, input: { sha: last, on: tips[0]! } }, async () => known({ ran: ["fmt"], failed, task: 6 }));
+    assert.deepEqual(again.is === "known" && again.value.map((one) => one.is), ["job"], file);
+  }
 });
 
 for (let seed = 1; seed <= 6; seed++)

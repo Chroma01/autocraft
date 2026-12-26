@@ -5,7 +5,7 @@ import type { Db } from "../db/index.ts";
 import { admit, cleared, MERGE_OFF, deliver, load, store, type Loaded } from "../data/train/index.ts";
 import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
-import { decide } from "./decide.ts";
+import { decide, watchedOuts } from "./decide.ts";
 import { landingBar } from "./eligible.ts";
 import { heldNotes } from "./landing.ts";
 import { withRequired, type Expected } from "./expected.ts";
@@ -59,6 +59,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     await store.results(db, rows, [{ is: "violation", text: broken }], now);
     return { again: false, light: false, wakeAt: null, queue };
   }
+  tellWatched(db, repo, snapshot, now, o.log);
   const { notes } = rows;
   for (const [car, text] of heldNotes(lineOfCars(snapshot, now), actions)) if (car in notes && text !== notes[car]) seen.push({ is: "note", car, text });
   let after: Rows = rows;
@@ -79,6 +80,19 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
   const light = !undelivered && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
   return { again, light, wakeAt: nextAt(rows, actions, started), queue };
+}
+
+/** By database and repo: what the last step has logged. Whom the check would take out rides on, so each later step finds the same. */
+const watched = new WeakMap<Db, Map<string, Set<string>>>();
+function tellWatched(db: Db, repo: string, snapshot: Snapshot, now: number, log: StepOptions["log"]): void {
+  if (snapshot.train.carCheck !== "watch") return;
+  const mine = watched.get(db) ?? watched.set(db, new Map()).get(db)!, before = mine.get(repo), outs = new Set<string>();
+  for (const { entry, exit } of watchedOuts(snapshot, now)) {
+    const key = `${entry.id} ${exit.failure?.sha} ${exit.failure?.signature}`;
+    outs.add(key);
+    if (!before?.has(key)) log(`merge train ${repo}: with its check of cars on, #${entry.pr} would go out: ${exit.evidence.replace(/\s+/g, " ").slice(0, 400)}`);
+  }
+  mine.set(repo, outs);
 }
 
 /** The snapshot decide reads: the rows, with what the outside says now. */

@@ -1,6 +1,6 @@
 // PRs that went out for a failure and turn out not to have caused it: they come back.
 import type { Entry } from "./types.ts";
-import { asCarCheck, checkedFailures } from "./car-check-rules.ts";
+import { asCarCheck, checkedFailures, code } from "./car-check-rules.ts";
 import { baselineOf, failedOnce, failuresIn, goneSince, lastIsOwn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
 
@@ -55,5 +55,5 @@ function admitAgain(v: View, culprit: Entry, signature: string, why: string): vo
   if (v.s.entries.some((entry) => entry.pr === culprit.pr && isLive(entry))) return;
   if (v.acts.some((act) => act.do === "admit again" && act.culprit === culprit.id)) return;
   v.acts.push({ do: "admit again", culprit: culprit.id, cleared: [...culprit.cleared, signature], why });
-  tell(v, `cleared:${culprit.id}`, culprit.pr, `Back in the merge train: ${why}.\n${signature}`, why);
+  tell(v, `cleared:${culprit.id}`, culprit.pr, `Back in the merge train: ${why}.\n\`\`\`text\n${code(signature.trim())}\n\`\`\``, why);
 }
