@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
 import { FOR_GOOD, MISSING, due, tried, unanswered } from "../src/train/retry.ts";
-import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
+import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Verdict, Wait } from "../src/train/types.ts";
 import type { Rows } from "../src/train/io.ts";
 import { Running } from "../src/train/running.ts";
 
@@ -232,6 +232,22 @@ test("a conflict takes an entry out only when nothing can resolve it", () => {
   assert.deepEqual(outs(step(s(false, false))), [[2, "conflict"]]);
   assert.deepEqual(pick(step(s(false, null)), "job").map(({ job }) => job.kind), ["resolution"]);
   assert.deepEqual(pick(step(s(false, true)), "job").flatMap(({ job }) => (job.kind === "build" ? [job.input.resolutions] : [])), [["k"]]);
+});
+
+test("a conflict met on a car takes nobody out in the step that takes out the car's culprit", () => {
+  const conflicts = [{ entry: 3, key: "k", personOnly: true }];
+  const met: Job = {
+    kind: "build", key: "b", requestedAt: NOW, input: { on: "car1", sync: null, entries: [3], probe: null, resolutions: [], max: 1000 },
+    result: { tip: commit("b"), base: commit("car1"), sync: null, pin: null, placed: [], contained: [], conflicts },
+  };
+  const s = (verdicts: Verdict[]) => {
+    const one = oneCar(2, [["t1"]], { jobs: [met], verdicts });
+    one.entries.unshift(entry(3, { state: "waiting", carId: null }));
+    one.prs[3] = known(read(3));
+    return one;
+  };
+  assert.deepEqual(outs(step(s([]))), [[3, "conflict"]]);
+  assert.deepEqual(outs(step(s([verdict("car1", [2])]))), [[2, "culprit"]]);
 });
 
 test("a conflict met beside an entry that is gone takes nobody out and holds nobody up; met without it, it counts", () => {
