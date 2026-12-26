@@ -33,7 +33,7 @@ export function finishLanding(v: View): boolean {
   return true;
 }
 
-type Landing = { is: "yes"; pull: number; over: string[] } | { is: "no"; why: string } | { is: "stale"; entries: number[] } | { is: "unknown" };
+type Landing = { is: "yes"; pull: number; over: string[] } | { is: "no"; why: string } | { is: "stale"; entries: number[] } | { is: "unknown"; why: string };
 
 /**
  * Whether the default branch still has every failure that this car is passed over. By a head that has moved since, only a full run of that
@@ -53,23 +53,26 @@ export function headAgrees(v: View, at: number): "yes" | "no" | "wait" | "late" 
   return v.now - since >= usual ? "late" : "wait";
 }
 
+/** PRs by number, the first few of a long list. */
+const named = (prs: (number | undefined)[]) => `${prs.slice(0, 3).map((pr) => `#${pr}`).join(", ")}${prs.length > 3 ? ` and ${prs.length - 3} more` : ""}`;
+
 /** The five conditions of a landing. "No" is a known fact against it. */
 export function mayLand(v: View, at: number): Landing {
   const { train, rooted, landedToday, prs } = v.s;
   const one = v.line[at];
-  if (!one?.reading || one.tip?.pull.is !== "known") return { is: "unknown" };
+  if (!one?.reading || one.tip?.pull.is !== "known") return { is: "unknown", why: "its checks cannot be read now" };
   const pull = one.tip.pull.value;
   const { conflict, behind } = one.tip;
   const bars = v.line.slice(0, at + 1).flatMap(({ car }) => car.members).map((id) => {
     const entry = entryOf(v, id);
-    return { id, bar: entry ? landingBar(entry, prs[id], train.branch, v.now) : ("unknown" as const) };
+    return { id, pr: entry?.pr, bar: entry ? landingBar(entry, prs[id], train.branch, v.now) : ("unknown" as const) };
   });
   const exit = bars.find(({ id, bar }) => bar === "exit" || isOut(v, id));
-  if (!one.reading.passes && baseUnknown(v, at)) return { is: "unknown" };
+  if (!one.reading.passes && baseUnknown(v, at)) return { is: "unknown", why: "the checks of the default branch cannot be read now" };
   if (!one.reading.passes) return { is: "no", why: "its checks do not pass" };
   if (pull?.state !== "open") return { is: "no", why: "its pull request is not open" };
   if (pull.turned) return { is: "no", why: "its runs may have tested another branch" };
-  if (exit) return { is: "no", why: `entry ${exit.id} may not land` };
+  if (exit) return { is: "no", why: `${named([exit.pr])} may not land` };
   if (no(rooted)) return { is: "no", why: "the default branch was rewound under it" };
   if (yes(conflict)) return { is: "no", why: "it conflicts with the default branch" };
   if (train.paused) return { is: "no", why: "the train is paused" };
@@ -78,9 +81,16 @@ export function mayLand(v: View, at: number): Landing {
   const upToDate = no(train.strict) || (behind.is === "known" && behind.value !== "content");
   if (yes(train.strict) && behind.is === "known" && !upToDate) return { is: "no", why: "GitHub wants it up to date" };
   const agrees = headAgrees(v, at);
-  if (agrees === "no" || agrees === "late") return { is: "no", why: "the default branch may have repaired what it is passed over" };
-  if (agrees !== "yes") return { is: "unknown" };
-  if (!yes(rooted) || !no(conflict) || !upToDate || bars.some(({ bar }) => bar === "unknown")) return { is: "unknown" };
+  const over = [...new Set(one.reading.over.filter(({ repeats }) => !repeats).map(({ check }) => check))].join(", ");
+  if (agrees === "no" || agrees === "late") return { is: "no", why: `the default branch may have repaired ${over}, which failed here` };
+  if (agrees === "wait") return { is: "unknown", why: `the default branch has not finished ${over}, which failed here` };
+  const unread = bars.filter(({ bar }) => bar === "unknown").map(({ pr }) => pr);
+  const open = [
+    ...(agrees === "yes" ? [] : [`whether the default branch still fails ${over}`]), ...(yes(rooted) ? [] : ["whether the default branch was rewound"]),
+    ...(no(conflict) ? [] : ["whether it conflicts with the default branch"]), ...(upToDate ? [] : ["whether GitHub wants it up to date"]),
+    ...(unread.length ? [`whether ${named(unread)} may land`] : []),
+  ];
+  if (open.length) return { is: "unknown", why: `it is not known ${open.join(", ")}` };
   const stale = bars.filter(({ bar }) => bar === "stale").map(({ id }) => id);
   return stale.length ? { is: "stale", entries: stale } : { is: "yes", pull: pull.number, over: one.reading.over.map(({ check }) => check) };
 }
@@ -109,4 +119,28 @@ export function land(v: View): boolean {
     return true;
   }
   return false;
+}
+
+/** How the note of a car begins whose checks pass and that does not land (merge_batches.summary). */
+export const HELD_NOTE = "Passed, but does not land";
+
+/** The note of each car of the line after `acts`; null: nothing holds it. A car whose checks cannot be read now has none here, so its last one stays. */
+export function heldNotes(v: View, acts: View["acts"]): Map<string, string | null> {
+  const after: View = { ...v, acts };
+  const ended = new Set(acts.flatMap((act) => (act.do === "landed" ? act.cars : act.do === "cars" ? act.retire.map(({ car }) => car) : [])));
+  return new Map(v.line.flatMap(({ car, reading }, at) => {
+    if (!reading || ended.has(car.id)) return [];
+    const why = reading.passes ? heldBy(after, at, car) : null;
+    return [[car.id, why && `${HELD_NOTE}: ${why.replace(/\s+/g, " ").slice(0, 300)}`] as const];
+  }));
+}
+
+function heldBy(v: View, at: number, car: Car): string | null {
+  const rule = mayLand(v, at);
+  if (rule.is === "no") return rule.why;
+  const last = (what: string) => v.s.waits.find((wait) => wait.what === `${what}:${car.id}`)?.last;
+  const merged = last("merge");
+  if (merged) return merged.is === "refused" ? `GitHub refused the merge: ${merged.text}` : `the merge did not go through: ${merged.text}`;
+  if (rule.is === "unknown") return rule.why;
+  return rule.is === "stale" && last("read") ? `${named(rule.entries.map((id) => entryOf(v, id)?.pr))} cannot be read again` : null;
 }

@@ -271,7 +271,7 @@ export type QueueCarShape = {
   openedAt: string; ciStartedAt: string | null;
   /** The checks on its tip, required ones first, then the others, optional ones last. */
   checks: QueueCheckShape[];
-  /** What it waits on now, from its phase and checks (never a stored note), and the same in English for the CLI and MCP. */
+  /** What it waits on now, from its phase, its checks and why the train does not land it, and the same in English for the CLI and MCP. */
   wait: CarWait; waitText: string;
   /** Its timeline, oldest first. A PR the viewer may not see is left out. */
   feed: CarFeedEntry[];

@@ -90,6 +90,7 @@ function When({ l, now, none }: { l: CarLanding | null; now: number; none: strin
 /** What a car waits on, in one line. */
 function carLine(c: QueueCarShape): string {
   const l = c.lands;
+  if (c.wait.kind === "held") return waitLine(c.wait);
   if (l?.via && l.last) return t("Waits on {name} (~{time}), then {last}", { name: l.via.name, time: clock(l.via.at), last: l.last });
   if (c.phase === "green") return t("Green; lands on the next pass");
   if (!l && !RED.has(c.phase)) return t("Built on a red car; waits for it to be fixed or split");

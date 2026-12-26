@@ -27,6 +27,8 @@ export type Loaded = Rows & { engine: string | null; candidates: Candidate[];
   queue: ItemRow[]; oldCars: number;
   /** Events of an earlier step that the item core has not got (deliver). */
   undelivered: boolean;
+  /** What the row of each live car in merge_batches says of it, by car id. */
+  notes: Record<string, string | null>;
   /** The checks as the last step stored them, as JSON. */
   storedChecks: string | null;
 };
@@ -76,7 +78,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
       isCulprit(eb),
     ])).orderBy("e.id"), "entries"),
     all(liveCars().selectAll().orderBy("created_at").orderBy("id"), "cars"),
-    all(k.selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where((eb: any) => eb.or([eb("state", "in", ["checking", "open"]), eb("train_car", "in", liveCars().select("train_cars.id"))])), "numbers"),
+    all(k.selectFrom("merge_batches").select(["id", "train_car", "summary"]).where("repo", "=", repo).where((eb: any) => eb.or([eb("state", "in", ["checking", "open"]), eb("train_car", "in", liveCars().select("train_cars.id"))])), "numbers"),
     all(k.selectFrom("train_tips as t").selectAll().where("t.repo", "=", repo).where(answered), "tips"),
     all(verdictsOf().selectAll().orderBy("at"), "verdicts"),
     all(k.selectFrom("train_jobs").selectAll().where("repo", "=", repo).where((eb: any) => eb.or([
@@ -144,6 +146,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     changed: Object.fromEntries(changed.map((r) => [Number(r.number), Date.parse(r.updated_at)])),
     standing, expected, undelivered: told.length > 0, storedChecks: st?.checks ?? null,
     numbers: Object.fromEntries(numbers.filter((r) => r.train_car !== null).map((r) => [r.train_car, Number(r.id)])),
+    notes: Object.fromEntries(numbers.filter((r) => r.train_car !== null).map((r) => [r.train_car, r.summary])),
     oldCars: numbers.filter((r) => r.train_car === null).length, queue: items.filter((r) => r.mergeQueued), candidates: candidates(items, live, ended, automaticOff),
   };
 }
