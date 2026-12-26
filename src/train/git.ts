@@ -18,7 +18,7 @@ const NAMED = /not our ref ([0-9a-f]{40,64})/i;
 export class TrainGit {
   readonly git: BatchGit;
   readonly repo: string;
-  /** The fixed author and committer of every commit of the train. */
+  /** The fixed committer of every commit of the train, and the author of those that `write` is given none for. */
   readonly who: { name: string; email: string };
   readonly command: string;
   private kept = "";
@@ -137,8 +137,8 @@ export class TrainGit {
     if (said.code === 0) this.kept = sha;
   }
 
-  write(tree: string, parents: string[], message: string, at: number): Promise<string> {
-    return this.git.mergeCommit(tree, parents, `${message}\n`, this.who, `@${Math.max(0, Math.floor(at / 1000))} +0000`);
+  write(tree: string, parents: string[], message: string, at: number, author?: { name: string; email: string }): Promise<string> {
+    return this.git.mergeCommit(tree, parents, `${message}\n`, this.who, `@${Math.max(0, Math.floor(at / 1000))} +0000`, author);
   }
   /** The tree of merging `sha` into `onto`, and whether they merge without a conflict. */
   async conflictOf(onto: string, sha: string): Promise<Answer<{ tree: string; clean: boolean }>> {

@@ -1,6 +1,7 @@
 // Builds a car: one merge commit per entry, with the entry's commit as second parent, then a pin commit where dependency pins moved. A
 // commit depends only on what it merges, so the same input gives the same commits in every clone.
 import { GIT_READ_ERROR, repairClone } from "../build/clone-repair.ts";
+import { coAuthorTrailer, type Author } from "../merge/train/authors.ts";
 import { known, unknown, type TrainGit } from "./git.ts";
 import { hash, keyOf, Merger, pathsOf, type Merge } from "./merge-tree.ts";
 import type { Answer, Built, BuildInput, Commit, Entry } from "./types.ts";
@@ -25,6 +26,8 @@ export type BuildHelp = {
   /** The stored resolutions of this entry's commit, best first, with their commits in the clone. */
   resolutions(entry: Entry): Promise<Answer<Resolution[]>>;
   personOnly(paths: string[]): boolean;
+  /** Who approved the entry, the author of its merge commit; undefined: AutoCraft is. */
+  author(entry: Entry): Author | undefined;
   /** The tree of a merge that conflicts only in pins, with the car's side of them; null for any other conflict. `paths`: where it conflicts. */
   pinOnly(onto: string, sha: string, paths: string[]): Promise<string | null>;
   pins(car: Line): Promise<PinStep>;
@@ -91,7 +94,7 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
   let waits: Waits | null = null;
   for (;;) {
     // All that the merge commits are made of: the same commit approved again gives others.
-    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map(({ id, sha, pr, approval }) => (out.has(id) ? "" : `${sha} ${pr} ${approval.at}${plain.has(id) ? "!" : ""}`)), waits ? "no lockfile" : "").slice(0, 24)}`;
+    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map((entry) => (out.has(entry.id) ? "" : `${entry.sha} ${entry.pr} ${entry.approval.at} ${help.author(entry)?.email ?? ""}${plain.has(entry.id) ? "!" : ""}`)), waits ? "no lockfile" : "").slice(0, 24)}`;
     const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, waits, help, Date.now() + passMs, input.max);
     const step = await help.pins({ on: input.on, base: base.sha, tip: line.tip.sha, placed: await withPaths(git, base.sha, line) });
     if (step.is === "unknown") return unknown(step.why);
@@ -211,8 +214,9 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
       line.left.set(entry.id, waits.why);
       continue;
     }
-    const message = `Merge pull request #${entry.pr}\n${note}${carSide ? `\n${CAR_SIDE}` : ""}`.trimEnd();
-    line.tip = { sha: await git.write(tree, [line.tip.sha, entry.sha], message, entry.approval.at), tree };
+    const author = help.author(entry), trailer = coAuthorTrailer(author, git.who);
+    const message = `Merge pull request #${entry.pr}\n${note}${carSide ? `\n${CAR_SIDE}` : ""}`.trimEnd() + (trailer && `\n\n${trailer}`);
+    line.tip = { sha: await git.write(tree, [line.tip.sha, entry.sha], message, entry.approval.at, author), tree };
     line.placed.push({ entry, carSide });
     if (line.placed.length % SAVE_EVERY === 0) await save();
   }

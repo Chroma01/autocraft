@@ -1,5 +1,6 @@
 // The jobs of a model: who broke a check, and how a conflict resolves. Both use the old train's: its culprit read, and the item core's
 // conflict task. An answer that does not fit the question is no answer.
+import { loadAccess } from "../data/access/index.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { resolutionsOfHeads } from "../data/landing/index.ts";
 import { jobWait, loadBlames, waitedFor } from "../data/train/index.ts";
@@ -7,6 +8,7 @@ import { askedSessions, tasksOfAll } from "../data/task/index.ts";
 import { isTrustPath } from "../core/trust-paths.ts";
 import type { ItemEvent } from "../item/contract.ts";
 import { emitTogether } from "../item/events.ts";
+import { authorOf } from "../merge/train/authors.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
 import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/train/culprit-ask.ts";
 import { slugOf } from "../owners.ts";
@@ -141,11 +143,13 @@ function resolutionsOf(reach: Reach, entries: readonly Entry[], [blamed, stored]
 const personOnly = (paths: string[]): boolean => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path));
 
 export async function helpFor(reach: Reach, entries: readonly Entry[], job: Pick<Job, "key">): Promise<BuildHelp> {
-  const rows = await conflictRows(reach, entries), [blamed] = rows;
+  const [rows, access] = await reach.db.together(() => Promise.all([conflictRows(reach, entries), loadAccess(reach.db, [...new Set(entries.map((entry) => entry.approval.by))])]));
+  const [blamed] = rows;
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
     resolutions: resolutionsOf(reach, entries, rows),
     personOnly,
+    author: (entry) => authorOf(access.get(entry.approval.by.toLowerCase())),
     pinOnly: pinOnlyOf(reach),
     pins: pinsOf(reach, job),
     log: (line) => reach.log?.(`merge train ${reach.git.repo}: ${line}`),

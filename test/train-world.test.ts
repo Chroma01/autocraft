@@ -14,6 +14,7 @@ import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { addResolution } from "../src/data/landing/index.ts";
 import { loadOwnIntegration } from "../src/data/merge/index.ts";
 import { admit, claimWaits, jobWait, load, setEngine, store } from "../src/data/train/index.ts";
+import { AUTO_RULE } from "../src/item/contract.ts";
 import { idlePrs } from "../src/item/auto-rule.ts";
 import { planLabels } from "../src/labels/plan.ts";
 import { slugOf } from "../src/owners.ts";
@@ -132,7 +133,7 @@ async function setup() {
   });
   /** A car of these entries, built and with its rows. */
   const ride = async (entries: Entry[], probe: number | null = null) => {
-    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, author: () => undefined, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
     const built = value(await build(reach.git, { on: base, sync: null, entries: entries.map((one) => one.id), probe, resolutions: [] }, entries, help));
     const car: Car = { id: "c1", kind: "train", parent: null, members: built.placed, tip: built.tip, createdAt: 0, replaces: null, on: base, sync: null, pin: null, base: built.base, state: "testing", endCause: null };
     const unread = { is: "unknown", why: "not read" } as const;
@@ -581,7 +582,7 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const entries = [1, 2, 3, 4].map((id) => ({ ...s.entry(id, {}), sha: s.commit(`refs/pull/${id}/head`, id === 1 ? { "x.txt": "x\n" } : { [`crates/c${id}/Cargo.toml`]: `[package]\nname = "c${id}"\n` }, base) }));
   let builds = 0;
   const made = async (run: Parameters<typeof pinsOf>[2], some = entries, key = `build ${++builds}`, patienceMs?: number) => {
-    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: pinsOf(s.reach, { key }, run, patienceMs) };
+    const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, author: () => undefined, pinOnly: async () => null, pins: pinsOf(s.reach, { key }, run, patienceMs) };
     return build(s.reach.git, { on: base, sync: null, entries: some.map((one) => one.id), probe: null, resolutions: [] }, some, help);
   };
   const same = value(await made(async () => lock("0\n")));
@@ -611,7 +612,7 @@ test("a build that goes on after it was stopped tells an entry that waits for a 
   const entries = files.map((changed, i) => ({ ...s.entry(i + 1, {}), sha: s.commit(`refs/pull/${i + 1}/head`, changed, s.base) }));
   const wait: Awaited<ReturnType<BuildHelp["pins"]>> = { is: "wait", entries: [1], needsLock: (path) => path === "Cargo.toml", why: "no lockfile" };
   const run = (...steps: Awaited<ReturnType<BuildHelp["pins"]>>[]) => build(s.reach.git, { on: s.base, sync: null, entries: [1, 2, 3], probe: null, resolutions: [] }, entries,
-    { mark: () => "", resolutions: async () => known([]), personOnly: () => false, pinOnly: async () => null, pins: async () => steps.shift()! });
+    { mark: () => "", resolutions: async () => known([]), personOnly: () => false, author: () => undefined, pinOnly: async () => null, pins: async () => steps.shift()! });
   assert.equal((await run(wait, { is: "unknown", why: "stopped" })).is, "unknown");
   const resumed = value(await run(wait, { is: "none" }));
   assert.deepEqual([resumed.placed, resumed.conflicts], [[3], []]);
@@ -632,7 +633,7 @@ test("a resolution that the item core had made on the default branch is used in 
   const [one, two] = [text([30, "one"]), text([5, "two"])].map((files, i) => ({ ...s.entry(i + 1, {}), state: "waiting" as const, sha: s.commit(`refs/pull/${i + 1}/head`, files, start) }));
   const head = s.commit("refs/heads/main", text([5, "main"]), start);
   const input = { on: head, sync: null, entries: [1, 2], probe: null, resolutions: [] };
-  const none: BuildHelp = { mark: () => "", resolutions: async () => known([]), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+  const none: BuildHelp = { mark: () => "", resolutions: async () => known([]), personOnly: () => false, author: () => undefined, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
   const met = value(await build(s.reach.git, input, [one!, two!], none));
   assert.deepEqual([met.placed, met.conflicts.map((conflict) => conflict.entry)], [[1], [2]]);
   await addResolution(s.reach.db, { repo: "app", number: two!.pr, head: two!.sha }, { base: head, commit: s.commit("refs/heads/resolved", text([5, "main and two"]), head), remote: s.slug, branch: "resolved", taskId: 1, at: iso(NOW) });
@@ -651,6 +652,22 @@ test("a resolution that the item core had made on the default branch is used in 
   git.have = (shas) => { fetches++; return have(shas); };
   const { resolutions } = await helpFor(s.reach, [one!, two!], job);
   assert.deepEqual([value(await resolutions(one!)).length, value(await resolutions(two!)).length, fetches], [1, 1, 1], "one fetch brings those of all entries");
+});
+
+test("a merge commit names who approved the PR as its author, with AutoCraft as co-author, and building it again gives the same commit", async () => {
+  const s = await setup();
+  await s.w.db.prepare("INSERT INTO access (login, role, github_id) VALUES ('Ann', 'maintainer', 7), ('unbound', 'maintainer', NULL)").run();
+  const entries = ["ann", AUTO_RULE, "unbound"].map((by, i) => { const entry = s.entry(i + 1, { [`new-${i}.txt`]: "x\n" }); return { ...entry, approval: { ...entry.approval, by } }; });
+  const input = { on: s.base, sync: null, entries: [1, 2, 3], probe: null, resolutions: [] };
+  const make = async () => value(await build(s.reach.git, input, entries, await helpFor(s.reach, entries, { key: "b" })));
+  const car = await make();
+  assert.deepEqual(car.placed, [1, 2, 3]);
+  const show = async (sha: string) => (await s.reach.git.git.must(["show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%(trailers:key=Co-authored-by,valueonly)", sha])).trim().split("\n");
+  const { who } = s.reach.git, bot = `${who.name} <${who.email}>`;
+  assert.deepEqual(await show(`${car.tip.sha}~2`), ["Ann <7+Ann@users.noreply.github.com>", bot, bot]);
+  assert.deepEqual(await show(`${car.tip.sha}~1`), [bot, bot], "the automatic merge rule is nobody");
+  assert.deepEqual(await show(car.tip.sha), [bot, bot], "nor is an account with no GitHub id");
+  assert.equal((await make()).tip.sha, car.tip.sha);
 });
 
 test("a job runs in one of the processes: another one waits for it, reads its result from the rows, and takes over when it dies", async (t) => {
