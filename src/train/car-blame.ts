@@ -43,10 +43,11 @@ export function apart(verdict: Verdict, rows: Rows, chain: readonly Entry[], mer
 
 /**
  * The entry that alone changed a file that is not formatted. A file that two commits of the line changed, or none, may not have been
- * formatted before the entry came, and git cannot say. Nor can it when the line changes the rules of the formatter.
+ * formatted before the entry came, and git cannot say. Nor can it when the line changes the rules of the formatter: its settings, or the
+ * edition of a crate.
  */
 function unformatted(sha: string, found: readonly Found[], chain: readonly Entry[], merges: readonly Merge[], own: readonly Merge[], now: number): Verdict[] {
-  if (merges.some(({ files }) => files.some((path) => /(^|\/)\.?rustfmt\.toml$/.test(path)))) return [];
+  if (merges.some(({ files }) => files.some((path) => /(^|\/)(\.?rustfmt|Cargo)\.toml$/.test(path)))) return [];
   const blamed = found.flatMap((one) => {
     const changed = one.step === "fmt" && one.file !== null ? merges.filter(({ files }) => files.includes(one.file!)) : [];
     const entry = changed.length === 1 && own.includes(changed[0]!) ? chain.find((each) => each.sha === changed[0]!.merged) : undefined;
@@ -58,11 +59,11 @@ function unformatted(sha: string, found: readonly Found[], chain: readonly Entry
   }));
 }
 
-/** Whom the verdicts would take out, for the log. */
+/** Whom the verdicts name, for the log. Whether that takes them out is for the rules to say (car-check-rules.ts). */
 export function named(rows: Rows, verdicts: readonly Verdict[]): string {
   const all = [...rows.entries, ...rows.culprits];
   const prs = new Set(verdicts.filter(({ cause, confidence }) => cause === "entry" && confidence >= CONFIDENT).flatMap(({ entries }) => entries).map((id) => `#${all.find((entry) => entry.id === id)?.pr ?? "?"}`));
-  return prs.size ? `${[...prs].join(", ")} ${rows.train.carCheck === "on" ? "goes out" : "would go out"}` : "nobody is named";
+  return prs.size ? `${[...prs].join(", ")} is named` : "nobody is named";
 }
 
 export async function checkJob(reach: Reach, rows: Rows, job: Extract<Job, { kind: "car check" }>, check = checkCar): Promise<Done> {

@@ -4,7 +4,7 @@
 // public comments: no escape codes, credentials or paths of the pod go on from here.
 import { repoPath } from "../core/failure-locations.ts";
 import { scrub } from "../runner/scrub.ts";
-import type { TestFile } from "./car-tests.ts";
+import type { TestFile, TestName } from "./car-tests.ts";
 import type { CarChecked } from "./types.ts";
 
 type Failed = CarChecked["failed"][number];
@@ -48,25 +48,45 @@ export function fmtFailures(diff: string, asked: ReadonlySet<string>): Failed[] 
   return [...files.values()];
 }
 
-/** rustc's and clippy's errors that name a place in the repository. An error is in the log once for each target that has it. */
-export function lintFailures(log: string): Failed[] {
-  const lines = toolLinesOf(log), found = new Map<string, Failed>();
+/** The errors of rustc, clippy and cargo. `file` is null for one that names no place in the repository. */
+function* errorsIn(log: string): Generator<{ file: string | null; at: string; name: string; message: string; block: string[] }> {
+  const lines = toolLinesOf(log);
   for (const [i, line] of lines.entries()) {
     const [head, code, message = ""] = /^error(?:\[(E\d+)\])?: (.*)$/.exec(line) ?? [];
     if (!head) continue;
-    if (found.size >= FOUND_MAX) break;
     const block = blockAt(lines, i, (next) => /^(?:error|warning)(?:\[|:)|^\s+(?:Checking|Compiling|Finished|Building|Blocking)\s/.test(next));
-    const [, path = "", at] = block.map((one) => /^\s*-->\s+(\S+?):(\d+):\d+\s*$/.exec(one)).find(Boolean) ?? [];
+    const [, path = "", at = ""] = block.map((one) => /^\s*-->\s+(\S+?):(\d+):\d+\s*$/.exec(one)).find(Boolean) ?? [];
     const file = repoPath(path);
-    if (!file) continue;
+    if (!file) { yield { file: null, at, name: "", message, block }; continue; }
     const said = (pattern: RegExp) => block.map((one) => pattern.exec(one)?.[1]).find(Boolean);
     const clippy = said(/^\s*= help: for further information visit https:\/\/rust-lang\.github\.io\/rust-clippy\/[\w.-]+\/index\.html#(\w+)$/);
     const lint = clippy ? `clippy::${clippy}` : said(/^\s*= note: `-D ([\w:-]+)` implied by/)?.replaceAll("-", "_");
     const name = code ?? lint ?? scrub(podless(message)).slice(0, 80).toWellFormed();
+    yield { file, at, name, message, block };
+  }
+}
+
+/** Those that name a place in the repository. An error is in the log once for each target that has it. */
+export function lintFailures(log: string): Failed[] {
+  const found = new Map<string, Failed>();
+  for (const { file, at, name, message, block } of errorsIn(log)) {
+    if (!file) continue;
+    if (found.size >= FOUND_MAX) break;
     const key = `${file}:${at}:${message}`;
     if (!found.has(key)) found.set(key, { step: "lint", file, line: Number(at), name, text: textOf(block) });
   }
   return [...found.values()];
+}
+/** The same error on another commit reads the same, wherever in the file it is. */
+const errorOf = ({ file, name }: Pick<Failed, "file" | "name">) => `${file}: ${name}`;
+/**
+ * What the lint found on a commit, against what it finds on the commit below: whether an error is new. Null: nobody can tell. An error that
+ * is only below may have stopped a crate there before the lint saw the rest of it and what depends on it, and that would look new here.
+ */
+export function newErrors(log: string, below: string): ((one: Failed) => boolean) | null {
+  const all = (text: string) => new Set([...errorsIn(text)].map((one) => (one.file ? errorOf(one) : one.message.replace(/ due to .*/, ""))));
+  const there = all(below), here = all(log);
+  return there.size && [...there].every((one) => here.has(one)) ? (one) => !there.has(errorOf(one)) : null;
 }
 
 /** nextest right-aligns the status to 12 characters and indents what a test printed by 4, so what a test prints does not read as a result. */
@@ -78,12 +98,17 @@ const statusOf = (line: string): { status: string; binary: string; test: string 
 /** A test that ran out of time or was killed says more about the pod than about the test. */
 const FAILS = new Set(["FAIL", "FL+LK", "ABRT", "SEGV", "BUS", "ILL", "FPE", "TRAP", "SYS"]);
 
+/** `test`: by what it is run again, null where that is no plain name. It goes no further than the check. */
+export type TestFailure = Failed & { test: TestName | null };
+/** Longer than any name that a person gives, and short enough for all of them to fit into one argument. */
+const NAME_CHARS = 300;
+
 /** nextest: the tests that failed in both of their tries, from the list after its summary. `file` is null where the name alone leaves a doubt. */
-export function testFailures(log: string, files: readonly TestFile[]): Failed[] {
+export function testFailures(log: string, files: readonly TestFile[]): TestFailure[] {
   const all = toolLinesOf(log), lines = all.slice(all.findIndex((line) => /^ {5}Summary \[/.test(line)) + 1);
   if (lines.length === all.length) return [];
   const tests = files.map((one) => ({ ...one, any: new RegExp(`^(?:${one.match.join("|")})`), direct: new RegExp(`^(?:${one.match.join("|")})[^:]*$`) }));
-  const found: Failed[] = [];
+  const found: TestFailure[] = [];
   for (let i = 0; i < lines.length && found.length < FOUND_MAX; i++) {
     const said = statusOf(lines[i]!);
     if (!said || !FAILS.has(said.status)) continue;
@@ -94,7 +119,21 @@ export function testFailures(log: string, files: readonly TestFile[]): Failed[] 
     const place = panics.find((one) => one && may.some(({ file }) => file === repoPath(one[1]!)));
     const file = place ? repoPath(place[1]!) : only?.file ?? null;
     const panic = panics.findIndex(Boolean), from = panic < 0 ? block.findIndex((one) => /^ {2}stderr ─/.test(one)) + 1 : panic;
-    found.push({ step: "tests", file, line: place ? Number(place[2]) : null, name: podless(said.test), text: textOf(block.slice(from)) });
+    found.push({ step: "tests", file, line: place ? Number(place[2]) : null, name: podless(said.test), text: textOf(block.slice(from)), test: isName(said.test) && may[0] ? { pkg: may[0].pkg, binary: may[0].binary, name: said.test } : null });
   }
   return found;
 }
+const isName = (test: string) => test.length <= NAME_CHARS && /^\w+(?:::\w+)*$/.test(test);
+
+/** nextest without second tries: what it prints of each test, as it ends or takes long. */
+const ONCE = /^( *)([A-Z0-9+-]+) +\[[^\]]*\] +\([^)]*\) +(\S+) (\S+)$/;
+/** A test that leaks a handle has passed. */
+const FINE = new Set(["PASS", "LEAK", "SLOW"]);
+/** The tests that did not pass, whatever stopped them, by `testKey`. */
+export function notPassed(log: string): Set<string> {
+  return new Set(toolLinesOf(log).flatMap((line) => {
+    const [, pad = "", status = "", binary = "", name = ""] = ONCE.exec(line) ?? [];
+    return status && pad.length + status.length === 12 && !FINE.has(status) ? [testKey({ binary: binary.includes("/") ? binary.split("::")[0]! : binary, name })] : [];
+  }));
+}
+export const testKey = ({ binary, name }: Pick<TestName, "binary" | "name">): string => `${binary} ${name}`;

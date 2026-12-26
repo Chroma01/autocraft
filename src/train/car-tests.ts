@@ -20,8 +20,12 @@ export type Sources = {
  * test of such a name can be in no other file.
  */
 export type TestFile = { file: string; pkg: string; binary: string; match: string[]; sure: boolean };
+/** One test, by its path in the code of a binary. */
+export type TestName = { pkg: string; binary: string; name: string };
+/** The arguments of a run. */
+export type TestRun = { packages: string[]; targets: string[]; filters: string[] };
 /** `left`: the changed test files that are not run, as there are too many. `outside`: those that Cargo's workspace does not run. */
-export type Selection = { files: TestFile[]; packages: string[]; targets: string[]; filters: string[]; left: number; outside: string[] };
+export type Selection = TestRun & { files: TestFile[]; left: number; outside: string[] };
 
 export const FILES_MAX = 200;
 export const PACKAGES_MAX = 8;
@@ -95,7 +99,8 @@ function mountsOf(lines: readonly Line[]): Map<string, { parent: string; name: s
   return mounts;
 }
 
-export type Tree = { crateOf(file: string): Crate | null; placesOf(file: string): Place[] };
+/** `crateWith`: the package of the workspace, if it has this test binary. */
+export type Tree = { crateOf(file: string): Crate | null; placesOf(file: string): Place[]; crateWith(pkg: string, binary: string): Crate | null };
 
 /** Where files are in the crates of the repository's workspace. */
 export function treeOf(sources: Pick<Sources, "manifests" | "mounts" | "roots">): Tree {
@@ -129,6 +134,13 @@ export function treeOf(sources: Pick<Sources, "manifests" | "mounts" | "roots">)
     return crate.autotests && roots.has(crate.dir + main) && /^tests\/[^/]+(?:\/main)?\.rs$/.test(main) ? `${crate.name}::${main.split("/")[1]!.replace(/\.rs$/, "")}` : null;
   }
 
+  function crateWith(pkg: string, binary: string): Crate | null {
+    const crate = [...texts.keys()].map(crateOf).find((one) => one?.member && one.name === pkg);
+    if (!crate || binary === pkg) return crate ?? null;
+    const name = binary.slice(pkg.length + 2), path = crate.tests.find((one) => one.name === name)?.path;
+    return [...(path ? [path] : []), `tests/${name}.rs`, `tests/${name}/main.rs`].some((main) => testOf(crate, main) === binary) ? crate : null;
+  }
+
   function placesOf(file: string, budget = { visits: VISITS_MAX }): Place[] {
     if (budget.visits-- <= 0) return [];
     const crate = crateOf(file);
@@ -146,8 +158,22 @@ export function treeOf(sources: Pick<Sources, "manifests" | "mounts" | "roots">)
     const binary = top === "tests" && at.length > 1 ? testOf(crate, `tests/${at[0]}/main.rs`) : null;
     return binary ? [{ binary, modules: at.slice(1), sure: true }] : [];
   }
-  return { crateOf, placesOf: (file) => placesOf(file) };
+  return { crateOf, placesOf: (file) => placesOf(file), crateWith };
 }
+
+/** The run of tests by the start of their names. `lib`: whether one of the packages has a library, or Cargo refuses to be asked for it. */
+function runOf(files: readonly Pick<TestFile, "pkg" | "binary" | "match">[], lib: boolean): TestRun {
+  const packages = [...new Set(files.map((one) => one.pkg))];
+  const filters = packages.map((pkg) => [...Map.groupBy(files.filter((one) => one.pkg === pkg), (one) => one.binary)].map(([binary, some]) =>
+    `(${binary === pkg ? `package(=${pkg}) & !kind(test)` : `binary_id(=${binary})`} & test(/^(?:${some.flatMap((one) => one.match).join("|")})/))`).join(" | "));
+  const units = files.some((one) => one.binary === one.pkg), named = [...new Set(files.flatMap((one) => (one.binary === one.pkg ? [] : [one.binary.slice(one.pkg.length + 2)])))];
+  const targets = named.length > TARGETS_MAX ? ["--tests"] : [...(units ? [...(lib ? ["--lib"] : []), "--bins"] : []), ...named.map((name) => `--test=${name}`)];
+  return { packages, targets, filters };
+}
+
+/** The run of single tests. The tree must have their binaries: Cargo refuses a run that names one it does not know. */
+export const runOfTests = (tests: readonly TestName[], tree: Tree): TestRun =>
+  runOf(tests.map(({ pkg, binary, name }) => ({ pkg, binary, match: [`${name}$`] })), tests.some(({ pkg, binary }) => tree.crateWith(pkg, binary)?.lib));
 
 /** Selects the tests that the changed files hold: a filter that matches nothing does no harm, one that matches more costs time. */
 export function testsOf(marks: Sources["marks"], tree: Tree): Selection {
@@ -183,11 +209,5 @@ export function testsOf(marks: Sources["marks"], tree: Tree): Selection {
     chars += own;
     files.push(one);
   }
-  const packages = [...new Set(files.map((one) => one.pkg))];
-  const filters = packages.map((pkg) => [...Map.groupBy(files.filter((one) => one.pkg === pkg), (one) => one.binary)].map(([binary, some]) =>
-    `(${binary === pkg ? `package(=${pkg}) & !kind(test)` : `binary_id(=${binary})`} & test(/^(?:${some.flatMap((one) => one.match).join("|")})/))`).join(" | "));
-  const units = files.some((one) => one.binary === one.pkg), named = [...new Set(files.flatMap((one) => (one.binary === one.pkg ? [] : [one.binary.slice(one.pkg.length + 2)])))];
-  const lib = files.some((one) => tree.crateOf(one.file)?.lib);
-  const targets = named.length > TARGETS_MAX ? ["--tests"] : [...(units ? [...(lib ? ["--lib"] : []), "--bins"] : []), ...named.map((name) => `--test=${name}`)];
-  return { files, packages, targets, filters, left: new Set(found.map((one) => one.file)).size - new Set(files.map((one) => one.file)).size, outside };
+  return { files, ...runOf(files, files.some((one) => tree.crateOf(one.file)?.lib === true)), left: new Set(found.map((one) => one.file)).size - new Set(files.map((one) => one.file)).size, outside };
 }

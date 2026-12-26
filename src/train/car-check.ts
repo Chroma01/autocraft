@@ -5,16 +5,16 @@ import { absolute } from "../build/artifacts.ts";
 import { createTask, createTaskOnce, REUSE_ENDED_MS, warmKeyOf } from "../build/tasks.ts";
 import { isRustToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoPath } from "../core/failure-locations.ts";
-import { CAR_BASE_STEP, CAR_CHECK_STEP, cancelTasks, loadArtifactFiles, loadStepTasksIn, loadTasks, loadTaskStates, onTaskEnded, TERMINAL, type NewTask } from "../data/build/index.ts";
+import { CAR_BASE_STEP, CAR_CHECK_STEP, CAR_PRIORITY, cancelTasks, loadArtifactFiles, loadStepTasksIn, loadTasks, loadTaskStates, onTaskEnded, TERMINAL, type NewTask, type TaskState } from "../data/build/index.ts";
 import { waitedFor } from "../data/train/index.ts";
 import type { Db } from "../db/index.ts";
-import { FORMAT_ARTIFACT, FORMAT_SCRIPT } from "../task/lint/format.ts";
+import { FORMAT_ARTIFACT, FORMAT_EACH_SCRIPT, FORMATTED_ARTIFACT } from "../task/lint/format.ts";
 import { FORMAT_ERR_ARTIFACT } from "../task/lint/index.ts";
 import { CLIPPY_COMMAND } from "../worker/rust-targets.ts";
 import { rustPlan } from "../worker/rust.ts";
 import type { Reach } from "./ask.ts";
-import { fmtFailures, lintFailures, testFailures } from "./car-logs.ts";
-import { GREP, ROOTS, testsOf, treeOf, type Line, type Selection } from "./car-tests.ts";
+import { fmtFailures, lintFailures, newErrors, notPassed, testFailures, testKey, type TestFailure } from "./car-logs.ts";
+import { GREP, ROOTS, runOfTests, testsOf, treeOf, type Line, type Selection, type TestRun } from "./car-tests.ts";
 import { chainOf } from "./chain.ts";
 import { known, unknown } from "./git.ts";
 import type { Rows } from "./io.ts";
@@ -33,23 +33,23 @@ const LOG_BYTES = 4_000_000;
 const NAMES_CHARS = 30_000, NAMES_MAX = 10;
 const artifactOf = (step: Step): string => (step === "fmt" ? FORMAT_ARTIFACT : `${step}.txt`);
 const ARTIFACTS: readonly string[] = [...STEPS.map(artifactOf), FORMAT_ERR_ARTIFACT];
-/** The files that the formatter leaves as they are, a line each. */
-const FORMATTED = "formatted.txt";
-const EXIT = /\ncar-check exit (\d+)\n$/;
+const EXIT = /\ncar-check exit (\d+)( cut)?\n$/;
+/** Tries of a build task that ends without a result. One that cannot end well would take a pod every few minutes while the car lives. */
+const TRIES = 2;
 
 /** A command is stopped so long before its step's limit: a step that reaches its limit fails the task, and the results of the others are lost. */
 const SPARE_SEC = 120;
 
 /**
  * A step that ends well whatever its command came to, or the steps after it would not run. Its artifact is the command's output and then
- * its exit status, so an output that was cut short does not read as a result.
+ * its exit status, so an output that was cut short does not read as a result. `cut`: the output was too long, and its beginning is gone.
  */
 const stepOf = (name: Step, timeoutSec: number, command: string, args: readonly string[] = []) => ({
   name, network: "none" as const, timeoutSec, artifacts: [artifactOf(name)],
   cmd: ["sh", "-c", [
     `timeout -k 10 ${timeoutSec - SPARE_SEC} ${command} > /tmp/car-check.txt 2>&1; s=$?`,
     // An artifact with a zero byte or broken UTF-8 is refused, and a test may print either.
-    `{ tail -c ${LOG_BYTES} /tmp/car-check.txt | tr -d '\\000' | iconv -c -f UTF-8 -t UTF-8; printf '\\ncar-check exit %s\\n' "$s"; } > /out/${artifactOf(name)}`,
+    `{ tail -c ${LOG_BYTES} /tmp/car-check.txt | tr -d '\\000' | iconv -c -f UTF-8 -t UTF-8; printf '\\ncar-check exit %s%s\\n' "$s" "$([ "$(wc -c < /tmp/car-check.txt)" -le ${LOG_BYTES} ] || echo ' cut')"; } > /out/${artifactOf(name)}`,
     "tail -n 60 /tmp/car-check.txt", 'echo "exit $s"', "exit 0",
   ].join("\n"), name, ...args],
 });
@@ -67,36 +67,48 @@ function namesOf(files: readonly string[]): string[] {
 }
 
 // The image's rustfmt, as the gate runs it: `cargo fmt` in the checkout may be an alias that a pull request wrote.
-const fmtStep = (files: readonly string[], artifacts: string[], after = ""): NewTask["plan"][number] =>
-  ({ name: "fmt", cmd: ["sh", "-c", FORMAT_SCRIPT + after, "fmt", ...namesOf(files)], network: "none", timeoutSec: 600, bare: true, artifacts });
-/** Lists the files that are formatted. That a file is not in the formatter's difference proves nothing: an artifact that is too large is dropped. */
-export const basePlanOf = (files: readonly string[]): NewTask["plan"] =>
-  [fmtStep(files, [FORMATTED], `; for f in $files; do if cmp -s "a/$f" "b/$f" && ! grep -qxF "@@ $f" fmt-err.txt; then printf '%s\\n' "$f" >> /out/${FORMATTED}; fi; done`)];
+const fmtStep = (files: readonly string[], artifacts: string[]): NewTask["plan"][number] =>
+  ({ name: "fmt", cmd: ["sh", "-c", FORMAT_EACH_SCRIPT, "fmt", ...namesOf(files)], network: "none", timeoutSec: 600, bare: true, artifacts });
+const lintStep = stepOf("lint", 3600, CLIPPY_COMMAND.replace(" -- ", " --keep-going -- "));
+/** `profile`: nextest's, from the repository. */
+const testStep = (run: TestRun, profile: string, how: string) => stepOf("tests", 3600, `cargo nextest run --offline --locked --no-fail-fast --no-tests=pass --success-output=never --color=never ${how} "$@"`,
+  [`--profile=${profile}`, ...run.packages.map((one) => `--package=${one}`), ...run.targets, ...run.filters.map((one) => `--filterset=${one}`)]);
 
-/** `formatted`: the files whose formatting is checked. `profile`: nextest's, from the repository. `--retries` goes before every retry setting of a repository, so each failure is tried twice. */
-export function planOf(tests: Selection, profile: string, formatted: readonly string[]): NewTask["plan"] {
-  const args = [`--profile=${profile}`, ...tests.packages.map((one) => `--package=${one}`), ...tests.targets, ...tests.filters.map((one) => `--filterset=${one}`)];
-  return [
-    rustPlan({ test: false })[0]!,
-    ...(formatted.length ? [fmtStep(formatted, [FORMAT_ARTIFACT, FORMAT_ERR_ARTIFACT])] : []),
-    stepOf("lint", 3600, CLIPPY_COMMAND.replace(" -- ", " --keep-going -- ")),
-    ...(tests.files.length ? [stepOf("tests", 3600, 'cargo nextest run --offline --locked --no-fail-fast --retries=1 --no-tests=pass --failure-output=final --success-output=never --final-status-level=fail --color=never "$@"', args)] : []),
-  ];
-}
+/** `formatted`: the files whose formatting is checked. `--retries` goes before every retry setting of a repository, so each failure is tried twice. */
+export const planOf = (tests: Selection, profile: string, formatted: readonly string[]): NewTask["plan"] => [
+  rustPlan({ test: false })[0]!,
+  ...(formatted.length ? [fmtStep(formatted, [FORMAT_ARTIFACT, FORMAT_ERR_ARTIFACT])] : []),
+  lintStep,
+  ...(tests.files.length ? [testStep(tests, profile, "--retries=1 --failure-output=final --final-status-level=fail")] : []),
+];
+
+/** What of a car's failures there is on the commit below it. A test that fails once there may fail in any car, so it gets no second try. */
+const basePlanOf = (files: readonly string[], lint: boolean, tests: TestRun | null, profile: string): NewTask["plan"] => [
+  ...(lint || tests ? [rustPlan({ test: false })[0]!] : []),
+  ...(files.length ? [fmtStep(files, [FORMATTED_ARTIFACT])] : []),
+  ...(lint ? [lintStep] : []),
+  ...(tests ? [testStep(tests, profile, "--retries=0 --failure-output=never --status-level=pass --final-status-level=fail")] : []),
+];
 
 /** The repository's profile for CI, which ends a test that hangs, unless the file has retries of its own. */
 export const profileOf = (config: string): string => (/^\[profile\.ci\]\s*$/m.test(config) && !/^\s*retries\s*=/m.test(config) ? "ci" : "default");
 
+/** The tasks of a step that are open, and those at this commit that ended of late. */
+const tasksAt = (db: Db, { repo, step, headSha }: NewTask) => loadStepTasksIn(db, repo, step, headSha, new Date(Date.now() - REUSE_ENDED_MS).toISOString());
+const isOpen = ({ state }: { state: TaskState }) => !TERMINAL.includes(state);
+const hasFailed = ({ state }: { state: TaskState }) => state === "failed" || state === "lost";
+
 /**
  * The build task of the check. A process that starts again, or a car whose root moved since a car below it landed, finds the task of the
  * same tip. Open checks of commits that no car has any more, which a process that stopped has left, are cancelled, but none queued after
- * `began`: that may be the check of a car which these rows do not have yet.
+ * `began`: that may be the check of a car which these rows do not have yet. `givenUp`: it is the last of the tries that failed.
  */
-async function taskOf(db: Db, rows: Rows, task: NewTask, began: number): Promise<number> {
-  const there = await loadStepTasksIn(db, task.repo, CAR_CHECK_STEP, task.headSha, new Date(Date.now() - REUSE_ENDED_MS).toISOString());
-  const tips = new Set([task.headSha, ...rows.cars.map((car) => car.tip.sha)]);
-  await cancel(db, there.filter((one) => one.open && one.queuedAt <= began && !tips.has(one.head)).map((one) => one.id));
-  return there.find((one) => one.head === task.headSha)?.id ?? await createTask(db, task);
+async function taskOf(db: Db, rows: Rows, task: NewTask, began: number): Promise<{ id: number; givenUp: boolean }> {
+  const there = await tasksAt(db, task), tips = new Set([task.headSha, ...rows.cars.map((car) => car.tip.sha)]);
+  await cancel(db, there.filter((one) => isOpen(one) && one.queuedAt <= began && !tips.has(one.head)).map((one) => one.id));
+  const own = there.filter((one) => one.head === task.headSha), use = own.find((one) => isOpen(one) || one.state === "done"), failed = own.filter(hasFailed);
+  if (use) return { id: use.id, givenUp: false };
+  return failed.length >= TRIES ? { id: failed[0]!.id, givenUp: true } : { id: await createTask(db, task), givenUp: false };
 }
 const cancel = (db: Db, ids: number[]) => cancelTasks(db, { ids }, "batch", () => "Cancelled: the merge train does not wait for this check any more.");
 
@@ -140,18 +152,71 @@ async function logsOf(db: Db, repo: string, key: string, id: number, names: read
   return known(logs);
 }
 
+type Logs = ReadonlyMap<string, string>;
+type Found = CarChecked["failed"][number] | TestFailure;
+/** The output of a step, and the exit status of its command. Null: the step did not end well. */
+function outputOf(logs: Logs, step: "lint" | "tests"): { log: string; exit: string; isCut: boolean } | null {
+  const log = logs.get(artifactOf(step)) ?? "", [, exit, cut] = EXIT.exec(log.slice(-100)) ?? [];
+  return exit === undefined ? null : { log, exit, isCut: cut !== undefined };
+}
+
 /** What the logs say. A step that failed in a way that nobody can read is left out of `ran`: it did not pass, and it names nothing. */
-function checkedOf(task: number, logs: ReadonlyMap<string, string>, tests: Selection, formatted: readonly string[], changed: ReadonlySet<string>): CarChecked {
-  const ran: Step[] = [], failed: CarChecked["failed"] = [];
-  const add = (step: Step, passed: boolean, found: CarChecked["failed"]) => { if (passed || found.length) ran.push(step); failed.push(...found); };
+function checkedOf(logs: Logs, tests: Selection, formatted: readonly string[], changed: ReadonlySet<string>): { ran: Step[]; failed: Found[] } {
+  const ran: Step[] = [], failed: Found[] = [];
+  const add = (step: Step, passed: boolean, found: Found[]) => { if (passed || found.length) ran.push(step); failed.push(...found); };
   // The formatter's step has no output when all is well, and names the files that it could not read apart.
   if (formatted.length) add("fmt", !logs.has(FORMAT_ARTIFACT) && !logs.has(FORMAT_ERR_ARTIFACT), fmtFailures(logs.get(FORMAT_ARTIFACT) ?? "", new Set(formatted)));
   for (const step of ["lint", "tests"] as const) {
-    const log = logs.get(artifactOf(step)) ?? "", exit = EXIT.exec(log.slice(-100))?.[1];
-    if (exit !== undefined) add(step, exit === "0", exit === "0" ? [] : step === "lint" ? lintFailures(log) : testFailures(log, tests.files));
+    const said = outputOf(logs, step);
+    if (said) add(step, said.exit === "0", said.exit === "0" ? [] : step === "lint" ? lintFailures(said.log) : testFailures(said.log, tests.files));
   }
   const isOwn = (one: { file: string | null }) => Number(one.file !== null && changed.has(one.file));
-  return { ran, failed: failed.toSorted((a, b) => isOwn(b) - isOwn(a)).slice(0, FAILED_MAX), task };
+  return { ran, failed: failed.toSorted((a, b) => isOwn(b) - isOwn(a)).slice(0, FAILED_MAX) };
+}
+
+/** `key`: of the job. `id`: of the build task that checked the car. `task`: what the second one has in common with it. */
+type Checked = { key: string; id: number; task: Pick<NewTask, "repo" | "baseSha" | "requires" | "priority">; on: string; sha: string };
+
+/**
+ * Which of the failures the car has brought: those that a second pod does not find on the commit below it. A failure may be the pod's own,
+ * as a test that needs a real GPU, or a lint that is newer than the repository's. Where that pod has no answer for a step, nobody has
+ * brought what failed in it.
+ */
+async function broughtOf(reach: Reach, car: Checked, failed: readonly Found[], logs: Logs, log: (line: string) => void): Promise<Answer<ReadonlySet<Found>>> {
+  const { db, git } = reach, { key, id, task, on, sha } = car, brought = new Set<Found>();
+  // A file that the car adds cannot have been unformatted before.
+  const added = new Set(failed.some(({ step }) => step === "fmt") ? (await git.git.must(["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", on, sha])).split("\0") : []);
+  const isAdded = ({ step, file }: Found) => step === "fmt" && file !== null && added.has(file);
+  const named = failed.flatMap((one) => ("test" in one && one.test && one.file !== null ? [{ one, test: one.test }] : []));
+  const tree = named.length ? treeOf({ mounts: [], manifests: await grep(reach, on, GREP.manifests, MANIFESTS), roots: await rootsAt(reach, on) }) : null;
+  const isThere = ({ test }: (typeof named)[number]) => !!tree?.crateWith(test.pkg, test.binary);
+  for (const one of [...failed.filter(isAdded), ...named.filter((each) => !isThere(each)).map((each) => each.one)]) brought.add(one);
+  const older = failed.filter((one) => one.step === "fmt" && !isAdded(one)), lint = failed.filter(({ step }) => step === "lint"), again = named.filter(isThere);
+  if (!older.length && !lint.length && !again.length) return known(brought);
+
+  const run = tree && again.length ? runOfTests(again.map(({ test }) => test), tree) : null;
+  const plan = basePlanOf(older.flatMap(({ file }) => file ?? []), lint.length > 0, run, run ? await profileAt(reach, on) : "");
+  const base: NewTask = { ...task, step: CAR_BASE_STEP, headSha: on, plan, ...((lint.length || run) && { warm: { key: warmKeyOf(task.repo), role: "use" } }) };
+  // Another car on the same commit has its own tries.
+  if ((await tasksAt(db, base)).filter((one) => one.head === on && one.id > id && hasFailed(one)).length >= TRIES) {
+    log(`${on.slice(0, 8)} could not be checked, so nobody is blamed for what may have failed there too`);
+    return known(brought);
+  }
+  const { id: baseId } = await createTaskOnce(db, base, async () => true);
+  const answer = await logsOf(db, task.repo, key, baseId, [FORMATTED_ARTIFACT, artifactOf("lint"), artifactOf("tests")]);
+  if (answer.is !== "known") return answer;
+
+  const fine = new Set((answer.value.get(FORMATTED_ARTIFACT) ?? "").split("\n"));
+  for (const one of older) if (one.file !== null && fine.has(one.file)) brought.add(one);
+  const linted = outputOf(answer.value, "lint"), tested = outputOf(answer.value, "tests");
+  const isNew = linted?.exit === "0" ? () => true : linted?.exit === "101" && !linted.isCut ? newErrors(logs.get(artifactOf("lint")) ?? "", linted.log) : null;
+  if (isNew) for (const one of lint) if (isNew(one)) brought.add(one);
+  // A test that is not there has no line, and nextest ends with 100 when one has failed.
+  const broken = tested && !tested.isCut && (tested.exit === "0" || tested.exit === "100") ? notPassed(tested.log) : null;
+  if (broken && (tested?.exit === "0" || broken.size)) for (const { one, test } of again) if (!broken.has(testKey(test))) brought.add(one);
+  const rest = failed.filter((one) => !brought.has(one));
+  if (rest.length) log(`${rest.length} failures are not shown to be the car's, as build task ${baseId} says of ${on.slice(0, 8)}: ${rest.slice(0, 5).map(({ file, name }) => file ?? name).join(", ")}`);
+  return known(brought);
 }
 
 /** What `git grep` prints for a pattern in files at `sha`. */
@@ -166,6 +231,12 @@ async function grep(reach: Reach, sha: string, pattern: string, paths: readonly 
     const [name, at, ...text] = line.split("\0");
     return name?.startsWith(`${sha}:`) && at ? [{ file: name.slice(sha.length + 1), at: Number(at), text: text.join("\0") }] : [];
   });
+}
+const MANIFESTS = [":(glob)**/Cargo.toml"];
+const rootsAt = async (reach: Reach, sha: string): Promise<string[]> => (await grepped(reach, sha, "^", ROOTS, ["-l"])).split("\0").map((name) => name.slice(sha.length + 1));
+async function profileAt({ git }: Reach, sha: string): Promise<string> {
+  const config = await git.git.file(sha, ".config/nextest.toml");
+  return config.ok ? profileOf(config.content) : "default";
 }
 
 /** Checks the car whose tip is `input.sha`. Without Rust in the car there is nothing to run: `ran` is empty and `task` is 0. */
@@ -183,41 +254,38 @@ export async function checkCar(reach: Reach, rows: Rows, { key, input }: Extract
     const changed = await git.changed(on, sha);
     if (changed.is !== "known") return changed;
     const { toolchain } = await repoToolchain(db, repo);
-    const manifests = isRustToolchain(toolchain) ? await grep(reach, sha, GREP.manifests, [":(glob)**/Cargo.toml"]) : [];
+    const manifests = isRustToolchain(toolchain) ? await grep(reach, sha, GREP.manifests, MANIFESTS) : [];
     if (!manifests.some((line) => line.file === "Cargo.toml") || !changed.value.some((path) => /\.(?:rs|toml)$|(?:^|\/)Cargo\.lock$/.test(path))) return known({ ran: [], failed: [], task: 0 });
 
     const rust = (await git.git.must(["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", on, sha])).split("\0").filter((path) => path.endsWith(".rs"));
     const marks = rust.length ? await grep(reach, sha, GREP.marks, rust.slice(0, LOOKED_MAX).map((path) => `:(literal)${path}`)) : [];
     const mounts = rust.length ? await grep(reach, sha, GREP.mounts, ["*.rs"], 3) : [];
-    const roots = rust.length ? (await grepped(reach, sha, "^", ROOTS, ["-l"])).split("\0").map((name) => name.slice(sha.length + 1)) : [];
+    const roots = rust.length ? await rootsAt(reach, sha) : [];
     const tree = treeOf({ mounts, manifests, roots }), tests = testsOf(marks, tree);
     // A file that no crate has as a module may be a fixture, and `cargo fmt` does not look at it.
     const formatted = rust.slice(0, LOOKED_MAX).filter((path) => repoPath(path) === path && tree.placesOf(path).length);
     const left = tests.left + Math.max(0, rust.length - LOOKED_MAX);
     if (left) log(`it changes too many files: the tests of ${tests.files.length} of them run, and ${left} files are left out`);
     if (tests.outside.length) log(`the tests of ${tests.outside.length} files do not run, since Cargo's workspace does not have them: ${tests.outside.slice(0, 5).join(", ")}`);
-    const config = await git.git.file(sha, ".config/nextest.toml");
 
-    const task = { repo, baseSha: root, requires: { os: "linux" as const, toolchains: [toolchain] } };
-    const id = await taskOf(db, rows, {
+    const task = { repo, baseSha: root, requires: { os: "linux" as const, toolchains: [toolchain] }, priority: CAR_PRIORITY };
+    const { id, givenUp } = await taskOf(db, rows, {
       ...task, step: CAR_CHECK_STEP, headSha: sha, warm: { key: warmKeyOf(repo), role: "use" },
-      plan: planOf(tests, config.ok ? profileOf(config.content) : "default", formatted),
+      plan: planOf(tests, await profileAt(reach, sha), formatted),
     }, began);
+    if (givenUp) {
+      log(`its build tasks end without a result, the last one is ${id}: nothing ran`);
+      return known({ ran: [], failed: [], task: id });
+    }
     const logs = await logsOf(db, repo, key, id, ARTIFACTS);
     if (logs.is !== "known") return logs;
-    const checked = checkedOf(id, logs.value, tests, formatted, new Set(changed.value));
-    log(`build task ${id} ran ${checked.ran.join(", ") || "no step to its end"}, with ${checked.failed.length} failures`);
-
-    // Whoever changes a file that was not formatted before did not break it. Few cars have such a file, so only those cost a second task.
-    const added = new Set(checked.failed.some(({ step }) => step === "fmt") ? (await git.git.must(["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", on, sha])).split("\0") : []);
-    const older = checked.failed.flatMap(({ step, file }) => (step === "fmt" && file !== null && !added.has(file) ? [file] : []));
-    if (!older.length) return known(checked);
-    const base = await createTaskOnce(db, { ...task, step: CAR_BASE_STEP, headSha: on, plan: basePlanOf(older) }, async () => true);
-    const before = await logsOf(db, repo, key, base.id, [FORMATTED]);
-    if (before.is !== "known") return before;
-    const fine = new Set((before.value.get(FORMATTED) ?? "").split("\n")), unproven = new Set(older.filter((file) => !fine.has(file)));
-    if (unproven.size) log(`not formatted in ${on.slice(0, 8)} already, as build task ${base.id} says: ${[...unproven].slice(0, 5).join(", ")}`);
-    return known({ ...checked, failed: checked.failed.filter(({ step, file }) => step !== "fmt" || file === null || !unproven.has(file)) });
+    const { ran, failed } = checkedOf(logs.value, tests, formatted, new Set(changed.value));
+    log(`build task ${id} ran ${ran.join(", ") || "no step to its end"}, with ${failed.length} failures`);
+    const brought = await broughtOf(reach, { key, id, task, on, sha }, failed, logs.value, log);
+    if (brought.is !== "known") return brought;
+    const plain = (some: Found[]) => some.map(({ step, file, line, name, text }) => ({ step, file, line, name, text }));
+    const others = plain(failed.filter((one) => !brought.value.has(one)));
+    return known({ ran, failed: plain(failed.filter((one) => brought.value.has(one))), ...(others.length && { others }), task: id });
   } catch (error) {
     return unknown(error);
   }
