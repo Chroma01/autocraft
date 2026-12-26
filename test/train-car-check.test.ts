@@ -6,13 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
-import { loadTasks, wakeWaiters } from "../src/data/build/index.ts";
+import { createTask } from "../src/build/tasks.ts";
+import { taskEnded } from "../src/data/build/ended.ts";
+import { loadTasks } from "../src/data/build/index.ts";
+import { jobWait } from "../src/data/train/index.ts";
 import { exec } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { checkCar, planOf, profileOf } from "../src/train/car-check.ts";
 import { fmtFailures, lintFailures, testFailures } from "../src/train/car-logs.ts";
-import { PACKAGES_MAX, testsOf, type Line } from "../src/train/car-tests.ts";
+import { PACKAGES_MAX, testsOf, treeOf, type Line, type Sources } from "../src/train/car-tests.ts";
 import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
 import { world } from "./world-db.ts";
@@ -21,13 +24,15 @@ let close: (() => void)[] = [];
 afterEach(() => { for (const one of close) one(); close = []; });
 
 const lines = (file: string, ...text: string[]): Line[] => text.map((one, i) => ({ file, at: i + 1, text: one }));
+const ROOT = lines("Cargo.toml", "[workspace]", 'members = ["crates/*"]', 'exclude = ["crates/fuzz"]');
+const selected = ({ marks, ...tree }: Sources) => testsOf(marks, treeOf(tree));
 const UI = lines("crates/ui/Cargo.toml", "[package]", 'name = "photo-ui"', "[lib]", 'path = "src/facade.rs"');
 /** Whether the filters pick a test, by the regular expressions in them. */
 const picks = (filters: readonly string[], name: string) => filters.some((one) => [...one.matchAll(/test\(\/(.*?)\/\)/g)].some(([, re]) => new RegExp(re!).test(name)));
 
 test("the tests of a changed file are found by its module, also where another file names it", () => {
-  const { packages, targets, filters, files, left } = testsOf({
-    manifests: UI, roots: ["crates/ui/tests/it/main.rs"],
+  const { packages, targets, filters, files, left } = selected({
+    manifests: [...ROOT, ...UI], roots: ["crates/ui/tests/it/main.rs"],
     mounts: lines("crates/ui/src/panels/layers.rs", '#[path = "layers_empty_tests.rs"]', "#[cfg(test)]", "mod empty_tests;"),
     marks: [
       ...lines("crates/ui/src/panels/layers_empty_tests.rs", "#[test]"),
@@ -47,12 +52,32 @@ test("the tests of a changed file are found by its module, also where another fi
 
 test("a car with too many test files runs some of them and says how many it leaves out", () => {
   const all = Array.from({ length: 12 }, (_, i) => `c${i}`);
-  const { packages, files, left } = testsOf({
-    manifests: all.flatMap((name) => lines(`crates/${name}/Cargo.toml`, "[package]", `name = "${name}"`)), roots: [], mounts: [],
+  const { packages, files, left } = selected({
+    manifests: [...ROOT, ...all.flatMap((name) => lines(`crates/${name}/Cargo.toml`, "[package]", `name = "${name}"`))], roots: [], mounts: [],
     marks: all.flatMap((name) => Array.from({ length: 100 }, (_, i) => lines(`crates/${name}/src/t${i}.rs`, "#[test]")).flat()),
   });
   assert.ok(packages.length <= PACKAGES_MAX && files.length > 0);
   assert.equal(files.length + left, 1200);
+});
+
+test("tests that Cargo's workspace does not build are left out, or Cargo refuses the whole run", () => {
+  const { packages, targets, outside } = selected({
+    manifests: [
+      ...ROOT, ...UI, ...lines("crates/fuzz/Cargo.toml", "[package]", 'name = "fuzz"'), ...lines("crates/own/Cargo.toml", "[package]", 'name = "own"', "[workspace]"), ...lines("tools/gen/Cargo.toml", "[package]", 'name = "gen"'),
+      ...lines("crates/cli/Cargo.toml", "[package]", 'name = "cli"', "autotests = false", "[[test]]", 'name = "gpu"', 'required-features = ["gpu"]', "[[test]]", 'name = "it"'),
+    ],
+    roots: ["crates/cli/tests/it/main.rs", "crates/cli/tests/gpu.rs", "crates/cli/tests/off.rs"], mounts: [],
+    marks: ["crates/fuzz/src/a.rs", "crates/own/src/a.rs", "tools/gen/src/a.rs", "crates/cli/tests/gpu.rs", "crates/cli/tests/off.rs", "crates/cli/tests/it/a.rs"].flatMap((file) => lines(file, "#[test]")),
+  });
+  assert.deepEqual([packages, targets, outside.length], [["cli"], ["--test=it"], 5]);
+});
+
+test("files that mount each other in loops and fans cost a bounded number of steps", () => {
+  const all = Array.from({ length: 30 }, (_, i) => `crates/ui/src/m${i}.rs`);
+  // Each of them mounts all of them: the ways through are 30 to the power of any depth.
+  const mounts = all.flatMap((file) => all.flatMap((_, i) => lines(file, `#[path = "m${i}.rs"]`, `mod x${i};`)).map((line, at) => ({ ...line, at })));
+  const { files } = selected({ manifests: [...ROOT, ...UI], roots: [], mounts, marks: all.flatMap((file) => lines(file, "#[test]")) });
+  assert.ok(files.length <= all.length * 50);
 });
 
 test("the repository's profile is used unless it tries a failed test again by itself", () => {
@@ -61,11 +86,20 @@ test("the repository's profile is used unless it tries a failed test again by it
   assert.equal(profileOf("[profile.default]\n"), "default");
 });
 
-test("formatting: the first difference of each file, by its path in the repository", () => {
-  const log = "Diff in /home/runner/_work/app/app/crates/ui/src/a.rs:12:\n fn a() {\n-  b()\n+    b()\n }\nDiff in /home/runner/_work/app/app/crates/ui/src/a.rs:40:\n-x\nDiff in \u001b[1m/src/build.rs:1:\u001b[0m\n-y\n+z\n";
-  assert.deepEqual(fmtFailures(log).map(({ file, line }) => [file, line]), [["crates/ui/src/a.rs", 12], ["build.rs", 1]]);
-  assert.match(fmtFailures(log)[0]!.text, /^Diff in .*\n fn a\(\) \{\n- {2}b\(\)/);
-  assert.deepEqual(fmtFailures("error: 'cargo-fmt' is not installed for the toolchain\n"), []);
+test("formatting: the first difference of each file that was asked for, and not what a file says", () => {
+  const diff = "diff -uN a/crates/ui/src/a.rs b/crates/ui/src/a.rs\n--- a/crates/ui/src/a.rs\t2026-01-01\n+++ b/crates/ui/src/a.rs\t2026-01-01\n@@ -10,5 +10,5 @@\n fn a() {\n     x();\n-  b()\n+    b()\n diff -uN a/crates/ui/src/other.rs b/crates/ui/src/other.rs\n"
+    + "diff -uN a/crates/ui/src/not_asked.rs b/crates/ui/src/not_asked.rs\n@@ -1 +1 @@\n-x\n+y\n";
+  const found = fmtFailures(diff, new Set(["crates/ui/src/a.rs", "crates/ui/src/other.rs"]));
+  assert.deepEqual(found.map(({ file, line }) => [file, line]), [["crates/ui/src/a.rs", 12]]);
+  assert.match(found[0]!.text, /^@@ -10,5 .*\n fn a\(\)/);
+});
+
+test("a log made of the heads of failures is read in one go", () => {
+  const many = 400_000;
+  assert.ok(lintFailures("error: x\n --> crates/a/src/lib.rs:1:1\n".repeat(many)).length <= 1);
+  assert.ok(lintFailures(Array.from({ length: many }, (_, i) => `error: x${i}\n --> crates/a/src/lib.rs:1:1\n`).join("")).length < many);
+  assert.ok(testFailures(`     Summary [   1.0s] 1 tests run\n${"  TRY 2 FAIL [   0.003s] (2/6) a b\n".repeat(many)}`, []).length < many);
+  assert.deepEqual(lintFailures("error: no place\n".repeat(many)), []);
 });
 
 test("lint: errors with a place in the repository, once each, and no warnings or errors of dependencies", () => {
@@ -101,12 +135,25 @@ error: test run failed
 const BOOM = "crates/ui/src/panels/layers_empty_tests.rs";
 
 test("tests: those that failed twice, with the file that holds them, and not what a test printed", () => {
-  const files = [{ file: BOOM, pkg: "photo-ui", binary: "photo-ui", match: ["panels::layers::empty_tests::[^:]+$"] }];
+  const files = [{ file: BOOM, pkg: "photo-ui", binary: "photo-ui", match: ["panels::layers::empty_tests::[^:]+$"], sure: true }];
   const found = testFailures(NEXTEST, files);
   assert.deepEqual(found.map(({ file, line, name }) => [file, line, name]), [[BOOM, 2, "panels::layers::empty_tests::boom"], [null, null, "brush::paints"]]);
   assert.match(found[0]!.text, /^thread '.*\nassertion/);
   assert.ok(found[0]!.text.length <= 1000);
   assert.deepEqual(testFailures("error: could not compile `photo-ui` (lib test) due to 1 previous error\n", files), []);
+});
+
+test("a failed test that may be in another file names a file only by the place of its panic", () => {
+  const log = (name: string, at = "crates/ui/src/help.rs") => `     Summary [   1.0s] 1 tests run: 1 failed\n  TRY 2 FAIL [   0.003s] (1/1) photo-ui ${name}\n  stderr ───\n    thread 'x' (1) panicked at ${at}:3:4:\n    no\n`;
+  const file = (name: string, match: string[], sure = true) => ({ file: name, pkg: "photo-ui", binary: "photo-ui", match, sure });
+  const said = (text: string, ...files: ReturnType<typeof file>[]) => testFailures(text, files)[0]!.file;
+  const a = file("crates/ui/src/a.rs", ["a::tests::"]);
+  assert.equal(said(log("a::tests::x"), a), a.file);
+  // A module below the inline one may be a file of its own; the roots of a library and a program share their names; two files may fit.
+  assert.equal(said(log("a::tests::deep::x"), a), null);
+  assert.equal(said(log("a::tests::x"), { ...a, sure: false }), null);
+  assert.equal(said(log("a::tests::x"), a, file("crates/ui/src/b.rs", ["a::tests::[^:]+$"])), null);
+  assert.equal(said(log("a::tests::deep::x", a.file), a), a.file);
 });
 
 async function setup() {
@@ -123,6 +170,7 @@ async function setup() {
   const sha = commit("refs/heads/car", { [BOOM]: "#[test]\nfn boom() {}\n" }, main);
   const reach = { db: w.db, git: new TrainGit(clone, "app", { name: "A", email: "a@example.com" }) } as unknown as Reach;
   const rows = { repo: "app", cars: [{ id: "c", parent: null, on: main, members: [], tip: { sha } }], entries: [], culprits: [], jobs: [], seenHead: main } as unknown as Rows;
+  await w.db.prepare("INSERT INTO train_waits (repo, what, first_at, tries, next_at) VALUES ('app', ?, 0, 1, 0)").run(jobWait("k"));
   const check = () => checkCar(reach, rows, { key: "k", requestedAt: 0, kind: "car check", input: { sha, on: main }, result: null });
   /** Ends the check's build task as a pod does. */
   const end = async (state: string, logs: Record<string, string> = {}) => {
@@ -134,20 +182,20 @@ async function setup() {
     await w.db.prepare("UPDATE build_tasks SET state = 'running' WHERE id = ?").run(id);
     for (const [name, text] of Object.entries(logs)) { const path = await tempPath(id); writeFileSync(path, text); await storeArtifact(w.db, id, name, path); }
     await w.db.prepare("UPDATE build_tasks SET state = ?, ended_at = ?, summary = 'the pod is gone' WHERE id = ?").run(state, new Date().toISOString(), id);
-    wakeWaiters();
+    await taskEnded(w.db, [id]);
     return (await loadTasks(w.db, [id])).get(id)!;
   };
-  return { check, end, main, sha };
+  return { w, check, end, main, sha };
 }
 
 test("a check says what failed; a pod that did not end well says nothing about the car", async () => {
-  const { check, end, main, sha } = await setup();
+  const { w, check, end, main, sha } = await setup();
   const lost = check();
-  await end("lost", { "fmt.txt": `Diff in /src/${BOOM}:1:\n-x\n\ncar-check exit 1\n` });
+  await end("lost", { "format.txt": `diff -uN a/${BOOM} b/${BOOM}\n@@ -1 +1 @@\n-x\n+y\n` });
   assert.equal((await lost).is, "unknown");
 
   const running = check();
-  const task = await end("done", { "fmt.txt": "\ncar-check exit 0\n", "lint.txt": "error: failed to run custom build command\n\ncar-check exit 101\n", "tests.txt": `${NEXTEST}\ncar-check exit 100\n` });
+  const task = await end("done", { "lint.txt": "error: failed to run custom build command\n\ncar-check exit 101\n", "tests.txt": `${NEXTEST}\ncar-check exit 100\n` });
   assert.deepEqual([task.headSha, task.baseSha, task.hasPatch], [sha, main, false]);
   assert.ok(task.plan.at(-1)!.cmd.includes("--package=photo-ui"));
   const said = await running;
@@ -156,10 +204,12 @@ test("a check says what failed; a pod that did not end well says nothing about t
   // The lint failed in a way that names nothing: it did not pass either.
   assert.deepEqual([ran, id, failed[0]!.file, failed[0]!.name], [["fmt", "tests"], task.id, BOOM, "panels::layers::empty_tests::boom"]);
 
-  // Another process that asks again reads the same task.
+  // Another process that asks again reads the same task, and cancels what was left open for a car that is gone.
+  const left = await createTask(w.db, { step: "car-check", repo: "app", headSha: "a".repeat(40), plan: task.plan });
   assert.equal(((await check()) as { value: { task: number } }).value.task, task.id);
+  assert.equal((await loadTasks(w.db, [left])).get(left)!.state, "cancelled");
 });
 
 test("without a changed test the pod runs no tests", () => {
-  assert.deepEqual(planOf(testsOf({ marks: [], mounts: [], manifests: UI, roots: [] }), "ci").map((step) => step.name), ["fetch deps", "fmt", "lint"]);
+  assert.deepEqual(planOf(selected({ marks: [], mounts: [], manifests: UI, roots: [] }), "ci", ["src/a.rs"]).map((step) => step.name), ["fetch deps", "fmt", "lint"]);
 });

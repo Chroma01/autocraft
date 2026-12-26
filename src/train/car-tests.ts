@@ -1,6 +1,7 @@
 // The tests a car check runs: those of the test files a car changes. Pure: the caller reads the lines from the clone.
 import { posix } from "node:path";
 import { repoPath } from "../core/failure-locations.ts";
+import { parseToml, type TomlTable } from "../core/toml.ts";
 
 /** A line of a file at the car's tip. */
 export type Line = { file: string; at: number; text: string };
@@ -9,15 +10,18 @@ export type Sources = {
   marks: readonly Line[];
   /** Of all Rust files: `#[path]` attributes, each with the lines after it. */
   mounts: readonly Line[];
-  /** Of every Cargo.toml: its tables, names and paths. */
+  /** Every line of every Cargo.toml. */
   manifests: readonly Line[];
   /** The files that fit ROOTS. */
   roots: readonly string[];
 };
-/** `binary`: the package, or `package::name` for an integration test. `match`: where in the test's name each alternative begins. */
-export type TestFile = { file: string; pkg: string; binary: string; match: string[] };
-/** `left`: the changed test files that are not run, as there are too many. */
-export type Selection = { files: TestFile[]; packages: string[]; targets: string[]; filters: string[]; left: number };
+/**
+ * `binary`: the package, or `package::name` for an integration test. `match`: where in the test's name each alternative begins. `sure`: a
+ * test of such a name can be in no other file.
+ */
+export type TestFile = { file: string; pkg: string; binary: string; match: string[]; sure: boolean };
+/** `left`: the changed test files that are not run, as there are too many. `outside`: those that Cargo's workspace does not run. */
+export type Selection = { files: TestFile[]; packages: string[]; targets: string[]; filters: string[]; left: number; outside: string[] };
 
 export const FILES_MAX = 200;
 export const PACKAGES_MAX = 8;
@@ -30,92 +34,142 @@ const TARGETS_MAX = 8;
 export const GREP = {
   marks: "#\\[[A-Za-z0-9_:]*test(\\]|\\()|^(pub(\\([^)]*\\))? )?mod [A-Za-z0-9_]+ *\\{",
   mounts: "^#\\[path *= *\"",
-  manifests: "^(\\[|(name|path) *=)",
+  manifests: "^",
 };
 /** Pathspecs of the files that Cargo takes for a library or a test binary by their place. */
 export const ROOTS = [":(glob)**/src/lib.rs", ":(glob)**/tests/*.rs", ":(glob)**/tests/*/main.rs"];
 const TEST = /^(\s*)(?!\s|\/\/).*#\[[A-Za-z0-9_:]*test(?:\]|\()/;
 const INLINE = /^(?:pub(?:\([^)]*\))? )?mod (\w+) *\{/;
 
-type Crate = { dir: string; name: string; roots: Set<string>; tests: Map<string, string>; lib: boolean };
+type Named = { name: string; path: string | null; optional: boolean };
+/** `roots`: the crate roots of its library and programs. `member`: Cargo knows it as a package of the repository's workspace. */
+type Crate = { dir: string; name: string; member: boolean; lib: boolean; roots: Map<string, "lib" | "bin">; tests: Named[]; autotests: boolean };
+/** `sure`: the crate has no other place of the same name, as a library and a program may both have. */
+type Place = { binary: string; modules: string[]; sure: boolean };
 
-function cratesOf({ manifests, roots }: Sources): Crate[] {
-  const crates: Crate[] = [];
-  for (const [file, lines] of Map.groupBy(manifests, (line) => line.file)) {
-    const dir = file.slice(0, -"Cargo.toml".length);
-    const crate: Crate = { dir, name: "", roots: new Set(["src/lib.rs", "src/main.rs"]), tests: new Map(), lib: roots.includes(`${dir}src/lib.rs`) };
-    let table = "", name = "";
-    for (const { text } of lines) {
-      if (text.startsWith("[")) { [table, name] = [text.replace(/[\s[\]]|#.*/g, ""), ""]; crate.lib ||= table === "lib"; continue; }
-      const [, key, value] = /^(name|path)\s*=\s*"([^"]+)"/.exec(text) ?? [];
-      if (!key || !value) continue;
-      if (key === "name") name = value;
-      if (key === "name" && table === "package" && /^[A-Za-z0-9_-]+$/.test(value)) crate.name = value;
-      if (key === "path" && (table === "lib" || table === "bin")) crate.roots.add(value);
-      if (key === "path" && table === "test" && /^[A-Za-z0-9_-]+$/.test(name)) crate.tests.set(value, name);
-    }
-    if (crate.name) crates.push(crate);
+/** Steps through the files that mount each other, for one file: a hostile tree has loops and fans, and ordinary code needs a few. */
+const VISITS_MAX = 50;
+const PLACES_MAX = 8;
+const MANIFEST_CHARS = 500_000;
+/** Attributes and declarations are short. */
+const LINE_CHARS = 500;
+
+const tableOf = (value: unknown): TomlTable => (value && typeof value === "object" && !Array.isArray(value) ? value as TomlTable : {});
+const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+const nameOf = (value: unknown): string => (typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value) ? value : "");
+
+function manifestOf(text: string | undefined): TomlTable {
+  if (text === undefined || text.length > MANIFEST_CHARS) return {};
+  try {
+    const read = parseToml(text);
+    return read.ok ? read.data : {};
+  } catch {
+    // Tables nested without end.
+    return {};
   }
-  return crates.sort((a, b) => b.dir.length - a.dir.length);
+}
+
+/** Whether a folder fits an entry of `members`. A sign that is not read here fits nothing, so its crates are left out. */
+function fits(entry: unknown, dir: string): boolean {
+  if (typeof entry !== "string") return false;
+  const want = posix.normalize(entry).replace(/\/$/, "").split("/"), have = dir.split("/");
+  return want.length === have.length && want.every((one, i) => {
+    const [head = "", tail, more] = one.split("*"), own = have[i]!;
+    return tail === undefined ? one === own : more === undefined && own.length >= head.length + tail.length && own.startsWith(head) && own.endsWith(tail);
+  });
 }
 
 /** The files that a `#[path]` attribute puts at a module of another name than their own. */
 function mountsOf(lines: readonly Line[]): Map<string, { parent: string; name: string }[]> {
   const mounts = new Map<string, { parent: string; name: string }[]>();
   let open: { file: string; at: number; path: string } | null = null;
-  for (const { file, at, text } of lines) {
-    const path = /^#\[path\s*=\s*"([^"]+)"\]/.exec(text)?.[1];
+  for (const { file, at, text: whole } of lines) {
+    const text = whole.slice(0, LINE_CHARS), path = /^#\[path\s*=\s*"([^"]+)"\]/.exec(text)?.[1];
     if (path) open = { file, at, path };
     const name = /^(?:pub(?:\([^)]*\))? )?mod (\w+) *;/.exec(text)?.[1];
     if (!name || open?.file !== file || at - open.at > 3) continue;
-    const target = posix.join(posix.dirname(file), open.path);
-    mounts.set(target, [...(mounts.get(target) ?? []), { parent: file, name }]);
+    const target = posix.join(posix.dirname(file), open.path), own = mounts.get(target) ?? mounts.set(target, []).get(target)!;
+    if (own.length < PLACES_MAX) own.push({ parent: file, name });
     open = null;
   }
   return mounts;
 }
 
-/** Selects the tests that the changed files hold: a filter that matches nothing does no harm, one that matches more costs time. */
-export function testsOf(sources: Sources): Selection {
-  const crates = cratesOf(sources), mounts = mountsOf(sources.mounts);
-  const crateOf = (file: string) => crates.find((one) => file.startsWith(one.dir));
+export type Tree = { crateOf(file: string): Crate | null; placesOf(file: string): Place[] };
 
-  /** Where the file's module is in its binary; none for one that no test binary holds. */
-  function placesOf(file: string, depth = 0): { binary: string; modules: string[] }[] {
-    const crate = crateOf(file);
-    if (!crate || depth > 20) return [];
-    const parents = mounts.get(file);
-    if (parents) return parents.flatMap(({ parent, name }) => placesOf(parent, depth + 1).map(({ binary, modules }) => ({ binary, modules: [...modules, name] })));
-    const path = file.slice(crate.dir.length), own = crate.tests.get(path);
-    if (own) return [{ binary: `${crate.name}::${own}`, modules: [] }];
-    if (crate.roots.has(path)) return [{ binary: crate.name, modules: [] }];
-    const [top, ...rest] = path.replace(/\.rs$/, "").split("/");
-    const at = rest.at(-1) === "mod" ? rest.slice(0, -1) : rest;
-    if (top === "src") return [{ binary: crate.name, modules: at[0] === "bin" ? at.slice(2).filter((one, i) => i > 0 || one !== "main") : at }];
-    if (top !== "tests" || !rest.length) return [];
-    const [first, ...inner] = at as [string, ...string[]];
-    const main = `tests/${first}${inner.length ? "/main" : ""}.rs`, name = crate.tests.get(main) ?? (sources.roots.includes(crate.dir + main) ? first : null);
-    // Cargo refuses a whole run that names a test binary it does not have.
-    return name === null ? [] : [{ binary: `${crate.name}::${name}`, modules: inner.length === 1 && inner[0] === "main" ? [] : inner }];
+/** Where files are in the crates of the repository's workspace. */
+export function treeOf(sources: Pick<Sources, "manifests" | "mounts" | "roots">): Tree {
+  const mounts = mountsOf(sources.mounts), roots = new Set(sources.roots), crates = new Map<string, Crate | null>();
+  const texts = new Map([...Map.groupBy(sources.manifests, (line) => line.file)].map(([file, lines]) => [file, lines.map((line) => line.text).join("\n")]));
+  const { members, exclude } = tableOf(manifestOf(texts.get("Cargo.toml"))["workspace"]);
+
+  function read(dir: string): Crate | null {
+    const data = manifestOf(texts.get(`${dir}Cargo.toml`)), pack = tableOf(data["package"]), lib = tableOf(data["lib"]), name = nameOf(pack["name"]), folder = dir.slice(0, -1);
+    if (!name) return null;
+    const out = listOf(exclude).some((one) => typeof one === "string" && `${folder}/`.startsWith(`${posix.normalize(one).replace(/\/$/, "")}/`));
+    const named = (key: string) => listOf(data[key]).map(tableOf).map((one): Named => ({ name: nameOf(one["name"]), path: typeof one["path"] === "string" ? posix.normalize(one["path"]) : null, optional: one["required-features"] !== undefined }));
+    return {
+      dir, name, member: !dir || (data["workspace"] === undefined && !out && listOf(members).some((one) => fits(one, folder))),
+      lib: data["lib"] !== undefined || roots.has(`${dir}src/lib.rs`), tests: named("test"), autotests: pack["autotests"] !== false,
+      roots: new Map<string, "lib" | "bin">([["src/main.rs", "bin"], ...named("bin").flatMap(({ path }) => (path ? [[path, "bin"] as const] : [])), [typeof lib["path"] === "string" ? posix.normalize(lib["path"]) : "src/lib.rs", "lib"]]),
+    };
+  }
+  function crateOf(file: string): Crate | null {
+    for (let dir = posix.dirname(file); ; dir = posix.dirname(dir)) {
+      const at = dir === "." ? "" : `${dir}/`;
+      if (texts.has(`${at}Cargo.toml`)) return crates.get(at) ?? crates.set(at, read(at)).get(at)!;
+      if (!at || dir === "/") return null;
+    }
   }
 
-  const found: TestFile[] = [];
-  for (const [file, lines] of Map.groupBy(sources.marks, (line) => line.file)) {
+  /** The test binary with this root, if Cargo builds it without being given features: a run that names another one is refused whole. */
+  function testOf(crate: Crate, main: string): string | null {
+    const own = crate.tests.find(({ name, path }) => name && (path ? path === main : main === `tests/${name}.rs` || main === `tests/${name}/main.rs`));
+    if (own) return own.optional ? null : `${crate.name}::${own.name}`;
+    return crate.autotests && roots.has(crate.dir + main) && /^tests\/[^/]+(?:\/main)?\.rs$/.test(main) ? `${crate.name}::${main.split("/")[1]!.replace(/\.rs$/, "")}` : null;
+  }
+
+  function placesOf(file: string, budget = { visits: VISITS_MAX }): Place[] {
+    if (budget.visits-- <= 0) return [];
+    const crate = crateOf(file);
+    if (!crate?.member) return [];
+    const mounted = (mounts.get(file) ?? []).flatMap(({ parent, name }) => placesOf(parent, budget).map((place) => ({ ...place, modules: [...place.modules, name] })));
+    // One that only a build script or an example mounts is a module by its own name as well.
+    if (mounted.length) return mounted.slice(0, PLACES_MAX);
+    const path = file.slice(crate.dir.length), root = crate.roots.get(path), test = testOf(crate, path);
+    if (test) return [{ binary: test, modules: [], sure: true }];
+    if (root) return [{ binary: crate.name, modules: [], sure: root === "lib" }];
+    const [top, ...rest] = path.replace(/\.rs$/, "").split("/");
+    const at = rest.at(-1) === "mod" ? rest.slice(0, -1) : rest;
+    if (top === "src" && at[0] === "bin") return [{ binary: crate.name, modules: at.slice(2).filter((one, i) => i > 0 || one !== "main"), sure: false }];
+    if (top === "src") return [{ binary: crate.name, modules: at, sure: true }];
+    const binary = top === "tests" && at.length > 1 ? testOf(crate, `tests/${at[0]}/main.rs`) : null;
+    return binary ? [{ binary, modules: at.slice(1), sure: true }] : [];
+  }
+  return { crateOf, placesOf: (file) => placesOf(file) };
+}
+
+/** Selects the tests that the changed files hold: a filter that matches nothing does no harm, one that matches more costs time. */
+export function testsOf(marks: Sources["marks"], tree: Tree): Selection {
+  const found: TestFile[] = [], outside: string[] = [];
+  for (const [file, lines] of Map.groupBy(marks, (line) => line.file)) {
     const inside = new Set<string>();
     let module: string | null = null;
-    for (const { text } of lines) {
-      const inline = INLINE.exec(text)?.[1];
+    for (const { text: whole } of lines) {
+      const text = whole.slice(0, LINE_CHARS), inline = INLINE.exec(text)?.[1];
       module = inline ?? module;
       const indent = TEST.exec(text)?.[1];
       if (indent !== undefined) inside.add(inline || indent ? (module === null ? "" : `${module}::`) : "[^:]+$");
     }
-    const pkg = crateOf(file)?.name;
-    if (!pkg || !inside.size || repoPath(file) === null) continue;
-    for (const { binary, modules } of placesOf(file)) {
+    if (!inside.size || repoPath(file) === null) continue;
+    const pkg = tree.crateOf(file)?.name, places = tree.placesOf(file);
+    if (!pkg || !places.length) { outside.push(file); continue; }
+    for (const { binary, modules, sure } of places) {
       const prefix = modules.map((one) => `${one}::`).join("");
       // An indented test under no module comes from a macro: anywhere in the file's module, but not in the whole crate.
       const match = [...inside].map((one) => prefix + one).filter(Boolean);
-      if (/^[\w:-]+$/.test(binary) && modules.every((one) => /^\w+$/.test(one)) && match.length) found.push({ file, pkg, binary, match });
+      // A library and a program both have a root, and the filter takes the tests of both.
+      if (modules.every((one) => /^\w+$/.test(one)) && match.length) found.push({ file, pkg, binary, match, sure: sure && !inside.has("") && (binary !== pkg || modules.length > 0) });
     }
   }
 
@@ -123,15 +177,17 @@ export function testsOf(sources: Sources): Selection {
   const files: TestFile[] = [];
   let chars = 0;
   for (const one of byPackage.slice(0, PACKAGES_MAX).flatMap(([, some]) => some)) {
-    chars += one.match.join("|").length + 1;
-    if (files.length >= FILES_MAX || chars > FILTER_CHARS) break;
+    const own = one.match.join("|").length + 1;
+    if (files.length >= FILES_MAX) break;
+    if (chars + own > FILTER_CHARS) continue;
+    chars += own;
     files.push(one);
   }
   const packages = [...new Set(files.map((one) => one.pkg))];
   const filters = packages.map((pkg) => [...Map.groupBy(files.filter((one) => one.pkg === pkg), (one) => one.binary)].map(([binary, some]) =>
     `(${binary === pkg ? `package(=${pkg}) & !kind(test)` : `binary_id(=${binary})`} & test(/^(?:${some.flatMap((one) => one.match).join("|")})/))`).join(" | "));
   const units = files.some((one) => one.binary === one.pkg), named = [...new Set(files.flatMap((one) => (one.binary === one.pkg ? [] : [one.binary.slice(one.pkg.length + 2)])))];
-  const lib = crates.some((one) => one.lib && packages.includes(one.name));
+  const lib = files.some((one) => tree.crateOf(one.file)?.lib);
   const targets = named.length > TARGETS_MAX ? ["--tests"] : [...(units ? [...(lib ? ["--lib"] : []), "--bins"] : []), ...named.map((name) => `--test=${name}`)];
-  return { files, packages, targets, filters, left: new Set(found.map((one) => one.file)).size - new Set(files.map((one) => one.file)).size };
+  return { files, packages, targets, filters, left: new Set(found.map((one) => one.file)).size - new Set(files.map((one) => one.file)).size, outside };
 }
