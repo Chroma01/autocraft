@@ -17,13 +17,16 @@ export function keepHouse(v: View, isStale: (at: number) => boolean): void {
   tellOfStandstill(v);
 }
 
+/** The train goes on without the check of the build pods, so nobody needs to hear that it takes long. */
+const isCheckWait = (what: string) => what.startsWith("job:car check:");
+
 /**
  * A red car without a known reason, while nothing runs, nothing is waited for and nothing is done: no rule has a next step for it. An
  * open conflict of a waiting entry is no such step: its resolution only lets the entry into a later car.
  */
 function tellOfStandstill(v: View): void {
   const answered = v.acts.flatMap((act) => (act.do === "answered" ? [act.wait] : []));
-  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what) && !what.startsWith("job:resolution:"))
+  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what) && !what.startsWith("job:resolution:") && !isCheckWait(what))
     || v.s.jobs.some((job) => job.kind !== "resolution" && !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver);
   const at = v.line.findIndex((_, i) => unexplained(v, i));
   const sha = v.line[at]?.car.tip.sha;
@@ -201,7 +204,7 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
     const isProbe = v.probes.some(({ car }) => wait.what === `open:${car.tip.sha}`);
     // The default branch's run takes its time, and the train goes on without it.
     if (open !== false && wait.toldAt === null && isMissing(wait) && tellOfMissing(v, wait)) continue;
-    if (open === false || !shouldTell(wait, v.now) || isNotAsked(wait) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
+    if (open === false || !shouldTell(wait, v.now) || isNotAsked(wait) || isCheckWait(wait.what) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
     const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
     const since = new Date(wait.firstAt).toISOString();
     const body = `The merge train has waited for ${wait.what} since ${since}. Last answer: ${last}. It goes on trying.`;

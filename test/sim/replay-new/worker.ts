@@ -60,7 +60,7 @@ const calls: typeof modelCulpritCalls = {
 const resultOf = (all: readonly Result[]): string => all.map((r) => {
   if (r.is === "verdict") return `${r.verdict.cause} ${r.verdict.entries.join(", ")}`;
   if (r.is !== "job" || typeof r.result === "string") return r.is;
-  return "placed" in r.result ? `${r.result.placed.length} placed, ${r.result.contained.length} contained, conflicts of ${r.result.conflicts.map((c) => c.entry).join(", ") || "none"}` : r.result.why;
+  return "placed" in r.result ? `${r.result.placed.length} placed, ${r.result.contained.length} contained, conflicts of ${r.result.conflicts.map((c) => c.entry).join(", ") || "none"}` : "why" in r.result ? r.result.why : `${r.result.failed.length} failures`;
 }).join("; ");
 
 let working = 0, resolving = 0;

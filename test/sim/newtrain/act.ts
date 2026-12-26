@@ -435,7 +435,8 @@ export class Sim {
         if (this.faults.hits("gitkilled", nth, this.now)) again("the sandbox was killed");
         else finish({ resolved: clash.resolvable && !clash.personOnly, why: clash.resolvable ? "resolved" : "both change the same rule" });
       });
-    } else if (this.faults.hits("silent", nth, this.now)) this.at(this.now + 30 * MIN, () => again("the model did not answer"));
+    } else if (job.kind === "car check") again("there are no pods");
+    else if (this.faults.hits("silent", nth, this.now)) this.at(this.now + 30 * MIN, () => again("the model did not answer"));
     else {
       this.at(this.now + (this.faults.hits("slow", nth, this.now) ? 30 : 4) * MIN + roll * 6 * MIN, () => {
         const right = this.judge(job.input);

@@ -2,6 +2,7 @@
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
 import { neededOn } from "./attempts.ts";
+import { askCarChecks, heldFrom, isCarCheck, outByCheck } from "./car-check-rules.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
@@ -10,13 +11,12 @@ import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
+  CONFIDENT, DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedNow, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
 
-const CONFIDENT = 0.8;
 /** A test that failed this often on one commit is not run again in the hope that it is flaky. */
 const FLAKY_TRIES = 4;
 /** Whether a job that stopped early may run again. Each run may stop at another failure, so the runs count too. */
@@ -31,6 +31,7 @@ export function decide(s: Snapshot, now: number): Action[] {
   clearByOtherCars(v);
   readProbes(v);
   startRuns(v);
+  askCarChecks(v, deadCar(v)?.at ?? Infinity);
   keepHouse(v, (at) => mayLand(v, at).is === "stale");
   return v.acts;
 }
@@ -86,6 +87,11 @@ function named(v: View, entry: Entry): Exit | null {
     if (verdict.cause !== "entry" || verdict.confidence < CONFIDENT || !verdict.entries.includes(entry.id)) continue;
     // An answer may name an id that nobody had yet.
     if (entry.admittedAt >= verdict.at) continue;
+    if (isCarCheck(verdict.signature)) {
+      const exit = outByCheck(v, verdict, entry);
+      if (exit) return exit;
+      continue;
+    }
     const cleared = entry.cleared.flatMap(failuresIn);
     const open = failuresIn(verdict.signature).filter((one) => !cleared.includes(one));
     if (!stands(v, verdict, open, entry)) continue;
@@ -415,7 +421,8 @@ function formCar(v: View): boolean {
   const { train, head, jobs, entries } = v.s;
   const top = v.line.at(-1);
   if (train.paused || head.is !== "known" || (top && (!yes(v.s.rooted) || top.tip?.behind.is !== "known"))) return false;
-  if (v.line.filter((one) => !runIsOver(one)).length >= train.depth || v.line.some((_, at) => unexplained(v, at))) return false;
+  // With the check of the build pods one more car is made: it is checked while it waits for its run.
+  if (v.line.filter((one) => !runIsOver(one)).length >= train.depth + (train.carCheck === "on" ? 1 : 0) || v.line.some((_, at) => unexplained(v, at))) return false;
   const behind = top?.tip?.behind.is === "known" ? top.tip.behind.value : "nothing";
   // Commits that change no file count as up to date, unless the merge of a car that lacks them was refused twice: one refusal may pass.
   const refused = v.line.some(({ car }) => v.s.waits.some(({ what, tries, last }) => what === `merge:${car.id}` && tries > 1 && last?.is === "refused"));
@@ -459,7 +466,7 @@ function resolutionsFor(v: View, entries: number[]): string[] {
 
 /** Give cars a pull request, lowest first, while fewer than the allowed runs are in progress. Probes do not count. */
 function startRuns(v: View): void {
-  const dead = deadCar(v)?.at ?? Infinity;
+  const end = Math.min(deadCar(v)?.at ?? Infinity, heldFrom(v));
   const ending = v.acts.flatMap((act) => (act.do === "cars" ? act.retire.map(({ car }) => car) : act.do === "landed" ? act.cars : []));
   const unstarted = ({ car, tip }: Placed) =>
     tip?.pull.is === "known" && tip.pull.value?.state !== "open" && tip.pull.value?.state !== "merged" && !ending.includes(car.id);
@@ -468,6 +475,6 @@ function startRuns(v: View): void {
     if (mayTry(v, wait)) v.acts.push({ do: "open", car: car.id, sha: car.tip.sha, wait, why: "it has no open pull request" });
   };
   const free = v.s.train.depth - v.line.filter((one) => !unstarted(one) && !runIsOver(one)).length;
-  v.line.filter((one, at) => at < dead && unstarted(one) && !yes(one.tip?.conflict)).slice(0, Math.max(free, 0)).forEach(open);
+  v.line.filter((one, at) => at < end && unstarted(one) && !yes(one.tip?.conflict)).slice(0, Math.max(free, 0)).forEach(open);
   v.probes.filter(unstarted).forEach(open);
 }

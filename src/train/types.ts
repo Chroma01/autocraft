@@ -77,7 +77,18 @@ export type Tip = Commit & {
 /** One finding about one failure on one commit. Never edited. The judge writes the model's, also "unknown" when it cannot say. */
 export type Verdict = {
   sha: string; signature: string; cause: "entry" | "outside" | "unknown"; entries: number[]; confidence: number; reason: string;
-  source: "model" | "elimination" | "probe"; at: number;
+  /** `check`: what git says of a failure that the check of the car found (car-blame.ts). */
+  source: "model" | "elimination" | "probe" | "check"; at: number;
+};
+
+/** What the check of a car in the build pods came to (car-check.ts). */
+export type CarChecked = {
+  /** Steps that ran to their end. */
+  ran: ("fmt" | "lint" | "tests")[];
+  /** `file`: path in the repository, null if the log names none. `name`: the test, lint or error code. `text`: the first lines, at most 1000 characters. */
+  failed: { step: "fmt" | "lint" | "tests"; file: string | null; line: number | null; name: string; text: string }[];
+  /** build_tasks.id, for the log. */
+  task: number;
 };
 
 export type Train = {
@@ -85,6 +96,8 @@ export type Train = {
   version: number; format: number; paused: boolean; losses: number; branch: string;
   /** `depth`: runs at a time. `carSize`: entries of a new car at most. `maySkip`: a check that only some cars run. `paths`: see neededOn. */
   depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean; paths?: string[] }[]; strict: Answer<boolean>; dailyLimit: number | null;
+  /** Whether cars are checked in the build pods too (car-check-rules.ts). `watch`: what it finds is only logged. Missing: they are not. */
+  carCheck?: "watch" | "on";
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
@@ -112,6 +125,8 @@ export type Job = { key: string; requestedAt: number } & (
   /** `after`: the build that met the conflict again although it was given the resolution before. */
   | { kind: "resolution"; input: { entry: number; key: string; after?: string }; result: { resolved: boolean; why: string } | null }
   | { kind: "diagnosis"; input: { sha: string; signature: string; check: string }; result: "verdict written" | null }
+  /** `on`: the commit the car's entries stand on, so the files they change are on..sha. */
+  | { kind: "car check"; input: { sha: string; on: string }; result: CarChecked | null }
 );
 
 /** Comments (`pr` set) and notices to the maintainers. The key is unique, so each is sent once. */
