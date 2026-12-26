@@ -67,6 +67,8 @@ export class Sim {
   /** Tips of finished builds: a branch that only a running build knows is nobody's leftover yet. */
   private readonly stored = new Set<string>();
   private readonly mergedBefore = new Set<string>();
+  /** Commits of which the build pods found something that is not there, or the model gave a wrong answer about what they found. */
+  readonly misjudged = new Set<string>();
   private readonly pods: Pod[];
   private readonly events: Event[] = [];
   private seq = 0;
@@ -488,7 +490,10 @@ export class Sim {
       return { step, file: `src/${d.test}rs`, line: 3, name: step === "fmt" ? "" : d.test, text: `${d.test} fails` };
     });
     const step = (["fmt", "lint", "tests"] as const)[Math.floor(this.faults.roll(`pod wrong step ${sha}`) * 3)]!;
-    if (this.faults.hits("podwrong", sha, this.now)) failed.push({ step, file: `src/phantom-${sha}.rs`, line: 1, name: step === "fmt" ? "" : `phantom-${sha}.`, text: "it is not there" });
+    if (this.faults.hits("podwrong", sha, this.now)) {
+      this.misjudged.add(sha);
+      failed.push({ step, file: `src/phantom-${sha}.rs`, line: 1, name: step === "fmt" ? "" : `phantom-${sha}.`, text: "it is not there" });
+    }
     const verdicts = failed.filter((one) => one.step === "fmt").flatMap((one): Verdict[] => {
       const defect = found.find((d) => one.file === `src/${d.test}rs`);
       const named = defect ? own.filter((e) => this.check.guilty(e, defect)) : own.slice(0, 1);
@@ -508,8 +513,9 @@ export class Sim {
     if (this.faults.hits("unsure", key, this.now)) return say("unknown", [], 0.4, "cannot say");
     if (this.faults.hits("wrongoutside", key, this.now)) return say("outside", [], 0.9, "looks like the machine");
     if (this.faults.hits("strayentry", key, this.now)) return say("entry", [this.lastEntry + 50], 0.95, "names one that is not here");
-    if (chain.length && this.faults.hits("wrongentry", key, this.now)) return say("entry", [chain[Math.floor(this.faults.roll(key) * chain.length)]!.id], 0.9, "a wrong name");
-    if (ofPods && chain.length && this.faults.hits("podwrong", key, this.now)) return say("entry", [chain[0]!.id], 0.5, "perhaps this one");
+    const errs = (fault: string) => chain.length > 0 && this.faults.hits(fault, key, this.now) && (ofPods ? !!this.misjudged.add(sha) : true);
+    if (errs("wrongentry")) return say("entry", [chain[Math.floor(this.faults.roll(key) * chain.length)]!.id], 0.9, "a wrong name");
+    if (ofPods && errs("podwrong")) return say("entry", [chain[0]!.id], 0.5, "perhaps this one");
     const guilty = this.world.broken(ofPods ? this.world.get(sha).has : this.world.runs.get(sha)?.has ?? this.world.get(sha).has).filter((d) => (ofPods || d.check === check) && signature.includes(d.test))
       // Everybody who needs a broken pin is named, otherwise the last one it takes.
       .flatMap((d) => (this.world.pins.some((pin) => this.world.get(pin).bit === d.needs) ? chain.filter((e) => this.check.guilty(e, d)) : chain.findLast((e) => this.check.guilty(e, d)) ?? []));

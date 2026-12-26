@@ -1,6 +1,6 @@
 // What must hold, judged by the world and never by what the train believes. The numbers are the invariants of section 9.1 of the design.
 import type { Action, Car, Check, Entry, Snapshot } from "../../../src/train/types.ts";
-import { checkOf, isCarCheck } from "../../../src/train/car-check-rules.ts";
+import { checkOf, isCarCheck, isOfCheck } from "../../../src/train/car-check-rules.ts";
 import { CONFIDENT } from "../../../src/train/view.ts";
 import type { Sim } from "./act.ts";
 import { HOUR, MIN, type Defect } from "./world.ts";
@@ -61,8 +61,9 @@ export class Checker {
   actions(snapshot: Snapshot, actions: Action[]): void {
     const { sim } = this;
     const { world, now } = sim;
-    // Nobody is told of a head that is not tested yet: a car of the line tests it.
-    for (const wait of [...sim.waits.values()].filter(({ what }) => !what.startsWith("still:") && !what.startsWith("job:car check:")))
+    // Nobody is told of a head that is not tested yet: a car of the line tests it. Nor of the build pods, which hold up nothing.
+    const ofCheck = new Set([...sim.jobs.values()].filter(isOfCheck).map(({ key }) => `job:${key}`));
+    for (const wait of [...sim.waits.values()].filter(({ what }) => !what.startsWith("still:") && !ofCheck.has(what)))
       if (now - wait.firstAt > this.patience(wait.what) && wait.toldAt === null) this.fail("9 told", `nobody was told of ${wait.what}, open for ${Math.round((now - wait.firstAt) / MIN)} min`);
     if (!sim.live.size) this.idleSince = null;
     else this.longestIdle = Math.max(this.longestIdle, now - (this.idleSince ??= now));
@@ -122,6 +123,7 @@ export class Checker {
     if (!sim.liveCars().some((c) => c.members.includes(entry.id))) this.fail("6 pods", `entry ${entry.id} is out by a check and rides in no car`);
     const real = sim.world.defects.some((d) => this.guilty(entry, d) && signature.includes(d.test));
     this.byPods[real ? "right" : "wrong"]++;
+    if (!real && !sim.misjudged.has(sha)) this.fail("6 pods", `entry ${entry.id} is out for ${signature.replaceAll("\n", " ")}, which it does not cause, though neither the pods nor the model erred about ${sha}`);
     // Its commit is not tested any more, so only the same failure in a car without it can bring it back.
     if (!real) this.wrongedByPods.push(entry);
   }

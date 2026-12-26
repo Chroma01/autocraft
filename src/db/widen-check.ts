@@ -33,8 +33,8 @@ export function widenCheck(db: DatabaseSync, table: string, before: string, afte
 }
 
 /**
- * The CHECK constraints of the table that name `has` and not `lacks` are dropped, and `check` added as `name`. NOT VALID skips the scan
- * under the table lock; every stored row has a known value, and the validation that follows takes a lighter lock.
+ * The CHECK constraints of the table that name `has` and not `lacks` are dropped, and `check` added as `name`. Both statements run
+ * in the caller's transaction, so the table stays locked until every stored row was checked.
  */
 export async function widenCheckPg(client: PgClient, o: { table: string; has: string; lacks: string; name: string; check: string; but?: string }): Promise<void> {
   const old = (await client.query(`SELECT conname::text AS name FROM pg_constraint WHERE conrelid = '${o.table}'::regclass AND contype = 'c'
