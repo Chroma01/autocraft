@@ -30,6 +30,8 @@ export const FAULTS: Record<string, number> = {
   kill: 0.01, cut: 0.02, pods: 1, clone: 0.05, gitkilled: 0.1, shortbuild: 0.05, depth: 6,
   // Per question to the model.
   slow: 0.15, silent: 0.1, unsure: 0.15, wrongentry: 0.07, wrongoutside: 0.07, strayentry: 0.05,
+  // Per check of a car in the build pods, when they check cars. One that is wrong finds a failure that is not there; the model may name a wrong entry for one, and say that it is not sure.
+  podslow: 0.15, podlost: 0.15, podwrong: 0.04,
 };
 export const NAMES = [...Object.keys(LOAD), ...Object.keys(FAULTS)];
 

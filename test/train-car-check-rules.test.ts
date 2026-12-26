@@ -10,6 +10,8 @@ import { CAR_CHECK, signatureOf, type Found } from "../src/train/car-check-rules
 import { decide, jobKey } from "../src/train/decide.ts";
 import type { Rows } from "../src/train/io.ts";
 import type { Action, Answer, Attempt, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train, Verdict } from "../src/train/types.ts";
+import { pick } from "./sim/newtrain/faults.ts";
+import { run } from "./sim/newtrain/run.ts";
 import { SCRATCH } from "./scratch.ts";
 
 const MIN = 60_000, NOW = 1_000 * MIN;
@@ -164,3 +166,6 @@ test("git names the only entry that changed a file that is not formatted, and no
   const again = await checkJob(reach, wider, { ...job, input: { sha: last, on: tips[0]! } }, async () => known({ ran: ["fmt"], failed, task: 6 }));
   assert.deepEqual(again.is === "known" && again.value.map((one) => one.is), ["job"]);
 });
+
+for (let seed = 1; seed <= 6; seed++)
+  test(`a day with every fault and a check that is right, slow, lost or wrong, seed ${seed}`, () => assert.deepEqual(run({ seed, prs: 60, faults: pick("all"), scale: 1, carCheck: "on" }).broken, []));

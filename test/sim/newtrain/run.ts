@@ -5,11 +5,11 @@ import type { Broken } from "./check.ts";
 import { load } from "./load.ts";
 import { HOUR, MIN, roll } from "./world.ts";
 
-export type RunOptions = { seed: number; prs: number; faults: string[]; scale: number; only?: number[]; hours?: number; depth?: number; burst?: number; killAt?: number;
+export type RunOptions = { seed: number; prs: number; faults: string[]; scale: number; only?: number[]; hours?: number; depth?: number; burst?: number; killAt?: number; carCheck?: SimOptions["carCheck"];
   decide?: Decide; log?: (line: string) => void };
 export type RunResult = {
   seed: number; broken: Broken[]; landed: number; perDay: number; runs: number; reruns: number; waited: number[]; longestIdle: number; cancelledMs: number;
-  outs: Record<string, number>; neverCleared: number[]; steps: number; boundaries: number; ms: number; end: number;
+  outs: Record<string, number>; neverCleared: number[]; byPods: { right: number; wrong: number }; steps: number; boundaries: number; ms: number; end: number;
 };
 
 export function run(options: RunOptions): RunResult {
@@ -19,7 +19,7 @@ export function run(options: RunOptions): RunResult {
   const world: SimOptions["world"] = {
     waitMs: (5 + 35 * roll(`${seed} waits`)) * MIN, machines: 24, strict: options.faults.includes("strict") && roll(`${seed} strict`) < 0.3,
   };
-  const sim = new Sim({ seed, faults: options.faults, scale: options.scale, decide: options.decide ?? decide, world, until, log: options.log, depth: options.depth, killAt: options.killAt });
+  const sim = new Sim({ seed, faults: options.faults, scale: options.scale, decide: options.decide ?? decide, world, until, log: options.log, depth: options.depth, carCheck: options.carCheck, killAt: options.killAt });
   /** The longest run without a fault: a wait and the build, a wait and the longest test. */
   const longestRun = 2 * world.waitMs + (35 + 27) * 1.15 * MIN;
   let bound = 0;
@@ -38,7 +38,7 @@ export function run(options: RunOptions): RunResult {
   const landed = sim.check.landings.reduce((sum, l) => sum + l.prs, 0);
   return {
     seed: options.seed, broken: sim.check.broken, landed, perDay: landed / (sim.now / (24 * HOUR)), runs: sim.world.stats.runs, reruns: sim.world.stats.reruns,
-    waited: sim.check.waited, longestIdle: sim.check.longestIdle, cancelledMs: sim.world.stats.cancelledMs, outs: sim.check.outs, neverCleared: sim.check.neverCleared, steps: sim.steps, boundaries: sim.boundaries,
+    waited: sim.check.waited, longestIdle: sim.check.longestIdle, cancelledMs: sim.world.stats.cancelledMs, outs: sim.check.outs, neverCleared: sim.check.neverCleared, byPods: sim.check.byPods, steps: sim.steps, boundaries: sim.boundaries,
     ms: performance.now() - began, end: sim.now,
   };
 }

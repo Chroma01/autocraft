@@ -1,5 +1,7 @@
 // What must hold, judged by the world and never by what the train believes. The numbers are the invariants of section 9.1 of the design.
 import type { Action, Car, Check, Entry, Snapshot } from "../../../src/train/types.ts";
+import { checkOf, isCarCheck } from "../../../src/train/car-check-rules.ts";
+import { CONFIDENT } from "../../../src/train/view.ts";
 import type { Sim } from "./act.ts";
 import { HOUR, MIN, type Defect } from "./world.ts";
 
@@ -20,8 +22,11 @@ export class Checker {
   longestIdle = 0;
   /** Named by a wrong verdict of the model: these must be cleared. */
   readonly wronged: Entry[] = [];
+  readonly wrongedByPods: Entry[] = [];
   /** The PRs of those that never can be. */
   readonly neverCleared: number[] = [];
+  /** Taken out for what the build pods found: how many cause it, and how many do not. */
+  readonly byPods = { right: 0, wrong: 0 };
   private idleSince: number | null = null;
   private readonly sim: Sim;
   private readonly once = new Set<string>();
@@ -57,7 +62,7 @@ export class Checker {
     const { sim } = this;
     const { world, now } = sim;
     // Nobody is told of a head that is not tested yet: a car of the line tests it.
-    for (const wait of [...sim.waits.values()].filter(({ what }) => !what.startsWith("still:")))
+    for (const wait of [...sim.waits.values()].filter(({ what }) => !what.startsWith("still:") && !what.startsWith("job:car check:")))
       if (now - wait.firstAt > this.patience(wait.what) && wait.toldAt === null) this.fail("9 told", `nobody was told of ${wait.what}, open for ${Math.round((now - wait.firstAt) / MIN)} min`);
     if (!sim.live.size) this.idleSince = null;
     else this.longestIdle = Math.max(this.longestIdle, now - (this.idleSince ??= now));
@@ -100,12 +105,25 @@ export class Checker {
       if (!real) this.fail("false exit", `entry ${id} is out for a conflict that has a resolution or does not exist: ${exit.evidence}`);
     } else if (exit.reason === "culprit") {
       const { signature, source } = exit.failure!;
+      if (isCarCheck(signature)) { this.outByPods(entry, exit.failure!); return; }
       const real = world.defects.some((d) => this.guilty(entry, d) && signature.includes(d.check) && signature.includes(d.test));
       if (real) return;
       if (source === "model") this.wronged.push(entry);
       else this.fail("false culprit", `entry ${id} is out by ${source} for ${signature.replaceAll("\n", " ")}, which it does not cause`);
     } else if (!world.reasonsBetween(entry, Math.min(entry.admittedAt, now), now).has(exit.reason))
       this.fail("false exit", `entry ${id} is out as "${exit.reason}", which was never true: ${exit.evidence}`);
+  }
+  /** The pods may be wrong, but only whom their evidence names goes out, and only when the repository says so. */
+  private outByPods(entry: Entry, { sha, signature }: NonNullable<NonNullable<Entry["out"]>["failure"]>): void {
+    const { sim } = this;
+    const verdict = sim.verdicts.find((v) => v.sha === sha && v.signature === signature && v.entries.includes(entry.id) && v.confidence >= CONFIDENT);
+    const job = checkOf([...sim.jobs.values()], sha);
+    if (sim.train.carCheck !== "on" || !verdict || !job?.result?.failed.length) this.fail("6 pods", `entry ${entry.id} is out for ${signature.replaceAll("\n", " ")}, which nothing shows`);
+    if (!sim.liveCars().some((c) => c.members.includes(entry.id))) this.fail("6 pods", `entry ${entry.id} is out by a check and rides in no car`);
+    const real = sim.world.defects.some((d) => this.guilty(entry, d) && signature.includes(d.test));
+    this.byPods[real ? "right" : "wrong"]++;
+    // Its commit is not tested any more, so only the same failure in a car without it can bring it back.
+    if (!real) this.wrongedByPods.push(entry);
   }
   private cars(action: Extract<Action, { do: "cars" }>, snapshot: Snapshot, out: Set<number>): void {
     const { cars, world, entries, now } = this.sim;
@@ -248,13 +266,16 @@ export class Checker {
       if (again || world.contains(world.head(), e.sha) || world.reasons(world.state(world.prs.get(e.pr)!), e).length) continue;
       // Known and accepted: another PR went out for the same failure, so it is gone and nothing can show who was innocent.
       const tests = (o: Entry) => entries.get(o.id)!.out?.failure?.signature.split("\n").slice(1) ?? [];
+      // The build pods word the same failure in their own way.
+      const byPods = (o: Entry) => { const signature = entries.get(o.id)!.out?.failure?.signature ?? ""; return isCarCheck(signature) ? signature : ""; };
       // Accepted too: the default branch had the failure and was repaired before the run that showed it ended, and no run without the entry ever showed it.
       const goneBefore = world.defects.some((d) => tests(e).includes(d.test) && world.main.some((m) => world.broken(m.commit.has).includes(d))
         && world.main.some((m, i) => i > 0 && m.at < failedAt(e) && world.broken(world.main[i - 1]!.commit.has).includes(d) && !world.broken(m.commit.has).includes(d)));
       const shown = [...world.runs.values()].some((run) => (run.has & world.get(e.sha).bit) === 0n && [...run.jobs.values()].flat().some((a) => a.failure?.tests.some((name) => tests(e).includes(name))));
-      if ((goneBefore && !shown) || [...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared.push(e.pr);
+      if ((goneBefore && !shown) || [...entries.values()].some((o) => o.pr !== e.pr && tests(e).some((name) => tests(o).includes(name) || byPods(o).includes(name)))) this.neverCleared.push(e.pr);
       else this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
     }
+    for (const e of this.wrongedByPods) if (![...entries.values()].some((o) => o.pr === e.pr && o.id > e.id) && !world.contains(world.head(), e.sha)) this.neverCleared.push(e.pr);
     // A default branch that was rewound lost commits by the hand of a person.
     if (!faults.on.has("rewind")) for (const e of entries.values())
       if (e.state === "landed" && !live.has(e.id) && !world.contains(world.head(), e.sha) && world.state(world.prs.get(e.pr)!).state !== "merged") this.fail("7 landed", `entry ${e.id} is not in the default branch`);
