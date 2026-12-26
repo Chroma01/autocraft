@@ -417,9 +417,9 @@ function formCar(v: View): boolean {
   if (train.paused || head.is !== "known" || (top && (!yes(v.s.rooted) || top.tip?.behind.is !== "known"))) return false;
   if (v.line.filter((one) => !runIsOver(one)).length >= train.depth || v.line.some((_, at) => unexplained(v, at))) return false;
   const behind = top?.tip?.behind.is === "known" ? top.tip.behind.value : "nothing";
-  // Whether GitHub wants the branch up to date decides what goes into the car.
-  if (behind === "commits" && train.strict.is !== "known") return false;
-  const sync = behind === "content" || (yes(train.strict) && behind === "commits") ? head.value.sha : null;
+  // Commits that change no file count as up to date, unless GitHub has refused to merge a car that lacks them.
+  const refused = v.line.some(({ car }) => v.s.waits.some(({ what, last }) => what === `merge:${car.id}` && last?.is === "refused"));
+  const sync = behind === "content" || (yes(train.strict) && behind === "commits" && refused) ? head.value.sha : null;
   const alone = sync !== null && headFirst(v, v.line);
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;

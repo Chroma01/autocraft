@@ -1353,14 +1353,18 @@ test("a build that never ends does not hold up new cars once one of its entries 
   assert.deepEqual(asked, [[2]]);
 });
 
-test("a repository that wants branches up to date gets a sync car on top of a green one", () => {
+test("in a repository that wants branches up to date, a green car lands behind commits that change no file, and gets a sync car behind others", () => {
   const s = oneCar(2, ["ok"], { head: known(commit("main1")) });
   s.train.strict = known(true);
-  s.tips = [tip("car1", check("test", "ok"), { behind: known("commits") })];
+  const synced = () => untilCars(s).insert.map((one) => [one.on, one.sync?.sha, one.members]);
+  s.tips = [tip("car1", check("test", "ok"), { behind: known("content") })];
   assert.deepEqual(landings(step(s)), []);
-  assert.deepEqual(untilCars(s).insert.map((one) => [one.on, one.sync?.sha, one.members]), [["car1", "main1", []]]);
-  s.train.strict = unknown;
-  assert.deepEqual(step(s).map((act) => act.do === "wait" && act.wait), ["strict"]);
+  assert.deepEqual(synced(), [["car1", "main1", []]]);
+  s.tips = [tip("car1", check("test", "ok"), { behind: known("commits") })];
+  assert.deepEqual(landings(step(s)), ["1.1"]);
+  s.waits = [{ what: "merge:1.1", firstAt: NOW, tries: 1, nextAt: NOW + 60 * MIN, toldAt: null, last: { is: "refused", text: "not up to date" } }];
+  assert.deepEqual(landings(step(s)), []);
+  assert.deepEqual(synced(), [["car1", "main1", []]]);
 });
 
 test("the branch of a build stays until it is a car, and goes when it can no longer become one", () => {
