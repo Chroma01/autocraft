@@ -80,7 +80,8 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   for (const answer of (await git.have([input.sha, chain.on])).values()) if (answer.is !== "known") return unknown("the commits of the car are not here");
   const log = ofPods ? foundLog(rows, input.sha) : await failedLog(reach, input);
   if (log.is !== "known") return log;
-  const steps = log.value.map((step) => ({ ...step, tail: step.tail.slice(-LOG_CHARS) }));
+  // A log ends with what failed; the check of the build pods gives the failures in the car's own files first.
+  const steps = log.value.map((step) => ({ ...step, tail: ofPods ? step.tail.slice(0, LOG_CHARS) : step.tail.slice(-LOG_CHARS) }));
   const text = steps.map((step) => step.tail).join("\n");
   const merges = await mergesOf(reach, chain.on, input.sha), made = new Map(merges.map((one) => [one.merged, one]));
   const near = (files: string[]) => files.filter((path) => text.includes(path) || path.split("/").slice(0, -1).some((part) => part.length > 3 && text.includes(part))).length;

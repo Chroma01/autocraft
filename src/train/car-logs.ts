@@ -1,7 +1,9 @@
 // What the output of a car check says failed. The formatter runs alone on the files, so its word is proof. The lint and the tests run code of
 // the pull requests, which can write anything into their output: what they name is a lead for the diagnosis and proves nothing. What does
-// not parse is no failure. The output is hostile in its size and shape too, so all work here is linear in it.
+// not parse is no failure. The output is hostile in its size and shape too, so all work here is linear in it. What it says is quoted in
+// public comments: no escape codes, credentials or paths of the pod go on from here.
 import { repoPath } from "../core/failure-locations.ts";
+import { scrub } from "../runner/scrub.ts";
 import type { TestFile } from "./car-tests.ts";
 import type { CarChecked } from "./types.ts";
 
@@ -9,10 +11,23 @@ type Failed = CarChecked["failed"][number];
 const TEXT_CHARS = 1000;
 /** Lines of one failure that are read, characters of a line, and failures of a step. */
 const BLOCK_LINES = 500, LINE_CHARS = 1000, FOUND_MAX = 500;
-const COLOURS = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+/** Terminal codes: colours and cursor moves, titles and links, and those of one letter. */
+const ESCAPES = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[\]PX^_][^\x07\x1b\n]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]/g;
+/** Other control characters but tab and newline, and those that turn the direction of text. */
+const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+/** The checkout in the pod: a step that shares the CI runners' cache works at their path (src/build/pods.ts ciCheckout). */
+const CHECKOUT = /(?<![\w./-])(?:file:\/\/)?\/(?:src|home\/runner\/_?work\/[^/\s]+\/[^/\s]+)\/(?=[\w.])/g;
+/** Where Cargo unpacks the source of a dependency: what follows begins with its name and version. */
+const DEPENDENCY = /(?<![\w./-])\/cache\/cargo\/(?:registry\/src\/[^/\s]+|git\/checkouts\/[^/\s]+\/[^/\s]+)\//g;
+const POD_PATH = /(?<![\w./-])(?:file:\/\/)?\/(?:cache|home|meta|opt|out|pristine|root|run|rustc|src|target|tmp|usr|var)(?:\/[^\s'"`,;:()<>[\]{}|]*)?(?![\w.-])/g;
 
-const linesOf = (log: string): string[] => log.replace(COLOURS, "").split(/\r?\n/).map((line) => line.slice(0, LINE_CHARS));
-const textOf = (lines: readonly string[]): string => lines.join("\n").trim().slice(0, TEXT_CHARS).trimEnd();
+const linesOf = (log: string): string[] => log.replace(ESCAPES, "").replace(CONTROLS, "").split("\n").map((line) => line.slice(0, LINE_CHARS));
+/** The same of a tool that ran in the checkout, with its paths as the repository has them. */
+const toolLinesOf = (log: string): string[] => linesOf(log).map((line) => line.replace(CHECKOUT, ""));
+/** Of a path outside the checkout only the name is left. */
+const podless = (text: string): string => text.replace(DEPENDENCY, "").replace(POD_PATH, (path) => `…/${path.replace(/\/+$/, "").split("/").at(-1)}`);
+/** Credentials are looked for in more than is shown, since one that was cut does not look like one. */
+const textOf = (lines: readonly string[], said = podless): string => scrub(said(lines.join("\n").trim().slice(0, 4 * TEXT_CHARS))).slice(0, TEXT_CHARS).toWellFormed().trimEnd();
 /** The lines from `from` to the next one that `ends`. */
 function blockAt(lines: readonly string[], from: number, ends: (line: string) => boolean): string[] {
   let to = from + 1;
@@ -28,14 +43,14 @@ export function fmtFailures(diff: string, asked: ReadonlySet<string>): Failed[] 
     if (!file || file !== formatted || !asked.has(file) || files.has(file)) continue;
     const block = blockAt(lines, i, (next) => next.startsWith("diff ")), hunk = block.findIndex((one) => one.startsWith("@@ "));
     const start = /^@@ -(\d+)/.exec(block[hunk] ?? "")?.[1], change = block.slice(hunk + 1).findIndex((one) => /^[-+]/.test(one));
-    files.set(file, { step: "fmt", file, line: start ? Number(start) + Math.max(0, change) : null, name: "rustfmt", text: textOf(block.slice(Math.max(0, hunk))) });
+    files.set(file, { step: "fmt", file, line: start ? Number(start) + Math.max(0, change) : null, name: "rustfmt", text: textOf(block.slice(Math.max(0, hunk)), String) });
   }
   return [...files.values()];
 }
 
 /** rustc's and clippy's errors that name a place in the repository. An error is in the log once for each target that has it. */
 export function lintFailures(log: string): Failed[] {
-  const lines = linesOf(log), found = new Map<string, Failed>();
+  const lines = toolLinesOf(log), found = new Map<string, Failed>();
   for (const [i, line] of lines.entries()) {
     const [head, code, message = ""] = /^error(?:\[(E\d+)\])?: (.*)$/.exec(line) ?? [];
     if (!head) continue;
@@ -47,7 +62,7 @@ export function lintFailures(log: string): Failed[] {
     const said = (pattern: RegExp) => block.map((one) => pattern.exec(one)?.[1]).find(Boolean);
     const clippy = said(/^\s*= help: for further information visit https:\/\/rust-lang\.github\.io\/rust-clippy\/[\w.-]+\/index\.html#(\w+)$/);
     const lint = clippy ? `clippy::${clippy}` : said(/^\s*= note: `-D ([\w:-]+)` implied by/)?.replaceAll("-", "_");
-    const name = code ?? lint ?? message.slice(0, 80);
+    const name = code ?? lint ?? scrub(podless(message)).slice(0, 80).toWellFormed();
     const key = `${file}:${at}:${message}`;
     if (!found.has(key)) found.set(key, { step: "lint", file, line: Number(at), name, text: textOf(block) });
   }
@@ -65,7 +80,7 @@ const FAILS = new Set(["FAIL", "FL+LK", "ABRT", "SEGV", "BUS", "ILL", "FPE", "TR
 
 /** nextest: the tests that failed in both of their tries, from the list after its summary. `file` is null where the name alone leaves a doubt. */
 export function testFailures(log: string, files: readonly TestFile[]): Failed[] {
-  const all = linesOf(log), lines = all.slice(all.findIndex((line) => /^ {5}Summary \[/.test(line)) + 1);
+  const all = toolLinesOf(log), lines = all.slice(all.findIndex((line) => /^ {5}Summary \[/.test(line)) + 1);
   if (lines.length === all.length) return [];
   const tests = files.map((one) => ({ ...one, any: new RegExp(`^(?:${one.match.join("|")})`), direct: new RegExp(`^(?:${one.match.join("|")})[^:]*$`) }));
   const found: Failed[] = [];
@@ -79,7 +94,7 @@ export function testFailures(log: string, files: readonly TestFile[]): Failed[] 
     const place = panics.find((one) => one && may.some(({ file }) => file === repoPath(one[1]!)));
     const file = place ? repoPath(place[1]!) : only?.file ?? null;
     const panic = panics.findIndex(Boolean), from = panic < 0 ? block.findIndex((one) => /^ {2}stderr ─/.test(one)) + 1 : panic;
-    found.push({ step: "tests", file, line: place ? Number(place[2]) : null, name: said.test, text: textOf(block.slice(from)) });
+    found.push({ step: "tests", file, line: place ? Number(place[2]) : null, name: podless(said.test), text: textOf(block.slice(from)) });
   }
   return found;
 }

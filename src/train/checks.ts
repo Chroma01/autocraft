@@ -149,6 +149,12 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline
   return failures;
 }
 
+/** The files with an error in the last runs of these trees whose build failed (logs.ts buildErrors). */
+export function brokenIn(tips: Tip[], trees: string[], train: Train): Set<string> {
+  const ends = trees.flatMap((tree) => train.expected.flatMap((want) => lastRuns(tips, tree, want, train, isOfTree).map(result)));
+  return new Set(ends.flatMap((end) => (end?.stage === "build" ? end.tests.flatMap((error) => /^(\S+): /.exec(error)?.[1] ?? []) : [])));
+}
+
 /** Whether the last full run of this tree has all failures of a signature too. Null: it has not ended, was not read, or proves nothing. */
 export function stillFails(signature: string, tips: Tip[], tree: string, train: Train): boolean | null {
   const [name, ...tests] = signature.split("\n");

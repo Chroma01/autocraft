@@ -113,6 +113,20 @@ test("a check that is wrong lands nothing, and takes nobody out of a car that pa
   assert.deepEqual([outs(wrong), all(wrong, "merge").length], [[], 1]);
 });
 
+test("nothing waits for the blame of a car whose run on GitHub is over, since nobody is asked for it", () => {
+  const s = line([["some-crate a::works"], null], "on", { jobs: [checked("car1", [LINT])] });
+  assert.deepEqual([jobs(s, "diagnosis").filter(({ input }) => "check" in input && input.check === CAR_CHECK), opened(s)], [[], ["2"]]);
+});
+
+test("a lint error in a file that the default branch's own run names too is nobody's", () => {
+  const broken = (file: string): Tip => {
+    const one = tip("main0", ["x"]), checks = one.checks.is === "known" ? one.checks.value : [];
+    return { ...one, checks: known(checks.map((check) => ({ ...check, attempts: check.attempts.map((attempt) => ({ ...attempt, failure: known({ stage: "build" as const, tests: [`${file}: error[E0308]: mismatched types`], complete: false }) })) }))) };
+  };
+  const s = (file: string) => line(["running"], "on", { jobs: [checked("car1", [LINT])], verdicts: [verdict("car1", [1], LINT)], tips: [tip("car1", "running"), broken(file)] });
+  assert.deepEqual([outs(s("src/a.rs")), outs(s("src/other.rs"))], [[], [1]]);
+});
+
 test("a verdict on a car that is gone counts only for an entry that rides on the same code", () => {
   const built = (tree: string): Job => ({ key: "b", requestedAt: NOW - 50 * MIN, kind: "build", input: { on: "main0", sync: null, entries: [1, 2, 8], probe: null, resolutions: [] },
     result: { tip: commit("old"), base: { sha: "main0", tree }, sync: null, pin: null, placed: [1, 2, 8], contained: [], conflicts: [] } });

@@ -1,7 +1,7 @@
 // Which queued tasks an environment takes: the rules of the claim over what `loadClaimInputs` read. No statements run here.
 import type { Capabilities, Requires, TaskStep } from "../../web/src/api/types.ts";
 import type { ClaimInputs, ClaimPick, EnvRecord, TaskRecord } from "../data/build/index.ts";
-import { AUTOCRAFT_CI_STEP, CAR_CHECK_STEP, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
+import { AUTOCRAFT_CI_STEP, CAR_STEPS, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
 import type { Config } from "../data/control/index.ts";
 import { envSettings } from "./envs.ts";
 import { taskInScope } from "../core/scope.ts";
@@ -77,7 +77,7 @@ export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string
   inputs.candidates.flatMap((t) => SWITCHED.filter(([step]) => step === t.step).map(([, feature]) => `build_feature:${feature}:${t.repo}`));
 
 /** The task builds code from a PR: its head, or an integration branch of PRs (a car's tip build or check, or its repin's lockfile rebuild). */
-const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === "merge-repin" || t.step === CAR_CHECK_STEP || t.number !== null;
+const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === "merge-repin" || CAR_STEPS.includes(t.step) || t.number !== null;
 
 /** The refs of the items a task builds: its PR, the members of its batch, or the members that moved the pins of its car repin. */
 function refsOf(t: TaskRecord, inputs: Pick<ClaimInputs, "batches" | "repinMovers">): string[] {
@@ -116,7 +116,7 @@ export type ScopeInputs = Pick<ClaimInputs, "tracked" | "startedRefs" | "batches
  */
 export function scopeRefusal(t: TaskRecord, inputs: ScopeInputs): Extract<ClaimRefusal, { code: "untracked" | "out-of-scope" }> | null {
   if (t.step === WARM_STEP) return inputs.tracked.has(t.repo) ? null : { code: "untracked" };
-  if (t.step === "smoke-test" || t.step === "fix-check" || t.step === AUTOCRAFT_CI_STEP || t.step === CAR_CHECK_STEP) return null;
+  if (t.step === "smoke-test" || t.step === "fix-check" || t.step === AUTOCRAFT_CI_STEP || CAR_STEPS.includes(t.step)) return null;
   const refs = refsOf(t, inputs);
   return taskInScope(inputs.tracked.get(t.repo), refs, inputs.startedRefs) ? null : { code: "out-of-scope", notStarted: refs.filter((r) => !inputs.startedRefs.has(r)) };
 }

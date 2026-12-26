@@ -1,10 +1,10 @@
 // What the train does with the check of a car in the build pods (car-check.ts), which runs beside GitHub's CI. It may take an entry out, and
 // hold back a car that has not opened while the model looks for whom to blame. No car lands by it, and without a result nothing changes.
 import type { Car, CarChecked, Entry, Exit, Job, Verdict } from "./types.ts";
-import { failuresIn } from "./checks.ts";
+import { brokenIn, failuresIn } from "./checks.ts";
 import { culpritExit } from "./eligible.ts";
 import { overdue } from "./retry.ts";
-import { ask, CONFIDENT, excused, jobKey, pullOf, runIsOver, type View } from "./view.ts";
+import { ask, baseTrees, CONFIDENT, excused, jobKey, pullOf, runIsOver, type View } from "./view.ts";
 
 export type Found = CarChecked["failed"][number];
 type Checking = Extract<Job, { kind: "car check" }>;
@@ -20,7 +20,7 @@ const SHOWN = 3, LINES = 8;
 /** A test by its path in the code: the logs of GitHub's checks give the crate before it. */
 const testOf = (name: string) => name.trim().split(/\s+/).at(-1) ?? "";
 /** The same failure on another commit reads the same, wherever in the file it is. */
-const nameOf = ({ step, file, name }: Found) => `${step}: ${step === "tests" ? testOf(name) : [file, name].filter(Boolean).join(" ")}`.replace(/\s+/g, " ").slice(0, NAME_CHARS);
+const nameOf = ({ step, file, name }: Found) => `${step}: ${step === "tests" ? testOf(name) : [file, name].filter(Boolean).join(" ")}`.replace(/\s+/g, " ").slice(0, NAME_CHARS).toWellFormed();
 /**
  * A signature begins with the name of the check that failed. This one begins with an empty name, which no check on GitHub has, so whatever
  * looks for its check among those of a commit finds none.
@@ -28,7 +28,7 @@ const nameOf = ({ step, file, name }: Found) => `${step}: ${step === "tests" ? t
 export const signatureOf = (found: readonly Found[]): string => ["", ...new Set(found.slice(0, NAMED).map(nameOf))].join("\n");
 export const isCarCheck = (signature: string): boolean => signature.startsWith("\n");
 /** A failure of GitHub's checks, as check and test, in the words of this check. */
-export const asCarCheck = (failure: string): string => `\ntests: ${testOf(failure.slice(failure.indexOf("\n") + 1))}`.slice(0, NAME_CHARS + 1);
+export const asCarCheck = (failure: string): string => `\ntests: ${testOf(failure.slice(failure.indexOf("\n") + 1))}`.slice(0, NAME_CHARS + 1).toWellFormed();
 const failureOf = (one: Found) => `\n${nameOf(one)}`;
 
 /** One check per commit, whatever became of the cars that had it. */
@@ -47,7 +47,9 @@ function own(v: View, at: number, sha: string): Found[] {
     ...cars.slice(0, -1).flatMap((car) => foundIn(v, car).map(failureOf)), ...[...excused(v.s.tips, cars, v.s.train).keys()].map(asCarCheck),
     ...v.s.verdicts.filter((one) => isCarCheck(one.signature) && one.sha !== sha && one.cause === "entry" && one.confidence >= CONFIDENT && !one.entries.some((id) => here.has(id))).flatMap(({ signature }) => failuresIn(signature)),
   ]);
-  return (checkOf(v.s.jobs, sha)?.result?.failed ?? []).filter((one) => !elsewhere.has(failureOf(one)));
+  // GitHub's checks word an error in another way than the pod does, so the default branch's are compared by the file.
+  const broken = brokenIn(v.s.tips, baseTrees(cars), v.s.train);
+  return (checkOf(v.s.jobs, sha)?.result?.failed ?? []).filter((one) => !elsewhere.has(failureOf(one)) && !(one.step === "lint" && one.file !== null && broken.has(one.file)));
 }
 
 /** Who broke the lint or the tests, as a question for the model. Whose file is not formatted is known with the result (car-blame.ts). */
@@ -60,10 +62,13 @@ function blameOf(v: View, at: number): Diagnosis | null {
   return v.s.jobs.find((job): job is Diagnosis => job.key === key) ?? { key, requestedAt: v.now, kind: "diagnosis", input, result: null };
 }
 
-/** The lowest car that does not open yet: its failure is proven, and the model may still say whose it is. What stands on it has the failure too. */
+/**
+ * The lowest car that does not open yet: its failure is proven, and the model may still say whose it is. What stands on it has the failure
+ * too. Once GitHub's run of a car is over nobody is asked about its check any more (askCarChecks), so nothing waits for that.
+ */
 export function heldFrom(v: View): number {
   if (v.s.train.carCheck !== "on") return Infinity;
-  const at = v.line.findIndex((_, i) => { const blame = blameOf(v, i); return blame !== null && !blame.result && !overdue(blame, v.now); });
+  const at = v.line.findIndex((one, i) => { const blame = runIsOver(one) ? null : blameOf(v, i); return blame !== null && !blame.result && !overdue(blame, v.now); });
   return at < 0 ? Infinity : at;
 }
 

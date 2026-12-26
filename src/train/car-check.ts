@@ -2,10 +2,10 @@
 // never says that a car may land. The code under test runs only in the pod, as the gate's lint does (src/task/build-check.ts).
 import { readFile } from "node:fs/promises";
 import { absolute } from "../build/artifacts.ts";
-import { createTask, REUSE_ENDED_MS, warmKeyOf } from "../build/tasks.ts";
+import { createTask, createTaskOnce, REUSE_ENDED_MS, warmKeyOf } from "../build/tasks.ts";
 import { isRustToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoPath } from "../core/failure-locations.ts";
-import { CAR_CHECK_STEP, cancelTasks, loadArtifactFiles, loadStepTasksIn, loadTasks, loadTaskStates, onTaskEnded, TERMINAL, type NewTask } from "../data/build/index.ts";
+import { CAR_BASE_STEP, CAR_CHECK_STEP, cancelTasks, loadArtifactFiles, loadStepTasksIn, loadTasks, loadTaskStates, onTaskEnded, TERMINAL, type NewTask } from "../data/build/index.ts";
 import { waitedFor } from "../data/train/index.ts";
 import type { Db } from "../db/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT } from "../task/lint/format.ts";
@@ -33,7 +33,12 @@ const LOG_BYTES = 4_000_000;
 const NAMES_CHARS = 30_000, NAMES_MAX = 10;
 const artifactOf = (step: Step): string => (step === "fmt" ? FORMAT_ARTIFACT : `${step}.txt`);
 const ARTIFACTS: readonly string[] = [...STEPS.map(artifactOf), FORMAT_ERR_ARTIFACT];
+/** The files that the formatter leaves as they are, a line each. */
+const FORMATTED = "formatted.txt";
 const EXIT = /\ncar-check exit (\d+)\n$/;
+
+/** A command is stopped so long before its step's limit: a step that reaches its limit fails the task, and the results of the others are lost. */
+const SPARE_SEC = 120;
 
 /**
  * A step that ends well whatever its command came to, or the steps after it would not run. Its artifact is the command's output and then
@@ -42,7 +47,7 @@ const EXIT = /\ncar-check exit (\d+)\n$/;
 const stepOf = (name: Step, timeoutSec: number, command: string, args: readonly string[] = []) => ({
   name, network: "none" as const, timeoutSec, artifacts: [artifactOf(name)],
   cmd: ["sh", "-c", [
-    `${command} > /tmp/car-check.txt 2>&1; s=$?`,
+    `timeout -k 10 ${timeoutSec - SPARE_SEC} ${command} > /tmp/car-check.txt 2>&1; s=$?`,
     // An artifact with a zero byte or broken UTF-8 is refused, and a test may print either.
     `{ tail -c ${LOG_BYTES} /tmp/car-check.txt | tr -d '\\000' | iconv -c -f UTF-8 -t UTF-8; printf '\\ncar-check exit %s\\n' "$s"; } > /out/${artifactOf(name)}`,
     "tail -n 60 /tmp/car-check.txt", 'echo "exit $s"', "exit 0",
@@ -61,13 +66,19 @@ function namesOf(files: readonly string[]): string[] {
   return names;
 }
 
+// The image's rustfmt, as the gate runs it: `cargo fmt` in the checkout may be an alias that a pull request wrote.
+const fmtStep = (files: readonly string[], artifacts: string[], after = ""): NewTask["plan"][number] =>
+  ({ name: "fmt", cmd: ["sh", "-c", FORMAT_SCRIPT + after, "fmt", ...namesOf(files)], network: "none", timeoutSec: 600, bare: true, artifacts });
+/** Lists the files that are formatted. That a file is not in the formatter's difference proves nothing: an artifact that is too large is dropped. */
+export const basePlanOf = (files: readonly string[]): NewTask["plan"] =>
+  [fmtStep(files, [FORMATTED], `; for f in $files; do if cmp -s "a/$f" "b/$f" && ! grep -qxF "@@ $f" fmt-err.txt; then printf '%s\\n' "$f" >> /out/${FORMATTED}; fi; done`)];
+
 /** `formatted`: the files whose formatting is checked. `profile`: nextest's, from the repository. `--retries` goes before every retry setting of a repository, so each failure is tried twice. */
 export function planOf(tests: Selection, profile: string, formatted: readonly string[]): NewTask["plan"] {
   const args = [`--profile=${profile}`, ...tests.packages.map((one) => `--package=${one}`), ...tests.targets, ...tests.filters.map((one) => `--filterset=${one}`)];
   return [
     rustPlan({ test: false })[0]!,
-    // The image's rustfmt, as the gate runs it: `cargo fmt` in the checkout may be an alias that a pull request wrote.
-    ...(formatted.length ? [{ name: "fmt", cmd: ["sh", "-c", FORMAT_SCRIPT, "fmt", ...namesOf(formatted)], network: "none" as const, timeoutSec: 600, bare: true, artifacts: [FORMAT_ARTIFACT, FORMAT_ERR_ARTIFACT] }] : []),
+    ...(formatted.length ? [fmtStep(formatted, [FORMAT_ARTIFACT, FORMAT_ERR_ARTIFACT])] : []),
     stepOf("lint", 3600, CLIPPY_COMMAND.replace(" -- ", " --keep-going -- ")),
     ...(tests.files.length ? [stepOf("tests", 3600, 'cargo nextest run --offline --locked --no-fail-fast --retries=1 --no-tests=pass --failure-output=final --success-output=never --final-status-level=fail --color=never "$@"', args)] : []),
   ];
@@ -78,12 +89,13 @@ export const profileOf = (config: string): string => (/^\[profile\.ci\]\s*$/m.te
 
 /**
  * The build task of the check. A process that starts again, or a car whose root moved since a car below it landed, finds the task of the
- * same tip. Open checks of commits that no car has any more, which a process that stopped has left, are cancelled.
+ * same tip. Open checks of commits that no car has any more, which a process that stopped has left, are cancelled, but none queued after
+ * `began`: that may be the check of a car which these rows do not have yet.
  */
-async function taskOf(db: Db, rows: Rows, task: NewTask): Promise<number> {
+async function taskOf(db: Db, rows: Rows, task: NewTask, began: number): Promise<number> {
   const there = await loadStepTasksIn(db, task.repo, CAR_CHECK_STEP, task.headSha, new Date(Date.now() - REUSE_ENDED_MS).toISOString());
   const tips = new Set([task.headSha, ...rows.cars.map((car) => car.tip.sha)]);
-  await cancel(db, there.filter((one) => one.open && !tips.has(one.head)).map((one) => one.id));
+  await cancel(db, there.filter((one) => one.open && one.queuedAt <= began && !tips.has(one.head)).map((one) => one.id));
   return there.find((one) => one.head === task.headSha)?.id ?? await createTask(db, task);
 }
 const cancel = (db: Db, ids: number[]) => cancelTasks(db, { ids }, "batch", () => "Cancelled: the merge train does not wait for this check any more.");
@@ -111,15 +123,21 @@ async function endOf(db: Db, repo: string, key: string, id: number): Promise<voi
   }
 }
 
-/** The texts that a task returned, by name. */
-async function logsOf(files: ReadonlyMap<string, string>, id: number): Promise<Map<string, string>> {
+/** Waits for a task and reads the texts that it returned, by name. */
+async function logsOf(db: Db, repo: string, key: string, id: number, names: readonly string[]): Promise<Answer<Map<string, string>>> {
+  await endOf(db, repo, key, id);
+  const [tasks, files] = await db.together(() => Promise.all([loadTasks(db, [id]), loadArtifactFiles(db, names.map((name) => ({ taskId: id, name })))]));
+  const ended = tasks.get(id);
+  if (!ended) return unknown("the build task of the check is gone");
+  // Its steps end well whatever they find, so any other end is the pod's.
+  if (ended.state !== "done") return unknown(`build task ${id} of the check ${ended.state}: ${ended.summary ?? "no reason given"}`);
   const logs = new Map<string, string>();
-  for (const name of ARTIFACTS) {
+  for (const name of names) {
     const file = files.get(`${id}/${name}`), path = file ? absolute(file) : null;
     // The code under test runs where the artifact is written, so its size is not the step's word.
     if (path) logs.set(name, (await readFile(path, "utf8")).slice(-LOG_BYTES));
   }
-  return logs;
+  return known(logs);
 }
 
 /** What the logs say. A step that failed in a way that nobody can read is left out of `ran`: it did not pass, and it names nothing. */
@@ -152,7 +170,7 @@ async function grep(reach: Reach, sha: string, pattern: string, paths: readonly 
 
 /** Checks the car whose tip is `input.sha`. Without Rust in the car there is nothing to run: `ran` is empty and `task` is 0. */
 export async function checkCar(reach: Reach, rows: Rows, { key, input }: Extract<Job, { kind: "car check" }>): Promise<Answer<CarChecked>> {
-  const { db, git } = reach, { sha, on } = input, { repo } = git;
+  const { db, git } = reach, { sha, on } = input, { repo } = git, began = Date.now();
   const log = (line: string) => reach.log?.(`merge train ${repo}: check of ${sha.slice(0, 8)}: ${line}`);
   try {
     // The pod takes its environment from this commit, so it must be the default branch's own and not a PR's.
@@ -180,19 +198,26 @@ export async function checkCar(reach: Reach, rows: Rows, { key, input }: Extract
     if (tests.outside.length) log(`the tests of ${tests.outside.length} files do not run, since Cargo's workspace does not have them: ${tests.outside.slice(0, 5).join(", ")}`);
     const config = await git.git.file(sha, ".config/nextest.toml");
 
+    const task = { repo, baseSha: root, requires: { os: "linux" as const, toolchains: [toolchain] } };
     const id = await taskOf(db, rows, {
-      step: CAR_CHECK_STEP, repo, headSha: sha, baseSha: root, requires: { os: "linux", toolchains: [toolchain] }, warm: { key: warmKeyOf(repo), role: "use" },
+      ...task, step: CAR_CHECK_STEP, headSha: sha, warm: { key: warmKeyOf(repo), role: "use" },
       plan: planOf(tests, config.ok ? profileOf(config.content) : "default", formatted),
-    });
-    await endOf(db, repo, key, id);
-    const [tasks, files] = await db.together(() => Promise.all([loadTasks(db, [id]), loadArtifactFiles(db, ARTIFACTS.map((name) => ({ taskId: id, name })))]));
-    const ended = tasks.get(id);
-    if (!ended) return unknown("the build task of the check is gone");
-    // Its steps end well whatever they find, so any other end is the pod's.
-    if (ended.state !== "done") return unknown(`build task ${id} of the check ${ended.state}: ${ended.summary ?? "no reason given"}`);
-    const checked = checkedOf(id, await logsOf(files, id), tests, formatted, new Set(changed.value));
+    }, began);
+    const logs = await logsOf(db, repo, key, id, ARTIFACTS);
+    if (logs.is !== "known") return logs;
+    const checked = checkedOf(id, logs.value, tests, formatted, new Set(changed.value));
     log(`build task ${id} ran ${checked.ran.join(", ") || "no step to its end"}, with ${checked.failed.length} failures`);
-    return known(checked);
+
+    // Whoever changes a file that was not formatted before did not break it. Few cars have such a file, so only those cost a second task.
+    const added = new Set(checked.failed.some(({ step }) => step === "fmt") ? (await git.git.must(["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", on, sha])).split("\0") : []);
+    const older = checked.failed.flatMap(({ step, file }) => (step === "fmt" && file !== null && !added.has(file) ? [file] : []));
+    if (!older.length) return known(checked);
+    const base = await createTaskOnce(db, { ...task, step: CAR_BASE_STEP, headSha: on, plan: basePlanOf(older) }, async () => true);
+    const before = await logsOf(db, repo, key, base.id, [FORMATTED]);
+    if (before.is !== "known") return before;
+    const fine = new Set((before.value.get(FORMATTED) ?? "").split("\n")), unproven = new Set(older.filter((file) => !fine.has(file)));
+    if (unproven.size) log(`not formatted in ${on.slice(0, 8)} already, as build task ${base.id} says: ${[...unproven].slice(0, 5).join(", ")}`);
+    return known({ ...checked, failed: checked.failed.filter(({ step, file }) => step !== "fmt" || file === null || !unproven.has(file)) });
   } catch (error) {
     return unknown(error);
   }

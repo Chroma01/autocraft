@@ -35,6 +35,9 @@ export const BUILD_CHECK_STEP = "ci-build-test";
 export const AUTOCRAFT_CI_STEP = "autocraft-ci";
 /** The merge train's check of a car's tip (src/train/car-check.ts). */
 export const CAR_CHECK_STEP = "car-check";
+/** The same check's look at the commit that the car stands on: what was wrong there already is not the car's. */
+export const CAR_BASE_STEP = "car-check-base";
+export const CAR_STEPS: readonly string[] = [CAR_CHECK_STEP, CAR_BASE_STEP];
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */

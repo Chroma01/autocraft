@@ -13,11 +13,13 @@ import { jobWait } from "../src/data/train/index.ts";
 import { exec } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
+import { checkJob } from "../src/train/car-blame.ts";
 import { checkCar, planOf, profileOf } from "../src/train/car-check.ts";
 import { fmtFailures, lintFailures, testFailures } from "../src/train/car-logs.ts";
 import { PACKAGES_MAX, testsOf, treeOf, type Line, type Sources } from "../src/train/car-tests.ts";
 import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
+import type { CarChecked } from "../src/train/types.ts";
 import { world } from "./world-db.ts";
 
 let close: (() => void)[] = [];
@@ -143,6 +145,18 @@ test("tests: those that failed twice, with the file that holds them, and not wha
   assert.deepEqual(testFailures("error: could not compile `photo-ui` (lib test) due to 1 previous error\n", files), []);
 });
 
+test("what is quoted in public has the repository's paths, and no other path, credential or terminal code", () => {
+  const key = `ghp_${"a1B2".repeat(9)}`, said = (text: string) => testFailures(`     Summary [   1.0s] 1 tests run: 1 failed\n  TRY 2 FAIL [   0.003s] (1/1) photo-ui a::x\n  stderr ───\n${text.replace(/^/gm, "    ")}\n`, [{ file: "crates/ui/src/a.rs", pkg: "photo-ui", binary: "photo-ui", match: ["a::"], sure: true }])[0]!;
+  for (const root of ["/src", "/home/runner/_work/photo/photo"]) {
+    const { file, line, text } = said(`thread 'a::x' (1) panicked at ${root}/crates/ui/src/a.rs:3:4:\n\u001b[1;31mno\u001b[0m \u001b]8;;http://x\u0007file://${root}/a.png\u001b]8;;\u0007 (${root}/target/debug/x) \u202e\u009b2J${key}\n   at /rustc/abc/library/core/src/panicking.rs:1\n   at /cache/cargo/registry/src/index-1/dep-1.0.0/src/lib.rs:2 /tmp/ab/out.txt`);
+    assert.deepEqual([file, line], ["crates/ui/src/a.rs", 3]);
+    assert.equal(text, "thread 'a::x' (1) panicked at crates/ui/src/a.rs:3:4:\nno a.png (target/debug/x) [hidden]\n   at …/panicking.rs:1\n   at dep-1.0.0/src/lib.rs:2 …/out.txt");
+  }
+  // An error without a code is named by its words.
+  const [lint] = lintFailures(`error: cannot read /cache/x/y.bin with token=${key}\n --> /src/crates/ui/src/a.rs:1:1\n`);
+  assert.deepEqual([lint!.file, lint!.name], ["crates/ui/src/a.rs", "cannot read …/y.bin with token=[hidden]"]);
+});
+
 test("a failed test that may be in another file names a file only by the place of its panic", () => {
   const log = (name: string, at = "crates/ui/src/help.rs") => `     Summary [   1.0s] 1 tests run: 1 failed\n  TRY 2 FAIL [   0.003s] (1/1) photo-ui ${name}\n  stderr ───\n    thread 'x' (1) panicked at ${at}:3:4:\n    no\n`;
   const file = (name: string, match: string[], sure = true) => ({ file: name, pkg: "photo-ui", binary: "photo-ui", match, sure });
@@ -161,9 +175,9 @@ async function setup() {
   close.push(() => { w.close(); rmSync(dir, { recursive: true, force: true }); });
   const clone = new BatchGit(exec, dir, "app"), env = { ...process.env, GIT_DIR: clone.dir };
   await clone.init();
-  const commit = (ref: string, files: Record<string, string>, parent?: string): string => {
+  const commit = (ref: string, files: Record<string, string>, parent?: string, merged?: string): string => {
     const changes = Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\ndata ${Buffer.byteLength(text)}\n${text}\n`).join("");
-    execFileSync("git", ["fast-import", "--quiet"], { env, input: `commit ${ref}\ncommitter A <a@example.com> 1700000000 +0000\ndata 1\nc\n${parent ? `from ${parent}\n` : ""}${changes}` });
+    execFileSync("git", ["fast-import", "--quiet"], { env, input: `commit ${ref}\ncommitter A <a@example.com> 1700000000 +0000\ndata 1\nc\n${parent ? `from ${parent}\n` : ""}${merged ? `merge ${merged}\n` : ""}${changes}` });
     return execFileSync("git", ["rev-parse", ref], { env, encoding: "utf8" }).trim();
   };
   const main = commit("refs/heads/main", { "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n', "crates/ui/Cargo.toml": '[package]\nname = "photo-ui"\n', "crates/ui/src/lib.rs": "mod panels;\n", "crates/ui/src/panels/layers.rs": '#[cfg(test)]\n#[path = "layers_empty_tests.rs"]\nmod empty_tests;\n' });
@@ -173,11 +187,11 @@ async function setup() {
   await w.db.prepare("INSERT INTO train_waits (repo, what, first_at, tries, next_at) VALUES ('app', ?, 0, 1, 0)").run(jobWait("k"));
   const check = () => checkCar(reach, rows, { key: "k", requestedAt: 0, kind: "car check", input: { sha, on: main }, result: null });
   /** Ends the check's build task as a pod does. */
-  const end = async (state: string, logs: Record<string, string> = {}) => {
+  const end = async (state: string, logs: Record<string, string> = {}, step = "car-check") => {
     let id: number | undefined;
     while (id === undefined) {
       await new Promise((next) => setTimeout(next, 5));
-      id = (await w.db.prepare("SELECT id FROM build_tasks WHERE step = 'car-check' AND state = 'queued'").get())?.id as number | undefined;
+      id = (await w.db.prepare("SELECT id FROM build_tasks WHERE step = ? AND state = 'queued'").get(step))?.id as number | undefined;
     }
     await w.db.prepare("UPDATE build_tasks SET state = 'running' WHERE id = ?").run(id);
     for (const [name, text] of Object.entries(logs)) { const path = await tempPath(id); writeFileSync(path, text); await storeArtifact(w.db, id, name, path); }
@@ -185,7 +199,7 @@ async function setup() {
     await taskEnded(w.db, [id]);
     return (await loadTasks(w.db, [id])).get(id)!;
   };
-  return { w, check, end, main, sha };
+  return { w, check, end, main, sha, commit, reach, rows };
 }
 
 test("a check says what failed; a pod that did not end well says nothing about the car", async () => {
@@ -208,6 +222,36 @@ test("a check says what failed; a pod that did not end well says nothing about t
   const left = await createTask(w.db, { step: "car-check", repo: "app", headSha: "a".repeat(40), plan: task.plan });
   assert.equal(((await check()) as { value: { task: number } }).value.task, task.id);
   assert.equal((await loadTasks(w.db, [left])).get(left)!.state, "cancelled");
+});
+
+test("from the pod to the verdict: only the PR that broke the formatting is named, and not the one that changed a file which was not formatted before", async () => {
+  const { w, end, main, commit, reach, rows } = await setup();
+  const old = "crates/ui/src/old.rs", good = "crates/ui/src/good.rs", fresh = "crates/ui/src/fresh.rs";
+  const on = commit("refs/heads/base", { [old]: "fn  a() {}\n", [good]: "fn b() {}\n" }, main);
+  const files: Record<string, string>[] = [{ [old]: "fn  a() {}\nfn  c() {}\n" }, { [good]: "fn  b() {}\n" }, { [fresh]: "fn  d() {}\n" }];
+  const prs = files.map((files, i) => ({ files, sha: commit(`refs/heads/pr${i}`, files, on) }));
+  const tip = prs.reduce((below, { files, sha }) => commit("refs/heads/line", files, below, sha), on);
+  const line = { ...rows, train: { carCheck: "on" }, seenHead: on, cars: [{ id: "c", parent: null, on, members: [1, 2, 3], tip: { sha: tip } }], entries: prs.map(({ sha }, i) => ({ id: i + 1, pr: 101 + i, sha })) } as unknown as Rows;
+  const job = { key: "k", requestedAt: 0, kind: "car check", input: { sha: tip, on }, result: null } as const;
+  const logs = { "format.txt": [old, good, fresh].map((file) => `diff -uN a/${file} b/${file}\n@@ -1 +1 @@\n-fn  x() {}\n+fn x() {}\n`).join(""), "lint.txt": "\ncar-check exit 0\n" };
+
+  // Without the word of the second pod nobody is named, and the next try does not check the car again.
+  const lost = checkJob(reach, line, job);
+  const first = await end("done", logs);
+  const base = await end("lost", {}, "car-check-base");
+  assert.equal((await lost).is, "unknown");
+  assert.equal(base.headSha, on);
+  // A new file cannot have been unformatted before.
+  assert.equal(base.plan[0]!.cmd.at(-1), `${old} ${good}`);
+
+  const running = checkJob(reach, line, job);
+  await end("done", { "formatted.txt": `${good}\n` }, "car-check-base");
+  const done = await running;
+  assert.ok(done.is === "known", JSON.stringify(done));
+  assert.deepEqual(done.value.flatMap((one) => (one.is === "verdict" ? [one.verdict.entries] : [])).toSorted(), [[2], [3]]);
+  const result = done.value.flatMap((one) => (one.is === "job" ? [one.result as CarChecked] : []))[0]!;
+  assert.deepEqual([result.task, result.failed.map(({ file }) => file).toSorted()], [first.id, [fresh, good]]);
+  assert.equal((await w.db.prepare("SELECT COUNT(*) AS n FROM build_tasks WHERE step = 'car-check'").get())!.n, 1);
 });
 
 test("without a changed test the pod runs no tests", () => {
