@@ -87,8 +87,8 @@ export type CarChecked = {
   ran: ("fmt" | "lint" | "tests")[];
   /** `file`: path in the repository, null if the log names none. `name`: the test, lint or error code. `text`: the first lines, at most 1000 characters. */
   failed: { step: "fmt" | "lint" | "tests"; file: string | null; line: number | null; name: string; text: string }[];
-  /** What failed too, but is not shown to be the car's: the commit below it fails so as well, or gave no answer. */
-  others?: CarChecked["failed"];
+  /** What failed too, but is not shown to be the car's: the commit below it fails so as well, or gave no answer. `isNew`: a test that is not there. */
+  others?: (CarChecked["failed"][number] & { isNew?: true })[];
   /** build_tasks.id, for the log. */
   task: number;
 };

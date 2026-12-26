@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { Reach } from "../src/train/ask.ts";
 import { checkJob } from "../src/train/car-blame.ts";
-import { CAR_CHECK, signatureOf, type Found } from "../src/train/car-check-rules.ts";
+import { CAR_CHECK, notAsked, signatureOf, type Found } from "../src/train/car-check-rules.ts";
 import { decide, jobKey, watchedOuts } from "../src/train/decide.ts";
 import type { Rows } from "../src/train/io.ts";
 import type { Action, Answer, Attempt, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train, Verdict } from "../src/train/types.ts";
@@ -101,7 +101,7 @@ test("a failure that the car below or the default branch has too is nobody's", (
   const named = (more: Partial<Snapshot>, found = LINT) => outs(line(["running", "running"], "on", { verdicts: [verdict("car2", [3], found)], ...more, jobs: [checked("car2", [found], "car1"), ...(more.jobs ?? [])] }));
   assert.deepEqual(named({}), [3]);
   assert.deepEqual(named({ jobs: [checked("car1", [{ ...LINT, line: 9 }])] }), []);
-  const broken: Found = { step: "tests", file: "src/a.rs", line: null, name: "a::works", text: "panicked" };
+  const broken: Found = { step: "tests", file: "src/a.rs", line: null, name: "some-crate a::works", text: "panicked" };
   const s = line(["running"], "on", { jobs: [checked("car1", [broken])], verdicts: [verdict("car1", [1], broken)] });
   assert.deepEqual([outs(s), outs({ ...s, tips: [...s.tips, tip("main0", ["some-crate a::works"])] })], [[1], []]);
 });
@@ -116,6 +116,28 @@ test("a check that is wrong lands nothing, and takes nobody out of a car that pa
 test("nothing waits for the blame of a car whose run on GitHub is over, since nobody is asked for it", () => {
   const s = line([["some-crate a::works"], null], "on", { jobs: [checked("car1", [LINT])] });
   assert.deepEqual([jobs(s, "diagnosis").filter(({ input }) => "check" in input && input.check === CAR_CHECK), opened(s)], [[], ["2"]]);
+});
+
+test("watched, the model is asked also when GitHub's run of the car is over, and where it is not asked the log can say why", () => {
+  const found = { jobs: [checked("car1", [LINT])] }, asks = (s: Snapshot) => jobs(s, "diagnosis").filter(({ input }) => "check" in input && input.check === CAR_CHECK).length;
+  const why = (s: Snapshot) => notAsked(s, decide(s, NOW), NOW).map((one) => one.sha);
+  for (const state of [["some-crate a::works"], "success", "running"] as const) {
+    const s = line([typeof state === "string" ? state : [...state]], "watch", found);
+    assert.deepEqual([asks(s), why(s), outs(s)], [1, [], []], String(state));
+  }
+  const over = line([["some-crate a::works"]], "on", found), gone = line(["running"], "watch", { jobs: [checked("old", [LINT])] });
+  assert.deepEqual([asks(over), why(over), asks(gone), why(gone)], [0, ["car1"], 0, ["old"]]);
+});
+
+test("tests of one name in two crates are two failures, and a log of GitHub's that gives no crate may mean either", () => {
+  const broken = (crate: string): Found => ({ step: "tests", file: "src/a.rs", line: null, name: `${crate} tests::roundtrip`, text: "panicked" });
+  const named = (below: Found[], tips: Tip[] = []) => { const s = line(["running", "running"], "on", { jobs: [checked("car1", below), checked("car2", [broken("b")], "car1")], verdicts: [verdict("car2", [3], broken("b"))] }); return outs({ ...s, tips: [...s.tips, ...tips] }); };
+  assert.deepEqual([named([broken("a")]), named([broken("b")])], [[3], []]);
+  assert.deepEqual(["a tests::roundtrip", "b tests::roundtrip", "tests::roundtrip"].map((test) => named([], [tip("main0", [test])])), [[3], [], []]);
+  const back = (test: string) => all(line(["running"], "on", {
+    culprits: [entry(8, { state: "out", carId: null, out: { reason: "culprit", evidence: "x", failure: { sha: "old", signature: `test\n${test}`, source: "model" } } })], jobs: [checked("car1", [broken("b")])],
+  }), "admit again").length;
+  assert.deepEqual(["a tests::roundtrip", "b tests::roundtrip", "tests::roundtrip"].map(back), [0, 1, 1]);
 });
 
 test("a lint error in a file that the default branch's own run names too is nobody's", () => {
@@ -147,7 +169,7 @@ test("when the failure is still there without the entry it took out, that one co
 });
 
 test("whom GitHub's checks took out comes back when the pods find the same test broken without it, unless the commit below fails it too", () => {
-  const broken: Found = { step: "tests", file: "src/a.rs", line: null, name: "a::works", text: "panicked" };
+  const broken: Found = { step: "tests", file: "src/a.rs", line: null, name: "some-crate a::works", text: "panicked" };
   const back = (result: { failed: Found[]; others?: Found[] }, mode: Train["carCheck"] = "on") => all(line(["running"], mode, {
     culprits: [entry(8, { state: "out", carId: null, out: { reason: "culprit", evidence: "x", failure: { sha: "old", signature: "test\nsome-crate a::works", source: "model" } } })],
     jobs: [{ key: "c", requestedAt: NOW - 30 * MIN, kind: "car check", input: { sha: "car1", on: "main0" }, result: { ran: ["tests"], task: 5, ...result } }],

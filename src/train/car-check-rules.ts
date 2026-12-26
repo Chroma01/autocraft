@@ -1,10 +1,10 @@
 // What the train does with the check of a car in the build pods (car-check.ts), which runs beside GitHub's CI. It may take an entry out, and
 // hold back a car that has not opened while the model looks for whom to blame. No car lands by it, and without a result nothing changes.
-import type { Car, CarChecked, Entry, Exit, Job, Verdict } from "./types.ts";
+import type { Action, Car, CarChecked, Entry, Exit, Job, Snapshot, Verdict } from "./types.ts";
 import { brokenIn, failuresIn } from "./checks.ts";
 import { culpritExit } from "./eligible.ts";
 import { overdue } from "./retry.ts";
-import { ask, baseTrees, CONFIDENT, excused, jobKey, pullOf, runIsOver, type View } from "./view.ts";
+import { ask, baseTrees, CONFIDENT, excused, jobKey, look, pullOf, runIsOver, type View } from "./view.ts";
 
 export type Found = CarChecked["failed"][number];
 type Checking = Extract<Job, { kind: "car check" }>;
@@ -17,10 +17,13 @@ const STEPS = { fmt: "not formatted", lint: "lint", tests: "test" } as const;
 const NAMED = 10, NAME_CHARS = 150;
 const SHOWN = 3, LINES = 8;
 
-/** A test by its path in the code: the logs of GitHub's checks give the crate before it. */
-const testOf = (name: string) => name.trim().split(/\s+/).at(-1) ?? "";
+/** A test by its path in the code, and then its crate or test binary, which a log may give before it. What is cut off is the crate first. */
+function testOf(name: string): string {
+  const words = name.trim().split(/\s+/), crate = words.at(-2);
+  return `${words.at(-1)}${crate ? ` (${crate})` : ""}`;
+}
 /** The same failure on another commit reads the same, wherever in the file it is. */
-const nameOf = ({ step, file, name }: Found) => `${step}: ${step === "tests" ? testOf(name) : [file, name].filter(Boolean).join(" ")}`.replace(/\s+/g, " ").slice(0, NAME_CHARS).toWellFormed();
+const nameOf = ({ step, file, name }: Pick<Found, "step" | "file" | "name">) => `${step}: ${step === "tests" ? testOf(name) : [file, name].filter(Boolean).join(" ")}`.replace(/\s+/g, " ").slice(0, NAME_CHARS).toWellFormed();
 /**
  * A signature begins with the name of the check that failed. This one begins with an empty name, which no check on GitHub has, so whatever
  * looks for its check among those of a commit finds none.
@@ -28,8 +31,12 @@ const nameOf = ({ step, file, name }: Found) => `${step}: ${step === "tests" ? t
 export const signatureOf = (found: readonly Found[]): string => ["", ...new Set(found.slice(0, NAMED).map(nameOf))].join("\n");
 export const isCarCheck = (signature: string): boolean => signature.startsWith("\n");
 /** A failure of GitHub's checks, as check and test, in the words of this check. */
-export const asCarCheck = (failure: string): string => `\ntests: ${testOf(failure.slice(failure.indexOf("\n") + 1))}`.slice(0, NAME_CHARS + 1).toWellFormed();
-const failureOf = (one: Found) => `\n${nameOf(one)}`;
+export const asCarCheck = (failure: string): string => failureOf({ step: "tests", file: null, name: failure.slice(failure.indexOf("\n") + 1) });
+const failureOf = (one: Pick<Found, "step" | "file" | "name">) => `\n${nameOf(one)}`;
+/** A failed test without its crate, as a log of GitHub's checks may have it. The build pods always give the crate. */
+export const crateless = (failure: string): string => failure.replace(/^(\ntests: \S+) .*$/, "$1");
+/** Whether a failure in the words of this check is among others. One without a crate is of GitHub's checks, and may be of any crate. */
+export const isAmong = (failures: ReadonlySet<string>, failure: string): boolean => failures.has(failure) || failures.has(crateless(failure));
 
 /** One check per commit, whatever became of the cars that had it. */
 export const checkOf = (jobs: readonly Job[], sha: string): Checking | undefined => jobs.find((job): job is Checking => job.kind === "car check" && job.input.sha === sha);
@@ -55,17 +62,23 @@ function own(v: View, at: number, sha: string): Found[] {
   ]);
   // GitHub's checks word an error in another way than the pod does, so the default branch's are compared by the file.
   const broken = brokenIn(v.s.tips, baseTrees(cars), v.s.train);
-  return (checkOf(v.s.jobs, sha)?.result?.failed ?? []).filter((one) => !elsewhere.has(failureOf(one)) && !(one.step === "lint" && one.file !== null && broken.has(one.file)));
+  return (checkOf(v.s.jobs, sha)?.result?.failed ?? []).filter((one) => !isAmong(elsewhere, failureOf(one)) && !(one.step === "lint" && one.file !== null && broken.has(one.file)));
 }
 
-/** Who broke the lint or the tests, as a question for the model. Whose file is not formatted is known with the result (car-blame.ts). */
+/** Whose file is not formatted is known with the result (car-blame.ts). */
+const isAsked = ({ step }: Found) => step !== "fmt";
+/** Who broke the lint or the tests, as a question for the model. Null: neither failed. */
+function questionOf({ jobs }: Snapshot, sha: string, now: number): Diagnosis | null {
+  const failed = checkOf(jobs, sha)?.result?.failed.filter(isAsked) ?? [];
+  if (!failed.length) return null;
+  const input = { sha, signature: signatureOf(failed), check: CAR_CHECK };
+  const key = jobKey({ kind: "diagnosis", input });
+  return jobs.find((job): job is Diagnosis => job.key === key) ?? { key, requestedAt: now, kind: "diagnosis", input, result: null };
+}
+/** The question about a car of the line, if one of the failures may be its own. */
 function blameOf(v: View, at: number): Diagnosis | null {
   const { sha } = v.line[at]!.car.tip;
-  const isAsked = ({ step }: Found) => step !== "fmt";
-  if (!own(v, at, sha).some(isAsked)) return null;
-  const input = { sha, signature: signatureOf(checkOf(v.s.jobs, sha)!.result!.failed.filter(isAsked)), check: CAR_CHECK };
-  const key = jobKey({ kind: "diagnosis", input });
-  return v.s.jobs.find((job): job is Diagnosis => job.key === key) ?? { key, requestedAt: v.now, kind: "diagnosis", input, result: null };
+  return own(v, at, sha).some(isAsked) ? questionOf(v.s, sha, v.now) : null;
 }
 
 /**
@@ -78,19 +91,38 @@ export function heldFrom(v: View): number {
   return at < 0 ? Infinity : at;
 }
 
-/** Asks for the check of each car below `end`, and for whom to blame. A car that is only watched is checked once it has opened. */
+/**
+ * Asks for the check of each car below `end`, and for whom to blame. A car that is only watched is checked once it has opened, and the model
+ * is asked about it also when nothing depends on the answer any more: the log then shows what the check is worth.
+ */
 export function askCarChecks(v: View, end: number): void {
   const { carCheck } = v.s.train;
   if (!carCheck) return;
   const ending = new Set(v.acts.flatMap((act) => (act.do === "cars" ? act.retire.map(({ car }) => car) : act.do === "landed" ? act.cars : [])));
   for (const [at, one] of v.line.entries()) {
     const { car, tip } = one, input = { sha: car.tip.sha, on: car.base.sha };
-    if (at >= end || ending.has(car.id) || !car.members.length || runIsOver(one)) continue;
-    const blame = blameOf(v, at);
+    if (!car.members.length) continue;
+    const isOver = at >= end || ending.has(car.id) || runIsOver(one), blame = isOver && carCheck === "on" ? null : blameOf(v, at);
+    if (isOver && !blame) continue;
     if (blame) ask(v, blame, `the check of ${input.sha} in the build pods found a failure`);
     else if (!checkOf(v.s.jobs, input.sha) && (carCheck === "on" || pullOf(tip)?.state === "open"))
       ask(v, { key: jobKey({ kind: "car check", input }), requestedAt: v.now, kind: "car check", input, result: null }, "does what its PRs change pass in the build pods?");
   }
+}
+
+/** The commits whose check found a failure of the lint or the tests that the model is not asked about, though the other rules have run. */
+export function notAsked(s: Snapshot, acts: readonly Action[], now: number): { sha: string; why: string }[] {
+  if (!s.train.carCheck) return [];
+  const open = s.jobs.flatMap((job) => {
+    const question = job.kind === "car check" ? questionOf(s, job.input.sha, now) : null;
+    return !question || s.jobs.includes(question) || acts.some((act) => act.do === "job" && act.job.key === question.key) ? [] : [question.input.sha];
+  });
+  if (!open.length) return [];
+  const v = look(s, now);
+  return open.map((sha) => {
+    const at = v.line.findIndex(({ car }) => car.tip.sha === sha);
+    return { sha, why: at < 0 ? "its car is gone" : blameOf(v, at) ? "GitHub has answered for its car, or the car is made anew" : "the default branch or a car below fails so too, or it stayed after somebody went out for it" };
+  });
 }
 
 /**

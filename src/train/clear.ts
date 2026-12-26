@@ -1,6 +1,6 @@
 // PRs that went out for a failure and turn out not to have caused it: they come back.
 import type { Entry } from "./types.ts";
-import { asCarCheck, checkedFailures, code } from "./car-check-rules.ts";
+import { asCarCheck, checkedFailures, code, crateless, isAmong } from "./car-check-rules.ts";
 import { baselineOf, failedOnce, failuresIn, goneSince, lastIsOwn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
 
@@ -25,9 +25,9 @@ export function clearByOtherCars(v: View): void {
       const { all, brought } = checkedFailures(v, cars[at]!);
       for (const one of all) elsewhere.add(one);
       // What fails in the pods below that car too may be the pods' own, and says nothing of a failure on GitHub.
-      for (const one of brought) byPods.add(one);
+      for (const one of brought) byPods.add(one).add(crateless(one));
     }
-    if (!failuresIn(failure.signature).every((one) => elsewhere.has(one) || byPods.has(asCarCheck(one)))) continue;
+    if (!failuresIn(failure.signature).every((one) => isAmong(elsewhere, one) || byPods.has(asCarCheck(one)))) continue;
     admitAgain(v, culprit, failure.signature, "the failure it went out for happens without it");
   }
 }

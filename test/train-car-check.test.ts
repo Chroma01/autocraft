@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, test } from "node:test";
+import { afterEach, mock, test } from "node:test";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { createTask } from "../src/build/tasks.ts";
 import { taskEnded } from "../src/data/build/ended.ts";
@@ -15,7 +15,7 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { checkJob } from "../src/train/car-blame.ts";
 import { checkCar, planOf, profileOf } from "../src/train/car-check.ts";
-import { fmtFailures, lintFailures, newErrors, testFailures } from "../src/train/car-logs.ts";
+import { fmtFailures, lintFailures, newErrors, resultsOf, testFailures } from "../src/train/car-logs.ts";
 import { PACKAGES_MAX, testsOf, treeOf, type Line, type Sources } from "../src/train/car-tests.ts";
 import { FORMAT_EACH_SCRIPT, IMAGE_CARGO, IMAGE_RUSTUP } from "../src/task/lint/format.ts";
 import { TrainGit } from "../src/train/git.ts";
@@ -140,7 +140,7 @@ const BOOM = "crates/ui/src/panels/layers_empty_tests.rs";
 test("tests: those that failed twice, with the file that holds them, and not what a test printed", () => {
   const files = [{ file: BOOM, pkg: "photo-ui", binary: "photo-ui", match: ["panels::layers::empty_tests::[^:]+$"], sure: true }];
   const found = testFailures(NEXTEST, files);
-  assert.deepEqual(found.map(({ file, line, name }) => [file, line, name]), [[BOOM, 2, "panels::layers::empty_tests::boom"], [null, null, "brush::paints"]]);
+  assert.deepEqual(found.map(({ file, line, name }) => [file, line, name]), [[BOOM, 2, "photo-ui panels::layers::empty_tests::boom"], [null, null, "photo-ui::it brush::paints"]]);
   assert.match(found[0]!.text, /^thread '.*\nassertion/);
   assert.ok(found[0]!.text.length <= 1000);
   assert.deepEqual(testFailures("error: could not compile `photo-ui` (lib test) due to 1 previous error\n", files), []);
@@ -220,7 +220,7 @@ test("a check says what failed; a pod that did not end well says nothing about t
   assert.equal(said.is, "known", JSON.stringify(said));
   const { ran, failed, task: id } = (said as { value: { ran: string[]; failed: { file: string | null; name: string }[]; task: number } }).value;
   // The lint failed in a way that names nothing: it did not pass either.
-  assert.deepEqual([ran, id, failed[0]!.file, failed[0]!.name], [["fmt", "tests"], task.id, BOOM, "panels::layers::empty_tests::boom"]);
+  assert.deepEqual([ran, id, failed[0]!.file, failed[0]!.name], [["fmt", "tests"], task.id, BOOM, "photo-ui panels::layers::empty_tests::boom"]);
   // Of the car's own tests only the one that failed runs again, below the car, and work that people wait for goes first.
   assert.deepEqual([base.headSha, base.plan.map((step) => step.name)], [main, ["fetch deps", "tests"]]);
   assert.ok(picks(base.plan[1]!.cmd, "panels::layers::empty_tests::boom") && !picks(base.plan[1]!.cmd, "panels::layers::empty_tests::boom_too"));
@@ -271,7 +271,7 @@ test("what fails on the commit below the car too is nobody's", async () => {
   const done = await mine;
   assert.ok(done.is === "known", JSON.stringify(done));
   const { failed, others } = done.value;
-  assert.deepEqual([failed.map(({ name }) => name), others?.map(({ name }) => name).toSorted()], [["new"], ["brush::paints", "old", "panels::layers::empty_tests::boom"]]);
+  assert.deepEqual([failed.map(({ name }) => name), others?.map(({ name }) => name).toSorted()], [["new"], ["old", "photo-ui panels::layers::empty_tests::boom", "photo-ui::it brush::paints"]]);
 });
 
 test("without an answer from below a step blames nobody, and the other step still counts", async () => {
@@ -290,14 +290,52 @@ test("an error below that the car does not have may have hidden others, so none 
   assert.equal(isNew(log("b"), "error: could not compile `photo-core` (lib) due to 2 previous errors\n"), null);
 });
 
-test("a test in a binary that the commit below does not have is the car's own, and no second pod is asked", async () => {
+test("a failed test in a binary that the commit below does not have is new and blames nobody, and no second pod is asked", async () => {
   const { check, end, commit, main, rows } = await setup();
   const file = "crates/new/src/a.rs", sha = commit("refs/heads/fresh", { "crates/new/Cargo.toml": '[package]\nname = "fresh"\n', "crates/new/src/lib.rs": "mod a;\n", [file]: "#[test]\nfn x() {}\n" }, main);
   rows.cars[0]!.tip.sha = sha;
   const running = check(sha);
   await end("done", { "lint.txt": "\ncar-check exit 0\n", "tests.txt": `     Summary [   1.0s] 1 tests run: 1 failed\n  TRY 2 FAIL [   0.003s] (1/1) fresh a::x\n\ncar-check exit 100\n` });
   const done = await running;
-  assert.deepEqual(done.is === "known" && done.value.failed.map((one) => one.file), [file]);
+  assert.ok(done.is === "known", JSON.stringify(done));
+  assert.deepEqual([done.value.failed, done.value.others?.map((one) => [one.file, one.isNew])], [[], [[file, true]]]);
+});
+
+test("a failed test counts only when the second pod says that it passed below, and one that is not there is new", async () => {
+  const said = async (below: string) => {
+    const { check, end } = await setup(), running = check();
+    await end("done", { "lint.txt": "\ncar-check exit 0\n", "tests.txt": `${NEXTEST}\ncar-check exit 100\n` });
+    await end("done", { "tests.txt": below }, "car-check-base");
+    const done = await running;
+    assert.ok(done.is === "known", JSON.stringify(done));
+    return [done.value.failed.map(({ file }) => file), done.value.others?.filter(({ isNew }) => isNew).map(({ file }) => file)];
+  };
+  assert.deepEqual(await said(`${ONCE("SLOW")}${ONCE("PASS")}\ncar-check exit 0\n`), [[BOOM], []]);
+  assert.deepEqual(await said("    Starting 0 tests across 1 binaries\n\ncar-check exit 0\n"), [[], [BOOM]]);
+  // Without an answer nobody knows whether it is new.
+  assert.deepEqual(await said("error: could not compile `photo-ui`\n\ncar-check exit 101\n"), [[], []]);
+});
+
+test("the second pod's log: a test that passed in each binary that has it, and one that is only slow or not there", () => {
+  const { seen, passed } = resultsOf(["PASS", "SLOW"].map((status) => ONCE(status, "a::fine")).join("") + ONCE("SLOW", "a::hangs") + ONCE("PASS", "a::twice") + ONCE("FAIL", "a::twice"));
+  assert.deepEqual([[...seen], [...passed]], [["photo-ui a::fine", "photo-ui a::hangs", "photo-ui a::twice"], ["photo-ui a::fine"]]);
+});
+
+test("a check that takes too long is given up with nothing run, and no other run is queued for it", async () => {
+  const { w, check } = await setup();
+  await createTask(w.db, { step: "car-check-base", repo: "app", headSha: "b".repeat(40), plan: [{ name: "x", cmd: ["true"], network: "none", timeoutSec: 60 }] });
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() + 1000 });
+  try {
+    let done: Awaited<ReturnType<typeof check>> | undefined;
+    void check().then((answer) => { done = answer; });
+    const isQueued = async () => (await w.db.prepare("SELECT id FROM build_tasks WHERE step = 'car-check'").get()) !== undefined;
+    while (!done && !(await isQueued())) await new Promise((next) => setImmediate(next));
+    for (let i = 0; i < 100_000 && !done; i++) { mock.timers.tick(60_000); await new Promise((next) => setImmediate(next)); }
+    assert.ok(done?.is === "known", JSON.stringify(done));
+    assert.deepEqual([done.value.ran, done.value.failed], [[], []]);
+  } finally { mock.timers.reset(); }
+  // What another process left for a car that is gone went with it.
+  assert.deepEqual((await w.db.prepare("SELECT step, state FROM build_tasks ORDER BY id").all()).map(({ step, state }) => [step, state]), [["car-check-base", "cancelled"], ["car-check", "cancelled"]]);
 });
 
 test("a check whose build tasks always fail is given up, and says nothing about the car", async () => {
@@ -313,25 +351,42 @@ test("a check whose build tasks always fail is given up, and says nothing about 
 });
 
 const RUSTFMT = [process.env["CARGO_HOME"] ?? join(homedir(), ".cargo"), process.env["RUSTUP_HOME"] ?? join(homedir(), ".rustup")] as const;
-test("the formatter judges each file by itself, by its own crate's edition and the repository's settings", { skip: !existsSync(join(RUSTFMT[0], "bin/rustfmt")) && "no rustfmt" }, () => {
+/** The pod's script, on this machine and in the folder `dir`. */
+const formatterIn = (dir: string) => FORMAT_EACH_SCRIPT.replaceAll(IMAGE_CARGO, RUSTFMT[0]).replaceAll(IMAGE_RUSTUP, RUSTFMT[1]).replaceAll("/tmp/w", `${dir}/w`).replaceAll(" /src", ` ${dir}/src`).replaceAll("/out/", `${dir}/out/`);
+test("a file is called unformatted only when both rustfmt on the file alone and cargo fmt say so", { skip: !existsSync(join(RUSTFMT[0], "bin/cargo-fmt")) && "no rustfmt" }, () => {
   const dir = mkdtempSync(join(tmpdir(), "train-car-fmt-"));
   close.push(() => rmSync(dir, { recursive: true, force: true }));
-  // The order of imports differs between the editions, and the crate of 2021 has a file of the other one as a module.
-  const uses = "use a::{A, Zz, b, zz};\n", files: Record<string, string> = {
-    "Cargo.toml": "[workspace]\n", "rustfmt.toml": "tab_spaces = 2\n",
-    "old/Cargo.toml": '[package]\nedition = "2021"\n', "old/src/lib.rs": '#[path = "../../new/src/v.rs"]\nmod v;\nfn  a() {}\n',
-    "new/Cargo.toml": '[package]\nedition = "2024"\n', "new/src/v.rs": `${uses}fn b() {\n  a();\n}\n`, "new/src/broken.rs": "fn (\n",
+  // The order of imports differs between the editions, and a crate of 2021 has files of a crate of 2024 as modules.
+  const by2021 = "use a::{b, zz, Zz, A};\n", by2024 = "use a::{A, Zz, b, zz};\n", bad = "fn  a() {}\n", crate = (name: string, edition: string) => `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "${edition}"\n`;
+  const files: Record<string, string> = {
+    "Cargo.toml": '[workspace]\nmembers = ["old", "new"]\nresolver = "2"\n', "rustfmt.toml": "tab_spaces = 2\n",
+    "old/Cargo.toml": crate("old", "2021"), "old/src/lib.rs": `#[path = "../../new/src/lent.rs"]\nmod lent;\n#[path = "../../new/src/own.rs"]\nmod own;\n${bad}`,
+    "new/Cargo.toml": crate("new", "2024"), "new/src/lib.rs": "#[rustfmt::skip]\nmod gen_;\nmod deep;\nmod own;\n", "new/src/main.rs": "mod part;\nfn main() {\n  part::a();\n}\n",
+    "new/src/gen_.rs": bad, "new/src/orphan.rs": bad, "new/src/lent.rs": by2021, "new/src/own.rs": by2024, "new/src/broken.rs": "fn (\n",
+    "new/src/deep/mod.rs": "mod er;\n", "new/src/deep/er.rs": bad, "new/src/part.rs": bad, "new/tests/it.rs": bad, "new/examples/show.rs": bad,
   };
   for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, "src", path)), { recursive: true }); writeFileSync(join(dir, "src", path), text); }
   mkdirSync(join(dir, "out"));
-  const script = FORMAT_EACH_SCRIPT.replaceAll(IMAGE_CARGO, RUSTFMT[0]).replaceAll(IMAGE_RUSTUP, RUSTFMT[1]).replaceAll("/tmp/w", `${dir}/w`).replaceAll(" /src", ` ${dir}/src`).replaceAll("/out/", `${dir}/out/`);
-  const asked = ["old/src/lib.rs", "new/src/v.rs", "new/src/broken.rs"];
-  execFileSync("sh", ["-c", script, "fmt", asked.join(" ")], { stdio: "pipe" });
+  const asked = Object.keys(files).filter((path) => path.endsWith(".rs"));
+  execFileSync("sh", ["-c", formatterIn(dir), "fmt", asked.join(" ")], { stdio: "pipe" });
   const said = (name: string) => readFileSync(join(dir, "out", name), "utf8");
-  assert.deepEqual(fmtFailures(said("format.txt"), new Set(asked)).map(({ file }) => file), ["old/src/lib.rs"]);
-  assert.equal(said("formatted.txt"), "new/src/v.rs\n");
-  assert.match(said("fmt-err.txt"), /^@@ new\/src\/broken\.rs\n/);
-  assert.equal(readFileSync(join(dir, "src/new/src/v.rs"), "utf8"), files["new/src/v.rs"]);
+  assert.deepEqual(fmtFailures(said("format.txt"), new Set(asked)).map(({ file }) => file).toSorted(), ["new/examples/show.rs", "new/src/deep/er.rs", "new/src/part.rs", "new/tests/it.rs", "old/src/lib.rs"]);
+  assert.deepEqual(said("formatted.txt").trim().split("\n").toSorted(), ["new/src/deep/mod.rs", "new/src/lib.rs", "new/src/main.rs"]);
+  // Hidden by an attribute, in no crate, formatted by the edition of one of its crates only, and not Rust.
+  assert.deepEqual([...said("fmt-err.txt").matchAll(/^@@ (.*)$/gm)].map(([, file]) => file).toSorted(), ["new/src/broken.rs", "new/src/gen_.rs", "new/src/lent.rs", "new/src/orphan.rs", "new/src/own.rs"]);
+  for (const [path, text] of Object.entries(files)) assert.equal(readFileSync(join(dir, "src", path), "utf8"), text);
+});
+
+test("where cargo fmt cannot read the workspace no file is judged", { skip: !existsSync(join(RUSTFMT[0], "bin/cargo-fmt")) && "no rustfmt" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "train-car-fmt-"));
+  close.push(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "src"));
+  mkdirSync(join(dir, "out"));
+  writeFileSync(join(dir, "src/Cargo.toml"), '[workspace]\nmembers = ["gone"]\n');
+  writeFileSync(join(dir, "src/a.rs"), "fn  a() {}\n");
+  writeFileSync(join(dir, "src/b.rs"), "fn b() {}\n");
+  execFileSync("sh", ["-c", formatterIn(dir), "fmt", "a.rs b.rs"], { stdio: "pipe" });
+  assert.deepEqual(["format.txt", "formatted.txt", "fmt-err.txt"].map((name) => existsSync(join(dir, "out", name))), [false, false, true]);
 });
 
 test("without a changed test the pod runs no tests", () => {

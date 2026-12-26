@@ -119,7 +119,7 @@ export function testFailures(log: string, files: readonly TestFile[]): TestFailu
     const place = panics.find((one) => one && may.some(({ file }) => file === repoPath(one[1]!)));
     const file = place ? repoPath(place[1]!) : only?.file ?? null;
     const panic = panics.findIndex(Boolean), from = panic < 0 ? block.findIndex((one) => /^ {2}stderr ─/.test(one)) + 1 : panic;
-    found.push({ step: "tests", file, line: place ? Number(place[2]) : null, name: podless(said.test), text: textOf(block.slice(from)), test: isName(said.test) && may[0] ? { pkg: may[0].pkg, binary: may[0].binary, name: said.test } : null });
+    found.push({ step: "tests", file, line: place ? Number(place[2]) : null, name: podless(`${said.binary} ${said.test}`), text: textOf(block.slice(from)), test: isName(said.test) && may[0] ? { pkg: may[0].pkg, binary: may[0].binary, name: said.test } : null });
   }
   return found;
 }
@@ -127,13 +127,15 @@ const isName = (test: string) => test.length <= NAME_CHARS && /^\w+(?:::\w+)*$/.
 
 /** nextest without second tries: what it prints of each test, as it ends or takes long. */
 const ONCE = /^( *)([A-Z0-9+-]+) +\[[^\]]*\] +\([^)]*\) +(\S+) (\S+)$/;
-/** A test that leaks a handle has passed. */
+/** A test that leaks a handle has passed. One that is slow has another line when it ends. */
 const FINE = new Set(["PASS", "LEAK", "SLOW"]);
-/** The tests that did not pass, whatever stopped them, by `testKey`. */
-export function notPassed(log: string): Set<string> {
-  return new Set(toolLinesOf(log).flatMap((line) => {
+/** By `testKey`: the tests that it names, and those of them that passed, in each binary of the package that has one of that name. */
+export function resultsOf(log: string): { seen: ReadonlySet<string>; passed: ReadonlySet<string> } {
+  const all = Map.groupBy(toolLinesOf(log).flatMap((line) => {
     const [, pad = "", status = "", binary = "", name = ""] = ONCE.exec(line) ?? [];
-    return status && pad.length + status.length === 12 && !FINE.has(status) ? [testKey({ binary: binary.includes("/") ? binary.split("::")[0]! : binary, name })] : [];
-  }));
+    return status && pad.length + status.length === 12 ? [{ status, key: testKey({ binary: binary.includes("/") ? binary.split("::")[0]! : binary, name }) }] : [];
+  }), ({ key }) => key);
+  const isPassed = (lines: { status: string }[]) => lines.every(({ status }) => FINE.has(status)) && lines.some(({ status }) => status !== "SLOW");
+  return { seen: new Set(all.keys()), passed: new Set([...all].flatMap(([key, lines]) => (isPassed(lines) ? [key] : []))) };
 }
 export const testKey = ({ binary, name }: Pick<TestName, "binary" | "name">): string => `${binary} ${name}`;

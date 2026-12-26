@@ -13,7 +13,7 @@ import { FORMAT_ERR_ARTIFACT } from "../task/lint/index.ts";
 import { CLIPPY_COMMAND } from "../worker/rust-targets.ts";
 import { rustPlan } from "../worker/rust.ts";
 import type { Reach } from "./ask.ts";
-import { fmtFailures, lintFailures, newErrors, notPassed, testFailures, testKey, type TestFailure } from "./car-logs.ts";
+import { fmtFailures, lintFailures, newErrors, resultsOf, testFailures, testKey, type TestFailure } from "./car-logs.ts";
 import { GREP, ROOTS, runOfTests, testsOf, treeOf, type Line, type Selection, type TestRun } from "./car-tests.ts";
 import { chainOf } from "./chain.ts";
 import { known, unknown } from "./git.ts";
@@ -100,20 +100,27 @@ const hasFailed = ({ state }: { state: TaskState }) => state === "failed" || sta
 
 /**
  * The build task of the check. A process that starts again, or a car whose root moved since a car below it landed, finds the task of the
- * same tip. Open checks of commits that no car has any more, which a process that stopped has left, are cancelled, but none queued after
- * `began`: that may be the check of a car which these rows do not have yet. `givenUp`: it is the last of the tries that failed.
+ * same tip. Open tasks at commits that no car has any more, or that no car's check is about, which a process that stopped has left, are
+ * cancelled, but none queued after `began`: that may be for a car which these rows do not have yet. `givenUp`: it is the last of the tries
+ * that failed.
  */
-async function taskOf(db: Db, rows: Rows, task: NewTask, began: number): Promise<{ id: number; givenUp: boolean }> {
-  const there = await tasksAt(db, task), tips = new Set([task.headSha, ...rows.cars.map((car) => car.tip.sha)]);
-  await cancel(db, there.filter((one) => isOpen(one) && one.queuedAt <= began && !tips.has(one.head)).map((one) => one.id));
+async function taskOf(db: Db, rows: Rows, task: NewTask, on: string, began: number): Promise<{ id: number; givenUp: boolean }> {
+  const [there, below] = await db.together(() => Promise.all([tasksAt(db, task), tasksAt(db, { ...task, step: CAR_BASE_STEP, headSha: on })]));
+  const tips = new Set([task.headSha, ...rows.cars.map((car) => car.tip.sha)]);
+  const bases = new Set([on, ...rows.jobs.flatMap((job) => (job.kind === "car check" && !job.result && tips.has(job.input.sha) ? [job.input.on] : []))]);
+  const left = (some: typeof there, wanted: ReadonlySet<string>) => some.filter((one) => isOpen(one) && one.queuedAt <= began && !wanted.has(one.head)).map((one) => one.id);
+  await cancel(db, [...left(there, tips), ...left(below, bases)]);
   const own = there.filter((one) => one.head === task.headSha), use = own.find((one) => isOpen(one) || one.state === "done"), failed = own.filter(hasFailed);
   if (use) return { id: use.id, givenUp: false };
   return failed.length >= TRIES ? { id: failed[0]!.id, givenUp: true } : { id: await createTask(db, task), givenUp: false };
 }
 const cancel = (db: Db, ids: number[]) => cancelTasks(db, { ids }, "batch", () => "Cancelled: the merge train does not wait for this check any more.");
 
-/** Waits for the task's end, which is a signal; the look between is for one that got lost, and for a check that nobody waits for any more. */
-async function endOf(db: Db, repo: string, key: string, id: number): Promise<void> {
+/**
+ * Waits for the task's end, which is a signal; the look between is for one that got lost, and for a check that nobody waits for any more.
+ * True: the task was cancelled since the wait was too long.
+ */
+async function endOf(db: Db, repo: string, key: string, id: number): Promise<boolean> {
   const stop = Date.now() + WAIT_MS;
   let ended = false, wake = () => {};
   const off = onTaskEnded(db, (one) => { if (one === id) { ended = true; wake(); } });
@@ -121,26 +128,26 @@ async function endOf(db: Db, repo: string, key: string, id: number): Promise<voi
     for (;;) {
       const [states, waited] = await db.together(() => Promise.all([loadTaskStates(db, [id]), waitedFor(db, repo, [key])]));
       const state = states.get(id)?.state;
-      if (ended || !state || TERMINAL.includes(state)) return;
-      if (Date.now() >= stop || !waited.has(key)) { await cancel(db, [id]); return; }
-      // It may have ended while the rows were read.
-      if (ended) return;
+      if (ended || !state || TERMINAL.includes(state)) return false;
+      const isWaited = waited.has(key);
+      if (Date.now() >= stop || !isWaited) { await cancel(db, [id]); return isWaited; }
       let timer: NodeJS.Timeout | undefined;
       await new Promise<void>((next) => { wake = next; timer = setTimeout(next, LOOK_EVERY_MS); });
       clearTimeout(timer);
-      if (ended) return;
+      if (ended) return false;
     }
   } finally {
     off();
   }
 }
 
-/** Waits for a task and reads the texts that it returned, by name. */
-async function logsOf(db: Db, repo: string, key: string, id: number, names: readonly string[]): Promise<Answer<Map<string, string>>> {
-  await endOf(db, repo, key, id);
+/** Waits for a task and reads the texts that it returned, by name. Null: it took too long, and another try would only take as long again. */
+async function logsOf(db: Db, repo: string, key: string, id: number, names: readonly string[]): Promise<Answer<Map<string, string> | null>> {
+  const isLate = await endOf(db, repo, key, id);
   const [tasks, files] = await db.together(() => Promise.all([loadTasks(db, [id]), loadArtifactFiles(db, names.map((name) => ({ taskId: id, name })))]));
   const ended = tasks.get(id);
   if (!ended) return unknown("the build task of the check is gone");
+  if (isLate && ended.state === "cancelled") return known(null);
   // Its steps end well whatever they find, so any other end is the pod's.
   if (ended.state !== "done") return unknown(`build task ${id} of the check ${ended.state}: ${ended.summary ?? "no reason given"}`);
   const logs = new Map<string, string>();
@@ -180,43 +187,52 @@ type Checked = { key: string; id: number; task: Pick<NewTask, "repo" | "baseSha"
 /**
  * Which of the failures the car has brought: those that a second pod does not find on the commit below it. A failure may be the pod's own,
  * as a test that needs a real GPU, or a lint that is newer than the repository's. Where that pod has no answer for a step, nobody has
- * brought what failed in it.
+ * brought what failed in it. A test counts only when that pod says that it passed there: one that is not there may be new, and need what
+ * the pods do not have. Those are `fresh`.
  */
-async function broughtOf(reach: Reach, car: Checked, failed: readonly Found[], logs: Logs, log: (line: string) => void): Promise<Answer<ReadonlySet<Found>>> {
-  const { db, git } = reach, { key, id, task, on, sha } = car, brought = new Set<Found>();
+async function broughtOf(reach: Reach, car: Checked, failed: readonly Found[], logs: Logs, log: (line: string) => void): Promise<Answer<{ brought: ReadonlySet<Found>; fresh: ReadonlySet<Found> }>> {
+  const { db, git } = reach, { key, id, task, on, sha } = car, brought = new Set<Found>(), fresh = new Set<Found>();
   // A file that the car adds cannot have been unformatted before.
   const added = new Set(failed.some(({ step }) => step === "fmt") ? (await git.git.must(["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", on, sha])).split("\0") : []);
   const isAdded = ({ step, file }: Found) => step === "fmt" && file !== null && added.has(file);
   const named = failed.flatMap((one) => ("test" in one && one.test && one.file !== null ? [{ one, test: one.test }] : []));
   const tree = named.length ? treeOf({ mounts: [], manifests: await grep(reach, on, GREP.manifests, MANIFESTS), roots: await rootsAt(reach, on) }) : null;
   const isThere = ({ test }: (typeof named)[number]) => !!tree?.crateWith(test.pkg, test.binary);
-  for (const one of [...failed.filter(isAdded), ...named.filter((each) => !isThere(each)).map((each) => each.one)]) brought.add(one);
+  for (const one of failed.filter(isAdded)) brought.add(one);
+  for (const each of named) if (!isThere(each)) fresh.add(each.one);
   const older = failed.filter((one) => one.step === "fmt" && !isAdded(one)), lint = failed.filter(({ step }) => step === "lint"), again = named.filter(isThere);
-  if (!older.length && !lint.length && !again.length) return known(brought);
+  if (!older.length && !lint.length && !again.length) return known({ brought, fresh });
 
   const run = tree && again.length ? runOfTests(again.map(({ test }) => test), tree) : null;
   const plan = basePlanOf(older.flatMap(({ file }) => file ?? []), lint.length > 0, run, run ? await profileAt(reach, on) : "");
   const base: NewTask = { ...task, step: CAR_BASE_STEP, headSha: on, plan, ...((lint.length || run) && { warm: { key: warmKeyOf(task.repo), role: "use" } }) };
-  // Another car on the same commit has its own tries.
-  if ((await tasksAt(db, base)).filter((one) => one.head === on && one.id > id && hasFailed(one)).length >= TRIES) {
+  const unchecked = () => {
     log(`${on.slice(0, 8)} could not be checked, so nobody is blamed for what may have failed there too`);
-    return known(brought);
-  }
+    return known({ brought, fresh });
+  };
+  // Another car on the same commit has its own tries.
+  if ((await tasksAt(db, base)).filter((one) => one.head === on && one.id > id && hasFailed(one)).length >= TRIES) return unchecked();
   const { id: baseId } = await createTaskOnce(db, base, async () => true);
   const answer = await logsOf(db, task.repo, key, baseId, [FORMATTED_ARTIFACT, artifactOf("lint"), artifactOf("tests")]);
   if (answer.is !== "known") return answer;
+  const below = answer.value;
+  if (!below) return unchecked();
 
-  const fine = new Set((answer.value.get(FORMATTED_ARTIFACT) ?? "").split("\n"));
+  const fine = new Set((below.get(FORMATTED_ARTIFACT) ?? "").split("\n"));
   for (const one of older) if (one.file !== null && fine.has(one.file)) brought.add(one);
-  const linted = outputOf(answer.value, "lint"), tested = outputOf(answer.value, "tests");
+  const linted = outputOf(below, "lint"), tested = outputOf(below, "tests");
   const isNew = linted?.exit === "0" ? () => true : linted?.exit === "101" && !linted.isCut ? newErrors(logs.get(artifactOf("lint")) ?? "", linted.log) : null;
   if (isNew) for (const one of lint) if (isNew(one)) brought.add(one);
-  // A test that is not there has no line, and nextest ends with 100 when one has failed.
-  const broken = tested && !tested.isCut && (tested.exit === "0" || tested.exit === "100") ? notPassed(tested.log) : null;
-  if (broken && (tested?.exit === "0" || broken.size)) for (const { one, test } of again) if (!broken.has(testKey(test))) brought.add(one);
-  const rest = failed.filter((one) => !brought.has(one));
+  // nextest ends with 100 when a test has failed. After any other end, or in a log without its beginning, a test may lack its line for that.
+  const results = tested && !tested.isCut && (tested.exit === "0" || tested.exit === "100") ? resultsOf(tested.log) : null;
+  if (results) for (const { one, test } of again) {
+    const name = testKey(test);
+    if (results.passed.has(name)) brought.add(one);
+    else if (!results.seen.has(name)) fresh.add(one);
+  }
+  const rest = failed.filter((one) => !brought.has(one) && !fresh.has(one));
   if (rest.length) log(`${rest.length} failures are not shown to be the car's, as build task ${baseId} says of ${on.slice(0, 8)}: ${rest.slice(0, 5).map(({ file, name }) => file ?? name).join(", ")}`);
-  return known(brought);
+  return known({ brought, fresh });
 }
 
 /** What `git grep` prints for a pattern in files at `sha`. */
@@ -262,7 +278,7 @@ export async function checkCar(reach: Reach, rows: Rows, { key, input }: Extract
     const mounts = rust.length ? await grep(reach, sha, GREP.mounts, ["*.rs"], 3) : [];
     const roots = rust.length ? await rootsAt(reach, sha) : [];
     const tree = treeOf({ mounts, manifests, roots }), tests = testsOf(marks, tree);
-    // A file that no crate has as a module may be a fixture, and `cargo fmt` does not look at it.
+    // A file at a place where no crate has modules is a fixture. Whether a crate really reaches one of the others, only the pod's `cargo fmt` knows.
     const formatted = rust.slice(0, LOOKED_MAX).filter((path) => repoPath(path) === path && tree.placesOf(path).length);
     const left = tests.left + Math.max(0, rust.length - LOOKED_MAX);
     if (left) log(`it changes too many files: the tests of ${tests.files.length} of them run, and ${left} files are left out`);
@@ -272,20 +288,25 @@ export async function checkCar(reach: Reach, rows: Rows, { key, input }: Extract
     const { id, givenUp } = await taskOf(db, rows, {
       ...task, step: CAR_CHECK_STEP, headSha: sha, warm: { key: warmKeyOf(repo), role: "use" },
       plan: planOf(tests, await profileAt(reach, sha), formatted),
-    }, began);
-    if (givenUp) {
-      log(`its build tasks end without a result, the last one is ${id}: nothing ran`);
+    }, on, began);
+    const nothing = (why: string): Answer<CarChecked> => {
+      log(`${why}: nothing ran`);
       return known({ ran: [], failed: [], task: id });
-    }
-    const logs = await logsOf(db, repo, key, id, ARTIFACTS);
-    if (logs.is !== "known") return logs;
-    const { ran, failed } = checkedOf(logs.value, tests, formatted, new Set(changed.value));
+    };
+    if (givenUp) return nothing(`its build tasks end without a result, the last one is ${id}`);
+    const answer = await logsOf(db, repo, key, id, ARTIFACTS);
+    if (answer.is !== "known") return answer;
+    const logs = answer.value;
+    if (!logs) return nothing(`build task ${id} did not end in ${WAIT_MS / 3_600_000} hours`);
+    const { ran, failed } = checkedOf(logs, tests, formatted, new Set(changed.value));
     log(`build task ${id} ran ${ran.join(", ") || "no step to its end"}, with ${failed.length} failures`);
-    const brought = await broughtOf(reach, { key, id, task, on, sha }, failed, logs.value, log);
-    if (brought.is !== "known") return brought;
+    const whose = await broughtOf(reach, { key, id, task, on, sha }, failed, logs, log);
+    if (whose.is !== "known") return whose;
+    const { brought, fresh } = whose.value;
     const plain = (some: Found[]) => some.map(({ step, file, line, name, text }) => ({ step, file, line, name, text }));
-    const others = plain(failed.filter((one) => !brought.value.has(one)));
-    return known({ ran, failed: plain(failed.filter((one) => brought.value.has(one))), ...(others.length && { others }), task: id });
+    const isNew = (one: Found) => fresh.has(one);
+    const others = [...plain(failed.filter(isNew)).map((one) => ({ ...one, isNew: true as const })), ...plain(failed.filter((one) => !brought.has(one) && !isNew(one)))];
+    return known({ ran, failed: plain(failed.filter((one) => brought.has(one))), ...(others.length && { others }), task: id });
   } catch (error) {
     return unknown(error);
   }

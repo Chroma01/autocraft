@@ -77,7 +77,12 @@ export async function checkJob(reach: Reach, rows: Rows, job: Extract<Job, { kin
   // A test that is in no file of the car's says nothing of its entries.
   const failed = done.value.failed.filter(({ step, file }) => step !== "tests" || own.some(({ files, merged }) => file !== null && files.includes(file) && chain.entries.some((entry) => entry.sha === merged)));
   const verdicts = unformatted(sha, failed, chain.entries, merges, own, Date.now());
-  const isAsked = failed.some(({ step }) => step !== "fmt");
-  reach.log?.(`merge train ${rows.repo}: car check of ${sha.slice(0, 7)}: ${done.value.ran.join(", ") || "nothing"} ran; ${failed.length ? `${failed.length} failures: ${failed.slice(0, 5).map(inShort).join("; ")}; ${named(rows, verdicts)}${isAsked ? ", the model is asked" : ""}` : "nothing failed"}`);
+  const isAsked = failed.some(({ step }) => step !== "fmt"), say = (line: string) => reach.log?.(`merge train ${rows.repo}: car check of ${sha.slice(0, 7)}: ${line}`);
+  say(`${done.value.ran.join(", ") || "nothing"} ran; ${failed.length ? `${failed.length} failures: ${failed.slice(0, 5).map(inShort).join("; ")}; ${named(rows, verdicts)}${isAsked ? "; the lint and the tests are a question for the model" : ""}` : "nothing failed"}`);
+  // Whether GitHub's checks fail on them as well shows how far the pods can be trusted with a test that nobody has seen pass.
+  for (const one of done.value.others ?? []) if (one.isNew) {
+    const prs = own.flatMap(({ files, merged }) => (one.file !== null && files.includes(one.file) ? chain.entries.filter((entry) => entry.sha === merged) : [])).map(({ pr }) => `#${pr}`);
+    say(`a test that is new failed, and nobody is blamed: ${inShort(one)}, in a file that ${prs.join(", ") || "no PR of the car"} changes`);
+  }
   return known([...verdicts.map((verdict) => ({ is: "verdict", verdict }) as const), { is: "job", key: job.key, result: { ...done.value, failed } }]);
 }
