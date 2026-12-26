@@ -29,12 +29,21 @@ export function jobKey(job: { kind: Job["kind"]; input: object }): string {
 
 /**
  * The builds whose conflicts matter now: those on the default branch's head, or on a commit of the line. A waiting entry is tried
- * again on every new commit, so what it conflicted with on one that is gone says nothing any more.
+ * again on every new commit, so what it conflicted with on one that is gone says nothing any more. Nor does a build that placed an entry
+ * which is out since, or stands on a car that holds one: the conflict may be with that one, and a build without it meets it if it is not.
+ * What is out stays out, so a build that stopped counting never counts again. `leaving`: the entries that go out in this step.
  */
-export function usedBuilds({ jobs, cars }: Pick<Snapshot, "jobs" | "cars">, head: string | null): Built[] {
-  const ground = new Set([head, ...cars.filter((car) => car.kind === "train").flatMap((car) => [car.on, car.tip.sha])]);
-  return jobs.flatMap((job) => (job.kind === "build" && job.result && ground.has(job.input.on) ? [job.result] : []));
+export function usedBuilds({ jobs, cars, entries }: Pick<Snapshot, "jobs" | "cars" | "entries">, head: string | null, leaving: ReadonlySet<number> = new Set()): Finished[] {
+  const line = cars.filter((car) => car.kind === "train"), ground = new Set([head, ...line.flatMap((car) => [car.on, car.tip.sha])]);
+  const there = new Set(entries.flatMap(({ id, state }) => (state === "out" || leaving.has(id) ? [] : [id])));
+  const holdsGone = (car: Car | undefined): boolean => !!car && (!car.members.every((id) => there.has(id)) || holdsGone(line.find(({ id }) => id === car.parent)));
+  for (const car of line) if (holdsGone(car)) ground.delete(car.tip.sha);
+  return jobs.filter((job): job is Finished => job.kind === "build" && job.result !== null && ground.has(job.input.on) && job.result.placed.every((id) => there.has(id)));
 }
+type Finished = Extract<Job, { kind: "build" }> & { result: Built };
+/** The same for the present step. */
+export const usedNow = (v: View): Finished[] =>
+  usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null, new Set(v.acts.flatMap((act) => (act.do === "out" ? [act.entry] : []))));
 
 type Met = { entry: number; key: string };
 type Resolving = Extract<Job, { kind: "resolution" }>;

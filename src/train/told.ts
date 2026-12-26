@@ -85,7 +85,8 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
       }
     } else if (a.do === "cars") {
       for (const { car } of a.retire) moved(car, "dissolved");
-      for (const id of a.waiting) left(entry.get(id), a.why);
+      const above = new Set(a.retire.flatMap((r) => (r.cause === "car below replaced" ? [r.car] : [])));
+      for (const e of a.waiting.map((id) => entry.get(id))) left(e, above.has(e?.carId ?? "") ? "the car below its own was replaced; it waits for the next car" : a.why);
       for (const car of a.insert) {
         moved(car.id, "formed");
         const number = numbers[car.id], index = line.findIndex((c) => c.id === car.id) + 1;

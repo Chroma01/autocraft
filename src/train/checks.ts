@@ -283,14 +283,14 @@ export type Under = { tree: string; root: string | null };
 
 /** The runs of this tree that say something about a failure and ended after it was first seen, oldest first. */
 function runsUnder(failed: Failed, tips: Tip[], { tree, root }: Under, train: Train): { at: number; says: ReturnType<typeof runSays> }[] {
-  const app = train.expected.find((want) => want.name === failed.check)?.app;
+  const want = train.expected.find((one) => one.name === failed.check);
   const [first = 0] = failed.seen;
   // A pull request's run leaves out the tests its files do not reach. Those do as they do in the default branch's commit under it.
   const below = root === null ? undefined : runsUnder(failed, tips, { tree: root, root: null }, train).at(-1);
   return tips
     .flatMap((tip) => (tip.tree === tree && tip.checks.is === "known" ? [{ tip, checks: tip.checks.value }] : []))
     .flatMap(({ tip, checks }) => {
-      const same = checks.filter((check) => check.name === failed.check && check.app === app).flatMap((check) => check.attempts.filter(isOfTree(tip)));
+      const same = want ? attemptsFor(checks, want).filter(isOfTree(tip)) : [];
       return same.map((attempt) => ({ at: attempt.endedAt ?? 0, says: runSays(failed, attempt, checks), full: attempt.full }));
     })
     .filter((run) => run.at > first && run.says !== null)
@@ -301,11 +301,14 @@ function runsUnder(failed: Failed, tips: Tip[], { tree, root }: Under, train: Tr
     .toSorted((a, b) => a.at - b.at);
 }
 
-/** Whether a probe of this tree is over and never ran this check: nothing can start it there. `live`: the commits of the live probes. */
+/**
+ * Whether a probe of this tree is over and never ran this check: nothing can start it there. A check skipped behind a job that broke would
+ * have run, and a later probe tells whether that one breaks still. `live`: the commits of the live probes.
+ */
 export function neverRuns(check: string, tips: Tip[], tree: string, train: Train, live: string[]): boolean {
   const want = train.expected.find((one) => one.name === check);
   const probes = tips.filter((tip) => tip.tree === tree && tip.pull.is === "known" && tip.pull.value?.number === 0 && !live.includes(tip.sha));
-  const ran = (checks: Check[]) => want && expectedCheck(checks, want)?.attempts.some((attempt) => finished(attempt) && attempt.state !== "skipped");
+  const ran = (checks: Check[]) => want && attemptsFor(checks, want).some((attempt) => finished(attempt) && (attempt.state !== "skipped" || provesFailure(checks)));
   return probes.some((tip) => tip.checks.is === "known" && !ran(tip.checks.value));
 }
 

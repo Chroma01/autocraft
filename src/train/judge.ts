@@ -178,7 +178,7 @@ export async function resolve(reach: Reach, rows: Rows, { key, input, requestedA
   const entry = rows.entries.find((one) => one.id === input.entry);
   if (!entry) return unknown(`entry ${input.entry} is not in the train any more`);
   const met = (built: Built | null) => built?.conflicts.some((one) => one.entry === entry.id && one.key === input.key) ? [built.tip.sha] : [];
-  const base = usedBuilds(rows, rows.seenHead).flatMap(met).at(-1) ?? null, bases = new Set(rows.jobs.flatMap((job) => (job.kind === "build" ? met(job.result) : [])));
+  const base = usedBuilds(rows, rows.seenHead).flatMap(({ result }) => met(result)).at(-1) ?? null, bases = new Set(rows.jobs.flatMap((job) => (job.kind === "build" ? met(job.result) : [])));
   const first = Math.min(requestedAt, ...rows.jobs.flatMap((job) => (job.kind === "resolution" && job.input.entry === entry.id && job.input.key === input.key ? [job.requestedAt] : [])));
   const last = rows.waits.find((wait) => wait.what === jobWait(key))?.last, noted = last?.is === "refused" ? last.text : "";
   const repos = waiting.get(reach.db) ?? waiting.set(reach.db, new Map()).get(reach.db)!;

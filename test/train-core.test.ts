@@ -5,6 +5,8 @@ import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
 import { FOR_GOOD, MISSING, due, tried, unanswered } from "../src/train/retry.ts";
 import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
+import type { Rows } from "../src/train/io.ts";
+import { Running } from "../src/train/running.ts";
 
 const MIN = 60_000;
 const NOW = 1_000 * MIN;
@@ -164,6 +166,20 @@ function untilCars(start: Snapshot): Action & { do: "cars" } {
   }
   return assert.fail("no car was made");
 }
+/** The same, and on until every entry rides: the first change of the line, which alone replaces cars, and the line as it is then. */
+function untilAllRide(start: Snapshot): { first: Action & { do: "cars" }; line: Car[] } {
+  let s = start, first: (Action & { do: "cars" }) | undefined, replaced = 0;
+  for (let i = 0; i < 12; i++) {
+    const acts = step(s);
+    first ??= acts.find((act) => act.do === "cars");
+    replaced += pick(acts, "cars").filter(({ retire }) => s.cars.some((one) => one.kind === "train" && retire.some((gone) => gone.car === one.id))).length;
+    s = finishJobs(apply(s, acts));
+    if (!first || s.entries.some((one) => one.state === "waiting")) continue;
+    assert.equal(replaced, 1);
+    return { first, line: s.cars.filter((one) => one.kind === "train") };
+  }
+  return assert.fail("an entry still waits");
+}
 const pick = <K extends Action["do"]>(acts: Action[], kind: K) => acts.filter((act): act is Action & { do: K } => act.do === kind);
 const outs = (acts: Action[]) => pick(acts, "out").map((act) => [act.entry, act.exit.reason]);
 const landings = (acts: Action[]) => pick(acts, "merge").map((act) => act.car);
@@ -216,6 +232,65 @@ test("a conflict takes an entry out only when nothing can resolve it", () => {
   assert.deepEqual(outs(step(s(false, false))), [[2, "conflict"]]);
   assert.deepEqual(pick(step(s(false, null)), "job").map(({ job }) => job.kind), ["resolution"]);
   assert.deepEqual(pick(step(s(false, true)), "job").flatMap(({ job }) => (job.kind === "build" ? [job.input.resolutions] : [])), [["k"]]);
+});
+
+test("a conflict met beside an entry that is gone takes nobody out and holds nobody up; met without it, it counts", () => {
+  for (const personOnly of [true, false]) {
+    const build = (key: string, on: string, entries: number[], result: Partial<Built>): Job => ({
+      kind: "build", key, requestedAt: NOW, input: { on, sync: null, entries, probe: null, resolutions: [], max: 1000 },
+      result: { tip: commit(key), base: commit(on), sync: null, pin: null, placed: [], contained: [], conflicts: [], ...result },
+    });
+    const conflicts = [{ entry: 4, key: "k", personOnly }];
+    const failed = { kind: "resolution", key: jobKey({ kind: "resolution", input: { entry: 4, key: "k" } }), requestedAt: NOW, input: { entry: 4, key: "k" }, result: { resolved: false, why: "both rewrote it" } } as const;
+    const s = oneCar(2, ["runs"], { jobs: [build("late", "car1", [3, 4], { placed: [3], conflicts }), ...(personOnly ? [] : [failed])] });
+    s.entries.push(entry(3, { state: "out", carId: null }), entry(4, { state: "waiting", carId: null }));
+    s.prs[4] = known(read(4));
+    // It rode, and waits again because a car below is replaced.
+    const rides = structuredClone(s);
+    Object.assign(rides.entries[3]!, { state: "riding", carId: "1.2" });
+    rides.cars.push(car("1.2", [4], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+    rides.tips.push(tip("car2", check("test", "runs")));
+    rides.prs[2] = known(read(2, { state: "closed" }));
+    assert.deepEqual(untilAllRide(rides).line.map((one) => one.members), [[1], [4]]);
+    const asked = (acts: Action[]) => pick(acts, "job").flatMap(({ job }) => (job.kind === "build" ? [[job.input.on, job.input.entries]] : []));
+    assert.deepEqual([outs(step(s)), asked(step(s))], [[], [["car1", [4]]]]);
+    // Of a commit that is gone nothing counts either.
+    const old = structuredClone(s);
+    old.jobs[0] = build("late", "gone", [4], { conflicts });
+    assert.deepEqual(outs(step(old)), []);
+    const met = structuredClone(s);
+    met.jobs.push(build("again", "car1", [4], { conflicts }));
+    assert.deepEqual(outs(step(met)), [[4, "conflict"]]);
+  }
+});
+
+test("a conflict met on a car with an entry that is gone, in it or below it, takes nobody out and gets no session; one that landed is not gone", () => {
+  const input = { entry: 4, key: "k" }, asked = { kind: "resolution", key: jobKey({ kind: "resolution", input }), requestedAt: NOW, input } as const;
+  const met = (on: string, personOnly: boolean, answer: Job[], second: Partial<Entry>): Snapshot => {
+    const result: Built = { tip: commit("met"), base: commit(on), sync: null, pin: null, placed: [], contained: [], conflicts: [{ ...input, personOnly }] };
+    const s = oneCar(2, ["runs"], { jobs: [{ kind: "build", key: "late", requestedAt: NOW, input: { on, sync: null, entries: [4], probe: null, resolutions: [] }, result }, ...answer] });
+    Object.assign(s.entries[1]!, second);
+    s.entries.push(entry(3, { carId: "1.2" }), entry(4, { state: "waiting", carId: null }));
+    for (const id of [3, 4]) s.prs[id] = known(read(id));
+    s.cars.push(car("1.2", [3], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+    s.tips.push(tip("car2", check("test", "runs")));
+    return s;
+  };
+  const failed = { ...asked, result: { resolved: false, why: "both rewrote it" } }, open = { ...asked, result: null };
+  const sessions = (acts: Action[]) => pick(acts, "job").filter(({ job }) => job.kind === "resolution").length;
+  const due = (s: Snapshot) => new Running({} as never, async () => unknown).due({ ...s, repo: "app", seenHead: "main0" } as unknown as Rows, [], new Map(), NOW).ready.filter((job) => job.kind === "resolution").length;
+  for (const on of ["car1", "car2"]) {
+    for (const [personOnly, answer] of [[true, []], [false, [failed]]] as const) {
+      // PR 2 is found closed in this step, or went out in an earlier one while the car is still built again.
+      const closing = met(on, personOnly, [...answer], {});
+      closing.prs[2] = known(read(2, { state: "closed" }));
+      assert.deepEqual(outs(step(closing)), [[2, "closed"]]);
+      assert.deepEqual(outs(step(met(on, personOnly, [...answer], { state: "out", carId: null }))), []);
+      assert.deepEqual(outs(step(met(on, personOnly, [...answer], { state: "landed", carId: null }))), [[4, "conflict"]]);
+    }
+    const gone = (...jobs: Job[]) => met(on, false, jobs, { state: "out", carId: null }), stays = (...jobs: Job[]) => met(on, false, jobs, {});
+    assert.deepEqual([sessions(step(gone())), sessions(step(stays())), due(gone(open)), due(stays(open))], [0, 1, 0, 1]);
+  }
 });
 
 test("nothing else on a PR touches its car: a push, older change requests, a newer approval on top, an unknown", () => {
@@ -492,6 +567,20 @@ test("a green base: the car is split, and the upper half keeps its commit", () =
 });
 
 /** A red car of `count` on what landed as "low", whose commit conflicts with the head: each half of a split car has a pin commit. */
+test("a lower half that conflicts with the car below has the whole built again there, not on the default branch's head", () => {
+  const s = oneCar(1, ["ok"], { head: known(commit("main1")), verdicts: [unsure("car2"), { ...unsure("car2"), cause: "entry", source: "probe" }] });
+  s.entries.push(entry(2, { carId: "1.2" }), entry(3, { carId: "1.2" }));
+  for (const id of [2, 3]) s.prs[id] = known(read(id));
+  s.cars.push(car("1.2", [2, 3], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  s.tips.push(tip("car2", check("test", ["t1"], ["t1"])));
+  // The car below has passed and is not to land yet.
+  s.prs[1] = unknown;
+  const met = finishJobs(apply(s, step(s)));
+  for (const job of met.jobs) if (job.kind === "build" && job.result) Object.assign(job.result, { placed: [], conflicts: [{ entry: 2, key: "k", personOnly: false }] });
+  const asked = pick(step(met), "job").flatMap(({ job }) => (job.kind === "build" ? [[job.input.on, job.input.sync, job.input.entries]] : []));
+  assert.deepEqual([asked, untilCars(met).retire], [[["car1", null, [2, 3]]], [{ car: "1.2", cause: "split" }]]);
+});
+
 function conflicting(count: number, low: Run[], more: Partial<Snapshot> = {}): Snapshot {
   const proof = { ...unsure("car1"), cause: "entry", source: "probe" } as const;
   const s = oneCar(count, [["t1"], ["t1"]], { verdicts: [unsure("car1"), proof], head: known(commit("main1")), ...more, tips: [tip("low", check("test", ...low))] });
@@ -553,9 +642,9 @@ test("a red car that conflicts with the default branch is halved without another
 
 test("a red car that conflicts is built again on the head when its failure is not proven, one PR is left, one went out, or a car above passes", () => {
   const rebuilt = (s: Snapshot) => {
-    const cars = untilCars(s);
-    assert.deepEqual([cars.retire[0], cars.insert[0]?.on], [{ car: "1.1", cause: "conflict" }, "main1"]);
-    return members(cars);
+    const { first, line } = untilAllRide(s);
+    assert.deepEqual([first.retire[0], line[0]?.on], [{ car: "1.1", cause: "conflict" }, "main1"]);
+    return line.map((one) => one.members);
   };
   assert.deepEqual(rebuilt(conflicting(4, ["ok"], { verdicts: [unsure("car1")] })), [[1, 2, 3, 4]]);
   assert.deepEqual(rebuilt(conflicting(1, ["ok"])), [[1]]);
@@ -584,7 +673,7 @@ test("in a strict repository a red car on passing cars is acted on, first by a p
   s.tips[2] = probeOf("main1", check("test", "ok"));
   assert.deepEqual(untilCars(s).insert.map((one) => [one.kind, one.on]), [["probe", "car1+main1"]]);
   const together = (...runs: Run[]) => ({ ...s, tips: [...s.tips, probeOf("car1+main1", check("test", ...runs), "probe2")] });
-  assert.deepEqual(untilCars(together(["t1"])).insert.map((one) => [one.on, one.members]), [["main1", [1]], ["main1+1", [2]]]);
+  assert.deepEqual(untilAllRide(together(["t1"])).line.map((one) => [one.on, one.members]), [["main1", [1]], ["main1+1", [2]]]);
   const own = together("ok");
   own.tips[1] = tip("car2", check("test", ["t1"], ["t1"], ["t1"]));
   endedAgo(own.tips[3]!, 1.5);
@@ -840,8 +929,8 @@ test("a failure that the default branch has repaired since is no longer from out
   const early = incomplete(probed(["t1"]));
   const newer = (...runs: Run[]) => probeOf("main1", check("test", ...runs), "probe1");
   assert.deepEqual(untilCars(line(early)).insert.map((one) => [one.kind, one.on]), [["probe", "main1"]]);
-  const cars = untilCars(line(early, newer("ok")));
-  assert.deepEqual([cars.retire[0], cars.insert.map((one) => [one.on, one.members])], [{ car: "1.1", cause: "conflict" }, [["main1", [1, 2]], ["main1+1+2", [3]]]]);
+  const cars = untilAllRide(line(early, newer("ok")));
+  assert.deepEqual([cars.first.retire[0], cars.line.map((one) => [one.on, one.members])], [{ car: "1.1", cause: "conflict" }, [["main1", [1, 2]], ["main1+1+2", [3]]]]);
   assert.deepEqual(pick(step(line(early, newer(["t1", "t2"]))), "cars"), []);
   // The old base broke before it came to the test: what the new head says counts all the same.
   assert.deepEqual(untilCars(line(probed("build"))).insert.map((one) => [one.kind, one.on]), [["probe", "main1"]]);
@@ -900,6 +989,36 @@ test("a probe with a workflow that nothing can start is read for the others, and
   assert.deepEqual([pick(stays, "cars"), pick(stays, "job").map(({ job }) => job.kind), pick(stays, "tell").length, outs(stays)], [[], ["diagnosis"], 1, []]);
   const alone = snapshot({ cars: [car("1.3", [], "probe", { kind: "probe" })], tips: [none], waits: [never("open")] });
   assert.deepEqual(pick(step(alone), "cars").map((act) => act.retire.length), [1]);
+});
+
+test("a base that broke before a check, in a run older than the check's failure, is tested once more, and then the line goes on", () => {
+  for (const [leg, job] of [["test", "test"], ["test (1)", "test (${{ matrix.part }})"]] as const) {
+    const signature = `${leg}\nt1`;
+    const base = (sha: string, ago: number, ...checks: Check[]) => {
+      const one = probeOf("main0", checks, sha);
+      for (const attempt of checks.flatMap(({ attempts }) => attempts)) attempt.endedAt = NOW - ago * MIN;
+      return one;
+    };
+    const start = (failures: number, ...tips: Tip[]) => {
+      const s = oneCar(2, [], { verdicts: [unsure("car1", signature)] });
+      s.train.expected = [{ name: leg, app: "ci", usualMs: 60 * MIN }];
+      s.tips = [tip("car1", check(leg, ...Array.from({ length: failures }, () => ["t1"]))), ...tips];
+      return s;
+    };
+    const broken = (sha: string, ago: number) => base(sha, ago, ...check("build", "build"), ...check(job, "skipped"));
+    assert.deepEqual(untilCars(start(9, broken("old", 50))).insert.map((one) => [one.kind, one.on]), [["probe", "main0"]]);
+    // Broken again: nobody can compare, which a person hears. No third run is asked for, and a waiting entry rides on top.
+    const twice = start(9, broken("old", 50), broken("new", 0.5));
+    const acts = step(twice);
+    assert.deepEqual([pick(acts, "job").filter(({ job: one }) => one.kind === "build"), outs(acts)], [[], []]);
+    assert.match(pick(acts, "tell")[0]!.row.body, /breaks earlier/);
+    twice.entries.push(entry(3, { state: "waiting", carId: null }));
+    twice.prs[3] = known(read(3));
+    assert.deepEqual(members(untilCars(twice)), [[3]]);
+    // Skipped with nothing broken before it, the check never runs there.
+    const never = start(9, base("old", 50, ...check("build", "ok"), ...check(job, "skipped")));
+    assert.deepEqual(pick(step(never), "job").filter(({ job: one }) => one.kind === "build"), []);
+  }
 });
 
 test("a car that failed merged with newer commits of the default branch is made again on them, and compared with nothing", () => {
@@ -1136,8 +1255,33 @@ test("after a second loss the successor of the bottom car is two cars, and the c
   s.cars.push(car("1.2", [6], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
   s.tips.push(tip("car2", check("test", "runs")));
   s.prs[1] = known(read(1, { state: "closed" }));
-  const cars = untilCars(s);
-  assert.deepEqual([members(cars), cars.retire.map((one) => one.cause)], [[[2, 3], [4, 5], [6]], ["member out", "car below replaced"]]);
+  s.train.depth = 3;
+  const { first, line } = untilAllRide(s);
+  assert.deepEqual([line.map((one) => one.members), first.retire.map((one) => one.cause)], [[[2, 3], [4, 5], [6]], ["member out", "car below replaced"]]);
+});
+
+test("the lowest successor takes its place once it is built; the entries of the others wait, and the next car on it is formed from them", () => {
+  const s = oneCar(3, ["runs"]);
+  s.entries.push(entry(4, { carId: "1.2" }), entry(5, { carId: "1.2" }), entry(6, { carId: "1.3" }));
+  for (const id of [4, 5, 6]) s.prs[id] = known(read(id));
+  s.cars.push(car("1.2", [4, 5], "car2", { parent: "1.1", on: "car1", base: commit("car1") }), car("1.3", [6], "car3", { parent: "1.2", on: "car2", base: commit("car2") }));
+  s.tips.push(tip("car2", check("test", "runs")), tip("car3", check("test", "runs")));
+  s.prs[2] = known(read(2, { state: "closed" }));
+  const builds = (acts: Action[]) => pick(acts, "job").flatMap(({ job }) => (job.kind === "build" ? [[job.input.on, job.input.entries]] : []));
+  const lowest = finishJobs(apply(s, step(s)));
+  const acts = step(lowest), [cars] = pick(acts, "cars");
+  assert.deepEqual([cars?.retire.map((one) => one.car), cars && members(cars), cars?.waiting, cars?.losses], [["1.1", "1.2", "1.3"], [[1, 3]], [4, 5, 6], 1]);
+  const [low] = cars?.insert ?? [], on = low?.tip.sha;
+  assert.deepEqual(builds(acts), [[on, [4, 5]]]);
+  // The build under way is waited for, and becomes the next car.
+  const next = apply(lowest, acts);
+  assert.deepEqual([builds(step(next)), pick(step(next), "cars")], [[], []]);
+  assert.deepEqual(untilCars(finishJobs(next)).insert.map((one) => [one.parent, one.on, one.members]), [[low?.id, on, [4, 5]]]);
+  // One of its entries goes out: the others do not wait for it to end.
+  assert.deepEqual(builds(step({ ...next, prs: { ...next.prs, 5: known(read(5, { state: "closed" })) } })), [[on, [4, 6]]]);
+  // A paused train forms no car, so there the line stays together.
+  const paused = { ...lowest, train: { ...lowest.train, paused: true } };
+  assert.deepEqual([pick(step(paused), "cars"), members(untilCars(paused))], [[], [[1, 3], [4, 5], [6]]]);
 });
 
 test("a conflict with the default branch or a rewind rebuilds the line on the head; an unknown answer does not", () => {

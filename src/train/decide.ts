@@ -11,7 +11,7 @@ import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
   DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
-  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, yes, type Placed, type View,
+  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedNow, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
@@ -46,7 +46,12 @@ function takeOut(v: View): boolean {
       v.acts.push({ do: "landed outside", entry: entry.id, why: "its approved commit is in the default branch" });
       continue;
     }
-    const exit = (read && exitOf(entry, read, v.s.train.branch)) ?? unresolvable(v, entry) ?? named(v, entry);
+    const exit = read && exitOf(entry, read, v.s.train.branch);
+    if (exit) putOut(v, entry, exit);
+  }
+  const met = eachOnce(usedNow(v).flatMap(({ result }) => result.conflicts));
+  for (const entry of v.s.entries.filter((one) => isLive(one) && !v.leaving.has(one.id))) {
+    const exit = unresolvable(v, entry, met) ?? named(v, entry);
     if (exit) putOut(v, entry, exit);
   }
   return false;
@@ -59,12 +64,12 @@ function putOut(v: View, entry: Entry, exit: Exit): void {
   tell(v, `out:${entry.id}`, entry.pr, `Taken out of the merge train (${exit.reason}): ${exit.evidence}\n${back}`, exit.evidence);
 }
 
-function unresolvable(v: View, entry: Entry): Exit | null {
+function unresolvable(v: View, entry: Entry, met: Built["conflicts"]): Exit | null {
   if (entry.state !== "waiting") return null;
-  for (const job of v.s.jobs) {
-    if (job.kind === "resolution" && job.input.entry === entry.id && job.result?.resolved === false) return conflictExit(job.result.why);
-    if (job.kind === "build" && job.result?.conflicts.some((one) => one.entry === entry.id && one.personOnly))
-      return conflictExit("it conflicts in a file that only a person may write");
+  for (const { key, personOnly } of met.filter((one) => one.entry === entry.id)) {
+    if (personOnly) return conflictExit("it conflicts in a file that only a person may write");
+    for (const job of v.s.jobs)
+      if (job.kind === "resolution" && job.input.entry === entry.id && job.input.key === key && job.result?.resolved === false) return conflictExit(job.result.why);
   }
   return null;
 }
@@ -134,8 +139,12 @@ function headFirst(v: View, line: Placed[]): boolean {
   return top?.behind.is === "known" && top.behind.value === "content" && no(top.conflict) && line.every(({ car }) => car.members.length > 0) && waitsOnHead(v, line);
 }
 
-/** The same cars without what went out, in one transaction once all of them are built. After a second loss the bottom is halved. */
-function replace(v: View, from: number, cause: "conflict" | "member out", why: string): void {
+/**
+ * The same cars without what went out, in one transaction once the lowest with members is built. The members of those that are not built yet
+ * wait, and formCar takes the build that is asked for here. While paused it makes no car, so the line is replaced as a whole. After a second
+ * loss the bottom is halved.
+ */
+function replace(v: View, from: number, cause: "conflict" | "member out" | "split", why: string): void {
   const placed = v.line.slice(from), old = placed.map(({ car }) => car);
   const below = v.line[from - 1]?.car;
   const head = v.s.head.is === "known" ? v.s.head.value.sha : null;
@@ -157,20 +166,24 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
     for (const group of groups) group.sync = null;
     groups.unshift({ members: [], sync: head, replaces: first.id });
   }
-  const cars = onHead && !below ? buildLine(v, groups, head ?? "", null) : buildLine(v, groups, first.on, first.parent);
+  const [on, parent] = onHead && !below ? [head ?? "", null] : [first.on, first.parent];
+  const cars = buildLine(v, groups, on, parent, !v.s.train.paused);
   if (!cars) return;
   relink(v, old, cars, cause, from === 0 ? 1 : 0, why);
 }
 
-/** The cars of these groups, one on the other. Null while a build is missing: it is asked for, lowest first. */
-function buildLine(v: View, groups: Group[], start: string, parent: string | null): Car[] | null {
+/**
+ * The cars of these groups, one on the other. A build that is missing is asked for, lowest first. Until it is there the result is null or,
+ * with `part`, the cars below it once one of them has members.
+ */
+function buildLine(v: View, groups: Group[], start: string, parent: string | null, part = false): Car[] | null {
   const cars: Car[] = [];
   let on = start;
   for (const { members, sync, replaces, again } of groups) {
     if (!members.length && !sync) continue;
     const input = { on, sync, entries: members, probe: null, resolutions: resolutionsFor(v, members), ...(again === undefined ? {} : { again }) };
     const built = build(v, input, `successor of car ${replaces}`);
-    if (!built) return null;
+    if (!built) return part && cars.some((car) => car.members.length) ? cars : null;
     if (!built.placed.length && !built.sync) continue;
     cars.push(newCar(v, built, on, cars.at(-1)?.id ?? parent, replaces));
     on = built.tip.sha;
@@ -328,8 +341,8 @@ function split(v: View, at: number, car: Car, { signature, stage }: Failed): voi
   if (conflict && !head) return;
   const group = { members: half, sync: head ?? car.sync?.sha ?? null, replaces: car.id };
   const cars = head && at === 0 ? buildLine(v, [{ ...group, sync: null }], head, null) : buildLine(v, [group], car.on, car.parent);
-  // Nothing of the half can be placed on the head: what conflicts is found when the whole is built there.
-  if (cars && !cars.length) return replace(v, at, "conflict", "it conflicts with the default branch");
+  // Nothing of the half can be placed on the head, or on what is below: what conflicts is found when the whole is built there.
+  if (cars && !cars.length) return head ? replace(v, at, "conflict", "it conflicts with the default branch") : replace(v, at, "split", "its lower half conflicts with what is below it");
   const [low] = cars ?? [];
   if (!low) return;
   const again = (old: Car, parent: string): Car => ({ ...old, id: nextId(v), parent, replaces: old.id, createdAt: v.now, state: "testing" });
@@ -404,7 +417,8 @@ function formCar(v: View): boolean {
   const alone = sync !== null && headFirst(v, v.line);
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
-  const ready = entries.filter((entry) => mayRide(v, entry, on)).toSorted((a, b) => a.seq - b.seq);
+  const met = eachOnce(usedNow(v).flatMap(({ input, result }) => (input.on === on ? result.conflicts : [])));
+  const ready = entries.filter((entry) => mayRide(v, entry, met)).toSorted((a, b) => a.seq - b.seq);
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
     if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null || (alone && job.input.entries.length)) continue;
@@ -424,21 +438,18 @@ function formCar(v: View): boolean {
 
 const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));
 
-function mayRide(v: View, entry: Entry, on: string): boolean {
+function mayRide(v: View, entry: Entry, met: Built["conflicts"]): boolean {
   if (entry.state !== "waiting" || v.leaving.has(entry.id) || !readOf(v, entry.id)) return false;
-  return conflictsOf(v, [entry.id], on).every((met) => resolutionOf(v.s.jobs, met) !== null);
+  return met.every((one) => one.entry !== entry.id || resolutionOf(v.s.jobs, one) !== null);
 }
 
-/** The conflicts that builds met with these entries, each once: on one commit, or on any. */
-function conflictsOf(v: View, entries: number[], on: string | null): Built["conflicts"] {
-  const own = new Set(entries), met = new Map<string, Built["conflicts"][number]>();
-  for (const job of v.s.jobs) {
-    if (job.kind !== "build" || (on !== null && job.input.on !== on)) continue;
-    for (const conflict of job.result?.conflicts ?? []) if (own.has(conflict.entry)) met.set(`${conflict.entry}:${conflict.key}`, conflict);
-  }
-  return [...met.values()];
+const eachOnce = (conflicts: Built["conflicts"]) => [...new Map(conflicts.map((one) => [`${one.entry}:${one.key}:${one.personOnly}`, one])).values()];
+
+/** The resolutions of the conflicts that builds met with these entries, on any commit. */
+function resolutionsFor(v: View, entries: number[]): string[] {
+  const own = new Set(entries), all = v.s.jobs.flatMap((job) => (job.kind === "build" ? (job.result?.conflicts ?? []) : []));
+  return [...new Set(eachOnce(all.filter((one) => own.has(one.entry))).flatMap((met) => resolutionOf(v.s.jobs, met) ?? []))].toSorted();
 }
-const resolutionsFor = (v: View, entries: number[]) => [...new Set(conflictsOf(v, entries, null).flatMap((met) => resolutionOf(v.s.jobs, met) ?? []))].toSorted();
 
 /** Give cars a pull request, lowest first, while fewer than the allowed runs are in progress. Probes do not count. */
 function startRuns(v: View): void {

@@ -5,7 +5,7 @@ import { headAgrees } from "./landing.ts";
 import { hasNoSessionLeft, isBaseRefused, isMissing, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
 import { unexplained } from "./search.ts";
 import {
-  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, misfit, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, usedBuilds, type View,
+  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, misfit, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, usedNow, type View,
 } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
@@ -44,7 +44,7 @@ function askForAnswers(v: View): void {
   for (const { car, tip, reading } of v.line)
     for (const failed of reading?.failed ?? [])
       if (isForModel(failed) && testsOwnCode(tip)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
-  for (const { entry, key, personOnly } of usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null).flatMap((built) => built.conflicts)) {
+  for (const { entry, key, personOnly } of usedNow(v).flatMap(({ result }) => result.conflicts)) {
     if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
     const failed = misfit(v.s.jobs, { entry, key }), input = { entry, key, ...(failed ? { after: failed.key } : {}) };
     ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);

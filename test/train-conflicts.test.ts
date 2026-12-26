@@ -74,7 +74,7 @@ async function setup(n: number) {
   const keyOf = (pr: number, base: string) => `${base}@${head(pr)}`;
   const job = (pr: number, base: string, { reach } = only): Promise<string> => {
     const key = keyOf(pr, base), requestedAt = Date.now() - 1;
-    jobs.push({ key: `build:${key}`, requestedAt, kind: "build", input: { on: "main" }, result: { tip: { sha: base }, conflicts: [{ entry: pr, key }] } } as unknown as Job);
+    jobs.push({ key: `build:${key}`, requestedAt, kind: "build", input: { on: "main" }, result: { tip: { sha: base }, placed: [], conflicts: [{ entry: pr, key }] } } as unknown as Job);
     const rows = { repo: "app", entries, jobs, waits: [], cars: [], seenHead: "main" } as unknown as Rows;
     const start = () => resolve(reach, rows, { key: `resolution:${key}`, requestedAt, kind: "resolution", input: { entry: pr, key }, result: null } as never, EVERY);
     return (held.has(`resolution:${key}`) ? start() : hold(`resolution:${key}`).then(start)).then((done) => JSON.stringify(done));
