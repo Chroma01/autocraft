@@ -16,15 +16,18 @@ export function clearByOtherCars(v: View): void {
     const failure = culprit.out?.failure;
     if (!failure || failure.source === "elimination") continue;
     const tip = v.s.tips.find((one) => one.sha === failure.sha);
-    const elsewhere = new Set([...outside, ...goneSince(failure.signature, tip, v.s.train)]);
+    const elsewhere = new Set([...outside, ...goneSince(failure.signature, tip, v.s.train)]), byPods = new Set<string>();
     for (const [at, { reading }] of v.line.entries()) {
       const cars = v.line.slice(0, at + 1).map(({ car }) => car);
       // With the same pin a car may fail by what the pin brings, and that is what they are blamed for.
       if (cars.some((car) => car.members.includes(culprit.id) || (culprit.needsPin && car.pin))) continue;
       for (const failed of reading?.failed ?? []) if (tellsApart(v, at, failed)) for (const one of failuresIn(failed.signature)) elsewhere.add(one).add(asCarCheck(one));
-      for (const one of checkedFailures(v, cars[at]!)) elsewhere.add(one);
+      const { all, brought } = checkedFailures(v, cars[at]!);
+      for (const one of all) elsewhere.add(one);
+      // What fails in the pods below that car too may be the pods' own, and says nothing of a failure on GitHub.
+      for (const one of brought) byPods.add(one);
     }
-    if (!failuresIn(failure.signature).every((one) => elsewhere.has(one))) continue;
+    if (!failuresIn(failure.signature).every((one) => elsewhere.has(one) || byPods.has(asCarCheck(one)))) continue;
     admitAgain(v, culprit, failure.signature, "the failure it went out for happens without it");
   }
 }

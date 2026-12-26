@@ -248,7 +248,8 @@ export class Checker {
     // A run that has ended meanwhile is not cancelled, and its logs stay.
     if (!world.checks(sha, now).some((c) => c.attempts.some((a) => a.endedAt === null))) return;
     // A log that nobody can read is no reason to keep the run for ever.
-    for (const c of world.checks(sha, now - MIN)) for (const a of c.attempts)
+    // After an outage the last read may be an old one.
+    for (const c of world.checks(sha, now - (this.sim.faults.on.has("stale") ? LAG : MIN))) for (const a of c.attempts)
       if (a.state === "failed" && a.failure?.is === "known" && !this.read.has(`${sha} ${c.name} ${a.n}`)) this.fail("8 unread", `the run of ${sha} is cancelled before the failure of ${c.name} was read`);
   }
   deleting(sha: string): void {
@@ -268,13 +269,11 @@ export class Checker {
       if (again || world.contains(world.head(), e.sha) || world.reasons(world.state(world.prs.get(e.pr)!), e).length) continue;
       // Known and accepted: another PR went out for the same failure, so it is gone and nothing can show who was innocent.
       const tests = (o: Entry) => entries.get(o.id)!.out?.failure?.signature.split("\n").slice(1) ?? [];
-      // The build pods word the same failure in their own way.
-      const byPods = (o: Entry) => { const signature = entries.get(o.id)!.out?.failure?.signature ?? ""; return isCarCheck(signature) ? signature : ""; };
       // Accepted too: the default branch had the failure and was repaired before the run that showed it ended, and no run without the entry ever showed it.
       const goneBefore = world.defects.some((d) => tests(e).includes(d.test) && world.main.some((m) => world.broken(m.commit.has).includes(d))
         && world.main.some((m, i) => i > 0 && m.at < failedAt(e) && world.broken(world.main[i - 1]!.commit.has).includes(d) && !world.broken(m.commit.has).includes(d)));
       const shown = [...world.runs.values()].some((run) => (run.has & world.get(e.sha).bit) === 0n && [...run.jobs.values()].flat().some((a) => a.failure?.tests.some((name) => tests(e).includes(name))));
-      if ((goneBefore && !shown) || [...entries.values()].some((o) => o.pr !== e.pr && tests(e).some((name) => tests(o).includes(name) || byPods(o).includes(name)))) this.neverCleared.push(e.pr);
+      if ((goneBefore && !shown) || [...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared.push(e.pr);
       else this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
     }
     for (const e of this.wrongedByPods) if (![...entries.values()].some((o) => o.pr === e.pr && o.id > e.id) && !world.contains(world.head(), e.sha)) this.neverCleared.push(e.pr);

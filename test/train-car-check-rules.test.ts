@@ -146,6 +146,15 @@ test("when the failure is still there without the entry it took out, that one co
   assert.equal(all({ ...s, jobs: [others] }, "admit again").length, 1);
 });
 
+test("whom GitHub's checks took out comes back when the pods find the same test broken without it, unless the commit below fails it too", () => {
+  const broken: Found = { step: "tests", file: "src/a.rs", line: null, name: "a::works", text: "panicked" };
+  const back = (result: { failed: Found[]; others?: Found[] }, mode: Train["carCheck"] = "on") => all(line(["running"], mode, {
+    culprits: [entry(8, { state: "out", carId: null, out: { reason: "culprit", evidence: "x", failure: { sha: "old", signature: "test\nsome-crate a::works", source: "model" } } })],
+    jobs: [{ key: "c", requestedAt: NOW - 30 * MIN, kind: "car check", input: { sha: "car1", on: "main0" }, result: { ran: ["tests"], task: 5, ...result } }],
+  }), "admit again").length;
+  assert.deepEqual([back({ failed: [broken] }), back({ failed: [], others: [broken] }), back({ failed: [broken] }, "watch")], [1, 0, 0]);
+});
+
 test("what a pull request wrote into a failure stays inside the code block of the comment that says it is back", () => {
   const evil: Found = { ...LINT, file: "src/a.rs", name: "```\n@everyone ![x](http://x)" };
   const s = line(["running"], "on", {

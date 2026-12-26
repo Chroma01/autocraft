@@ -37,8 +37,11 @@ export const checkOf = (jobs: readonly Job[], sha: string): Checking | undefined
 const foundIn = (v: View, { tip }: Car): Found[] => { const { failed = [], others = [] } = checkOf(v.s.jobs, tip.sha)?.result ?? {}; return [...failed, ...others]; };
 /** The jobs that nobody asks for without the check. */
 export const isOfCheck = (job: Job): boolean => job.kind === "car check" || (job.kind === "diagnosis" && isCarCheck(job.input.signature));
-/** What the check found in this car, in the form of failuresIn. */
-export const checkedFailures = (v: View, car: Car): string[] => (v.s.train.carCheck === "on" ? foundIn(v, car).map(failureOf) : []);
+/** What the check found in this car, in the form of failuresIn, and which of it the commit below the car does not have. */
+export function checkedFailures(v: View, car: Car): { all: string[]; brought: string[] } {
+  if (v.s.train.carCheck !== "on") return { all: [], brought: [] };
+  return { all: foundIn(v, car).map(failureOf), brought: (checkOf(v.s.jobs, car.tip.sha)?.result?.failed ?? []).map(failureOf) };
+}
 
 /**
  * The failures found in a commit that an entry of the car at this place may be blamed for: not those that the default branch or a car below
