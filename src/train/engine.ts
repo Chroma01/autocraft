@@ -186,3 +186,13 @@ export async function setExpected(db: Db, repo: string, text: string, by: string
   await saveSettings(db, [{ key: def.name, repo, value: text }], by, { action: "merge-expected", target: repo, details: { checks: def.read(text) } });
   await wakeMergeLane(db, repo, iso(Date.now()));
 }
+
+/** Whether the repo's cars are checked in the build pods too (src/train/car-check-rules.ts). */
+export async function carCheckOf(db: Db, repo: string): Promise<"off" | "watch" | "on"> {
+  return (await storedConfig(db, [settingKey(REPO_SETTINGS.mergeCarCheck.name, repo)])).repo(repo).mergeCarCheck;
+}
+export async function setCarCheck(db: Db, repo: string, mode: "off" | "watch" | "on", by: string): Promise<void> {
+  const was = await carCheckOf(db, repo);
+  await saveSettings(db, [{ key: REPO_SETTINGS.mergeCarCheck.name, repo, value: mode === "off" ? null : mode }], by, { action: "merge-car-check", target: repo, details: { was, mode } });
+  await wakeMergeLane(db, repo, iso(Date.now()));
+}
