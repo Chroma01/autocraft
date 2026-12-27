@@ -1,4 +1,5 @@
 // The objects of the merge train, what one step knows, and what it can do. All rows belong to one repository; times are ms.
+import type { CarReadAnswer, CarReadFailure } from "../merge/train/car-read-ask.ts";
 
 /** What the outside said. Unknown is every answer that is not a complete yes or no, also one older than what we know. */
 export type Answer<T> = { is: "known"; value: T } | { is: "refused"; reason: string } | { is: "unknown"; why: string };
@@ -93,6 +94,12 @@ export type CarChecked = {
   task: number;
 };
 
+/**
+ * What the read of a red car came to (car-read.ts). `failures`: what the ids in the answer stand for. `answer` null: there is none, for the
+ * reason in `why`. `call`: the model call (remote_calls.id), null when none was made.
+ */
+export type CarRead = { call: number | null; failures: Pick<CarReadFailure, "id" | "check" | "test">[] } & ({ answer: CarReadAnswer } | { answer: null; why: string });
+
 export type Train = {
   /** Goes up with every write, so a car made at a version has an id nobody else can make. */
   version: number; format: number; paused: boolean; losses: number; branch: string;
@@ -100,6 +107,8 @@ export type Train = {
   depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean; paths?: string[] }[]; strict: Answer<boolean>; dailyLimit: number | null;
   /** Whether cars are checked in the build pods too (car-check-rules.ts). `watch`: what it finds is only logged. Missing: they are not. */
   carCheck?: "watch" | "on";
+  /** Whether a model says why a red car failed (car-read.ts). Nothing here reads its answer. Missing: it is not asked. */
+  carRead?: "watch" | "on";
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
@@ -129,6 +138,8 @@ export type Job = { key: string; requestedAt: number } & (
   | { kind: "diagnosis"; input: { sha: string; signature: string; check: string }; result: "verdict written" | null }
   /** `on`: the commit the car's entries stand on, so the files they change are on..sha. */
   | { kind: "car check"; input: { sha: string; on: string }; result: CarChecked | null }
+  /** Why the car with this tip failed. It stays wanted when the car is gone. */
+  | { kind: "car read"; input: { sha: string }; result: CarRead | null }
 );
 
 /** Comments (`pr` set) and notices to the maintainers. The key is unique, so each is sent once. */

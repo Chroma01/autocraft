@@ -5,27 +5,21 @@
 //
 // The logs, titles and diffs are the PRs' own text: the prompt frames them as data, and only the suspects' numbers and confidences
 // leave the reply for the car's summary, the ejection rows and the item; the model's one-line reasons go to the job log only.
-import { callQueue } from "../../agents/call.ts";
-import { finishCallRun } from "../../agents/runs.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
-import { ensurePrompts } from "../../data/prompts/index.ts";
 import * as runners from "../../data/runners/index.ts";
 import type { Db } from "../../db/index.ts";
 import { failureLocations, type Location } from "../../core/failure-locations.ts";
-import { claudeArgs, claudeParts, claudePromptOf, withoutTaskBudget } from "../../prompts/index.ts";
-import { peekCall } from "../../remote/calls.ts";
-import { callLevel } from "../../remote/level.ts";
-import { tierOfModel } from "../../remote/mode.ts";
 import type { CiFailure } from "../../task/ci-logs.ts";
 import type { BatchGit } from "../batch-git.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "../batch-blame.ts";
 import { FORGEABLE_NOTE, parseCulpritReply, sureFlake, sureSuspects, type CulpritAnswer, type CulpritAsk, type CulpritCheck, type CulpritPr } from "./culprit-ask.ts";
+import { lookAtRead, queueRead, type QueuedRead } from "./queued-read.ts";
 import type { Car, Culprit } from "./types.ts";
 
 export const CULPRIT_PROMPT = "merge.culprit";
 
 /** Where a queued read stands: `waiting` while queued or running; `done` with its answer (null when the reply did not parse); `failed`. */
-export type CulpritRead = { state: "waiting" } | { state: "done"; answer: CulpritAnswer | null } | { state: "failed"; error: string };
+export type CulpritRead = QueuedRead<CulpritAnswer>;
 
 /**
  * Queues a read and looks at it; tests replace them. `asked` gives the PRs the call was asked about (the red car's and those of the
@@ -37,38 +31,10 @@ export type CulpritCalls = {
   asked?: (db: Db, callId: number) => Promise<number[] | null>;
 };
 
-/** The call is queued for the item core's merge step, not for the job that queues it: the job ends with its pass and the call outlives it. */
-async function queueCulprit(db: Db, ask: CulpritAsk): Promise<number> {
-  await ensurePrompts(db);
-  const p = claudePromptOf(CULPRIT_PROMPT);
-  const model = p.models[0]!;
-  const { system, ...parts } = claudeParts(CULPRIT_PROMPT, [ask], false, true);
-  const rules = ask.forgeable ? `${system}\n\n${FORGEABLE_NOTE}` : system;
-  const items = ask.prs.map((x) => ({ repo: ask.repo, number: x.number }));
-  const tier = tierOfModel(model);
-  const args = claudeArgs(CULPRIT_PROMPT, model, false, undefined, rules);
-  return await runners.enqueueCall(db, {
-    promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, askedModel: model, items, level: await callLevel(db, items[0]!),
-    maxAttempts: p.limits.attempts, job: { jobId: null, step: "merge", stage: 6, cls: callQueue(CULPRIT_PROMPT).cls, repo: ask.repo },
-    bundle: {
-      promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, timeoutSeconds: p.limits.timeoutSeconds, maxTurns: null,
-      stdin: parts.stdin, system: rules, mounts: [], mcpServers: [], keepSession: false,
-      hints: { claude: { args: withoutTaskBudget(args) } },
-    },
-  });
-}
-
 export const modelCulpritCalls: CulpritCalls = {
-  ask: queueCulprit,
-  read: async (db, id, members) => {
-    const o = await peekCall(db, id);
-    if (o.state === "waiting") return o;
-    if (o.state === "unclaimed") return { state: "failed", error: "the call was not taken" };
-    await finishCallRun(db, o);
-    if (o.state === "failed") return { state: "failed", error: o.error };
-    return { state: "done", answer: parseCulpritReply(o.text, members) ?? null };
-  },
-  // queueCulprit records the asked PRs as the call's items.
+  ask: (db, ask) => queueRead(db, CULPRIT_PROMPT, [ask], ask.repo, ask.prs.map((x) => x.number), ask.forgeable && FORGEABLE_NOTE),
+  read: (db, id, members) => lookAtRead(db, id, (text) => parseCulpritReply(text, members)),
+  // queueRead records the asked PRs as the call's items.
   asked: async (db, id) => {
     const items = (await runners.loadCalls(db, [id])).get(id)?.items;
     return items?.length ? items.map((i) => i.number) : null;

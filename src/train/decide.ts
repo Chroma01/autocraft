@@ -3,6 +3,7 @@
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
 import { neededOn } from "./attempts.ts";
 import { askCarChecks, heldFrom, isCarCheck, outByCheck } from "./car-check-rules.ts";
+import { askCarReads } from "./car-read-rules.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
@@ -33,6 +34,8 @@ export function decide(s: Snapshot, now: number): Action[] {
   startRuns(v);
   askCarChecks(v, deadCar(v)?.at ?? Infinity);
   keepHouse(v, (at) => mayLand(v, at).is === "stale");
+  // After every rule, so that none of them sees it.
+  askCarReads(v);
   return v.acts;
 }
 

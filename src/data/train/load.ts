@@ -85,6 +85,8 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
       // Every job about a live entry or a live car was asked for after it. Older ones count too: when a failure was first seen in the
       // last day, and what a commit that a live car stands on came to when it was tested alone.
       eb("requested_at", ">=", since(eb)), eb.and([eb("kind", "=", "diagnosis"), eb("requested_at", ">=", now - DAY_MS)]),
+      // The read of a red car goes on when the car is gone (src/train/car-read.ts).
+      eb.and([eb("kind", "=", "car read"), eb("result", "is", null), eb("requested_at", ">=", now - DAY_MS)]),
       eb.and([eb("kind", "=", "build"), eb("result", "is not", null), eb(kx.jsonNum(db, "input", "$.probe"), "is not", null), eb.or([
         eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("base_sha")), eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("sync_sha").where("sync_sha", "is not", null)),
       ])]),
@@ -98,7 +100,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     all(k.selectFrom("train_entries as e").innerJoin("item_state as s", (j: any) => j.onRef("s.repo", "=", "e.repo").onRef("s.number", "=", "e.pr").onRef("s.merge_head", "=", "e.sha"))
       .select(["e.pr", "e.sha", "e.state", "e.out_reason", "e.out_evidence", "e.ended_at"]).where("e.repo", "=", repo).where("e.state", "in", ["out", "landed"]), "ended"),
     trainItemRows(db, repo),
-    freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo), settingKey(REPO_SETTINGS.mergeCarCheck.name, repo)]),
+    freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo), settingKey(REPO_SETTINGS.mergeCarCheck.name, repo), settingKey(REPO_SETTINGS.mergeCarRead.name, repo)]),
     loadRepoGuards(db, [repo]), loadStageLimits(db, { merge: 2_000 }), countMerges(db, { since: day }),
     all(k.selectFrom("repos").select("default_branch").where("name", "=", repo), "repo"),
     all(k.selectFrom("train_told").select("version").where("repo", "=", repo).limit(1), "told"),
@@ -118,7 +120,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const counted = limit?.resetAt && limit.resetAt > day ? await countMerges(db, { since: limit.resetAt }) : landed;
   const automaticOff = !guard?.merge;
   const stored = new Map<string, Tip>(tips.map((r) => [r.sha, { sha: r.sha, tree: r.tree, ...json<Pick<Tip, "pull" | "checks" | "conflict" | "behind">>(r.answers) }]));
-  const { mergeCarCheck: carCheck } = config.repo(repo);
+  const { mergeCarCheck: carCheck, mergeCarRead: carRead } = config.repo(repo);
   const expected: Expected = { checks: config.repo(repo).mergeExpected, required: st?.checks ? json<Expected>(st.checks).required : null };
   const train: Train = {
     version: Number(st?.version ?? 0), format: FORMAT, losses: Number(st?.losses ?? 0), branch: repos[0]?.default_branch ?? "main",
@@ -127,7 +129,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     // Three runs in flight: with a backlog, simulated days land about a fifth more than with two, for a fifth more runs per PR. Whether branches must be up to date is GitHub's to say (src/train/loop.ts).
     // PRs that pass alone can break each other, and each such pair costs its car a run: the more PRs, the more pairs.
     depth: 3, carSize: 25, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null,
-    ...(carCheck === "off" ? {} : { carCheck }),
+    ...(carCheck === "off" ? {} : { carCheck }), ...(carRead === "off" ? {} : { carRead }),
   };
   // The commits the live cars stand on count too, also before anything was read of them.
   for (const { sha, tree } of lines.flatMap((c) => [c.tip, c.base, ...(c.sync ? [c.sync] : [])]))
