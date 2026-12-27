@@ -682,14 +682,15 @@ export function checkedOwnPath(row: ItemRow, edges: readonly OwnEdge[], tasks: r
 /**
  * ReviewFacts.preMerge: due on a PR approved for merge that is not quiet once the automatic rule approved it or AutoCraft changed its
  * code after the approval (changedSinceApproval); covered once a done pre-merge review read a head the current head is reached from
- * through AutoCraft's updates, conflict merges and checked fix-ups alone. A CI fix or a person's change after it owes a new one.
+ * through AutoCraft's updates, conflict merges and checked fix-ups alone. A CI fix, a person's change, or a conflict merge that ran on an
+ * option AutoCraft took for itself (changedSinceApproval) after it owes a new one.
  */
 function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], quiet: boolean): ReviewFacts["preMerge"] {
   const due = row.goal === "merge" && row.approved !== null && !quiet && changedSinceApproval(row, tasks);
   const checked = fixesChecked(tasks);
   const keeps = (e: OwnEdge): boolean => {
     const t = pusherOf(tasks, e);
-    return !!t && (t.kind === "update" || t.kind === "conflict" || (owesCheck(row, t) && checked.has(t.id)));
+    return !!t && (t.kind === "update" || (t.kind === "conflict" && t.requestedBy?.via !== "auto") || (owesCheck(row, t) && checked.has(t.id)));
   };
   const covered = tasks.some((t) => readCode(t) && t.scope === "pre-merge" && (() => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, keeps); })());
   return due || covered ? { due, covered } : undefined;

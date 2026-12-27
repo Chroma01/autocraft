@@ -45,7 +45,8 @@ export type By = {
    * On a PR's `started` and `approved`: the head a person's start or merge approval was given at (the head their surface showed,
    * else the head in the facts the start accepted). A person's later start or approval moves it, and so does a yes to a question
    * that offers to carry the PR (the question's head); a `do`, another answer that approves nothing and AutoCraft's own pushes never
-   * do. A carry needs it at the carried head (src/item/reduce.ts carries).
+   * do. A carry needs it at the carried head (src/item/reduce.ts carries). On an answer AutoCraft gave for itself (`via` auto,
+   * src/item/standing.ts): the head it was judged at.
    */
   head?: string;
   /** A trusted user's request (trustedActor): the GitHub id their comment was matched by. */

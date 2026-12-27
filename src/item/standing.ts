@@ -47,7 +47,7 @@ export function standingAnswer(f: Facts, before: readonly Question[]): Command[]
   if (q.cause.head !== null && q.cause.head !== head) return null;
   if (q.cause.kind === "decision" && q.cause.rule !== undefined && !RULES.has(q.cause.rule)) return null;
 
-  const taken = before.filter((x) => x.answer?.by.via === "auto" && x.answer.by.at >= approved.at && (x.cause.head === null || x.cause.head === head));
+  const taken = before.filter((x) => x.answer?.by.via === "auto" && x.answer.by.at >= approved.at && (x.cause.head ?? x.answer.by.head) === head);
   const kind = kindOf(q);
   if (taken.length >= STANDING_ANSWERS_MAX || (kind !== null && taken.some((x) => kindOf(x) === kind))) return null;
 
@@ -70,13 +70,14 @@ export async function emitStandingAnswers(db: Db, now: string, o: { limit?: numb
   const items = asking.filter((k) => { const r = rows.get(itemId(k)); return r?.kind === "pr" && personApproved(r); });
   if (!items.length) return 0;
   const [facts, before] = await Promise.all([loadFactsMany(db, items, now), questionsOfMany(db, items)]);
+  // The answer names the head it was judged at: the core takes it only there, and a question about no head counts there (By.head).
   const found = items.flatMap((item) => {
     const f = facts.get(itemId(item)), q = f?.question;
     const commands = f && q ? standingAnswer(f, before.get(itemId(item)) ?? []) : null;
-    return f?.kind === "pr" && q && commands ? [{ item, q, commands, login: f.row.approved!.login }] : [];
+    return f?.kind === "pr" && q && commands ? [{ item, q, commands, login: f.row.approved!.login, head: f.github.head }] : [];
   });
   const events = found.sort((a, b) => a.q.id - b.q.id).slice(0, o.limit ?? STANDING_PER_PASS).map((x): ItemEvent => ({
-    item: x.item, at: now, kind: "answer", by: { login: x.login, at: now, via: "auto" }, questionId: x.q.id,
+    item: x.item, at: now, kind: "answer", by: { login: x.login, at: now, via: "auto", head: x.head }, questionId: x.q.id,
     text: "AutoCraft took its recommendation: the merge is approved", commands: x.commands,
   }));
   if (events.length) await emit(db, ...events);

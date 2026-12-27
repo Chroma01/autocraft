@@ -6,6 +6,7 @@ import { ensureItemRow, insertQuestion, loadItemRow, loadQuestion, writeItemRow 
 import { AUTO_RULE, changedSinceApproval, type Cause, type Facts, type ItemKey, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
 import { emitStandingAnswers, standingAnswer, STANDING_ANSWERS_MAX } from "../src/item/standing.ts";
 import type { Command } from "../src/commands/contract.ts";
+import { itemEvents } from "../src/dash/api/v2/events.ts";
 import { coreOn } from "./helpers/core.ts";
 import { world } from "./world-db.ts";
 
@@ -55,6 +56,11 @@ test("a question that comes back reaches a person: the same kind once, any kind 
   assert.equal(standingAnswer(facts(own), before), null);
   const elsewhere = before.map((x) => ({ ...x, cause: { ...x.cause, head: "h0" } as Cause }));
   assert.notEqual(standingAnswer(facts(own), elsewhere), null, "another head's answers do not count");
+  // Dropped work names no head: its answer counts at the head it was given at.
+  const dropped = question({ rule: "dropped-work", head: null } as Partial<Cause>, [{ word: "do", instructions: "rename it", form: "push" }]);
+  const at = (head: string) => { const x = taken(dropped, 1); return [{ ...x, answer: { ...x.answer!, by: { ...x.answer!.by, head } } }]; };
+  assert.equal(standingAnswer(facts(dropped), at("h1")), null);
+  assert.notEqual(standingAnswer(facts(dropped), at("h0")), null);
 });
 
 test("a conflict merge that ran on an option AutoCraft took is reviewed before the merge", () => {
@@ -92,5 +98,7 @@ test("the pass answers through the core: the part is planned, the approval and t
   assert.deepEqual([row.approved?.login, row.approved?.head, row.seenHead], ["mira", "h0", "h0"], "nobody saw a newer head");
   const lines = await w.rows("SELECT actor, line FROM item_events WHERE number = 1 AND kind = 'answer'") as { actor: string | null; line: string }[];
   assert.equal(lines[0]?.actor ?? null, null, "the history shows AutoCraft's act, not the approver's");
+  const shown = (await itemEvents(w.db, { user: { login: "op", role: "operator" }, inside: () => true } as never, ITEM, { before: null, limit: 50 })).entries.find((e) => e.kind === "said");
+  assert.equal(shown?.kind === "said" && shown.actor, "AutoCraft");
   assert.equal(await emitStandingAnswers(w.db, new Date().toISOString()), 0);
 });
