@@ -168,15 +168,20 @@ both("job leases are written and judged on the server's clock: a process whose c
 });
 
 both("dispatchJobs wakes the workers for a newly dispatched job, not for a new rank alone", async (db) => {
-  const ids = await seedJobs(db, [{ step: "review", repo: "app" }]);
+  const ids = await seedJobs(db, [{ step: "review", repo: "app" }, { step: "review", repo: "lib" }]);
   const notify = mock.method(db, "notify");
+  // A rank change can land in the same millisecond as the first dispatch.
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
   try {
-    await dispatchJobs(db, [{ id: ids[0]!, rank: 1 }]);
+    assert.equal(await dispatchJobs(db, [{ id: ids[0]!, rank: 1 }]), 1);
     const woken = notify.mock.callCount();
     assert.ok(woken > 0, "a dispatch wakes");
     assert.equal(await dispatchJobs(db, [{ id: ids[0]!, rank: 2 }]), 1);
     assert.equal(notify.mock.callCount(), woken, "a new rank alone does not");
+    assert.equal(await dispatchJobs(db, [{ id: ids[0]!, rank: 3 }, { id: ids[1]!, rank: 1 }]), 2);
+    assert.equal(notify.mock.callCount(), woken + 1, "a mixed batch wakes once for the new dispatch");
   } finally {
+    mock.timers.reset();
     notify.mock.restore();
   }
   return null;
