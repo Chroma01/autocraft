@@ -494,7 +494,7 @@ test("an entry that a verdict names whose car is gone rides after those who wait
   assert.deepEqual(asked([1, 2, 3, 4], probeOf("main-1", check("test", ["t1"]))), [[1, 3, 2, 4]], "the code under the car had only one of the failures");
   assert.deepEqual(asked([2, 4]), [[2, 4]]);
   assert.deepEqual(asked([1, 2, 3, 4], probed(["t1", "t2"])), [[1, 2, 3, 4]], "the default branch fails so too");
-  weights = { 4: 10 };
+  weights = { 104: 10 };
   assert.deepEqual(asked([2, 4]), [[4, 2]], "it passes nobody who goes before it anyway");
 });
 
@@ -1371,7 +1371,7 @@ test("waiting entries form one car when approvals settle; the next head is merge
   assert.deepEqual(pick(step(onTop([["t1"]])), "job").map(({ job }) => job.kind), ["diagnosis"]);
 });
 
-test("the next car takes the heaviest first, and the versions of one PR in the order of their approvals", () => {
+test("the next car takes the heaviest first, and of the versions of one PR the newest that can ride, in the place of the oldest", () => {
   const waiting = (id: number, more: Partial<Entry> = {}) => entry(id, { state: "waiting", carId: null, ...more });
   const line = [waiting(1), waiting(2), waiting(3), waiting(4), waiting(5, { pr: 103 })];
   const next = (weights: Snapshot["weights"], more: Partial<Snapshot> = {}) => {
@@ -1379,9 +1379,10 @@ test("the next car takes the heaviest first, and the versions of one PR in the o
     s.train.carSize = 2;
     return members(untilCars(s));
   };
-  assert.deepEqual([next({}), next({ 104: 10 }), next({ 101: 2, 103: 8 })], [[[1, 2]], [[4, 1]], [[3, 5]]]);
-  // The newer version rode in a car that could not take the older one.
-  assert.deepEqual(next({ 104: 10 }, { entries: line.map((one) => (one.id === 5 ? { ...one, rode: true } : one)) }), [[3, 5]]);
+  assert.deepEqual([next({}), next({ 104: 10 }), next({ 101: 2, 103: 8 })], [[[1, 2]], [[4, 1]], [[5, 2]]]);
+  assert.deepEqual(next({ 104: 10 }, { entries: line.map((one) => (one.id === 3 ? { ...one, rode: true } : one)) }), [[5, 4]], "it keeps the place of an older version that rode");
+  const unread = Object.fromEntries([1, 2, 3, 4].map((id) => [id, known(read(id))]));
+  assert.deepEqual(next({ 103: 8 }, { prs: unread }), [[3, 1]], "a newer version that cannot ride yet holds no older one back");
 });
 
 test("a weight that changes during a build loses no car: that build is used, and the car after it goes by the new weights", () => {
