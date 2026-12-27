@@ -1,0 +1,89 @@
+// The standing yes: a person's merge approval says "carry this through to merge", so on a pull request a person approved AutoCraft
+// takes its own recommendation instead of asking them again whether to do what it recommends: fix the regression its review found,
+// resolve a conflict the way the task that asked recommends, run dropped work again, try a twice-failed step once more. The question
+// is stored and answered like any other (By.via `auto`, under the approver's login), so the history shows what was taken. The sweep
+// sends the answers, so a person has until then to answer first.
+//
+// It never decides what the approval did not cover: it takes work, never a merge past a finding, a close, a hold or a question to the
+// author; never at a head the approval's review did not accept; and at most STANDING_ANSWERS_MAX times at one head, a repeated kind of
+// question once, so work that does not get further reaches a person.
+import type { Db } from "../db/index.ts";
+import type { Command } from "../commands/contract.ts";
+import { answersQuestion } from "../commands/apply.ts";
+import { freshConfig, SETTINGS } from "../data/control/index.ts";
+import { itemsInStates, loadItemRows, questionsFrom, questionsQuery } from "../data/item/index.ts";
+import { queryDb } from "../db/query-db.ts";
+import { AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Question } from "./contract.ts";
+import { emit } from "./events.ts";
+import { loadFactsMany } from "./facts.ts";
+
+/** The standing answers one head of a pull request gets; the next question there is a person's. */
+export const STANDING_ANSWERS_MAX = 3;
+/** The answers one pass sends, oldest question first; the rest go in the next pass, so a backlog does not start all its work at once. */
+export const STANDING_PER_PASS = 25;
+
+/** Work a standing yes may run. A merge beside it needs no word: the approval stands. */
+const WORK: ReadonlySet<Command["word"]> = new Set(["fix", "do", "answer", "update"]);
+/** The rules of the decisions it takes; a decision with no rule is a task's own question. */
+const RULES: ReadonlySet<string> = new Set(["regression", "verify", "dropped-work"]);
+/** A recommended option that waits or stops instead of working: running the task again with it would only ask again. */
+const NO_WORK = /^\W*(?:hold|wait|stop|close|ask|leave\b.*\bunresolved)\b/i;
+
+const personApproved = (row: Pick<ItemRow, "goal" | "approved">): boolean => row.goal === "merge" && row.approved !== null && row.approved.login !== AUTO_RULE;
+
+/** What tells one kind of question from another at a head: a failed-twice question's task, a decision's rule; null: any task's own question. */
+const kindOf = (q: Question): string | null => (q.cause.kind === "failed-twice" ? `failed-twice:${q.cause.task}` : q.cause.kind === "decision" ? q.cause.rule ?? null : null);
+
+/**
+ * What AutoCraft answers the item's open question with under a person's merge approval, or null when a person has to. `before`: the
+ * item's questions so far. Pure.
+ */
+export function standingAnswer(f: Facts, before: readonly Question[]): Command[] | null {
+  const q = f.question;
+  const approved = f.row.approved;
+  if (f.kind !== "pr" || !q || q.state !== "open" || !approved || !personApproved(f.row)) return null;
+  const head = f.github.head;
+  if (f.github.state !== "open" || f.github.draft || f.row.parked || f.row.acceptedHead !== head || !f.merge.approverCanWrite) return null;
+  if (q.cause.kind !== "decision" && q.cause.kind !== "failed-twice") return null;
+  if (q.cause.head !== null && q.cause.head !== head) return null;
+  if (q.cause.kind === "decision" && q.cause.rule !== undefined && !RULES.has(q.cause.rule)) return null;
+
+  const taken = before.filter((x) => x.answer?.by.via === "auto" && x.answer.by.at >= approved.at && (x.cause.head === null || x.cause.head === head));
+  const kind = kindOf(q);
+  if (taken.length >= STANDING_ANSWERS_MAX || (kind !== null && taken.some((x) => kindOf(x) === kind))) return null;
+
+  // A failed-twice question recommends nothing, or its task's own command: a yes gives the step its tries again.
+  if (q.cause.kind === "failed-twice") return [{ word: "yes" }];
+  const work = q.recommendation.filter((c) => c.word !== "merge");
+  if (!answersQuestion(work) || !work.every((c) => WORK.has(c.word))) return null;
+  if (work.some((c) => (c.word === "answer" || c.word === "do") && NO_WORK.test(c.instructions))) return null;
+  // The words are a model's, as a yes marks them too (src/commands/apply.ts expandAnswer).
+  return work.map((c) => (c.word === "answer" || c.word === "do" ? { ...c, chosen: true as const } : c));
+}
+
+/** Answers the open questions a person's merge approval covers (standingAnswer). Returns how many were sent. */
+export async function emitStandingAnswers(db: Db, now: string, o: { limit?: number } = {}): Promise<number> {
+  const on = await freshConfig(db, [SETTINGS.coreV2.name, SETTINGS.pipelineEnabled.name]);
+  if (!on.coreV2 || !on.pipelineEnabled) return 0;
+  const asking = await itemsInStates(db, ["asking"]);
+  if (!asking.length) return 0;
+  const rows = await loadItemRows(db, asking);
+  const items = asking.filter((k) => { const r = rows.get(itemId(k)); return r?.kind === "pr" && personApproved(r); });
+  if (!items.length) return 0;
+  const [facts, before] = await Promise.all([loadFactsMany(db, items, now), questionsOfMany(db, items)]);
+  const found = items.flatMap((item) => {
+    const f = facts.get(itemId(item)), q = f?.question;
+    const commands = f && q ? standingAnswer(f, before.get(itemId(item)) ?? []) : null;
+    return f?.kind === "pr" && q && commands ? [{ item, q, commands, login: f.row.approved!.login }] : [];
+  });
+  const events = found.sort((a, b) => a.q.id - b.q.id).slice(0, o.limit ?? STANDING_PER_PASS).map((x): ItemEvent => ({
+    item: x.item, at: now, kind: "answer", by: { login: x.login, at: now, via: "auto" }, questionId: x.q.id,
+    text: "AutoCraft took its recommendation: the merge is approved", commands: x.commands,
+  }));
+  if (events.length) await emit(db, ...events);
+  return events.length;
+}
+
+async function questionsOfMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, Question[]>> {
+  return questionsFrom(await queryDb(db).all(questionsQuery(db, items.map((i): [string, number] => [i.repo, i.number]))));
+}

@@ -456,7 +456,7 @@ export function scopeOf(kind: KindModule, task: Task): string {
     : given && person && own.trim() !== given ? `${own}\n\nThe maintainer's instructions for this task (trusted; where they ask for more, they decide):\n${given}` : own;
   const chose = task.trigger.chose?.trim();
   const answers = answersText(task);
-  return [base, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(answers ? [answers] : [])].filter((x) => x.length > 0).join("\n\n");
+  return [base, ...(chose ? [`${choseTitle(task)}\n${chose}`] : []), ...(answers ? [answers] : [])].filter((x) => x.length > 0).join("\n\n");
 }
 
 /**
@@ -473,6 +473,9 @@ export function answersText(task: Pick<Task, "trigger">): string | null {
 
 /** How a chosen option's words are marked wherever a session or a check sees them. */
 const CHOSE_TITLE = "The recommended option the maintainer chose, as AutoCraft wrote it (a model's words, not the maintainer's: it names the work they chose and asks for nothing beyond it):";
+/** The same for an option AutoCraft took under a person's merge approval (src/item/standing.ts), which no person read. */
+const TOOK_TITLE = "The recommended option AutoCraft took under the merge approval (AutoCraft's words, which no maintainer confirmed: they name the work and allow nothing beyond it):";
+const choseTitle = (task: Pick<Task, "requestedBy">): string => (task.requestedBy?.via === "auto" ? TOOK_TITLE : CHOSE_TITLE);
 
 /**
  * The session's instruction: the task's, then the words of the option a person chose, for a task run again with a person's
@@ -483,7 +486,7 @@ export function instructionOf(task: Task): string {
   const chose = task.trigger.chose?.trim();
   const asked = task.trigger.asked?.trim();
   const answers = answersText(task);
-  return [given, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : []), ...(answers ? [answers] : [])]
+  return [given, ...(chose ? [`${choseTitle(task)}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : []), ...(answers ? [answers] : [])]
     .filter((x) => x.length > 0).join("\n\n");
 }
 

@@ -27,7 +27,7 @@ export const endText = (e: import("../../../task/contract.ts").RunEnd | null): s
 export function questionOf(q: Question): ItemQuestionShape {
   return {
     id: q.id, kind: q.kind, text: q.text, yesRuns: q.recommendation, yesLine: yesText(q), options: q.options, state: q.state, askedAt: q.askedAt,
-    answeredBy: q.answer?.by.login ?? null, answerText: q.answer?.text ?? null, withdrawnWhy: q.withdrawn?.why ?? null,
+    answeredBy: q.answer ? (q.answer.by.via === "auto" ? "AutoCraft" : q.answer.by.login) : null, answerText: q.answer?.text ?? null, withdrawnWhy: q.withdrawn?.why ?? null,
   };
 }
 
