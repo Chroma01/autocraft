@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { Action, Answer, Built, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
 import { baselineOf, provenBy, readChecks, sameFailure, summariesOf, testsOwnCode, type Baseline, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
 import { neededOn } from "./attempts.ts";
+import { isDirect } from "./io.ts";
 import { FOR_GOOD, due, isLong, isMissing } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
@@ -81,6 +82,8 @@ export function look(s: Snapshot, now: number): View {
   const read = (car: Car, line: Car[]): Placed => {
     const tip = s.tips.find((one) => one.sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return { car, tip, reading: null };
+    // Nobody here explains, repeats or lands over what the CI of a contributor's own commit says: it passes, or the PR goes by car.
+    if (isDirect(car, s.entries)) return { car, tip, reading: { ...readChecks(tip.checks.value, tip.pull.value, neededOn(tip, s.train), new Map(), now, () => false), over: [], failed: [], unread: [], stuck: [], summariesGo: false } };
     const baseline = excused(s.tips, testsOwnCode(tip) ? line : [], s.train);
     const reading = readChecks(tip.checks.value, tip.pull.value, neededOn(tip, s.train), baseline, now, logsGivenUp(s, tip.sha, now), summaries);
     // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be. That a missing check

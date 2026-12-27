@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
 import { FOR_GOOD, MISSING, due, tried, unanswered } from "../src/train/retry.ts";
-import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Verdict, Wait } from "../src/train/types.ts";
+import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, Own, PrRead, Snapshot, Tip, Verdict, Wait } from "../src/train/types.ts";
 import type { Rows } from "../src/train/io.ts";
 import { Running } from "../src/train/running.ts";
 
@@ -138,7 +138,7 @@ function apply(old: Snapshot, acts: Action[]): Snapshot {
 /** The same rows with no answer from outside to anything. */
 function blind(s: Snapshot): Snapshot {
   const none = (record: object) => Object.fromEntries(Object.keys(record).map((key) => [key, unknown]));
-  const tips = s.tips.map((one) => ({ ...one, pull: unknown, checks: unknown, conflict: unknown, behind: unknown }));
+  const tips = s.tips.map((one) => ({ ...one, pull: unknown, checks: unknown, conflict: unknown, behind: unknown, inDefault: unknown }));
   return { ...s, train: { ...s.train, strict: unknown }, tips, prs: none(s.prs), head: unknown, rooted: unknown };
 }
 
@@ -476,6 +476,23 @@ test("a late verdict on a retired car's commit takes the entry out of the car it
   assert.deepEqual(late("main0"), [[2, "culprit"]]);
   // The default branch may have failed so under the old car, and was repaired since.
   assert.deepEqual(late("main-1", probed("ok")), []);
+});
+
+test("two changes that fail together: the one in the failed car goes out, the one in the car below rides on", () => {
+  const s = snapshot({
+    entries: [entry(1), entry(2, { carId: "1.2" }), entry(3, { carId: "1.2" })],
+    cars: [car("1.1", [1], "car1"), car("1.2", [2, 3], "car2", { parent: "1.1", on: "car1", base: commit("car1") })],
+    tips: [tip("car1", check("test", "runs")), tip("car2", check("test", ["t1"]))],
+    jobs: [{ kind: "build", key: "b", requestedAt: NOW, input: { on: "car1", sync: null, entries: [2, 3], probe: null, resolutions: [], max: 1000 }, result: { tip: commit("car2"), base: commit("car1"), sync: null, pin: null, placed: [2, 3], contained: [], conflicts: [] } }],
+    verdicts: [verdict("car2", [2, 1])],
+  });
+  const acts = step(s);
+  assert.deepEqual(outs(acts), [[2, "culprit"]]);
+  // Also once the failed car is gone.
+  const cars = untilCars(s);
+  assert.deepEqual([cars.retire, members(cars)], [[{ car: "1.2", cause: "member out" }], [[3]]]);
+  assert.deepEqual(outs(step(finishJobs(apply(apply(s, acts), [cars])))), []);
+  assert.deepEqual(outs(step({ ...s, verdicts: [verdict("car2", [1])] })), [[1, "culprit"]], "named alone, it goes out as before");
 });
 
 test("an entry that a verdict names whose car is gone rides after those who waited then, unless the failure is not its own", () => {
@@ -1463,6 +1480,55 @@ test("the branch of a build stays until it is a car, and goes when it can no lon
   assert.deepEqual(pick(step({ ...paused, head: unknown }), "delete branch"), []);
   paused.prs[1] = known(read(1, { state: "closed" }));
   assert.deepEqual(pick(step(paused), "delete branch").map((act) => act.sha), built.leftovers);
+});
+
+test("a PR that lands on its own CI has one try: what keeps it from landing then sends it to a car, and its own CI is left alone", () => {
+  const pullIn = (state: "open" | "closed" | "merged") => known({ number: 101, state, openedAt: NOW - 60 * MIN, lacked: known("content" as const), theirs: true as const });
+  const theirs = pullIn("open");
+  const ran = (...runs: Run[]) => check("test", ...runs).map((one) => ({ ...one, app: "github-actions" }));
+  const own = (more: Partial<Own> = {}): Own => ({
+    head: "sha1", base: "main", turned: false, shared: false, checks: ran("ok"), pulled: ["test"], onto: "main0", tested: "main0", files: ["a"], since: [],
+    tip: { ...commit("sha1"), pull: theirs, conflict: known(false), behind: known("content") }, from: commit("old0"), ...more,
+  });
+  const s = snapshot({ entries: [entry(1, { state: "waiting", carId: null }), entry(2, { state: "waiting", carId: null, admittedAt: NOW })], own: { 1: known(own()) } });
+  s.train.expected = [{ name: "test", app: "github-actions", usualMs: 60 * MIN }];
+  const acts = step(s), [made] = pick(acts, "cars");
+  assert.deepEqual([made?.insert.map((one) => [one.members, one.tip.sha, one.state, one.on]), pick(acts, "merge").map(({ sha, pull, over }) => [sha, pull, over])], [[[[1], "sha1", "landing", "old0"]], [["sha1", 101, []]]]);
+  // A conflict, a strict rule or a pause is asked of it as of a car.
+  for (const more of [{ own: { 1: known(own({ tip: { ...own().tip, conflict: known(true) } })) } }, { train: { ...s.train, strict: known(true) } }, { train: { ...s.train, paused: true } }])
+    assert.deepEqual(pick(step({ ...s, ...more }), "merge"), []);
+
+  const landing = (more: { checks?: Check[]; pull?: Tip["pull"]; last?: Wait["last"]; due?: boolean; own?: Snapshot["own"]; there?: Tip["inDefault"]; hidden?: number }): Snapshot => {
+    const now = apply(s, acts);
+    const waits = now.waits.map((wait) => ({ ...wait, last: more.last ?? null, nextAt: more.due ? NOW : wait.nextAt }));
+    if (more.hidden) waits.push({ ...tried(undefined, "pull:sha1", NOW - more.hidden * MIN), toldAt: NOW });
+    return { ...now, own: more.own, tips: [tip("sha1", more.checks ?? ran("ok"), { pull: more.hidden ? unknown : more.pull ?? theirs, inDefault: more.there ?? known(false) })], waits };
+  };
+  const cases: [string, Parameters<typeof landing>[0], string[]][] = [
+    ["the merge is under way", {}, []],
+    ["GitHub refused it", { last: { is: "refused", text: "a review is missing" } }, ["cars"]],
+    ["it has newer commits", { due: true, pull: pullIn("closed") }, ["cars"]],
+    ["its CI ran again and failed", { due: true, checks: ran("ok", ["t1"]) }, ["cars"]],
+    ["its CI hangs", { due: true, checks: ran("runs") }, ["cars"]],
+    ["it may not land any more, and GitHub may still carry out the merge", { checks: ran("runs"), last: { is: "unknown", text: "502" } }, []],
+    ["GitHub still shows it open, and the default branch has it", { due: true, checks: ran("runs"), there: known(true) }, ["landed"]],
+    ["GitHub has not shown it for a while", { due: true, hidden: 10 }, []],
+    ["GitHub has not shown it for long, and the default branch lacks it", { due: true, hidden: 40 }, ["cars"]],
+    ["GitHub has not shown it for long, and the default branch has it", { due: true, hidden: 40, there: known(true) }, ["landed"]],
+    ["GitHub has not shown it for long, and the default branch cannot be read", { due: true, hidden: 40, there: unknown }, []],
+    ["GitHub did not answer, and nothing has changed", { due: true, own: { 1: known(own()) } }, ["merge"]],
+    ["its CI was not read yet", { due: true }, []],
+    ["the default branch changed its file meanwhile", { due: true, own: { 1: known(own({ since: ["a"] })) } }, ["cars"]],
+    ["its CI cannot be read any more", { due: true, own: { 1: unknown } }, ["cars"]],
+    ["it is merged", { pull: pullIn("merged") }, ["landed"]],
+  ];
+  for (const [name, more, expected] of cases) {
+    const next = step(landing(more)).filter((act) => act.do !== "answered" && act.do !== "wait");
+    assert.deepEqual(next.map((act) => act.do), expected, name);
+    for (const act of pick(next, "cars")) assert.deepEqual([act.retire, act.insert, act.waiting, act.losses], [[{ car: "7.1", cause: "not landed" }], [], [1], 0], name);
+  }
+  const refused = landing(cases[1]![1]), after = apply(refused, step(refused));
+  assert.deepEqual(pick(step({ ...after, own: { 1: known(own()) } }), "job").map(({ job }) => job.kind === "build" && job.input.entries), [[1, 2]], "it goes by car, with its place kept");
 });
 
 test("a run nobody needs is cancelled only when its failures are read", () => {

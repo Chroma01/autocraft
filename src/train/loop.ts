@@ -2,7 +2,7 @@
 // that a later one needs, so it may die anywhere. It runs under the repo's merge lane (src/data/merge/lanes.ts), which only saves work:
 // what makes two steps safe is the version each write names.
 import type { Db } from "../db/index.ts";
-import { admit, cleared, MERGE_OFF, deliver, load, store, type Loaded } from "../data/train/index.ts";
+import { admit, cleared, MERGE_OFF, deliver, load, sharedHeads, store, type Loaded } from "../data/train/index.ts";
 import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { notAsked } from "./car-check-rules.ts";
@@ -10,7 +10,8 @@ import { decide, watchedOuts } from "./decide.ts";
 import { landingBar } from "./eligible.ts";
 import { heldNotes } from "./landing.ts";
 import { withRequired, type Expected } from "./expected.ts";
-import type { Outside, Result, Rows } from "./io.ts";
+import { isDirect, type Outside, type Result, type Rows } from "./io.ts";
+import { asksOwn, OWN_READ, tipOfOwn } from "./own.ts";
 import type { Parts } from "./parts.ts";
 import { toldOf } from "./told.ts";
 import type { Action, Answer, PrRead, Snapshot, Tip } from "./types.ts";
@@ -22,7 +23,7 @@ export type StepOptions = Parts & {
   cleanOnly?: boolean;
 };
 /** `again`: the next step has something to do at once. `wakeAt`: when it has at the latest, in ms. */
-export type Step = { again: boolean; /** It wrote little, so that the job has room for the next step. */ light: boolean; wakeAt: number | null; queue: Loaded["queue"] };
+export type Step = { again: boolean; /** It wrote little, so that the job has room for the next step. A landing without a car writes more than one of a car. */ light: boolean; wakeAt: number | null; queue: Loaded["queue"] };
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const SETTLE_MS = [2 * 60_000, 10 * 60_000] as const;
@@ -42,7 +43,13 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   }
   if (o.cleanOnly) rows = { ...rows, cleaning: true, culprits: [], train: { ...rows.train, paused: true } };
   const { queue } = rows;
-  const started = o.now();
+  const started = o.now(), asked = asksOwn(rows, started);
+  // A step that lets approvals in has no room for a landing: the next one, right after it, reads whether they land on their own CI.
+  const isNext = asked.length > 0 && ready.length > 0;
+  if (asked.length && !isNext) {
+    const shared = await sharedHeads(db, repo, rows.entries.filter(({ id }) => asked.includes(id)));
+    rows = { ...rows, asksOwn: asked.map((entry) => ({ entry, shared: shared.get(entry) ?? false })) };
+  }
   const { outside, snapshot, expected } = await look(db, rows, o);
   const reads = { ...rows.reads, ...knownReads(outside.prs) };
   const seen: Result[] = [
@@ -63,6 +70,11 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   tellChecked(db, repo, snapshot, actions, now, o.log);
   const { notes } = rows;
   for (const [car, text] of heldNotes(lineOfCars(snapshot, now), actions)) if (car in notes && text !== notes[car]) seen.push({ is: "note", car, text });
+  // What is known of a commit that lands without a car is stored with the car of one: from then on it is read as a car's tip is.
+  for (const a of actions) if (a.do === "cars") for (const car of a.insert) {
+    const own = isDirect(car, snapshot.entries) ? snapshot.own?.[car.members[0]!] : undefined;
+    if (own?.is === "known") seen.push({ is: "tip", tip: tipOfOwn(own.value, snapshot.train) });
+  }
   let after: Rows = rows;
   if (actions.length) {
     for (const a of actions) if (a.do !== "wait" && a.do !== "answered") o.log(`merge train ${repo}: ${lineOf(a)}`);
@@ -78,8 +90,8 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   const did = await o.act.perform(actions, rows, now, wake);
   const results = actions.length ? did : [...seen, ...did];
   if (results.length) await store.results(db, after, results, o.now());
-  const again = did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
-  const light = !undelivered && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do)) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
+  const again = isNext || did.some((r) => r.is === "read" || r.is === "job" || r.is === "verdict");
+  const light = !undelivered && !ready.length && actions.every((a) => ["read", "wait", "answered", "car state", "job"].includes(a.do) && !(a.do === "read" && a.wait.startsWith(OWN_READ))) && !did.some((r) => r.is === "sent" || (r.is === "wait" && r.wait.startsWith("send:")));
   return { again, light, wakeAt: nextAt(rows, actions, started), queue };
 }
 
@@ -123,7 +135,7 @@ function newTips(rows: Rows, outside: Outside): Result[] {
 
 /** What must hold whatever the outside does (design 9.1). A text: it does not, so nothing may land. */
 export function brokenBy(s: Snapshot, actions: readonly Action[], now: number): string | null {
-  const line = s.cars.filter((c) => c.kind === "train");
+  const line = [...s.cars, ...actions.flatMap((a) => (a.do === "cars" ? a.insert.filter((c) => c.state === "landing") : []))].filter((c) => c.kind === "train");
   const ids = new Set(line.map((c) => c.id));
   if (line.filter((c) => c.parent === null || !ids.has(c.parent)).length > 1) return "the cars in flight are not one line";
   for (const e of s.entries) {

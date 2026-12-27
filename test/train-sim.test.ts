@@ -17,8 +17,8 @@ const T = 2 * WAIT + 62 * 1.15 * MIN;
 type Scene = { sim: Sim; world: World; landed: () => number; out: () => string[]; until: (hours: number) => void };
 
 /** `prs` approved within `within`, from the minute 0 on; number 1 is the first. */
-function scene(prs: number, options: { within?: number; model?: (right: Verdict) => Verdict | null; pins?: Record<number, string>; decide?: Decide } = {}): Scene {
-  const sim = new Sim({ seed: "scene", faults: [], scale: 1, decide: options.decide ?? decide, until: 0, world: { waitMs: WAIT, machines: 24, strict: false }, model: options.model });
+function scene(prs: number, options: { within?: number; model?: (right: Verdict) => Verdict | null; pins?: Record<number, string>; decide?: Decide; ownCi?: boolean } = {}): Scene {
+  const sim = new Sim({ seed: "scene", faults: [], scale: 1, decide: options.decide ?? decide, until: 0, world: { waitMs: WAIT, machines: 24, strict: false, ownCi: options.ownCi }, model: options.model });
   const { world } = sim;
   world.reaches = () => true;
   world.pins.push(world.commit("pin-b", world.head().has, true).sha);
@@ -132,6 +132,49 @@ test("7.7 a pin that breaks the app takes out the PRs that need it, and the othe
   s.until((2 * T + 30 * MIN) / HOUR);
   assert.equal(s.landed(), 77);
   assert.deepEqual(s.out(), ["10 culprit", "11 culprit", "50 culprit"]);
+});
+
+/** Two PRs that pass alone and break each other in a file that both change, approved 5 min apart: each was tested without the other. */
+const pair = (change: Decide = decide) => {
+  const s = scene(2, { within: 10 * MIN, ownCi: true, decide: change });
+  s.world.defects.push({ needs: s.world.get("pr-1").bit | s.world.get("pr-2").bit, fix: 0n, check: "test-1", test: "both.", build: false });
+  return s;
+};
+const alone = (s: Scene) => [...s.sim.cars.values()].filter((c) => c.kind === "train" && c.tip.sha.startsWith("pr-")).map((c) => c.tip.sha);
+
+test("of two PRs that change one file the first lands on its own CI, and the second needs a car, which shows that they break each other", () => {
+  const s = pair();
+  s.until(4 * T / HOUR);
+  assert.deepEqual([alone(s), s.out(), s.world.broken(s.world.head().has)], [["pr-1"], ["2 culprit"], []]);
+});
+
+test("the checks see a train that lands a PR over a change of its file", () => {
+  const { sim } = pair((s, now) => decide({ ...s, ...(s.own && { own: Object.fromEntries(Object.entries(s.own).map(([id, own]) => [id, own.is === "known" ? { ...own, value: { ...own.value, since: [] } } : own])) }) }, now));
+  sim.run(HOUR);
+  assert.deepEqual(sim.check.broken.map(({ rule }) => rule), ["16 shared file"]);
+});
+
+test("while an approval comes every minute, one that needs a car is in a car within 12 min, and the others land on their own CI until then", () => {
+  const s = scene(30, { within: 30 * MIN, ownCi: true });
+  breaks(s.world, "pr-5", "red");
+  s.until(0.1);
+  assert.deepEqual(alone(s), ["pr-1", "pr-2", "pr-3", "pr-4"]);
+  s.until((5 + 12) / 60);
+  const entry = [...s.sim.entries.values()].find(({ pr }) => pr === 5)!;
+  assert.equal(entry.state, "riding");
+  assert.ok(alone(s).length >= 10, alone(s).join());
+  s.until(4 * T / HOUR);
+  assert.deepEqual([s.landed(), s.out()], [29, ["5 culprit"]]);
+});
+
+test("days with every fault, on which PRs may land on their own CI", () => {
+  let landed = 0;
+  for (let seed = 1; seed <= 12; seed++) {
+    const day = run({ seed, prs: 40, burst: 0, ownCi: true, faults: pick("all"), scale: 1 });
+    assert.deepEqual(day.broken, [], `seed ${seed}`);
+    landed += day.alone;
+  }
+  assert.ok(landed >= 12, `${landed} landed without a car`);
 });
 
 for (let seed = 1; seed <= 20; seed++)

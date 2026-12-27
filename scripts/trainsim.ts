@@ -1,5 +1,5 @@
 // Simulated days of the merge train: node scripts/trainsim.ts --seeds 1-1000 --jobs 4 --prs 600 --faults all|none|bare|<names>|only:<names> --scale 1
-// --check watch|on: the build pods check each car too. --killeach: one run for each action boundary of each seed, killed there. --decide: a file with another decide. --each: every fault alone, a line each. --only: the pull requests by number, or none. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it, or --rule.
+// --check watch|on: the build pods check each car too. --own: pull requests have CI runs of their own, and may land without a car. --killeach: one run for each action boundary of each seed, killed there. --decide: a file with another decide. --each: every fault alone, a line each. --only: the pull requests by number, or none. --log: what happened in the first seed. --shrink: the fewest pull requests and faults that still break it, or --rule.
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,13 +12,13 @@ const { values: args } = parseArgs({ options: {
   seeds: { type: "string", default: "1-20" }, jobs: { type: "string", default: "4" }, prs: { type: "string", default: "600" }, faults: { type: "string", default: "all" },
   scale: { type: "string", default: "1" }, only: { type: "string" }, part: { type: "string" }, each: { type: "boolean" }, shrink: { type: "boolean" }, log: { type: "boolean" },
   decide: { type: "string" }, rule: { type: "string" },
-  check: { type: "string" }, depth: { type: "string" }, burst: { type: "string" }, hours: { type: "string" }, killeach: { type: "boolean" },
+  check: { type: "string" }, depth: { type: "string" }, burst: { type: "string" }, hours: { type: "string" }, killeach: { type: "boolean" }, own: { type: "boolean" },
 } });
 const [first, last = first] = args.seeds.split("-").map(Number) as [number, number?];
 const prs = Number(args.prs);
 const only = args.only === "none" ? [] : args.only?.split(",").map(Number);
 const other = args.decide ? ((await import(resolve(args.decide))) as { decide: RunOptions["decide"] }).decide : undefined;
-const options = (seed: number, faults: string): RunOptions => ({ seed, prs, faults: pick(faults), scale: Number(args.scale), only, decide: other, carCheck: args.check === "on" || args.check === "watch" ? args.check : undefined,
+const options = (seed: number, faults: string): RunOptions => ({ seed, prs, faults: pick(faults), scale: Number(args.scale), only, decide: other, ownCi: args.own, carCheck: args.check === "on" || args.check === "watch" ? args.check : undefined,
   depth: args.depth ? Number(args.depth) : undefined, burst: args.burst ? Number(args.burst) : undefined, hours: args.hours ? Number(args.hours) : undefined });
 
 if (args.part !== undefined) {
@@ -34,7 +34,7 @@ else if (args.log) {
 
 /** The options that change what a seed does, beside its pull requests and faults. */
 function load(): string[] {
-  return (["decide", "check", "depth", "burst", "hours"] as const).flatMap((name) => (args[name] ? [`--${name}`, args[name]] : []));
+  return [...(args.own ? ["--own"] : []), ...(["decide", "check", "depth", "burst", "hours"] as const).flatMap((name) => (args[name] ? [`--${name}`, args[name]] : []))];
 }
 
 /** Some faults show only when something else fails. */
