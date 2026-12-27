@@ -494,7 +494,7 @@ test("an entry that a verdict names whose car is gone rides after those who wait
   assert.deepEqual(asked([1, 2, 3, 4], probeOf("main-1", check("test", ["t1"]))), [[1, 3, 2, 4]], "the code under the car had only one of the failures");
   assert.deepEqual(asked([2, 4]), [[2, 4]]);
   assert.deepEqual(asked([1, 2, 3, 4], probed(["t1", "t2"])), [[1, 2, 3, 4]], "the default branch fails so too");
-  weights = { 4: 10 };
+  weights = { 104: 10 };
   assert.deepEqual(asked([2, 4]), [[4, 2]], "it passes nobody who goes before it anyway");
 });
 
