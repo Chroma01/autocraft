@@ -12,6 +12,7 @@ import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
+import { inTurn } from "./turns.ts";
 import {
   CONFIDENT, DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedNow, yes, type Placed, type View,
@@ -444,7 +445,7 @@ function formCar(v: View): boolean {
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
   const met = eachOnce(usedNow(v).flatMap(({ input, result }) => (input.on === on ? result.conflicts : [])));
-  const ready = inLine(v, entries.filter((entry) => mayRide(v, entry, met)));
+  const ready = inTurn(v, inLine(v, entries.filter((entry) => mayRide(v, entry, met))));
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
     if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null || (alone && job.input.entries.length)) continue;

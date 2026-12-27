@@ -16,7 +16,7 @@ import { blankTrackedPins, lockPackageKeys } from "../deps/cargo.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { slugOf } from "../owners.ts";
 import { mergedTestMods, NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
-import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
+import { asInCar, buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, lintsRust, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
 import { packageJsonChanges } from "../core/package-json.ts";
@@ -84,9 +84,11 @@ const cloneOf = async (input: GateInput): Promise<Git> => {
  */
 export const gateDeps: GateDeps = {
   tree: cloneOf,
-  lint: async (input, db) => {
-    const tree = await cloneOf(input);
-    const noCi = await repoHasNoCi(db, input.repo);
+  lint: async (given, db) => {
+    const tree = await cloneOf(given);
+    const noCi = await repoHasNoCi(db, given.repo);
+    const input = noCi || lintsRust(given) ? await asInCar(db, given) : given;
+    if (Array.isArray(input)) return input;
     // In a Node repo with no CI the build and test leaves the lint scripts to the lint step, which compares them with the base.
     const [lint, built] = await Promise.all([lintOnPod(db, input, tree), noCi ? buildTestOnPod(db, input, tree) : []]);
     // A change too large for a build task is one problem, not one per step that could not queue it.
