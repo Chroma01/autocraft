@@ -157,13 +157,13 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
 /** PR 1 as an entry that waits, and what decide and the builds make of it on a head of the default branch. */
 function waiting(t: Awaited<ReturnType<typeof setup>>) {
   const known = <T>(value: T) => ({ is: "known", value }) as const, hour = Date.now() - 3_600_000;
-  const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: hour, approval: { by: "mira", at: hour, how: "person" }, needsPin: null, state: "waiting", carId: null, out: null, cleared: [] };
+  const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: hour, approval: { by: "mira", at: hour, how: "person" }, needsPin: null, state: "waiting", carId: null, rode: false, out: null, cleared: [] };
   const jobs: Job[] = [], waits: Wait[] = [], told: string[] = [];
   const decided = async (on: string): Promise<Action[]> => {
     const tree = await t.git.git.must(["rev-parse", `${on}^{tree}`]), now = Date.now();
     return decide({
       train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [], strict: known(false), dailyLimit: null },
-      entries: [one], culprits: [], cars: [], tips: [], verdicts: [], jobs, waits, told, head: known({ sha: on, tree }), rooted: known(true), landedToday: 0, leftovers: [],
+      entries: [one], weights: {}, culprits: [], cars: [], tips: [], verdicts: [], jobs, waits, told, head: known({ sha: on, tree }), rooted: known(true), landedToday: 0, leftovers: [],
       prs: { 1: known({ at: now, state: "open", draft: false, base: "main", head: t.head(1), hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) }) },
     } as Snapshot, now);
   };

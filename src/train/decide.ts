@@ -1,6 +1,7 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
+import { WEIGHT_DEFAULT } from "../item/contract.ts";
 import { neededOn } from "./attempts.ts";
 import { askCarChecks, heldFrom, isCarCheck, outByCheck } from "./car-check-rules.ts";
 import { askCarReads } from "./car-read-rules.ts";
@@ -443,7 +444,7 @@ function formCar(v: View): boolean {
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
   const met = eachOnce(usedNow(v).flatMap(({ input, result }) => (input.on === on ? result.conflicts : [])));
-  const ready = entries.filter((entry) => mayRide(v, entry, met)).toSorted((a, b) => a.seq - b.seq);
+  const ready = inLine(v, entries.filter((entry) => mayRide(v, entry, met)));
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
     if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null || (alone && job.input.entries.length)) continue;
@@ -459,6 +460,18 @@ function formCar(v: View): boolean {
   const ids = !alone && settled(ready, v.now) ? ready.map((entry) => entry.id) : [];
   if (ids.length || syncAlone) build(v, { on, sync, entries: ids, probe: null, resolutions: resolutionsFor(v, ids) }, `${ids.length} entries wait`);
   return false;
+}
+
+/**
+ * Those whose car was replaced first, then the heaviest, then the oldest. The versions of one PR stay in the order of their approvals: they
+ * have one weight, and an older one goes along with a newer one that rode.
+ */
+function inLine(v: View, ready: Entry[]): Entry[] {
+  const rode = ready.filter((entry) => entry.rode);
+  const placed = ready.map((entry) => ({
+    entry, again: Number(rode.some(({ pr, seq }) => pr === entry.pr && seq >= entry.seq)), weight: v.s.weights[entry.pr] ?? WEIGHT_DEFAULT,
+  }));
+  return placed.toSorted((a, b) => b.again - a.again || b.weight - a.weight || a.entry.seq - b.entry.seq).map(({ entry }) => entry);
 }
 
 const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));

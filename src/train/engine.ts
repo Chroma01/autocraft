@@ -147,7 +147,7 @@ async function shadow(db: Db, repo: string, parts: Parts, log: (line: string) =>
   if (!loaded || !candidates.length) return;
   const known = shadowReads.get(repo) ?? new Map<string, PrRead>();
   const key = (e: Pick<Entry, "pr" | "sha">) => `${e.pr}@${e.sha}`;
-  const entries = candidates.map((c, i): Entry => ({ ...c, id: i + 1, seq: i + 1, admittedAt: c.approval.at, state: "waiting", carId: null, out: null, cleared: [] }));
+  const entries = candidates.map((c, i): Entry => ({ ...c, id: i + 1, seq: i + 1, admittedAt: c.approval.at, state: "waiting", carId: null, rode: false, out: null, cleared: [] }));
   const rows = {
     ...loaded, entries, train: { ...loaded.train, version: 1 },
     standing: Object.fromEntries(entries.map((e) => [e.id, { hold: null, approval: "stands" as const, newer: null }])),

@@ -207,7 +207,7 @@ export class Sim {
     this.newest.set(entry.pr, id);
     // Whoever admits it read the pull request, so an answer from before that is known to be old.
     this.dirty.set(entry.pr, Math.max(this.dirty.get(entry.pr) ?? 0, this.world.state(this.world.prs.get(entry.pr)!).at));
-    this.setEntry({ ...entry, id, seq: id, admittedAt: this.now, state: "waiting", carId: null, out: null, cleared });
+    this.setEntry({ ...entry, id, seq: id, admittedAt: this.now, state: "waiting", carId: null, rode: false, out: null, cleared });
     this.log(() => `admitted ${id}: PR ${entry.pr} ${entry.sha}`);
     this.bump();
     this.wake();
@@ -226,7 +226,7 @@ export class Sim {
       for (const car of action.insert) {
         this.cars.set(car.id, freeze(structuredClone(car)));
         // An upper half keeps its commit, also with a member that was merged by hand meanwhile.
-        for (const id of car.members) if (entry(id).state !== "landed") this.setEntry({ ...entry(id), state: "riding", carId: car.id });
+        for (const id of car.members) if (entry(id).state !== "landed") this.setEntry({ ...entry(id), state: "riding", carId: car.id, rode: true });
       }
       for (const id of action.waiting) this.setEntry({ ...entry(id), state: "waiting", carId: null });
       this.train = { ...this.train, losses: this.train.losses + action.losses };
@@ -389,7 +389,7 @@ export class Sim {
       : job.kind === "resolution" ? ids.has(job.input.entry) : wanted.has(job.input.sha));
     const day = Math.floor(this.now / (24 * HOUR));
     const snapshot: Snapshot = {
-      train: Object.freeze(this.train), entries, culprits, cars,
+      train: Object.freeze(this.train), entries, weights: {}, culprits, cars,
       tips: [...wanted].map((sha) => this.readTip(world.get(sha), head)), verdicts: [...this.verdicts], jobs: [...this.jobs.values()].filter(matters), waits: [...this.waits.values()],
       told: [...this.outbox.keys()],
       prs: Object.fromEntries(entries.map((e) => [e.id, this.reads.get(e.id)?.read ?? unknown("not read")])),
