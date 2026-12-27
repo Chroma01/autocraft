@@ -1,6 +1,6 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; eight kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, CannotRule, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
+import type { By, CannotRule, DroppedWork, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
@@ -205,6 +205,11 @@ export type TaskTrigger = {
    * them as the person's.
    */
   chose?: string;
+  /**
+   * The person's work this task of AutoCraft's own runs again under a standing yes (src/item/standing.ts): when it ends without
+   * running, that work holds the merge again (ItemRow.droppedWork), in the person's name.
+   */
+  owed?: DroppedWork;
   /**
    * The answers people gave in their own words on the item before this task was made and since the last push by anyone but
    * AutoCraft (ItemRow.answers), without the one the instruction already holds. The session sees them beside the instruction,

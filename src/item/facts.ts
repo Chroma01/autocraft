@@ -2729,6 +2729,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
       // A permission not yet read counts as kept: the landing reads it live before its push (src/merge/train/land.ts landBlocks).
       approverCanWrite: as === null || lastAnswer(perm, "act") !== "no",
+      ...(as !== null && lastAnswer(perm, "act") === "yes" ? { approverWriteKnown: true as const } : {}),
       approverUnread: approverUnreadOf(gates.get(key), row, perm),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,

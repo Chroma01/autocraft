@@ -106,9 +106,9 @@ export type UpdateFirst = { key: string; by: string; why?: string; at?: string }
  * running on an item approved for merge: dropped, cancelled, withdrawn by someone else or failed (src/item/reduce.ts step). The
  * item does not merge while one is recorded: next() asks the person (Cause rule `dropped-work`). `words`: what they asked, as they
  * wrote it; `afterUpdate`: it was asked after an `update`, so sending it again updates first. A person's merge, new work or answer
- * to that question ends it (src/commands/apply.ts).
+ * to that question ends it (src/commands/apply.ts). `chosen`: the words are a model's option the person chose (TaskTrigger.chose).
  */
-export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true };
+export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true; chosen?: true };
 
 // ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
 
@@ -1387,6 +1387,8 @@ export type MergeFacts = {
    * stored, since every landing reads it live (src/merge/train/land.ts landBlocks).
    */
   approverCanWrite: boolean;
+  /** A stored check says so: AutoCraft answers in the approval's stead only then (src/item/standing.ts). Absent: none is stored, or it says no. */
+  approverWriteKnown?: true;
   /**
    * The landing could not read the approver's write access APPROVER_READ_FAILURES times in a row since their approval, the last
    * counted at `at`, and the PR left its car: its merge waits the approver-read backoff, and the item reads the access again
@@ -1528,6 +1530,25 @@ export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boo
  * beside an open question (next() common, src/task/gate.ts itemLease); AutoCraft's own waits for the answer.
  */
 export const askedByPerson = (spec: Pick<TaskSpec, "requestedBy">): boolean => spec.requestedBy !== null && spec.requestedBy.login !== AUTO_RULE;
+
+/**
+ * Work a person asked for in their own words (DroppedWork): a pushing task or request of theirs with instructions, or asked after
+ * an update, or AutoCraft's own that runs such work again (TaskTrigger.owed). An autorepin is a preset, not their words.
+ */
+export function askedWork(s: Pick<TaskSpec, "pushes" | "requestedBy" | "instruction" | "trigger">): boolean {
+  if (!s.pushes) return false;
+  return s.trigger.owed !== undefined || (askedByPerson(s) && !s.trigger.preset && (s.instruction !== null || s.trigger.afterUpdate !== undefined));
+}
+
+/** The record of asked work (askedWork) that ended without running. */
+export function droppedOf(s: Pick<TaskSpec, "requestedBy" | "instruction" | "trigger">, why: string, at: string): DroppedWork {
+  if (s.trigger.owed) return { ...s.trigger.owed, why, at };
+  const { chose, afterUpdate } = s.trigger;
+  return {
+    by: s.requestedBy!.login, words: chose ?? s.instruction ?? "", why, at,
+    ...(afterUpdate !== undefined ? { afterUpdate: true as const } : {}), ...(chose !== undefined ? { chosen: true as const } : {}),
+  };
+}
 
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };

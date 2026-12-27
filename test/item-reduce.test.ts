@@ -825,6 +825,34 @@ test("an approved PR does not merge without the work a person asked for: it asks
   }
 });
 
+test("a person's dropped work AutoCraft sent again holds the merge again, in their name, when a push cancels the retry or it fails", async () => {
+  const db = await migratedDb();
+  try {
+    const by = { login: "mira", at: T0, via: "github" as const };
+    const dropped = [{ by: "mira", words: "rework the parser", why: "it failed", at: T0 }, { by: "mira", words: "rename the flag", why: "it failed", at: T0 }];
+    const question = { id: 9, item: key(1), kind: "decision", state: "open", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" } } as unknown as Question;
+    const applied = applyCommands(rowOf(1, { goal: "merge", started: by, approved: by, acceptedHead: "h1", droppedWork: dropped }),
+      dropped.map((d) => ({ word: "do" as const, instructions: d.words, form: "push" as const, chosen: true as const })), { login: AUTO_RULE, at: at(1), via: "auto" }, { question, head: "h1", live: { pushing: null, readOnly: [] } });
+    assert.ok(!applied.row.droppedWork, "the retry runs first");
+    for (const how of ["pushed", "failed"] as const) {
+      const { s, deps } = world([applied.row], next);
+      const retry = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      if (how === "pushed") {
+        s.head = "h2";
+        await reduceItem(db, { item: key(1), at: at(2), kind: "head-moved", head: "h2", own: false, pusher: "lee" }, { ...deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(), stopTasks: async () => {} });
+        assert.equal(s.tasks.get(retry.id)!.state, "cancelled");
+      } else {
+        Object.assign(s.tasks.get(retry.id)!, { state: "running", tries: 1 });
+        s.runs.set(50, { id: 50, taskId: retry.id, try: 2, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), gate: [], turns: 0, cost: 0, transcript: null, end: { end: "outcome", outcome: "failed", why: "it failed" } });
+        await reduceItem(db, { item: key(1), at: at(3), kind: "run-ended", taskId: retry.id, runId: 50 }, { ...deps, retryRule: () => ({ type: "failed-twice", tries: 2, why: "it failed" }) });
+      }
+      assert.ok(s.rows.get(itemId(key(1)))!.droppedWork?.some((d) => d.by === "mira" && d.words === "rework the parser"), `${how}: also with more of AutoCraft's retries queued`);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
 test("work asked after an update waits on the question the update's conflict asked, and runs once the answer's merge lands", () => {
   const by = { login: "mira", at: at(1), via: "github" as const };
   const applied = applyCommands(rowOf(5), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
@@ -1332,7 +1360,7 @@ test("Try again on a failed-twice do or plan task carries the instruction it rer
   assert.deepEqual(doAsk.options?.[0]?.commands, doAsk.recommendation, "a do's Try again is its own command");
   assert.ok(doAsk.recommendation.some((c) => c.word === "do" && c.instructions === "rename foo to bar"));
   const choseAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "mira chose the recommended option of the open question.", trigger: { chose: "keep both sides" } }, 7);
-  assert.ok(choseAsk.recommendation.some((c) => c.word === "do" && c.instructions === "keep both sides"), "work a chosen option described is what runs again");
+  assert.ok(choseAsk.options?.[0]?.commands.some((c) => c.word === "do" && c.instructions === "keep both sides" && c.chosen), "work a chosen option described is what runs again, still marked as a model's words");
   const planAsk = failedTwiceAsk({ ...base, kind: "plan", instruction: "split it in two" }, 8);
   assert.deepEqual(planAsk.options?.[0]?.commands, planAsk.recommendation, "a plan's Try again is its own command");
   assert.deepEqual(failedTwiceAsk({ ...base, kind: "review", instruction: null }, 9).options?.[0]?.commands, [{ word: "yes" }]);

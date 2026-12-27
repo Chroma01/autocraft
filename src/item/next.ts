@@ -280,7 +280,7 @@ function droppedWorkAsk(f: Facts): Ask | null {
     return line.length > 160 ? `${line.slice(0, 159)}…` : line;
   };
   const lines = dropped.map((d) => `The work ${d.by} asked for did not run ("${quote(d.words)}"): ${d.why}.`);
-  const again: Command[] = dropped.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push" }]);
+  const again: Command[] = dropped.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push", ...(d.chosen ? { chosen: true as const } : {}) }]);
   return {
     kind: "decision",
     text: `${lines.join(" ")} The merge waits: send it again (a yes sends it as it was asked), or reply merge to merge without it.`,
@@ -2103,9 +2103,10 @@ export const KIND_WORDS: Record<TaskKind, string> = {
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false, checked = false): Ask {
   // A task that ran on a chosen option has its work there; its instruction only says who chose it (TaskTrigger.chose).
   const words = task.trigger.chose ?? task.instruction;
+  const chosen = task.trigger.chose !== undefined ? { chosen: true as const } : {};
   const again: Command[] = !words ? []
-    : task.kind === "do" ? [{ word: "do", instructions: words, form: task.scope === "push" ? "push" : "read-only" }]
-    : task.kind === "plan" ? [{ word: "plan", instructions: words }]
+    : task.kind === "do" ? [{ word: "do", instructions: words, form: task.scope === "push" ? "push" : "read-only", ...chosen }]
+    : task.kind === "plan" ? [{ word: "plan", instructions: words, ...chosen }]
     : [];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;

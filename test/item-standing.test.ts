@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, insertQuestion, loadItemRow, loadQuestion, writeItemRow } from "../src/data/item/index.ts";
 import { AUTO_RULE, askedByPerson, changedSinceApproval, type Cause, type Facts, type ItemKey, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
+import type { Task } from "../src/task/contract.ts";
 import { emitStandingAnswers, standingAnswer, STANDING_ANSWERS_MAX } from "../src/item/standing.ts";
 import { applyCommands } from "../src/commands/apply.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -23,7 +24,7 @@ const question = (cause: Partial<Cause>, recommendation: Command[], over: Partia
 });
 const facts = (q: Question, row: Partial<ItemRow> = {}, over: { github?: object; merge?: object } = {}): Facts => ({
   kind: "pr", item: ITEM, question: q, row: { goal: "merge", approved: MIRA, acceptedHead: "h1", parked: null, ...row },
-  github: { state: "open", draft: false, head: "h1", ...over.github }, merge: { approverCanWrite: true, ...over.merge },
+  github: { state: "open", draft: false, head: "h1", ...over.github }, merge: { approverCanWrite: true, approverWriteKnown: true, ...over.merge },
 }) as unknown as PrFacts;
 const taken = (q: Question, id: number): Question => ({ ...q, id, state: "answered", answer: { by: { login: AUTO_RULE, at: NOW, via: "auto" }, text: "", commands: [] } });
 
@@ -47,6 +48,7 @@ test("what the approval did not cover stays a person's", () => {
   for (const c of [{ word: "close" }, { word: "hold" }, { word: "ask-author" }, { word: "drop", part: 1 }] as Command[]) none(facts(question({}, [c])), c.word);
   for (const instructions of ["Hold: wait until the other pull request is merged.", "Waiting for issue 12 to land.", "Holding off until the author replies.", "Closing it as superseded."])
     none(facts(question({}, [{ word: "answer", instructions }])), instructions);
+  none(facts(q, {}, { merge: { approverWriteKnown: undefined } }), "no stored check says the approver may merge");
   none(facts(q, {}, { merge: { approverUnread: { login: "mira", failures: 3, at: NOW } } }), "the approver's access cannot be read");
 });
 
@@ -89,6 +91,9 @@ test("the pass answers through the core: the part is planned, the approval and t
   })).id;
   const [person, rule] = [await ask(1), await ask(2)];
 
+  await w.db.run(w.db.k.deleteFrom("main.repo_permissions").where("login", "=", "mira"));
+  assert.equal(await emitStandingAnswers(w.db, new Date().toISOString()), 0, "no stored check says the approver may merge");
+  await w.db.run(w.db.k.insertInto("main.repo_permissions").values({ login: "mira", repo: "app", permission: "write", checked_at: new Date().toISOString() }));
   assert.equal(await emitStandingAnswers(w.db, new Date().toISOString()), 1);
   const answered = await loadQuestion(w.db, person);
   assert.deepEqual([answered?.state, answered?.answer?.by.via, answered?.answer?.by.login], ["answered", "auto", AUTO_RULE], "no person's answer");
@@ -102,7 +107,11 @@ test("the pass answers through the core: the part is planned, the approval and t
   const kept = answer(question({}, [KEEP]), [{ ...KEEP, chosen: true }]);
   assert.deepEqual([kept.tasks.length, kept.tasks.every((x) => !askedByPerson(x)), kept.row.droppedWork], [1, true, dropped]);
   const again = answer(question({ rule: "dropped-work", head: null } as Partial<Cause>, []), [{ word: "do", instructions: "rename it", form: "push", chosen: true }]);
-  assert.deepEqual([again.tasks.length, again.row.droppedWork], [1, null]);
+  assert.deepEqual([again.tasks.map((x) => x.trigger.owed), again.row.droppedWork], [dropped, null], "the record moves to the task that runs the work again");
+  const asker = { id: 41, item: ITEM, kind: "do", scope: "push", pushes: true, instruction: "rename it", trigger: {}, requestedBy: MIRA } as unknown as Task;
+  const rerun = applyCommands(row, [{ ...KEEP, chosen: true }], { login: AUTO_RULE, at: NOW, via: "auto" },
+    { question: question({}, [KEEP]), asker, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
+  assert.deepEqual(rerun.tasks.map((x) => [askedByPerson(x), x.trigger.owed?.by, x.trigger.owed?.words]), [[false, "mira", "rename it"]], "work of theirs that asked a question stays theirs");
   assert.deepEqual([row.approved?.login, row.approved?.head, row.seenHead], ["mira", "h0", "h0"], "nobody saw a newer head");
   const lines = await w.rows("SELECT actor, line FROM item_events WHERE number = 1 AND kind = 'answer'") as { actor: string | null; line: string }[];
   assert.equal(lines[0]?.actor ?? null, null, "the history shows AutoCraft's act, not the approver's");
