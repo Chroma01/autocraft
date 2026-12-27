@@ -6,6 +6,7 @@ import { ensureItemRow, insertQuestion, loadItemRow, loadQuestion, writeItemRow 
 import { AUTO_RULE, askedByPerson, changedSinceApproval, type Cause, type Facts, type ItemKey, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
 import type { Task } from "../src/task/contract.ts";
 import { emitStandingAnswers, standingAnswer, STANDING_ANSWERS_MAX } from "../src/item/standing.ts";
+import { sweep } from "../src/item/sweep.ts";
 import { applyCommands } from "../src/commands/apply.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { itemEvents } from "../src/dash/api/v2/events.ts";
@@ -95,7 +96,9 @@ test("the pass answers through the core: the part is planned, the approval and t
   await w.db.run(w.db.k.deleteFrom("main.repo_permissions").where("login", "=", "mira"));
   assert.equal(await emitStandingAnswers(w.db, new Date().toISOString()), 0, "no stored check says the approver may merge");
   await w.db.run(w.db.k.insertInto("main.repo_permissions").values({ login: "mira", repo: "app", permission: "write", checked_at: new Date().toISOString() }));
-  assert.equal(await emitStandingAnswers(w.db, new Date().toISOString()), 1);
+  // Only what the sweep reads counts here: its re-runs would withdraw the made-up questions.
+  const { asking } = await sweep(w.db, new Date().toISOString(), { recheckRound: async () => new Map() });
+  assert.equal(await emitStandingAnswers(w.db, new Date().toISOString(), { asking }), 1, "on what the sweep read");
   const answered = await loadQuestion(w.db, person);
   assert.deepEqual([answered?.state, answered?.answer?.by.via, answered?.answer?.by.login], ["answered", "auto", AUTO_RULE], "no person's answer");
   assert.equal((await loadQuestion(w.db, rule))?.state, "open", "the automatic rule's approval is no person's");

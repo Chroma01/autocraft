@@ -12,7 +12,7 @@ import type { Command } from "../commands/contract.ts";
 import { answersQuestion } from "../commands/apply.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { itemsInStates, loadItemRows, questionsOfMany } from "../data/item/index.ts";
-import { approverConfirmed, AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemRow, type Question } from "./contract.ts";
+import { approverConfirmed, AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Question } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
@@ -64,11 +64,15 @@ export function standingAnswer(f: Facts, before: readonly Question[]): Command[]
   return work.map((c) => (c.word === "answer" || c.word === "do" ? { ...c, chosen: true as const } : c));
 }
 
-/** Answers the open questions a person's merge approval covers (standingAnswer). Returns how many were sent. */
-export async function emitStandingAnswers(db: Db, now: string, o: { limit?: number } = {}): Promise<number> {
+/**
+ * Answers the open questions a person's merge approval covers (standingAnswer). Returns how many were sent. `asking`: the items to look
+ * at, as the sweep read them with its own work; their rows and facts are read here, so one that moved on since is left.
+ */
+export async function emitStandingAnswers(db: Db, now: string, o: { limit?: number; asking?: readonly ItemKey[] } = {}): Promise<number> {
+  if (o.asking && !o.asking.length) return 0;
   const on = await freshConfig(db, [SETTINGS.coreV2.name, SETTINGS.pipelineEnabled.name]);
   if (!on.coreV2 || !on.pipelineEnabled) return 0;
-  const asking = await itemsInStates(db, ["asking"]);
+  const asking = o.asking ? [...o.asking] : await itemsInStates(db, ["asking"]);
   if (!asking.length) return 0;
   const rows = await loadItemRows(db, asking);
   const items = asking.filter((k) => { const r = rows.get(itemId(k)); return r?.kind === "pr" && personApproved(r); });

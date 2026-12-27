@@ -110,7 +110,7 @@ export type ScopeInputs = Pick<ClaimInputs, "tracked" | "startedRefs" | "batches
 
 /**
  * The part of claimRefusal no environment changes: whether the task's repo and items let it run at all. Operator smoke tests, the
- * security fix's builds, a repo's CI (src/autoci) and the check of a merge train's car (both on by the repo's own setting) run anywhere, and a warm build in any tracked
+ * security fix's builds, a repo's CI (src/autoci), the check of a merge train's car (both on by the repo's own setting) and the lint of a commit that resolutions are made onto run anywhere, and a warm build in any tracked
  * repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch. Pipeline builds run only where
  * taskInScope says so. Pure.
  */

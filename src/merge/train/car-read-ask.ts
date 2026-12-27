@@ -38,13 +38,13 @@ export const carReadFailures = ({ repo, sha, failures }: CarReadAsk): string => 
 export const carReadInformation = ({ information }: CarReadAsk): string => information.replace(/<(?=\s*(?:\/\s*)?information\b)/gi, "&lt;");
 
 // The same answer written differently: "#41" or "41" for 41, "f1" for "F1", "0.9" for 0.9, a commit that ends in "…".
-const numberIn = (v: unknown): unknown => (typeof v === "string" && /^\s*#?\d{1,9}\s*$/.test(v) ? Number(v.replace("#", "")) : v);
-const shareIn = (v: unknown): unknown => (typeof v === "string" && /^\s*(?:0|1|[01]?\.\d+)\s*$/.test(v) ? Number(v) : v);
+export const numberIn = (v: unknown): unknown => (typeof v === "string" && /^\s*#?\d{1,9}\s*$/.test(v) ? Number(v.replace("#", "")) : v);
+export const shareIn = (v: unknown): unknown => (typeof v === "string" && /^\s*(?:0|1|[01]?\.\d+)\s*$/.test(v) ? Number(v) : v);
 const shaIn = (v: unknown): string => (typeof v === "string" ? v.trim().replace(/(?:…|\.{3})$/, "").toLowerCase() : "");
 
-type Raw = Record<string, unknown>;
-const isObject = (v: unknown): v is Raw => typeof v === "object" && v !== null && !Array.isArray(v);
-const listOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+export type Raw = Record<string, unknown>;
+export const isObject = (v: unknown): v is Raw => typeof v === "object" && v !== null && !Array.isArray(v);
+export const listOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 
 /** One cause, held to what the call was asked and shown: a cause that names anything else is unknown, and never another pull request's. */
 function causeOf(raw: Raw, ask: CarReadNames): CarReadCause {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, test } from "node:test";
 import { REPO_SETTINGS, saveSettings, setStageLimit } from "../src/data/control/index.ts";
-import { getBatch, loadTrain, openBatch, updateBatches } from "../src/data/merge/index.ts";
+import { getBatch, loadOwnIntegration, loadTrain, openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { admit, load, loadTrainHealth, setEngine, store, type Loaded } from "../src/data/train/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
@@ -15,7 +15,7 @@ import type { Parts } from "../src/train/parts.ts";
 import type { Act, Result, Rows } from "../src/train/io.ts";
 import { learned, withRequired, type Ran } from "../src/train/expected.ts";
 import { toldOf } from "../src/train/told.ts";
-import type { Action, Answer, Built, Car, Check, PrRead } from "../src/train/types.ts";
+import type { Action, Answer, Built, Car, Check, Own, PrRead } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 import { computeChecks } from "../src/health-checks.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
@@ -32,9 +32,12 @@ const known = <T>(value: T): Answer<T> => ({ is: "known", value });
 const hash = (...parts: unknown[]) => createHash("sha1").update(JSON.stringify(parts)).digest("hex");
 const ENTRY = "in ('waiting','riding')";
 
+/** A read of a PR that nothing keeps from landing. */
+const prRead = ({ sha }: { sha: string }, at: number): PrRead => ({ at, state: "open", draft: false, base: "main", head: sha, hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) });
+
 /** GitHub, git and CI: a car's branch gets a pull request, its check succeeds unless `red` says otherwise, and a merge merges. */
 function outside(o: { red?: (sha: string) => boolean } = {}) {
-  const pulls = new Map<string, { number: number; state: "open" | "merged"; openedAt: number; lacked: Answer<"nothing"> }>();
+  const pulls = new Map<string, { number: number; state: "open" | "merged"; openedAt: number; lacked: Answer<"nothing">; theirs?: true }>();
   const heads = new Map<number, string>();
   const merged: string[] = [], opened: string[] = [], jobs = new Set<string>();
   const main = { sha: "main0", tree: "tree-main0" };
@@ -69,9 +72,7 @@ function outside(o: { red?: (sha: string) => boolean } = {}) {
       return [...results, ...rows.unsent.map((r) => ({ is: "sent", key: r.key }) as const)];
     },
   };
-  const read = (e: { pr: number; sha: string }): PrRead => ({
-    at: gh.now, state: "open", draft: false, base: "main", head: heads.get(e.pr) ?? e.sha, hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false),
-  });
+  const read = (e: { pr: number; sha: string }): PrRead => ({ ...prRead(e, gh.now), head: heads.get(e.pr) ?? e.sha });
   const parts: Parts = {
     act, now: () => gh.now, strict: async () => known(false),
     world: {
@@ -84,6 +85,12 @@ function outside(o: { red?: (sha: string) => boolean } = {}) {
   };
   return { gh, parts };
 }
+
+/** What is read of a PR whose own CI passed. */
+const ownOf = (sha: string, number: number, more: Partial<Own> = {}): Own => ({
+  head: sha, base: "main", turned: false, shared: false, checks: [{ name: "test", app: "github-actions", attempts: [{ n: 1, state: "success", startedAt: 1, endedAt: 2, failure: null }] }], pulled: ["test"], onto: "main0", tested: "t0", files: [sha], since: [],
+  tip: { sha, tree: `tree-${sha}`, pull: known({ number, state: "open", openedAt: 1, lacked: known("content"), theirs: true }), conflict: known(false), behind: known("content") }, from: { sha: "old0", tree: "tree-old0" }, ...more,
+});
 
 /** Repo "app" with approved PRs in the core's merge queue. */
 async function setup(numbers: number[], engine: "old" | "shadow" | "new") {
@@ -204,6 +211,75 @@ test("a process that dies after the intents, at any step, changes nothing about 
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merges"), 2);
 });
 
+/** The world as `outside` has it with fresh reads of the PRs, and what is read of those whose own CI passed. */
+const withOwn = (parts: Parts): Parts["world"] => ({ read: async (rows, now) => ({
+  ...await parts.world.read(rows, now), prs: Object.fromEntries(rows.entries.map((e) => [e.id, known({ ...prRead(e, now), hold: rows.standing[e.id]?.hold ?? null, approval: rows.standing[e.id]?.approval ?? "stands" as const })])), ...(rows.asksOwn && { own: Object.fromEntries(rows.asksOwn.map(({ entry, shared }) => { const { pr, sha } = rows.entries.find(({ id }) => id === entry)!; return [entry, known(ownOf(sha, pr, { shared: shared === true }))]; })) }),
+}) });
+
+test("a PR that lands on its own CI lands once, wherever the process stops", async () => {
+  for (const [at, acts] of [[0, false], [1, false], [1, true], [2, false], [2, true]] as const) {
+    current?.close();
+    const w = await setup([1], "new"), { gh, parts } = outside();
+    gh.pulls.set("sha1", { number: 1, state: "open", openedAt: 1, lacked: known("nothing"), theirs: true });
+    const world = withOwn(parts);
+    for (let i = 0; i < 5; i++) {
+      const dies: Act = { perform: async (...given) => { if (acts) await parts.act.perform(...given); throw new Error("killed"); } };
+      await passes(w, { ...parts, world, act: i === at ? dies : parts.act }, gh, 1).catch((e: Error) => assert.equal(e.message, "killed"));
+    }
+    const rows = await w.db.prepare("SELECT c.state, c.tip_sha, b.pr_number, b.state AS shown, t.branch FROM train_cars c JOIN merge_batches b ON b.train_car = c.id JOIN train_tips t ON t.sha = c.tip_sha").all();
+    assert.deepEqual([gh.merged, gh.opened, rows.map((r) => ({ ...r })), await count(w, "SELECT COUNT(*) AS n FROM merges")], [["sha1"], [], [{ state: "landed", tip_sha: "sha1", pr_number: null, shown: "merged", branch: 0 }], 1], `${at} ${acts}`);
+  }
+});
+
+test("a push, a hold or a withdrawn approval in the last second keeps a PR from landing on its own CI, and nothing of the contributor's is touched", async () => {
+  type Late = (w: World, pull: { head: string; state: string }) => Promise<unknown> | void;
+  const push: Late = (_, pull) => { pull.head = hash("newer"); };
+  const cases: { name: string; reads?: Late; writes?: Late; puts: number; lands?: true }[] = [
+    { name: "nothing happens", puts: 1, lands: true },
+    { name: "a push before the PR is read", reads: push, puts: 0 },
+    { name: "a push after that", writes: push, puts: 1 },
+    { name: "a hold", reads: (w) => w.db.prepare("UPDATE item_state SET state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, parked_kind = 'hold', parked_by = 'ola', parked_at = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL").run(T0), puts: 0 },
+    { name: "the approval is withdrawn", reads: (w) => w.db.prepare("UPDATE item_state SET goal = NULL, approved_by = NULL, approved_at = NULL, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL").run(), puts: 0 },
+  ];
+  for (const { name, reads, writes, puts, lands } of cases) {
+    current?.close();
+    const w = await setup([1], "new"), { gh, parts } = outside(), sha = hash("pr"), head = hash("main"), pull = { head: sha, state: "OPEN" }, sent: string[] = [];
+    await w.db.prepare("UPDATE item_state SET merge_head = ?, accepted_head = ?, wait_detail = ?").run(sha, sha, JSON.stringify({ head: sha, running: [], failed: [] }));
+    await w.db.prepare("UPDATE items SET head_oid = ?").run(sha);
+    await w.db.prepare("UPDATE outside_reads SET head = ?").run(sha);
+    const exec: Reach["exec"] = async (cmd, args) => {
+      const what = `${cmd} ${args.join(" ")}`;
+      if (/git\/ref\/heads\/main$/.test(what)) return { code: 0, stdout: JSON.stringify({ object: { sha: head } }), stderr: "" };
+      sent.push(what);
+      if (!/-X PUT .*pulls\/1\/merge/.test(what)) return { code: 0, stdout: "{}", stderr: "" };
+      await writes?.(w, pull);
+      if (!what.includes(`sha=${pull.head}`)) return { code: 1, stdout: "", stderr: "gh: Head branch was modified (HTTP 409)" };
+      pull.state = "MERGED";
+      return { code: 0, stdout: '{"merged":true}', stderr: "" };
+    };
+    const querier = { async query(text: string) {
+      assert.match(text, /own: pullRequest\(number: 1\)/);
+      await reads?.(w, pull);
+      return { repository: { own: { number: 1, state: pull.state, headRefOid: pull.head, baseRefName: "main", isCrossRepository: true } } };
+    } };
+    const reach = { db: w.db, exec, querier, git: { repo: "app", contains: async () => known(true), commitOf: async (at: string) => known({ sha: at, tree: "t" }), keepHead: async () => {} }, log: () => {} } as unknown as Reach, own = withOwn(parts), others: string[] = [];
+    const world = { read: async (rows: Rows, now: number) => {
+      const seen = await own.read(rows, now), state = pull.head !== sha ? "closed" as const : pull.state === "MERGED" ? "merged" as const : "open" as const;
+      return { ...seen, head: known({ sha: head, tree: "t" }), tips: seen.tips.map((tip) => (tip.sha === sha ? { ...ownOf(sha, 1).tip, checks: known(ownOf(sha, 1).checks), pull: known({ number: 1, state, openedAt: 1, lacked: known("content" as const), theirs: true as const }) } : tip)) };
+    } };
+    const real = actOf({ reach, writer: { mint: async () => "ghs_app" } });
+    const act: Act = { perform: async (actions, rows, now, wake) => {
+      others.push(...actions.flatMap((a) => ("sha" in a && a.do !== "merge" ? [a.do] : [])));
+      return [...await real.perform(actions.filter((a) => a.do === "merge" || a.do === "cars"), { ...rows, unsent: [] }, now, wake), ...await parts.act.perform(actions.filter((a) => a.do !== "merge"), rows, now, wake)];
+    } };
+    await passes(w, { ...parts, world, act }, gh, lands ? 5 : 3);
+    const cars = await w.db.prepare("SELECT state, end_cause FROM train_cars").all();
+    assert.deepEqual([pull.state, cars.map((r) => ({ ...r }))], lands ? ["MERGED", [{ state: "landed", end_cause: null }]] : ["OPEN", [{ state: "retired", end_cause: "not landed" }]], name);
+    assert.deepEqual([sent.filter((what) => /-X PUT/.test(what)).length, sent.filter((what) => !/-X PUT/.test(what)), others], [puts, [], []], `${name}: no run, branch or pull request is changed but by the merge`);
+    assert.equal((await loadOwnIntegration(w.db, ["app"])).size, 0, `${name}: it does not count as a pull request of ours`);
+  }
+});
+
 test("a hold takes the PR out with a reason and rebuilds its car without it; released, it comes back as a new entry", async () => {
   const w = await setup([1, 2], "new");
   const { gh, parts } = outside({ red: () => false });
@@ -304,7 +380,7 @@ test("the shadow judges once whether a PR that landed alone, or one that waits, 
     asked.push(rows.asksOwn);
     return { ...await read(rows, now), own: Object.fromEntries((rows.asksOwn ?? []).map(({ entry, shared, onto }) => {
       const { sha } = rows.entries.find(({ id }) => id === entry)!;
-      return [entry, known({ head: sha, base: "main", turned: false, shared, checks: [{ name: "test", app: "github-actions", attempts: [{ n: 1, state: "success" as const, startedAt: 1, endedAt: 2, failure: null }] }], pulled: ["test"], onto: onto ?? "main1", tested: "t0", files: [sha], since: late.has(sha) ? [sha] : [] })];
+      return [entry, known(ownOf(sha, entry, { shared: shared === true, onto: onto ?? "main1", since: late.has(sha) ? [sha] : [] }))];
     })) };
   } };
   const own = async () => (await w.db.prepare("SELECT target, details FROM audit WHERE action = 'merge-train-shadow' AND target <> 'app' ORDER BY target").all<{ target: string; details: string }>())

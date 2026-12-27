@@ -165,7 +165,7 @@ function resultStatements(m: Maker, rows: Rows, all: readonly Result[], now: num
   const gone = those(all, "branch gone").map((r) => r.sha);
   const facts = (list: readonly Tip[]) => list.map(({ sha, tree, ...answers }) => ({ sha, tree, answers: JSON.stringify(answers) }));
   const TIP = { sha: "text", tree: "text", answers: "text" } as const;
-  const pulls = changed.flatMap((t) => (t.pull.is === "known" && t.pull.value ? [{ key: t.sha, number: t.pull.value.number, opened: iso(t.pull.value.openedAt) }] : []));
+  const pulls = changed.flatMap((t) => (t.pull.is === "known" && t.pull.value && !t.pull.value.theirs ? [{ key: t.sha, number: t.pull.value.number, opened: iso(t.pull.value.openedAt) }] : []));
   const durable: Query[] = [
     ...update("train_jobs", "key", jobs.map((r) => ({ key: r.key, result: JSON.stringify(r.result) })), { key: "text", result: "text" }, (eb) => ({ result: eb.ref("v.result") }), (q) => q.where("train_jobs.result", "is", null)),
     ...insert("train_tips", pushed.map(({ sha, tree }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch: 1 })), { ...TIP, branch: "bigint" }, (oc) => oc.columns(["repo", "sha"]).doUpdateSet({ branch: 1 })),

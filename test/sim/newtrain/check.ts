@@ -1,6 +1,7 @@
 // What must hold, judged by the world and never by what the train believes. The numbers are the invariants of section 9.1 of the design.
 import type { Action, Car, Check, Entry, Snapshot } from "../../../src/train/types.ts";
 import { checkOf, isCarCheck, isOfCheck } from "../../../src/train/car-check-rules.ts";
+import { isDirect } from "../../../src/train/io.ts";
 import { CONFIDENT } from "../../../src/train/view.ts";
 import type { Sim } from "./act.ts";
 import { HOUR, MIN, type Defect } from "./world.ts";
@@ -9,7 +10,7 @@ export type Broken = { rule: string; at: number; text: string };
 /** The longest a stale answer lags behind, with the minute a read counts as fresh and the step itself. */
 const LAG = 10 * MIN;
 const REASONS = ["held", "closed", "draft", "changes requested", "approval gone", "base changed", "superseded", "conflict", "culprit"];
-const CAUSES = ["member out", "car below replaced", "split", "conflict", "probe read"];
+const CAUSES = ["member out", "car below replaced", "split", "conflict", "probe read", "not landed"];
 const ONCE = ["out", "landed outside", "cars", "landed", "admit again", "job", "verdict", "tell"];
 
 export class Checker {
@@ -20,6 +21,8 @@ export class Checker {
   losses = 0;
   outs: Record<string, number> = {};
   longestIdle = 0;
+  /** Pull requests that landed without a car. */
+  alone = 0;
   /** Named by a wrong verdict of the model: these must be cleared. */
   readonly wronged: Entry[] = [];
   readonly wrongedByPods: Entry[] = [];
@@ -85,6 +88,7 @@ export class Checker {
         for (const car of cars) for (const id of car.members) if (!world.main.some((m) => world.contains(m.commit, sim.entries.get(id)!.sha))) this.fail("7 landed", `entry ${id} of car ${car.id} was never merged`);
         const landed = cars.flatMap((c) => c.members).map((id) => sim.entries.get(id)!).filter((e) => e.state === "riding");
         this.landings.push({ at: now, prs: landed.length });
+        this.alone += cars.filter((car) => this.isOwn(car)).length;
         this.waited.push(...landed.map((e) => now - e.approval.at));
         if (landed.length) this.idleSince = null;
       }
@@ -150,6 +154,8 @@ export class Checker {
         : cause === "car below replaced" ? car.parent !== null && retired.has(car.parent)
         : cause === "conflict" ? together || mixed || empty || heads.some((h) => world.apart(world.get(car.tip.sha).has, h.has) || (bottom && [bottom.on, ...snapshot.cars.flatMap((c) => c.sync?.sha ?? [])].some((sha) => !world.contains(h, sha))))
         : cause === "probe read" ? car.kind === "probe"
+        // Its merge may have arrived although the answer was an error, and an old answer still shows the pull request open.
+        : cause === "not landed" ? this.isOwn(car) && !world.contains(world.head(now - LAG), car.tip.sha)
         : world.checks(car.tip.sha, now).some((c) => c.attempts.some((a) => a.state === "failed" || a.state === "timed out" || a.state === "cancelled"));
       if (!CAUSES.includes(cause) || !real) this.fail("6 cause", `car ${id} is retired as "${cause}", which is not true`);
     }
@@ -166,6 +172,11 @@ export class Checker {
    */
   private contents(car: Car, find: (id: string) => Car | undefined): void {
     const { world, entries } = this.sim;
+    // One that lands without a car is the commit of its only member, and nothing else is under way.
+    if (this.isOwn(car)) {
+      if (car.state !== "landing" || car.parent !== null || this.sim.liveCars().some((c) => c.kind === "train" && c.id !== car.id)) this.fail("1 contents", `car ${car.id} is a contributor's commit, and is tested or lands beside others`);
+      return;
+    }
     let bottom = car;
     const members = [...car.members];
     let kept = false;
@@ -180,6 +191,20 @@ export class Checker {
     const list = (shas: string[]) => (kept ? shas.toSorted() : shas).join();
     if (list(merged.filter((sha) => !world.contains(root, sha))) !== list(wanted))
       this.fail("1 contents", `car ${car.id} and those below name ${wanted.length} members, its commit merges ${merged.length}, or in another order`);
+  }
+
+  private isOwn(car: Car): boolean {
+    return isDirect(car, car.members.map((id) => this.sim.entries.get(id)!));
+  }
+  /** Nothing but the merge is ever done about a contributor's commit. */
+  touching(what: string, sha: string): void {
+    if (this.sim.world.ownRuns.has(sha)) this.fail("15 theirs", `"${what}" of ${sha}, the commit of a contributor's pull request`);
+  }
+  /** What the default branch changed since the commit that the pull request was tested with, as far as anybody can know it by now, is not in a file of its. */
+  private sharesNothing(car: Car, known: bigint): void {
+    const { world } = this.sim, tip = world.get(car.tip.sha), run = world.ownRuns.get(car.tip.sha);
+    const mine = new Set(world.filesOf(tip.has & ~known)), both = run ? world.filesOf(known & ~run.base.has).filter((file) => mine.has(file)) : ["nothing was tested"];
+    if (both.length) this.fail("16 shared file", `car ${car.id} lands without a car, and the default branch changed ${both.join(", ")} since its CI ran`);
   }
 
   /** After every transaction. */
@@ -224,6 +249,11 @@ export class Checker {
     }
     const root = new Set(chain.flatMap((c) => [c.base.tree, world.get(c.on).tree, ...(c.sync ? [c.sync.tree] : [])]));
     const checks = world.checks(car.tip.sha, now);
+    if (this.isOwn(car)) {
+      this.sharesNothing(car, world.head(now - (sim.faults.on.has("stale") ? LAG : 1.5 * MIN)).has);
+      if (sim.train.expected.some((want) => checks.find((c) => c.name === want.name && c.app === want.app)?.attempts.at(-1)?.state !== "success")) this.fail("3 green", `car ${car.id} lands on a CI that is not green`);
+      return;
+    }
     for (const want of sim.train.expected) {
       const last = checks.find((c) => c.name === want.name && c.app === want.app)?.attempts.at(-1);
       if (last?.state === "success") continue;

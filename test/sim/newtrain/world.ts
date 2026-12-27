@@ -57,7 +57,11 @@ const JOBS = [
 export const TEST_JOBS = ["test-1", "test-2", "test-3", "windows"];
 export const EXPECTED = JOBS.map((j) => ({ name: j.name as string, app: APP, usualMs: j.min * MIN }));
 
-export type WorldOptions = { seed: string; waitMs: number; machines: number; strict: boolean };
+/** The run of a contributor's own pull request: GitHub tested its commit merged with `base`, the default branch of a while before. */
+export type OwnRun = { at: number; base: GitCommit; checks: Check[] };
+
+/** `ownCi`: pull requests have runs of their own, so that they may land without a car. */
+export type WorldOptions = { seed: string; waitMs: number; machines: number; strict: boolean; ownCi?: boolean };
 /** What breaks a job instead of its content. */
 export type Infra = (sha: string, job: string, n: number, start: number) =>
   { kind: "setup" | "hang" | "cancelled" | "absent" } | { kind: "flaky"; test: string } | null;
@@ -69,6 +73,7 @@ export class World {
   readonly clashes: Clash[] = [];
   readonly prs = new Map<number, Pr>();
   readonly runs = new Map<string, Run>();
+  readonly ownRuns = new Map<string, OwnRun>();
   readonly pulls: CarPull[] = [];
   readonly main: { at: number; commit: GitCommit }[] = [];
   readonly branches = new Set<string>();
@@ -216,7 +221,36 @@ export class World {
   }
   change(pr: Pr, at: number, patch: Partial<PrState>): void {
     pr.log.push({ ...this.state(pr), ...patch, at });
+    if (patch.approval && this.options.ownCi) this.testOwn(pr, patch.approval.sha, at);
     this.notify(pr.n, at);
+  }
+  /** Its CI has ended when it is approved. What GitHub merged it with may be up to 40 min older than that. */
+  private testOwn(pr: Pr, sha: string, at: number): void {
+    if (this.ownRuns.has(sha)) return;
+    const base = this.head(at - roll(`${this.options.seed} own ${sha}`) * 40 * MIN), { has } = this.get(sha), broken = this.broken(has | base.has);
+    const clashes = this.apart(has, base.has);
+    this.ownRuns.set(sha, { at, base, checks: clashes ? [] : JOBS.map(({ name }): Check => {
+      const tests = broken.filter((d) => d.check === name).map((d) => d.test);
+      // Without the craft-libs commit it needs, it does not build.
+      const failed = tests.length > 0 || (name === "build" && pr.needsPin !== null && !this.contains(this.get(sha), pr.needsPin));
+      return { name, app: APP, attempts: [{ n: 1, state: failed ? "failed" : "success", startedAt: at - HOUR, endedAt: at, failure: failed ? { is: "known", value: { stage: "build", tests, complete: false } } : null }] };
+    }) });
+  }
+  /** The files of these commits: one of its own for each, and one for each defect or conflict that takes several. */
+  filesOf(commits: bigint): string[] {
+    const own = [...this.commits.values()].filter(({ bit }) => (commits & bit & this.content) !== 0n).map(({ sha }) => sha);
+    const isMany = (needs: bigint) => (needs & (needs - 1n)) !== 0n;
+    return [...own, ...this.defects.filter(({ needs }) => isMany(needs) && (needs & commits) !== 0n).map(({ test }) => test), ...this.clashes.filter(({ a, b }) => ((a | b) & commits) !== 0n).map(({ key }) => key)];
+  }
+  /** GitHub merges a contributor's pull request, if it is still at this commit. */
+  mergeOwn(pr: Pr, sha: string, at: number): string | null {
+    const { state, base, head } = this.state(pr), tip = this.get(sha), main = this.head();
+    if (state !== "open" || base !== "main") return "the pull request is not open";
+    if (head !== sha) return "the head branch was modified";
+    if (this.apart(tip.has, main.has)) return "the pull request conflicts with the base";
+    if (this.options.strict && (main.has & ~tip.has) !== 0n) return "the head branch is not up to date with the base branch";
+    this.moveMain(this.commit(`merge-${sha}-${this.main.length}`, main.has | tip.has, false), at);
+    return null;
   }
   /** One complete read as it was at `at`, for an entry. */
   read(entry: Entry, at: number): PrRead {
@@ -390,7 +424,8 @@ export class World {
     this.stats.cancelledMs += at - run!.at;
   }
   checks(sha: string, at: number): Check[] {
-    const run = this.runs.get(sha);
+    const run = this.runs.get(sha), theirs = this.ownRuns.get(sha);
+    if (!run && theirs) return theirs.at <= at ? theirs.checks : [];
     if (!run || run.at > at) return [];
     const own = [...run.jobs].map(([name, list]): Check => ({
       name, app: APP, workflow: ".github/workflows/ci.yml",

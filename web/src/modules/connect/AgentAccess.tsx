@@ -29,6 +29,10 @@ const claudeCommand = (url: string, token: string, service: Service) =>
   `claude mcp add --scope user --transport http autocraft ${url} ${Object.entries(headersOf(token, service)).map(([k, v]) => `--header "${k}: ${v}"`).join(" ")}`;
 const jsonConfig = (url: string, token: string, service: Service) => JSON.stringify({ mcpServers: { autocraft: { type: "http", url, headers: headersOf(token, service) } } }, null, 2);
 
+/** The entry in Codex's `~/.codex/config.toml`: `codex mcp add` has no option for headers. */
+const codexConfig = (url: string, token: string, service: Service) =>
+  `[mcp_servers.autocraft]\nurl = ${JSON.stringify(url)}\nhttp_headers = { ${Object.entries(headersOf(token, service)).map(([k, v]) => `${JSON.stringify(k)} = ${JSON.stringify(v)}`).join(", ")} }`;
+
 const row = "flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-3 py-2 last:border-0";
 const facts = "text-xs text-ink/55";
 
@@ -169,7 +173,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   );
 }
 
-/** The command that adds the MCP Connector to Claude Code, and the JSON other clients take; with a service token, its two header values. */
+/** The command that adds the MCP Connector to Claude Code, the config for Codex, and the JSON other clients take; with a service token, its two header values. */
 function Snippets({ url, token, service }: { url: string; token: string; service?: Service }) {
   return (
     <div className="space-y-2">
@@ -183,6 +187,10 @@ function Snippets({ url, token, service }: { url: string; token: string; service
       <div className="space-y-1">
         <div className="text-xs font-medium text-ink/65">Claude Code</div>
         <CodeBlock compact title="Claude Code command" text={claudeCommand(url, token, service)} />
+      </div>
+      <div className="space-y-1">
+        <div className="text-xs font-medium text-ink/65">{t("Codex (add to ~/.codex/config.toml)")}</div>
+        <CodeBlock compact title="Codex config" text={codexConfig(url, token, service)} />
       </div>
       <div className="space-y-1">
         <div className="text-xs font-medium text-ink/65">{t("Other MCP clients (JSON config)")}</div>

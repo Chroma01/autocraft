@@ -2,14 +2,23 @@
 import type { Car } from "./types.ts";
 import { stillFails } from "./checks.ts";
 import { landingBar } from "./eligible.ts";
+import { isDirect } from "./io.ts";
+import { ownAlone } from "./own.ts";
+import { isLong } from "./retry.ts";
 import { baseUnknown, entryOf, isOut, mayTry, no, pullOf, readOf, riders, tell, yes, type View } from "./view.ts";
 
-/** A merge was asked for: did it happen? The pull request's own state is the only proof. */
+/** Whether the default branch has the commit of a car that lands without being one: GitHub may still show its pull request open. */
+function isThere(v: View, { car, tip }: View["line"][number]): boolean {
+  if (!isDirect(car, v.s.entries)) return false;
+  return yes(tip?.inDefault) || yes(readOf(v, car.members[0]!)?.inDefault);
+}
+
+/** A merge was asked for: did it happen? The pull request's own state is the proof, and for a contributor's commit the default branch too. */
 export function finishLanding(v: View): boolean {
-  const merged = v.line.findLastIndex(({ tip }) => pullOf(tip)?.state === "merged");
+  const merged = v.line.findLastIndex((one) => pullOf(one.tip)?.state === "merged" || isThere(v, one));
   if (merged >= 0) {
     const cars = v.line.slice(0, merged + 1).map(({ car }) => car);
-    v.acts.push({ do: "landed", cars: cars.map((car) => car.id), why: `the pull request of ${cars.at(-1)?.tip.sha} is merged` });
+    v.acts.push({ do: "landed", cars: cars.map((car) => car.id), why: `${cars.at(-1)?.tip.sha} is merged` });
     for (const id of cars.flatMap((car) => riders(v, car))) {
       const [entry, read] = [entryOf(v, id), readOf(v, id)];
       if (!entry || !read || read.state === "merged" || read.head === entry.sha) continue;
@@ -17,23 +26,39 @@ export function finishLanding(v: View): boolean {
     }
     return true;
   }
-  const at = v.line.findIndex(({ car }) => car.state === "landing");
+  const at = v.line.findIndex(({ car }) => car.state === "landing" || isDirect(car, v.s.entries));
   const landing = v.line[at];
   if (!landing) return false;
-  if (landing.tip?.pull.is !== "known") return true;
-  const back = (why: string) => v.acts.push({ do: "car state", car: landing.car.id, to: "testing", why });
+  // One that lands on a PR's own CI is never tested here: it ends, and its PR goes by car.
+  const own = isDirect(landing.car, v.s.entries) ? entryOf(v, landing.car.members[0]!) : undefined;
   const last = v.s.waits.find((one) => one.what === `merge:${landing.car.id}`)?.last;
-  const rule = mayLand(v, at);
   const due = mayTry(v, `merge:${landing.car.id}`);
+  const back = (why: string) => {
+    if (!own) v.acts.push({ do: "car state", car: landing.car.id, to: "testing", why });
+    // GitHub may still carry out a merge whose answer nobody has. Once the merge is due again, this step's read of the pull request shows it.
+    else if (due || last?.is === "refused") v.acts.push({ do: "cars", retire: [{ car: landing.car.id, cause: "not landed" }], insert: [], waiting: riders(v, landing.car), losses: 0, why });
+  };
+  if (landing.tip?.pull.is !== "known") {
+    // GitHub may never show it again, as when its author's account is gone. Then only the default branch can tell.
+    if (own && no(landing.tip?.inDefault) && isLong(v.s.waits.find(({ what }) => what === `pull:${landing.car.tip.sha}`), v.now)) back("GitHub has not shown its pull request for long, and the default branch does not have its commit");
+    return true;
+  }
+  const rule = mayLand(v, at);
   if (last?.is === "refused") back(`GitHub refused the merge: ${last.text}`);
-  else if (rule.is === "no") back(rule.why);
-  else if (rule.is === "stale") readAgain(v, landing.car, rule.entries);
+  else if (rule.is === "no") back(own && pullOf(landing.tip)?.state === "closed" ? "its pull request is closed or no longer at the approved commit" : rule.why);
+  else if (rule.is === "stale") readAgain(v, `read:${landing.car.id}`, `car ${landing.car.id}`, rule.entries);
   else if (rule.is === "unknown" && due) back("it is not merged, and something it needs cannot be read now");
-  else if (rule.is === "yes" && due) merge(v, landing.car, rule, "the merge was asked for and has not happened");
+  else if (rule.is === "yes" && due) {
+    // The default branch may have moved since. Its CI is read once the merge is due again: until then the next step decides.
+    const still = own && ownAlone(v.s, own, v.now);
+    if (own && !v.s.own?.[own.id]) return true;
+    if (still && still.is !== "yes") back(still.is === "car" ? still.why : "its PR was read too long ago");
+    else merge(v, landing.car, rule, "the merge was asked for and has not happened");
+  }
   return true;
 }
 
-type Landing = { is: "yes"; pull: number; over: string[] } | { is: "no"; why: string } | { is: "stale"; entries: number[] } | { is: "unknown"; why: string };
+export type Landing = { is: "yes"; pull: number; over: string[] } | { is: "no"; why: string } | { is: "stale"; entries: number[] } | { is: "unknown"; why: string };
 
 /**
  * Whether the default branch still has every failure that this car is passed over. By a head that has moved since, only a full run of that
@@ -95,14 +120,14 @@ export function mayLand(v: View, at: number): Landing {
   return stale.length ? { is: "stale", entries: stale } : { is: "yes", pull: pull.number, over: one.reading.over.map(({ check }) => check) };
 }
 
-function readAgain(v: View, car: Car, entries: number[]): boolean {
-  const wait = `read:${car.id}`;
+/** `what`: what passes, and would land if these reads were not older than a minute. */
+export function readAgain(v: View, wait: string, what: string, entries: number[]): boolean {
   if (!mayTry(v, wait)) return false;
-  v.acts.push({ do: "read", entries, wait, why: `car ${car.id} passes, and these reads are older than a minute` });
+  v.acts.push({ do: "read", entries, wait, why: `${what} passes, and these reads are older than a minute` });
   return true;
 }
 
-function merge(v: View, car: Car, rule: Landing & { is: "yes" }, why: string): void {
+export function merge(v: View, car: Car, rule: Landing & { is: "yes" }, why: string): void {
   v.acts.push({ do: "merge", car: car.id, pull: rule.pull, sha: car.tip.sha, over: rule.over, onto: v.s.head.is === "known" ? v.s.head.value.sha : null, wait: `merge:${car.id}`, why });
 }
 
@@ -111,7 +136,7 @@ export function land(v: View): boolean {
   for (const [at, { car }] of [...v.line.entries()].toReversed()) {
     if (!mayTry(v, `merge:${car.id}`)) continue;
     const rule = mayLand(v, at);
-    if (rule.is === "stale" && readAgain(v, car, rule.entries)) return true;
+    if (rule.is === "stale" && readAgain(v, `read:${car.id}`, `car ${car.id}`, rule.entries)) return true;
     if (rule.is !== "yes") continue;
     const why = rule.over.length ? `passes; ${rule.over.join(", ")} failed only as the default branch does` : "every expected check succeeded";
     v.acts.push({ do: "car state", car: car.id, to: "landing", why });

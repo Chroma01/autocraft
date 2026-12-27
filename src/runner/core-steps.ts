@@ -1212,7 +1212,7 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   const eligible = await emitAutoEligible(db, now, { idle }).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
   await emitAutoReview(db, now, { idle }).catch((e) => (log(`automatic review: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Questions a person's merge approval already answers (src/item/standing.ts).
-  const standing = await emitStandingAnswers(db, now).catch((e) => (log(`standing answers: ${e instanceof Error ? e.message : String(e)}`), 0));
+  const standing = await emitStandingAnswers(db, now, { asking: r.asking }).catch((e) => (log(`standing answers: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));

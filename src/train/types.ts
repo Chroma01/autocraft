@@ -1,5 +1,6 @@
 // The objects of the merge train, what one step knows, and what it can do. All rows belong to one repository; times are ms.
 import type { CarReadAnswer, CarReadFailure, CarReadNames } from "../merge/train/car-read-ask.ts";
+import type { LineLookAnswer, LineLookNames } from "../merge/train/line-look-ask.ts";
 
 /** What the outside said. Unknown is every answer that is not a complete yes or no, also one older than what we know. */
 export type Answer<T> = { is: "known"; value: T } | { is: "refused"; reason: string } | { is: "unknown"; why: string };
@@ -21,7 +22,8 @@ export type Entry = {
   cleared: string[];
 };
 
-export type RetireCause = "member out" | "car below replaced" | "split" | "conflict" | "probe read";
+/** "Not landed": the car was one PR at its own commit (io.ts isDirect), and did not land. */
+export type RetireCause = "member out" | "car below replaced" | "split" | "conflict" | "probe read" | "not landed";
 export type Commit = { sha: string; tree: string };
 
 /** A fixed list of entries merged in order. Only state and endCause ever change. A probe is no part of the line and its parent is null. */
@@ -62,8 +64,10 @@ export type Check = { name: string; app: string; attempts: Attempt[]; workflow?:
  * What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on.
  * `lacked`: what the default branch had when the pull request was opened and the commit lacks. GitHub tests the two merged.
  * `turned`: somebody turned one of its pull requests to another branch, so its runs may have tested it merged with that one.
+ * `theirs`: it is the pull request of an entry that lands at its own commit (io.ts isDirect), not one opened for a car: only its merge is ours.
+ * It counts as closed when it is at another commit or for another branch.
  */
-export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content">; turned?: true };
+export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content">; turned?: true; theirs?: true };
 
 /** What is known about one commit. Cars with the same tip share it. */
 export type Tip = Commit & {
@@ -75,19 +79,25 @@ export type Tip = Commit & {
   behind: Answer<"nothing" | "commits" | "content">;
   /** For each list of `paths` in Train.expected: whether the car changes a file that fits, against the default branch when that was at `head`. None: not known. */
   touches?: { paths: string[]; head: string; any: boolean }[];
+  /** Whether the default branch has it, as read in this step. Only of a commit that lands without a car (Pull.theirs), and never stored. */
+  inDefault?: Answer<boolean>;
 };
 
 /** What is known of an entry's own commit and its pull request, for a landing without a car (own.ts). */
 export type Own = {
   /** The PR now: its head, the branch it is for, and whether it was ever for another one. */
   head: string; base: string; turned: boolean;
-  /** The commit is the head of a second open PR too: a run may be of that one. */
+  /** The commit is the head of a second PR too, and a run may be of that one: it is open, or it was and no log says what was tested. */
   shared: boolean;
   checks: Check[];
   /** The names of the Actions checks that succeeded in a run for the event `pull_request`. */
   pulled: string[];
   /** The commit of the default branch it is judged against, and the one that its CI tested it merged with; null: not known. */
   onto: string; tested: string | null;
+  /** What a log of its CI says it tested, where that is not this commit merged with one of the default branch. */
+  strange?: string;
+  /** Its commit as a car of one would have it, and the commit where it left the default branch. */
+  tip: Omit<Tip, "checks" | "touches">; from: Commit;
   /** The files it changes, and those that the default branch changed up to `onto`: since `tested`, or if that is null since the two parted. */
   files: string[]; since: string[];
 };
@@ -119,6 +129,25 @@ export type CarReadCall = { call: number } & CarReadNames;
  */
 export type CarRead = { call: number | null; failures: Pick<CarReadFailure, "id" | "check" | "test">[] } & ({ answer: CarReadAnswer } | { answer: null; why: string });
 
+/** What a look at the whole line is about (line-look-rules.ts). The key names what happened, so that it is asked about once. */
+export type LineEvent = { key: string; at: number } & (
+  | { what: "car failed"; sha: string }
+  /** `failure`: check and test, as failuresIn gives them. `before`: earlier cars that failed with it. */
+  | { what: "same failure"; failure: string; sha: string; before: string[] }
+  | { what: "short car"; car: string; members: number; carSize: number }
+  | { what: "nothing lands"; since: number; usualMs: number }
+);
+/** The model call that a look has made, when, what its reply is read against, and the other looks whose events it was asked about too. */
+export type LineLookCall = { call: number; at: number; together: string[] } & LineLookNames;
+/** What a look at the line came to (line-look.ts). `answer` null: there is none, for the reason in `why`; `with`: another look has it. */
+export type LineLook = { call: number | null } & ({ answer: LineLookAnswer } | { answer: null; why: string; with?: string });
+/**
+ * What the rule for a look needs beside the rest (src/data/train/line-look.ts). `asked`: the keys of the events that were asked about. `read`:
+ * the tips of the cars whose read has just ended, with or without an answer. `landed`: when cars landed, newest first. `aside`: approved PRs
+ * that are on hold or have an open question.
+ */
+export type LineFacts = { asked: string[]; read: string[]; landed: number[]; aside: number };
+
 export type Train = {
   /** Goes up with every write, so a car made at a version has an id nobody else can make. */
   version: number; format: number; paused: boolean; losses: number; branch: string;
@@ -128,6 +157,8 @@ export type Train = {
   carCheck?: "watch" | "on";
   /** Whether a model says why a red car failed (car-read.ts). Nothing here reads its answer. Missing: it is not asked. */
   carRead?: "watch" | "on";
+  /** Whether a model looks at the whole line when a car fails or landings slow down (line-look.ts). Nothing here reads its answer. Missing: it does not. */
+  lineLook?: "watch";
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
@@ -159,6 +190,8 @@ export type Job = { key: string; requestedAt: number } & (
   | { kind: "car check"; input: { sha: string; on: string }; result: CarChecked | null }
   /** Why the car with this tip failed. It stays wanted when the car is gone. `asked` is no part of its key. */
   | { kind: "car read"; input: { sha: string; asked?: CarReadCall }; result: CarRead | null }
+  /** What holds landings up. `asked` is no part of its key. */
+  | { kind: "line look"; input: { events: LineEvent[]; asked?: LineLookCall }; result: LineLook | null }
 );
 
 /** Comments (`pr` set) and notices to the maintainers. The key is unique, so each is sent once. */
@@ -209,6 +242,8 @@ export type Snapshot = {
    * car has as tip. Never a branch that only a running build knows. decide spares a build that can still become a car.
    */
   leftovers: string[];
+  /** Missing: nobody asked, and the line is not looked at. */
+  line?: LineFacts;
 };
 
 /** `why` names the fact an action rests on. An action with `wait` is one try of it, written with the intent; `tell` sets its toldAt instead. */
