@@ -652,6 +652,14 @@ test("a model names only entries of the car, and only those it is sure of", () =
   const entries = [{ id: 1, pr: 101 }, { id: 2, pr: 102 }] as Entry[];
   const say = (...suspects: [number, number][]) => verdictOf({ suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: null }, entries, { sha: "s", signature: "g", check: "c" }, 0);
   assert.deepEqual([say([101, 0.9], [102, 0.3]).entries, say([101, 0.9], [102, 0.3]).confidence], [[1], 0.9]);
+  const doubt = (flake: number, ...suspects: [number, number][]) => {
+    const answer = { suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: { confidence: flake, why: "f" } };
+    const { cause, entries: named, confidence } = verdictOf(answer, entries, { sha: "s", signature: "g", check: "c" }, 0);
+    return [cause, named, confidence];
+  };
+  assert.deepEqual(doubt(0.05, [101, 0.3], [102, 0.6]), ["entry", [2], 0.6], "a doubt about chance hides no likelier suspect");
+  assert.deepEqual(doubt(0.05), ["unknown", [], 0], "that it is hardly chance is no answer that it is");
+  assert.deepEqual(doubt(0.9, [101, 0.3]), ["outside", [], 0.9]);
   assert.deepEqual([say([999, 0.95]).cause, say().cause, verdictOf(null, entries, { sha: "s", signature: "g", check: "c" }, 0).cause], ["unknown", "unknown", "unknown"]);
 });
 
