@@ -8,12 +8,14 @@ export type ExitReason = "held" | "closed" | "draft" | "changes requested" | "ap
 /** `failure` is set for a culprit: the commit and the signature it went out for, and who named it. */
 export type Exit = { reason: ExitReason; evidence: string; failure: { sha: string; signature: string; source: Verdict["source"] } | null };
 
-/** One approval of one PR at one commit. Only state, carId, out and cleared ever change; "landed" and "out" are final. */
+/** One approval of one PR at one commit. Only state, carId, rode, out and cleared ever change; "landed" and "out" are final. */
 export type Entry = {
   id: number; pr: number; sha: string; seq: number; admittedAt: number; approval: { by: string; at: number; how: string };
   /** The craft-libs commit it needs. */
   needsPin: string | null;
   state: "waiting" | "riding" | "landed" | "out"; carId: string | null; out: Exit | null;
+  /** It is or was in a car. One that waits again since its car was replaced goes before those that never rode. */
+  rode: boolean;
   /** Signatures it was shown not to cause: only elimination can put it out for them. */
   cleared: string[];
 };
@@ -152,6 +154,8 @@ export type Snapshot = {
   train: Train;
   /** All waiting and riding entries, and every member of a live car whatever its state. */
   entries: Entry[];
+  /** The weight people see on the PR now, by PR number: the heaviest entries go into the next car. */
+  weights: Record<number, number>;
   /** Entries out as culprits whose PR has no later entry. */
   culprits: Entry[];
   /** Cars that are testing or landing. */

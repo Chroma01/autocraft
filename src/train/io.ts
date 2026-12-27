@@ -6,7 +6,7 @@ import type { Told } from "./told.ts";
 import type { Action, Answer, Job, OutboxRow, PrRead, Snapshot, Tip, Verdict } from "./types.ts";
 
 /** What the rows say, read in one wave. `tips` are as last stored: every commit the snapshot is to have, with the last answers. */
-export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "tips" | "verdicts" | "jobs" | "waits" | "told" | "landedToday" | "leftovers"> & {
+export type Rows = Pick<Snapshot, "train" | "entries" | "weights" | "culprits" | "cars" | "tips" | "verdicts" | "jobs" | "waits" | "told" | "landedToday" | "leftovers"> & {
   repo: string;
   /** The last complete read of each entry's PR, by entry id, and when a webhook last said that a PR changed, by PR number. */
   reads: Record<number, PrRead>; changed: Record<number, number>;

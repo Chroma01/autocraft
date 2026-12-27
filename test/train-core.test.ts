@@ -39,7 +39,7 @@ function tip(sha: string, checks: Check[], more: Partial<Tip> = {}): Tip {
 function entry(id: number, more: Partial<Entry> = {}): Entry {
   return {
     id, pr: 100 + id, sha: `sha${id}`, seq: id, admittedAt: NOW - 60 * MIN, approval: { by: "ann", at: NOW - 60 * MIN, how: "merge" },
-    needsPin: null, state: "riding", carId: "1.1", out: null, cleared: [], ...more,
+    needsPin: null, state: "riding", carId: "1.1", rode: more.state !== "waiting", out: null, cleared: [], ...more,
   };
 }
 
@@ -64,7 +64,7 @@ function snapshot(more: Partial<Snapshot> = {}): Snapshot {
       version: 7, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 1000,
       expected: [{ name: "test", app: "ci", usualMs: 60 * MIN }], strict: known(false), dailyLimit: null,
     },
-    culprits: [], cars: [], tips: [], verdicts: [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true),
+    weights: {}, culprits: [], cars: [], tips: [], verdicts: [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true),
     landedToday: 0, leftovers: [], prs: Object.fromEntries(entries.map((one) => [one.id, known(read(one.id))])), ...more, entries,
   };
 }
@@ -101,7 +101,7 @@ function finishJobs(s: Snapshot): Snapshot {
 function apply(old: Snapshot, acts: Action[]): Snapshot {
   const s = structuredClone(old);
   const all = [...s.entries, ...s.culprits];
-  const set = (id: number, state: Entry["state"], carId: string | null = null) => all.filter((one) => one.id === id).forEach((one) => Object.assign(one, { state, carId }));
+  const set = (id: number, state: Entry["state"], carId: string | null = null) => all.filter((one) => one.id === id).forEach((one) => Object.assign(one, { state, carId, rode: one.rode || state === "riding" }));
   const cars = (ids: string[]) => s.cars.filter((one) => ids.includes(one.id));
   s.train.version++;
   for (const act of acts) {
@@ -1349,6 +1349,44 @@ test("waiting entries form one car when approvals settle; the next head is merge
   };
   assert.deepEqual(untilCars(onTop(["runs"])).insert.map((one) => [one.parent, one.on, one.sync?.sha, one.members]), [["1.1", "car1", "main1", [2]]]);
   assert.deepEqual(pick(step(onTop([["t1"]])), "job").map(({ job }) => job.kind), ["diagnosis"]);
+});
+
+test("the next car takes the heaviest first, and the versions of one PR in the order of their approvals", () => {
+  const waiting = (id: number, more: Partial<Entry> = {}) => entry(id, { state: "waiting", carId: null, ...more });
+  const line = [waiting(1), waiting(2), waiting(3), waiting(4), waiting(5, { pr: 103 })];
+  const next = (weights: Snapshot["weights"], more: Partial<Snapshot> = {}) => {
+    const s = snapshot({ entries: line, weights, ...more });
+    s.train.carSize = 2;
+    return members(untilCars(s));
+  };
+  assert.deepEqual([next({}), next({ 104: 10 }), next({ 101: 2, 103: 8 })], [[[1, 2]], [[4, 1]], [[3, 5]]]);
+  // The newer version rode in a car that could not take the older one.
+  assert.deepEqual(next({ 104: 10 }, { entries: line.map((one) => (one.id === 5 ? { ...one, rode: true } : one)) }), [[3, 5]]);
+});
+
+test("a weight that changes during a build loses no car: that build is used, and the car after it goes by the new weights", () => {
+  let s = snapshot({ entries: [1, 2, 3, 4, 5, 6].map((id) => entry(id, { state: "waiting", carId: null })) });
+  s.train.carSize = 2;
+  for (const weights of [{}, { 106: 10 }, { 105: 9, 106: 1 }] as Snapshot["weights"][]) {
+    s = { ...s, weights };
+    s = apply(s, step(s));
+  }
+  assert.equal(s.jobs.length, 1);
+  s = finishJobs(s);
+  const first = untilCars(s);
+  s = apply(s, [first]);
+  s.tips = s.tips.map((one) => ({ ...tip(one.sha, check("test", "runs")), tree: one.tree }));
+  assert.deepEqual([members(first), members(untilCars(s))], [[[1, 2]], [[5, 3]]]);
+});
+
+test("PRs whose car was replaced keep their place before heavier ones that never rode", () => {
+  const s = oneCar(4, ["runs"]);
+  s.train.carSize = 2;
+  s.entries.push(entry(9, { state: "waiting", carId: null }));
+  s.weights = { 109: 10 };
+  s.prs = { ...s.prs, 1: known(read(1, { state: "closed" })), 9: known(read(9)) };
+  // Only a full car fits on the commit it stood on; the fourth member waits again.
+  assert.deepEqual(untilAllRide(s).line.map((one) => one.members), [[2, 3], [4, 9]]);
 });
 
 test("a build that never ends does not hold up new cars once one of its entries went out", () => {

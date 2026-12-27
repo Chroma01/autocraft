@@ -39,7 +39,7 @@ const num = (v: unknown): number | null => (v === null || v === undefined ? null
 
 const toEntry = (r: R): Entry => ({
   id: Number(r.id), pr: Number(r.pr), sha: r.sha, seq: Number(r.id), admittedAt: Number(r.admitted_at), approval: { by: r.approved_by, at: Number(r.approved_at), how: r.approved_how },
-  needsPin: r.needs_pin, state: r.state, carId: r.car_id, cleared: json(r.cleared),
+  needsPin: r.needs_pin, state: r.state, carId: r.car_id, rode: r.last_car !== null, cleared: json(r.cleared),
   out: r.out_reason === null ? null : { reason: r.out_reason, evidence: r.out_evidence ?? "", failure: r.out_failure === null ? null : json(r.out_failure) },
 });
 const toCar = (r: R): Car => ({
@@ -137,7 +137,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const liveTips = new Set(lines.map((c) => c.tip.sha));
   return {
     repo, train, engine: st?.engine ?? null, violation: st?.violation ?? null, seenHead: st?.seen_head ?? null,
-    entries: every.filter((e) => isLive(e) || held.has(e.id)), culprits: every.filter((e) => e.out?.reason === "culprit" && lastOf.get(e.pr) === e.id), cars: lines, tips: [...stored.values()],
+    entries: every.filter((e) => isLive(e) || held.has(e.id)), weights: Object.fromEntries(items.map((r) => [r.item.number, r.weight])), culprits: every.filter((e) => e.out?.reason === "culprit" && lastOf.get(e.pr) === e.id), cars: lines, tips: [...stored.values()],
     verdicts: verdicts.map(toVerdict),
     jobs: jobs.map((r) => ({ key: r.key, requestedAt: Number(r.requested_at), kind: r.kind, input: json(r.input), result: r.result === null ? null : json(r.result) }) as Job),
     waits: waits.map((r) => ({ what: r.what, firstAt: Number(r.first_at), tries: Number(r.tries), nextAt: Number(r.next_at), toldAt: num(r.told_at), last: r.last === null ? null : json(r.last) })),

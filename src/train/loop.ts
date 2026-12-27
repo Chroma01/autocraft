@@ -101,8 +101,8 @@ export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict"
   const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
   const required = names && [...names].toSorted();
   const expected: Expected = { ...rows.expected, required, checks: required ? withRequired(rows.expected.checks, required, outside.tips) : rows.expected.checks };
-  const { entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, train } = rows;
-  return { outside, expected, snapshot: { train: { ...train, strict, expected: required ? expected.checks : [] }, entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
+  const { entries, weights, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, train } = rows;
+  return { outside, expected, snapshot: { train: { ...train, strict, expected: required ? expected.checks : [] }, entries, weights, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
 }
 
 const knownReads = (prs: Outside["prs"]): Record<number, PrRead> => Object.fromEntries(Object.entries(prs).flatMap(([id, a]) => (a.is === "known" ? [[Number(id), a.value]] : [])));
