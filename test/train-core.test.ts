@@ -478,6 +478,23 @@ test("a late verdict on a retired car's commit takes the entry out of the car it
   assert.deepEqual(late("main-1", probed("ok")), []);
 });
 
+test("two changes that fail together: the one in the failed car goes out, the one in the car below rides on", () => {
+  const s = snapshot({
+    entries: [entry(1), entry(2, { carId: "1.2" }), entry(3, { carId: "1.2" })],
+    cars: [car("1.1", [1], "car1"), car("1.2", [2, 3], "car2", { parent: "1.1", on: "car1", base: commit("car1") })],
+    tips: [tip("car1", check("test", "runs")), tip("car2", check("test", ["t1"]))],
+    jobs: [{ kind: "build", key: "b", requestedAt: NOW, input: { on: "car1", sync: null, entries: [2, 3], probe: null, resolutions: [], max: 1000 }, result: { tip: commit("car2"), base: commit("car1"), sync: null, pin: null, placed: [2, 3], contained: [], conflicts: [] } }],
+    verdicts: [verdict("car2", [2, 1])],
+  });
+  const acts = step(s);
+  assert.deepEqual(outs(acts), [[2, "culprit"]]);
+  // Also once the failed car is gone.
+  const cars = untilCars(s);
+  assert.deepEqual([cars.retire, members(cars)], [[{ car: "1.2", cause: "member out" }], [[3]]]);
+  assert.deepEqual(outs(step(finishJobs(apply(apply(s, acts), [cars])))), []);
+  assert.deepEqual(outs(step({ ...s, verdicts: [verdict("car2", [1])] })), [[1, "culprit"]], "named alone, it goes out as before");
+});
+
 test("an entry that a verdict names whose car is gone rides after those who waited then, unless the failure is not its own", () => {
   const input = { on: "main-1", sync: null, entries: [1, 2, 3], probe: null, resolutions: [] };
   const result: Built = { tip: commit("old"), base: commit("main-1"), sync: null, pin: null, placed: [1, 2, 3], contained: [], conflicts: [] };
