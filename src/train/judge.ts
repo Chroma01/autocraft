@@ -44,16 +44,21 @@ const SUSPECTS = 60;
 const FETCHES = 3;
 const pause = (ms: number) => new Promise<void>((next) => setTimeout(next, ms));
 
-/** What the model said, as a verdict: only entries of the car count, and a doubt names nobody. */
+/**
+ * What the model said, as a verdict: only entries of the car count. Below CULPRIT_SURE it acts on nobody, but tells whom the model
+ * suspected most. "Outside" is a sure answer only: a low confidence in chance says that the cause is likely in the car.
+ */
 export function verdictOf(answer: CulpritAnswer | null, entries: readonly Entry[], input: Of<"diagnosis">["input"], now: number): Verdict {
   const verdict = (cause: Verdict["cause"], named: number[], confidence: number, reason: string): Verdict => ({ sha: input.sha, signature: input.signature, cause, entries: named, confidence, reason, source: "model", at: now });
   if (!answer) return verdict("unknown", [], 0, "The model's answer could not be read.");
   const named = answer.suspects.flatMap((one) => { const entry = entries.findLast((each) => each.pr === one.number); return entry ? [{ entry, ...one }] : []; });
   const sure = named.filter((one) => one.confidence >= CULPRIT_SURE);
   if (named.length < answer.suspects.length) return verdict("unknown", [], 0, "The model named a PR that is not in the car.");
-  const some = sure.length ? sure : named.toSorted((a, b) => b.confidence - a.confidence).slice(0, 1);
-  if (some.length && (sure.length || !answer.flake)) return verdict("entry", some.map((one) => one.entry.id), Math.min(...some.map((one) => one.confidence)), some.map((one) => `#${one.entry.pr}: ${one.why}`).join("\n"));
-  return answer.flake ? verdict("outside", [], answer.flake.confidence, answer.flake.why) : verdict("unknown", [], 0, "The model names no cause.");
+  const { flake } = answer;
+  if (!sure.length && flake && flake.confidence >= CULPRIT_SURE) return verdict("outside", [], flake.confidence, flake.why);
+  const some = sure.length ? sure : named.toSorted((a, b) => b.confidence - a.confidence).filter((one) => one.confidence >= (flake?.confidence ?? 0)).slice(0, 1);
+  if (some.length) return verdict("entry", some.map((one) => one.entry.id), Math.min(...some.map((one) => one.confidence)), some.map((one) => `#${one.entry.pr}: ${one.why}`).join("\n"));
+  return verdict("unknown", [], 0, flake?.why || "The model names no cause.");
 }
 
 /** The failed steps of the check on GitHub that failed in the way asked about. */

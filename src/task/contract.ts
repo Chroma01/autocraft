@@ -7,6 +7,7 @@ import type { GateDeps } from "./gate.ts";
 import type { InputDeps, SessionDeps, TurnAs, TurnReply } from "./session.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 import type { EjectSource } from "../merge/train/types.ts";
+import type { RepinTarget } from "../data/merge/index.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -996,6 +997,11 @@ export type GateInput = {
    * a later try after the default branch moved merges another commit (KindModule.seed).
    */
   followsDefault?: true;
+  /**
+   * The dependency versions that a merge train car sets on this commit, a resolution for that car (src/train/pins.ts setByCar): lint, and
+   * the build and test of a repo with no CI, compile the commit with them. Every other step, and the push, take the commit as it is.
+   */
+  carPins?: RepinTarget[];
   /** The changed files with their diff, read from the pod by the harness. */
   /**
    * `mode`: set only when the change gives the file a mode other than it had (git's `new mode`, or `new file mode` of an

@@ -3,11 +3,13 @@
 // that nothing is to do.
 import { createTaskOnce } from "../build/tasks.ts";
 import type { BatchGit } from "../merge/batch-git.ts";
-import { defaultRepinEnv, jobInput, locksOf, pinnedTree, pinOnlyMerge, planRepin, readLockTask, REPIN_STEP, type RepinEnv } from "../merge/train/repin.ts";
+import { defaultRepinEnv, locksOf, lockTask, pinnedTree, pinOnlyMerge, planRepin, readLockTask, serverUpstreams, type RepinEnv } from "../merge/train/repin.ts";
 import type { PassCtx } from "../merge/train/types.ts";
 import type { RepinTarget } from "../data/merge/index.ts";
 import { READERS } from "../deps/reader.ts";
-import { fixupDir } from "../github/git.ts";
+import type { Db } from "../db/index.ts";
+import { fixupDir, type Exec, type Git } from "../github/git.ts";
+import { InfraError } from "../effects/infra.ts";
 import type { Reach } from "./ask.ts";
 import type { Line, PinStep } from "./build.ts";
 import { hash } from "./merge-tree.ts";
@@ -28,6 +30,8 @@ const cargo = READERS.find((reader) => reader.ecosystem === "cargo")!.repin!;
 /** cargo's words when the manifests themselves do not fit together. Any other failure says nothing about a PR. */
 const MANIFESTS_AT_FAULT = /failed to select a version|no matching package|failed to parse manifest|failed to load manifest|two packages named|cyclic package dependency|does not have (?:these|this|that) features?|perhaps a crate was (?:updated|removed)|multiple workspace roots|was not found in `workspace\.dependencies`/i;
 const OUTSIDE = /failed to download|could not resolve|couldn't connect|connection|timed? ?out|spurious|http (?:status )?[45]\d\d|status code: [45]\d\d|ssl|failed to fetch|unable to update registry|no space left/i;
+/** Whether a lockfile job failed because no lockfile fits the manifests, and not for a reason outside them. */
+export const manifestsAtFault = (why: string): boolean => MANIFESTS_AT_FAULT.test(why) && !OUTSIDE.test(why);
 
 /** Why no lockfile could be made for a conflict of this name, for the PR's comment. Another process says it in general words. */
 const reasons = new Map<string, string>();
@@ -41,14 +45,13 @@ export type LockRun = (env: RepinEnv, tip: string, targets: RepinTarget[], until
 
 export const sandboxLock: LockRun = async (env, tip, targets, until) => {
   const plan = { targets };
-  const input = await jobInput(env, tip, plan);
-  if ("why" in input) return { unknown: input.why };
-  const { id } = await createTaskOnce(env.db, { step: REPIN_STEP, repo: env.repo, headSha: env.root, baseSha: env.root, requires: { os: "linux", toolchains: [input.toolchain] }, plan: input.steps, ...(input.patch && { patch: input.patch }) },
-    async (old) => (await env.jobs.read(old, locksOf(plan))).state === "passed");
+  const task = await lockTask(env, tip, plan);
+  if ("why" in task) return { unknown: task.why };
+  const { id } = await createTaskOnce(env.db, task, async (old) => (await env.jobs.read(old, locksOf(plan))).state === "passed");
   for (; Date.now() < until; await new Promise((next) => setTimeout(next, LOOK_EVERY_MS))) {
     const said = await readLockTask(env.db, id, locksOf(plan), () => {});
     if (said.state === "passed") return { locks: said.locks };
-    if (said.state === "failed") return MANIFESTS_AT_FAULT.test(said.why) && !OUTSIDE.test(said.why) ? { broken: said.why } : { unknown: said.why };
+    if (said.state === "failed") return manifestsAtFault(said.why) ? { broken: said.why } : { unknown: said.why };
   }
   return { unknown: `the lockfile job ${id} has not ended` };
 };
@@ -92,8 +95,10 @@ export function pinsOf(reach: Reach, { key: name }: Pick<Job, "key">, run: LockR
     const tip = count === car.placed.length ? car.tip : some.at(-1)?.commit ?? car.base;
     const unread: string[] = [];
     const seams = await env(car.on, unread);
-    const movers = some.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => ({ number: one.entry.id, head: one.entry.sha, carSide: one.carSide, resolved: one.resolved }));
-    const plan = movers.length ? await planRepin(git, { base: car.base, tip, members: movers, carSide: new Set(movers.filter((one) => one.carSide).map((one) => one.number)), resolved: movers.some((one) => one.resolved) }, seams.upstreams) : { targets: [], uncovered: [] };
+    const movers = some.filter((one) => one.carSide || one.paths.some(isPart));
+    const idsOf = (which: (one: Line["placed"][number]) => boolean) => new Set(movers.filter(which).map((one) => one.entry.id));
+    const members = movers.map((one) => ({ number: one.entry.id, head: one.entry.sha }));
+    const plan = movers.length ? await planRepin(git, { base: car.base, tip, members, carSide: idsOf((one) => one.carSide), resolved: idsOf((one) => one.resolved) }, seams.upstreams) : { targets: [], uncovered: [] };
     if (unread.length) return { is: "unknown", why: unread[0]! };
     if (plan.uncovered.length) return { is: "uncovered", entries: plan.uncovered };
     if (asIs && !plan.targets.length) return { is: "same" };
@@ -152,3 +157,17 @@ export function pinsOf(reach: Reach, { key: name }: Pick<Job, "key">, run: LockR
 }
 const holdsPins = (path: string): boolean => READERS.some(({ repin }) => repin && (repin.lock === path || repin.manifest(path)));
 export const pinOnlyOf = (reach: Reach) => async (onto: string, sha: string, paths: string[]): Promise<string | null> => (paths.every(holdsPins) ? pinOnlyMerge(reach.git.git, onto, sha) : null);
+
+/**
+ * The dependencies whose version a car on `base` sets for the commit `head` alone, each with the commit it sets: what a resolution of its
+ * conflicts in `paths` need not choose. Empty when no pin conflicts, and for a pin the train cannot move.
+ */
+export async function setByCar(reach: { db: Db; exec: Exec; root: string; git: Git }, base: string, head: string, paths: readonly string[]): Promise<RepinTarget[]> {
+  if (!paths.some(holdsPins)) return [];
+  const unread: string[] = [];
+  const upstreams = await serverUpstreams({ db: reach.db, deps: { exec: reach.exec, root: reach.root }, log: (line) => { unread.push(line.trim()); } });
+  const { targets } = await planRepin(reach.git, { base, tip: base, members: [{ number: 0, head }], carSide: new Set([0]) }, upstreams);
+  // Without the history the plan would leave the pin out, as one that the train cannot move.
+  if (unread.length) throw new InfraError("github", unread[0]!);
+  return targets;
+}

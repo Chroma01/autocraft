@@ -27,7 +27,7 @@ import { pinCommit } from "../../deps/on-default.ts";
 import { READERS, type DepPin, type DepReader } from "../../deps/reader.ts";
 import { absolute } from "../../build/artifacts.ts";
 import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
-import { createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL } from "../../build/tasks.ts";
+import { createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL, type NewTask } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
 import { scrub } from "../../runner/scrub.ts";
 import { REPIN_MANY_TARGETS } from "../../item/contract.ts";
@@ -128,7 +128,7 @@ export type RepinEnv = {
 // ---- planning -----------------------------------------------------------------------
 
 /** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. */
-export async function pinsAt(git: BatchGit, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
+export async function pinsAt(git: Git, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
   const files = new Map<string, string>();
   for (const path of new Set([...reader.files, ...paths])) {
     const f = await git.file(sha, path);
@@ -138,7 +138,7 @@ export async function pinsAt(git: BatchGit, sha: string, reader: DepReader, path
 }
 
 /** The paths between two commits that `reader` reads pins from: its own files and every manifest its repin edits. */
-async function pinPathsChanged(git: BatchGit, from: string, to: string, reader: DepReader): Promise<string[]> {
+async function pinPathsChanged(git: Git, from: string, to: string, reader: DepReader): Promise<string[]> {
   const changed = (await git.must(["diff", "--name-only", "--no-renames", "-z", from, to])).split("\0").filter(Boolean);
   return changed.filter((p) => reader.files.includes(p) || reader.repin!.manifest(p));
 }
@@ -153,16 +153,17 @@ const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new S
  * commit of the upstream's default branch, the target its highest needed commit, when the tip does not already pin exactly
  * that. `movers`: the members that
  * change a moved pin. `uncovered`: car-side members (merged with the car's side of their pin conflicts) whose own pins the plan
- * does not move, so their pins would be lost. `resolved`: some members merged with a conflict resolution, which may have taken the car's
- * side of their pins, so the tip does not show whether a member changed one.
+ * does not move, so their pins would be lost. `resolved`: the members merged with a conflict resolution, which may have taken the car's
+ * side of their pins, so the tip does not show whether a member changed one. Such a member is uncovered when the plan does not move a pin it
+ * changes and the tip does not have its commit.
  */
-export async function planRepin(git: BatchGit, car: { base: string; tip: string; members: readonly BuildPr[]; carSide: ReadonlySet<number>; resolved?: boolean }, up: Upstreams): Promise<RepinPlan & { uncovered: number[] }> {
+export async function planRepin(git: Git, car: { base: string; tip: string; members: readonly BuildPr[]; carSide: ReadonlySet<number>; resolved?: ReadonlySet<number> }, up: Upstreams): Promise<RepinPlan & { uncovered: number[] }> {
   const targets: RepinTarget[] = [];
   const moved = new Set<number>();
   const uncovered = new Set<number>();
   for (const reader of movers()) {
     // One read per car when no member touched the reader's files or manifests: a car-side or resolved merge may leave them as the base has them.
-    if (!car.carSide.size && !car.resolved && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
+    if (!car.carSide.size && !car.resolved?.size && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
     const covered = new Set<string>();
     const members: { number: number; pins: DepPin[]; changes: Set<string> }[] = [];
     // Every manifest a member changed, nested ones included: their pins are read at the base and the tip as well.
@@ -202,7 +203,12 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
       targets.push(targetOf(reader, name, slug, target, all));
       for (const m of changers) moved.add(m.number);
     }
-    for (const m of members) if (car.carSide.has(m.number) && [...m.changes].some((s) => !covered.has(s))) uncovered.add(m.number);
+    for (const m of members) {
+      const left = [...m.changes].filter((s) => !covered.has(s));
+      // Of an upstream that is not tracked nobody knows which commit is the newer one: the resolution's choice stands.
+      const lost = (slug: string): boolean => { const has = commitsOn(tip, slug); return up.tracked.has(slug) && commitsOn(m.pins, slug).some((c) => !has.includes(c)); };
+      if (car.carSide.has(m.number) ? left.length : car.resolved?.has(m.number) && left.some(lost)) uncovered.add(m.number);
+    }
   }
   return { targets, movers: [...moved].sort((a, b) => a - b), uncovered: [...uncovered].sort((a, b) => a - b) };
 }
@@ -285,6 +291,13 @@ export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">
     if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) return { why: "the manifests and new crates are larger than a build task's 1 MiB patch" };
   }
   return { steps, patch, toolchain };
+}
+
+/** The build task that makes the lockfile of `tip` with the plan's pins; read with `readLockTask`. */
+export async function lockTask(env: Pick<RepinEnv, "repo" | "git" | "root" | "toolchain">, tip: string, plan: Pick<RepinPlan, "targets">): Promise<NewTask | { why: string }> {
+  const input = await jobInput(env, tip, plan);
+  if ("why" in input) return input;
+  return { step: REPIN_STEP, repo: env.repo, headSha: env.root, baseSha: env.root, requires: { os: "linux", toolchains: [input.toolchain] }, plan: input.steps, ...(input.patch && { patch: input.patch }) };
 }
 
 // ---- at build time ----------------------------------------------------------------------
@@ -646,14 +659,14 @@ export async function readLockTask(db: Db, taskId: number, locks: readonly strin
   return { state: "passed", locks: got };
 }
 
-/** The train's repin seams on the server: tracked repos, upstream caches beside the repo's, build tasks and their artifacts. */
-export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: string; email: string }): Promise<RepinEnv> {
+/** The tracked repos as upstreams, with their caches beside the repo's. */
+export async function serverUpstreams(ctx: { db: Db; deps: Pick<PassCtx["deps"], "exec" | "root">; log(line: string): void }): Promise<Upstreams> {
   const tracked = new Map<string, string>();
   for (const name of (await snapshotTrackedRepos(ctx.db)).keys()) {
     try { tracked.set(slugOf(name).toLowerCase(), name); } catch { /* an owner not known yet: not an upstream the train can move */ }
   }
   const read = new Map<string, Promise<{ git: Git; head: string } | null>>();
-  const upstreams: Upstreams = {
+  return {
     tracked,
     history: (name) => {
       const had = read.get(name);
@@ -671,6 +684,11 @@ export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: s
       return p;
     },
   };
+}
+
+/** The train's repin seams on the server: the upstreams, build tasks and their artifacts. */
+export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: string; email: string }): Promise<RepinEnv> {
+  const upstreams = await serverUpstreams(ctx);
   const db = ctx.db;
   const jobs: LockJobs = {
     queue: async (i) => await createTask(db, { step: REPIN_STEP, repo: i.repo, headSha: i.root, baseSha: i.root, requires: { os: "linux", toolchains: [i.toolchain] }, plan: i.steps, patch: i.patch }),

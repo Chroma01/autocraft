@@ -28,7 +28,7 @@ import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
-import { pinOnlyOf, pinsOf } from "../src/train/pins.ts";
+import { pinOnlyOf, pinsOf, setByCar } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
@@ -621,18 +621,25 @@ test("a resolution that takes the car's side of the dependency pins does not los
   const entry = { ...s.entry(1, {}), sha: s.commit("refs/pull/1/head", files(2, "pull\n"), old) };
   const resolution = { base, commit: s.commit("refs/resolved/1", { "b.txt": "both\n" }, base) };
   await s.reach.git.git.must(["fetch", "--quiet", "--no-tags", `https://github.com/${slugOf("app")}.git`, "+refs/resolved/1:refs/resolved/1"]);
-  const built = async (key: string) => {
+  const built = async (key: string, one = entry) => {
     const help: BuildHelp = {
       mark: () => "", resolutions: async () => known([resolution]), personOnly: () => false, author: () => undefined, pinOnly: pinOnlyOf(s.reach),
       pins: pinsOf(s.reach, { key }, async () => ({ locks: new Map([["Cargo.lock", "made\n"]]) })),
     };
-    return value(await build(s.reach.git, { on: base, sync: null, entries: [1], probe: null, resolutions: [] }, [entry], help));
+    return value(await build(s.reach.git, { on: base, sync: null, entries: [1], probe: null, resolutions: [] }, [one], help));
   };
   const car = await built("first"), again = await built("goes on from the saved merges");
   assert.deepEqual([car.placed, car.pin], [[1], versions[2]]);
   assert.match(await s.reach.git.git.must(["show", `${car.tip.sha}:Cargo.toml`]), new RegExp(versions[2]!));
   assert.equal(await s.reach.git.git.must(["show", `${car.tip.sha}:b.txt`]), "both\n");
   assert.equal(again.tip.sha, car.tip.sha);
+  // The session that makes such a resolution is told so.
+  const told = await setByCar({ db: s.reach.db, exec: s.reach.exec, root: process.env.AUTOCRAFT_FIXUP_DIR!, git: s.reach.git.git }, base, entry.sha, ["Cargo.toml", "b.txt"]);
+  assert.deepEqual(told.map((one) => one.commit), [versions[2]]);
+  // The train cannot move a pin on a commit that is not on the default branch: a resolution without it does not count.
+  const aside = { ...s.entry(1, {}), sha: s.commit("refs/pull/1/head", { ...files(2, "pull\n"), "Cargo.toml": files(2, "")["Cargo.toml"].replace(versions[2]!, s.commit("refs/heads/aside", { "version.txt": "aside" }, versions[0])) }, old) };
+  const lost = await built("a version that is lost", aside);
+  assert.deepEqual([lost.placed, lost.conflicts.map((one) => one.entry)], [[], [1]]);
 });
 
 test("a build that goes on after it was stopped tells an entry that waits for a lockfile from a conflict", async () => {
@@ -652,6 +659,14 @@ test("a model names only entries of the car, and only those it is sure of", () =
   const entries = [{ id: 1, pr: 101 }, { id: 2, pr: 102 }] as Entry[];
   const say = (...suspects: [number, number][]) => verdictOf({ suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: null }, entries, { sha: "s", signature: "g", check: "c" }, 0);
   assert.deepEqual([say([101, 0.9], [102, 0.3]).entries, say([101, 0.9], [102, 0.3]).confidence], [[1], 0.9]);
+  const doubt = (flake: number, ...suspects: [number, number][]) => {
+    const answer = { suspects: suspects.map(([number, confidence]) => ({ number, confidence, why: "w" })), flake: { confidence: flake, why: "f" } };
+    const { cause, entries: named, confidence } = verdictOf(answer, entries, { sha: "s", signature: "g", check: "c" }, 0);
+    return [cause, named, confidence];
+  };
+  assert.deepEqual(doubt(0.05, [101, 0.3], [102, 0.6]), ["entry", [2], 0.6], "a doubt about chance hides no likelier suspect");
+  assert.deepEqual(doubt(0.05), ["unknown", [], 0], "that it is hardly chance is no answer that it is");
+  assert.deepEqual(doubt(0.9, [101, 0.3]), ["outside", [], 0.9]);
   assert.deepEqual([say([999, 0.95]).cause, say().cause, verdictOf(null, entries, { sha: "s", signature: "g", check: "c" }, 0).cause], ["unknown", "unknown", "unknown"]);
 });
 
