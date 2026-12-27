@@ -6,7 +6,7 @@ import {
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, OUTSIDE_READ_PREFIX, WORK_TRIES_MAX, pushesOf,
+  DIFF_UNREAD_MAX, harnessTask, INFRA_FAILURES_MAX, OUTSIDE_READ_PREFIX, WORK_TRIES_MAX, countsAsTry, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import { unreadText } from "../task/retry.ts";
@@ -1241,6 +1241,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   // No end of a fix-up for outside findings alone asks a person: such a question ends. One about a part a check found not made, or a
   // blocking finding that fix-up confirmed (`checked`), is about a planned part and goes by it below.
   if (f.asker?.trigger.outsideOnly && question.taskId === f.asker.id && !(c.kind === "failed-twice" && c.checked)) return false;
+  // Nor does the decision a conflict session asked for when the gate could refuse its resolution for its base: another session runs.
+  if (c.kind === "decision" && f.asker && question.taskId === f.asker.id && !countsAsTry(f.asker)) return false;
   // Any cause is gone once someone else pushed past the head it was asked at, or work a person asked for beside the question
   // pushed since it was asked (ReviewFacts.personPush): that push is a new head too, though AutoCraft made it.
   const personPushed = f.kind === "pr" && f.review.personPush !== undefined && f.review.personPush.at > question.askedAt;
@@ -1334,7 +1336,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "protected-file": return true;
         // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
         // was asked (permissions-granted: the app's permissions changed, so the push is tried again).
-        case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
+        // One next() asked for a conflict whose two tries failed (ownSideConflictRoute, no task's) also until they no longer count.
+        case "cannot-push": return f.github.head === c.head && !(c.taskId === undefined && workTries(f.tries.conflict) < WORK_TRIES_MAX) && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
           && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until the head moves, or the tries were reset after it was asked.
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
@@ -1733,7 +1736,7 @@ function ownSideConflict(f: PrFacts, onto: string | null): Next {
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
   const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
-  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto } : {}) }, why);
+  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto, ownFaults: true } : {}) }, why);
 }
 
 /**

@@ -241,6 +241,11 @@ export type TaskTrigger = {
    */
   base?: string;
   /**
+   * With `base`: the gate judges the resolution for what it does itself, not for what that commit fails by itself or for how git
+   * marked the conflict, so an end without a resolution counts against the conflict (`countsAsTry`). next() sets it on each.
+   */
+  ownFaults?: true;
+  /**
    * `conflict` next() started for an update whose clean merge of the default branch at `base` the gate refused at lint
    * (TaskResult.unclean `problems`): the lint problems of that merged tree, which the session fixes. They are untrusted output of
    * the merged tree, so they travel here and never in the instruction, which the gate reads as a person's words.
@@ -907,6 +912,12 @@ export const infraErrorKey = (error: string): string => error.replace(/\b[0-9a-f
 export const DIFF_UNREAD_MAX = 3;
 /** Two failed work tries of one kind at one head ask failed-twice. */
 export const WORK_TRIES_MAX = 2;
+/**
+ * Whether a task that ended without what it was started for counts towards the tries of its kind and the sessions of its conflict.
+ * A resolution onto a car's base without `ownFaults` could be refused for that base, and its end does not say whether it was.
+ */
+export const countsAsTry = (task: Pick<Task, "kind" | "trigger">): boolean =>
+  task.kind !== "conflict" || !task.trigger.batchResolve || task.trigger.base === undefined || task.trigger.ownFaults === true;
 /** Progress stops of one task that go on from the workspace; the task's next stop counts as a failed work try. */
 export const STOPS_CONTINUED_MAX = 1;
 /**

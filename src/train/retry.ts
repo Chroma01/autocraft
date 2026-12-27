@@ -7,6 +7,7 @@ export const FOR_GOOD = "for good: ";
  * Sessions for one conflict, whatever they ended with: none left a resolution that fits. When all were on the commit it is met on now,
  * the entry goes out and a person is asked; when some were on others, it waits for a commit it merges onto, without another session.
  * A task that ended before its session was asked, as one whose base is gone from GitHub, does not count towards those on other commits.
+ * Nor does one whose end may have been about the commit it was made onto (countsAsTry).
  */
 export const SESSIONS = 2;
 /** The same when a check never appeared on a commit and nothing can start it there. */

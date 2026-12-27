@@ -12,6 +12,7 @@ import { authorOf } from "../merge/train/authors.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
 import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk, type CulpritCheck } from "../merge/train/culprit-ask.ts";
 import { slugOf } from "../owners.ts";
+import { countsAsTry } from "../task/contract.ts";
 import { isLicenceOrOwnership } from "../task/protected.ts";
 import type { Reach } from "./ask.ts";
 import { reuse, type BuildHelp, type Resolution } from "./build.ts";
@@ -246,7 +247,7 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
     // A PR has one session at a time. An ask while it works on another conflict is stored as refused without a resolution, and the
     // one it makes then counts as the answer to this conflict too. Of two conflicts that wait, the newer is asked for.
     const live = sessions.some((task) => task.state === "queued" || task.state === "running");
-    const own = sessions.filter((task) => one.bases.has(task.trigger.base ?? "") && Date.parse(task.createdAt) >= one.requestedAt);
+    const own = sessions.filter((task) => countsAsTry(task) && one.bases.has(task.trigger.base ?? "") && Date.parse(task.createdAt) >= one.requestedAt);
     const isHere = (task: (typeof sessions)[number]) => task.trigger.base === one.base;
     const here = own.filter((task) => isHere(task) && task.outcome !== null && !task.result?.carBase).length;
     const tried = own.filter((task) => asked.has(task.id)).length;

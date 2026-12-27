@@ -36,7 +36,7 @@ const MIN = 60_000;
 export const DEFAULT_ESTIMATES: Record<StageResource, Record<string, { p50: number; p90: number }>> = {
   workspace: { seed: { p50: 2 * MIN, p90: 5 * MIN }, session: { p50: 20 * MIN, p90: 60 * MIN } },
   inference: { calls: { p50: 10 * MIN, p90: 30 * MIN }, "push-check": { p50: 1 * MIN, p90: 3 * MIN } },
-  build: { "gate-licences": { p50: 2 * MIN, p90: 5 * MIN }, "gate-lint": { p50: 10 * MIN, p90: 20 * MIN }, "ci-build-test": { p50: 20 * MIN, p90: 45 * MIN } },
+  build: { "gate-licences": { p50: 2 * MIN, p90: 5 * MIN }, "gate-lint": { p50: 10 * MIN, p90: 20 * MIN }, "gate-lint-base": { p50: 10 * MIN, p90: 20 * MIN }, "ci-build-test": { p50: 20 * MIN, p90: 45 * MIN } },
   github: { push: { p50: 2, p90: 4 } },
   ci: { ci: { p50: 30 * MIN, p90: 60 * MIN } },
 };
