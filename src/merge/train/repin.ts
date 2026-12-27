@@ -27,7 +27,7 @@ import { pinCommit } from "../../deps/on-default.ts";
 import { READERS, type DepPin, type DepReader } from "../../deps/reader.ts";
 import { absolute } from "../../build/artifacts.ts";
 import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
-import { createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL } from "../../build/tasks.ts";
+import { createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL, type NewTask } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
 import { scrub } from "../../runner/scrub.ts";
 import { REPIN_MANY_TARGETS } from "../../item/contract.ts";
@@ -153,16 +153,17 @@ const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new S
  * commit of the upstream's default branch, the target its highest needed commit, when the tip does not already pin exactly
  * that. `movers`: the members that
  * change a moved pin. `uncovered`: car-side members (merged with the car's side of their pin conflicts) whose own pins the plan
- * does not move, so their pins would be lost. `resolved`: some members merged with a conflict resolution, which may have taken the car's
- * side of their pins, so the tip does not show whether a member changed one.
+ * does not move, so their pins would be lost. `resolved`: the members merged with a conflict resolution, which may have taken the car's
+ * side of their pins, so the tip does not show whether a member changed one. Such a member is uncovered when the plan does not move a pin it
+ * changes and the tip does not have its commit.
  */
-export async function planRepin(git: Git, car: { base: string; tip: string; members: readonly BuildPr[]; carSide: ReadonlySet<number>; resolved?: boolean }, up: Upstreams): Promise<RepinPlan & { uncovered: number[] }> {
+export async function planRepin(git: Git, car: { base: string; tip: string; members: readonly BuildPr[]; carSide: ReadonlySet<number>; resolved?: ReadonlySet<number> }, up: Upstreams): Promise<RepinPlan & { uncovered: number[] }> {
   const targets: RepinTarget[] = [];
   const moved = new Set<number>();
   const uncovered = new Set<number>();
   for (const reader of movers()) {
     // One read per car when no member touched the reader's files or manifests: a car-side or resolved merge may leave them as the base has them.
-    if (!car.carSide.size && !car.resolved && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
+    if (!car.carSide.size && !car.resolved?.size && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
     const covered = new Set<string>();
     const members: { number: number; pins: DepPin[]; changes: Set<string> }[] = [];
     // Every manifest a member changed, nested ones included: their pins are read at the base and the tip as well.
@@ -202,7 +203,11 @@ export async function planRepin(git: Git, car: { base: string; tip: string; memb
       targets.push(targetOf(reader, name, slug, target, all));
       for (const m of changers) moved.add(m.number);
     }
-    for (const m of members) if (car.carSide.has(m.number) && [...m.changes].some((s) => !covered.has(s))) uncovered.add(m.number);
+    for (const m of members) {
+      const left = [...m.changes].filter((s) => !covered.has(s));
+      const lost = (slug: string): boolean => { const has = commitsOn(tip, slug); return commitsOn(m.pins, slug).some((c) => !has.includes(c)); };
+      if (car.carSide.has(m.number) ? left.length : car.resolved?.has(m.number) && left.some(lost)) uncovered.add(m.number);
+    }
   }
   return { targets, movers: [...moved].sort((a, b) => a - b), uncovered: [...uncovered].sort((a, b) => a - b) };
 }
@@ -285,6 +290,13 @@ export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">
     if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) return { why: "the manifests and new crates are larger than a build task's 1 MiB patch" };
   }
   return { steps, patch, toolchain };
+}
+
+/** The build task that makes the lockfile of `tip` with the plan's pins; read with `readLockTask`. */
+export async function lockTask(env: Pick<RepinEnv, "repo" | "git" | "root" | "toolchain">, tip: string, plan: Pick<RepinPlan, "targets">): Promise<NewTask | { why: string }> {
+  const input = await jobInput(env, tip, plan);
+  if ("why" in input) return input;
+  return { step: REPIN_STEP, repo: env.repo, headSha: env.root, baseSha: env.root, requires: { os: "linux", toolchains: [input.toolchain] }, plan: input.steps, ...(input.patch && { patch: input.patch }) };
 }
 
 // ---- at build time ----------------------------------------------------------------------

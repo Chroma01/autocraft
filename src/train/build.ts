@@ -89,16 +89,18 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
     if (got.is !== "known") left.set(entry.id, got.is === "unknown" ? got.why : got.reason);
     return got.is === "known" && !contained.has(entry.sha);
   });
-  // Each pass leaves an entry out or turns a pin into a conflict, so there are at most as many as there are entries. Each has its own
+  // Each pass leaves an entry out, or turns a pin or a resolution into a conflict, so there are at most three for each entry. Each has its own
   // time: with only what the pass before it left, it could place nothing, and the build would fail.
   const plain = new Set<number>();
+  // Those whose stored resolutions lose a version that no pin commit brings back: they conflict, and only a new resolution counts then.
+  const bare = new Set<number>();
   const out = new Set<number>();
   // Without one that has to wait, others merge that conflicted before. Those that need a lockfile too wait at once, not each time for a pass.
   let waits: Waits | null = null;
   for (;;) {
     // All that the merge commits are made of: the same commit approved again gives others.
-    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map((entry) => (out.has(entry.id) ? "" : `${entry.sha} ${entry.pr} ${entry.approval.at} ${help.author(entry)?.email ?? ""}${plain.has(entry.id) ? "!" : ""}`)), waits ? "no lockfile" : "").slice(0, 24)}`;
-    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), plain, waits, help, Date.now() + passMs, input.max);
+    const state = `refs/train/build/${hash(base.sha, ...input.resolutions, ...open.map((entry) => (out.has(entry.id) ? "" : `${entry.sha} ${entry.pr} ${entry.approval.at} ${help.author(entry)?.email ?? ""}${plain.has(entry.id) ? "!" : ""}${bare.has(entry.id) ? "!" : ""}`)), waits ? "no lockfile" : "").slice(0, 24)}`;
+    const line = await place(git, merger, state, base, open.filter((entry) => !out.has(entry.id)), { plain, bare, waits }, help, Date.now() + passMs, input.max);
     const step = await help.pins({ on: input.on, base: base.sha, tip: line.tip.sha, placed: await withPaths(git, base.sha, line) });
     if (step.is === "unknown") return unknown(step.why);
     if (step.is === "broken") {
@@ -115,9 +117,9 @@ async function buildWith(git: TrainGit, merger: Merger, input: BuildInput, entri
       continue;
     }
     if (step.is === "conflict") {
-      const fresh = step.entries.filter((id) => !plain.has(id));
+      const fresh = step.entries.filter((id) => !bare.has(id));
       if (!fresh.length) return unknown("the pins of these entries cannot be settled");
-      for (const id of fresh) plain.add(id);
+      for (const id of fresh) (plain.has(id) ? bare : plain).add(id);
       continue;
     }
     let { tip } = line;
@@ -174,7 +176,7 @@ export async function reuse(git: TrainGit, merger: Merger, onto: string, sha: st
 type Waits = Extract<PinStep, { is: "wait" }>;
 
 /** Merges the entries in order on `base`. `skipped`: those that conflict. `left`: those it did not come to, with the reason. */
-async function place(git: TrainGit, merger: Merger, state: string, base: Commit, entries: Entry[], plain: Set<number>, waits: Waits | null, help: BuildHelp, stopAt: number, max = Infinity) {
+async function place(git: TrainGit, merger: Merger, state: string, base: Commit, entries: Entry[], { plain, bare, waits }: { plain: Set<number>; bare: Set<number>; waits: Waits | null }, help: BuildHelp, stopAt: number, max = Infinity) {
   const line = { tip: base, placed: [] as Placed[], skipped: [] as Entry[], left: new Map<number, string>(), person: new Set<number>() };
   let from = 0;
   const saved = await git.git.git(["log", "-z", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B", state, `^${base.sha}`]);
@@ -202,7 +204,7 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
     let carSide = false;
     let note = "";
     if (!tree && !plain.has(entry.id)) carSide = (tree = await help.pinOnly(line.tip.sha, entry.sha, pathsOf(merge))) !== null;
-    if (!tree) {
+    if (!tree && !bare.has(entry.id)) {
       const stored = await help.resolutions(entry);
       if (stored.is !== "known") { line.left.set(entry.id, `its conflict resolution cannot be read: ${stored.is === "unknown" ? stored.why : stored.reason}`); continue; }
       const found = await reuse(git, merger, line.tip.sha, entry.sha, stored.value, { personOnly: help.personOnly, pinOnly: plain.has(entry.id) ? null : help.pinOnly });

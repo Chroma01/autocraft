@@ -29,6 +29,10 @@ import {
   SOURCE_REFUSED, type NpmLicenceTarget,
 } from "../worker/node.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
+import { exec, fixupDir } from "../github/git.ts";
+import { BatchGit } from "../merge/batch-git.ts";
+import { locksOf, lockTask, pinnedTree, readLockTask } from "../merge/train/repin.ts";
+import { manifestsAtFault } from "../train/pins.ts";
 
 /**
  * A gate build task that ran no step because the build layer refused its source for good (sourceRefusalOf): the commit the change
@@ -240,15 +244,37 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
   const patch = o.base ? "" : await patchOf(tree, input);
   const bytes = Buffer.byteLength(patch);
   if (bytes > MAX_PATCH_BYTES) throw new ChangeTooLarge(tooLargeDetail(input, bytes));
-  try {
-    return await gateTaskOnce(db, {
-      step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
-      warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
-    }, passed);
-  } catch (e) {
-    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", `${NO_ROOM} ${e.message}`, { cause: e });
-    throw e;
-  }
+  return await gateTaskOnce(db, {
+    step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
+    warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
+  }, passed).catch(noRoom);
+}
+
+function noRoom(e: unknown): never {
+  if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", `${NO_ROOM} ${e.message}`, { cause: e });
+  throw e;
+}
+
+/**
+ * The input with, for its commit, the tree a merge train car makes of it: the pins of `carPins` set, and the lockfile a build task makes for
+ * them, as for the car itself (src/train/pins.ts). Problems when cargo can make none for these manifests; any other failure is its layer's.
+ */
+export async function asInCar(db: Db, input: GateInput): Promise<GateInput | GateProblem[]> {
+  const targets = input.carPins;
+  if (!targets?.length) return input;
+  const git = new BatchGit(exec, fixupDir(), input.repo);
+  const { toolchain } = await repoToolchain(db, input.repo);
+  const task = await lockTask({ repo: input.repo, git, root: podBaseOf(input), toolchain }, input.commit, { targets });
+  if ("why" in task) return [{ step: "lint", code: "too-large", detail: `The change is too large to make its lockfile: ${task.why}.` }];
+  const read = (id: number) => readLockTask(db, id, locksOf({ targets }), (line) => console.log(line));
+  const id = await gateTaskOnce(db, { ...task, number: input.task.item.number }, async (old) => (await read(old)).state === "passed").catch(noRoom);
+  await awaitBuildTask(db, id);
+  const said = await read(id);
+  if (said.state === "passed") return { ...input, commit: await pinnedTree(git, input.commit, targets, [...said.locks].map(([path, content]) => ({ path, content }))) };
+  const t = (await loadTasks(db, [id])).get(id);
+  if (said.state === "running" || !t?.results.length) throw notRunOf(input, `lockfile task ${id}`, t);
+  if (!manifestsAtFault(said.why)) throw new InfraError("lint", `lockfile task ${id}: ${said.why}`);
+  return [{ step: "lint", code: "clippy", detail: `The merge train sets ${targets.map((one) => `${one.slug} to ${one.commit}`).join(", ")}, and cargo can make no lockfile for the manifests with that: ${said.why}`.slice(0, 2000) }];
 }
 
 type BuildPlan = NonNullable<ReturnType<typeof lintPlan>>;
@@ -453,6 +479,9 @@ async function remoteHead(tree: TreeReader, repo: string): Promise<string> {
 /** The paths a formatter diff (git format) changes. */
 const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^\+\+\+ b\/(\S+)/gm)].map((m) => m[1]!))];
 
+/** Whether step 4 compiles the change in a Rust repo: the session changed a `.rs` file. */
+export const lintsRust = (input: GateInput): boolean => input.diff.some((f) => changedRsFiles(f.patch).length > 0);
+
 /**
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
@@ -638,14 +667,14 @@ export async function licencesOnPod(db: Db, input: GateInput, crates: string[], 
 }
 
 /**
- * A licence task's failure when it ran no step or is gone: the lint layer's, with the task's summary when its toolchain image lacks
+ * The failure of a licence or lockfile task (`what`) that ran no step or is gone: the lint layer's, with the task's summary when its toolchain image lacks
  * packages (PackagesMissingError). A patch the pod refused ends the gate with GateCannot `patch-unbuildable` instead.
  */
-function licenceNotRun(input: GateInput, id: number, t: TaskRecord | undefined): Error {
+function notRunOf(input: GateInput, what: string, t: TaskRecord | undefined): Error {
   const packages = t && !t.results.length ? parsePackagesMissing(t.summary) : null;
   const why = t ? `${t.state} before it ran${packages ? `: ${t.summary!.slice(0, SOURCE_SUMMARY_MAX)}` : ""}` : "is gone";
-  if (t && !t.results.length && patchRefusedOf(t.summary)) return patchUnbuildable(input, `licence task ${id}`, `${why}: ${t.summary!.slice(0, 200)}`);
-  return notRun("lint", `licence task ${id} ${why}`, t && sourceRefusalOf(t), packages);
+  if (t && !t.results.length && patchRefusedOf(t.summary)) return patchUnbuildable(input, what, `${why}: ${t.summary!.slice(0, 200)}`);
+  return notRun("lint", `${what} ${why}`, t && sourceRefusalOf(t), packages);
 }
 
 async function licences(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
@@ -653,7 +682,7 @@ async function licences(db: Db, input: GateInput, crates: string[], tree: TreeRe
   const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)), async (id) => parsed(await artifactText(db, id, METADATA_ARTIFACT)) !== null);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
-  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw licenceNotRun(input, id, t);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw notRunOf(input, `licence task ${id}`, t);
   const text = t.state === "done" ? await artifactText(db, id, METADATA_ARTIFACT) : null;
   if (text === null) {
     const err = (await artifactText(db, id, METADATA_ERR_ARTIFACT)) ?? t.summary ?? "";
@@ -696,7 +725,7 @@ async function npmLicences(db: Db, input: GateInput, packages: NpmLicenceTarget[
   });
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
-  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw licenceNotRun(input, id, t);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw notRunOf(input, `licence task ${id}`, t);
   const fetch = t.results.find((r) => r.step === FETCH_STEP && r.exitCode !== 0);
   if (fetch) {
     const tail = await stepTail(db, id, FETCH_STEP);

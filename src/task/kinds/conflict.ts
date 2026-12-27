@@ -27,7 +27,7 @@ import { addResolution } from "../../data/landing/index.ts";
 import { exec, fixupDir } from "../../github/git.ts";
 import { shownRef, slugOf } from "../../owners.ts";
 import { setByCar } from "../../train/pins.ts";
-import { loadTrain } from "../../data/merge/index.ts";
+import { loadTrain, type RepinTarget } from "../../data/merge/index.ts";
 import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
 import { isSourceSizeRefusal } from "../../build/source-limit.ts";
@@ -67,8 +67,8 @@ export type ConflictContext = {
   car?: true;
   /** The merge is clean but its tree fails the lint checks with these problems (`files` is empty): the session fixes them. */
   lint?: string[];
-  /** The dependencies whose version the merge train sets for this resolution, whatever it pins (setByCar in src/train/pins.ts). */
-  pins?: string[];
+  /** The dependency versions the merge train sets on this resolution, whatever it pins (setByCar in src/train/pins.ts). */
+  pins?: RepinTarget[];
 };
 
 /** The turn message of a conflict task (task.conflict); `c` names the merge when the harness made it. */
@@ -90,10 +90,11 @@ export function conflictPrompt(input: SessionInput, c: ConflictContext | null): 
     `The pull request's diff before the merge is ${input.diff !== null ? "/work/inputs/pr.diff" : "not available; read it with git in /work/src (first parent of HEAD)"}.`,
   ];
   if (c?.pins?.length) lines.push("",
-    `The merge train sets the version of these dependencies itself, from the pull request's own commit, when it puts the pull request into a car: ${c.pins.join(", ")}. It then makes the lockfile again.`,
-    `- In every manifest and lockfile, take the pins of these dependencies as ${c.defaultBranch}'s side has them, and set no other version: the checks refuse one.`,
-    "- An instruction or an earlier answer that asks for another version of them is met this way. It is no reason to fail or to ask again.",
-    "- Tests of the pull request that need the newer version may fail here. Leave them as they are, and name them in your summary.");
+    `The merge train sets the version of these dependencies itself when it puts the pull request into a car, and makes the lockfile for it: ${c.pins.map((one) => `${one.slug} at ${one.commit}`).join(", ")}. The checks compile your resolution with these versions.`,
+    `- In every manifest and lockfile, finish with the pins of these dependencies as ${c.defaultBranch}'s side has them: the checks refuse any other version.`,
+    `- To build and test here, set these pins to the commits above and call fetch_dependencies. Put ${c.defaultBranch}'s side of the pins and the lockfile back before you finish.`,
+    "- Keep the pull request's code that needs the newer version.",
+    "- An instruction or an earlier answer that asks for another version of them is met this way. It is no reason to fail or to ask again.");
   if (input.instruction) lines.push("", "## Instruction", input.instruction);
   if (input.earlier) lines.push("", "## Earlier", input.earlier);
   return turnText("task.conflict", input.task.item, lines.join("\n"));
@@ -116,8 +117,8 @@ export type ConflictDeps = MergeDeps & {
   resolutionPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
   /** Whether GitHub has a commit (`commitOnGitHub`). */
   onGitHub?: CommitRead;
-  /** The dependencies whose version the merge train sets for a resolution on its side (`pinsOfTrain`). */
-  pins?: (db: Db, repo: string, side: MergeSide, files: string[]) => Promise<string[]>;
+  /** The dependency versions the merge train sets on a resolution on its side (`pinsOfTrain`). */
+  pins?: (db: Db, repo: string, side: MergeSide, files: string[]) => Promise<RepinTarget[]>;
   /** The review of a resolution kept for a merge batch that adds lines beyond taking one side (`resolutionReview`). */
   resolutionReview?: ResolutionReviewer;
 };
@@ -237,7 +238,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   let side: MergeSide, seed: string, files: string[], before: string, mergeBase: string, own: boolean;
   /** The lint problems of a clean merge the gate refused, which the session fixes in place of conflict markers. */
   let lint: string[] | null = null;
-  let pins: string[] = [];
+  let pins: RepinTarget[] = [];
   const now = deps.now ?? (() => new Date().toISOString());
   const head = task.headAtStart;
   const car = task.trigger.batchResolve ? task.trigger.base : undefined;
@@ -332,7 +333,8 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   // build can start from takes no resolution, and the try ends with nothing to do at the lease, which no retry changes. A download
   // that found no commit means that only when GitHub itself says so and no live car will push it: the anonymous download also
   // misses a car tip not pushed yet and every commit of a private repository, which stay the layer's failure and are retried.
-  const judge = async (d: Db, input: GateInput, over: Partial<GateDeps>): Promise<GateResult> => {
+  const judge = async (d: Db, resolved: GateInput, over: Partial<GateDeps>): Promise<GateResult> => {
+    const input = pins.length ? { ...resolved, carPins: pins } : resolved;
     const r = deps.gate || !deps.session.gate ? await gate(d, input, { ...gd, ...push, ...over }) : await deps.session.gate(d, input);
     const source = !r.pass && car ? r.infra?.source : undefined;
     if (!source || source.commit !== s.defaultHead) return r;

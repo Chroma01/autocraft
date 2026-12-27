@@ -621,12 +621,12 @@ test("a resolution that takes the car's side of the dependency pins does not los
   const entry = { ...s.entry(1, {}), sha: s.commit("refs/pull/1/head", files(2, "pull\n"), old) };
   const resolution = { base, commit: s.commit("refs/resolved/1", { "b.txt": "both\n" }, base) };
   await s.reach.git.git.must(["fetch", "--quiet", "--no-tags", `https://github.com/${slugOf("app")}.git`, "+refs/resolved/1:refs/resolved/1"]);
-  const built = async (key: string) => {
+  const built = async (key: string, one = entry) => {
     const help: BuildHelp = {
       mark: () => "", resolutions: async () => known([resolution]), personOnly: () => false, author: () => undefined, pinOnly: pinOnlyOf(s.reach),
       pins: pinsOf(s.reach, { key }, async () => ({ locks: new Map([["Cargo.lock", "made\n"]]) })),
     };
-    return value(await build(s.reach.git, { on: base, sync: null, entries: [1], probe: null, resolutions: [] }, [entry], help));
+    return value(await build(s.reach.git, { on: base, sync: null, entries: [1], probe: null, resolutions: [] }, [one], help));
   };
   const car = await built("first"), again = await built("goes on from the saved merges");
   assert.deepEqual([car.placed, car.pin], [[1], versions[2]]);
@@ -635,7 +635,11 @@ test("a resolution that takes the car's side of the dependency pins does not los
   assert.equal(again.tip.sha, car.tip.sha);
   // The session that makes such a resolution is told so.
   const told = await setByCar({ db: s.reach.db, exec: s.reach.exec, root: process.env.AUTOCRAFT_FIXUP_DIR!, git: s.reach.git.git }, base, entry.sha, ["Cargo.toml", "b.txt"]);
-  assert.deepEqual([told.length, told[0]?.includes(versions[2]!.slice(0, 12))], [1, true]);
+  assert.deepEqual(told.map((one) => one.commit), [versions[2]]);
+  // The train cannot move a pin on a commit that is not on the default branch: a resolution without it does not count.
+  const aside = { ...s.entry(1, {}), sha: s.commit("refs/pull/1/head", { ...files(2, "pull\n"), "Cargo.toml": files(2, "")["Cargo.toml"].replace(versions[2]!, s.commit("refs/heads/aside", { "version.txt": "aside" }, versions[0])) }, old) };
+  const lost = await built("a version that is lost", aside);
+  assert.deepEqual([lost.placed, lost.conflicts.map((one) => one.entry)], [[], [1]]);
 });
 
 test("a build that goes on after it was stopped tells an entry that waits for a lockfile from a conflict", async () => {
