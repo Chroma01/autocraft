@@ -18,7 +18,7 @@ const MIN = 60_000, NOW = 1_000 * MIN;
 const known = <T>(value: T): Answer<T> => ({ is: "known", value });
 const commit = (sha: string): Commit => ({ sha, tree: `tree-${sha}` });
 const entry = (id: number, more: Partial<Entry> = {}): Entry => ({
-  id, pr: 100 + id, sha: `sha${id}`, seq: id, admittedAt: NOW - 90 * MIN, approval: { by: "ann", at: NOW - 90 * MIN, how: "merge" }, needsPin: null, state: "riding", carId: "1", out: null, cleared: [], ...more,
+  id, pr: 100 + id, sha: `sha${id}`, seq: id, admittedAt: NOW - 90 * MIN, approval: { by: "ann", at: NOW - 90 * MIN, how: "merge" }, needsPin: null, state: "riding", carId: "1", rode: true, out: null, cleared: [], ...more,
 });
 const read = (id: number): PrRead => ({
   at: NOW, state: "open", draft: false, base: "main", head: `sha${id}`, hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false),
@@ -48,7 +48,7 @@ function line(states: (State | null)[], mode: Train["carCheck"] | null, more: Pa
   const entries = [...cars.flatMap((one) => one.members.map((id) => entry(id, { carId: one.id }))), ...(more.entries ?? [])];
   return {
     train: { version: 7, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [{ name: "test", app: "ci", usualMs: 60 * MIN }], strict: known(false), dailyLimit: null, ...(mode && { carCheck: mode }) },
-    culprits: [], tips: states.map((state, i) => tip(`car${i + 1}`, state)), verdicts: [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true), landedToday: 0, leftovers: [],
+    weights: {}, culprits: [], tips: states.map((state, i) => tip(`car${i + 1}`, state)), verdicts: [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true), landedToday: 0, leftovers: [],
     ...more, cars, entries, prs: Object.fromEntries(entries.map((one) => [one.id, known(read(one.id))])),
   };
 }

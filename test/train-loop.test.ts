@@ -135,6 +135,15 @@ test("approved PRs ride in one car that lands with one merge, and the merge reco
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_entries WHERE state = 'landed'"), 3);
 });
 
+test("a PR that a person makes urgent while it waits goes first in the next car", async () => {
+  const w = await setup([1, 2, 3], "new"), { gh, parts } = outside();
+  await passes(w, parts, gh, 1);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_entries WHERE state = 'waiting'"), 3);
+  await w.db.prepare("UPDATE item_state SET weight = 10 WHERE number = 3").run();
+  const told = await passes(w, parts, gh, 4);
+  assert.deepEqual(told.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [3, 1, 2]);
+});
+
 test("a car that passed and does not land says why on its row, written once, until it lands", async () => {
   const w = await setup([1], "new");
   const { gh, parts } = outside();
