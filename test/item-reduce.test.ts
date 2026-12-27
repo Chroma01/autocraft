@@ -1342,14 +1342,15 @@ test("the core takes a standing answer only at the head and under the approval i
   const by = { login: "mira", at: T0, via: "github" as const };
   const approved = rowOf(1, { state: "asking", goal: "merge", started: by, approved: by, acceptedHead: "h1" });
   const question = { id: 9, item: key(1), kind: "decision", state: "open", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" } };
-  const refused = (over: Partial<ItemRow>, head = "h1") => {
+  const refused = (over: Partial<ItemRow>, head = "h1", merge: object = { approverCanWrite: true, approverWriteKnown: true }) => {
     const row = { ...approved, ...over };
-    const f = { kind: "pr", item: key(1), row, question, github: { head, state: "open", author: "lee" }, live: { pushing: null, readOnly: [] }, ci: {}, review: {}, merge: {}, tries: {} } as unknown as Facts;
+    const f = { kind: "pr", item: key(1), row, question, github: { head, state: "open", author: "lee" }, live: { pushing: null, readOnly: [] }, ci: {}, review: {}, merge, tries: {} } as unknown as Facts;
     const event: ItemEvent = { item: key(1), at: at(3), kind: "answer", by: { login: AUTO_RULE, at: at(3), via: "auto", head: "h1" }, questionId: 9, text: "", commands: [{ word: "hold" }] };
     return applyIntent(row, event, { facts: f, fns: { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "" }) } }).refused;
   };
   assert.equal(refused({}), null);
   assert.ok(refused({}, "h2"), "the author pushed");
+  assert.ok(refused({}, "h1", { approverCanWrite: true }), "the stored check of the approver's access is gone");
   assert.ok(refused({ acceptedHead: "h0" }), "the head is not accepted");
   assert.ok(refused({ goal: null, approved: null }), "the approval was taken back");
 });

@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, askedWork, automatic, droppedOf, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { approverConfirmed, AUTO_RULE, askedByPerson, askedWork, automatic, droppedOf, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -858,9 +858,10 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     case "answer": {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${answerer(event.by)} answered a question that is not open: ${event.text}` };
-      // A standing yes holds only at the head and under the approval it was judged with: a push or a release may come before it is applied.
-      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && row.goal === "merge" && row.approved && row.approved.login !== AUTO_RULE)) {
-        return { ...it, row: row0, refused: "AutoCraft did not take its recommendation: the pull request or its approval changed" };
+      // A standing yes holds only at the head and under the approval it was judged with: a push, a release or the approver's lost
+      // access may come before it is applied.
+      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && row.goal === "merge" && row.approved && row.approved.login !== AUTO_RULE && approverConfirmed(f.merge))) {
+        return { ...it, row: row0, refused: "AutoCraft did not take its recommendation: the pull request, its approval or the approver's access changed" };
       }
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text });

@@ -1550,6 +1550,9 @@ export function droppedOf(s: Pick<TaskSpec, "requestedBy" | "instruction" | "tri
   };
 }
 
+/** Whether a stored check says the approver may merge and nothing since questions it: AutoCraft answers under the approval only then (src/item/standing.ts). */
+export const approverConfirmed = (m: Pick<MergeFacts, "approverCanWrite" | "approverWriteKnown" | "approverUnread">): boolean => m.approverCanWrite && m.approverWriteKnown === true && !m.approverUnread;
+
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
 

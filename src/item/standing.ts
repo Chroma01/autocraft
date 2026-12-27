@@ -12,7 +12,7 @@ import type { Command } from "../commands/contract.ts";
 import { answersQuestion } from "../commands/apply.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { itemsInStates, loadItemRows, questionsOfMany } from "../data/item/index.ts";
-import { AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemRow, type Question } from "./contract.ts";
+import { approverConfirmed, AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemRow, type Question } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
@@ -42,7 +42,7 @@ export function standingAnswer(f: Facts, before: readonly Question[]): Command[]
   const approved = f.row.approved;
   if (f.kind !== "pr" || !q || q.state !== "open" || !approved || !personApproved(f.row)) return null;
   const head = f.github.head;
-  if (f.github.state !== "open" || f.github.draft || f.row.parked || f.row.acceptedHead !== head || !f.merge.approverCanWrite || !f.merge.approverWriteKnown || f.merge.approverUnread) return null;
+  if (f.github.state !== "open" || f.github.draft || f.row.parked || f.row.acceptedHead !== head || !approverConfirmed(f.merge)) return null;
   if (q.cause.kind !== "decision" && q.cause.kind !== "failed-twice") return null;
   if (q.cause.head !== null && q.cause.head !== head) return null;
   if (q.cause.kind === "decision" && q.cause.rule !== undefined && !RULES.has(q.cause.rule)) return null;

@@ -477,14 +477,19 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     requestedBy: by, headAtStart: o.head,
   });
   /**
-   * The person's work AutoCraft's own answer sends again (TaskTrigger.owed), by its words: its record moves from the row to the task,
-   * so the hold comes back when the task ends without running it.
+   * The person's work AutoCraft's own answer goes on with (TaskTrigger.owed), so the hold comes back when the task ends without running
+   * it: the work of the task that asked, whatever the option's words, owed by the answer's first task alone; else the dropped work with
+   * these words. A record of it on the row moves to the task.
    */
+  let askersWork = by.login === AUTO_RULE ? taskAgain(o.question, o.asker) : null;
   const owedFor = (words: string): TaskTrigger => {
-    const owed = by.login === AUTO_RULE ? r.droppedWork?.find((d) => d.words === words) : undefined;
-    if (!owed) return {};
-    r.droppedWork = r.droppedWork!.filter((d) => d !== owed);
-    return { owed };
+    if (by.login !== AUTO_RULE) return {};
+    const asked = askersWork && askedWork(askersWork) ? droppedOf(askersWork, "", by.at) : undefined;
+    askersWork = null;
+    const kept = r.droppedWork?.find((d) => d.words === (asked?.words ?? words));
+    if (kept) r.droppedWork = r.droppedWork!.filter((d) => d !== kept);
+    const owed = kept ?? asked;
+    return owed ? { owed } : {};
   };
   /**
    * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
@@ -778,14 +783,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           break;
         }
         const instruction = c.chosen ? withLine(again.instruction, words.instruction) : answeredInstruction(again.instruction, by.login, c.instructions);
-        // AutoCraft's own answer to a question a person's work asked: that work stays theirs.
-        const asked = by.login === AUTO_RULE && askedWork(again) ? droppedOf(again, "", by.at) : null;
         const spec: TaskSpec = {
           item: row.item, kind: again.kind, scope: again.scope, pushes: pushesOf(again.kind, again.scope), instruction,
           trigger: {
             ...againTrigger(again.trigger), replyTo, ...(o.question ? { questionId: o.question.id, asked: o.question.text } : {}), ...(o.said ? { said: o.said } : {}),
             ...(words.chose !== undefined ? { chose: words.chose } : {}),
-            ...(asked ? { owed: asked, ...owedFor(asked.words) } : {}),
+            ...owedFor(c.instructions),
           },
           requestedBy: by, headAtStart: o.head,
         };
