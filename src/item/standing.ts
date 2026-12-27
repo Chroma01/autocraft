@@ -18,7 +18,8 @@ import { loadFactsMany } from "./facts.ts";
 
 /**
  * The standing answers one head of a pull request gets under one approval; the next question there is a person's. A repeated merge command
- * keeps the approval; one a person took back and gave again is a new decision, and counts from the start.
+ * keeps the approval. One given after it was taken back, or in place of an approver whose access is lost or cannot be read, is a new
+ * decision, and counts from the start.
  */
 export const STANDING_ANSWERS_MAX = 3;
 /** The answers one pass sends, oldest question first; the rest go in the next pass, so a backlog does not start all its work at once. */

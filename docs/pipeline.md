@@ -203,7 +203,7 @@ On a pull request a person approved for merge, AutoCraft takes its own recommend
 - It takes work only: the fix of a regression its review found or of a blocker a fresh check confirmed, the recommended option of a question a task asked, work that did not run, and one more round of a step that failed twice.
 - It never takes a merge past a finding, a close, a hold, a drop or a question to the author, nor an option that only waits. Refusals only a person can clear, a reviewer's objection, dependency questions and the automatic merge rule's questions stay with people.
 - It answers only at a head whose commits were accepted, while a stored check says the approver may merge. The answer and the work it starts are AutoCraft's own, not the approver's: they record no head as seen, drop no part, and end no hold a person's work left on the merge. When it sends such work again and the task ends without running it, the work holds the merge again.
-- At one head it answers at most 3 questions, and a failed step, a regression, a fresh check and dropped work once each. The next one goes to a person. The count starts again only when a person takes the approval back and approves again; a repeated merge command keeps it.
+- At one head it answers at most 3 questions, and a failed step, a regression, a fresh check and dropped work once each. The next one goes to a person. The count belongs to one approval: a repeated merge command keeps it, and a new approval starts a new one. An approval is new when a person gave it after the last one was taken back, or in place of an approver whose write access is lost or cannot be read.
 - A conflict merge made on an option it took gets the pre-merge review, as any other change after the approval does.
 
 ### The merge approval
