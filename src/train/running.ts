@@ -18,11 +18,11 @@ const HOLD_MS = 60_000;
 /** Tries to write results, with pauses that double from a 60th of the hold to half of it: two and a half minutes in all. */
 const WRITES = 10;
 
-/** Whether anybody still waits for a job: one about an entry, a car or a conflict that is gone is not started again, unless the conflict is met again. */
+/** Whether anybody still waits for a job: one about an entry, a car or a conflict that is gone is not started again, unless the conflict is met again. The read of a red car is wanted without the car. */
 function wantedIn(rows: Rows): (job: Job) => boolean {
   const conflicts = new Set(usedBuilds(rows, rows.seenHead).flatMap(({ result }) => result.conflicts).map(({ entry, key }) => `${entry} ${key}`));
   const live = (id: number) => rows.entries.some((entry) => entry.id === id && (entry.state === "waiting" || entry.state === "riding"));
-  return (job) => isOfCheck(job) && !rows.train.carCheck ? false : job.kind === "build" ? job.input.entries.every(live) : job.kind === "resolution" ? live(job.input.entry) && conflicts.has(`${job.input.entry} ${job.input.key}`) : rows.cars.some((car) => car.tip.sha === job.input.sha);
+  return (job) => job.kind === "car read" ? !!rows.train.carRead : isOfCheck(job) && !rows.train.carCheck ? false : job.kind === "build" ? job.input.entries.every(live) : job.kind === "resolution" ? live(job.input.entry) && conflicts.has(`${job.input.entry} ${job.input.key}`) : rows.cars.some((car) => car.tip.sha === job.input.sha);
 }
 
 /** What the jobs of a repo share: one hold and one write of results, so that what they cost the database does not grow with their number. */
