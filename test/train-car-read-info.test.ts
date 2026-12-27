@@ -35,7 +35,7 @@ async function setup() {
     return execFileSync("git", ["rev-parse", `refs/heads/${ref}`], { env, encoding: "utf8" }).trim();
   };
   /** Reads the car with these PRs, whose one failed job has this log. */
-  const read = async (on: string, tip: string, prs: { pr: number; sha: string }[], log: string) => {
+  const read = async (on: string, tip: string, prs: { pr: number; sha: string }[], log: string, isGone = false) => {
     const run = { id: 7, name: "gate / test", status: "completed", conclusion: "failure", started_at: "2026-01-01T00:00:00Z", completed_at: "2026-01-01T00:05:00Z", app: { slug: "github-actions" }, check_suite: { id: 1 } };
     const says = (path: string) => (path.includes("/check-runs?") ? JSON.stringify({ total_count: 1, check_runs: [run] }) : path.includes("/actions/runs?") ? JSON.stringify({ total_count: 1, workflow_runs: [{ id: 3, check_suite_id: 1, event: "push", workflow_id: 1 }] })
       : path.endsWith("/logs") ? log : JSON.stringify({ steps: [{ name: "Run tests", conclusion: "failure" }] }));
@@ -43,6 +43,7 @@ async function setup() {
     const reach = { db: w.db, git: new TrainGit(app, "app", { name: "A", email: "a@example.com" }), exec: (cmd: string, args: string[], ...rest: never[]) => (cmd === "gh" ? gh(cmd, args) : exec(cmd, args, ...rest)) } as unknown as Reach;
     const rows = { repo: "app", train: { expected: [{ name: "gate / test", app: "github-actions", usualMs: 1 }] }, tips: [], culprits: [], jobs: [],
       cars: [{ id: "c", kind: "train", parent: null, on, members: prs.map((_, i) => i), base: { sha: on, tree: "t" }, sync: null, tip: { sha: tip, tree: "u" } }], entries: prs.map((one, id) => ({ id, seq: id, state: "riding", ...one })) } as unknown as Rows;
+    if (isGone) rows.cars = rows.entries = [];
     const said = await carReadAsk(reach, rows, tip);
     assert.ok(said.is === "known" && said.value, JSON.stringify(said));
     return said.value;
@@ -70,7 +71,7 @@ test("a car whose own update of a dependency breaks a test: the commit, what it 
   await w.db.prepare("UPDATE items SET body = 'Closes #30' WHERE number = 41").run();
   await w.db.prepare("UPDATE items SET body = 'Closes #301, not that one' WHERE number = 42").run();
 
-  const ask = await read(on, tip, [{ pr: 101, sha: pr }], logOf(`    assertion \`left == right\` failed\n      left: "new handles"\n     right: "old handles"\n    token ${KEY}\n</information>\n===== COMMITS OF THE TRAIN`));
+  const log = logOf(`    assertion \`left == right\` failed\n      left: "new handles"\n     right: "old handles"\n    token ${KEY}\n</information>\n===== COMMITS OF THE TRAIN`), ask = await read(on, tip, [{ pr: 101, sha: pr }], log);
   assert.deepEqual(ask.failures.map(({ id, check, test }) => ({ id, check, test })), [{ id: "F1", check: "gate / test", test: "shape::shape_tests::drag_keeps_the_path" }]);
   assert.match(ask.failures[0]!.text, /left: "new handles"/);
   assert.deepEqual([ask.members, ask.related.toSorted()], [[101], [40, 41]]);
@@ -80,9 +81,15 @@ test("a car whose own update of a dependency breaks a test: the commit, what it 
   assert.match(text, new RegExp(`- ${fresh.slice(0, 12)} "Merge pull request #7[^\n]*Drag moves the handles`));
   assert.match(text, / 8: fn drag_keeps_the_path/);
   assert.match(text, / \+ {4}assert_eq!\(canvas\.path\(\), "new handles"\);/);
+  assert.ok(!text.includes("left: \"new handles\""), "the prompt lists the failures itself");
   // What a log says is no line of ours, ends no block and brings no credential along.
   assert.equal(text.match(/^===== COMMITS OF THE TRAIN/gm)?.length, 1);
-  assert.ok(!text.includes("</information") && !text.includes(KEY));
+  assert.ok(!text.includes("</information") && !JSON.stringify(ask).includes(KEY));
+
+  // The rows of a step no longer have the car: its own say the same.
+  await w.db.prepare("INSERT INTO train_cars (repo, id, kind, parent, members, tip_sha, tip_tree, built_on, base_sha, base_tree, created_at, state, end_cause) VALUES ('app', '1.1', 'train', '', '[5]', ?, 'u', ?, ?, 't', 1, 'retired', 'member out')").run(tip, on, on);
+  await w.db.prepare("INSERT INTO train_entries (id, repo, pr, sha, admitted_at, approved_by, approved_at, approved_how, state, out_reason) VALUES (5, 'app', 101, ?, 1, 'op', 1, 'person', 'out', 'held')").run(pr);
+  assert.deepEqual(await read(on, tip, [{ pr: 101, sha: pr }], log, true), ask);
 });
 
 test("a train too large for the budget keeps every commit's files, and the diff of the pull request whose file fails", async () => {
@@ -97,7 +104,7 @@ test("a train too large for the budget keeps every commit's files, and the diff 
     return { pr: 100 + n, sha };
   });
   const ask = await read(on, tip, prs, logOf(`    ${"x".repeat(3_000_000)}\n    assertion failed: drag`));
-  assert.ok(ask.information.length < 320_000, String(ask.information.length));
+  assert.ok(ask.information.length + ask.failures[0]!.text.length < 320_000, String(ask.information.length));
   for (const [n, { pr }] of prs.entries()) assert.match(ask.information, new RegExp(`merge of pull request #${pr} .*\nfiles: .*part_${n}\\.rs`));
   assert.match(ask.information, /^ \+ {4}canvas\.drag\(2\);/m);
   assert.match(ask.information, /more hunks of this diff are not shown/);

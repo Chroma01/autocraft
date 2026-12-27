@@ -46,7 +46,30 @@ const toCar = (r: R): Car => ({
   id: r.id, kind: r.kind, parent: r.parent || null, members: json(r.members), tip: { sha: r.tip_sha, tree: r.tip_tree }, createdAt: Number(r.created_at), replaces: r.replaces, on: r.built_on,
   sync: r.sync_sha === null ? null : { sha: r.sync_sha, tree: r.sync_tree }, pin: r.pin, base: { sha: r.base_sha, tree: r.base_tree }, state: r.state, endCause: null,
 });
+const toTip = (r: R): Tip => ({ sha: r.sha, tree: r.tree, ...json<Pick<Tip, "pull" | "checks" | "conflict" | "behind">>(r.answers) });
 const toVerdict = (r: R): Verdict => ({ sha: r.sha, signature: r.signature, cause: r.cause, entries: json(r.entries), confidence: Number(r.confidence), reason: r.reason, source: r.source, at: Number(r.at) });
+
+/** Cars under one car: more than any line is long. */
+const LINE_MAX = 20;
+/**
+ * The newest car with this commit, whether or not it still runs, with those below it that have not landed, the entries of all of them and
+ * what is known of their commits and of the default branch's under them. Null: no car had it. At most 2 round trips.
+ */
+export async function loadCar(db: Db, repo: string, sha: string): Promise<{ cars: Car[]; entries: Entry[]; tips: Tip[] } | null> {
+  const k = queryDb(db).k as any, q = queryDb(db);
+  const rows: R[] = await q.all(k.withRecursive("line", (c: any) => c.selectFrom("train_cars").selectAll().select(kx.literal(1).as("depth"))
+    .where("repo", "=", repo).where("id", "=", c.selectFrom("train_cars").select("id").where("repo", "=", repo).where("tip_sha", "=", sha).where("kind", "=", "train").orderBy("created_at", "desc").limit(1))
+    .unionAll(c.selectFrom("train_cars as below").innerJoin("line", (j: any) => j.onRef("below.id", "=", "line.parent").onRef("below.repo", "=", "line.repo")).selectAll("below").select((eb: any) => eb("line.depth", "+", kx.literal(1)).as("depth"))
+      .where("below.state", "<>", "landed").where("line.depth", "<", LINE_MAX)))
+    .selectFrom("line").selectAll().orderBy("depth", "desc"), { label: "train.goneCar" });
+  if (!rows.length) return null;
+  const cars = rows.map(toCar), trees = cars.flatMap(({ base, sync }) => [base.tree, ...(sync ? [sync.tree] : [])]);
+  const [entries, tips] = await db.together(() => Promise.all([
+    q.all(k.selectFrom("train_entries").selectAll().where("repo", "=", repo).where(kx.inList(db, "id", cars.flatMap(({ members }) => members), "bigint")).orderBy("id"), { label: "train.goneEntries" }) as Promise<R[]>,
+    q.all(k.selectFrom("train_tips").selectAll().where("repo", "=", repo).where((eb: any) => eb.or([kx.inList(db, "sha", cars.map(({ tip }) => tip.sha)), kx.inList(db, "tree", trees)])), { label: "train.goneTips" }) as Promise<R[]>,
+  ]));
+  return { cars, entries: entries.map(toEntry), tips: tips.map(toTip) };
+}
 
 /** Null: a newer version of the service wrote the rows. */
 export async function load(db: Db, repo: string, now: number): Promise<Loaded | null> {
@@ -119,7 +142,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const guard = guards.get(repo), limit = limits.get("merge");
   const counted = limit?.resetAt && limit.resetAt > day ? await countMerges(db, { since: limit.resetAt }) : landed;
   const automaticOff = !guard?.merge;
-  const stored = new Map<string, Tip>(tips.map((r) => [r.sha, { sha: r.sha, tree: r.tree, ...json<Pick<Tip, "pull" | "checks" | "conflict" | "behind">>(r.answers) }]));
+  const stored = new Map<string, Tip>(tips.map((r) => [r.sha, toTip(r)]));
   const { mergeCarCheck: carCheck, mergeCarRead: carRead } = config.repo(repo);
   const expected: Expected = { checks: config.repo(repo).mergeExpected, required: st?.checks ? json<Expected>(st.checks).required : null };
   const train: Train = {

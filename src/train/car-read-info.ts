@@ -1,10 +1,11 @@
 // What one model call gets to say why a car failed: every failure with its code, every commit of the train, what a moved dependency brings,
 // and what the default branch and the open pull requests have to do with it. This file reads it (GitHub's logs, git, at most three waves of
-// rows and those of AutoCraft's own CI log); car-read-text.ts puts it into the budget. The commits of the car must be here. Any other answer
+// rows, two more for a car that is gone, and those of AutoCraft's own CI log); car-read-text.ts puts it into the budget. The commits of the car must be here. Any other answer
 // that is missing leaves its part "not available".
 import { dirname } from "node:path";
 import { loadItemRows } from "../data/item/index.ts";
 import { listMentioning, loadItems, loadRepos, openPrsChanging, refKey } from "../data/mirror/index.ts";
+import { loadCar } from "../data/train/index.ts";
 import { consumerVisible } from "../deps/consumers.ts";
 import { mergeApproved } from "../item/contract.ts";
 import { checkFamily } from "../mainci/no-new.ts";
@@ -15,7 +16,7 @@ import type { Reach } from "./ask.ts";
 import { finished, isOnOwnMachine } from "./attempts.ts";
 import { failuresOf, type FailedJob, type Seen } from "./car-read-failures.ts";
 import { changesOf, DEPENDENCIES, hunksOf, LOCK, movesIn, readHunks, resolutionsIn, sourcesOf, type Change, type Hunk, type Move } from "./car-read-git.ts";
-import { layout, Rank, type Facts, type Item, type Related, type TrainChange, type Upstream } from "./car-read-text.ts";
+import { layout, mergedBy, Rank, type Facts, type Item, type Related, type TrainChange, type Upstream } from "./car-read-text.ts";
 import { baseTrees } from "./view.ts";
 import { chainOf } from "./chain.ts";
 import { readAttempts } from "./checks-read.ts";
@@ -122,7 +123,7 @@ function belongsTo(repo: string, upstreams: readonly Upstream[]): Belongs {
   const slug = slugOf(repo), own = new RegExp(`(?:(?<![\\w/.-])${escaped(slug)}#|github\\.com/${escaped(slug)}/(?:issues|pull)/)(\\d{1,9})`, "gi");
   const names: Belongs["names"] = [], refs = new Set<number>();
   for (const upstream of upstreams) if (!("missing" in upstream)) for (const [sha, message] of upstream.messages) {
-    const subject = upstream.changes.find((one) => one.sha === sha)!.subject, number = (/^Merge pull request #(\d+)/.exec(subject) ?? /\(#(\d+)\)$/.exec(subject))?.[1];
+    const subject = upstream.changes.find((one) => one.sha === sha)!.subject, number = mergedBy(subject);
     if (number) for (const text of [`${upstream.slug}#${number}`, `${upstream.slug}/pull/${number}`]) names.push({ text, why: `names ${upstream.slug}#${number}` });
     for (const [, ref] of message.slice(0, 100_000).matchAll(own)) if (refs.size < REFS) refs.add(Number(ref));
   }
@@ -132,11 +133,12 @@ function belongsTo(repo: string, upstreams: readonly Upstream[]): Belongs {
 
 const itemOf = (row: { number: number; title: string | null; body: string | null; author: string | null }): Item => ({ number: Number(row.number), title: row.title ?? "", body: row.body ?? "", author: row.author ?? "?" });
 
-/** Null: no car has this commit any more, or nothing failed on it. */
-export async function carReadAsk(reach: Reach, rows: Rows, sha: string): Promise<Answer<CarReadAsk | null>> {
-  const chain = chainOf(rows, sha);
-  if (!chain) return known(null);
+/** Null: no car ever had this commit, or nothing failed on it. The rows of a step have the live cars; one that is gone has its own. */
+export async function carReadAsk(reach: Reach, live: Rows, sha: string): Promise<Answer<CarReadAsk | null>> {
   try {
+    const old = chainOf(live, sha) ? null : await loadCar(reach.db, live.repo, sha);
+    const rows = old ? { ...live, cars: old.cars, tips: old.tips } : live, chain = chainOf(old ? { ...rows, entries: old.entries, culprits: [] } : rows, sha);
+    if (!chain) return known(null);
     for (const answer of (await reach.git.have([sha, chain.on])).values()) if (answer.is !== "known") return unknown("the commits of the car are not here");
     const jobs = await failedJobs(reach, rows, sha);
     if (jobs.is !== "known") return jobs;
@@ -200,8 +202,8 @@ async function ask(reach: Reach, rows: Rows, sha: string, { on, cars, entries }:
     cars: cars.map((one) => ({ sha: one.tip.sha, prs: one.members.flatMap((id) => entries.find((entry) => entry.id === id)?.pr ?? []), state: stateOf(rows.tips.filter((tip) => tip.sha === one.tip.sha), rows) })),
     contained: entries.filter((entry) => !first.includes(entry.sha)).map(({ pr }) => pr),
   };
-  const numbers = [...members];
-  return { ref: `${repo}#${numbers.join("+")}`, repo, sha, failures, members: numbers, related: related.map(({ number }) => number), ...layout(facts, rank) };
+  const numbers = [...members], { information, commits: shown, landed } = layout(facts, rank);
+  return { ref: `${repo}#${numbers.join("+")}`, repo, sha, failures, members: numbers, related: [...new Set([...related.map(({ number }) => number), ...landed])].filter((number) => !members.has(number)), commits: shown, information };
 }
 
 /** The open pull requests outside the car that may have to do with it, closest first. */
