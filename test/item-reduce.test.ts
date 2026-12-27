@@ -1026,7 +1026,8 @@ test("a part a person's answer leaves out is dropped: no fix-up makes it and no 
   assert.deepEqual([four?.state, four?.droppedBy], ["dropped", "mira"]);
   assert.equal(answered.row.parts.find((p) => p.n === 5)?.state, "planned", "a part the person's words do not name is not dropped");
   // A session no person asked for drops nothing.
-  assert.equal(applyIntent(row, ended, { facts: null, task: { ...fix, requestedBy: null }, end }).row.parts.find((p) => p.n === 4)?.state, "planned");
+  for (const requestedBy of [null, { login: AUTO_RULE, at: at(1), via: "auto" as const }])
+    assert.equal(applyIntent(row, ended, { facts: null, task: { ...fix, requestedBy }, end }).row.parts.find((p) => p.n === 4)?.state, "planned");
 
   // A later fix-check that still finds part 4 missing neither plans it again nor counts it as a failure.
   const check: Task = { ...base, id: 10, kind: "review", scope: "fix-check", pushes: false, instruction: null, requestedBy: null, trigger: { fixTask: 8, parts: [4, 5] }, headAtStart: "h3" };
@@ -1316,7 +1317,7 @@ test("the core takes a standing answer only at the head and under the approval i
   const refused = (over: Partial<ItemRow>, head = "h1") => {
     const row = { ...approved, ...over };
     const f = { kind: "pr", item: key(1), row, question, github: { head, state: "open", author: "lee" }, live: { pushing: null, readOnly: [] }, ci: {}, review: {}, merge: {}, tries: {} } as unknown as Facts;
-    const event: ItemEvent = { item: key(1), at: at(3), kind: "answer", by: { login: "mira", at: at(3), via: "auto", head: "h1" }, questionId: 9, text: "", commands: [{ word: "hold" }] };
+    const event: ItemEvent = { item: key(1), at: at(3), kind: "answer", by: { login: AUTO_RULE, at: at(3), via: "auto", head: "h1" }, questionId: 9, text: "", commands: [{ word: "hold" }] };
     return applyIntent(row, event, { facts: f, fns: { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "" }) } }).refused;
   };
   assert.equal(refused({}), null);

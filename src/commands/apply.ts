@@ -185,8 +185,8 @@ function chosen(c: Command): Command {
 }
 
 /** The instruction of a task a chosen command runs: the person's choice, never the option's words (TaskTrigger.chose). */
-export const choiceLine = (by: Pick<By, "login" | "via">): string => (by.via === "auto"
-  ? `AutoCraft took the recommended option of its question; ${by.login} approved the merge and did not read the option.`
+export const choiceLine = (by: Pick<By, "login">, approver: string | null = null): string => (by.login === AUTO_RULE
+  ? `AutoCraft took the recommended option of its question; ${approver ?? "the approver"} approved the merge and did not read the option.`
   : `${by.login} chose the recommended option of the open question.`);
 
 /** Task kinds whose decision or failed-twice question a person answers in their own words: the same task runs again with them. */
@@ -389,11 +389,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // A person's command lifts the automatic default weight to the person default; a weight word in it, or one given before, stays.
   if (r.weightAuto && by.login !== AUTO_RULE && !list.some((c) => c.word === "weight")) Object.assign(r, { weight: WEIGHT_DEFAULT, weightAuto: false });
   // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
-  // A standing yes (src/item/standing.ts) is sent under the approver's login, but they saw no head.
-  const person = by.login !== AUTO_RULE && by.via !== "auto";
-  const seen = person && r.kind === "pr" ? o.seenHead ?? o.head : null;
+  const seen = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   if (seen && ((o.question && answersQuestion(commands)) || list.some((c) => c.word === "do"))) r.seenHead = seen;
-  if (o.question && answersQuestion(commands)) lines.push(by.via === "auto" ? t("AutoCraft took its recommendation: {login} approved the merge.", who) : t("Answered by {login}.", who));
+  if (o.question && answersQuestion(commands)) lines.push(by.login === AUTO_RULE ? t("AutoCraft took its recommendation: {login} approved the merge.", { login: row.approved?.login ?? t("nobody") }) : t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
   // A person's next command lifts the hold of goal work whose update did not reach the head; an update in it ties that work again.
   const heldFirst = r.updateFirst?.why !== undefined || (r.updateFirst !== null && r.updateFirst !== undefined && o.updateDropped === true);
@@ -417,7 +415,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // A person's start or merge approval on a PR records the head their surface showed them (By.head), or, from a surface that names
   // none, the head the start accepts (the facts' head); a carry needs it at the carried head. The facts' head goes only on the
   // sender's own By: another person's earlier start or approval stays as it was, since they never acted on that head.
-  const given = person && r.kind === "pr" ? o.seenHead ?? o.head : null;
+  const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
   // Another person's start takes over the item author's own review start that nobody approved: the author may have started it from a
@@ -472,7 +470,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const replyTo = { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) };
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
-    c.chosen ? { instruction: choiceLine(by), chose: c.instructions } : { instruction: c.instructions };
+    c.chosen ? { instruction: choiceLine(by, row.approved?.login), chose: c.instructions } : { instruction: c.instructions };
   const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
     trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
@@ -913,9 +911,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (approved !== r.approved && !sameApproval(approved, r.approved) && !(approved?.login === AUTO_RULE && r.approved)) stands = false;
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
-  // its question.
+  // its question. AutoCraft's own answer (src/item/standing.ts) ends it only where it sends that work again.
   const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands);
-  if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
+  if (r.droppedWork?.length && (answersDropped || (by.login !== AUTO_RULE && list.some(endsDropped)))) {
     r.droppedWork = null;
     lines.push(t("The merge no longer waits for the work that did not run."));
   }

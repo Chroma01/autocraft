@@ -857,9 +857,9 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     }
     case "answer": {
       const q = f?.question ?? null;
-      if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
+      if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${answerer(event.by)} answered a question that is not open: ${event.text}` };
       // A standing yes holds only at the head and under the approval it was judged with: a push or a release may come before it is applied.
-      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && row.goal === "merge" && row.approved?.login === event.by.login)) {
+      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && row.goal === "merge" && row.approved && row.approved.login !== AUTO_RULE)) {
         return { ...it, row: row0, refused: "AutoCraft did not take its recommendation: the pull request or its approval changed" };
       }
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
@@ -1788,7 +1788,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
 function personDrops(row: ItemRow, task: Task, result: TaskResult | undefined, at: string): void {
   const asked = result?.droppedParts;
   const by = task.requestedBy;
-  if (!asked?.length || !by || task.trigger.preset !== undefined || !(task.kind === "fix" || (task.kind === "do" && task.scope === "push"))) return;
+  if (!asked?.length || !by || by.login === AUTO_RULE || task.trigger.preset !== undefined || !(task.kind === "fix" || (task.kind === "do" && task.scope === "push"))) return;
   const words = `${task.instruction ?? ""}\n${task.trigger.chose ?? ""}`;
   const named = new Set(asked.filter((n) => new RegExp(`\\b${n}\\b`).test(words)));
   if (!named.size) return;
@@ -2252,6 +2252,9 @@ function droppedOf(s: Pick<TaskSpec, "requestedBy" | "instruction" | "trigger">,
   return { by: s.requestedBy!.login, words: s.trigger.chose ?? s.instruction ?? "", why, at, ...(s.trigger.afterUpdate !== undefined ? { afterUpdate: true as const } : {}) };
 }
 
+/** Who the history names for an answer: AutoCraft for its own (src/item/standing.ts). */
+const answerer = (by: By): string => (by.via === "auto" ? "AutoCraft" : by.login);
+
 /** The row with `drops` recorded, on an item approved for merge only (the row itself when nothing is recorded). */
 function withDropped(row: ItemRow, drops: readonly DroppedWork[]): ItemRow {
   if (!drops.length || row.approved === null) return row;
@@ -2707,7 +2710,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
       if (answered) { wrote = true; plan.questions.push(answered); }
-      else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
+      else it = { ...blank(original), refused: `${answerer(event.by)} answered a question that was answered already: ${event.text}` };
     }
     const notes: string[] = [];
     // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.

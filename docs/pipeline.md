@@ -198,11 +198,11 @@ Any maintainer with write access to the repo may answer. The question reaches th
 
 ### The standing yes
 
-On a pull request a person approved for merge, AutoCraft takes its own recommendation instead of asking whether to do it (`src/item/standing.ts`). The question is still stored, and every sweep (10 minutes) answers the open ones the approval covers, so a person can answer first. The history shows what AutoCraft took.
+On a pull request a person approved for merge, AutoCraft takes its own recommendation instead of asking whether to do it (`src/item/standing.ts`). The question is still stored, and every sweep (10 minutes) answers the open ones the approval covers, oldest first and at most 25 a sweep, so a person can answer first. The history shows what AutoCraft took.
 
-- It takes work only: the fix of a regression its review found, the recommended option of a question a task asked, work that did not run, and one more round of a step that failed twice.
+- It takes work only: the fix of a regression its review found or of a blocker a fresh check confirmed, the recommended option of a question a task asked, work that did not run, and one more round of a step that failed twice.
 - It never takes a merge past a finding, a close, a hold, a drop or a question to the author, nor an option that only waits. Refusals only a person can clear, a reviewer's objection, dependency questions and the automatic merge rule's questions stay with people.
-- It answers only at a head whose commits were accepted, while the approver may merge. It records no head as seen by the approver.
+- It answers only at a head whose commits were accepted, while the approver may merge and their access can be read. The answer and the work it starts are AutoCraft's own, not the approver's: they record no head as seen, drop no part, and end no hold a person's work left on the merge.
 - At one head it answers at most 3 questions, and a failed step, a regression, a fresh check and dropped work once each. The next one goes to a person.
 - A conflict merge made on an option it took gets the pre-merge review, as any other change after the approval does.
 

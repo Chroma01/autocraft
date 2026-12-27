@@ -3,8 +3,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, insertQuestion, loadItemRow, loadQuestion, writeItemRow } from "../src/data/item/index.ts";
-import { AUTO_RULE, changedSinceApproval, type Cause, type Facts, type ItemKey, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
+import { AUTO_RULE, askedByPerson, changedSinceApproval, type Cause, type Facts, type ItemKey, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
 import { emitStandingAnswers, standingAnswer, STANDING_ANSWERS_MAX } from "../src/item/standing.ts";
+import { applyCommands } from "../src/commands/apply.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { itemEvents } from "../src/dash/api/v2/events.ts";
 import { coreOn } from "./helpers/core.ts";
@@ -24,7 +25,7 @@ const facts = (q: Question, row: Partial<ItemRow> = {}, over: { github?: object;
   kind: "pr", item: ITEM, question: q, row: { goal: "merge", approved: MIRA, acceptedHead: "h1", parked: null, ...row },
   github: { state: "open", draft: false, head: "h1", ...over.github }, merge: { approverCanWrite: true, ...over.merge },
 }) as unknown as PrFacts;
-const taken = (q: Question, id: number): Question => ({ ...q, id, state: "answered", answer: { by: { login: "mira", at: NOW, via: "auto" }, text: "", commands: [] } });
+const taken = (q: Question, id: number): Question => ({ ...q, id, state: "answered", answer: { by: { login: AUTO_RULE, at: NOW, via: "auto" }, text: "", commands: [] } });
 
 test("on a PR a person approved, AutoCraft takes the work it recommends and leaves the merge to the approval", () => {
   assert.deepEqual(standingAnswer(facts(question({ rule: "regression" } as Partial<Cause>, [{ word: "fix", parts: [2] }, MERGE])), []), [{ word: "fix", parts: [2] }]);
@@ -44,7 +45,9 @@ test("what the approval did not cover stays a person's", () => {
   none(facts(question({ rule: "review-objection" } as Partial<Cause>, [KEEP])), "a reviewer objects");
   none(facts(question({ kind: "cannot", rule: "protected-file" } as Partial<Cause>, [KEEP])), "only a person can");
   for (const c of [{ word: "close" }, { word: "hold" }, { word: "ask-author" }, { word: "drop", part: 1 }] as Command[]) none(facts(question({}, [c])), c.word);
-  none(facts(question({}, [{ word: "answer", instructions: "Hold: wait until the other pull request is merged." }])), "an option that only waits");
+  for (const instructions of ["Hold: wait until the other pull request is merged.", "Waiting for issue 12 to land.", "Holding off until the author replies.", "Closing it as superseded."])
+    none(facts(question({}, [{ word: "answer", instructions }])), instructions);
+  none(facts(q, {}, { merge: { approverUnread: { login: "mira", failures: 3, at: NOW } } }), "the approver's access cannot be read");
 });
 
 test("a question that comes back reaches a person: the same kind once, any kind up to the limit, counted at one head", () => {
@@ -56,16 +59,13 @@ test("a question that comes back reaches a person: the same kind once, any kind 
   assert.equal(standingAnswer(facts(own), before), null);
   const elsewhere = before.map((x) => ({ ...x, cause: { ...x.cause, head: "h0" } as Cause }));
   assert.notEqual(standingAnswer(facts(own), elsewhere), null, "another head's answers do not count");
-  // Dropped work names no head: its answer counts at the head it was given at.
   const dropped = question({ rule: "dropped-work", head: null } as Partial<Cause>, [{ word: "do", instructions: "rename it", form: "push" }]);
-  const at = (head: string) => { const x = taken(dropped, 1); return [{ ...x, answer: { ...x.answer!, by: { ...x.answer!.by, head } } }]; };
-  assert.equal(standingAnswer(facts(dropped), at("h1")), null);
-  assert.notEqual(standingAnswer(facts(dropped), at("h0")), null);
+  assert.equal(standingAnswer(facts(dropped), [taken(dropped, 1)]), null, "a question about no head counts at every head");
 });
 
 test("a conflict merge that ran on an option AutoCraft took is reviewed before the merge", () => {
   const merged = { pushes: true, kind: "conflict" as const, state: "done" as const, pushedHead: "h2", createdAt: NOW, endedAt: NOW };
-  assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: { ...MIRA, via: "auto" } }]), true);
+  assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: { login: AUTO_RULE, at: NOW, via: "auto" } }]), true);
   assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: MIRA }]), false);
 });
 
@@ -91,10 +91,18 @@ test("the pass answers through the core: the part is planned, the approval and t
 
   assert.equal(await emitStandingAnswers(w.db, new Date().toISOString()), 1);
   const answered = await loadQuestion(w.db, person);
-  assert.deepEqual([answered?.state, answered?.answer?.by.via], ["answered", "auto"]);
+  assert.deepEqual([answered?.state, answered?.answer?.by.via, answered?.answer?.by.login], ["answered", "auto", AUTO_RULE], "no person's answer");
   assert.equal((await loadQuestion(w.db, rule))?.state, "open", "the automatic rule's approval is no person's");
   const row = (await loadItemRow(w.db, ITEM))!;
   assert.equal(row.parts[0]?.state, "planned");
+  // The work of an answer is AutoCraft's own, and leaves the hold of work a person asked for; only sending that work again ends it.
+  const dropped = [{ by: "mira", words: "rename it", why: "it failed", at: NOW }];
+  const answer = (q: Question, commands: Command[]) => applyCommands({ ...row, droppedWork: dropped }, commands, { login: AUTO_RULE, at: NOW, via: "auto" },
+    { question: q, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
+  const kept = answer(question({}, [KEEP]), [{ ...KEEP, chosen: true }]);
+  assert.deepEqual([kept.tasks.length, kept.tasks.every((x) => !askedByPerson(x)), kept.row.droppedWork], [1, true, dropped]);
+  const again = answer(question({ rule: "dropped-work", head: null } as Partial<Cause>, []), [{ word: "do", instructions: "rename it", form: "push", chosen: true }]);
+  assert.deepEqual([again.tasks.length, again.row.droppedWork], [1, null]);
   assert.deepEqual([row.approved?.login, row.approved?.head, row.seenHead], ["mira", "h0", "h0"], "nobody saw a newer head");
   const lines = await w.rows("SELECT actor, line FROM item_events WHERE number = 1 AND kind = 'answer'") as { actor: string | null; line: string }[];
   assert.equal(lines[0]?.actor ?? null, null, "the history shows AutoCraft's act, not the approver's");

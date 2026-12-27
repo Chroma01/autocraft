@@ -62,7 +62,7 @@ test("the pre-merge review is due after AutoCraft's change, and covers the head 
   const ciFix = pushed(8, "ci-fix", "d", "e");
   assert.deepEqual(at("e", [...tasks, laterChecked, ciFix]), { due: true, covered: false });
   // A conflict merge keeps the cover, except one that ran on an option AutoCraft took for itself: no person read that option.
-  const conflict = (via: "github" | "auto") => pushed(9, "conflict", "b", "c", { requestedBy: { login: "mira", at: full.createdAt, via } });
+  const conflict = (via: "github" | "auto") => pushed(9, "conflict", "b", "c", { requestedBy: { login: via === "auto" ? "automatic merge rule" : "mira", at: full.createdAt, via } });
   assert.equal(at("c", [full, fix, fixChecked, pre, conflict("github")])?.covered, true);
   assert.equal(at("c", [full, fix, fixChecked, pre, conflict("auto")])?.covered, false);
   assert.equal(reviewFacts(row(), "b", [full, fix, fixChecked], ownEdges([], [full, fix, fixChecked]), null, true).preMerge, undefined);
