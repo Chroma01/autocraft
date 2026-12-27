@@ -22,6 +22,7 @@ import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
 import type { CarChecked } from "../src/train/types.ts";
 import { world } from "./world-db.ts";
+import { sqliteOnly } from "./test-db.ts";
 
 let close: (() => void)[] = [];
 afterEach(() => { for (const one of close) one(); close = []; });
@@ -321,7 +322,7 @@ test("the second pod's log: a test that passed in each binary that has it, and o
   assert.deepEqual([[...seen], [...passed]], [["photo-ui a::fine", "photo-ui a::hangs", "photo-ui a::twice"], ["photo-ui a::fine"]]);
 });
 
-test("a check that takes too long is given up with nothing run, and no other run is queued for it", async () => {
+test("a check that takes too long is given up with nothing run, and no other run is queued for it", { skip: sqliteOnly("the hours this test lets pass also end a connection to Postgres") }, async () => {
   const { w, check } = await setup();
   await createTask(w.db, { step: "car-check-base", repo: "app", headSha: "b".repeat(40), plan: [{ name: "x", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() + 1000 });
