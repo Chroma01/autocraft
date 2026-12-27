@@ -186,6 +186,35 @@ test("a merge of the default branch is judged only on what it adds beyond both p
   assert.ok((await found("conflict", { "Cargo.toml": `${main["Cargo.toml"]}x = "1"\n` }, resolved)).includes("dependency-kind Cargo.toml"));
 });
 
+test("a conflict resolution that settles pins may pin a tracked repo at a commit neither side pins, and changes no other dependency", async () => {
+  const MAIN = "d".repeat(40), [A, B, C] = ["1", "2", "3"].map((x) => x.repeat(40)) as [string, string, string];
+  const man = (rev: string, more = "", repo = "acme/craft-libs") => `[package]\nname = "app"\n\n[dependencies]\ncraft-core = { git = "https://github.com/${repo}", rev = "${rev}" }\n${more}`;
+  const lock = (rev: string, ...more: string[]) => `version = 4\n\n[[package]]\nname = "craft-core"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/craft-libs?rev=${rev}#${rev}"\n`
+    + more.map((n) => `\n[[package]]\nname = "${n}"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n`).join("");
+  const at: Record<string, Record<string, string>> = { [BASE]: { "Cargo.toml": man(A), "Cargo.lock": lock(A) }, [MAIN]: { "Cargo.toml": man(B), "Cargo.lock": lock(B, "itoa") } };
+  const run = async (toml: string, cargoLock: string, o: { settles?: boolean; licence?: string } = {}) => {
+    const files: Record<string, Record<string, string>> = { ...at, [PUSHED]: { "Cargo.toml": toml, "Cargo.lock": cargoLock } };
+    const reader: TreeReader = {
+      git: async (args) => ({ code: 0, stdout: Object.keys(files[args[3]!] ?? {}).join("\n") }),
+      file: async (sha, path) => (files[sha]?.[path] !== undefined ? { ok: true, content: files[sha]![path]! } : { ok: false }),
+    };
+    const i: GateInput = {
+      ...input(taskOf("conflict"), [{ path: "Cargo.toml", status: "modified", patch: "" }, { path: "Cargo.lock", status: "modified", patch: "" }]), parents: [MAIN],
+      ...(o.settles === false ? {} : { settlesPins: true as const }),
+    };
+    const asked: string[] = [];
+    const d = { ...deps([]), licences: async (_i: GateInput, crates: string[]) => { asked.push(...crates); return new Map(crates.map((c) => [c, o.licence ?? "MIT"])); } };
+    const ctx = await changeContext(reader, i, { tracked: new Set(["acme/craft-libs"]) });
+    return { found: codes([...mechanical(i, ctx), ...await dependencies(i, d, ctx, {} as Db)]), asked };
+  };
+  assert.deepEqual(await run(man(C), lock(C, "itoa")), { found: [], asked: [] });
+  assert.ok((await run(man(C), lock(C, "itoa"), { settles: false })).found.includes("dependency-kind Cargo.toml"), "only a resolution told to settle pins");
+  assert.ok((await run(man(C, 'x = "1"\n'), lock(C, "itoa"))).found.includes("dependency-kind Cargo.toml"), "another dependency");
+  assert.ok((await run(man(C, "", "evil/craft-libs"), lock(C, "itoa"))).found.includes("dependency-kind Cargo.toml"), "another source");
+  const added = await run(man(C), lock(C, "itoa", "left-pad"), { licence: "GPL-3.0" });
+  assert.deepEqual([added.asked, added.found], [["left-pad"], ["dependency-licence"]], "a package neither side's lockfile has");
+});
+
 test("a test the default branch removed, or a test renamed with its body, is not a test the change deletes", async () => {
   const MAIN = "d".repeat(40), FORK = "e".repeat(40);
   const page = (tests: string) => `pub fn page() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() { assert!(true); }\n${tests}}\n`;

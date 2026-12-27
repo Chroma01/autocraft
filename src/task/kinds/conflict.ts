@@ -17,7 +17,7 @@ import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
 } from "../contract.ts";
-import { changeContext, gate, gateDeps, isNodeRepo, lease, mechanical, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
+import { changeContext, gate, gateDeps, isNodeRepo, lease, mechanical, pushResolution, trackedSlugs, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
@@ -83,9 +83,9 @@ export type ConflictContext = {
  */
 const pinRule = (branch: string): string[] => [
   "When both sides pin a tracked dependency (the upstream repositories below) at different commits, settle the pin yourself; never ask which commit to use:",
-  `- Take ${branch}'s pin when it holds the pull request's pinned commit, and the pull request's pin when it is on the dependency's default branch and holds ${branch}'s pin. \`git merge-base --is-ancestor <older> <newer>\` in the dependency's clone tells.`,
+  `- Take ${branch}'s pin when it holds the pull request's pinned commit, and the pull request's pin when it is on the first-parent history of the dependency's default branch and holds ${branch}'s pin. In the dependency's clone, \`git merge-base --is-ancestor <older> <newer>\` tells whether a commit holds another, and \`git rev-list --first-parent <default branch>\` lists that history.`,
   `- Otherwise take the oldest commit on the first-parent history of the dependency's default branch that holds both ${branch}'s pin and the pull request's change. When the pull request pins the commit of a dependency's pull request, look for the merge that brought it in: by that commit, or by the pull request's number in the commit messages, also in a merge of several pull requests. The item tools give the pull request's number and state.`,
-  `- Never pin a commit older than ${branch}'s pin, or one that is not on the dependency's default branch.`,
+  `- Never pin a commit older than ${branch}'s pin, and never pin one that neither side pins unless it is on the first-parent history of the dependency's default branch.`,
   "- Set the same commit in every manifest, rebuild only those packages in the lockfile (fetch_dependencies brings the commit into the workspace), and make the smallest changes the code needs to compile and pass its tests with it. That is part of this merge.",
   "- Only when the dependency's default branch does not hold the pull request's change yet, report needs-decision and name the dependency's pull request that must merge first.",
 ];
@@ -372,13 +372,14 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     if (!hasExtras(extras)) return null;
     const onto = car ? `the merge queue car base ${short(s.defaultHead)}` : `${s.defaultBranch} (${short(s.defaultHead)})`;
     const subject = { kind: "resolution" as const, merge: input.commit, base: mergeBase, ontoHead: s.defaultHead };
-    return await reviewer(d, task, await resolutionReviewInput(s.git, task, { title: await itemTitle(d, task), onto, own: before, extras, subject }));
+    return await reviewer(d, task, await resolutionReviewInput(s.git, task, { title: await itemTitle(d, task), onto, own: before, extras, subject, ...(settlesPins ? { pins: true as const } : {}) }));
   }, check);
-  const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
+  const gateOf = async (d: Db, made: GateInput): Promise<GateResult> => {
+    const input: GateInput = settlesPins ? { ...made, settlesPins: true } : made;
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
       const held = await lease(d, input);
-      const ctx = await changeContext(await gd.tree(input), input, { node: await isNodeRepo(d, input.repo) });
+      const ctx = await changeContext(await gd.tree(input), input, { node: await isNodeRepo(d, input.repo), tracked: await trackedSlugs(d) });
       return { pass: false, step: held.length ? "lease" : "mechanical", problems: [...held, ...mechanical(input, ctx), ...markers] };
     }
     const after = await s.git.diffText(s.defaultHead, input.commit);
