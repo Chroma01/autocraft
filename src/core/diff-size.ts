@@ -14,31 +14,57 @@ export const churnReason = (paths: readonly string[]): string => {
   return `rewrites the line endings or formatting of whole files (${named}${more > 0 ? ` and ${more} more` : ""})`;
 };
 
+/** Number of lines shared in the same order. Match equal ends first, including entire formatting rewrites. */
+function commonLines(before: string[], after: string[]): number {
+  let start = 0, end = before.length, last = after.length;
+  while (start < end && start < last && before[start] === after[start]) start++;
+  while (start < end && start < last && before[end - 1] === after[last - 1]) { end--; last--; }
+  const ends = start + (before.length - end);
+  if (start === end || start === last) return ends;
+
+  // For each length, keep the earliest position where that subsequence can end in the new text.
+  const positions = new Map<string, number[]>();
+  for (let j = last - 1; j >= start; j--) {
+    const line = after[j]!;
+    if (!positions.has(line)) positions.set(line, []);
+    positions.get(line)!.push(j);
+  }
+  const tails: number[] = [];
+  for (let i = start; i < end; i++) {
+    // Visit positions backwards so one occurrence cannot match twice.
+    for (const pos of positions.get(before[i]!) ?? []) {
+      let lo = 0, hi = tails.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (tails[mid]! < pos) lo = mid + 1;
+        else hi = mid;
+      }
+      tails[lo] = pos;
+    }
+  }
+  return ends + tails.length;
+}
+
 /** One file's changed lines ignoring whitespace (`real`) and the removed lines that came back with only whitespace changed (`wsOnly`). */
 export function fileSize(f: FileDiff): { real: number; wsOnly: number } {
-  let real = 0, wsOnly = 0;
-  let removed: string[] = [], added: string[] = [];
+  let real = 0, wsOnly = 0, context = 0;
+  const before: string[] = [], after: string[] = [];
   const flush = () => {
-    const left = new Map<string, number>();
-    for (const r of removed) left.set(r, (left.get(r) ?? 0) + 1);
-    for (const a of added) {
-      const n = left.get(a) ?? 0;
-      if (n > 0) { left.set(a, n - 1); wsOnly++; } else real++;
-    }
-    for (const n of left.values()) real += n;
-    removed = []; added = [];
+    // Context can separate a move, but Git can also align different copies of a reindented line.
+    const shared = commonLines(before, after);
+    real += before.length + after.length - 2 * shared;
+    wsOnly += shared - context;
+    before.length = 0; after.length = 0; context = 0;
   };
   for (const l of f.body) {
-    // Only pair lines within a single run of edits. Moving a line past unchanged context changes the file.
-    if (l.startsWith("@@ ") || l.startsWith(" ")) {
-      if (removed.length || added.length) flush();
-      continue;
-    }
+    if (l.startsWith("@@ ")) { flush(); continue; }
     const side = l[0];
-    if (side !== "+" && side !== "-") continue;
+    if (side !== "+" && side !== "-" && side !== " ") continue;
     const norm = l.slice(1).replace(/\s+/g, "");
     if (!norm) continue;
-    (side === "-" ? removed : added).push(norm);
+    if (side !== "+") before.push(norm);
+    if (side !== "-") after.push(norm);
+    if (side === " ") context++;
   }
   flush();
   return { real, wsOnly };

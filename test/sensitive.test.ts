@@ -51,9 +51,14 @@ test("an oversize change and a whole-file line-ending rewrite are off the merge 
 });
 
 test("a line moved across unchanged context counts as a removal and an addition", () => {
-  const header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n";
-  const moved = header + "-start();\n finish();\n+start();\n";
-  const reindented = header + "-start();\n+  start();\n finish();\n";
-  assert.equal(diffSize(moved).lines, 2);
-  assert.equal(diffSize(reindented).lines, 0);
+  const header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+  const count = (body: string, n = 2) => diffSize(header + `@@ -1,${n} +1,${n} @@\n` + body).lines;
+  assert.equal(count("-start();\n finish();\n+start();\n"), 2);
+  assert.equal(count("-start();\n-finish();\n+  finish();\n+  start();\n"), 2);
+  assert.equal(count("-start();\n+  start();\n finish();\n"), 0);
+  assert.equal(count("-start();\n \n+start();\n"), 0);
+
+  // Git can align the unindented copy as context even though only indentation changed.
+  assert.equal(count("-  start();\n start();\n+  start();\n"), 0);
+  assert.equal(count("-  start();\n start();\n-finish();\n+  start();\n+return;\n", 3), 2);
 });
