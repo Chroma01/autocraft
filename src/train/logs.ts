@@ -73,6 +73,9 @@ export function failureOf(name: string, log: FailedLog): Failure {
   const outside = read.signals?.infra && !read.signals.build;
   if (outside || log.steps.every((step) => SETUP_STEP.test(step.step))) return { stage: "setup", tests: [], complete: false };
   const errors = buildErrors(log.steps.map((step) => step.tail).join("\n"));
+  // The tests all ran and passed, and so did every other step: these errors are all that is wrong, as the names of failed tests would be.
+  const only = !log.cut && !log.unrun && log.steps.length === 1 && errors.length ? onlyFailedStep(log.steps[0]!.tail) : null;
+  if (only) return { stage: "tests", tests: errors.map((error) => `${only}: ${error}`), complete: true };
   return { stage: "build", tests: errors, complete: false, ...(!errors.length && { repeats: !log.cut && !log.unrun && log.steps.length === 1 ? repeatsOthers(log.steps[0]!.tail) : [] }) };
 }
 
@@ -104,6 +107,18 @@ export function ranAll(text: string): boolean {
   if (/tests? (was|were) not run|error: test failed, to rerun pass/.test(lines)) return false;
   if (begun.length !== ended.length || begun.some((count, at) => count !== ended[at])) return false;
   return begun.some((count) => count !== "0") || /error: \d+ targets? failed:/.test(lines);
+}
+
+/** What cargo deny ends with once it has checked everything. A compiler, unlike it, stops at the first crate with an error. */
+const DENIED = /^(?:\S+Z )?(?=.*\bFAILED\b)advisories \w+, bans \w+, licenses \w+, sources \w+[ \t\r]*$/m;
+/**
+ * The step of a CI script that failed, when the log proves that nothing else can be wrong: all tests ran, the script ran every step and
+ * only this one failed ("CI: 10 of 11 steps passed, FAILED: deny"), and the step checked everything it checks.
+ */
+export function onlyFailedStep(text: string): string | null {
+  const lines = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  const [, passed, all, step] = [...lines.matchAll(/^(?:\S+Z )?CI: (\d+) of (\d+) steps passed, FAILED: ([\w-]+)[ \t\r]*$/gm)].at(-1) ?? [];
+  return step && Number(passed) === Number(all) - 1 && DENIED.test(lines) && !/could not compile/.test(lines) && ranAll(text) ? step : null;
 }
 
 /** Errors that only say that there were errors. */
