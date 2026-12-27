@@ -320,6 +320,7 @@ const ALLOWED: Record<string, string> = {
   "merge/check.ts:commands": TABLE,
   "merge/train/culprit.ts:modelCulpritCalls": TABLE,
   "train/car-read.ts:modelCarReads": TABLE,
+  "train/line-look.ts:modelLineLooks": TABLE,
   "mirror.ts:commands": TABLE,
   "optional-checks.ts:commands": TABLE,
   "priority/index.ts:commands": TABLE,

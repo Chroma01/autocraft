@@ -51,10 +51,10 @@ const RANKED = 12_000, RELATED_RANKED = 3000;
 const PROCESSES = 4, MAX_OUT = 64 * 1024 * 1024;
 const slots = limiter(PROCESSES), turns = limiter(1), results = limiter(1);
 /**
- * GitHub and git for the read of a car: every process that it starts goes through here. Each gives its result in a turn of the event loop of
+ * GitHub and git for the read of a car or of the line: every process that it starts goes through here. Each gives its result in a turn of the event loop of
  * its own, since to take a long one apart is a long piece of work.
  */
-function bounded(reach: Reach): Reach {
+export function bounded(reach: Reach): Reach {
   const { git } = reach, exec: Exec = async (cmd, args, opts) => {
     const result = await slots(() => reach.exec(cmd, args, { ...opts, maxOut: opts?.maxOut ?? MAX_OUT }));
     await results(nextTurn);
@@ -151,16 +151,19 @@ async function readMessages(reach: Reach, upstream: Upstream, key: string | null
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Whether a text has this name of an item, which ends in its number, and not that of another repository's or a longer number. */
-function hasName(text: string, name: string): boolean {
+export function hasName(text: string, name: string): boolean {
   const all = text.toLowerCase(), own = name.toLowerCase();
   for (let at = all.indexOf(own); at >= 0; at = all.indexOf(own, at + 1)) if (!/\d/.test(all[at + own.length] ?? "") && !(own[0] === "#" && /[\w/.-]/.test(all[at - 1] ?? ""))) return true;
   return false;
 }
 
+/** Finds the items of a repository in the texts of others: by its name and their number, or by their address. */
+export const fullNamesOf = (repo: string): RegExp => new RegExp(`(?:(?<![\\w/.-])${escaped(slugOf(repo))}#|github\\.com/${escaped(slugOf(repo))}/(?:issues|pull)/)(\\d{1,9})`, "gi");
+
 type Belongs = { names: { text: string; why: string }[]; refs: number[] };
 /** By what an open pull request shows that it belongs to one of the changes closest to the failures: their names, and the items of this repository that they name. */
 function belongsTo(repo: string, upstreams: readonly Upstream[]): Belongs {
-  const slug = slugOf(repo), own = new RegExp(`(?:(?<![\\w/.-])${escaped(slug)}#|github\\.com/${escaped(slug)}/(?:issues|pull)/)(\\d{1,9})`, "gi");
+  const slug = slugOf(repo), own = fullNamesOf(repo);
   const names: Belongs["names"] = [], refs = new Set<number>();
   for (const upstream of upstreams) if (!("missing" in upstream)) for (const [sha, message] of upstream.messages) {
     const subject = upstream.changes.find((one) => one.sha === sha)!.subject, number = mergedBy(subject);

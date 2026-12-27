@@ -3,7 +3,7 @@
 // queued it, so the job notes it, and the process that takes the job up next waits for it.
 import { jobWait, noteCall } from "../data/train/index.ts";
 import { carReadLine, parseCarRead, type CarReadAnswer, type CarReadAsk } from "../merge/train/car-read-ask.ts";
-import { lookAtRead, queueRead, type QueuedRead } from "../merge/train/queued-read.ts";
+import { lookAtRead, queueRead, waitForRead, type QueuedRead } from "../merge/train/queued-read.ts";
 import type { Db } from "../db/index.ts";
 import type { Reach } from "./ask.ts";
 import { carReadAsk } from "./car-read-info.ts";
@@ -59,11 +59,7 @@ export async function readCar(reach: Reach, rows: Rows, job: Extract<Job, { kind
     // Without the note only a restart asks again.
     await noteCall(reach.db, rows.repo, job, asked).catch((error: unknown) => say(`its call was not noted: ${String(error)}`));
   }
-  const { call, failures } = asked;
-  for (;; await new Promise((next) => setTimeout(next, reads.every))) {
-    const read = await reads.look(reach.db, asked);
-    if (read.state === "failed") return none(`the call failed: ${read.error.slice(0, 300)}`, call, failures);
-    if (read.state === "done") return read.answer ? end({ call, failures, answer: read.answer }) : none("the reply could not be read", call, failures);
-    if (Date.now() >= stop) return none("the call did not end in time", call, failures);
-  }
+  const noted = asked, { call, failures } = noted;
+  const read = await waitForRead(() => reads.look(reach.db, noted), stop, reads.every);
+  return typeof read === "string" ? none(read, call, failures) : end({ call, failures, answer: read.answer });
 }
