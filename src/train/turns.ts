@@ -29,10 +29,13 @@ function suspectedAt(v: View, entry: Entry): number | null {
  */
 export function inTurn(v: View, ready: Entry[]): Entry[] {
   const suspected = new Map(ready.flatMap((entry) => { const at = suspectedAt(v, entry); return at === null ? [] : [[entry.id, at] as const]; }));
-  const line = ready.filter(({ id }) => !suspected.has(id));
-  for (const entry of ready.filter(({ id }) => suspected.has(id)).toReversed()) {
-    const at = suspected.get(entry.id)!;
-    line.splice(line.findLastIndex((one) => !suspected.has(one.id) && one.admittedAt < at) + 1, 0, entry);
-  }
-  return line;
+  if (!suspected.size) return ready;
+  const others = ready.filter(({ id }) => !suspected.has(id));
+  let before = 0;
+  // How many of the others go before each: those who do anyway, or all up to the last who waited.
+  const placed = ready.map((entry) => {
+    const at = suspected.get(entry.id);
+    return at === undefined ? { entry, place: ++before, late: 0 } : { entry, place: Math.max(before, others.findLastIndex((one) => one.admittedAt < at) + 1), late: 1 };
+  });
+  return placed.toSorted((a, b) => a.place - b.place || a.late - b.late).map(({ entry }) => entry);
 }
