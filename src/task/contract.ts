@@ -1003,10 +1003,10 @@ export type GateInput = {
    */
   carPins?: RepinTarget[];
   /**
-   * A conflict resolution whose session settles the pins of tracked repos (src/task/kinds/conflict.ts pinRule): a pin on a tracked repo may
-   * be at a commit neither parent pins, and the packages the lockfile then adds need an allowed licence.
+   * The tracked repos (`owner/name`, lower case) whose pin a conflict resolution settles (src/train/pins.ts pinDisputes): it may be at a
+   * commit neither parent pins, which src/task/kinds/conflict.ts checks, and the packages the lockfile then adds need an allowed licence.
    */
-  settlesPins?: true;
+  settlesPins?: readonly string[];
   /** The changed files with their diff, read from the pod by the harness. */
   /**
    * `mode`: set only when the change gives the file a mode other than it had (git's `new mode`, or `new file mode` of an

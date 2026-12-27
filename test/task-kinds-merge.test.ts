@@ -2,6 +2,8 @@
 // conflicting update fails its try, naming the files; a conflict task seeds the item session at the merge commit with markers,
 // sends markers left behind back to the session, and pushes the resolved tree as the merge commit. Through the reducer, a
 // failed update on a conflicting PR starts `conflict` and asks nothing; a question these kinds report must read as commands.
+import { resolutionReviewValue, SAMPLE_RESOLUTION_REVIEW } from "../src/prompts/tasks.ts";
+import { disputeProblems, pinDisputes } from "../src/train/pins.ts";
 import type { RepinTarget } from "../src/data/merge/index.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -981,50 +983,70 @@ test("a batch resolution that adds a line neither side has is reviewed before it
   }
 });
 
-test("a session settles the pins of a conflicting manifest from the upstream's clone, and is asked to only then", async () => {
+test("a pin both sides moved is settled from the dependency's history: the session is told the commit, and the gate takes no other", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
   const db = await t.open({ app: true });
   try {
     await putRepos(db, { name: "demo" });
-    const git = new Git(exec, root, "demo");
+    const [git, lib] = [new Git(exec, root, "demo"), new Git(exec, root, "lib")];
     await git.init();
-    const commit = async (pin: string, code: string, parents: string[]) =>
-      await git.commitMerge(await git.withFiles(EMPTY_TREE, [["Cargo.toml", `rev = "${pin}"\n`], ["src/lib.rs", code]].map(([path, content]) => ({ path: path!, mode: "100644", content: content! })), join(root, `index-${Math.random()}`)), parents, "c\n", who);
-    const old = await commit("0", "fn old() {}\n", []);
-    const main = await commit("1", "fn main_side() {}\n", [old]);
-    const run1 = async (head: string, pins: RepinTarget[] = []) => {
-      await db.prepare("DELETE FROM items").run();
-      await db.prepare("DELETE FROM tasks").run();
-      await db.prepare("DELETE FROM item_state").run();
+    await lib.init();
+    const make = async (g: Git, of: Record<string, string>, parents: string[]) =>
+      await g.commitMerge(await g.withFiles(EMPTY_TREE, Object.entries(of).map(([path, content]) => ({ path, mode: "100644", content })), join(root, `index-${Math.random()}`)), parents, "c\n", who);
+    // The dependency: first, then second on its default branch; a pull request merged after it, and one that is not merged.
+    const first = await make(lib, { a: "1" }, []), second = await make(lib, { a: "2" }, [first]);
+    const pr = await make(lib, { a: "1", b: "1" }, [first]), unmerged = await make(lib, { a: "1", c: "1" }, [first]);
+    const both = await make(lib, { a: "2", b: "1" }, [second, pr]), side = await make(lib, { a: "2", d: "1" }, [second]);
+    const tip = await make(lib, { a: "2", b: "1", d: "1" }, [both, side]);
+    const upstreams = async () => ({ tracked: new Map([["acme/lib", "lib"]]), history: async () => ({ git: lib, head: tip }) });
+    const files = (pin: string, code: string) => ({ "Cargo.toml": `[dependencies]\nlib = { git = "https://github.com/acme/lib", rev = "${pin}" }\n`, "src/lib.rs": code });
+    const old = await make(git, files(first, "fn old() {}\n"), []);
+    const main = await make(git, files(second, "fn main_side() {}\n"), [old]);
+    const headAt = async (pin: string) => await make(git, files(pin, "fn head_side() {}\n"), [old]);
+
+    const resolve = async (head: string, settled: string, pins: RepinTarget[] = []) => {
+      for (const table of ["items", "tasks", "item_state"]) await db.prepare(`DELETE FROM ${table}`).run();
       await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(head);
       await leased(db, "conflict", head);
-      let prompt = "", upstreams: boolean | undefined;
+      let prompt = "", clones: boolean | undefined;
       const gated: GateInput[] = [];
       const workspace: WorkspaceDeps = {
-        async workspaceFor(_db, s, seed) { upstreams = seed.upstreams; return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+        async workspaceFor(_db, s, seed) { clones = seed.upstreams; return { id: "1", repo: s.item.repo, head: seed.ref! }; },
         async placeInputs() {},
-        async readChange(_db, _ws, base) { const made = await commit("2", "fn both() {}\n", [base]); return { commit: made, diff: await commitDiff(git, base, made) }; },
+        async readChange(_db, _ws, base) { const made = await make(git, files(settled, "fn both() {}\n"), [base]); return { commit: made, diff: await commitDiff(git, base, made) }; },
         async releaseWorkspace() {},
       };
       const session: SessionDeps = {
-        async turn(request) { prompt = request.prompt; return { callId: "1", report: { outcome: "pushed", summary: "Resolve" } satisfies SessionReport, cost: 0 }; },
-        taskState: async () => "running", workspace, recordGate: async () => {}, gate: async (_db, i) => { gated.push(i); return { pass: true }  as never; },
+        async turn(request) { prompt ||= request.prompt; return { callId: "1", report: { outcome: "pushed", summary: "Resolve" } satisfies SessionReport, cost: 0 }; },
+        taskState: async () => "running", workspace, recordGate: async () => {}, gate: async (_db, i) => { gated.push(i); return { pass: true } as never; },
         inputs: {
           item: async () => ({ title: "Newer lib", body: "", comments: [] }), parts: async () => [], question: async () => null,
           prDiff: async () => ({ ok: true, text: "diff --git a/src/lib.rs b/src/lib.rs\n" }), ciLogs: async () => [], ownerStatements: async () => [],
         },
       };
       await runConflict(db, { ...task("conflict", head), trigger: { batchResolve: true } }, run, {
-        session, identity: async () => who, resolutionReview: async () => [], source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }), pins: async () => pins,
+        session, upstreams, identity: async () => who, resolutionReview: async () => [], source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }), pins: async () => pins,
         resolutionPush: async (_db, i) => ({ ok: true, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }),
       });
-      return { asked: /settle the pin yourself/.test(prompt), upstreams: upstreams === true, scope: /holds both/.test(gated[0]?.scopeSentence ?? "") && gated[0]?.settlesPins === true };
+      return { told: prompt.includes(`pin ${both}`), clones: clones === true, passed: gated.length > 0, settles: gated[0]?.settlesPins };
     };
-    assert.deepEqual(await run1(await commit("2", "fn head_side() {}\n", [old])), { asked: true, upstreams: true, scope: true });
-    assert.deepEqual(await run1(await commit("0", "fn head_side() {}\n", [old])), { asked: false, upstreams: false, scope: false }, "only code conflicts");
-    const set = [{ ecosystem: "cargo", upstream: "lib", slug: "acme/lib", commit: "2".repeat(40), crates: ["lib"] }] as RepinTarget[];
-    assert.deepEqual(await run1(await commit("2", "fn head_side() {}\n", [old]), set), { asked: false, upstreams: false, scope: false }, "the merge train sets the version");
+    const head = await headAt(pr);
+    assert.deepEqual(await resolve(head, both), { told: true, clones: true, passed: true, settles: ["acme/lib"] });
+    const change = SAMPLE_RESOLUTION_REVIEW[0];
+    assert.deepEqual([JSON.parse(resolutionReviewValue({ ...change, pins: "settled" })).pins, "pins" in JSON.parse(resolutionReviewValue(change))], ["settled", false], "the resolution's reviewer is told too");
+    assert.equal((await resolve(head, second)).passed, false, "the default branch's pin loses the pull request's change");
+    assert.deepEqual(await resolve(await headAt(first), second), { told: false, clones: false, passed: true, settles: undefined }, "only code conflicts");
+    const set = [{ ecosystem: "cargo", upstream: "lib", slug: "acme/lib", commit: both, crates: ["lib"] }] as RepinTarget[];
+    assert.deepEqual(await resolve(head, second, set), { told: false, clones: false, passed: true, settles: undefined }, "the merge train sets the version");
+
+    // A pin off the default branch names no commit: a side's own pin stands, and any other is on that branch and not older than main's.
+    const up = await upstreams();
+    const disputes = await pinDisputes(git, up, main, await headAt(unmerged), ["Cargo.toml"]);
+    assert.deepEqual(disputes.map((d) => d.commit), [null]);
+    const wrong = async (pin: string) => (await disputeProblems(git, up, await headAt(pin), disputes)).length;
+    assert.deepEqual([await wrong(both), await wrong(tip), await wrong(unmerged)], [0, 0, 0]);
+    assert.deepEqual([await wrong(first), await wrong(side), await wrong("f".repeat(40))], [1, 1, 1], "an older commit, one off the first-parent history, one that does not exist");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

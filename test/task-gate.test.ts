@@ -200,7 +200,7 @@ test("a conflict resolution that settles pins may pin a tracked repo at a commit
     };
     const i: GateInput = {
       ...input(taskOf("conflict"), [{ path: "Cargo.toml", status: "modified", patch: "" }, { path: "Cargo.lock", status: "modified", patch: "" }]), parents: [MAIN],
-      ...(o.settles === false ? {} : { settlesPins: true as const }),
+      ...(o.settles === false ? {} : { settlesPins: ["acme/craft-libs"] }),
     };
     const asked: string[] = [];
     const d = { ...deps([]), licences: async (_i: GateInput, crates: string[]) => { asked.push(...crates); return new Map(crates.map((c) => [c, o.licence ?? "MIT"])); } };

@@ -138,13 +138,13 @@ export async function pinsAt(git: Git, sha: string, reader: DepReader, paths: Re
 }
 
 /** The paths between two commits that `reader` reads pins from: its own files and every manifest its repin edits. */
-async function pinPathsChanged(git: Git, from: string, to: string, reader: DepReader): Promise<string[]> {
+export async function pinPathsChanged(git: Git, from: string, to: string, reader: DepReader): Promise<string[]> {
   const changed = (await git.must(["diff", "--name-only", "--no-renames", "-z", from, to])).split("\0").filter(Boolean);
   return changed.filter((p) => reader.files.includes(p) || reader.repin!.manifest(p));
 }
 
 /** The commits `pins` build `slug` at; a pin with no known commit (a short `rev` with no lockfile) stands as `?<ref>`, so a change of it shows. */
-const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? `?${p.ref ?? ""}`))].sort();
+export const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? `?${p.ref ?? ""}`))].sort();
 
 /**
  * What the repin of a car moves: per reader with a repin, per tracked upstream that the base and the members that change its pin

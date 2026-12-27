@@ -654,4 +654,4 @@ export const SAMPLE_RESOLUTION_REVIEW: ResolutionReviewInput[] = [{
 
 /** The resolution review's change as its prompt shows it: JSON with `<` escaped, so no text can close the block. */
 export const resolutionReviewValue = (c: ResolutionReviewInput): string =>
-  JSON.stringify({ ref: c.ref, kind: c.kind, title: c.title, onto: c.onto, diff: c.diff, extras: c.extras, ontoDiff: c.ontoDiff, own: c.own }, null, 1).replace(/</g, "\\u003c");
+  JSON.stringify({ ref: c.ref, kind: c.kind, title: c.title, onto: c.onto, diff: c.diff, extras: c.extras, ontoDiff: c.ontoDiff, own: c.own, pins: c.pins }, null, 1).replace(/</g, "\\u003c");

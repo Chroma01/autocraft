@@ -3,9 +3,10 @@
 // that nothing is to do.
 import { createTaskOnce } from "../build/tasks.ts";
 import type { BatchGit } from "../merge/batch-git.ts";
-import { defaultRepinEnv, locksOf, lockTask, pinnedTree, pinOnlyMerge, planRepin, readLockTask, serverUpstreams, type RepinEnv } from "../merge/train/repin.ts";
+import { commitsOn, defaultRepinEnv, locksOf, lockTask, pinnedTree, pinOnlyMerge, pinPathsChanged, pinsAt, planRepin, readLockTask, serverUpstreams, type RepinEnv, type Upstreams } from "../merge/train/repin.ts";
 import type { PassCtx } from "../merge/train/types.ts";
 import type { RepinTarget } from "../data/merge/index.ts";
+import { firstHolding, highestNeeded, isAncestor } from "../deps/history.ts";
 import { READERS } from "../deps/reader.ts";
 import type { Db } from "../db/index.ts";
 import { fixupDir, type Exec, type Git } from "../github/git.ts";
@@ -170,4 +171,64 @@ export async function setByCar(reach: { db: Db; exec: Exec; root: string; git: G
   // Without the history the plan would leave the pin out, as one that the train cannot move.
   if (unread.length) throw new InfraError("github", unread[0]!);
   return targets;
+}
+
+/**
+ * A tracked dependency that the two sides of a merge pin at different commits. `commit`: the one the merge pins, as a car would
+ * (highestNeeded); null when a side's pin is not on the dependency's default branch. `onto`, `head`: the commits each side pins.
+ */
+export type PinDispute = { slug: string; upstream: string; commit: string | null; onto: string[]; head: string[] };
+
+/** The upstreams' histories; one that cannot be read is GitHub's failure, never a missing answer. */
+async function historyOf(up: Upstreams, name: string): Promise<{ git: Git; head: string }> {
+  const h = await up.history(name);
+  if (!h) throw new InfraError("github", `the default branch of ${name} could not be fetched`);
+  return h;
+}
+
+/** The pin disputes of merging `head` onto `onto` when a manifest or lockfile among `paths` conflicts. A pin by branch or tag is none. */
+export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: string, paths: readonly string[]): Promise<PinDispute[]> {
+  if (!paths.some(holdsPins)) return [];
+  const out: PinDispute[] = [];
+  for (const reader of READERS.filter((r) => r.repin)) {
+    const files = new Set(await pinPathsChanged(git, onto, head, reader));
+    const [a, b] = await Promise.all([pinsAt(git, onto, reader, files), pinsAt(git, head, reader, files)]);
+    for (const slug of [...new Set(a.map((p) => p.repo))].sort()) {
+      const upstream = up.tracked.get(slug);
+      const x = commitsOn(a, slug), y = commitsOn(b, slug);
+      if (!upstream || !y.length || x.join() === y.join() || [...a, ...b].some((p) => p.repo === slug && p.how !== "rev")) continue;
+      const h = await historyOf(up, upstream);
+      out.push({ slug, upstream, commit: await highestNeeded(h.git, h.head, [...x, ...y]), onto: x, head: y });
+    }
+  }
+  return out;
+}
+
+/**
+ * What is wrong with the pins of merge `made` on the disputed dependencies: each is pinned once, at the commit the dispute names. Where it
+ * names none, at a side's own pin, or at a commit of the first-parent history of the dependency's default branch that holds every pin
+ * of the onto side that is on that branch.
+ */
+export async function disputeProblems(git: Git, up: Upstreams, made: string, disputes: readonly PinDispute[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const reader of READERS.filter((r) => r.repin)) {
+    const files = new Set((await git.must(["ls-tree", "-r", "--name-only", "-z", made])).split("\0").filter((p) => reader.repin!.manifest(p)));
+    const pins = await pinsAt(git, made, reader, files);
+    for (const d of disputes) {
+      const at = commitsOn(pins, d.slug);
+      const names = at.map((c) => c.slice(0, 12)).join(", ") || "no commit";
+      if (d.commit !== null) {
+        if (at.join() !== d.commit) out.push(`${d.slug} must be pinned at ${d.commit} in every manifest and the lockfile; the merge pins ${names}`);
+        continue;
+      }
+      if (at.length !== 1) { out.push(`${d.slug} must be pinned at one commit in every manifest and the lockfile; the merge pins ${names}`); continue; }
+      const c = at[0]!;
+      if (d.onto.includes(c) || d.head.includes(c)) continue;
+      const h = await historyOf(up, d.upstream);
+      const has = async (sha: string) => /^[0-9a-f]{40}$/.test(sha) && (await h.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 && await isAncestor(h.git, sha, h.head);
+      if (!await has(c) || await firstHolding(h.git, c, h.head) !== c) { out.push(`${d.slug} is pinned at ${names}, which is not on the first-parent history of its default branch`); continue; }
+      for (const was of d.onto) if (await has(was) && !await isAncestor(h.git, was, c)) out.push(`${d.slug} is pinned at ${names}, which does not hold ${was.slice(0, 12)}, the default branch's pin`);
+    }
+  }
+  return out;
 }

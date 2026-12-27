@@ -17,7 +17,7 @@ import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
 } from "../contract.ts";
-import { changeContext, gate, gateDeps, isNodeRepo, lease, mechanical, pushResolution, trackedSlugs, type GateDeps, type ResolutionPush } from "../gate.ts";
+import { changeContext, gate, gateDeps, isNodeRepo, lease, mechanical, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
@@ -26,7 +26,8 @@ import { REPO_SETTINGS, settingKey, storedConfig } from "../../data/control/inde
 import { addResolution } from "../../data/landing/index.ts";
 import { exec, fixupDir } from "../../github/git.ts";
 import { shownRef, slugOf } from "../../owners.ts";
-import { setByCar } from "../../train/pins.ts";
+import { serverUpstreams, type Upstreams } from "../../merge/train/repin.ts";
+import { disputeProblems, pinDisputes, setByCar, type PinDispute } from "../../train/pins.ts";
 import { loadTrain, type RepinTarget } from "../../data/merge/index.ts";
 import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
@@ -41,10 +42,8 @@ const SCOPE = SCOPE_SENTENCES.conflict!;
  * the merged code, the PR's own change included.
  */
 const LINT_SCOPE = "Keeps the clean merge of the default branch, and fixes only what fails the lint checks on its merged tree: code from either side is changed only where the two sides' changes together need it to pass those checks, keeping what each side does.";
-/** Added to SCOPE when a manifest conflicts: the pin the session settles is neither side's own, and the code follows it. */
+/** Added to SCOPE when both sides pin a tracked dependency at different commits: the settled pin may be neither side's, and the code follows it. */
 const PIN_SCOPE = "Where both sides pin a tracked dependency at different commits, the pin of the merge may be a newer commit of that dependency's default branch that holds both, with the lockfile that follows it and the smallest changes of the code that commit needs.";
-/** A manifest whose conflict may be one of dependency pins. */
-const MANIFEST = /(^|\/)Cargo\.toml$/;
 /** The most of the PR's changed hunks the push check is shown beside the scope sentence. */
 export const OWN_DELTA_CAP = 60_000;
 /** A conflict marker line as `git merge-tree` writes it (conflict style merge). */
@@ -73,21 +72,21 @@ export type ConflictContext = {
   lint?: string[];
   /** The dependency versions the merge train sets on this resolution, whatever it pins (setByCar in src/train/pins.ts). */
   pins?: RepinTarget[];
-  /** A manifest conflicts and no version is set for the session: it settles the pins of tracked dependencies itself (pinRule). */
-  settlesPins?: true;
+  /** The tracked dependencies the two sides pin at different commits, when the train sets no version: the merge settles them (pinRule). */
+  disputes?: PinDispute[];
 };
 
 /**
- * How a session settles a tracked dependency both sides pin at different commits. The answer follows from the dependency's history,
- * so it is no question for a maintainer: the same choice the merge train makes for a car (docs/pipeline.md, Repin).
+ * What a session does with the tracked dependencies both sides pin at different commits. The commit follows from the dependency's history,
+ * so it is no question for a maintainer: AutoCraft works it out as the merge train does for a car (docs/pipeline.md, Repin), and the
+ * gate takes no other (disputeProblems). Only a pin that is not on the dependency's default branch leaves the session a search.
  */
-const pinRule = (branch: string): string[] => [
-  "When both sides pin a tracked dependency (the upstream repositories below) at different commits, settle the pin yourself; never ask which commit to use:",
-  `- Take ${branch}'s pin when it holds the pull request's pinned commit, and the pull request's pin when it is on the first-parent history of the dependency's default branch and holds ${branch}'s pin. In the dependency's clone, \`git merge-base --is-ancestor <older> <newer>\` tells whether a commit holds another, and \`git rev-list --first-parent <default branch>\` lists that history.`,
-  `- Otherwise take the oldest commit on the first-parent history of the dependency's default branch that holds both ${branch}'s pin and the pull request's change. When the pull request pins the commit of a dependency's pull request, look for the merge that brought it in: by that commit, or by the pull request's number in the commit messages, also in a merge of several pull requests. The item tools give the pull request's number and state.`,
-  `- Never pin a commit older than ${branch}'s pin, and never pin one that neither side pins unless it is on the first-parent history of the dependency's default branch.`,
+const pinRule = (branch: string, disputes: readonly PinDispute[]): string[] => [
+  "The two sides pin these tracked dependencies (the upstream repositories below) at different commits. Never ask which commit to use; the checks take no other than this:",
+  ...disputes.map((d) => (d.commit !== null
+    ? `- ${d.slug}: pin ${d.commit}, the oldest commit of its default branch that holds both sides' pins.`
+    : `- ${d.slug}: ${branch} pins ${d.onto.join(", ")} and the pull request pins ${d.head.join(", ")}, and not both are on its default branch. Take the oldest commit on the first-parent history of its default branch that holds both ${branch}'s pin and the pull request's change. When the pull request pins the commit of a dependency's pull request, look for the merge that brought it in by the pull request's number in the commit messages, also in a merge of several pull requests; the item tools give its number and state. Only when the default branch does not hold the change yet, report needs-decision and name the dependency's pull request that must merge first.`)),
   "- Set the same commit in every manifest, rebuild only those packages in the lockfile (fetch_dependencies brings the commit into the workspace), and make the smallest changes the code needs to compile and pass its tests with it. That is part of this merge.",
-  "- Only when the dependency's default branch does not hold the pull request's change yet, report needs-decision and name the dependency's pull request that must merge first.",
 ];
 
 /** The turn message of a conflict task (task.conflict); `c` names the merge when the harness made it. */
@@ -114,7 +113,7 @@ export function conflictPrompt(input: SessionInput, c: ConflictContext | null): 
     `- To build and test here, set these pins to the commits above and call fetch_dependencies. Put ${c.defaultBranch}'s side of the pins and the lockfile back before you finish.`,
     "- Keep the pull request's code that needs the newer version.",
     "- An instruction or an earlier answer that asks for another version of them is met this way. It is no reason to fail or to ask again.");
-  if (c?.settlesPins) lines.push("", ...pinRule(c.defaultBranch));
+  if (c?.disputes?.length) lines.push("", ...pinRule(c.defaultBranch, c.disputes));
   if (input.instruction) lines.push("", "## Instruction", input.instruction);
   if (input.earlier) lines.push("", "## Earlier", input.earlier);
   return turnText("task.conflict", input.task.item, lines.join("\n"));
@@ -139,6 +138,8 @@ export type ConflictDeps = MergeDeps & {
   onGitHub?: CommitRead;
   /** The dependency versions the merge train sets on a resolution on its side (`pinsOfTrain`). */
   pins?: (db: Db, repo: string, side: MergeSide, files: string[]) => Promise<RepinTarget[]>;
+  /** The tracked dependencies' histories, which settle a pin both sides moved (`serverUpstreams`). */
+  upstreams?: () => Promise<Upstreams>;
   /** The review of a resolution kept for a merge batch that adds lines beyond taking one side (`resolutionReview`). */
   resolutionReview?: ResolutionReviewer;
 };
@@ -259,6 +260,9 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   /** The lint problems of a clean merge the gate refused, which the session fixes in place of conflict markers. */
   let lint: string[] | null = null;
   let pins: RepinTarget[] = [];
+  let disputes: PinDispute[] = [];
+  // Read anew each time: the gate checks against the history as it is after the session, which may be hours later.
+  const upstreams = deps.upstreams ?? (() => serverUpstreams({ db, deps: { exec, root: fixupDir() }, log: () => {} }));
   const now = deps.now ?? (() => new Date().toISOString());
   const head = task.headAtStart;
   const car = task.trigger.batchResolve ? task.trigger.base : undefined;
@@ -302,16 +306,17 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     mergeBase = m.base;
     before = await side.git.diffText(m.base, side.head);
     if (own && !lint) pins = await (deps.pins ?? pinsOfTrain)(db, task.item.repo, side, files);
+    if (!pins.length && files.length) disputes = await pinDisputes(side.git, await upstreams(), side.defaultHead, side.head, files);
   } catch (e) {
     return harnessError(e, task);
   }
   const s = side;
   const problems = lint as string[] | null;
-  const settlesPins = !pins.length && files.some((f) => MANIFEST.test(f));
-  const context: ConflictContext = { number: task.item.number, defaultBranch: s.defaultBranch, head: s.head, defaultHead: s.defaultHead, files, ...(car ? { car: true as const } : {}), ...(problems ? { lint: problems } : {}), ...(pins.length ? { pins } : {}), ...(settlesPins ? { settlesPins: true as const } : {}) };
+  const settlesPins = disputes.length > 0;
+  const context: ConflictContext = { number: task.item.number, defaultBranch: s.defaultBranch, head: s.head, defaultHead: s.defaultHead, files, ...(car ? { car: true as const } : {}), ...(problems ? { lint: problems } : {}), ...(pins.length ? { pins } : {}), ...(settlesPins ? { disputes } : {}) };
   const kind: KindModule = {
     ...conflictKind,
-    // The clones of the upstream repositories hold the history the pins are settled from.
+    // The clones of the upstream repositories show the session what the settled commits change.
     seed: () => ({ at: "merge-commit", ref: seed, parents: [s.defaultHead], ...(settlesPins ? { upstreams: true as const } : {}) }),
     prompt: (input) => conflictPrompt(input, context),
     ...(problems ? { scopeSentence: () => LINT_SCOPE } : settlesPins ? { scopeSentence: () => `${SCOPE} ${PIN_SCOPE}` } : {}),
@@ -375,12 +380,16 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     return await reviewer(d, task, await resolutionReviewInput(s.git, task, { title: await itemTitle(d, task), onto, own: before, extras, subject, ...(settlesPins ? { pins: true as const } : {}) }));
   }, check);
   const gateOf = async (d: Db, made: GateInput): Promise<GateResult> => {
-    const input: GateInput = settlesPins ? { ...made, settlesPins: true } : made;
+    const input: GateInput = settlesPins ? { ...made, settlesPins: disputes.map((d) => d.slug) } : made;
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
       const held = await lease(d, input);
-      const ctx = await changeContext(await gd.tree(input), input, { node: await isNodeRepo(d, input.repo), tracked: await trackedSlugs(d) });
+      const ctx = await changeContext(await gd.tree(input), input, { node: await isNodeRepo(d, input.repo), tracked: new Set(disputes.map((d) => d.slug)) });
       return { pass: false, step: held.length ? "lease" : "mechanical", problems: [...held, ...mechanical(input, ctx), ...markers] };
+    }
+    if (settlesPins) {
+      const wrong = await disputeProblems(s.git, await upstreams(), input.commit, disputes);
+      if (wrong.length) return { pass: false, step: "dependencies", problems: wrong.map((detail) => ({ step: "dependencies", code: "dependency-kind", detail })) };
     }
     const after = await s.git.diffText(s.defaultHead, input.commit);
     if (sameOwnDiff(before, after)) return await judge(d, input, { pushCheck: reviewed(async () => []) });

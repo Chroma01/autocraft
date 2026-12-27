@@ -486,7 +486,7 @@ async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
 }
 
 /** The tracked repos as `owner/name`, lower case: the upstreams a pin-only change may move. */
-export async function trackedSlugs(db: Db): Promise<Set<string>> {
+async function trackedSlugs(db: Db): Promise<Set<string>> {
   const out = new Set<string>();
   for (const name of (await loadTrackedRepos(db)).keys()) {
     try { out.add(slugOf(name).toLowerCase()); } catch { /* an owner not known yet: no upstream a pin may move */ }
@@ -527,7 +527,8 @@ async function pinOnlyChange(input: GateInput, manifests: Map<string, Manifest |
 
 /** ChangeContext.settled of a merge that settles pins; null for any other change. A lockfile that could not be read is an error, never "no new package". */
 async function settledPins(input: GateInput, read: (sha: string, path: string) => Promise<string | undefined>, exists: (sha: string, path: string) => Promise<boolean>, tracked: ReadonlySet<string>): Promise<ChangeContext["settled"]> {
-  if (!input.settlesPins || !input.parents?.length) return null;
+  const settles = new Set((input.settlesPins ?? []).filter((slug) => tracked.has(slug)));
+  if (!settles.size || !input.parents?.length) return null;
   const keys = async (sha: string, path: string): Promise<string[]> => {
     const text = await read(sha, path);
     if (text !== undefined) return lockPackageKeys(text, tracked);
@@ -540,7 +541,7 @@ async function settledPins(input: GateInput, read: (sha: string, path: string) =
     const had = new Set((await Promise.all([input.base, ...input.parents].map((sha) => keys(sha, f.path)))).flat());
     for (const k of await keys(input.commit, f.path)) if (!had.has(k)) changed.add(k.split("\0")[0]!);
   }
-  return { tracked, lockChanged: [...changed].sort() };
+  return { tracked: settles, lockChanged: [...changed].sort() };
 }
 
 /** `m` as the dependency and source checks read it: a merge that settles pins may move those of tracked repos, and nothing else of them. */
