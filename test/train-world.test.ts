@@ -185,6 +185,13 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   assert.deepEqual([ranAll("error: 1 target failed:"), ranAll("error: test failed, to rerun pass `--lib`")], [true, false]);
   const broken = (line: number, dir: string) => failureOf("build", { steps: [{ job: "build", step: "Build", tail: `error[E0308]: mismatched types\n  --> ${dir}crates/a/src/lib.rs:${line}:5\nerror: could not compile \`a\` (lib) due to 1 previous error` }] });
   assert.deepEqual(broken(3, ""), { stage: "build", tests: ["crates/a/src/lib.rs: error[E0308]: mismatched types"], complete: false });
+  // A CI script that goes on after a failed step names what is wrong, as long as its tests ran, nothing else failed and the step checked everything.
+  const script = (tests: string, end: string, last = "advisories FAILED, bans ok, licenses ok, sources ok") => failureOf("gate", { steps: [{ job: "gate", step: "Gate", tail: `     Starting 9 tests across 2 binaries\n     Summary [ 1.0s] ${tests}\n=== ci: deny ===\nerror[vulnerability]: a bad crate\n${last}\n${end}` }] });
+  const denied = script("9 tests run: 9 passed", "CI: 10 of 11 steps passed, FAILED: deny");
+  assert.deepEqual(denied, { stage: "tests", tests: ["deny: error[vulnerability]: a bad crate"], complete: true });
+  for (const early of [script("4/9 tests run: 4 passed", "CI: 10 of 11 steps passed, FAILED: deny"), script("9 tests run: 9 passed", "CI: 9 of 11 steps passed, FAILED: deny"), script("9 tests run: 9 passed", "CI: 9 of 11 steps passed, FAILED: deny, layers"), script("9 tests run: 9 passed", ""),
+    script("9 tests run: 9 passed", "CI: 10 of 11 steps passed, FAILED: wasm", "error: could not compile `a`")])
+    assert.deepEqual([early.stage, early.complete], ["build", false]);
   assert.deepEqual(broken(90, "/home/runner/work/x/x/"), broken(3, ""), "the same error reads the same on another line and machine");
 });
 
