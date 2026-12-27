@@ -915,7 +915,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
     // A yes to a question that offers no carry sends only the work no refused push stopped: the refused work still holds the merge.
     const cause = answersDropped && o.question?.cause.kind === "decision" ? o.question.cause : null;
-    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? r.droppedWork.filter((d) => d.refused?.head === cause.head) : [];
+    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? r.droppedWork.filter((d) => !list.some((c) => c.word === "do" && c.instructions === d.words)) : [];
     r.droppedWork = kept.length ? kept : null;
     lines.push(kept.length ? t("The merge still waits for the work whose push GitHub refused.") : t("The merge no longer waits for the work that did not run."));
   }

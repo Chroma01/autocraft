@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, askedByPerson, automatic, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Command } from "../commands/contract.ts";
-import { acceptedOnYes, carries, carriesOnYes, carryCtx, refusalLasts, type CarryCtx } from "./carry-accept.ts";
+import { acceptedOnYes, carries, carriesOnYes, carryCtx, carryOffered, refusalLasts, refusedHere, type CarryCtx } from "./carry-accept.ts";
 import type { Ask, By, Carry, Cause, DroppedRefusal, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
@@ -522,6 +522,8 @@ export type Intent = {
   release: { batch: number; head: string; by: string; why: string } | null;
   /** Why the requests this intent takes out did not run, when the event alone does not say (a refused update). */
   dropWhy?: string;
+  /** What the person who answered is told instead of the confirmation of their commands, when the answer did something else (Reduced.reply). */
+  reply?: string;
   /** The refused push that takes them out (DroppedWork.refused), beside `dropWhy`. */
   dropRefusal?: DroppedRefusal;
   /** Someone else's push to `head` kept these running reviews: after the commit their calls are steered to it (ReduceDeps.steerReviews). */
@@ -865,7 +867,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
       // A bare yes to dropped work nothing is recommended for: it would only ask the same question again.
       if (q.cause.kind === "decision" && q.cause.rule === "dropped-work" && !q.recommendation.length && event.commands.length && event.commands.every((c) => c.word === "yes")) {
-        return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (a yes runs nothing here: push to the branch, or reply merge or hold)` };
+        const nothing = `${event.by.login} answered: ${event.text} (a yes runs nothing here: push to the branch, or reply merge or hold)`;
+        return { ...it, row: row0, refused: nothing, reply: `${nothing}.` };
       }
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text });
       const out = ownReviewTaken(carryDropped(carryOnYes(commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f, q, event.commands, event.at, event.by), f);
@@ -1449,14 +1452,16 @@ function carryDropped(it: Intent, f: Facts | null, q: Question | null | undefine
   if (!q || q.state !== "open" || q.cause.kind !== "decision" || !q.cause.carry || !commands?.length) return it;
   if (!saysYes(commands) && JSON.stringify(commands.filter((c) => c.word !== "weight")) !== JSON.stringify(q.recommendation)) return it;
   const head = q.cause.head;
-  const refused = f?.row.droppedWork?.find((d) => d.refused && d.refused.head === head)?.refused;
+  // The refusal the offer stood on, else another that still holds: one recorded at the same head may have ended since.
+  const refused = f ? carryOffered(f) ?? refusedHere(f)[0] : undefined;
   const c = carryCtx(f);
+  const told = (out: Intent): Intent => ({ ...out, ...(out.line !== null && { reply: `${out.line}.` }) });
   // At another head, or once the push is allowed, the work is no longer refused: it runs as it was sent.
-  const runs = (why: string): Intent => ({ ...it, line: `${it.line ? `${it.line}; ` : ""}it did not carry the pull request: ${why}` });
-  if (f?.kind !== "pr" || !refused || f.github.head !== refused.head) return runs("the pull request has moved past the head the question was asked at");
-  if (c && !refusalLasts(refused.why, c)) return runs("AutoCraft can push to its branch now");
+  const runs = (why: string): Intent => told({ ...it, line: `${it.line ? `${it.line}; ` : ""}it did not carry the pull request: ${why}` });
+  if (f?.kind !== "pr" || f.github.head !== head) return runs("the pull request has moved past the head the question was asked at");
+  if (!refused) return runs("GitHub no longer refuses the push to its branch");
   // Still refused there: nothing the answer queued is sent, and the merge goes on waiting for the work.
-  const not = (why: string): Intent => ({
+  const not = (why: string): Intent => told({
     ...it, tasks: [], cancel: [], row: { ...it.row, requests: f.row.requests, droppedWork: f.row.droppedWork ?? null },
     line: `${by.login} answered, but the pull request was not carried: ${why}. The work was not sent, as GitHub would refuse it again, and the merge still waits for it`,
   });
@@ -1474,7 +1479,7 @@ function carryDropped(it: Intent, f: Facts | null, q: Question | null | undefine
   const why = refusal.kind === "update" ? landingWhy(refusal.landing) : refused.detail;
   row.requests = [...sent, ...row.requests.filter((r) => known.some((k) => sameSpec(k, r)))];
   row.carry = { head: refused.head, at, why, task: { id: refused.taskId, kind: first.kind, trigger: first.trigger, requeued: true }, refusal };
-  return { ...it, row, tasks: [], line: `${it.line ? `${it.line}; ` : ""}${carryLine(why)}` };
+  return told({ ...it, row, tasks: [], line: `${it.line ? `${it.line}; ` : ""}${carryLine(why)}` });
 }
 
 const carryLine = (why: string): string => `AutoCraft cannot push to the author's fork (${why}): it carries the pull request in a pull request of its own`;
@@ -3125,7 +3130,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       for (const x of [...(original.after ?? []), ...(final.after ?? [])]) ons.set(itemId(x), x);
       if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `links:${itemId(item)}:${at}`, kind: "links-changed", from: item })));
     }
-    return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
+    return { item, before, after: state, next: n, changed: changedAny || line !== null, line, ...(it.reply !== undefined && { reply: it.reply }) };
   };
   if (loaded) {
     // Outside any transaction and with no statement: a seam it reaches throws, and the caller takes the full step.

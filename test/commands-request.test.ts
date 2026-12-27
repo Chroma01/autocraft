@@ -903,3 +903,13 @@ test("a review-only request runs one plain review without the sender's write acc
     assert.equal(kept.events.length, 0);
   }
 });
+
+test("the reply to an answer is the reducer's own where the answer did something else than its commands say", async () => {
+  const w = world(rowOf({ goal: "review" }), recommendation());
+  const reduce = w.store.reduce!;
+  w.store.reduce = async (db, e) => ({ ...(await reduce(db, e)), reply: "mira answered, but the work was not sent." });
+  const r = await send("yes", w);
+  assert.ok(r.kind === "applied" && r.items[0]!.ok);
+  assert.match(r.items[0]!.line, /was not sent/);
+  assert.doesNotMatch(r.items[0]!.line, /Queued/);
+});

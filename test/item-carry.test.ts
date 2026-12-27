@@ -663,6 +663,8 @@ test("an offered carry that cannot go on at the refused head sends nothing there
     assert.deepEqual([out.tasks.length, out.row.requests.length], [0, 0], "nothing goes into the same refusal");
     assert.ok(out.row.droppedWork?.length, "the merge still waits for the work");
     assert.equal(out.row.approved?.login, "mira", "the person's approval stays");
+    assert.match(out.reply ?? "", /not carried.*was not sent/, "whoever answered is told so");
+    assert.doesNotMatch(out.reply ?? "", /Queued/);
   }
   // Once GitHub takes the push, the work runs as it was sent.
   const legacy = reply12(row, q, { f: factsOf(row, null, { app: false }) });
@@ -686,6 +688,19 @@ test("the question of refused work follows the head's acceptance, and a yes stil
   assert.deepEqual(out.row.droppedWork?.map((d) => d.by), ["mira"], "the refused work still holds the merge");
   // On a pull request AutoCraft can push to, such as the carrying one, no refusal holds.
   assert.equal(askedFor(row, factsOf(row, null, { ownHead: true })).recommendation.length > 0, true);
+});
+
+test("of two refusals at one head, the one that ended neither hides the carry nor holds the merge", () => {
+  // A push was refused while the fork allowed no edits; it allows them now, and an update is refused for workflow changes there.
+  const past = { by: "lee", words: "rename it", why: "it failed", at: T0, refused: { head: HEAD, taskId: 9, why: "push-denied" as const, detail: "the fork does not allow edits by maintainers" } };
+  const both = (r: ItemRow): ItemRow => ({ ...r, droppedWork: [past, ...r.droppedWork!] });
+  const row = both(updateRefusedOn(approvedBefore()));
+  const carried = reply12(row, askedFor(row));
+  assert.equal(carried.row.carry?.head, HEAD);
+  assert.equal(carried.tasks.length, 0, "nothing is sent to the fork");
+  // With no carry to offer, a yes sends the work whose refusal ended, and only the other goes on holding the merge.
+  const plain = both(updateRefusedOn(approvedBefore({ acceptedHead: BEFORE })));
+  assert.deepEqual(reply12(plain, askedFor(plain)).row.droppedWork?.map((d) => d.by), ["mira"]);
 });
 
 test("a carry of dropped work the writer refuses for the author's workflow changes is not offered again, nor is a plain resend", async () => {

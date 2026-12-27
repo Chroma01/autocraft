@@ -1117,13 +1117,16 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
       // The item's event and the PR's, which carries the instructions handed to it, in one write: a stop between them would leave the
       // issue saying the part is on the PR while the PR never got it. Under both items' domains.
       const pr = implementationPrOf(x.facts);
+      let reply: string | undefined;
       await s.write(db, async () => {
-        await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+        const done = await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+        // The reducer read the item again: where the answer did something else than its commands say, its words are the reply.
+        reply = done.reply;
         await handToPr(db, s, x, by, now, said, req.text);
       }, [itemDomain(key), ...(pr !== null ? [itemDomain({ repo: key.repo, number: pr })] : [])]);
       recorded = true;
       const v = await s.view(db, key);
-      results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
+      results.push(v ? { item: key, ok: true, commands: c.commands, line: (reply ?? c.applied.line) + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
     }
   } catch (e) {
     if (recorded && typeof e === "object" && e !== null) (e as AfterRecord).afterRecord = true;
