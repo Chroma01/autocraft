@@ -91,9 +91,9 @@ export function conflictPrompt(input: SessionInput, c: ConflictContext | null): 
   ];
   if (c?.pins?.length) lines.push("",
     `The merge train sets the version of these dependencies itself, from the pull request's own commit, when it puts the pull request into a car: ${c.pins.join(", ")}. It then makes the lockfile again.`,
-    `- In every manifest and lockfile, take the pins of these dependencies as ${c.defaultBranch}'s side has them, and set no other version: the checks refuse one. No version is lost by that.`,
+    `- In every manifest and lockfile, take the pins of these dependencies as ${c.defaultBranch}'s side has them, and set no other version: the checks refuse one.`,
     "- An instruction or an earlier answer that asks for another version of them is met this way. It is no reason to fail or to ask again.",
-    "- Code and tests of the pull request that need the newer version may fail here. Leave them as they are, and name them in your summary.");
+    "- Tests of the pull request that need the newer version may fail here. Leave them as they are, and name them in your summary.");
   if (input.instruction) lines.push("", "## Instruction", input.instruction);
   if (input.earlier) lines.push("", "## Earlier", input.earlier);
   return turnText("task.conflict", input.task.item, lines.join("\n"));

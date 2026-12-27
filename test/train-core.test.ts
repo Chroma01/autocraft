@@ -478,7 +478,7 @@ test("a late verdict on a retired car's commit takes the entry out of the car it
   assert.deepEqual(late("main-1", probed("ok")), []);
 });
 
-test("an entry that a verdict names whose car is gone rides after those who waited then, and alone, unless the failure is not its own", () => {
+test("an entry that a verdict names whose car is gone rides after those who waited then, unless the failure is not its own", () => {
   const input = { on: "main-1", sync: null, entries: [1, 2, 3], probe: null, resolutions: [] };
   const result: Built = { tip: commit("old"), base: commit("main-1"), sync: null, pin: null, placed: [1, 2, 3], contained: [], conflicts: [] };
   const jobs: Job[] = [{ key: jobKey({ kind: "build", input }), requestedAt: NOW - 90 * MIN, kind: "build", input, result }];
@@ -489,9 +489,9 @@ test("an entry that a verdict names whose car is gone rides after those who wait
     assert.deepEqual(outs(acts), []);
     return pick(acts, "job").flatMap(({ job }) => (job.kind === "build" ? [job.input.entries] : []));
   };
-  assert.deepEqual(asked([1, 2, 3, 4]), [[1, 3, 4]]);
-  assert.deepEqual(asked([1, 2, 3, 4], probeOf("main-1", check("test", ["t1"]))), [[1, 3, 4]], "the code under the car had only one of the failures");
-  assert.deepEqual(asked([2, 4]), [[2]]);
+  assert.deepEqual(asked([1, 2, 3, 4]), [[1, 3, 2, 4]]);
+  assert.deepEqual(asked([1, 2, 3, 4], probeOf("main-1", check("test", ["t1"]))), [[1, 3, 2, 4]], "the code under the car had only one of the failures");
+  assert.deepEqual(asked([2, 4]), [[2, 4]]);
   assert.deepEqual(asked([1, 2, 3, 4], probed(["t1", "t2"])), [[1, 2, 3, 4]], "the default branch fails so too");
 });
 

@@ -24,12 +24,15 @@ function suspectedAt(v: View, entry: Entry): number | null {
 }
 
 /**
- * Of the entries that can ride, in their order, those of the next car. A suspected one comes after all who waited when it was named, and
- * then rides alone: the run of that car takes it out or lands it. Those who came later wait for that one car only.
+ * The entries that can ride, in their order, but a suspected one only after all who waited when it was named: they are not to lose their run
+ * to it again. It is an order and no more, so whatever becomes of its build, the others ride. In its next car it is proven or it lands.
  */
 export function inTurn(v: View, ready: Entry[]): Entry[] {
   const suspected = new Map(ready.flatMap((entry) => { const at = suspectedAt(v, entry); return at === null ? [] : [[entry.id, at] as const]; }));
-  const others = ready.filter(({ id }) => !suspected.has(id));
-  const next = ready.find(({ id }) => suspected.has(id) && !others.some(({ admittedAt }) => admittedAt < suspected.get(id)!));
-  return next ? [next] : others;
+  const line = ready.filter(({ id }) => !suspected.has(id));
+  for (const entry of ready.filter(({ id }) => suspected.has(id)).toReversed()) {
+    const at = suspected.get(entry.id)!;
+    line.splice(line.findLastIndex((one) => !suspected.has(one.id) && one.admittedAt < at) + 1, 0, entry);
+  }
+  return line;
 }
