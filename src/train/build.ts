@@ -6,7 +6,8 @@ import { known, unknown, type TrainGit } from "./git.ts";
 import { hash, keyOf, Merger, pathsOf, type Merge } from "./merge-tree.ts";
 import type { Answer, Built, BuildInput, Commit, Entry } from "./types.ts";
 
-export type Placed = { entry: Entry; carSide: boolean };
+/** `resolved`: with a stored resolution of its conflict, which may have taken the car's side of its dependency pins too. */
+export type Placed = { entry: Entry; carSide: boolean; resolved: boolean };
 /** Each placed entry with its commit in the car and the paths it changed there, in order. */
 export type Line = { on: string; base: string; tip: string; placed: (Placed & { commit: string; paths: string[] })[] };
 /**
@@ -37,7 +38,9 @@ export type BuildHelp = {
 
 const PASS_MS = 4 * 60_000;
 const SAVE_EVERY = 25;
+/** In the messages of merge commits, from which a build that was stopped reads again how it placed each entry. */
 const CAR_SIDE = "Its dependency pins take the car's side.";
+const RESOLVED = "With AutoCraft's conflict resolution";
 const READ_ERROR = (text: string): boolean => GIT_READ_ERROR.test(text) || /collecting merge info failed|failure to merge|not something we can merge/i.test(text);
 
 /**
@@ -177,11 +180,11 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
   const saved = await git.git.git(["log", "-z", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B", state, `^${base.sha}`]);
   if (saved.code === 0 && !saved.signal) {
     const made = saved.stdout.split("\0").filter(Boolean).map((row) => row.split("\x1f"));
-    const kept = new Map(made.map(([sha = "", parents = "", message = ""]) => [parents.split(" ")[1], { sha, carSide: message.includes(CAR_SIDE) }]));
+    const kept = new Map(made.map(([sha = "", parents = "", message = ""]) => [parents.split(" ")[1], { sha, carSide: message.includes(CAR_SIDE), resolved: message.includes(RESOLVED) }]));
     from = entries.findLastIndex((entry) => kept.has(entry.sha)) + 1;
     for (const entry of entries.slice(0, from)) {
       const had = kept.get(entry.sha);
-      if (had) line.placed.push({ entry, carSide: had.carSide });
+      if (had) line.placed.push({ entry, carSide: had.carSide, resolved: had.resolved });
       // It conflicted, or needs a lockfile: which of the two was not saved, and a later car finds a conflict again.
       else if (waits) line.left.set(entry.id, waits.why);
       else line.skipped.push(entry);
@@ -206,7 +209,7 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
       if (found === "person") line.person.add(entry.id);
       else if (found) {
         ({ tree, carSide } = found);
-        note = `\nWith AutoCraft's conflict resolution ${found.from.commit.slice(0, 12)}.`;
+        note = `\n${RESOLVED} ${found.from.commit.slice(0, 12)}.`;
       }
     }
     if (!tree) { line.skipped.push(entry); continue; }
@@ -217,7 +220,7 @@ async function place(git: TrainGit, merger: Merger, state: string, base: Commit,
     const author = help.author(entry), trailer = coAuthorTrailer(author, git.who);
     const message = `Merge pull request #${entry.pr}\n${note}${carSide ? `\n${CAR_SIDE}` : ""}`.trimEnd() + (trailer && `\n\n${trailer}`);
     line.tip = { sha: await git.write(tree, [line.tip.sha, entry.sha], message, entry.approval.at, author), tree };
-    line.placed.push({ entry, carSide });
+    line.placed.push({ entry, carSide, resolved: note !== "" });
     if (line.placed.length % SAVE_EVERY === 0) await save();
   }
   if (line.placed.length) await save();
