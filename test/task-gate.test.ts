@@ -2,9 +2,9 @@
 // check and the push, an exception holds only for what the instruction names, a held, cancelled or goal-less item gets no push,
 // and the real push goes to the PR's branch with the lease on the task's head only under the item core's grant.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
 import { sqliteOnly } from "./test-db.ts";
@@ -17,6 +17,7 @@ import { writeSetting } from "../src/data/control/index.ts";
 import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks, type TaskRecord } from "../src/data/build/index.ts";
 import { awaitBuildTask, errorLines, GateCannot, licencesOnPod, LINT_STEP, lintOnPod, newErrors, readBuildTest } from "../src/task/build-check.ts";
+import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { taskEnded } from "../src/data/build/ended.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
@@ -344,6 +345,44 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   await refused(swapped, shared("b_tests", "a_tests"), "mod a_tests", "ci-fix");
 });
 
+test("a resolution's test modules are judged by the file it leaves: under cfg(test) as on their own side, each once, and none lost", async () => {
+  const MAIN = "d".repeat(40), FORK = "e".repeat(40), dir = mkdtempSync(join(SCRATCH, "merge-"));
+  const at = (name: string) => join(dir, name);
+  const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout;
+  /** What the gate says of a resolution whose session starts at the file git leaves, markers and all. */
+  const refusals = async (fork: string, ours: string, theirs: string, result: string) => {
+    const sides: Record<string, string> = { fork, ours, theirs, result };
+    for (const [name, text] of Object.entries(sides)) writeFileSync(at(name), text);
+    writeFileSync(at("seed"), git("merge-file", "-p", "ours", "fork", "theirs"));
+    const patch = git("diff", "--no-index", "--no-color", "seed", "result").split("\n").slice(4).join("\n");
+    const shas: Record<string, string> = { [BASE]: ours, [MAIN]: theirs, [FORK]: fork, [PUSHED]: result };
+    const reader: TreeReader = {
+      git: async (args) => (args[0] === "merge-base" ? { code: 0, stdout: `${FORK}\n` } : { code: args[0] === "cat-file" ? 1 : 0, stdout: "Cargo.toml\nsrc/lib.rs" }),
+      file: async (sha, path) => (path === "src/lib.rs" ? { ok: true, content: shas[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
+    };
+    const i: GateInput = { ...input(taskOf("conflict"), [{ path: "src/lib.rs", status: "modified", patch }]), parents: [MAIN] };
+    return mechanical(i, await changeContext(reader, i)).map((p) => p.detail);
+  };
+  const file = (...parts: string[]) => ["pub mod page;", ...parts, "pub fn last() {}", ""].join("\n");
+  const under = (name: string) => `#[cfg(test)]\n#[path = "${name}.rs"]\nmod ${name};`, [a, b, c] = [under("a_tests"), under("b_tests"), under("c_tests")];
+  const inline = (...tests: string[]) => `#[cfg(test)]\nmod tests {\n    use super::*;\n${tests.map((name) => `    #[test]\n    fn ${name}() {}\n`).join("")}}`;
+  const helper = (body: string) => `#[cfg(test)]\nfn helper() -> u8 { ${body} }`;
+  const cases: [what: string, passes: boolean, fork: string, ours: string, theirs: string, result: string][] = [
+    ["one attribute line shared by two new modules", true, file(), file("#[cfg(test)]\nmod a_tests;"), file("#[cfg(test)]\nmod b_tests;"), file("#[cfg(test)]\nmod a_tests;\n#[cfg(test)]\nmod b_tests;")],
+    ["a module both sides add, which the marked file has twice", true, file(c), file(a, b, c), file(b, c), file(a, b, c)],
+    ["an inline module both sides add tests to, below new modules", true, file(inline("old")), file(a, helper("1"), inline("old", "one")), file(b, inline("old", "two")), file(a, b, helper("1"), inline("old", "one", "two"))],
+    ["a module one side deletes beside one the other adds", true, file(a, c), file(a, b, c), file(c), file(b, c)],
+    ["a module out of cfg(test)", false, file(), file(a), file(b), file(a, "mod b_tests;")],
+    ["a module lost", false, file(c), file(a, c), file(b, c), file(b, c)],
+    ["product code under cfg(test)", false, file("mod render;"), file(a, "mod render;"), file(b, "mod render;"), file(a, b, "#[cfg(test)]\nmod render;")],
+    ["product code moved into a module only tests compile", false, file("pub fn product() {}", inline("old")), file(a, "pub fn product() {}", inline("old")), file(b, "pub fn product() {}", inline("old")), file(b, a, inline("old").replace("use super::*;", "pub fn product() {}"))],
+  ];
+  for (const [what, passes, ...files] of cases) {
+    const found = await refusals(...files);
+    assert.equal(found.length === 0, passes, `${what}: ${JSON.stringify(found)}`);
+  }
+});
+
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
   const calls: string[] = [];
   const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
@@ -625,6 +664,45 @@ test("a merge's lint time-outs count per PR head, not per default-branch parent"
   assert.ok(isLintTimeout(c.thrown), String(c.thrown));
   const detail = (c.thrown as GateCannot).cannot.detail;
   assert.ok(detail.includes(H2.slice(0, 8)) && !detail.includes(MOVED.slice(0, 8)) && detail.includes(String(b.id)) && !detail.includes(String(a.id)), `the head and the earlier task at it named in ${detail}`);
+});
+
+test("a resolution for a car is not refused for what the car's commit fails by itself, which one build task per commit tells every session", { timeout: 120_000 }, async () => {
+  const db = await freshLintDb(), raw = db as unknown as RawDb, CAR = "d".repeat(40);
+  const error = (message: string, line: number, code = "E0428") =>
+    JSON.stringify({ reason: "compiler-message", message: { level: "error", message, code: { code }, spans: [{ file_name: "src/dialog.rs", line_start: line, line_end: line, is_primary: true }], rendered: `error[${code}]: ${message}` } });
+  const [twice, mine] = [(line: number) => error("the name `alert` is defined multiple times", line), error("cannot find value `gone` in this scope", 9, "E0425")];
+  const linted = (number: number) => {
+    const task = { ...taskOf("conflict"), item: { repo: "app", number }, trigger: { batchResolve: true as const, base: CAR } };
+    return lintOnPod(db, { ...input(task, [lintFile]), parents: [CAR] }, lintTree(), { butBase: true });
+  };
+  /** The queued tasks of a step, once there are `n`, each ended with what clippy said. */
+  const end = async (step: string, n: number, said: (number: number | null) => string[]) => {
+    const queued = async () => await raw.prepare("SELECT id, number FROM build_tasks WHERE state = 'queued' AND step = ?").all(step) as { id: number; number: number | null }[];
+    for (const stop = Date.now() + 20_000; (await queued()).length < n && Date.now() < stop;) await new Promise((r) => setTimeout(r, 5));
+    const rows = await queued();
+    assert.equal(rows.length, n, step);
+    for (const row of rows) {
+      const plan = (await loadTasks(db, [row.id])).get(row.id)!.plan, path = await tempPath(row.id);
+      await raw.prepare("UPDATE build_tasks SET state = 'running' WHERE id = ?").run(row.id);
+      writeFileSync(path, [...said(row.number), '{"reason":"build-finished","success":false}', ""].join("\n"));
+      await storeArtifact(db, row.id, "clippy.txt", path);
+      const results = plan.map((one) => ({ step: one.name, exitCode: 0, durationMs: 1, timedOut: false }));
+      await raw.prepare("UPDATE build_tasks SET state = 'done', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), row.id);
+    }
+    await taskEnded(db, rows.map((row) => row.id));
+  };
+  const both = Promise.all([linted(7), linted(8)]);
+  await end(LINT_STEP, 2, (number) => [twice(40), ...(number === 8 ? [mine] : [])]);
+  // The crate and its tests both have the error, which cargo gives twice.
+  await end("gate-lint-base", 1, () => [twice(31), twice(31)]);
+  const [clean, broken] = await both;
+  assert.deepEqual(clean, []);
+  assert.deepEqual(broken.map((p) => [p.code, p.path, p.line]), [["clippy", "src/dialog.rs", 9]]);
+  assert.match(broken[0]!.detail, /do not count[^]*alert/);
+  const later = linted(9);
+  await end(LINT_STEP, 1, () => [twice(41)]);
+  assert.deepEqual(await later, []);
+  assert.equal((await raw.prepare("SELECT id FROM build_tasks WHERE step = 'gate-lint-base'").all()).length, 1);
 });
 
 test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 60_000 }, async () => {

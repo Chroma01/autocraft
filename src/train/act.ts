@@ -8,6 +8,7 @@ import type { Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { checkJob } from "./car-blame.ts";
 import { readCar } from "./car-read.ts";
+import { lookAtLine } from "./line-look.ts";
 import { known, unknown } from "./git.ts";
 import { TrainWrites } from "./github.ts";
 import type { Act, Result, Rows } from "./io.ts";
@@ -53,6 +54,7 @@ export async function workOn(reach: Reach, rows: Rows, job: Job): Promise<Done> 
   if (job.kind === "resolution") return resolve(reach, rows, job);
   if (job.kind === "car check") return checkJob(reach, rows, job);
   if (job.kind === "car read") return readCar(reach, rows, job);
+  if (job.kind === "line look") return lookAtLine(reach, rows, job);
   const said = await diagnose(reach, rows, job);
   return said.is === "known" ? known([...said.value, { is: "job", key: job.key, result: "verdict written" }]) : said;
 }
@@ -74,7 +76,7 @@ function isOver(rows: Rows, row: OutboxRow, now: number): boolean {
 
 /** The merge check's successes that no landing goes on with: the process stopped, or the answer was lost. They would let anybody merge the PR. */
 function lostSuccesses(rows: Rows, actions: readonly Action[]): Rows["successes"] {
-  const back = new Set(actions.flatMap((action) => (action.do === "car state" && action.to === "testing" ? [action.car] : [])));
+  const back = new Set(actions.flatMap((action) => (action.do === "car state" && action.to === "testing" ? [action.car] : action.do === "cars" ? action.retire.map(({ car }) => car) : [])));
   const merged = new Set(actions.flatMap((action) => (action.do === "merge" ? [action.car] : action.do === "landed" ? action.cars : [])));
   const landing = new Set(rows.cars.filter((car) => merged.has(car.id) || (car.state === "landing" && !back.has(car.id))).map((car) => car.tip.sha));
   return rows.successes.filter(({ head }) => !landing.has(head));

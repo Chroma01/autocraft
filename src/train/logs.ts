@@ -26,11 +26,11 @@ const readLog = (reach: Reach, job: number): Promise<ExecResult> => reach.exec("
 
 /** The first commit that a job checks out: the pull request merged with its base, whose subject names both. */
 const CHECKED_OUT = /^\S+ HEAD is now at [0-9a-f]+ (?:Merge ([0-9a-f]{40,64}) into ([0-9a-f]{40,64})\s*$)?/m;
-/** The commit of the default branch that this job of a pull request with the head `sha` tested it merged with. Null: its log does not say. */
-export async function testedOnto(reach: Reach, job: number, sha: string): Promise<string | null> {
+/** Which commit this job of a pull request tested, merged with which one of the branch it is for. Null: its log does not say. */
+export async function testedOnto(reach: Reach, job: number): Promise<{ head: string; onto: string } | null> {
   const log = await readLog(reach, job);
-  const [, head, base] = (log.code === 0 && !log.signal && CHECKED_OUT.exec(log.stdout)) || [];
-  return head === sha && base ? base : null;
+  const [, head, onto] = (log.code === 0 && !log.signal && CHECKED_OUT.exec(log.stdout)) || [];
+  return head && onto ? { head, onto } : null;
 }
 
 /** The failed steps of a check run, with their logs. */

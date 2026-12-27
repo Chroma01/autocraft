@@ -7,6 +7,7 @@ export const FOR_GOOD = "for good: ";
  * Sessions for one conflict, whatever they ended with: none left a resolution that fits. When all were on the commit it is met on now,
  * the entry goes out and a person is asked; when some were on others, it waits for a commit it merges onto, without another session.
  * A task that ended before its session was asked, as one whose base is gone from GitHub, does not count towards those on other commits.
+ * Nor does one whose end may have been about the commit it was made onto (countsAsTry).
  */
 export const SESSIONS = 2;
 /** The same when a check never appeared on a commit and nothing can start it there. */
@@ -67,8 +68,10 @@ export function overdue(job: Job, now: number): boolean {
   return now - job.requestedAt >= JOB_DEADLINE_MS;
 }
 
-/** Approvals come in bursts: wait until none came for 2 min, but let nobody wait more than 10. */
+/** Whether one of them has waited for as long as a burst of approvals may keep anybody waiting. */
+export const waitedLong = (entries: Entry[], now: number): boolean => entries.some((entry) => now - entry.admittedAt >= 10 * 60_000);
+
+/** Approvals come in bursts: wait until none came for 2 min, but let nobody wait too long. */
 export function settled(entries: Entry[], now: number): boolean {
-  const times = entries.map((entry) => entry.admittedAt);
-  return times.length > 0 && (now - Math.max(...times) >= 2 * 60_000 || now - Math.min(...times) >= 10 * 60_000);
+  return entries.length > 0 && (now - Math.max(...entries.map((entry) => entry.admittedAt)) >= 2 * 60_000 || waitedLong(entries, now));
 }

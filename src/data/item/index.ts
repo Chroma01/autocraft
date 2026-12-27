@@ -175,6 +175,23 @@ export async function trainItemRows(db: Db, repo: string): Promise<ItemRow[]> {
   return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 
+/** The repo's open PRs that are approved for merge and not in the merge queue: on hold, asked about, or worked on. 1 statement. */
+export async function approvedUnqueued(db: Db, repo: string): Promise<{ number: number; state: State }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(["number", "state"]).where("state", "in", ["waiting", "working", "asking", "parked"]).where("repo", "=", repo)
+    .where("kind", "=", "pr").where("goal", "=", "merge").where("approved_by", "is not", null).where("merge_head", "is", null).orderBy("number"), { label: "item.approvedUnqueued" });
+  return rows.map((r) => ({ number: Number(r.number), state: r.state as State }));
+}
+
+/** What people read of the last time each of these items was parked, by number. 1 statement. */
+export async function parkedLines(db: Db, repo: string, numbers: readonly number[]): Promise<Map<number, string>> {
+  if (!numbers.length) return new Map();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_events").select(["number", "line"]).where("repo", "=", repo).where(kx.inList(db, "number", numbers, "bigint"))
+    .where("state_after", "=", "parked").where("state_before", "is distinct from", "parked").orderBy("id"), { label: "item.parkedLines" });
+  return new Map(rows.map((r) => [Number(r.number), r.line]));
+}
+
 /**
  * The repo's rows held out of the merge queue only by a merge pause, unread pins, an unread sensitive-content check or other reviewers' findings being judged (merge_paused set, ItemRow.mergePaused), as each
  * PR number with the head it was queued at: the merge pass keeps them in their cars.

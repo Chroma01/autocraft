@@ -72,6 +72,17 @@ export const FORMAT_EACH_SCRIPT = [
   `jobs=; k=0; while [ $k -lt ${FORMAT_JOBS} ]; do (judge) & jobs="$jobs $!"; k=$((k + 1)); done; for job in $jobs; do wait $job; done`,
   "set +f", "for one in fmt-err format formatted; do cat $one.[0-9]* > $one.txt 2> /dev/null || true; if [ -s $one.txt ]; then cp $one.txt /out/$one.txt; fi; done",
 ].join("; ");
+/**
+ * The files of the checkout that the image's `cargo fmt` would change, a line each, in UNFORMATTED_ARTIFACT; none when it could not
+ * read the workspace. Run from outside the checkout, whose Cargo settings and toolchain it does not read.
+ */
+export const UNFORMATTED_SCRIPT = [
+  "set -e", "mkdir -p /tmp/w", "cd /tmp/w", "root=$(realpath /src)",
+  `timeout -k 10 ${CARGO_FMT_SEC} ${imageTool("cargo-fmt")} --all --manifest-path "$root/Cargo.toml" -- --check -l > named.txt 2> /dev/null || true`,
+  `xargs -r -d '\\n' realpath --relative-to="$root" -- < named.txt 2> /dev/null | sort -u > unformatted.txt || true`,
+  "if [ -s unformatted.txt ]; then cp unformatted.txt /out/unformatted.txt; fi",
+].join("; ");
+export const UNFORMATTED_ARTIFACT = "unformatted.txt";
 export const FORMAT_ARTIFACT = "format.txt";
 /** Of FORMAT_EACH_SCRIPT: the files that the formatter leaves as they are. */
 export const FORMATTED_ARTIFACT = "formatted.txt";

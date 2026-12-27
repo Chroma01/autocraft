@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
 import type { Result } from "../../train/io.ts";
-import type { CarReadCall, Job } from "../../train/types.ts";
+import type { Job } from "../../train/types.ts";
 import { maker } from "./cars.ts";
 import { load } from "./load.ts";
 import { store } from "./store.ts";
@@ -41,8 +41,9 @@ export async function waitedFor(db: Db, repo: string, keys: readonly string[]): 
   return new Set(rows.map((row: any) => String(row.what).slice(JOB.length)));
 }
 
-/** Notes the model call of a car's read in its job while that is open. 1 statement. */
-export async function noteCall(db: Db, repo: string, { key, input }: Extract<Job, { kind: "car read" }>, asked: CarReadCall): Promise<void> {
+type Asking = Extract<Job, { kind: "car read" | "line look" }>;
+/** Notes the model call of a job in it while that is open. 1 statement. */
+export async function noteCall<J extends Asking>(db: Db, repo: string, { key, input }: J, asked: NonNullable<J["input"]["asked"]>): Promise<void> {
   const note = maker(db, repo).update("train_jobs", "key", [{ key, input: JSON.stringify({ ...input, asked }) }], { key: "text", input: "text" }, (eb) => ({ input: eb.ref("v.input") }), (q) => q.where("train_jobs.result", "is", null));
   await retryRows(db, () => queryDb(db).batch(note));
 }

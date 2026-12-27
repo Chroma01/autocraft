@@ -4370,7 +4370,7 @@ CREATE TABLE IF NOT EXISTS train_cars (
   replaces TEXT,
   created_at INTEGER NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('testing', 'landing', 'landed', 'retired')),
-  end_cause TEXT CHECK (end_cause IN ('member out', 'car below replaced', 'split', 'conflict', 'probe read', 'switched off')),
+  end_cause TEXT CHECK (end_cause IN ('member out', 'car below replaced', 'split', 'conflict', 'probe read', 'switched off', 'not landed')),
   ended_at INTEGER,
   PRIMARY KEY (repo, id),
   CHECK ((state = 'retired') = (end_cause IS NOT NULL))
@@ -4406,7 +4406,7 @@ CREATE INDEX IF NOT EXISTS train_verdicts_at ON train_verdicts(repo, at);
 CREATE TABLE IF NOT EXISTS train_jobs (
   repo TEXT NOT NULL,
   key TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('build', 'resolution', 'diagnosis', 'car check', 'car read')),
+  kind TEXT NOT NULL CHECK (kind IN ('build', 'resolution', 'diagnosis', 'car check', 'car read', 'line look')),
   input TEXT NOT NULL,
   requested_at INTEGER NOT NULL,
   result TEXT,

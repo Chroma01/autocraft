@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { addResolution } from "../src/data/landing/index.ts";
+import { insertQuestion } from "../src/data/item/index.ts";
 import { insertRun, moveTask, noteRun, tasksOf } from "../src/data/task/index.ts";
 import { claimWaits, jobWait } from "../src/data/train/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
@@ -152,6 +153,28 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
   }
   assert.match(await done, /"resolved":false/);
   assert.equal((await t.sessions(1)).length, 2);
+});
+
+test("sessions that a gate could refuse for the commit they worked on count towards no limit: the conflict gets two more, and the question of one ends", async () => {
+  const t = await setup(1), base = t.car("one");
+  const ended = async (at: number, outcome: "failed" | "needs-decision" | "nothing-to-do", o: { before?: true } = {}) => {
+    const session = await t.until(`session ${at + 1}`, async () => (await t.sessions(1))[at]);
+    // As next() started them before the gate told the two apart.
+    if (o.before) await t.db.prepare("UPDATE tasks SET trigger = ? WHERE id = ?").run(JSON.stringify({ batchResolve: true, base }), session.id);
+    await t.ask(session);
+    await moveTask(t.db, session.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome, ...(outcome === "failed" && { tries: 2 }), result: { summary: "does not compile" } });
+    return session;
+  };
+  const done = t.job(1, base);
+  await ended(0, "failed", { before: true });
+  const asked = await t.until("session 2", async () => (await t.sessions(1))[1]);
+  const question = await insertQuestion(t.db, { item: { repo: "app", number: 1 }, taskId: asked.id, kind: "decision", text: "Rename it?", recommendation: [], options: [], cause: { kind: "decision", head: t.head(1), taskId: asked.id }, askedAt: new Date().toISOString(), inbox: ["mira"] });
+  await ended(1, "needs-decision", { before: true });
+  await ended(2, "nothing-to-do");
+  assert.equal((await t.db.prepare("SELECT state FROM questions WHERE id = ?").get(question.id) as { state: string }).state, "withdrawn");
+  await ended(3, "nothing-to-do");
+  assert.match(await done, /"resolved":false/);
+  assert.equal((await t.sessions(1)).length, 4);
 });
 
 /** PR 1 as an entry that waits, and what decide and the builds make of it on a head of the default branch. */

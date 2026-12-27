@@ -39,7 +39,9 @@ export const CAR_CHECK_STEP = "car-check";
 export const CAR_BASE_STEP = "car-check-base";
 /** Behind all work that a person waits for, as the builds of pull requests are: the train goes on without the check. */
 export const CAR_PRIORITY = -5;
-export const CAR_STEPS: readonly string[] = [CAR_CHECK_STEP, CAR_BASE_STEP];
+/** The gate's lint of a commit that conflict resolutions are made onto, without any of them (src/task/build-check.ts baseLint). It belongs to no item. */
+export const LINT_BASE_STEP = "gate-lint-base";
+export const CAR_STEPS: readonly string[] = [CAR_CHECK_STEP, CAR_BASE_STEP, LINT_BASE_STEP];
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */
