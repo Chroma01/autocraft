@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, repairMember, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -222,12 +222,14 @@ function pushedAgain(f: PrFacts, q: Question): Next | null {
 
 /**
  * Whether the open question stays beside this next() result although the item does not ask (src/item/reduce.ts, I4): its cause
- * holds and a person's pushing work goes on beside it, live or started now (besideQuestion).
+ * holds and a person's pushing work goes on beside it, live or started now (besideQuestion), or a repair batch takes the PR and its
+ * pull request does not hold it yet (repairNext).
  */
 export function keptBeside(f: Facts, n: Next): boolean {
   const q = f.question;
   if (!q || q.state !== "open" || proposalOf(q)) return false;
   if (!(n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"))) return false;
+  if (f.kind === "pr" && repairMember(f.row, f.github.head)?.pr === null) return causeHolds(q, f);
   const pushing = f.live.pushing;
   const person = pushing ? askedByPerson(pushing.task) : n.type === "start-task" && n.task.pushes && askedByPerson(n.task);
   return person && causeHolds(q, f);
@@ -385,6 +387,28 @@ function noChangeFix(f: PrFacts, change: NonNullable<PrFacts["redMainChange"]>):
     `The red-main PR's CI does not fail its targets: its CI fix starts from the default branch's failures at ${short(at)} (${checks.join(", ")})`);
 }
 
+/**
+ * A member of a repair batch (ItemRow.repair, src/repair) waits while the batch is formed and while the batch's pull request holds its
+ * commits; the work goes on there. The one task it runs meanwhile is the resolution of its conflict onto the batch's tip, in the name
+ * of the person who approved it there, so the gate takes it beside the question that stays open until the batch holds the pull request.
+ */
+function repairNext(f: PrFacts): Next | null {
+  const own = f.row.repair;
+  if (own?.kind === "batch" && own.left?.length && !f.row.parked) {
+    return githubWait(f, { what: "repair", left: own.left }, `${own.left.map((n) => `#${n}`).join(", ")} left the repair batch: the others go on in a new pull request`);
+  }
+  const m = repairMember(f.row, f.github.head);
+  if (!m) return null;
+  const live = liveDecision(f);
+  if (live) return live;
+  const base = m.pr === null && m.resolve && m.resolve.failed === undefined ? m.resolve.base : null;
+  if (base !== null && f.landing.resolution?.base !== base) {
+    const spec: TaskSpec = { item: f.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { batchResolve: true, base }, requestedBy: m.by, headAtStart: f.github.head };
+    return startSpec(f, spec, `It conflicts with repair batch ${m.batch}: the conflict is resolved onto the batch's tip ${short(base)}`);
+  }
+  return githubWait(f, { what: "repair", head: m.head, ...(m.pr !== null ? { pr: m.pr } : {}) }, m.pr !== null ? `Repair batch ${m.batch} holds it in #${m.pr}` : "It is being put into a repair batch");
+}
+
 /** Design 2.7: the first check that applies decides. */
 export function nextPr(f: PrFacts): Next {
   const gh = f.github;
@@ -399,6 +423,8 @@ export function nextPr(f: PrFacts): Next {
     const send: Effect = { item: f.item, as: null, key: carryKey(f.item, carry.head, carry.at), kind: "carry-pr", head: carry.head, at: carry.at, branch: carryBranch(f.item.number) };
     return wait(githubHold(f, { what: "carry", reason: carry.why, head: carry.head }), [send], `AutoCraft cannot push to the author's fork (${carry.why}): it carries the pull request`);
   }
+  const repairing = repairNext(f);
+  if (repairing) return repairing;
   // 2–6a
   const shared = common(f);
   if (shared) return shared;

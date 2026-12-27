@@ -10,6 +10,7 @@ import { grantWrite } from "../helpers/writers.ts";
 import { fakeTaskRunner, reportingTaskRunner } from "../fake-runner.ts";
 import { withLocalNotify } from "../helpers/local-notify.ts";
 import { putRepos } from "../helpers/repos.ts";
+import { repairMemberPr } from "../helpers/repair-git.ts";
 import { coreOn, coreRows } from "../helpers/core.ts";
 import { setup, trainDeps } from "../helpers/queue-world.ts";
 import type { Db } from "../helpers/raw-db.ts";
@@ -553,6 +554,20 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
     }
     await w.db.run(w.db.k.updateTable("items").set({ base_ref: "main" }).where("repo", "=", "app"));
     return { w, params: {}, did: async () => assert.equal(await count(w, `SELECT count(*) AS n FROM item_state WHERE updated_at <> '${T0}'`), k, `every PR's step ran: ${JSON.stringify((await w.rows("SELECT state, wait_kind, updated_at FROM item_state LIMIT 2")))}`) };
+  },
+
+  // k PRs sent with `batch and fix` a minute ago: the job forms their batches. The jobs that move a batch on: test/budgets/repair-jobs.test.ts.
+  repair: async (k) => {
+    const w = await (await world()).repo();
+    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    await writeSetting(w.db, "core_v2", "1");
+    for (const i of ns(k)) await repairMemberPr(w, i, headOf(i), null);
+    const did = async (): Promise<void> => {
+      const formed = (await w.rows("SELECT members FROM repair_batches") as { members: string }[]).flatMap((b) => JSON.parse(b.members) as unknown[]);
+      assert.equal(formed.length, k, "every PR sent is in a batch");
+      assert.equal(await count(w, "SELECT count(*) AS n FROM item_event_inbox"), k, "and is told so");
+    };
+    return { w, params: {}, did };
   },
 
   // k tasks that ended in the last week, each with its job.

@@ -68,6 +68,8 @@ export type Command =
    * after it in the same message wait for it and run on the merged head.
    */
   | { word: "update" }
+  /** A pull request: approves its merge and puts it in a repair batch (src/repair), one pull request of AutoCraft's own with the others the message names. */
+  | { word: "batch-and-fix" }
   /** Clears the goal; the item is idle (design 7.1). */
   | { word: "release" }
   /**

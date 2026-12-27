@@ -64,6 +64,11 @@ const STEPS: Omit<PipelineStep, "lastJob">[] = [
     description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. Calls no model and writes nothing to GitHub.",
     params: [],
   },
+  {
+    name: "repair", title: "Build repair batches", stage: 6, requires: "operator", unavailable: null,
+    description: "Merges the pull requests sent with batch and fix together on a branch of AutoCraft's own, opens one pull request from it, and follows it until it lands or its members go back. Each job takes one batch a step on. Calls no model: the repairs are the item work of the batch's own pull request.",
+    params: [],
+  },
 ];
 
 const job = (id: number, step: string, state: Job["state"], startMin: number | null, minutes: number, extra: Partial<Job> = {}): Job => ({

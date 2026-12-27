@@ -700,6 +700,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "carry", "TEXT"],
   // JSON CarriedFrom: the PR a carrying PR carries, and its author (src/item/contract.ts ItemRow.carriedFrom).
   ["item_state", "carried_from", "TEXT"],
+  // JSON Repair: the PR's place in a repair batch, as a member or as the batch's own pull request (src/item/contract.ts ItemRow.repair).
+  ["item_state", "repair", "TEXT"],
   // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
   ["item_state", "started_head", "TEXT"],
   ["item_state", "approved_head", "TEXT"],
@@ -951,6 +953,8 @@ const STATE_INDEXES = [
   // item_state rows once per row it scopes, which took the label plan past the statement timeout.
   "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",
   "CREATE UNIQUE INDEX IF NOT EXISTS main.repos_github_id ON repos(github_id)",
+  // The members and pull requests of repair batches (src/data/repair).
+  "CREATE INDEX IF NOT EXISTS main.item_state_repair ON item_state(repo, number) WHERE repair IS NOT NULL",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

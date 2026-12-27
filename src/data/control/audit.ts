@@ -28,7 +28,7 @@ export const CONTENT_ACTIONS: ReadonlySet<string> = new Set([
   "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-pr-review", "core-reply", "core-close-comment", "core-ask-author",
   "github-command-reply", "review-post", "train-comment",
   "core-followup", "eval-issue", "postmerge-file", "act-open-issue", "premerge-followup", "discord-issue-open", "discord-issue-bot",
-  "batch-pr", "fixissue-pr", "implement-pr", "carry-pr", "red-main-pr",
+  "batch-pr", "fixissue-pr", "implement-pr", "carry-pr", "repair-pr", "red-main-pr",
   "label-create", "act-transfer",
 ]);
 export const BULK_ACTIONS: ReadonlySet<string> = new Set(["pr-status-comment"]);

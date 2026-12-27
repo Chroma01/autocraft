@@ -334,7 +334,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
  * "ci-read" existed is read the same way.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "sensitive" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "sensitive" | "dep-default" | "dep-check" | "carry" | "repair"; pr?: number; left?: number[]; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -833,6 +833,28 @@ export type Carry = {
     | { kind: "update"; landing: { why: "fork-workflows" | "push-denied"; detail: string }; model: string | null };
   off?: string;
 };
+/**
+ * A pull request's place in a repair batch (src/repair). `member`: a person's `batch and fix` put it there at `head`, approved in the
+ * name of `by`. `batch`: the batch that has it, null until one is formed; `pr`: the batch's pull request, which holds the member's
+ * commits. `asked`: the question open when it was sent, asked again when the batch gives the pull request back. `resolve`: the batch
+ * tip its conflict is being resolved onto, with why that failed. A push by someone else, a hold, backlog, release or close clears it,
+ * which takes the member out of the batch. `batch`-kind: AutoCraft's own pull request of batch `id`;
+ * once a member left (`left`) it merges no more, and the batch's step closes it.
+ */
+export type RepairMember = {
+  kind: "member"; head: string; at: string; by: By; batch: number | null; pr: number | null; asked: Ask | null;
+  resolve?: { base: string; failed?: string };
+};
+export type Repair = RepairMember | { kind: "batch"; id: number; members: number[]; left?: number[] };
+/** AutoCraft's branch in the base repository that holds repair batch `id`. */
+export const repairBranch = (id: number): string => `autocraft/repair-${id}`;
+export const isRepairBranch = (ref: string | null | undefined): boolean => /^autocraft\/repair-\d+$/.test(ref ?? "");
+/** The row's place as a repair batch member at `head`, while a person's approval stands and nothing parked it; null otherwise. */
+export function repairMember(row: Pick<ItemRow, "repair" | "parked" | "approved" | "started">, head: string | null): RepairMember | null {
+  const r = row.repair;
+  return r?.kind === "member" && r.head === head && row.parked === null && row.approved !== null && startedByPerson(row) ? r : null;
+}
+
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
 export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "weightGiven" | "parts" | "requests" | "updateFirst" | "droppedWork">;
 /**
@@ -930,6 +952,8 @@ export type ItemRow = {
   carry: Carry | null;
   /** On a PR AutoCraft opened to carry another (ItemEvent `carried`): that PR and its author. */
   carriedFrom?: CarriedFrom | null;
+  /** The pull request's place in a repair batch, as a member or as the batch's own pull request (Repair). Absent or null: none. */
+  repair?: Repair | null;
   /** A run found the PR's live head moved while the mirror still shows the old one (HeadLeft); a head-moved event clears it. */
   headLeft?: HeadLeft | null;
   /**
@@ -1884,6 +1908,19 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    * that carry and has no work any more; otherwise it keeps its own, and a carry a person stopped gets nothing back.
    */
   | { kind: "carry-back"; to: ItemKey; head: string; since: string; moved: Carried }
+  /**
+   * Repair batch `batch` has this member at `head` (src/repair): `from` is the batch it was in before (null: none), `pr` the batch's
+   * pull request once it holds the member's commits.
+   */
+  | { kind: "repair-held"; batch: number; from: number | null; head: string; pr: number | null }
+  /** The member's conflict is resolved onto `base`, the tip of repair batch `batch`. */
+  | { kind: "repair-resolve"; batch: number; base: string }
+  /** Repair batch `batch` (null: none was formed) gives the member back, and why: its question is asked again. */
+  | { kind: "repair-ended"; batch: number | null; head: string; why: string }
+  /** AutoCraft opened this pull request for repair batch `batch`: it holds `members`' commits at `head`, approved for merge by `by`. */
+  | { kind: "repair-opened"; batch: number; head: string; members: number[]; by: By; fullReview: boolean; weight: number; parts: Part[] }
+  /** Member `member` left the batch whose pull request this is: it may not merge with that member's commits. */
+  | { kind: "repair-left"; member: number }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   /** `cancelled`: the run ended because its task was cancelled while it ran (CancelledEnd), which its history line says. */
   | { kind: "run-ended"; taskId: number; runId: number; cancelled?: true }

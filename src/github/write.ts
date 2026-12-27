@@ -2018,6 +2018,17 @@ export function pushCarryBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">
   return pushed(w, g, git, "carry-push", refOf(o.repo, o.number), o, `--force-with-lease=refs/heads/${o.branch}:${o.expect ?? ""}`, details, { repo: o.repo, number: null });
 }
 
+/**
+ * Pushes a repair batch's tip to its branch (`autocraft/repair-<id>`) of `remote` (src/repair), with a lease like pushCarryBranch's.
+ * Its commits are the members' own and the merges of their approved heads, so none is recorded as AutoCraft's own.
+ */
+export function pushRepairBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">, o: { repo: string; remote: string; branch: string; sha: string; expect: string | null }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote) || !/^autocraft\/repair-\d+$/.test(o.branch) || !/^[0-9a-f]{40,64}$/.test(o.sha)) throw new Error("the push target is not a repository and repair branch");
+  if (o.expect !== null && !/^[0-9a-f]{40,64}$/.test(o.expect)) throw new Error("the repair branch's expected commit is not a commit id");
+  return pushed(w, g, git, "repair-push", `${o.repo}:${o.branch}`, o, `--force-with-lease=refs/heads/${o.branch}:${o.expect ?? ""}`, details, { repo: o.repo, number: null });
+}
+
 const pushKey = (o: { remote: string; branch: string; sha: string }): string => onceKey(o.remote, o.branch, o.sha);
 
 async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }): Promise<ExecResult> {

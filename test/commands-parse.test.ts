@@ -302,3 +302,13 @@ test("an after clause at the end of goal work names the items it waits for, and 
   for (const text of ["merge after CI", "merge after repo#12", "urgent after #3", "hold after #3", "yes after #3"]) assert.equal(parse(text).kind, "ambiguous", text);
   assert.equal(after(parse("review and merge after #3", { titles: true })), undefined);
 });
+
+test("batch and fix is one command, alone or for a list of pull requests, and never splits fix from numbers after it", () => {
+  assert.deepEqual(words(parse("batch and fix")), ["batch-and-fix"]);
+  for (const text of ["batch and fix: #1, #2 and #3", "batch and fix #1, #2, #3"]) {
+    const many = parse(text, { repo: "app" });
+    assert.deepEqual(words(many), ["batch-and-fix"], text);
+    assert.deepEqual(many.kind === "commands" && many.items.map((i) => i.number), [1, 2, 3], text);
+  }
+  assert.ok(!words(parse("fix 1 and 3")).includes("batch-and-fix"));
+});

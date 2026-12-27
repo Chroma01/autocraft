@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, itemId, JUDGING_HOLD_MS, proposalOf, repairBranch, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -620,8 +620,35 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   const row = it.row;
   const gained = row.kind === "pr" && row.goal === "merge" && row.approved !== null && (row0.approved === null || (row0.approved.login === AUTO_RULE && row.approved.login !== AUTO_RULE));
   if (gained) row.parts = planBlockersAtApproval(row.parts, row.approved!);
+  repairStands(it, event, ctx);
   return it;
 }
+
+/** Commands a repair batch member keeps its place through: they change no work of the pull request. */
+const KEEPS_REPAIR: ReadonlySet<string> = new Set(["batch-and-fix", "merge", "weight", "take"]);
+
+/**
+ * Whether a repair batch still has the pull request after the event (ItemRow.repair, src/repair). Without a merge approval, parked, or
+ * with other work a person asked for on it, it leaves: the batch reads that and is rebuilt without it. The end of the resolution the
+ * batch waits for never asks or queues anything here: with no resolution kept, the batch gives the pull request back with the reason.
+ */
+function repairStands(it: Intent, event: ItemEvent, ctx: ApplyCtx): void {
+  const row = it.row, r = row.repair;
+  if (r?.kind !== "member") return;
+  const asks = event.kind === "command" ? event.commands.some((c) => !KEEPS_REPAIR.has(c.word) && !(c.word === "do" && c.form === "read-only")) : event.kind === "answer" && !it.refused && !!event.commands?.length;
+  if (row.goal !== "merge" || !row.approved || row.parked || asks) { row.repair = null; return; }
+  const task = ctx.task;
+  if (!r.resolve || !task || task.kind !== "conflict" || task.trigger.base !== r.resolve.base) return;
+  const done = it.moves.find((m) => m.id === task.id && m.patch.state === "done");
+  if (!done || done.patch.result?.resolution?.commit) return;
+  const why = it.asks[0]?.text ?? it.failedTwice?.ask.text ?? done.patch.result?.summary ?? "it ended with no resolution";
+  row.repair = { ...r, resolve: { ...r.resolve, failed: why.split("\n")[0]!.slice(0, 300) } };
+  it.asks = [];
+  delete it.failedTwice;
+}
+
+/** How a question asked again after a repair batch starts; an earlier batch's words are replaced, not stacked. */
+const REPAIR_TRIED = /^A repair batch gave this pull request back: [^\n]*\n\n/;
 
 function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
   const it = blank({ ...row0 });
@@ -668,6 +695,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
       // A carry is for the head GitHub refused the push at: at a new head the work goes on here, and is carried again if refused.
       if (row.carry && row.carry.head !== event.head) row.carry = null;
+      // A repair batch merges the head a person approved: another head is no part of it.
+      if (row.repair?.kind === "member" && row.repair.head !== event.head) row.repair = null;
       if (!event.own && autoReviewed(row, f)) {
         // The automatic review is once per PR: commits after it get none of AutoCraft's own, and its recommendation was about the
         // code before them. The PR is nobody's again; a person's `review` reviews it.
@@ -734,6 +763,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       break;
     case "closed":
       row.requests = [];
+      if (row.repair?.kind === "member") row.repair = null;
       break;
     case "carried": {
       // The carrying PR takes the work once; its requests run on this PR from its head, before any asked here. A start of the
@@ -785,6 +815,41 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       it.line = `${itemId(event.to)} was closed; the work goes on here`;
       break;
     }
+    case "repair-held": {
+      const r = row.repair;
+      if (r?.kind !== "member" || r.head !== event.head || (r.batch !== event.from && r.batch !== event.batch)) break;
+      const { resolve: _, ...rest } = r;
+      row.repair = { ...rest, batch: event.batch, pr: event.pr };
+      break;
+    }
+    case "repair-resolve": {
+      const r = row.repair;
+      if (r?.kind === "member" && r.batch === event.batch && r.pr === null) row.repair = { ...r, resolve: { base: event.base } };
+      break;
+    }
+    case "repair-ended": {
+      // The pull request keeps its approval, its tries and its findings: it is where it was, and its question says what was tried.
+      const r = row.repair;
+      if (r?.kind !== "member" || r.head !== event.head || r.batch !== event.batch) break;
+      row.repair = null;
+      if (r.asked) it.asks.push({ ...r.asked, text: `A repair batch gave this pull request back: ${event.why.replace(/\s+/g, " ").trim()}\n\n${r.asked.text.replace(REPAIR_TRIED, "")}` });
+      it.line = `Left the repair batch: ${event.why}`;
+      break;
+    }
+    case "repair-opened": {
+      if (row.repair?.kind === "batch") break;
+      const by: By = { ...event.by, head: event.head };
+      Object.assign(row, {
+        repair: { kind: "batch", id: event.batch, members: event.members }, goal: "merge", fullReview: event.fullReview, started: by, approved: by, acceptedHead: event.head, seenHead: event.head,
+        weight: event.weight, parts: event.parts, triesSince: event.at,
+      });
+      break;
+    }
+    case "repair-left": {
+      const r = row.repair;
+      if (r?.kind === "batch" && !r.left?.includes(event.member)) row.repair = { ...r, left: [...(r.left ?? []), event.member] };
+      break;
+    }
     case "permissions-granted":
       // The push GitHub refused for the identity's permissions is tried again: its failed-twice or cannot-push question's
       // cause is gone (causeHolds counts tries and reads cannot-push from triesSince).
@@ -792,7 +857,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       break;
     case "reopened":
       // A reopened PR may get the automatic review once more when it is ready again (ItemRow.autoReview).
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at, answers: null, autoReview: null });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, repair: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at, answers: null, autoReview: null });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -1049,7 +1114,9 @@ function newerMessage(q: Question | null | undefined, login: string): Pick<Inten
 function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string, answered: boolean): Intent {
   const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
     || intentOf(applied.row) !== intentOf(it.row);
-  const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
+  // `batch and fix` starts nothing on the pull request itself: its tries stay counted, so the question a batch gives back still holds.
+  const batched = applied.row.repair?.kind === "member" && applied.row.repair.at === at && it.row.repair !== applied.row.repair;
+  const row = changesWork && !batched ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
   return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, said: { approvalStands: applied.approvalStands, asksReview: applied.asksReview, fixes: applied.fixes } };
 }
@@ -2994,6 +3061,11 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       carFixes = fixes.landed;
       if (fixes.any) await d.pruneCarFixes(db, item);
     }
+    // So does the branch of a repair batch's own pull request (src/repair).
+    if ((entering("merged") || entering("closed")) && row2.repair?.kind === "batch") {
+      const branch = repairBranch(row2.repair.id);
+      effects.push({ item, as: null, key: `delete-branch:${itemId(item)}:${branch}`, kind: "delete-branch", branch });
+    }
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
       const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");
@@ -3103,6 +3175,11 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       }
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
+    // The pull request that holds a repair batch member's commits stops merging the moment the member leaves (next.ts repairNext).
+    const repairWas = original.repair;
+    if (repairWas?.kind === "member" && repairWas.pr !== null && !final.repair && state !== "merged" && event?.kind !== "repair-ended") {
+      await d.emit(db, { kind: "repair-left", item: { repo: item.repo, number: repairWas.pr }, at, key: `repair-left:${itemId(item)}:${repairWas.batch}`, member: item.number });
+    }
     // What waits on the items it links to, and a cycle through it, follow its goal, its parking and its ignores: when one of
     // them changes, the items it links to (before and after) and the PRs of a cycle through it hear it.
     const ended = (x: State): boolean => x === "merged" || x === "closed";

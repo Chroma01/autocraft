@@ -1625,6 +1625,7 @@ export interface ItemState {
   update_first: string | null;
   carry: string | null;
   carried_from: string | null;
+  repair: string | null;
   started_head: string | null;
   approved_head: string | null;
   dropped_work: string | null;
@@ -2954,6 +2955,27 @@ export interface RemoteSteers {
   delivered_at: number | null;
 }
 
+export interface RepairBatches {
+  id: Generated<number>;
+  repo: string;
+  origin: string;
+  parent: number | null;
+  state: string;
+  asked_by: string;
+  members: string;
+  members_key: string;
+  base: string | null;
+  tip: string | null;
+  merged: string;
+  pr: number | null;
+  plan: string | null;
+  why: string | null;
+  failed: Generated<number>;
+  next_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface RepoDeps {
   repo: string;
   upstream: string;
@@ -4066,6 +4088,7 @@ export interface DB {
   remote_passages: RemotePassages;
   remote_runner_cooloffs: RemoteRunnerCooloffs;
   remote_steers: RemoteSteers;
+  repair_batches: RepairBatches;
   repo_deps: RepoDeps;
   repo_level_limits: RepoLevelLimits;
   repo_permissions: RepoPermissions;
@@ -4359,6 +4382,7 @@ export interface DB {
   "main.remote_passages": RemotePassages;
   "main.remote_runner_cooloffs": RemoteRunnerCooloffs;
   "main.remote_steers": RemoteSteers;
+  "main.repair_batches": RepairBatches;
   "main.repo_deps": RepoDeps;
   "main.repo_level_limits": RepoLevelLimits;
   "main.repo_permissions": RepoPermissions;
@@ -4561,7 +4585,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "merge_riding", "merge_landed", "review_asked_at", "answers", "auto_review", "ready_at", "outside_n", "outside_left"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held", "update_first", "carry", "carried_from", "repair", "started_head", "approved_head", "dropped_work", "weight_auto", "weight_given", "after_items", "head_left", "merge_paused", "merge_riding", "merge_landed", "review_asked_at", "answers", "auto_review", "ready_at", "outside_n", "outside_left"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -4656,6 +4680,7 @@ export const COLUMNS = {
   remote_passages: ["id", "call_id", "run_id", "user_login", "repo", "passage_id", "page", "at"],
   remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"],
   remote_steers: ["call_id", "seq", "lease_secret_hash", "text", "sent_by", "created_at", "delivered_at"],
+  repair_batches: ["id", "repo", "origin", "parent", "state", "asked_by", "members", "members_key", "base", "tip", "merged", "pr", "plan", "why", "failed", "next_at", "created_at", "updated_at"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
   repo_level_limits: ["login", "repo", "level", "set_by", "set_at", "github_id"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],

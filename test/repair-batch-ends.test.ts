@@ -1,0 +1,74 @@
+// How a repair batch (src/repair) ends or loses a member in the simulated world: a push, a hold, a close, a refused member, a job that dies.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { at, live, repairWorld, sound, stateOf, told, WHO } from "./helpers/repair-world.ts";
+import { SIM_MENTION } from "./sim/world.ts";
+
+test("a member its author pushes to, or a person holds, leaves the open batch, which merges nothing; the rest land in a new one", async () => {
+  for (const act of ["push", "hold"] as const) {
+    await repairWorld({
+      prs: 3,
+      then: [{ at: 5, act: async (w) => { await (act === "push" ? w.world.github.push(at(2), "contributor") : w.world.github.comment(at(2), WHO, `${SIM_MENTION} hold`)); } }],
+    }, async (w, r) => {
+      sound(r);
+      assert.deepEqual(w.opened.map((o) => o.members), [[1, 2, 3], [1, 3]], act);
+      assert.equal(stateOf(r, w.opened[0]!.number), "closed", told(r));
+      for (const n of [1, 3]) assert.equal(stateOf(r, n), "merged", told(r));
+      if (act === "hold") assert.equal(stateOf(r, 2), "parked", told(r));
+      assert.equal(await live(w), 0);
+    });
+  }
+});
+
+test("the batch's pull request stops merging the moment a member leaves, before the repair job runs", async () => {
+  let wait = "";
+  await repairWorld({ prs: 2, then: [{ at: 4, act: async (w) => {
+    await w.world.github.comment(at(2), WHO, `${SIM_MENTION} hold`);
+    const row = await w.row(w.opened[0]!.number);
+    wait = `${row.state} ${JSON.stringify(row.wait?.detail)} ${row.mergeQueued}`;
+  } }] }, async (_w, r) => {
+    sound(r);
+    assert.match(wait, /^waiting .*"what":"repair".*"left":\[2\].* null$/);
+  });
+});
+
+test("a pull request a writer requested changes on is no part of a batch, also when the review comes once the batch is open", async () => {
+  for (const reviewed of [new Set([2]), new Set<number>()]) {
+    const early = reviewed.size > 0;
+    await repairWorld({ prs: 3, reviewed, settle: 60, ci: (m) => (!early && m.includes(2) ? [] : null), ...(!early && { then: [{ at: 5, act: async () => { reviewed.add(2); } }] }) }, async (w, r) => {
+      sound(r);
+      assert.deepEqual(w.opened.map((o) => o.members), early ? [[1, 3]] : [[1, 2, 3], [1, 3]], told(r));
+      for (const n of [1, 3]) assert.equal(stateOf(r, n), "merged", told(r));
+    });
+  }
+});
+
+test("closing the batch's pull request gives every member back", async () => {
+  await repairWorld({ prs: 2, settle: 30, then: [{ at: 4, act: async (w) => { await w.world.github.close(at(w.opened[0]!.number), WHO); } }] }, async (w, r) => {
+    sound(r);
+    assert.equal(w.opened.length, 1, "it is not opened again");
+    for (const n of [1, 2]) assert.equal((await w.row(n)).repair ?? null, null, told(r));
+    assert.equal(await live(w), 0);
+  });
+});
+
+test("a member whose own commits change a workflow is refused, and its commits reach no branch of AutoCraft's", async () => {
+  await repairWorld({ prs: 2, settle: 60, changes: (n) => (n === 2 ? [".github/workflows/ci.yml"] : ["src/lib.rs"]) }, async (w, r) => {
+    sound(r);
+    assert.deepEqual(w.opened.map((o) => o.members), [[1]]);
+    const said = w.world.state.q;
+    const lines = await said.all(said.k.selectFrom("main.item_events").select("line").where("number", "=", 2).where("kind", "=", "repair-ended"));
+    assert.match(lines[0]?.line ?? "", /\.github\/workflows\/ci\.yml/);
+  });
+});
+
+test("a job that dies after any of its writes opens no second pull request and loses no member", async () => {
+  let writes = 0;
+  await repairWorld({ prs: 2 }, async (_w, _r, n) => { writes = n; });
+  assert.ok(writes >= 4, `${writes} writes`);
+  await Promise.all(Array.from({ length: writes }, (_, i) => i + 1).map((dieAfter) => repairWorld({ prs: 2, dieAfter }, async (w, r) => {
+    sound(r);
+    assert.deepEqual(w.opened.map((o) => o.members), [[1, 2]], `after write ${dieAfter}`);
+    for (const n of [1, 2]) assert.equal(stateOf(r, n), "merged", `after write ${dieAfter}${told(r)}`);
+  })));
+});

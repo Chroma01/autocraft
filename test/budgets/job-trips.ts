@@ -71,6 +71,7 @@ const PARTIAL: Readonly<Record<string, string>> = {
   embed: "the embedding model", task: "the inputs its session reads, the workspace's start and the gate of a task that pushes", read: "the readers' model calls",
   "main-ci": "the read of a failed check's log",
   steer: "the read of the new commits and the write into the workspace", effects: "every write but merge checks", merge: "GitHub's CI reads and the build of new cars",
+  repair: "the jobs that move a batch on, whose merges, pushes and pull request test/budgets/repair-jobs.test.ts measures",
 };
 
 const param = (p: ParamDef): string | number => (p.kind === "repo" ? "app" : p.kind === "int" ? p.min : p.kind === "enum" ? p.options[0]! : "a".repeat(8));
@@ -125,7 +126,7 @@ async function jobTrips(step: StepDef, x: JobWorld, off: boolean): Promise<{ tri
 /** The job types that run in a test file of their own, beside the others: test/budgets/job-trips-<file>.test.ts. */
 const APART: Readonly<Record<string, readonly string[]>> = {
   merge: ["merge"],
-  core: ["item", "ci-read", "task", "read", "steer", "effects", "status", "sweep", "estimates"],
+  core: ["item", "ci-read", "task", "read", "steer", "effects", "status", "sweep", "repair", "estimates"],
 };
 
 /** The tests of the job types of `file` (APART), or of every other job type. */

@@ -56,6 +56,9 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "carry-push": "Pushed",
   "carry-pr": "Opened PR",
   "carry-close": "Closed PR",
+  // A repair batch's own branch and PR (src/repair).
+  "repair-push": "Pushed",
+  "repair-pr": "Opened PR",
   "implement-comment": "Commented",
   "fork-create": "Forked",
   "ci-run-approve": "Approved CI run",

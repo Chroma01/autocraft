@@ -712,6 +712,22 @@ export const STEPS: StepDef[] = [
     },
   },
   {
+    name: "repair",
+    title: "Build repair batches",
+    description: "Merges the pull requests sent with batch and fix together on a branch of AutoCraft's own, opens one pull request from it, and follows it until it lands or its members go back. Each job takes one batch a step on. Calls no model: the repairs are the item work of the batch's own pull request.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { repairStep } = await import("../repair/run.ts");
+      const r = await repairStep(ctx.db, new Date().toISOString());
+      ctx.acted(r.did);
+      return r.note;
+    },
+  },
+  {
     name: "estimates",
     title: "Measure resource estimates",
     description: "Every hour measures what each stage of a task needed over the last 7 days (workspace seeding and session time, model call time, gate build time with its CPU and memory, GitHub writes per task) per repo and task kind, and replaces the resource estimates the scheduler reads. Calls no model and writes nothing to GitHub.",

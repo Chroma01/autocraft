@@ -50,6 +50,13 @@ export async function emitTogether(db: Db, events: readonly ItemEvent[]): Promis
   await emit(db, ...events);
 }
 
+/** Stores item events with the open write, due at once for the item step, which applies them: the job that sends them applies none. */
+export async function emitLater(db: Db, at: string, events: readonly ItemEvent[]): Promise<void> {
+  if (!events.length) return;
+  noteEmit(events);
+  await addInbox(db, events, at, at);
+}
+
 /** Inbox rows one drain claims and applies together, as many as one round takes: the rest go in the next item step. */
 const DRAIN_MAX = 500;
 /**
@@ -436,6 +443,11 @@ function what(event: ItemEvent): string {
     case "carried": return `Carries ${event.from.repo}#${event.from.number} by ${event.author ?? "its author"}, whose commits it keeps`;
     case "carry-ended": return `Not carried to a pull request of AutoCraft's own: ${event.why}`;
     case "carry-back": return `${event.to.repo}#${event.to.number} was closed; the work goes on here`;
+    case "repair-held": return event.pr === null ? `Taken into repair batch ${event.batch}` : `Being fixed in #${event.pr} (repair batch ${event.batch})`;
+    case "repair-resolve": return `Its conflict with repair batch ${event.batch} is resolved onto ${short(event.base)}`;
+    case "repair-ended": return `Left the repair batch: ${event.why}`;
+    case "repair-left": return `#${event.member} left the repair batch: this pull request does not merge`;
+    case "repair-opened": return `Opened for repair batch ${event.batch}: it holds ${event.members.map((n) => `#${n}`).join(", ")}`;
     case "links-changed": return event.from.repo === event.item.repo && event.from.number === event.item.number ? "Its dependency links changed" : `${event.from.repo}#${event.from.number} changed its dependency links or its work`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
     case "run-ended": return event.cancelled ? `Task ${event.taskId} ended: it was cancelled while it ran` : `Task ${event.taskId} ended`;
