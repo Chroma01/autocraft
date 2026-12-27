@@ -1019,6 +1019,7 @@ test("a session settles the pins of a conflicting manifest from the upstream's c
         session, identity: async () => who, resolutionReview: async () => [], source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }), pins: async () => pins,
         resolutionPush: async (_db, i) => ({ ok: true, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }),
       });
+      if (/settle the pin yourself/.test(prompt)) assert.match(prompt, /clone is missing[^\n]*Report failed[^\n]*which clone or commit is missing/, "a clone that cannot show the history is no sign of an unmerged change");
       return { asked: /settle the pin yourself/.test(prompt), upstreams: upstreams === true, scope: /holds both/.test(gated[0]?.scopeSentence ?? "") && gated[0]?.settlesPins === true };
     };
     assert.deepEqual(await run1(await commit("2", "fn head_side() {}\n", [old])), { asked: true, upstreams: true, scope: true });

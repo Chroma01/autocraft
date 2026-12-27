@@ -88,6 +88,7 @@ const pinRule = (branch: string): string[] => [
   `- Never pin a commit older than ${branch}'s pin, and never pin one that neither side pins unless it is on the first-parent history of the dependency's default branch.`,
   "- Set the same commit in every manifest, rebuild only those packages in the lockfile (fetch_dependencies brings the commit into the workspace), and make the smallest changes the code needs to compile and pass its tests with it. That is part of this merge.",
   "- Only when the dependency's default branch does not hold the pull request's change yet, report needs-decision and name the dependency's pull request that must merge first.",
+  "- When the dependency's clone is missing, or lacks the history or the commit you need to tell which commit holds both, you cannot show it either way: that is no sign the change is unmerged. Report failed, say which clone or commit is missing, and pin nothing you did not verify; a failed try is repeated in a fresh session.",
 ];
 
 /** The turn message of a conflict task (task.conflict); `c` names the merge when the harness made it. */
