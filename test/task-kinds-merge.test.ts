@@ -1055,6 +1055,20 @@ test("a pin both sides moved is settled from the dependency's history: the sessi
     const wrong = async (pin: string) => (await disputeProblems(git, up, await headAt(pin), disputes)).length;
     assert.deepEqual([await wrong(both), await wrong(tip), await wrong(unmerged)], [0, 0, 0]);
     assert.deepEqual([await wrong(first), await wrong(side), await wrong("f".repeat(40))], [1, 1, 1], "an older commit, one off the first-parent history, one that does not exist");
+
+    // A short rev is the commit it abbreviates: it settles as that commit does, and one that names none passes nowhere.
+    const abbreviated = await pinDisputes(git, up, main, await headAt(pr.slice(0, 12)), ["Cargo.toml"]);
+    assert.deepEqual(abbreviated.map((d) => [d.commit, d.head]), [[both, [pr]]]);
+    assert.deepEqual(await pinDisputes(git, up, main, await headAt(second.slice(0, 12)), ["Cargo.toml"]), [], "both sides pin one commit");
+    const loose = await headAt("f".repeat(12));
+    assert.equal((await disputeProblems(git, up, loose, await pinDisputes(git, up, main, loose, ["Cargo.toml"]))).length, 1);
+
+    const settled = await pinDisputes(git, up, main, head, ["Cargo.toml"]);
+    assert.deepEqual(await disputeProblems(git, up, await headAt(both), settled), []);
+    const rewritten = { ...up, history: async () => ({ git: lib, head: side }) };
+    assert.equal((await disputeProblems(git, rewritten, await headAt(both), settled)).length, 1, "the dependency's default branch lost the settled commit during the session");
+    const hidden = await make(git, { ...files(both, ""), "tools/Cargo.toml": `${files(first, "")["Cargo.toml"]}#${"x".repeat(1024 * 1024)}\n` }, [old]);
+    assert.match((await disputeProblems(git, up, hidden, settled)).join(), /tools\/Cargo\.toml/, "a manifest too large to read may hide another pin");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

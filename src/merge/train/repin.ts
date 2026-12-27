@@ -127,12 +127,13 @@ export type RepinEnv = {
 
 // ---- planning -----------------------------------------------------------------------
 
-/** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. */
-export async function pinsAt(git: Git, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
+/** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. `unread` hears of each that gave no text. */
+export async function pinsAt(git: Git, sha: string, reader: DepReader, paths: ReadonlySet<string>, unread?: (path: string, why: string) => void): Promise<DepPin[]> {
   const files = new Map<string, string>();
   for (const path of new Set([...reader.files, ...paths])) {
     const f = await git.file(sha, path);
     if (f.ok) files.set(path, f.content);
+    else unread?.(path, f.reason);
   }
   return reader.repin!.pins(files);
 }

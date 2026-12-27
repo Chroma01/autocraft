@@ -186,6 +186,22 @@ async function historyOf(up: Upstreams, name: string): Promise<{ git: Git; head:
   return h;
 }
 
+/**
+ * commitsOn with each short `rev` (a pin with no lockfile) as the full commit the upstream's clone has for it. One it has no commit for, or
+ * several, stays `?<rev>`.
+ */
+async function fullCommits(git: Git, commits: readonly string[]): Promise<string[]> {
+  const full = await Promise.all(commits.map(async (c) => {
+    const short = /^\?([0-9a-f]{4,39})$/.exec(c)?.[1];
+    if (!short) return c;
+    const r = await git.git(["rev-parse", "--verify", "--quiet", `${short}^{commit}`]);
+    const sha = r.stdout.trim();
+    // A branch or tag of that name is another commit.
+    return r.code === 0 && sha.startsWith(short) ? sha : c;
+  }));
+  return [...new Set(full)].sort();
+}
+
 /** The pin disputes of merging `head` onto `onto` when a manifest or lockfile among `paths` conflicts. A pin by branch or tag is none. */
 export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: string, paths: readonly string[]): Promise<PinDispute[]> {
   if (!paths.some(holdsPins)) return [];
@@ -195,9 +211,11 @@ export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: s
     const [a, b] = await Promise.all([pinsAt(git, onto, reader, files), pinsAt(git, head, reader, files)]);
     for (const slug of [...new Set(a.map((p) => p.repo))].sort()) {
       const upstream = up.tracked.get(slug);
-      const x = commitsOn(a, slug), y = commitsOn(b, slug);
-      if (!upstream || !y.length || x.join() === y.join() || [...a, ...b].some((p) => p.repo === slug && p.how !== "rev")) continue;
+      const written = [commitsOn(a, slug), commitsOn(b, slug)] as const;
+      if (!upstream || !written[1].length || written[0].join() === written[1].join() || [...a, ...b].some((p) => p.repo === slug && p.how !== "rev")) continue;
       const h = await historyOf(up, upstream);
+      const [x, y] = [await fullCommits(h.git, written[0]), await fullCommits(h.git, written[1])];
+      if (x.join() === y.join()) continue;
       out.push({ slug, upstream, commit: await highestNeeded(h.git, h.head, [...x, ...y]), onto: x, head: y });
     }
   }
@@ -207,27 +225,32 @@ export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: s
 /**
  * What is wrong with the pins of merge `made` on the disputed dependencies: each is pinned once, at the commit the dispute names. Where it
  * names none, at a side's own pin, or at a commit of the first-parent history of the dependency's default branch that holds every pin
- * of the onto side that is on that branch.
+ * of the onto side that is on that branch. A manifest or lockfile that cannot be read may hide a pin, so it is a problem too.
  */
 export async function disputeProblems(git: Git, up: Upstreams, made: string, disputes: readonly PinDispute[]): Promise<string[]> {
   const out: string[] = [];
   for (const reader of READERS.filter((r) => r.repin)) {
-    const files = new Set((await git.must(["ls-tree", "-r", "--name-only", "-z", made])).split("\0").filter((p) => reader.repin!.manifest(p)));
-    const pins = await pinsAt(git, made, reader, files);
+    const names = new Set((await git.must(["ls-tree", "-r", "--name-only", "-z", made])).split("\0"));
+    const files = new Set([...names].filter((p) => reader.repin!.manifest(p)));
+    const pins = await pinsAt(git, made, reader, files, (path, why) => { if (names.has(path)) out.push(`the pins in ${path} cannot be checked: ${why}`); });
     for (const d of disputes) {
-      const at = commitsOn(pins, d.slug);
-      const names = at.map((c) => c.slice(0, 12)).join(", ") || "no commit";
-      if (d.commit !== null) {
-        if (at.join() !== d.commit) out.push(`${d.slug} must be pinned at ${d.commit} in every manifest and the lockfile; the merge pins ${names}`);
-        continue;
-      }
-      if (at.length !== 1) { out.push(`${d.slug} must be pinned at one commit in every manifest and the lockfile; the merge pins ${names}`); continue; }
-      const c = at[0]!;
-      if (d.onto.includes(c) || d.head.includes(c)) continue;
       const h = await historyOf(up, d.upstream);
       const has = async (sha: string) => /^[0-9a-f]{40}$/.test(sha) && (await h.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 && await isAncestor(h.git, sha, h.head);
-      if (!await has(c) || await firstHolding(h.git, c, h.head) !== c) { out.push(`${d.slug} is pinned at ${names}, which is not on the first-parent history of its default branch`); continue; }
-      for (const was of d.onto) if (await has(was) && !await isAncestor(h.git, was, c)) out.push(`${d.slug} is pinned at ${names}, which does not hold ${was.slice(0, 12)}, the default branch's pin`);
+      const onFirstParent = async (sha: string) => await has(sha) && await firstHolding(h.git, sha, h.head) === sha;
+      const at = await fullCommits(h.git, commitsOn(pins, d.slug));
+      const pinned = at.map((c) => c.slice(0, 12)).join(", ") || "no commit";
+      if (d.commit !== null) {
+        if (at.join() !== d.commit) out.push(`${d.slug} must be pinned at ${d.commit} in every manifest and the lockfile; the merge pins ${pinned}`);
+        // The branch may have been rewritten since the session started; the next try works out the commit again.
+        else if (!await onFirstParent(d.commit)) out.push(`${d.slug} is pinned at ${pinned}, which its default branch no longer has: the branch was rewritten during this try`);
+        continue;
+      }
+      if (at.length !== 1) { out.push(`${d.slug} must be pinned at one commit in every manifest and the lockfile; the merge pins ${pinned}`); continue; }
+      const c = at[0]!;
+      if (c.startsWith("?")) { out.push(`${d.slug} is pinned at ${c.slice(1)}, which names no single commit of it: pin the full commit`); continue; }
+      if (d.onto.includes(c) || d.head.includes(c)) continue;
+      if (!await onFirstParent(c)) { out.push(`${d.slug} is pinned at ${pinned}, which is not on the first-parent history of its default branch`); continue; }
+      for (const was of d.onto) if (await has(was) && !await isAncestor(h.git, was, c)) out.push(`${d.slug} is pinned at ${pinned}, which does not hold ${was.slice(0, 12)}, the default branch's pin`);
     }
   }
   return out;
