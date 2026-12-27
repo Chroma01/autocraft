@@ -116,7 +116,7 @@ export const samePaths = (a: readonly string[], b: readonly string[]): boolean =
  * The train with the checks that this commit needs. One with `paths` is not needed when the car is known to change no file that fits and
  * the commit has no check of that name: one that is there is judged like any other. A car that would need none at all needs them all.
  */
-export function neededOn(tip: Tip, train: Train): Train {
+export function neededOn(tip: Pick<Tip, "checks" | "touches">, train: Train): Train {
   const has = (name: string) => tip.checks.is !== "known" || tip.checks.value.some((check) => check.name === name);
   const expected = train.expected.filter(({ name, paths }) => !paths || has(name) || tip.touches?.find((one) => samePaths(one.paths, paths))?.any !== false);
   return expected.length ? { ...train, expected } : train;

@@ -7,6 +7,9 @@ import type { Answer, Attempt, Check, Tip } from "./types.ts";
 
 export type Statuses = { status: { contexts: { context: string; state: string; createdAt: string }[] } | null };
 
+/** The part of a query that reads the statuses of a commit. */
+export const statusPart = (sha: string): [alias: string, part: string] => [`s${sha}`, `object(oid: "${sha}") { ... on Commit { status { contexts { context state createdAt } } } }`];
+
 const CONCLUSIONS: Record<string, Attempt["state"]> = {
   success: "success", neutral: "success", failure: "failed", cancelled: "cancelled", timed_out: "timed out", skipped: "skipped",
   startup_failure: "timed out", stale: "cancelled", action_required: "queued",
@@ -21,7 +24,8 @@ const isOlder = (checks: readonly Check[], had: readonly Check[]): boolean => ha
 });
 const time = (text: string | null): number | null => (text && !Number.isNaN(Date.parse(text)) ? Date.parse(text) : null);
 
-type Ran = { attempt: Attempt; run: CheckRun };
+/** `event`: what started its workflow run; missing where GitHub was not asked. */
+export type Ran = { attempt: Attempt; run: CheckRun; event?: string };
 export type Attempts = { name: string; app: string; attempts: Ran[] }[];
 
 /**
@@ -92,11 +96,27 @@ export async function readAttempts(reach: Reach, sha: string, had: readonly Chec
   const all = attemptsOf(runs.value, (suite) => { const run = by.get(suite); return run ? `${run.workflow_id} ${run.event}` : `suite ${suite}`; });
   return known(all.map((check) => {
     const starts = check.attempts.map(({ run }) => by.get(run.check_suite?.id ?? 0));
-    check.attempts.forEach(({ attempt }, at) => { if (starts[at] && ["push", "workflow_dispatch"].includes(starts[at].event)) attempt.full = true; });
+    check.attempts.forEach((ran, at) => {
+      if (!starts[at]) return;
+      ran.event = starts[at].event;
+      if (["push", "workflow_dispatch"].includes(ran.event)) ran.attempt.full = true;
+    });
     const last = starts.at(-1);
     const workflow = last && fileOf(last);
     return workflow ? { ...check, workflow } : check;
   }));
+}
+
+/** The checks of a commit: the attempts of its check runs, and its commit statuses. */
+export function checksOf(read: readonly (Attempts[number] & { workflow?: string })[], { status }: Statuses): Check[] {
+  const checks: Check[] = read.map(({ name, app, attempts, workflow }) => ({ name, app, attempts: attempts.map(({ attempt }) => attempt), ...(workflow && { workflow }) }));
+  for (const { context, state, createdAt } of status?.contexts ?? []) {
+    if (checks.some((check) => check.name === context && check.app === "")) continue;
+    const over = state !== "PENDING" && state !== "EXPECTED";
+    const failure = over && state !== "SUCCESS" ? known({ stage: "build" as const, tests: [], complete: false }) : null;
+    checks.push({ name: context, app: "", attempts: [{ n: 1, state: !over ? "running" : failure ? "failed" : "success", startedAt: time(createdAt), endedAt: over ? time(createdAt) : null, failure }] });
+  }
+  return checks;
 }
 
 /** The checks of a commit, with what the logs of the failed `wanted` checks say. A log that was read once is not read again. */
@@ -105,14 +125,7 @@ export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Status
   const now = await readAttempts(reach, tip.sha, had);
   if (now.is !== "known") return now;
   if (statuses.is !== "known") return statuses;
-  const read = now.value;
-  const checks: Check[] = read.map(({ name, app, attempts, workflow }) => ({ name, app, attempts: attempts.map(({ attempt }) => attempt), ...(workflow && { workflow }) }));
-  for (const { context, state, createdAt } of statuses.value.status?.contexts ?? []) {
-    if (checks.some((check) => check.name === context && check.app === "")) continue;
-    const over = state !== "PENDING" && state !== "EXPECTED";
-    const failure = over && state !== "SUCCESS" ? known({ stage: "build" as const, tests: [], complete: false }) : null;
-    checks.push({ name: context, app: "", attempts: [{ n: 1, state: !over ? "running" : failure ? "failed" : "success", startedAt: time(createdAt), endedAt: over ? time(createdAt) : null, failure }] });
-  }
+  const read = now.value, checks = checksOf(read, statuses.value);
   if (isOlder(checks, had)) return unknown("GitHub's answer on the checks is older than what we know");
   const isWanted = ({ name, attempts }: Attempts[number]) =>
     wanted.has(name) || [...wanted].some((one) => isOnOwnMachine(name, attempts.map(({ attempt }) => attempt), one));

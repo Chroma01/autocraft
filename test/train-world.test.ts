@@ -29,6 +29,7 @@ import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
 import { pinOnlyOf, pinsOf, setByCar } from "../src/train/pins.ts";
+import { ownLanding } from "../src/train/own.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
@@ -41,7 +42,7 @@ const ok = (value: unknown): ExecResult => ({ code: 0, stdout: typeof value === 
 const no = (status: number, text = "no"): ExecResult => ({ code: 1, stdout: "", stderr: `gh: ${text} (HTTP ${status})` });
 const value = <T>(answer: Answer<T> | undefined): T => { assert.equal(answer?.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
 type Pull = { number: number; ref: string; head: string; state: string; base?: string; /** The branch it is for, where that is not main. */ into?: string; /** It was for another branch for a while. */ turns?: boolean };
-type Run = { id: number; name: string; conclusion: string | null; started: number; undated?: boolean };
+type Run = { id: number; name: string; conclusion: string | null; started: number; undated?: boolean; /** Of its workflow run; 1 unless given. */ suite?: number };
 
 async function setup() {
   const w: World = await (await world()).repo();
@@ -58,13 +59,13 @@ async function setup() {
     at(["fast-import", "--quiet", "--force"], `commit ${ref}\ncommitter A <a@example.com> ${1_700_000_000 + ++mark} +0000\n${data(`c${mark}`)}${parent ? `from ${parent}\n` : ""}${Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("")}\n`);
     return at(["rev-parse", ref]);
   };
-  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number; conclusion?: string; event?: string; path?: string; check_suite_id?: number; created_at?: string }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
+  const github = { /** PRs that nobody objects to, by number, with their heads. */ reads: new Map<number, string>(), pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number; conclusion?: string; event?: string; path?: string; check_suite_id?: number; created_at?: string }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
   const main = () => at(["rev-parse", "refs/heads/main"]);
   const answer = (args: string[]): ExecResult => {
     const what = args.join(" ");
     if (/git\/ref\/heads\/main$/.test(what)) return ok({ object: { sha: github.older ?? main() } });
     if (/-X (POST|PATCH) .*check-runs/.test(what)) return ok({ id: 77 });
-    if (/check-runs/.test(what)) return ok({ total_count: github.runs.length, check_runs: github.runs.map((run) => ({ id: run.id, name: run.name, status: run.conclusion ? "completed" : "in_progress", conclusion: run.conclusion, started_at: iso(run.started), completed_at: run.conclusion && !run.undated ? iso(run.started + 60_000) : null, details_url: `https://github.com/x/y/actions/runs/${run.id}/job/${run.id}`, app: { slug: "github-actions" }, check_suite: { id: 1 } })) });
+    if (/check-runs/.test(what)) return ok({ total_count: github.runs.length, check_runs: github.runs.map((run) => ({ id: run.id, name: run.name, status: run.conclusion ? "completed" : "in_progress", conclusion: run.conclusion, started_at: iso(run.started), completed_at: run.conclusion && !run.undated ? iso(run.started + 60_000) : null, details_url: `https://github.com/x/y/actions/runs/${run.id}/job/${run.id}`, app: { slug: "github-actions" }, check_suite: { id: run.suite ?? 1 } })) });
     if (/\/logs --allow-escape-sequences$/.test(what)) return ok(github.log);
     if (/actions\/jobs\//.test(what)) return ok({ steps: [{ name: "Run tests", conclusion: "failure" }] });
     if (/^run rerun/.test(what)) return ok("");
@@ -113,8 +114,10 @@ async function setup() {
       const parts: Record<string, unknown> = {};
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
         if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({ __typename: "ReopenedEvent" })) } };
+        else if (kind === "pullRequest" && alias!.startsWith("o")) { const pull = github.pulls.find(({ number }) => number === Number(arg))!; parts[alias!] = { headRefOid: pull.head, baseRefName: pull.into ?? "main", turns: { nodes: pull.turns ? [{}] : [] } }; }
         else if (kind === "object") parts[alias!] = { status: null };
         else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, baseRefName: pull.into ?? "main", isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: pull.base, timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({})) }, turns: { nodes: pull.turns ? [{}] : [] } })) };
+        else if (github.reads.has(Number(arg))) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: github.reads.get(Number(arg)), updatedAt: iso(NOW), asked: { nodes: [], pageInfo: { hasNextPage: false } } };
         else if (Number(arg) !== 404) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: "x", updatedAt: iso(NOW), asked: { nodes: [{ state: "CHANGES_REQUESTED", submittedAt: iso(5000), author: { login: "rev", __typename: "User" } }], pageInfo: { hasNextPage: false } } };
       }
       return { repository: parts } as never;
@@ -783,4 +786,63 @@ test("a log that only says how other jobs ended is told from one with an error o
   const step = (...printed: string[]) => repeatsOthers(["##[group]Run echo", "test=failure", "##[endgroup]", ...printed, "##[error]Process completed with exit code 1."].map((line) => `2026-01-02T00:00:00.0Z ${line}`).join("\n"));
   assert.deepEqual([step("lint=success build=cancelled test=failure"), step("##[error]test 3/4 (linux) did not pass", "test 4/4 (linux) did not run: the change selects none of its tests")], [["build", "test"], ["test 3/4 (linux)"]]);
   assert.deepEqual([step(), step("lint=success"), step("test=failure", "disk full"), step("##[group]docs", "disk full", "##[endgroup]", "test=failure")], [[], [], [], []]);
+});
+
+test("a PR lands on its own CI only when every check succeeded for the pull request, and nothing that matters to it changed on the default branch since the commit that was tested", async () => {
+  const s = await setup();
+  const before = s.commit("refs/heads/main", { "early.txt": "1\n" }, s.base), tested = s.commit("refs/heads/main", { "between.txt": "1\n" }, before), stranger = s.commit("refs/heads/other", { "x.txt": "1\n" }, s.base);
+  s.commit("refs/heads/main", { "late.txt": "1\n", "sub/Cargo.lock": "1\n" }, tested);
+  type Case = {
+    files?: string[]; runs?: { name?: string; conclusion?: string | null; event?: string; tested?: string | null }[]; pull?: Partial<Pull>; shared?: boolean; maySkip?: boolean; rode?: boolean; others?: number; paths?: string[]; readAt?: number;
+  };
+  let id = 0;
+  const said = async (o: Case): Promise<string> => {
+    const entry: Entry = { ...s.entry(++id, Object.fromEntries((o.files ?? ["own.txt"]).map((path) => [path, "mine\n"]))), state: "waiting", carId: null, rode: !!o.rode };
+    s.github.pulls = [{ number: entry.pr, ref: "topic", head: entry.sha, state: "OPEN", ...o.pull }];
+    s.github.reads.set(entry.pr, entry.sha);
+    const runs = (o.runs ?? [{}]).map((run, i) => ({ name: "test", conclusion: "success" as string | null, event: "pull_request", tested: tested as string | null, ...run, id: 1000 * id + i }));
+    s.github.runs = runs.map((run) => ({ id: run.id, name: run.name, conclusion: run.conclusion, started: NOW - 600_000 + run.id, suite: run.id }));
+    s.github.workflows = runs.map((run) => ({ id: run.id, status: "completed", head_sha: entry.sha, run_attempt: 1, event: run.event, check_suite_id: run.id }));
+    s.github.break = (what) => {
+      const run = runs.find((one) => what.includes(`actions/jobs/${one.id}/logs`));
+      return run ? ok(run.tested ? `2026-01-01T00:00:00Z HEAD is now at 1234567 Merge ${entry.sha} into ${run.tested}\n2026-01-01T00:00:01Z HEAD is now at 7654321 Merge ${entry.sha} into ${s.main()}\n` : "2026-01-01T00:00:00Z nothing\n") : null;
+    };
+    const others = Array.from({ length: o.others ?? 0 }, (_, i): Entry => ({ ...entry, id: 1000 + i, pr: 2000 + i }));
+    const rows: Rows = { ...s.rowsOf([entry, ...others]), asksOwn: [{ entry: entry.id, shared: !!o.shared }] };
+    rows.train.expected = [{ name: "test", app: "github-actions", usualMs: 60_000, ...(o.maySkip && { maySkip: true }) }, ...(o.paths ? [{ name: "docs", app: "github-actions", usualMs: 60_000, paths: o.paths }] : [])];
+    const seen = await worldOf(s.reach).read(rows, NOW), answer = ownLanding({ ...rows, ...seen }, entry, o.readAt ?? NOW);
+    return answer.is === "car" ? answer.why : answer.is;
+  };
+  const cases: [string, Case, RegExp][] = [
+    ["green for the pull request", {}, /^yes$/],
+    ["green for the push alone", { runs: [{ event: "push" }] }, /did not run for the pull request/],
+    ["green for pull_request_target alone", { runs: [{ event: "pull_request_target" }] }, /did not run for the pull request/],
+    ["green for both", { runs: [{ event: "push" }, {}] }, /^yes$/],
+    ["green for the pull request, red for the push", { runs: [{ event: "push", conclusion: "failure" }, {}] }, /no success of test/],
+    ["the check is missing", { runs: [{ name: "lint" }] }, /no success of test/],
+    ["the check was skipped, as a car's may be", { runs: [{ conclusion: "skipped" }], maySkip: true }, /no success of test/],
+    ["the run waits for approval", { runs: [{ conclusion: "action_required" }] }, /no success of test/],
+    ["the check still runs", { runs: [{ conclusion: null }] }, /no success of test/],
+    ["a check for other files is not there", { paths: ["docs/**"] }, /^yes$/],
+    ["a check for its files is not there", { paths: ["own.*"] }, /no success of docs/],
+    ["it was for another branch for a while", { pull: { turns: true } }, /another branch/],
+    ["a second PR has the same commit", { shared: true }, /another pull request/],
+    ["it has newer commits", { pull: { head: s.base } }, /not the approved commit/],
+    ["it was in a car", { rode: true }, /in a car before/],
+    ["three wait", { others: 2 }, /^yes$/],
+    ["four wait", { others: 3 }, /4 PRs wait/],
+    ["its read is old", { readAt: NOW + 120_000 }, /^stale$/],
+    ["its file changed before the tested commit", { files: ["early.txt"] }, /^yes$/],
+    ["its file changed in the tested commit", { files: ["between.txt"] }, /^yes$/],
+    ["its file changed after it", { files: ["late.txt"] }, /changed late\.txt/],
+    ["both changed a manifest or lockfile", { files: ["Cargo.toml"] }, /changed sub\/Cargo\.lock/],
+    ["the log does not say what was tested", { files: ["between.txt"], runs: [{ tested: null }] }, /changed between\.txt since it left/],
+    ["the log names a commit that is not on the default branch", { files: ["between.txt"], runs: [{ tested: stranger }] }, /changed between\.txt since it left/],
+    ["two runs tested different commits", { files: ["between.txt"], runs: [{}, { tested: before }] }, new RegExp(`changed between\\.txt since ${before}`)],
+  ];
+  for (const [name, o, expected] of cases) assert.match(await said(o), expected, name);
+  const last = s.main();
+  s.commit("refs/heads/main", { ".github/workflows/ci.yml": "on: push\n" }, last);
+  assert.match(await said({}), /changed \.github\/workflows\/ci\.yml/);
+  assert.equal(await said({ runs: [{ tested: s.main() }] }), "yes");
 });

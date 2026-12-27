@@ -3,6 +3,7 @@
 import { CI_CHECK_NAME } from "../autoci/report.ts";
 import { compareRead, headFailures } from "../mainci/no-new.ts";
 import { parseJobLog, type FailedCheck, type FailedStep, type JobStep } from "../task/ci-logs.ts";
+import type { ExecResult } from "../github/exec.ts";
 import { api, repoPath, saidNo, type Reach } from "./ask.ts";
 import { known, unknown } from "./git.ts";
 import type { Answer, Failure } from "./types.ts";
@@ -20,6 +21,18 @@ const TEST_STEP = /test|check|lint|clippy|build|doc/i;
 /** Steps that only keep house, whatever they are about: "Trim the cache entry to this build". */
 const HOUSE_STEP = /^(trim|save|upload|restore|clear|delete|prune|record the|post (run|set ?up))\b/i;
 
+/** The log of a job. The id of a check run of GitHub Actions is the id of its job. */
+const readLog = (reach: Reach, job: number): Promise<ExecResult> => reach.exec("gh", ["api", repoPath(reach, `actions/jobs/${job}/logs`), "--allow-escape-sequences"]);
+
+/** The first commit that a job checks out: the pull request merged with its base, whose subject names both. */
+const CHECKED_OUT = /^\S+ HEAD is now at [0-9a-f]+ (?:Merge ([0-9a-f]{40,64}) into ([0-9a-f]{40,64})\s*$)?/m;
+/** The commit of the default branch that this job of a pull request with the head `sha` tested it merged with. Null: its log does not say. */
+export async function testedOnto(reach: Reach, job: number, sha: string): Promise<string | null> {
+  const log = await readLog(reach, job);
+  const [, head, base] = (log.code === 0 && !log.signal && CHECKED_OUT.exec(log.stdout)) || [];
+  return head === sha && base ? base : null;
+}
+
 /** The failed steps of a check run, with their logs. */
 export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap = Infinity): Promise<Answer<FailedLog>> {
   try {
@@ -29,11 +42,10 @@ export async function failedSteps(reach: Reach, sha: string, run: CheckRun, cap 
       if (own) return own.bad ? unknown(own.bad) : known({ steps: own.steps, cut: own.cut, unrun: true });
       return known({ steps: [{ job: run.name, step: run.name, tail: [run.output?.title, run.output?.summary, run.output?.text].filter(Boolean).join("\n") }] });
     }
-    // The id of a check run of GitHub Actions is the id of its job.
     const job = await api<{ steps?: JobStep[] }>(reach, repoPath(reach, `actions/jobs/${run.id}`));
     if (job.is !== "known") return job;
     const steps = job.value.steps ?? [];
-    const log = await reach.exec("gh", ["api", repoPath(reach, `actions/jobs/${run.id}/logs`), "--allow-escape-sequences"]);
+    const log = await readLog(reach, run.id);
     // A machine that was lost leaves no failed step, and often no log.
     if (!steps.some((step) => step.conclusion === "failure")) return known({ steps: [] });
     if (log.code !== 0 || log.signal) return unknown(`the log could not be read: ${String(Object.values(saidNo(log)).at(-1))}`);

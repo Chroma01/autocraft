@@ -2,13 +2,14 @@
 // read completely, or is older than what we know, is unknown.
 import { anyPathFits } from "../core/path-globs.ts";
 import { api, graph, repoPath, type Reach } from "./ask.ts";
-import { readChecks, type Statuses } from "./checks-read.ts";
+import { readChecks, statusPart, type Statuses } from "./checks-read.ts";
 import { callerOf, finished, neededOn, samePaths } from "./attempts.ts";
 import { readChecks as readingOf } from "./checks.ts";
 import { withRequired } from "./expected.ts";
 import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
 import { runOfProbe } from "./probe.ts";
+import { readOwn } from "./own-read.ts";
 import { readPulls } from "./pulls.ts";
 import type { Answer, Car, Commit, PrRead, Pull, Tip } from "./types.ts";
 import { excused } from "./view.ts";
@@ -122,7 +123,7 @@ const settled = (tip: Tip): boolean => tip.pull.is === "known" && tip.pull.value
 /** The parts of a query that read one car: its PR and its commit's statuses. */
 export const tipParts = (sha: string): [string, string][] => [
   [`p${sha}`, `pullRequests(headRefName: "${carBranch(sha)}", first: 20) { nodes { number state createdAt headRefOid isCrossRepository mergeable baseRefName baseRefOid timelineItems(itemTypes: [REOPENED_EVENT], first: 1) { nodes { __typename } } turns: timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], first: 1) { nodes { __typename } } } }`],
-  [`s${sha}`, `object(oid: "${sha}") { ... on Commit { status { contexts { context state createdAt } } } }`],
+  statusPart(sha),
 ];
 
 /** Whether a car of the line fails only as the default branch did: it lands only while the head fails that way too. */
@@ -204,7 +205,7 @@ export function nothingRead(rows: Rows, why: unknown): Outside {
   const no = unknown(why);
   return {
     head: no, rooted: no, tips: rows.tips.map(({ sha, tree }) => ({ sha, tree, pull: no, checks: no, conflict: no, behind: no })),
-    prs: Object.fromEntries(rows.entries.map((entry) => [entry.id, no])),
+    prs: Object.fromEntries(rows.entries.map((entry) => [entry.id, no])), ...(rows.asksOwn && { own: Object.fromEntries(rows.asksOwn.map(({ entry }) => [entry, no])) }),
   };
 }
 
@@ -212,10 +213,10 @@ export const worldOf = (reach: Reach): World => ({
   async read(rows, now) {
     const lost = <K extends keyof Outside>(part: K) => (error: unknown): Outside[K] => { reach.log?.(`merge train ${rows.repo}: ${part} could not be read: ${String(error)}`); return nothingRead(rows, error)[part]; };
     const head = await readHead(reach, rows).catch(lost("head"));
-    const [rooted, tips, prs] = await Promise.all([
+    const [rooted, tips, prs, own] = await Promise.all([
       readRooted(reach, rows, head).catch(lost("rooted")), readTips(reach, rows, head, now).catch(lost("tips")),
-      readDue(reach, rows, head, now).catch(lost("prs")),
+      readDue(reach, rows, head, now).catch(lost("prs")), rows.asksOwn?.length ? readOwn(reach, rows, rows.asksOwn, head).catch(lost("own")) : undefined,
     ]);
-    return { head, rooted, tips, prs };
+    return { head, rooted, tips, prs, ...(own && { own }) };
   },
 });

@@ -100,10 +100,12 @@ export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict"
   // The rules are read with whether they want branches up to date. Until they were read once, no list is whole, so nothing passes.
   const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
   const required = names && [...names].toSorted();
-  const expected: Expected = { ...rows.expected, required, checks: required ? withRequired(rows.expected.checks, required, outside.tips) : rows.expected.checks };
+  const expected: Expected = { ...rows.expected, required, checks: required ? withRequired(rows.expected.checks, required, [...outside.tips, ...ownChecks(outside)]) : rows.expected.checks };
   const { entries, weights, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, train } = rows;
   return { outside, expected, snapshot: { train: { ...train, strict, expected: required ? expected.checks : [] }, entries, weights, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
 }
+
+const ownChecks = ({ own = {} }: Outside): Pick<Tip, "checks">[] => Object.values(own).flatMap((read) => (read.is === "known" ? [{ checks: { is: "known", value: read.value.checks } }] : []));
 
 const knownReads = (prs: Outside["prs"]): Record<number, PrRead> => Object.fromEntries(Object.entries(prs).flatMap(([id, a]) => (a.is === "known" ? [[Number(id), a.value]] : [])));
 

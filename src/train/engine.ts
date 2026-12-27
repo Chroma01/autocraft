@@ -3,16 +3,18 @@
 import type { Db } from "../db/index.ts";
 import { addAudit, freshConfig, loadTrackedRepos, REPO_SETTINGS, saveSettings, settingKey, snapshotTrackedRepos, storedConfig, trainBreak, trainOffText } from "../data/control/index.ts";
 import { mergeLaneHeld, wakeMergeLane } from "../data/merge/index.ts";
-import { cleared, deliver, engineState, load, proposedChecks, retireAll, setEngine, type Loaded } from "../data/train/index.ts";
+import { atHead, cleared, deliver, engineState, load, loadOwnWork, proposedChecks, retireAll, setEngine, SHADOW_ACTION, type Loaded } from "../data/train/index.ts";
 import { repoDisabledText } from "../core/scope.ts";
 import { githubReadOnly } from "../github/read-only.ts";
 import { mergeAdapter, queueMark, type ApplyMergeEvent, type MergeAdapter, type MergeEvent, type MergePass } from "../merge/adapter.ts";
 import { trainPass } from "../merge/train/pass.ts";
+import { itemId } from "../item/contract.ts";
 import { shownRepo } from "../owners.ts";
 import { decide } from "./decide.ts";
 import { lineOf, look, step } from "./loop.ts";
+import { ownLanding, WAITING_MAX, type OwnLanding } from "./own.ts";
 import { mergeCommitsAllowed, serviceParts, type Parts } from "./parts.ts";
-import type { Answer, Entry, PrRead } from "./types.ts";
+import type { Answer, Entry, PrRead, Snapshot } from "./types.ts";
 
 export type Engine = "old" | "shadow" | "new";
 /** Steps of one pass: a step whose answers can be acted on at once is followed by the next. */
@@ -107,7 +109,7 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
       try {
         // A job has room for one of the two: the shadow goes on once the branches of the ended cars are gone.
         if (cleaning) await step(db, repo, { ...await parts(db, repo), log, cleanOnly: true });
-        else if (engine !== "old") await shadow(db, repo, await parts(db, repo), log);
+        else if (engine !== "old") await shadow(db, repo, await parts(db, repo), log, engine === "shadow");
       } catch (e) { log(`merge train ${repo}: ${cleaning ? "clean-up" : "shadow"}: ${e instanceof Error ? e.message : String(e)}`); }
       return pass;
     },
@@ -140,24 +142,57 @@ export function engineAdapter(deps: EngineDeps = {}): MergeAdapter {
 /** The reads of the shadow, by repo: it stores none, and must not ask GitHub for every PR at every step. */
 const shadowReads = new Map<string, Map<string, PrRead>>();
 
-/** What the new train would do now, had it the repo: logged and audited, nothing else. It has no cars, so it shows the reads, the exits and the first build. */
-async function shadow(db: Db, repo: string, parts: Parts, log: (line: string) => void): Promise<void> {
+/** PRs of one pass whose landing without a car is judged, and how old a landing of the old train may be. */
+const JUDGED_MAX = 3, LANDED_MS = 24 * 60 * 60_000;
+
+/**
+ * What the new train would do now, had it the repo: logged and audited, nothing else. It has no cars, so it shows the reads, the exits and the
+ * first build. With `own` it also judges whether PRs could land on their own CI (own.ts), with one audit row per PR and head: those that the
+ * old train landed that way, by the default branch's head they landed on, and those that wait or ride in its cars once the answer is yes.
+ */
+async function shadow(db: Db, repo: string, parts: Parts, log: (line: string) => void, own: boolean): Promise<void> {
   const loaded: Loaded | null = await load(db, repo, parts.now());
-  const candidates = loaded ? await cleared(db, repo, loaded.candidates, parts.now(), false) : [];
-  if (!loaded || !candidates.length) return;
+  if (!loaded || (!own && !loaded.candidates.length)) return;
+  const [candidates, { landed, judged, shared }] = await db.together(() => Promise.all([
+    cleared(db, repo, loaded.candidates, parts.now(), false),
+    own ? loadOwnWork(db, repo, loaded.candidates, parts.now() - LANDED_MS, JUDGED_MAX) : { landed: [], judged: new Set<string>(), shared: new Set<string>() },
+  ]));
+  if (!candidates.length && !landed.length) return;
   const known = shadowReads.get(repo) ?? new Map<string, PrRead>();
-  const key = (e: Pick<Entry, "pr" | "sha">) => `${e.pr}@${e.sha}`;
   const entries = candidates.map((c, i): Entry => ({ ...c, id: i + 1, seq: i + 1, admittedAt: c.approval.at, state: "waiting", carId: null, rode: false, out: null, cleared: [] }));
+  const alone = landed.map((l, i) => ({ onto: l.onto, shared: l.shared, entry: { id: entries.length + i + 1, seq: entries.length + i + 1, pr: l.pr, sha: l.sha, admittedAt: l.at, approval: { by: "", at: l.at, how: "person" }, needsPin: null, state: "landed", carId: null, rode: false, out: null, cleared: [] } satisfies Entry }));
+  // The core may not have heard yet of what landed in this pass.
+  const gone = new Set(landed.map(atHead)), waiting = entries.filter((e) => !gone.has(atHead(e)));
+  const asked = !own || waiting.length > WAITING_MAX ? [] : waiting.filter((e) => !judged.has(atHead(e))).slice(0, JUDGED_MAX - alone.length);
   const rows = {
-    ...loaded, entries, train: { ...loaded.train, version: 1 },
+    ...loaded, entries: [...entries, ...alone.map(({ entry }) => entry)], train: { ...loaded.train, version: 1 },
     standing: Object.fromEntries(entries.map((e) => [e.id, { hold: null, approval: "stands" as const, newer: null }])),
-    reads: Object.fromEntries(entries.flatMap((e) => { const read = known.get(key(e)); return read ? [[e.id, read]] : []; })),
+    reads: Object.fromEntries(entries.flatMap((e) => { const read = known.get(atHead(e)); return read ? [[e.id, read]] : []; })),
+    asksOwn: [...alone.map(({ entry, onto, shared }) => ({ entry: entry.id, shared, onto })), ...asked.map((e) => ({ entry: e.id, shared: shared.has(atHead(e)) }))],
   };
-  const { snapshot } = await look(db, rows, parts);
-  shadowReads.set(repo, new Map(entries.flatMap((e) => { const read = snapshot.prs[e.id]; return read?.is === "known" ? [[key(e), read.value] as const] : []; })));
-  const lines = decide(snapshot, parts.now()).filter((a) => a.do !== "answered").map(lineOf);
-  log(`merge train ${repo} (shadow): ${entries.length} approvals; ${lines.length} actions`);
-  await addAudit(db, [{ login: "merge", action: "merge-train-shadow", target: repo, details: { approvals: entries.length, actions: lines.slice(0, 50), more: Math.max(0, lines.length - 50) }, at: iso(parts.now()) }]);
+  const { snapshot } = await look(db, rows, parts), now = parts.now();
+  const judge = (e: Entry, others: Entry[]) => ownLanding({ ...snapshot, entries: others }, e, now);
+  const waits = asked.map((e) => ({ e, said: judge(e, waiting) }));
+  // One whose read is too old is read again in the next pass, and judged then.
+  const stale = new Set(waits.flatMap(({ e, said }) => (said.is === "stale" ? [e.id] : [])));
+  shadowReads.set(repo, new Map(entries.flatMap((e) => { const read = snapshot.prs[e.id]; return read?.is === "known" && !stale.has(e.id) ? [[atHead(e), read.value] as const] : []; })));
+  const told = [
+    ...alone.map(({ entry, onto }) => ownRow(snapshot, entry, judge(entry, waiting.filter((e) => e.admittedAt <= entry.admittedAt)), onto)),
+    ...waits.flatMap(({ e, said }) => (said.is === "yes" ? [ownRow(snapshot, e, said)] : [])),
+  ];
+  const lines = decide({ ...snapshot, entries }, now).filter((a) => a.do !== "answered").map(lineOf), at = iso(now);
+  if (entries.length) log(`merge train ${repo} (shadow): ${entries.length} approvals; ${lines.length} actions`);
+  for (const one of told) log(`merge train ${repo} (shadow): #${one.pr} ${one.lands ? "could land" : "could not land"} on its own CI: ${one.why}`);
+  await addAudit(db, [
+    ...(entries.length ? [{ login: "merge", action: SHADOW_ACTION, target: repo, details: { approvals: entries.length, actions: lines.slice(0, 50), more: Math.max(0, lines.length - 50) }, at }] : []),
+    ...told.map((one) => ({ login: "merge", action: SHADOW_ACTION, target: itemId({ repo, number: one.pr }), details: { own: one }, at })),
+  ]);
+}
+
+/** What the audit row says of one PR. */
+function ownRow(s: Snapshot, { id, pr, sha }: Entry, said: OwnLanding, landedOn: string | null = null) {
+  const read = s.own?.[id], own = read?.is === "known" ? read.value : null;
+  return { pr, head: sha, onto: own?.onto ?? landedOn, tested: own?.tested ?? null, lands: said.is === "yes", why: said.is === "stale" ? "its PR was read too long ago" : said.why.replace(/\s+/g, " ").slice(0, 500) };
 }
 
 /** What the repo's cars must pass, in words. With `propose`, what the newest landed cars ran, as the command that sets it. */
