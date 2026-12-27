@@ -545,7 +545,7 @@ async function lint(db: Db, input: GateInput, tree: TreeReader, butBase: boolean
   return out;
 }
 
-/** Lints of one base that ended without a result before the gate does without. */
+/** Lints of one base that ended without a result before no other is queued for now. */
 const BASE_LINT_TRIES = 2;
 /** The same for those that were cancelled, as when the job that queued one ended: another job's wait asks again. */
 const BASE_LINT_CANCELS = 5;
@@ -556,15 +556,21 @@ const baseLintsAt = async (db: Db, repo: string, base: string) =>
 
 /**
  * What the pod's base fails by itself, from one build task per base: every resolution made onto it waits for that task or reads
- * its result, whatever item it is of and wherever the default branch is now. Null when that cannot be known.
+ * its result, whatever item it is of and wherever the default branch is now. When that cannot be known it is an infra failure: what
+ * the resolution is not to blame for must not cost it a try.
  */
-async function baseLint(db: Db, input: GateInput, tree: TreeReader, toolchain: string): Promise<BaseLint | null> {
+async function baseLint(db: Db, input: GateInput, tree: TreeReader, toolchain: string): Promise<BaseLint> {
   const { repo } = input, base = podBaseOf(input);
   for (let asked = 0; asked < BASE_LINT_CANCELS; asked++) {
     const there = await baseLintsAt(db, repo, base);
     const done = there.find((t) => t.state === "done"), open = there.find((t) => !TERMINAL.includes(t.state));
-    if (done) return await readBaseLint(db, done.id);
-    if (there.filter((t) => t.state === "failed" || t.state === "lost").length >= BASE_LINT_TRIES) return null;
+    if (done) {
+      const read = await readBaseLint(db, done.id);
+      if (read) return read;
+      throw new InfraError("lint", `the lint of ${base.slice(0, 8)} by itself (task ${done.id}) left no output that can be read`);
+    }
+    if (there.filter((t) => t.state === "failed" || t.state === "lost").length >= BASE_LINT_TRIES)
+      throw new InfraError("lint", `the lint of ${base.slice(0, 8)} by itself did not run ${BASE_LINT_TRIES} times`);
     // An open one is asked for as it was queued, which makes it this job's too: it is not cancelled with the job that queued it.
     const { id } = await createTaskOnce(db, {
       step: LINT_BASE_STEP, repo, headSha: base, baseSha: (open && (await loadTasks(db, [open.id])).get(open.id)?.baseSha) ?? await environmentHead(db, repo, tree),

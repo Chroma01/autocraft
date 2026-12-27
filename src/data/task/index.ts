@@ -721,7 +721,11 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     if (t.state === "queued" || t.state === "running") live.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
-    if (t.state === "done" && !countsAsTry({ kind: t.kind as TaskKind, trigger })) continue;
+    if (t.state === "done" && !countsAsTry({ kind: t.kind as TaskKind, trigger })) {
+      // It still ends the hold of an unclean update, as below.
+      if (t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;
+      continue;
+    }
     triesLeft.set(Number(t.id), Number(t.tries));
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
