@@ -205,7 +205,8 @@ export async function planRepin(git: Git, car: { base: string; tip: string; memb
     }
     for (const m of members) {
       const left = [...m.changes].filter((s) => !covered.has(s));
-      const lost = (slug: string): boolean => { const has = commitsOn(tip, slug); return commitsOn(m.pins, slug).some((c) => !has.includes(c)); };
+      // Of an upstream that is not tracked nobody knows which commit is the newer one: the resolution's choice stands.
+      const lost = (slug: string): boolean => { const has = commitsOn(tip, slug); return up.tracked.has(slug) && commitsOn(m.pins, slug).some((c) => !has.includes(c)); };
       if (car.carSide.has(m.number) ? left.length : car.resolved?.has(m.number) && left.some(lost)) uncovered.add(m.number);
     }
   }
