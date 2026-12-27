@@ -8,6 +8,7 @@ import type { Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { checkJob } from "./car-blame.ts";
 import { readCar } from "./car-read.ts";
+import { lookAtLine } from "./line-look.ts";
 import { known, unknown } from "./git.ts";
 import { TrainWrites } from "./github.ts";
 import type { Act, Result, Rows } from "./io.ts";
@@ -53,6 +54,7 @@ export async function workOn(reach: Reach, rows: Rows, job: Job): Promise<Done> 
   if (job.kind === "resolution") return resolve(reach, rows, job);
   if (job.kind === "car check") return checkJob(reach, rows, job);
   if (job.kind === "car read") return readCar(reach, rows, job);
+  if (job.kind === "line look") return lookAtLine(reach, rows, job);
   const said = await diagnose(reach, rows, job);
   return said.is === "known" ? known([...said.value, { is: "job", key: job.key, result: "verdict written" }]) : said;
 }

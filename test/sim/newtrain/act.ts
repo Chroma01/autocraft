@@ -423,7 +423,7 @@ export class Sim {
     const clone = this.faults.hits("clone", this.faults.nth("clone"), this.now);
     /** Work for entries that are gone is not read again. */
     const matters = (job: Job) => job.result === null || (job.kind === "build" ? !job.input.entries.length || job.input.entries.some((id) => ids.has(id))
-      : job.kind === "resolution" ? ids.has(job.input.entry) : wanted.has(job.input.sha));
+      : job.kind === "resolution" ? ids.has(job.input.entry) : job.kind !== "line look" && wanted.has(job.input.sha));
     const asked = this.options.world.ownCi ? asksOwn({ train: this.train, cars, entries, jobs: [...this.jobs.values()], waits: [...this.waits.values()], seenHead: this.seenHead.sha }, this.now) : [];
     const day = Math.floor(this.now / (24 * HOUR));
     const snapshot: Snapshot = {
@@ -485,7 +485,7 @@ export class Sim {
         this.verdicts.push(...verdicts.map(freeze));
         finish(checked);
       });
-    } else if (job.kind === "car read") again("this world has no read of a red car");
+    } else if (job.kind === "car read" || job.kind === "line look") again("this world has no such read");
     else if (this.faults.hits("silent", nth, this.now)) this.at(this.now + 30 * MIN, () => again("the model did not answer"));
     else {
       this.at(this.now + (this.faults.hits("slow", nth, this.now) ? 30 : 4) * MIN + roll * 6 * MIN, () => {
