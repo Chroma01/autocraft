@@ -1065,6 +1065,12 @@ test("a pin both sides moved is settled from the dependency's history: the sessi
 
     const settled = await pinDisputes(git, up, main, head, ["Cargo.toml"]);
     assert.deepEqual(await disputeProblems(git, up, await headAt(both), settled), []);
+    const locked = (source: string) => `version = 4\n\n[[package]]\nname = "lib"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/lib?${source}#${both}"\n`;
+    const pinnedBy = async (key: string, value: string) => await make(git, { "Cargo.toml": `[dependencies]\nlib = { git = "https://github.com/acme/lib", ${key} = "${value}" }\n`, "Cargo.lock": locked(`${key}=${value}`) }, [old]);
+    for (const d of [settled, disputes]) {
+      assert.deepEqual(await disputeProblems(git, up, await pinnedBy("rev", both), d), []);
+      assert.equal((await disputeProblems(git, up, await pinnedBy("branch", "main"), d)).length, 1, "a branch moves, also when the lockfile has the settled commit");
+    }
     const rewritten = { ...up, history: async () => ({ git: lib, head: side }) };
     assert.equal((await disputeProblems(git, rewritten, await headAt(both), settled)).length, 1, "the dependency's default branch lost the settled commit during the session");
     const hidden = await make(git, { ...files(both, ""), "tools/Cargo.toml": `${files(first, "")["Cargo.toml"]}#${"x".repeat(1024 * 1024)}\n` }, [old]);

@@ -223,7 +223,7 @@ export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: s
 }
 
 /**
- * What is wrong with the pins of merge `made` on the disputed dependencies: each is pinned once, at the commit the dispute names. Where it
+ * What is wrong with the pins of merge `made` on the disputed dependencies: each is pinned once, by `rev`, at the commit the dispute names. Where it
  * names none, at a side's own pin, or at a commit of the first-parent history of the dependency's default branch that holds every pin
  * of the onto side that is on that branch. A manifest or lockfile that cannot be read may hide a pin, so it is a problem too.
  */
@@ -234,6 +234,9 @@ export async function disputeProblems(git: Git, up: Upstreams, made: string, dis
     const files = new Set([...names].filter((p) => reader.repin!.manifest(p)));
     const pins = await pinsAt(git, made, reader, files, (path, why) => { if (names.has(path)) out.push(`the pins in ${path} cannot be checked: ${why}`); });
     for (const d of disputes) {
+      // Both sides pin it by `rev`. A branch or tag moves, whatever commit the lockfile has for it now.
+      const moving = pins.find((p) => p.repo === d.slug && p.how !== "rev");
+      if (moving) { out.push(`${d.slug} must be pinned by \`rev\` in every manifest and the lockfile; the merge pins ${moving.how === "default" ? "its default branch" : `${moving.how} ${moving.ref ?? ""}`}`); continue; }
       const h = await historyOf(up, d.upstream);
       const has = async (sha: string) => /^[0-9a-f]{40}$/.test(sha) && (await h.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 && await isAncestor(h.git, sha, h.head);
       const onFirstParent = async (sha: string) => await has(sha) && await firstHolding(h.git, sha, h.head) === sha;
