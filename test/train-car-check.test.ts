@@ -35,7 +35,7 @@ const UI = lines("crates/ui/Cargo.toml", "[package]", 'name = "photo-ui"', "[lib
 const picks = (filters: readonly string[], name: string) => filters.some((one) => [...one.matchAll(/test\(\/(.*?)\/\)/g)].some(([, re]) => new RegExp(re!).test(name)));
 
 test("the tests of a changed file are found by its module, also where another file names it", () => {
-  const { packages, targets, filters, files, left } = selected({
+  const { targets, filters, files, left } = selected({
     manifests: [...ROOT, ...UI], roots: ["crates/ui/tests/it/main.rs"],
     mounts: lines("crates/ui/src/panels/layers.rs", '#[path = "layers_empty_tests.rs"]', "#[cfg(test)]", "mod empty_tests;"),
     marks: [
@@ -46,8 +46,8 @@ test("the tests of a changed file are found by its module, also where another fi
       ...lines("crates/ui/tests/common/mod.rs", "#[test]"), ...lines("scripts/x.rs", "#[test]"), ...lines("crates/ui/src/a.rs", "mod tests {", "    // #[test]"),
     ],
   });
-  assert.deepEqual(packages, ["photo-ui"]);
-  assert.deepEqual(targets, ["--lib", "--bins", "--test=it"]);
+  // Of single packages, Cargo would build the dependencies again with fewer features than the warm target has.
+  assert.deepEqual(targets, ["--workspace", "--lib", "--bins", "--test=it"]);
   assert.deepEqual(files.map((one) => one.file).toSorted(), ["crates/ui/src/canvas/mod.rs", "crates/ui/src/panels/layers_empty_tests.rs", "crates/ui/tests/it/brush.rs"]);
   assert.equal(left, 0);
   for (const name of ["panels::layers::empty_tests::it_works", "canvas::tests::deep::draws", "brush::paints"]) assert.ok(picks(filters, name), name);
@@ -56,24 +56,28 @@ test("the tests of a changed file are found by its module, also where another fi
 
 test("a car with too many test files runs some of them and says how many it leaves out", () => {
   const all = Array.from({ length: 12 }, (_, i) => `c${i}`);
-  const { packages, files, left } = selected({
+  const { files, left } = selected({
     manifests: [...ROOT, ...all.flatMap((name) => lines(`crates/${name}/Cargo.toml`, "[package]", `name = "${name}"`))], roots: [], mounts: [],
     marks: all.flatMap((name) => Array.from({ length: 100 }, (_, i) => lines(`crates/${name}/src/t${i}.rs`, "#[test]")).flat()),
   });
-  assert.ok(packages.length <= PACKAGES_MAX && files.length > 0);
+  assert.ok(new Set(files.map((one) => one.pkg)).size <= PACKAGES_MAX && files.length > 0);
   assert.equal(files.length + left, 1200);
 });
 
 test("tests that Cargo's workspace does not build are left out, or Cargo refuses the whole run", () => {
-  const { packages, targets, outside } = selected({
+  const crates: Sources = {
     manifests: [
       ...ROOT, ...UI, ...lines("crates/fuzz/Cargo.toml", "[package]", 'name = "fuzz"'), ...lines("crates/own/Cargo.toml", "[package]", 'name = "own"', "[workspace]"), ...lines("tools/gen/Cargo.toml", "[package]", 'name = "gen"'),
       ...lines("crates/cli/Cargo.toml", "[package]", 'name = "cli"', "autotests = false", "[[test]]", 'name = "gpu"', 'required-features = ["gpu"]', "[[test]]", 'name = "it"'),
     ],
     roots: ["crates/cli/tests/it/main.rs", "crates/cli/tests/gpu.rs", "crates/cli/tests/off.rs"], mounts: [],
     marks: ["crates/fuzz/src/a.rs", "crates/own/src/a.rs", "tools/gen/src/a.rs", "crates/cli/tests/gpu.rs", "crates/cli/tests/off.rs", "crates/cli/tests/it/a.rs"].flatMap((file) => lines(file, "#[test]")),
-  });
-  assert.deepEqual([packages, targets, outside.length], [["cli"], ["--test=it"], 5]);
+  };
+  const { files, targets, outside } = selected(crates);
+  assert.deepEqual([files.map((one) => one.binary), targets, outside.length], [["cli::it"], ["--workspace", "--test=it"], 5]);
+  // It also refuses a name that needs features in another package.
+  const gated = lines("crates/gpu/Cargo.toml", "[package]", 'name = "gpu"', "[[test]]", 'name = "it"', 'required-features = ["gpu"]');
+  assert.deepEqual(selected({ ...crates, manifests: [...crates.manifests, ...gated] }).targets, ["--workspace", "--tests"]);
 });
 
 test("files that mount each other in loops and fans cost a bounded number of steps", () => {
@@ -216,7 +220,7 @@ test("a check says what failed; a pod that did not end well says nothing about t
   const running = check(), below = end("done", { "tests.txt": `${ONCE("PASS")}\ncar-check exit 0\n` }, "car-check-base");
   const task = await end("done", { "lint.txt": "error: failed to run custom build command\n\ncar-check exit 101\n", "tests.txt": `${NEXTEST}\ncar-check exit 100\n` });
   assert.deepEqual([task.headSha, task.baseSha, task.hasPatch], [sha, main, false]);
-  assert.ok(task.plan.at(-1)!.cmd.includes("--package=photo-ui"));
+  assert.ok(task.plan.at(-1)!.cmd.includes("--workspace"));
   const said = await running, base = await below;
   assert.equal(said.is, "known", JSON.stringify(said));
   const { ran, failed, task: id } = (said as { value: { ran: string[]; failed: { file: string | null; name: string }[]; task: number } }).value;

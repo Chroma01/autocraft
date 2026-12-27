@@ -72,7 +72,7 @@ const fmtStep = (files: readonly string[], artifacts: string[]): NewTask["plan"]
 const lintStep = stepOf("lint", 3600, CLIPPY_COMMAND.replace(" -- ", " --keep-going -- "));
 /** `profile`: nextest's, from the repository. */
 const testStep = (run: TestRun, profile: string, how: string) => stepOf("tests", 3600, `cargo nextest run --offline --locked --no-fail-fast --no-tests=pass --success-output=never --color=never ${how} "$@"`,
-  [`--profile=${profile}`, ...run.packages.map((one) => `--package=${one}`), ...run.targets, ...run.filters.map((one) => `--filterset=${one}`)]);
+  [`--profile=${profile}`, ...run.targets, ...run.filters.map((one) => `--filterset=${one}`)]);
 
 /** `formatted`: the files whose formatting is checked. `--retries` goes before every retry setting of a repository, so each failure is tried twice. */
 export const planOf = (tests: Selection, profile: string, formatted: readonly string[]): NewTask["plan"] => [
