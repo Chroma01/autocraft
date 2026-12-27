@@ -1005,6 +1005,7 @@ test("a pin both sides moved is settled from the dependency's history: the sessi
     const main = await make(git, files(second, "fn main_side() {}\n"), [old]);
     const headAt = async (pin: string) => await make(git, files(pin, "fn head_side() {}\n"), [old]);
 
+    let last = "";
     const resolve = async (head: string, settled: string, pins: RepinTarget[] = []) => {
       for (const table of ["items", "tasks", "item_state"]) await db.prepare(`DELETE FROM ${table}`).run();
       await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(head);
@@ -1029,6 +1030,7 @@ test("a pin both sides moved is settled from the dependency's history: the sessi
         session, upstreams, identity: async () => who, resolutionReview: async () => [], source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }), pins: async () => pins,
         resolutionPush: async (_db, i) => ({ ok: true, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }),
       });
+      last = prompt;
       return { told: prompt.includes(`pin ${both}`), clones: clones === true, passed: gated.length > 0, settles: gated[0]?.settlesPins };
     };
     const head = await headAt(pr);
@@ -1039,6 +1041,12 @@ test("a pin both sides moved is settled from the dependency's history: the sessi
     assert.deepEqual(await resolve(await headAt(first), second), { told: false, clones: false, passed: true, settles: undefined }, "only code conflicts");
     const set = [{ ecosystem: "cargo", upstream: "lib", slug: "acme/lib", commit: both, crates: ["lib"] }] as RepinTarget[];
     assert.deepEqual(await resolve(head, second, set), { told: false, clones: false, passed: true, settles: undefined }, "the merge train sets the version");
+
+    // Only a pin off the default branch leaves the session a search, where a clone that cannot show the history is no sign of an unmerged change.
+    const missing = /clone is missing[^\n]*Report failed[^\n]*which clone or commit is missing/;
+    assert.doesNotMatch(last, missing);
+    assert.equal((await resolve(await headAt(unmerged), unmerged)).passed, true);
+    assert.match(last, missing);
 
     // A pin off the default branch names no commit: a side's own pin stands, and any other is on that branch and not older than main's.
     const up = await upstreams();
