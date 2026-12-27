@@ -15,6 +15,8 @@ const imageTool = (name: "rustfmt" | "cargo-fmt") => `env -i PATH=${IMAGE_CARGO}
 const RUSTFMT = imageTool("rustfmt");
 /** Half of what the step of FORMAT_EACH_SCRIPT has (src/train/car-check.ts): a step that reaches its limit fails its task. */
 const CARGO_FMT_SEC = 300;
+/** How many files that step formats at a time. */
+const FORMAT_JOBS = 8;
 export const FORMAT_SCRIPT = [
   // `set -f`: the file list is never glob-expanded.
   "set -e", "set -f", "mkdir -p /tmp/w", "cp -a /src /tmp/w/a", "cp -a /src /tmp/w/b", "cd /tmp/w",
@@ -45,27 +47,30 @@ export const FORMAT_EACH_SCRIPT = [
   "set -e", "set -f", "mkdir -p /tmp/w/b", "ln -s /src /tmp/w/a", "cd /tmp/w", 'files="$*"', ...editionIn("a"),
   // rustfmt looks for its settings beside a file that it is given, and does not know where its standard input comes from.
   'config_of() { d=$(dirname "a/$1"); while :; do for c in .rustfmt.toml rustfmt.toml; do if [ -f "$d/$c" ]; then echo "$d/$c"; return; fi; done; [ "$d" = a ] && return; d=$(dirname "$d"); done; }',
-  `skip() { printf '%s\\n' "@@ $f" "$1" >> fmt-err.txt; }`, ": > fmt-err.txt", ": > format.txt", ": > formatted.txt", "root=$(realpath /src)",
+  `skip() { printf '%s\\n' "@@ $f" "$1" >> fmt-err.$k; }`, "root=$(realpath /src)",
   // From here, outside the checkout, Cargo reads no settings or toolchain of a pull request. It names a file by the way that led to it.
   `said=0; timeout -k 10 ${CARGO_FMT_SEC} ${imageTool("cargo-fmt")} --all --manifest-path "$root/Cargo.toml" -- --check -l > named.txt 2> /dev/null || said=$?`,
   "xargs -r -d '\\n' realpath -- < named.txt > unformatted.txt 2> /dev/null || true",
   // It ends with 1 for a file that is not formatted, and also when it could not read the workspace.
   'answered=; if [ "$said" = 0 ] || { [ "$said" = 1 ] && [ -s unformatted.txt ]; }; then answered=1; fi',
+  // Each of the jobs takes every so many-th file, and writes files of its own.
   [
-    "for f in $files; do",
+    "judge() { i=0; for f in $files; do",
+    `i=$((i + 1)); [ $((i % ${FORMAT_JOBS})) = "$k" ] || continue;`,
     'if [ "$(realpath -- "a/$f" 2>/dev/null)" != "$root/$f" ] || [ ! -f "a/$f" ]; then skip "refused: the path is a symlink or no file"; continue; fi;',
     // These name files, which the standard input has none of.
     `c=$(config_of "$f"); if [ -n "$c" ] && grep -Eq '^[[:space:]]*(ignore|format_generated_files)' "$c"; then skip "not checked: $c leaves files out"; continue; fi;`,
     'mkdir -p "b/$(dirname "$f")";',
-    `if ! ${RUSTFMT} --edition "$(edition_of "$f")" \${c:+--config-path "$c"} < "a/$f" > "b/$f" 2> said.txt; then skip "$(cat said.txt)"; continue; fi;`,
+    `if ! ${RUSTFMT} --edition "$(edition_of "$f")" \${c:+--config-path "$c"} < "a/$f" > "b/$f" 2> said.$k; then skip "$(cat said.$k)"; continue; fi;`,
     'if [ -z "$answered" ]; then skip "cargo fmt gave no answer"; continue; fi;',
     'clean=; if cmp -s "a/$f" "b/$f"; then clean=1; fi; named=; if grep -Fxq -- "$root/$f" unformatted.txt; then named=1; fi;',
     'if [ "$clean" != "$named" ]; then',
-    `if [ -n "$clean" ]; then printf '%s\\n' "$f" >> formatted.txt; else echo "diff -uN a/$f b/$f" >> format.txt; diff -uN "a/$f" "b/$f" >> format.txt || true; fi;`,
+    `if [ -n "$clean" ]; then printf '%s\\n' "$f" >> formatted.$k; else echo "diff -uN a/$f b/$f" >> format.$k; diff -uN "a/$f" "b/$f" >> format.$k || true; fi;`,
     'else skip "rustfmt and cargo fmt do not agree"; fi;',
-    "done",
+    "done; }",
   ].join(" "),
-  "for one in fmt-err.txt format.txt formatted.txt; do if [ -s $one ]; then cp $one /out/$one; fi; done",
+  `jobs=; k=0; while [ $k -lt ${FORMAT_JOBS} ]; do (judge) & jobs="$jobs $!"; k=$((k + 1)); done; for job in $jobs; do wait $job; done`,
+  "set +f", "for one in fmt-err format formatted; do cat $one.[0-9]* > $one.txt 2> /dev/null || true; if [ -s $one.txt ]; then cp $one.txt /out/$one.txt; fi; done",
 ].join("; ");
 export const FORMAT_ARTIFACT = "format.txt";
 /** Of FORMAT_EACH_SCRIPT: the files that the formatter leaves as they are. */

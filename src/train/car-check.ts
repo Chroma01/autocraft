@@ -45,7 +45,7 @@ const SPARE_SEC = 120;
  * its exit status, so an output that was cut short does not read as a result. `cut`: the output was too long, and its beginning is gone.
  */
 const stepOf = (name: Step, timeoutSec: number, command: string, args: readonly string[] = []) => ({
-  name, network: "none" as const, timeoutSec, artifacts: [artifactOf(name)],
+  name, network: "none" as const, timeoutSec, cpuBurst: true, artifacts: [artifactOf(name)],
   cmd: ["sh", "-c", [
     `timeout -k 10 ${timeoutSec - SPARE_SEC} ${command} > /tmp/car-check.txt 2>&1; s=$?`,
     // An artifact with a zero byte or broken UTF-8 is refused, and a test may print either.
@@ -68,11 +68,11 @@ function namesOf(files: readonly string[]): string[] {
 
 // The image's rustfmt, as the gate runs it: `cargo fmt` in the checkout may be an alias that a pull request wrote.
 const fmtStep = (files: readonly string[], artifacts: string[]): NewTask["plan"][number] =>
-  ({ name: "fmt", cmd: ["sh", "-c", FORMAT_EACH_SCRIPT, "fmt", ...namesOf(files)], network: "none", timeoutSec: 600, bare: true, artifacts });
+  ({ name: "fmt", cmd: ["sh", "-c", FORMAT_EACH_SCRIPT, "fmt", ...namesOf(files)], network: "none", timeoutSec: 600, bare: true, cpuBurst: true, artifacts });
 const lintStep = stepOf("lint", 3600, CLIPPY_COMMAND.replace(" -- ", " --keep-going -- "));
 /** `profile`: nextest's, from the repository. */
 const testStep = (run: TestRun, profile: string, how: string) => stepOf("tests", 3600, `cargo nextest run --offline --locked --no-fail-fast --no-tests=pass --success-output=never --color=never ${how} "$@"`,
-  [`--profile=${profile}`, ...run.packages.map((one) => `--package=${one}`), ...run.targets, ...run.filters.map((one) => `--filterset=${one}`)]);
+  [`--profile=${profile}`, ...run.targets, ...run.filters.map((one) => `--filterset=${one}`)]);
 
 /** `formatted`: the files whose formatting is checked. `--retries` goes before every retry setting of a repository, so each failure is tried twice. */
 export const planOf = (tests: Selection, profile: string, formatted: readonly string[]): NewTask["plan"] => [
