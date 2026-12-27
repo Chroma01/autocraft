@@ -1,0 +1,220 @@
+// The text that the read of a failed car gets, from what car-read-info.ts found: what matters for the failures first, all of it within one
+// budget, and the list of every commit's files whatever is cut. Every line of what people or programs wrote begins with a space, so none of it
+// can pass for a line of AutoCraft's own, and no closing tag is left in it, so none can end the block that the prompt puts the text in.
+import { posix } from "node:path";
+import type { CarReadFailure } from "../merge/train/car-read-ask.ts";
+import { plain } from "./car-logs.ts";
+import type { Seen } from "./car-read-failures.ts";
+import { LOCK, type Change, type Hunk, type Move, type Resolution, type Source } from "./car-read-git.ts";
+
+/** Characters of the whole text, about 90,000 tokens, and of its parts. What the other parts leave is for the train's diffs. */
+const TOTAL = 300_000, DIFFS = [30_000, 110_000] as const, SOURCES = 45_000, FILES = 40_000, UPSTREAM = 20_000, UPSTREAM_TITLES = 20_000, RELATED = 16_000, MAIN = 10_000, RESOLUTIONS = 8000;
+/** Of one commit's or pull request's diff, of one hunk, and of a description. */
+const OF_CAR = 24_000, OF_UPSTREAM = 12_000, OF_RELATED = 8000, OF_HUNK = 6000, DESCRIPTION = 1200;
+/** Commits whose description is shown. */
+const LEADERS = 8;
+/** The score from which a hunk goes before a first hunk of every other commit: one in a file that failed has it. */
+const CLOSE = 40;
+
+export type Item = { number: number; title: string; body: string; author: string };
+export type TrainChange = Change & {
+  car: number; pr: Item | null; moves: Move[]; resolution: Resolution | null;
+  /** Of a merge that brings no pull request of the train: the commits of the default branch that came with it. */
+  brought: Change[];
+};
+export type Upstream = Move & ({ missing: string } | { changes: Change[]; /** Commits of the old version that the new one lacks. */ lost: number; messages: Map<string, string> });
+export type Related = Item & { approved: boolean; inLine: boolean; why: string[]; moves: Move[]; hunks: Hunk[] | null };
+export type Facts = {
+  repo: string; sha: string; on: string; /** How the CI of the default branch's commit under the train stands. */ base: string;
+  /** From the bottom to the top. */
+  cars: { sha: string; prs: number[]; state: string }[];
+  failures: CarReadFailure[]; seen: Seen[]; more: string[]; sources: (Source | null)[];
+  changes: TrainChange[]; /** Pull requests whose commits came with others. */ contained: number[];
+  last: { path: string; changes: Change[] }[]; main: Change[] | null;
+  moves: Upstream[]; lock: Hunk[]; related: Related[];
+  /** Whether git could compare the merges with automatic ones. */
+  resolved: boolean;
+};
+
+const tagless = (text: string): string => text.replaceAll("</", "<\\/");
+const quoted = (text: string): string => tagless(plain(text).trimEnd().toWellFormed()).split(/[\n\u2028\u2029]/).map((line) => ` ${line}`).join("\n");
+const said = (text: string, max = 200): string => tagless(JSON.stringify(plain(text.slice(0, 2 * max)).replace(/\s+/g, " ").trim().slice(0, max).toWellFormed()));
+const name = (text: string): string => tagless(plain(text).replace(/\s/g, " ").slice(0, 300).toWellFormed());
+const short = (sha: string): string => sha.slice(0, 12);
+const cut = (text: string, max: number, what: string): string => (text.length <= max ? text : `${text.slice(0, max)}\n[${what} cut, ${text.length - max} more characters]`);
+/** Without the comments that a template leaves in it. */
+const described = (body: string): string => body.replaceAll("\r", "").split("<!--").map((part, i) => (i === 0 ? part : part.includes("-->") ? part.slice(part.indexOf("-->") + 3) : "")).join("").replace(/\n{3,}/g, "\n\n").trim();
+
+const STOP = new Set("self None Some true false assert assert_eq unwrap expect clone into from with that this then when which only have json crate super tests test must should value values impl struct enum match return else where String Option Result Self move const function export import async await null undefined".split(" "));
+/** The words of a text, and under "~" the parts of those that are put together. */
+function wordsOf(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const word of text.match(/[A-Za-z_]\w{3,}/g) ?? []) {
+    if (STOP.has(word) || out.has(word)) continue;
+    out.add(word);
+    for (const part of word.match(/[A-Z]?[a-z]{4,}/g) ?? []) if (!STOP.has(part.toLowerCase())) out.add(`~${part.toLowerCase()}`);
+  }
+  return out;
+}
+const TESTS = /(?:^|\/)(?:tests?|__tests__|spec)\/|(?:_|\.|-)(?:tests?|spec)\.\w+$/;
+
+/** How much a hunk may have to do with the failures: by the rare words it shares with them and their code, and by its file. */
+export class Rank {
+  private readonly weights = new Map<string, number>();
+  private readonly near: ReadonlySet<string>;
+  private readonly dirs: ReadonlySet<string>;
+  constructor(seen: readonly Seen[], sources: readonly (Source | null)[], near: ReadonlySet<string>, hunks: readonly Hunk[]) {
+    this.near = near;
+    this.dirs = new Set([...near].map((path) => posix.dirname(path)));
+    const of = new Map<string, number>();
+    for (const { text } of hunks) for (const word of wordsOf(text.slice(0, 20_000))) of.set(word, (of.get(word) ?? 0) + 1);
+    const add = (weight: number, text: string) => {
+      for (const word of wordsOf(text)) {
+        const count = of.get(word);
+        if (count) this.weights.set(word, Math.max(this.weights.get(word) ?? 0, weight * (word[0] === "~" ? 0.4 : 1) * Math.log(1 + hunks.length / count)));
+      }
+    };
+    for (const [i, { test, text }] of seen.entries()) {
+      add(3, `${text.slice(0, 1500)} ${test ?? ""}`);
+      const source = sources[i];
+      if (source) { add(2, source.own); add(0.7, source.shown); add(1.5, source.path); }
+    }
+  }
+  score({ path, text, isNew }: Hunk): number {
+    if (LOCK.test(path)) return 0;
+    const sum = (some: string) => [...wordsOf(some)].reduce((all, word) => all + (this.weights.get(word) ?? 0), 0), all = text.slice(0, 20_000);
+    const words = (sum(all.split("\n").filter((line) => /^[+-]/.test(line)).join("\n")) + 0.3 * sum(all) + 0.5 * sum(path)) / Math.sqrt(1 + all.length / 1500);
+    if (this.near.has(path)) return words + 60;
+    // A new test shows what a change is for, and the product's code how it breaks another test.
+    return (words + (this.dirs.has(posix.dirname(path)) ? 12 : 0)) * (isNew && TESTS.test(path) ? 0.4 : 1);
+  }
+  top(hunks: readonly Hunk[] | null): number {
+    return (hunks ?? []).reduce((best, hunk) => Math.max(best, this.score(hunk)), 0);
+  }
+}
+
+/** Of each group the hunks that fit into `room`: those close to the failures, then the best of every group, then by score. */
+function select(groups: readonly (readonly Hunk[] | null)[], rank: Rank, room: number, each: number): string[] {
+  const all = groups.flatMap((hunks, group) => (hunks ?? []).flatMap((hunk, i) => (LOCK.test(hunk.path) ? [] : [{ group, i, score: rank.score(hunk), size: Math.min(hunk.text.length, OF_HUNK) + hunk.path.length }]))).toSorted((a, b) => b.score - a.score);
+  const firsts = new Set<number>(), first = all.filter(({ group }) => !firsts.has(group) && firsts.add(group)), isFirst = new Set(first);
+  const took = groups.map(() => new Set<number>()), used = groups.map(() => 0);
+  let left = room;
+  for (const one of [...all.filter(({ score }) => score >= CLOSE), ...first.filter(({ score }) => score < CLOSE), ...all.filter((each) => each.score < CLOSE && !isFirst.has(each))]) {
+    if (one.size > left || used[one.group]! + one.size > each) continue;
+    took[one.group]!.add(one.i);
+    used[one.group]! += one.size;
+    left -= one.size;
+  }
+  return groups.map((hunks, group) => {
+    if (!hunks) return "(diff not available)";
+    let last = "";
+    const lines = hunks.flatMap(({ path, text }, i) => { if (!took[group]!.has(i)) return []; const head = path === last ? [] : [`--- ${name(path)}`]; last = path; return [...head, quoted(cut(text, OF_HUNK, "hunk"))]; });
+    const rest = hunks.filter(({ path }, i) => !took[group]!.has(i) && !LOCK.test(path)).length;
+    return [...lines, ...(rest ? [`[${rest} more hunks of this diff are not shown]`] : [])].join("\n");
+  });
+}
+
+/** The files of a commit, those that failed first, as far as there is room; none that failed is left out. */
+function filesOf({ files }: Change, near: ReadonlySet<string>, room: number): string {
+  const all = [...files.filter(({ path }) => near.has(path)), ...files.filter(({ path }) => !near.has(path))], shown: string[] = [];
+  for (const { path, added, deleted } of all) {
+    if (room <= 0 && !near.has(path)) break;
+    shown.push(`${name(path)} (+${added} -${deleted})`);
+    room -= shown.at(-1)!.length + 2;
+  }
+  return `files: ${shown.join(", ") || "none"}${all.length > shown.length ? ` and ${all.length - shown.length} more` : ""}`;
+}
+
+const moved = ({ slug, from, to }: Move): string => `dependency: ${slug} ${short(from)} -> ${short(to)}`;
+const answer = (value: boolean | null): string => (value === null ? "not known" : value ? "yes" : "no");
+
+/** The information of an ask, and the commits that it shows. */
+export function layout(facts: Facts, rank: Rank): { information: string; commits: string[] } {
+  const near = new Set(facts.sources.flatMap((source) => (source ? [source.path] : []))), commits = new Set<string>();
+  const show = (sha: string) => { commits.add(sha); return short(sha); };
+
+  const top = facts.cars.length;
+  const head = [
+    `Lines that begin with a space, and texts in quotes, are what people or programs wrote: logs, code, titles, descriptions and diffs. The other lines are AutoCraft's.`,
+    `Repository ${facts.repo}. Car ${top} failed; its commit is ${short(facts.sha)}. The default branch's commit under the train is ${short(facts.on)}: ${name(facts.base)}.`,
+    ...facts.cars.map((car, i) => `Car ${i + 1}${i + 1 === top ? " (failed)" : " (below, contained in the one that failed)"}, commit ${short(car.sha)}: pull requests ${car.prs.map((pr) => `#${pr}`).join(", ") || "none"}; ${name(car.state)}.`),
+  ].join("\n");
+
+  const failures = ["===== FAILURES =====", ...facts.failures.map((failure, i) => [
+    `[${failure.id}] ${failure.test === null ? `the job ${name(failure.check)}, whose log names no test or error` : name(failure.test)}`,
+    `in: ${facts.seen[i]!.jobs.slice(0, 12).map(name).join("; ")}${facts.seen[i]!.jobs.length > 12 ? " and more" : ""}. Fails on the default branch too: ${answer(failure.onDefault)}.${top > 1 ? ` Fails on a car below too: ${answer(failure.below)}.` : ""}`,
+    quoted(failure.text),
+  ].join("\n")), ...(facts.more.length ? [`${facts.more.length} more failures are not asked about: ${name(facts.more.map(name).join(", ").slice(0, 3000))}`] : [])].join("\n\n");
+
+  let room = SOURCES;
+  const shownAt = new Map<string, string>();
+  const code = ["===== CODE THAT FAILED, at the failed commit, with line numbers =====", ...facts.sources.map((source, i) => {
+    const { id } = facts.failures[i]!;
+    if (!source) return `[${id}] source not found`;
+    const same = shownAt.get(source.shown);
+    if (same) return `[${id}] see ${same}`;
+    // When there is no room for the helpers, the test alone.
+    const text = source.shown.length <= room ? source.shown : source.own.slice(0, Math.max(0, room));
+    if (!text) return `[${id}] ${name(source.path)} (no room for its source)`;
+    shownAt.set(source.shown, id);
+    room -= text.length;
+    return `[${id}] ${name(source.path)}\n${quoted(text)}`;
+  })].join("\n\n");
+
+  const inTrain = new Map(facts.changes.map(({ sha, car }) => [sha, car]));
+  const last = ["===== LAST CHANGES TO THE FILES THAT FAILED, newest first =====", ...facts.last.map(({ path, changes }) => [name(path), ...changes.map((one) => `  ${show(one.sha)} ${one.at} by ${name(one.author)}: ${said(one.subject)} ${titleOf(one)}[${inTrain.has(one.sha) ? `car ${inTrain.get(one.sha)}` : "default branch"}]`)].join("\n"))].join("\n");
+
+  const mainHunks = facts.main && select(facts.main.map(({ hunks }) => hunks), rank, MAIN, OF_RELATED);
+  const main = ["===== WHAT THE DEFAULT BRANCH CHANGED IN THESE FILES since the oldest pull request of the train left it =====", ...(!facts.main ? ["not available"] : facts.main.length ? facts.main.map((one, i) => `${show(one.sha)} ${one.at}: ${said(one.subject)} ${titleOf(one)}\n${mainHunks![i]}`) : ["nothing"])].join("\n\n");
+
+  const upstream = ["===== DEPENDENCIES that move between the default branch's commit and the failed one =====",
+    ...(facts.lock.length ? [`lockfile, without the unchanged lines:\n${quoted(cut(facts.lock.map(({ path, text }) => `${path}\n${text.split("\n").filter((line) => /^(?:[+-]| name = )/.test(line)).join("\n")}`).join("\n"), 4000, "list"))}`] : []),
+    ...(facts.moves.length ? facts.moves.map((move) => {
+      const title = `${name(move.slug)}: ${show(move.from)} -> ${show(move.to)}`;
+      if ("missing" in move) return `${title}\nits commits: not available (${name(move.missing)})`;
+      const hunks = select(move.changes.map((one) => one.hunks), rank, Math.floor(UPSTREAM / facts.moves.length), OF_UPSTREAM), scores = move.changes.map((one) => rank.top(one.hunks));
+      let titles = Math.floor(UPSTREAM_TITLES / facts.moves.length), unnamed = 0;
+      const rows = move.changes.toReversed().flatMap((one, back) => {
+        const i = move.changes.length - 1 - back, isClose = scores[i]! >= CLOSE || move.messages.has(one.sha);
+        if (titles <= 0 && !isClose) { unnamed++; return []; }
+        const row = `- ${show(one.sha)} ${said(one.subject, 120)} ${titleOf(one)}`;
+        titles -= row.length;
+        return [isClose ? `${row}\nmessages:\n${quoted(described(move.messages.get(one.sha) ?? one.body).slice(0, 900))}\n${filesOf(one, near, 600)}\n${hunks[i]}` : row];
+      });
+      return `${title}\nthe ${move.changes.length} changes between the two, newest first${move.lost ? `; ${move.lost} commits of the old version are not in the new one` : ""}; with a diff where it may touch the failures\n${rows.join("\n")}${unnamed ? `\n[${unnamed} older ones are not shown]` : ""}`;
+    }) : ["No git dependency moves."])].join("\n\n");
+
+  const relatedHunks = select(facts.related.map(({ hunks }) => hunks), rank, RELATED, OF_RELATED);
+  const related = ["===== OPEN PULL REQUESTS THAT ARE NOT IN THE CAR, and change a file that failed or belong to one of the changes in a dependency =====", ...(facts.related.length ? facts.related.map((pr, i) => [
+    `#${pr.number} ${said(pr.title)} by ${name(pr.author)}: open, ${pr.approved ? "approved for merge" : "not approved for merge"}${pr.inLine ? ", waiting in the merge train" : ""}; it ${pr.why.map(name).join(", and ")}`,
+    ...pr.moves.map(moved), ...(pr.body ? [`description:\n${quoted(described(pr.body).slice(0, DESCRIPTION))}`] : []), relatedHunks[i]!,
+  ].join("\n")) : ["none"])].join("\n\n");
+
+  const scores = facts.changes.map(({ hunks }) => rank.top(hunks)), order = facts.changes.map((_, i) => i).toSorted((a, b) => scores[b]! - scores[a]!), leaders = new Set(order.slice(0, LEADERS));
+  const resolutions = new Map<number, string>();
+  let left = RESOLUTIONS;
+  for (const i of order) {
+    const all = (facts.changes[i]!.resolution ?? []).filter(({ path }) => !LOCK.test(path));
+    if (!all.length) continue;
+    const text = left > 0 ? quoted(cut(all.map(({ path, text }) => `--- ${path}\n${text}`).join("\n"), Math.min(left, 1500), "text")) : "";
+    left -= text.length;
+    resolutions.set(i, `this merge had conflicts or was changed by hand${text ? `; against an automatic merge:\n${text}` : ` in ${[...new Set(all.map(({ path }) => name(path)))].slice(0, 5).join(", ")}`}`);
+  }
+  const perCommit = Math.min(3000, Math.max(150, Math.floor(FILES / Math.max(1, facts.changes.length))));
+  const heads = facts.changes.map((one, i) => [
+    `--- car ${one.car}, commit ${show(one.sha)}: ${one.pr ? `merge of pull request #${one.pr.number} by ${name(one.pr.author)}: ${said(one.pr.title)}`
+      : one.parents.length > 1 ? `made by the train, merges commit ${short(one.parents[1]!)} of the default branch: ${said(one.subject)}` : `made by the train: ${said(one.subject)}`}`,
+    filesOf(one, near, perCommit), ...one.moves.map(moved),
+    ...(one.brought.length ? [`it brings:\n${one.brought.map((each) => `  ${show(each.sha)} ${said(each.subject, 120)} ${titleOf(each)}`).join("\n")}`] : []),
+    ...(resolutions.has(i) ? [resolutions.get(i)!] : []),
+    ...(one.pr?.body && leaders.has(i) ? [`description:\n${quoted(described(one.pr.body).slice(0, DESCRIPTION))}`] : []),
+  ].join("\n"));
+  const title = `===== COMMITS OF THE TRAIN, in order, the lowest car first =====${facts.resolved ? "" : "\nWhich merges had conflicts: not available."}${facts.contained.length ? `\nTheir commits came with those of others: ${facts.contained.map((pr) => `#${pr}`).join(", ")}.` : ""}`;
+  const others = [head, failures, code, last, main, upstream, related, title, ...heads].reduce((sum, part) => sum + part.length + 2, 0);
+  const diffs = select(facts.changes.map(({ hunks }) => hunks), rank, Math.min(DIFFS[1], Math.max(DIFFS[0], TOTAL - others)), OF_CAR);
+  const train = [title, ...heads.map((one, i) => (diffs[i] ? `${one}\n${diffs[i]}` : one))].join("\n\n");
+  return { information: [head, failures, code, last, train, upstream, main, related].join("\n\n"), commits: [...commits] };
+}
+
+/** GitHub's own merge commits name the pull request only in their text. */
+const titleOf = ({ subject, body }: Change): string => (/^Merge pull request #\d+/.test(subject) && body ? `${said(body.split("\n")[0]!, 120)} ` : "");

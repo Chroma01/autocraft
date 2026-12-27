@@ -1,17 +1,15 @@
 // What a commit of the line is made of: the entries it holds, and the merge commits that brought them.
 import type { Reach } from "./ask.ts";
 import type { Rows } from "./io.ts";
-import type { Entry } from "./types.ts";
+import type { Car, Entry } from "./types.ts";
 
-/** The entries that a commit holds beside the default branch, in order. */
-export function chainOf(rows: Rows, sha: string): { on: string; entries: Entry[] } | null {
-  let car = rows.cars.findLast((one) => one.tip.sha === sha);
-  if (!car) return null;
-  const ids: number[] = [];
-  let on = car.on;
-  for (; car; car = rows.cars.find((one) => one.id === car!.parent)) { ids.unshift(...car.members); on = car.on; }
+/** The cars that a commit is made of and the entries that it holds beside the default branch, both from the bottom to the top. */
+export function chainOf(rows: Rows, sha: string): { on: string; cars: Car[]; entries: Entry[] } | null {
+  const cars: Car[] = [];
+  for (let car = rows.cars.findLast((one) => one.tip.sha === sha); car; car = rows.cars.find((one) => one.id === car!.parent)) cars.unshift(car);
+  if (!cars.length) return null;
   const all = [...rows.entries, ...rows.culprits];
-  return { on, entries: ids.flatMap((id) => all.find((entry) => entry.id === id) ?? []) };
+  return { on: cars[0]!.on, cars, entries: cars.flatMap(({ members }) => members).flatMap((id) => all.find((entry) => entry.id === id) ?? []) };
 }
 
 /** A commit on the way from one to the other: the commit it merged, if any, and the files it changed. */

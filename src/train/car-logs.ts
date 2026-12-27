@@ -21,7 +21,9 @@ const CHECKOUT = /(?<![\w./-])(?:file:\/\/)?\/(?:src|home\/runner\/_?work\/[^/\s
 const DEPENDENCY = /(?<![\w./-])\/cache\/cargo\/(?:registry\/src\/[^/\s]+|git\/checkouts\/[^/\s]+\/[^/\s]+)\//g;
 const POD_PATH = /(?<![\w./-])(?:file:\/\/)?\/(?:cache|home|meta|opt|out|pristine|root|run|rustc|src|target|tmp|usr|var)(?:\/[^\s'"`,;:()<>[\]{}|]*)?(?![\w.-])/g;
 
-const linesOf = (log: string): string[] => log.replace(ESCAPES, "").replace(CONTROLS, "").split("\n").map((line) => line.slice(0, LINE_CHARS));
+/** Without what a terminal would do with it. */
+export const plain = (text: string): string => text.replace(ESCAPES, "").replace(CONTROLS, "");
+const linesOf = (log: string): string[] => plain(log).split("\n").map((line) => line.slice(0, LINE_CHARS));
 /** The same of a tool that ran in the checkout, with its paths as the repository has them. */
 const toolLinesOf = (log: string): string[] => linesOf(log).map((line) => line.replace(CHECKOUT, ""));
 /** Of a path outside the checkout only the name is left. */
