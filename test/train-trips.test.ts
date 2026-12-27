@@ -6,7 +6,7 @@ import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadJobs, parseDbSites, topSitesText } from "../src/data/jobs/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
-import { wakeMergeLane } from "../src/data/merge/index.ts";
+import { openBatch, updateBatches, wakeMergeLane } from "../src/data/merge/index.ts";
 import { JOB_TRIPS_LIMIT } from "../src/db/path-meter.ts";
 import { testRedirect } from "../src/db/role.ts";
 import type { Exec, ExecResult } from "../src/github/git.ts";
@@ -75,20 +75,20 @@ function outside(ci: { state: "success" | "failure" | "running" | null }) {
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
         if (kind === "object") parts[alias!] = { status: null };
         else if (kind === "pullRequests") parts[alias!] = { nodes: pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: T0, headRefOid: pull.head, isCrossRepository: false, mergeable: "MERGEABLE", baseRefName: "main", turns: { nodes: [] } })) };
-        else parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: commit(Number(arg)), updatedAt: T0, asked: { nodes: [], pageInfo: { hasNextPage: false } } };
+        else parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: commit(Number(arg)), updatedAt: T0, turns: { nodes: [] }, asked: { nodes: [], pageInfo: { hasNextPage: false } } };
       }
       return { repository: parts } as never;
     },
   };
   const git = {
     repo: "app", async have(shas: string[]) { return new Map(shas.map((sha) => [sha, known(null)])); }, commitOf: async (sha: string) => known({ sha, tree: `tree-${sha}` }),
-    contains: async (_: string, sha: string) => known(sha === main.sha || landed.has(sha)), among: async () => known(new Set<string>()), keepHead: async () => {}, remoteHead: async (ref: string) => known(ref.split("/")[1] ?? main.sha), git: {},
+    contains: async (_: string, sha: string) => known(sha === main.sha || landed.has(sha)), among: async () => known(new Set<string>()), changed: async (_: string, sha: string) => known([sha]), keepHead: async () => {}, remoteHead: async (ref: string) => known(ref.split("/")[1] ?? main.sha), git: {},
   };
   return { exec, querier, git, pulls, said };
 }
 
 /** Repo "app" run by the new train, with `n` approved PRs. `pass` runs one whole merge job and tells what it cost. */
-async function setup(n: number, o: { conflicts?: number; person?: boolean; check?: boolean } = {}) {
+async function setup(n: number, o: { conflicts?: number; person?: boolean; check?: boolean; shadow?: boolean } = {}) {
   const w = await (await world()).repo(), prs = Array.from({ length: n }, (_, i) => i + 1);
   const { db } = w;
   for (const pr of prs) await w.pr(pr, { head: commit(pr) });
@@ -101,7 +101,7 @@ async function setup(n: number, o: { conflicts?: number; person?: boolean; check
   await db.prepare("INSERT INTO outside_reads (repo, number, head, read_at, open) SELECT repo, number, merge_head, ?, '[]' FROM item_state").run(T0);
   rememberRequired("app", 0, new Set());
   await saveSettings(db, [
-    { key: REPO_SETTINGS.mergeEngine.name, repo: "app", value: "new" },
+    { key: REPO_SETTINGS.mergeEngine.name, repo: "app", value: o.shadow ? "shadow" : "new" },
     { key: REPO_SETTINGS.mergeExpected.name, repo: "app", value: JSON.stringify([{ name: "test", app: "github-actions", usualMs: 10 * MIN }]) },
     ...(o.check ? [{ key: REPO_SETTINGS.mergeCheck.name, repo: "app", value: "on" }] : []),
   ], "test");
@@ -117,7 +117,7 @@ async function setup(n: number, o: { conflicts?: number; person?: boolean; check
     const result: Built = { tip: { sha, tree: `tree-${sha}` }, base: { sha: on, tree: `tree-${on}` }, sync: null, pin: null, placed: entries.filter((id) => !bad.includes(id)), contained: [], conflicts: bad.map((entry) => ({ entry, key: `k${entry}`, paths: ["a.txt"], withEntries: [], personOnly: !!o.person })) as never };
     return known([{ is: "job", key: job.key, result }]);
   } });
-  const adapter = engineAdapter({ parts: async () => ({ act, world: worldOf(reach), now: () => clock.now, strict: async () => known(false) }), log: (line) => console.log(line) });
+  const adapter = engineAdapter({ old: { run: async () => ({ events: [], batches: [] }) }, parts: async () => ({ act, world: worldOf(reach), now: () => clock.now, strict: async () => known(false) }), log: (line) => console.log(line) });
   await warmHandle(own);
   let id = 0;
   const pass = async (): Promise<{ trips: number; log: string; text: string }> => {
@@ -190,4 +190,14 @@ test("nor does one that cancels the runs of many commits, or deletes many branch
   assert.ok((await live(t, "8 commits", "cancel")).has("cancel"));
   t.ci.state = "success";
   assert.ok((await live(t, "8 branches", "delete branch")).has("delete branch"));
+});
+
+test("nor does the shadow that judges which PRs could land without a car", { skip }, async () => {
+  const t = await setup(3, { shadow: true });
+  const { id } = await openBatch(t.db, { repo: "app", baseSha: hash("main"), commitSha: commit(4), parentId: null, taskId: null, members: [{ number: 4, head_oid: commit(4) }], at: new Date().toISOString(), build: null, runId: "old", prs: [4] });
+  await updateBatches(t.db, "app", [{ id, at: new Date().toISOString(), set: { state: "merged" } }]);
+  const { trips, text } = await t.pass();
+  assert.match(text, /#4 could/);
+  console.error(`the shadow: ${trips} round trips`);
+  assert.ok(trips <= JOB_TRIPS_LIMIT, text);
 });

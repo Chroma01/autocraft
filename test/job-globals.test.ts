@@ -354,6 +354,7 @@ const ALLOWED: Record<string, string> = {
   "worker/node.ts:out": SCRIPT,
   "data/train/store.ts:store": "the store's functions, never written",
   "train/engine.ts:shadowReads": "per repo: the PR reads of the last shadow step, a cache; a shadow writes nothing",
+  "train/own-read.ts:testedIn": "by repo, PR head and check suite: the commit that the logs of a run name, which no rerun changes",
   "train/parts.ts:people": "per repo: the name and address the train's commits carry, the same for every job",
   "train/parts.ts:runs": "the train jobs this process runs now, by job key: one run per key in a process",
   "train/loop.ts:watched": "per database and repo: what the last step has logged of the car check; lost with the process, a line is logged again",

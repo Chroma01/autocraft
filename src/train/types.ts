@@ -77,6 +77,21 @@ export type Tip = Commit & {
   touches?: { paths: string[]; head: string; any: boolean }[];
 };
 
+/** What is known of an entry's own commit and its pull request, for a landing without a car (own.ts). */
+export type Own = {
+  /** The PR now: its head, the branch it is for, and whether it was ever for another one. */
+  head: string; base: string; turned: boolean;
+  /** The commit is the head of a second open PR too: a run may be of that one. */
+  shared: boolean;
+  checks: Check[];
+  /** The names of the Actions checks that succeeded in a run for the event `pull_request`. */
+  pulled: string[];
+  /** The commit of the default branch it is judged against, and the one that its CI tested it merged with; null: not known. */
+  onto: string; tested: string | null;
+  /** The files it changes, and those that the default branch changed up to `onto`: since `tested`, or if that is null since the two parted. */
+  files: string[]; since: string[];
+};
+
 /** One finding about one failure on one commit. Never edited. The judge writes the model's, also "unknown" when it cannot say. */
 export type Verdict = {
   sha: string; signature: string; cause: "entry" | "outside" | "unknown"; entries: number[]; confidence: number; reason: string;
@@ -183,6 +198,8 @@ export type Snapshot = {
   told: string[];
   /** By entry id. */
   prs: Record<number, Answer<PrRead>>;
+  /** By entry id, for the entries that may land without a car. Missing: nobody asked. */
+  own?: Record<number, Answer<Own>>;
   head: Answer<Commit>;
   /** Whether the bottom car's `on` and every `sync` of the line are in the default branch. "No" needs two reads by different routes. */
   rooted: Answer<boolean>;

@@ -31,7 +31,7 @@ export function learned(cars: readonly (readonly Ran[])[], optional: (name: stri
 }
 
 /** The list with the required checks. The app of one that no landed car ran is the one that reports it now, else GitHub Actions. */
-export function withRequired(checks: readonly Check[], required: readonly string[], tips: readonly Tip[]): Check[] {
+export function withRequired(checks: readonly Check[], required: readonly string[], tips: readonly Pick<Tip, "checks">[]): Check[] {
   const usualMs = Math.max(30 * MIN_MS, ...checks.map((c) => c.usualMs));
   const more = required.filter((name) => name !== MERGE_CHECK_NAME && !checks.some((c) => c.name === name)).map((name) => {
     const apps = new Set(tips.flatMap((t) => (t.checks.is === "known" ? t.checks.value.filter((c) => c.name === name).map((c) => c.app) : [])));

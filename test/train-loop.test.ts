@@ -286,6 +286,42 @@ test("the shadow stores nothing but its log row, and a broken invariant stops la
   assert.match(((await load(w.db, "app", gh.now)) as Loaded).violation ?? "", /rides in a car/);
 });
 
+test("the shadow judges once whether a PR that landed alone, or one that waits, could land on its own CI, and does nothing else", async () => {
+  const w = await setup([1, 2, 3], "shadow");
+  const { gh, parts } = outside();
+  // The old train lands #3 without a car in the first pass.
+  const old: MergeAdapter = { run: async () => {
+    if (!(await count(w, "SELECT COUNT(*) AS n FROM merge_batches"))) {
+      const { id } = await openBatch(w.db, { repo: "app", baseSha: "main0", commitSha: "sha3", parentId: null, taskId: null, members: [{ number: 3, head_oid: "sha3" }], at: new Date(gh.now).toISOString(), build: null, runId: "old", prs: [3] });
+      await updateBatches(w.db, "app", [{ id, at: new Date(gh.now).toISOString(), set: { state: "merged" } }]);
+      await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, state = 'merged', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL WHERE number = 3").run();
+    }
+    return { events: [], batches: [] };
+  } };
+  const asked: Rows["asksOwn"][] = [], late = new Set(["sha2"]);
+  const read = parts.world.read;
+  parts.world = { read: async (rows, now) => {
+    asked.push(rows.asksOwn);
+    return { ...await read(rows, now), own: Object.fromEntries((rows.asksOwn ?? []).map(({ entry, shared, onto }) => {
+      const { sha } = rows.entries.find(({ id }) => id === entry)!;
+      return [entry, known({ head: sha, base: "main", turned: false, shared, checks: [{ name: "test", app: "github-actions", attempts: [{ n: 1, state: "success" as const, startedAt: 1, endedAt: 2, failure: null }] }], pulled: ["test"], onto: onto ?? "main1", tested: "t0", files: [sha], since: late.has(sha) ? [sha] : [] })];
+    })) };
+  } };
+  const own = async () => (await w.db.prepare("SELECT target, details FROM audit WHERE action = 'merge-train-shadow' AND target <> 'app' ORDER BY target").all<{ target: string; details: string }>())
+    .map((r) => { const { pr, head, onto, tested, lands } = (JSON.parse(r.details) as { own: Record<string, unknown> }).own; return [r.target, pr, head, onto, tested, lands]; });
+  await passes(w, parts, gh, 2, old);
+  const first = [["app#1", 1, "sha1", "main1", "t0", true], ["app#3", 3, "sha3", "main0", "t0", true]];
+  assert.deepEqual(await own(), first, "#2 waits for a yes");
+  assert.deepEqual(asked.map((some) => some?.length), [3, 1], "what has its row is not read again");
+  late.clear();
+  await passes(w, parts, gh, 2, old);
+  assert.deepEqual(await own(), [first[0], ["app#2", 2, "sha2", "main1", "t0", true], first[1]]);
+  assert.deepEqual([gh.opened, gh.merged], [[], []]);
+  await use(w, "old");
+  await passes(w, parts, gh, 1, old);
+  assert.equal(asked.length, 4, "a repo that is not in shadow is not read");
+});
+
 test("Merge switched off takes out only what the automatic rule approved, and it comes back when the core queues it again", async () => {
   const w = await setup([1, 2], "new");
   await w.db.prepare("UPDATE item_state SET approved_by = ? WHERE number = 1").run(AUTO_RULE);

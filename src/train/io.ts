@@ -30,10 +30,15 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "weights" | "culprits" |
   successes: { number: number; head: string }[];
   /** The step only ends what is under way: no job is started. */
   cleaning?: true;
+  /**
+   * The entries whose own commit is read too (Snapshot.own). `shared`: it is the head of a second open PR. `onto`: the commit of the default
+   * branch it is judged against; missing: the head.
+   */
+  asksOwn?: { entry: number; shared: boolean; onto?: string }[];
 };
 
 /** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was, and the head when it has the tree that a live car stands on. */
-export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips">;
+export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips" | "own">;
 
 /** What an act came to. */
 export type Result =
