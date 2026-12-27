@@ -14,7 +14,7 @@ import type { CarReadAsk, CarReadFailure } from "../merge/train/car-read-ask.ts"
 import { keyOf, slugOf } from "../owners.ts";
 import type { Reach } from "./ask.ts";
 import { finished, isOnOwnMachine } from "./attempts.ts";
-import { failuresOf, type FailedJob, type Seen } from "./car-read-failures.ts";
+import { failuresOf, onlyRepeats, type FailedJob, type Seen } from "./car-read-failures.ts";
 import { changesOf, DEPENDENCIES, hunksOf, LOCK, movesIn, readHunks, resolutionsIn, sourcesOf, type Change, type Hunk, type Move } from "./car-read-git.ts";
 import { layout, mergedBy, Rank, type Facts, type Item, type Related, type TrainChange, type Upstream } from "./car-read-text.ts";
 import { baseTrees } from "./view.ts";
@@ -59,11 +59,11 @@ async function failedJobs(reach: Reach, rows: Rows, sha: string): Promise<Answer
     const before = stored.find((check) => check.name === name && check.app === app)?.attempts.find((one) => one.startedAt === attempt.startedAt && one.endedAt === attempt.endedAt)?.failure;
     const log = run ? await failedSteps(reach, sha, run) : unknown(now.is === "known" ? "GitHub has no log of it" : now.is === "refused" ? now.reason : now.why);
     const failure = log.is === "known" && attempt.state === "failed" ? failureOf(name, log.value) : before?.is === "known" ? before.value : null;
-    const job: FailedJob = { check: name, attempt: attempt.n, state: attempt.state, names: failure?.tests ?? [], log: log.is === "known" ? { text: log.value.steps.map(({ tail }) => tail).join("\n").slice(-LOG_CHARS) } : { missing: log.is === "refused" ? log.reason : log.why } };
+    const job: FailedJob = { check: name, attempt: attempt.n, state: attempt.state, startedAt: attempt.startedAt, endedAt: attempt.endedAt, names: failure?.tests ?? [], log: log.is === "known" ? { text: log.value.steps.map(({ tail }) => tail).join("\n").slice(-LOG_CHARS) } : { missing: log.is === "refused" ? log.reason : log.why } };
     return { job, isSummary: !!failure?.repeats?.length };
   })));
   // A job that only says how others ended is no failure of its own.
-  const own = jobs.filter(({ isSummary }) => !isSummary);
+  const every = jobs.map(({ job }) => job), own = jobs.filter(({ job, isSummary }) => !isSummary && !onlyRepeats(job, every));
   return known((own.length ? own : jobs).map(({ job }) => job));
 }
 

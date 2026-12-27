@@ -8,12 +8,12 @@ import type { Seen } from "./car-read-failures.ts";
 import { LOCK, type Change, type Hunk, type Move, type Resolution, type Source } from "./car-read-git.ts";
 
 /** Characters of the whole text with the prompt's list of the failures, about 90,000 tokens, and of its parts. What the other parts leave is for the train's diffs. */
-const TOTAL = 300_000, DIFFS = [30_000, 160_000] as const, SOURCES = 45_000, FILES = 40_000, UPSTREAM = 20_000, UPSTREAM_TITLES = 20_000, RELATED = 16_000, MAIN = 10_000, RESOLUTIONS = 8000;
+const TOTAL = 300_000, DIFFS = [30_000, 160_000] as const, SOURCES = 45_000, FILES = 40_000, UPSTREAM = 30_000, UPSTREAM_TITLES = 20_000, RELATED = 16_000, MAIN = 10_000, RESOLUTIONS = 8000;
 /** Of one commit's or pull request's diff, of one hunk (in a file that failed, and in another), and of a description. */
 const OF_CAR = 24_000, OF_UPSTREAM = 12_000, OF_RELATED = 8000, OF_NEAR = 6000, OF_HUNK = 3000, DESCRIPTION = 1200;
 /** Commits whose description is shown. */
 const LEADERS = 8;
-/** What a hunk in a file that failed scores at least: these go before the best hunk of every other commit. */
+/** What a hunk in the file that failed scores at least. */
 const NEAR = 60;
 
 export type Item = { number: number; title: string; body: string; author: string };
@@ -58,61 +58,132 @@ function wordsOf(text: string): Set<string> {
 }
 const TESTS = /(?:^|\/)(?:tests?|__tests__|spec)\/|(?:_|\.|-)(?:tests?|spec)\.\w+$/;
 
-/** How much a hunk may have to do with the failures: by the rare words it shares with them and their code, and by its file. */
+type Titled = Pick<Change, "hunks" | "title" | "subject">;
+/** The words of one failure, or of those with the same code, by weight, and the file of that code. */
+type Focus = { weights: Map<string, number>; path: string | null };
+/** Failures that are ranked for by themselves; those after them share the last place. */
+const FOCUSES = 12;
+
+const isNewTest = ({ path, isNew }: Hunk): boolean => isNew && TESTS.test(path);
+
+/** How much a hunk may have to do with each failure: by the rare words it shares with it and its code, and by its file. */
 export class Rank {
-  private readonly weights = new Map<string, number>();
+  readonly focuses: readonly Focus[];
   /** The files that failed. */
-  readonly near: ReadonlySet<string>;
-  private readonly dirs: ReadonlySet<string>;
+  private readonly near: ReadonlySet<string>;
+  private readonly titles = new Map<string, Set<string>>();
+  private readonly read = new WeakMap<Hunk, { all: Set<string>; changed: Set<string>; path: Set<string> }>();
   constructor(seen: readonly Seen[], sources: readonly (Source | null)[], near: ReadonlySet<string>, hunks: readonly Hunk[]) {
     this.near = near;
-    this.dirs = new Set([...near].map((path) => posix.dirname(path)));
     const of = new Map<string, number>();
-    for (const { text } of hunks) for (const word of wordsOf(text.slice(0, 20_000))) of.set(word, (of.get(word) ?? 0) + 1);
-    const add = (weight: number, text: string) => {
-      for (const word of wordsOf(text)) {
-        const count = of.get(word);
-        if (count) this.weights.set(word, Math.max(this.weights.get(word) ?? 0, weight * (word[0] === "~" ? 0.4 : 1) * Math.log(1 + hunks.length / count)));
+    for (const hunk of hunks) for (const word of this.wordsIn(hunk).all) of.set(word, (of.get(word) ?? 0) + 1);
+    const places = [...new Set(seen.map(({ check }, i) => sources[i]?.path ?? `\n${check}`))].slice(0, FOCUSES);
+    this.focuses = places.map((place, at) => {
+      const weights: Focus["weights"] = new Map(), path = place.startsWith("\n") ? null : place;
+      const add = (weight: number, text: string) => {
+        for (const word of wordsOf(text)) {
+          const count = of.get(word);
+          if (count) weights.set(word, Math.max(weights.get(word) ?? 0, weight * (word[0] === "~" ? 0.4 : 1) * Math.log(1 + hunks.length / count)));
+        }
+      };
+      for (const [i, { check, test, text }] of seen.entries()) {
+        const source = sources[i], own = places.indexOf(source?.path ?? `\n${check}`);
+        if ((own < 0 ? FOCUSES - 1 : own) !== at) continue;
+        add(3, `${text.slice(0, 1500)} ${test ?? ""}`);
+        if (source) { add(2, source.own); add(0.7, source.shown); add(1.5, source.path); }
       }
-    };
-    for (const [i, { test, text }] of seen.entries()) {
-      add(3, `${text.slice(0, 1500)} ${test ?? ""}`);
-      const source = sources[i];
-      if (source) { add(2, source.own); add(0.7, source.shown); add(1.5, source.path); }
-    }
+      return { weights, path };
+    });
   }
-  /** `about`: the title of the hunk's change. */
-  score({ path, text, isNew }: Hunk, about = ""): number {
-    if (LOCK.test(path)) return 0;
-    const sum = (some: string) => [...wordsOf(some)].reduce((all, word) => all + (this.weights.get(word) ?? 0), 0), all = text.slice(0, 20_000);
-    const words = (sum(all.split("\n").filter((line) => /^[+-]/.test(line)).join("\n")) + 0.3 * sum(all) + 0.5 * sum(path)) / Math.sqrt(1 + all.length / 1500) + 0.5 * sum(about);
-    if (this.near.has(path)) return words + NEAR;
+  private wordsIn(hunk: Hunk) {
+    const had = this.read.get(hunk);
+    if (had) return had;
+    const text = hunk.text.slice(0, 20_000), words = { all: wordsOf(text), changed: wordsOf(text.split("\n").filter((line) => /^[+-]/.test(line)).join("\n")), path: wordsOf(hunk.path) };
+    this.read.set(hunk, words);
+    return words;
+  }
+  private wordsOfTitle(title: string): Set<string> {
+    return this.titles.get(title) ?? this.titles.set(title, wordsOf(title)).get(title)!;
+  }
+  /** `about`: the title of the hunk's change. Without a focus: for the failure that it fits best. */
+  score(hunk: Hunk, about: string, focus?: Focus): number {
+    if (!focus) return this.focuses.reduce((best, one) => Math.max(best, this.score(hunk, about, one)), 0);
+    if (LOCK.test(hunk.path)) return 0;
+    const { all, changed, path } = this.wordsIn(hunk), sum = (words: Iterable<string>) => { let of = 0; for (const word of words) of += focus.weights.get(word) ?? 0; return of; };
+    const words = (sum(changed) + 0.3 * sum(all) + 0.5 * sum(path)) / Math.sqrt(1 + Math.min(20_000, hunk.text.length) / 1500) + 0.5 * sum(this.wordsOfTitle(about));
+    if (hunk.path === focus.path) return words + NEAR;
     // A new test shows what a change is for, and the product's code how it breaks another test.
-    return (words + (this.dirs.has(posix.dirname(path)) ? 12 : 0)) * (isNew && TESTS.test(path) ? 0.4 : 1);
+    return (words + (focus.path !== null && posix.dirname(hunk.path) === posix.dirname(focus.path) ? 12 : 0)) * (isNewTest(hunk) ? 0.4 : 1);
   }
-  top({ hunks, title, subject }: Pick<Change, "hunks" | "title" | "subject">): number {
+  top({ hunks, title, subject }: Titled): number {
     return (hunks ?? []).reduce((best, hunk) => Math.max(best, this.score(hunk, title ?? subject)), 0);
+  }
+  /** Characters of a hunk that are shown at most. */
+  most({ path }: Hunk): number {
+    return this.near.has(path) ? OF_NEAR : OF_HUNK;
+  }
+  /** Of a long hunk the part with most of the failures' words, after its first line. */
+  excerpt(hunk: Hunk): string {
+    const max = this.most(hunk), [head = "", ...lines] = hunk.text.split("\n").map((line) => line.slice(0, max));
+    if (hunk.text.length <= max) return quoted(hunk.text);
+    const weights = lines.map((line) => { let best = 0; for (const { weights } of this.focuses) { let own = 0; for (const word of wordsOf(line.slice(0, 1000))) own += weights.get(word) ?? 0; best = Math.max(best, own); } return /^[+-]/.test(line) ? best : 0.3 * best; });
+    let from = 0, size = head.length, sum = 0, best = { sum: -1, from: 0, to: 0 };
+    for (const [to, line] of lines.entries()) {
+      size += line.length + 1;
+      sum += weights[to]!;
+      while (size > max && from < to) { size -= lines[from]!.length + 1; sum -= weights[from++]!; }
+      if (sum > best.sum) best = { sum, from, to: to + 1 };
+    }
+    // The part may end where its last word is, and has room for what follows.
+    let { to } = best, room = max - head.length - lines.slice(best.from, to).reduce((all, line) => all + line.length + 1, 0);
+    while (to < lines.length && lines[to]!.length + 1 <= room) room -= lines[to++]!.length + 1;
+    const left = (count: number) => (count > 0 ? [`[${count} lines of this hunk are not shown]`] : []);
+    return [quoted(head), ...left(best.from), quoted(lines.slice(best.from, to).join("\n")), ...left(lines.length - to)].join("\n");
   }
 }
 
-/** Of each change the hunks that fit into `room`: those of files that failed, then the best of every change, then by score. */
-function select(changes: readonly Pick<Change, "hunks" | "title" | "subject">[], rank: Rank, room: number, each: number): string[] {
-  const groups = changes.map(({ hunks }) => hunks);
-  const most = ({ path }: Hunk) => (rank.near.has(path) ? OF_NEAR : OF_HUNK);
-  const all = changes.flatMap(({ hunks, title, subject }, group) => (hunks ?? []).flatMap((hunk, i) => (LOCK.test(hunk.path) ? [] : [{ group, i, score: rank.score(hunk, title ?? subject), size: Math.min(hunk.text.length, most(hunk)) + hunk.path.length }]))).toSorted((a, b) => b.score - a.score);
-  const firsts = new Set<number>(), first = all.filter(({ group }) => !firsts.has(group) && firsts.add(group)), isFirst = new Set(first);
-  const took = groups.map(() => new Set<number>()), used = groups.map(() => 0);
-  let left = room;
-  for (const one of [...all.filter(({ score }) => score >= NEAR), ...first.filter(({ score }) => score < NEAR), ...all.filter((each) => each.score < NEAR && !isFirst.has(each))]) {
-    if (one.size > left || used[one.group]! + one.size > each) continue;
-    took[one.group]!.add(one.i);
-    used[one.group]! += one.size;
-    left -= one.size;
+/** Rounds in which a change gets room for more than its best hunk, and characters of all its hunks then. */
+const FULL_ROUNDS = 2, OF_TURN = 6000;
+/**
+ * Of each change the hunks that fit into `room`. The failures take turns: each brings the change that fits it best and has not had a turn,
+ * so that a car with many failures shows the cause of each. Of a change that adds a test the product's code comes first, unless that test
+ * is the one that failed, and then both. What is left goes by the best score.
+ */
+function select(changes: readonly Titled[], rank: Rank, room: number, each: number): string[] {
+  const took = changes.map(() => new Set<number>()), used = changes.map(() => 0), had = new Set<number>();
+  type One = { group: number; i: number; score: number; size: number; isTest: boolean };
+  const all = changes.flatMap(({ hunks }, group) => (hunks ?? []).flatMap((hunk, i) => (LOCK.test(hunk.path) ? [] : [{ hunk, group, i, isTest: isNewTest(hunk), size: Math.min(hunk.text.length, rank.most(hunk)) + hunk.path.length }])));
+  const by = (focus?: Focus): One[] => all.map(({ hunk, ...one }) => ({ ...one, score: rank.score(hunk, changes[one.group]!.title ?? changes[one.group]!.subject, focus) })).toSorted((a, b) => b.score - a.score);
+  const take = ({ group, i, size }: One): boolean => {
+    if (took[group]!.has(i) || size > room || used[group]! + size > each) return false;
+    took[group]!.add(i);
+    used[group]! += size;
+    room -= size;
+    return true;
+  };
+  const turns = rank.focuses.map((focus) => ({ order: by(focus), at: 0 }));
+  for (let round = 0, isOver = false; !isOver; round++) {
+    isOver = true;
+    for (const turn of turns) {
+      let isTaken = false;
+      for (; !isTaken && turn.at < turn.order.length; turn.at++) {
+        const best = turn.order[turn.at]!;
+        if (had.has(best.group)) continue;
+        const own = turn.order.slice(turn.at).filter(({ group }) => group === best.group), code = best.isTest ? own.find(({ isTest, score }) => !isTest && score > 0) : undefined;
+        isTaken = (code !== undefined && take(code)) || take(best);
+        if (!isTaken) continue;
+        had.add(best.group);
+        if (best.score >= NEAR) take(best);
+        if (round < FULL_ROUNDS) for (const one of own) if (one.score >= Math.min(best.score, NEAR) / 2 && used[one.group]! + one.size <= OF_TURN) take(one);
+      }
+      if (isTaken) isOver = false;
+    }
   }
-  return groups.map((hunks, group) => {
+  for (const one of by()) take(one);
+  return changes.map(({ hunks }, group) => {
     if (!hunks) return "(diff not available)";
     let last = "";
-    const lines = hunks.flatMap((hunk, i) => { const { path, text } = hunk; if (!took[group]!.has(i)) return []; const head = path === last ? [] : [`--- ${name(path)}`]; last = path; return [...head, quoted(cut(text, most(hunk), "hunk"))]; });
+    const lines = hunks.flatMap((hunk, i) => { if (!took[group]!.has(i)) return []; const head = hunk.path === last ? [] : [`--- ${name(hunk.path)}`]; last = hunk.path; return [...head, rank.excerpt(hunk)]; });
     const rest = hunks.filter(({ path }, i) => !took[group]!.has(i) && !LOCK.test(path)).length;
     return [...lines, ...(rest ? [`[${rest} more hunks of this diff are not shown]`] : [])].join("\n");
   });

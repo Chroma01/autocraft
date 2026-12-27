@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import { exec } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
+import { onlyRepeats, type FailedJob } from "../src/train/car-read-failures.ts";
 import { carReadAsk } from "../src/train/car-read-info.ts";
 import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
@@ -92,6 +93,16 @@ test("a car whose own update of a dependency breaks a test: the commit, what it 
   assert.deepEqual(await read(on, tip, [{ pr: 101, sha: pr }], log, true), ask);
 });
 
+test("a job that only says how the jobs before it ended is told from one that may have a failure of its own", () => {
+  const job = (check: string, startedAt: number, text = "", names: string[] = []): FailedJob => ({ check, attempt: 1, state: "failed", names, log: { text }, startedAt, endedAt: startedAt + 5 });
+  const says = (...more: string[]) => ["NEEDS: {", "\"gate\": {", "\"result\": \"failure\",", "\"web\": {", "\"result\": \"success\"", "gate: failure", "web: success", ...more, "##[error]Process completed with exit code 1."].join("\n");
+  const gate = job("gate / test 2/4 (linux)", 0, "", ["a::b"]), is = (text: string, at = 10, others = [gate]) => { const own = job("passed", at, text); return onlyRepeats(own, [...others, own]); };
+  assert.ok(is(says()));
+  assert.ok(!is(says("windows: failure")), "nobody else shows that one");
+  assert.ok(!is(says("build of web: failure")) && !is(says("##[error]The disk is full")), "it says something else too");
+  assert.ok(!is(says(), 3) && !is("##[error]Process completed with exit code 1."), "it did not wait for that job, or names none");
+});
+
 test("a train too large for the budget keeps every commit's files, and the diff of the pull request whose file fails", async () => {
   const { app, commit, read } = await setup();
   const on = commit(app, "main", "Start", { [SHAPE]: SHAPES });
@@ -107,5 +118,5 @@ test("a train too large for the budget keeps every commit's files, and the diff 
   assert.ok(ask.information.length + ask.failures[0]!.text.length < 320_000, String(ask.information.length));
   for (const [n, { pr }] of prs.entries()) assert.match(ask.information, new RegExp(`merge of pull request #${pr} .*\nfiles: .*part_${n}\\.rs`));
   assert.match(ask.information, /^ \+ {4}canvas\.drag\(2\);/m);
-  assert.match(ask.information, /hunk cut, \d+ more characters/);
+  assert.match(ask.information, /lines of this hunk are not shown/);
 });

@@ -8,7 +8,7 @@ import { plain } from "./car-logs.ts";
 import { buildErrors } from "./logs.ts";
 
 /** A failed attempt of a check. `names`: what failed in it, empty when the log names nothing. `log`: of its failed steps, or why there is none. */
-export type FailedJob = { check: string; attempt: number; state: string; names: string[]; log: { text: string } | { missing: string } };
+export type FailedJob = { check: string; attempt: number; state: string; names: string[]; log: { text: string } | { missing: string }; startedAt: number | null; endedAt: number | null };
 export type Place = { file: string; line: number | null };
 /** `jobs`: the attempts that show it. `check`: of the first. */
 export type Seen = { check: string; test: string | null; checks: string[]; jobs: string[]; text: string; places: Place[] };
@@ -98,6 +98,23 @@ function errorsOf(lines: readonly string[], names: ReadonlySet<string>): Map<str
     for (const name of buildErrors(own.slice(0, 8).map((line) => line.slice(0, HEAD)).join("\n"))) if (names.has(name) && !found.has(name)) found.set(name, own);
   }
   return found;
+}
+
+/** `gate: failure`, `"result": "failure"`, `gate=failure`: how a job was found to have ended. */
+const ENDED = /^\W*([\w.-]+)"?\s*[:=]\s*"?(\w+)"?,?$/, HOW = /^(?:result|conclusion|outcome|status)$/i;
+/**
+ * Whether a job without a failure of its own only says how the jobs before it ended: it names jobs that failed, all of them are among these
+ * failures and had ended when it began, and its one error is its exit code. What names something else may be a failure that nobody else shows.
+ */
+export function onlyRepeats(job: FailedJob, jobs: readonly FailedJob[]): boolean {
+  if (job.names.length || !("text" in job.log) || job.startedAt === null) return false;
+  const lines = linesOf(job.log.text).map((line) => line.slice(0, HEAD).trim());
+  if (lines.some((line) => line.startsWith("##[error]") && !/^##\[error\]Process completed with exit code \d+\.?$/.test(line))) return false;
+  if (lines.some((line) => /\bfailure\b/.test(line) && !ENDED.test(line))) return false;
+  const named = new Set(lines.flatMap((line) => { const [, name = "", how] = ENDED.exec(line) ?? []; return how === "failure" && !HOW.test(name) ? [name] : []; }));
+  // A job of a called workflow has the caller's name first.
+  const before = jobs.filter((one) => one !== job && one.endedAt !== null && one.endedAt <= job.startedAt!).map(({ check }) => check);
+  return named.size > 0 && [...named].every((name) => before.some((check) => check === name || check.startsWith(`${name} / `) || check.startsWith(`${name} (`)));
 }
 
 /** The end of a log is the runner's own clean-up: what failed stands before its first error line. */

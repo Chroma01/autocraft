@@ -47,10 +47,10 @@ function snapshot(state: "running" | "red" | "unread" | "named", carRead?: "watc
   const ids = [1, 2];
   return {
     train: { version: 7, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [{ name: "test", app: "ci", usualMs: 60 * MIN }], strict: known(false), dailyLimit: null, ...(carRead && { carRead }) },
-    entries: ids.map((id) => ({ id, pr: 100 + id, sha: `sha${id}`, seq: id, admittedAt: NOW - 60 * MIN, approval: { by: "ann", at: NOW - 60 * MIN, how: "merge" }, needsPin: null, state: "riding", carId: "1.1", out: null, cleared: [] })),
+    entries: ids.map((id) => ({ id, pr: 100 + id, sha: `sha${id}`, seq: id, rode: true, admittedAt: NOW - 60 * MIN, approval: { by: "ann", at: NOW - 60 * MIN, how: "merge" }, needsPin: null, state: "riding", carId: "1.1", out: null, cleared: [] })),
     cars: [{ id: "1.1", kind: "train", parent: null, members: ids, tip: commit(TIP), createdAt: NOW - 60 * MIN, replaces: null, on: "main0", sync: null, pin: null, base: commit("main0"), state: "testing", endCause: null }],
     tips: [{ ...commit(TIP), pull: known({ number: 900, state: "open", openedAt: NOW - 60 * MIN, lacked: known("nothing") }), checks: known([{ name: "test", app: "ci", attempts: [attempt] }]), conflict: known(false), behind: known("nothing") }],
-    culprits: [], verdicts: state === "named" ? [verdict] : [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true), landedToday: 0, leftovers: [],
+    weights: {}, culprits: [], verdicts: state === "named" ? [verdict] : [], jobs: [], waits: [], told: [], head: known(commit("main0")), rooted: known(true), landedToday: 0, leftovers: [],
     prs: Object.fromEntries(ids.map((id) => [id, known({ at: NOW, state: "open", draft: false, base: "main", head: `sha${id}`, hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) })])),
   };
 }
