@@ -371,10 +371,12 @@ export function feedbackCapacity(quota: Res | null, lastCreated: KPod | null): F
 
 /** A warm node keeps its place ahead of the others while it holds at most this many more build runs than the least busy node. */
 export const WARM_RUNS_SLACK = 1;
+/** It keeps it with more runs too while less than this share of its CPU is in use: a cold start costs more than a shared node. */
+export const WARM_CPU_SHARE = 0.6;
 
 /**
  * The order a new run's node is tried in (Capacity.take's `prefer`): the warm nodes first, unless one holds more than
- * WARM_RUNS_SLACK build runs above the least busy node, then the rest; within each, fewer build runs first (`runs`, every
+ * WARM_RUNS_SLACK build runs above the least busy node and WARM_CPU_SHARE of its CPU is in use, then the rest; within each, fewer build runs first (`runs`, every
  * environment's runs placed there), then less CPU in use where the metrics API reports it for both (`cpuUse`, millicores),
  * then the most free room. `avoid` is left out.
  */
@@ -386,6 +388,7 @@ export function placeOrder(nodes: readonly NodeFree[], warm: readonly string[], 
     const ua = cpuUse?.get(a.name), ub = cpuUse?.get(b.name);
     return count(a.name) - count(b.name) || (ua !== undefined && ub !== undefined ? ua - ub : 0) || b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name);
   };
-  const first = eligible.filter((n) => warm.includes(n.name) && count(n.name) <= least + WARM_RUNS_SLACK).sort(order);
+  const idle = (n: NodeFree) => (cpuUse?.get(n.name) ?? Infinity) < n.total.cpu * WARM_CPU_SHARE;
+  const first = eligible.filter((n) => warm.includes(n.name) && (count(n.name) <= least + WARM_RUNS_SLACK || idle(n))).sort(order);
   return [...first, ...eligible.filter((n) => !first.includes(n)).sort(order)].map((n) => n.name);
 }

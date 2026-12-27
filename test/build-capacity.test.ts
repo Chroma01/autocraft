@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { computeCapacity, feedbackCapacity, heldByRuns, podRequest, poolRoom, quotaRoom, toCapNode, toCapPod, type CapNode, type CapPod, type CapacitySettings, type Res } from "../src/build/capacity.ts";
+import { computeCapacity, feedbackCapacity, heldByRuns, placeOrder, podRequest, poolRoom, quotaRoom, toCapNode, toCapPod, type CapNode, type CapPod, type CapacitySettings, type Res } from "../src/build/capacity.ts";
 import type { KPod } from "../src/build/kube-api.ts";
 import { BUILD_CLASS_FLOOR } from "../src/build/pods.ts";
 import { FETCH_LABEL, WORKSPACE_APP } from "../src/build/workspace-pods.ts";
@@ -173,4 +173,13 @@ test("a build run holds the quota share of its reservation its live pod does not
   assert.deepEqual(larger, { cpu: 0, mem: 0, limCpu: 0, limMem: 0 }, "a pod larger than the reservation holds nothing beyond itself");
   const unstored = heldByRuns([run(null)], []);
   assert.deepEqual([unstored.limCpu, unstored.limMem], [0, 0], "limits a run did not store hold nothing");
+});
+
+test("a build goes to a node with its warm version while that node has CPU to spare, and to an empty one when it has not", () => {
+  const node = (name: string) => ({ name, labels: {}, free: { cpu: 40_000, mem: 100e9 }, total: { cpu: 80_000, mem: 400e9 } });
+  const nodes = [node("empty"), node("warm")], runs = new Map([["warm", 6]]);
+  const first = (warmCpu: number | null) => placeOrder(nodes, ["warm"], runs, warmCpu === null ? null : new Map([["warm", warmCpu], ["empty", 1_000]]))[0];
+  assert.equal(first(20_000), "warm");
+  assert.equal(first(75_000), "empty");
+  assert.equal(first(null), "empty", "the use is not known");
 });
