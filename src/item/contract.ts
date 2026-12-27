@@ -1978,8 +1978,7 @@ export type EventKind = Event["kind"];
 /** One `item_events` row. */
 export type EventLine = { id: number; item: ItemKey; at: string; kind: EventKind; actor: string | null; via: Via | null; data: unknown; before: State | null; after: State; line: string };
 
-/** What the reducer did with one event for one item. */
-/** `reply`: what the person whose answer it was is told, where the answer did something else than its commands say (src/commands/request.ts). */
+/** What the reducer did with one event for one item. `reply`: what the person whose answer it was is told, where the answer did something else than its commands say (src/commands/request.ts). */
 export type Reduced = { item: ItemKey; before: State | null; after: State; next: Next; changed: boolean; line: string | null; reply?: string };
 
 // ---- view (8.3) -----------------------------------------------------------------------------------------------------------
