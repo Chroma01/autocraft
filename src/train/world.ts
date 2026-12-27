@@ -9,7 +9,7 @@ import { withRequired } from "./expected.ts";
 import { known, unknown } from "./git.ts";
 import { carBranch, type Outside, type Rows, type World } from "./io.ts";
 import { runOfProbe } from "./probe.ts";
-import { readOwn } from "./own-read.ts";
+import { ownPullPart, pullOfOwn, readOwn, type OwnPull } from "./own-read.ts";
 import { readPulls } from "./pulls.ts";
 import type { Answer, Car, Commit, PrRead, Pull, Tip } from "./types.ts";
 import { excused } from "./view.ts";
@@ -81,6 +81,13 @@ function pullOf(tip: Tip, answer: Answer<Pulls>, branch: string): Found {
   return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked, ...(turned ? { turned } : {}) }), clashes: node.mergeable === "CONFLICTING", node };
 }
 
+/** The same for a commit that lands without a car: its pull request is read by number, since many branches may have the commit. */
+function foundOwn(tip: Tip, answer: Answer<OwnPull>, branch: string): Found {
+  const pull = pullOfOwn(answer, tip.sha, branch), before = tip.pull.is === "known" ? tip.pull.value : null;
+  if (pull.is === "known" && before?.state === "merged" && pull.value.state !== "merged") return { pull: unknown("GitHub's answer on the PR is older than what we know"), clashes: false };
+  return { pull, clashes: answer.is === "known" && answer.value.mergeable === "CONFLICTING" };
+}
+
 /**
  * Fills in what the default branch had at the opening that the commit lacks: GitHub names that head as the base of the PR until it is
  * merged. A PR that was opened again is tested with a later head that nobody names, so only a commit that holds them all lacks nothing.
@@ -103,7 +110,7 @@ async function withLacked(reach: Reach, tip: Tip, { pull, node }: Found, behind:
 }
 
 /** How a commit stands to another one of the default branch. `clashes`: GitHub says that it conflicts. */
-async function against(reach: Reach, tip: Tip, head: string, clashes: boolean): Promise<Pick<Tip, "conflict" | "behind">> {
+async function against(reach: Reach, tip: Commit, head: string, clashes: boolean): Promise<Pick<Tip, "conflict" | "behind">> {
   const holds = await reach.git.contains(tip.sha, head);
   if (holds.is === "known" && holds.value) return { conflict: known(false), behind: known("nothing") };
   const merge = holds.is === "known" ? await reach.git.conflictOf(tip.sha, head) : holds;
@@ -165,12 +172,14 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>, now: num
   const isIdle = (tip: Tip) => tip.sha === rows.seenHead && !rows.leftovers.includes(tip.sha) && !stoodOn.has(tip.tree) && !(isOver && head.is === "known" && head.value.sha === tip.sha);
   // The run of any other commit whose PR is closed does not change any more.
   const open = tips.filter((tip) => live.has(tip.sha) || (!settled(tip) && !isIdle(tip)));
-  const said = await graph<object>(reach, new Map(open.flatMap((tip) => tipParts(tip.sha))));
+  /** The number of the contributor's pull request, for a commit that lands or landed without a car. */
+  const theirs = (tip: Tip) => (tip.pull.is === "known" && tip.pull.value?.theirs ? tip.pull.value.number : null);
+  const said = await graph<object>(reach, new Map(open.flatMap((tip): [string, string][] => { const pr = theirs(tip); return pr === null ? tipParts(tip.sha) : [[`p${tip.sha}`, ownPullPart(pr)], statusPart(tip.sha)]; })));
   const wanted = new Set([...rows.train.expected, ...rows.expected.checks].map((check) => check.name).concat(rows.expected.required ?? []));
   for (const { name, maySkip } of rows.train.expected) if (maySkip) wanted.add(callerOf(name));
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
     const probe = await runOfProbe(reach, rows, tip);
-    const found: Found = probe ? { pull: probe, clashes: false } : pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>, rows.train.branch);
+    const found: Found = probe ? { pull: probe, clashes: false } : theirs(tip) !== null ? foundOwn(tip, said.get(`p${tip.sha}`) as Answer<OwnPull>, rows.train.branch) : pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>, rows.train.branch);
     const [now, state, touches] = await Promise.all([
       readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted),
       head.is === "known" ? against(reach, tip, head.value.sha, found.clashes) : { conflict: head, behind: head },
@@ -215,7 +224,7 @@ export const worldOf = (reach: Reach): World => ({
     const head = await readHead(reach, rows).catch(lost("head"));
     const [rooted, tips, prs, own] = await Promise.all([
       readRooted(reach, rows, head).catch(lost("rooted")), readTips(reach, rows, head, now).catch(lost("tips")),
-      readDue(reach, rows, head, now).catch(lost("prs")), rows.asksOwn?.length ? readOwn(reach, rows, rows.asksOwn, head).catch(lost("own")) : undefined,
+      readDue(reach, rows, head, now).catch(lost("prs")), rows.asksOwn?.length ? readOwn(reach, rows, rows.asksOwn, head, (tip, onto, clashes) => against(reach, tip, onto, clashes)).catch(lost("own")) : undefined,
     ]);
     return { head, rooted, tips, prs, ...(own && { own }) };
   },

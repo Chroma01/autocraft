@@ -93,6 +93,9 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     eb("t.sha", "in", k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit)),
   ]);
   const carPrs = () => k.selectFrom("merge_batches").select("pr_number").where("repo", "=", repo).where("train_car", "is not", null).where("pr_number", "is not", null);
+  // The pull request of an entry that a car of one was to land at its own commit has that check too, and is in no row as a car's (isDirect).
+  const entryAt = (eb: any) => eb.selectFrom("train_entries as e").select(eb.lit(1).as("one")).where("e.repo", "=", repo).whereRef("e.pr", "=", "merge_checks.number").whereRef("e.sha", "=", "merge_checks.head");
+  const isOwnPr = (eb: any) => eb.and([eb.exists(entryAt(eb).innerJoin("train_cars as c", (j: any) => j.onRef("c.repo", "=", "e.repo").onRef("c.tip_sha", "=", "e.sha"))), eb.not(eb.exists(entryAt(eb).where("e.state", "=", "landed")))]);
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
   const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, repos, told, successes] = await db.together(() => Promise.all([
     all(k.selectFrom("train_state").selectAll().where("repo", "=", repo), "state"),
@@ -129,7 +132,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     all(k.selectFrom("train_told").select("version").where("repo", "=", repo).limit(1), "told"),
     // Several cars may have had one PR: a car that is made anew keeps the PR of its commit.
     all(k.selectFrom("merge_checks").select(["number", "head"]).where("repo", "=", repo).where("status", "=", "success").where("final", "=", 0)
-      .where("number", "in", carPrs()).where("number", "not in", carPrs().where("state", "=", "merged")), "successes"),
+      .where((eb: any) => eb.or([eb.and([eb("number", "in", carPrs()), eb("number", "not in", carPrs().where("state", "=", "merged"))]), isOwnPr(eb)])), "successes"),
   ]));
   const st = state[0];
   if (st && Number(st.format) > FORMAT) return null;
@@ -248,7 +251,9 @@ export async function proposedChecks(db: Db, repo: string): Promise<Train["expec
     // Of cars that landed together only the highest was tested to the end.
     all(k.selectFrom("train_cars as c").innerJoin("train_tips as t", (j: any) => j.onRef("t.repo", "=", "c.repo").onRef("t.sha", "=", "c.tip_sha")).select(["c.ended_at", "t.answers"])
       .where("c.repo", "=", repo).where("c.state", "=", "landed").where((eb: any) => eb.not(eb.exists(eb.selectFrom("train_cars as u").select("u.id").whereRef("u.repo", "=", "c.repo")
-        .whereRef("u.parent", "=", "c.id").where("u.state", "=", "landed").whereRef("u.ended_at", "=", "c.ended_at")))).orderBy("c.ended_at", "desc").limit(LANDINGS), "newRuns"),
+        .whereRef("u.parent", "=", "c.id").where("u.state", "=", "landed").whereRef("u.ended_at", "=", "c.ended_at"))))
+      // What ran for a contributor's pull request is not what a car runs.
+      .where((eb: any) => eb.not(eb.exists(eb.selectFrom("train_entries as e").select("e.id").whereRef("e.repo", "=", "c.repo").whereRef("e.last_car", "=", "c.id").whereRef("e.sha", "=", "c.tip_sha")))).orderBy("c.ended_at", "desc").limit(LANDINGS), "newRuns"),
     freshConfig(db, [settingKey(REPO_SETTINGS.optionalChecks.name, repo)]),
   ]));
   const landings = [...oldLandings(oldRuns), ...newRuns.map(newLanding)].filter((l) => l.checks.length).toSorted((a, b) => b.at - a.at).slice(0, LANDINGS);

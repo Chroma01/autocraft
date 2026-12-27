@@ -9,8 +9,10 @@ import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFail
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
-import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
-import { overdue, settled } from "./retry.ts";
+import { isDirect } from "./io.ts";
+import { finishLanding, headAgrees, land, mayLand, merge, readAgain, type Landing } from "./landing.ts";
+import { OWN_READ, ownLanding, tipOfOwn } from "./own.ts";
+import { overdue, settled, waitedLong } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import { inTurn } from "./turns.ts";
 import {
@@ -28,7 +30,7 @@ const triesAgain = (failed: Failed) => !failed.whole && failed.seen.length < FLA
 export function decide(s: Snapshot, now: number): Action[] {
   const v = look(s, now);
   // The first rule that changes the line, or needs it to stay as it is, ends the turn of the others.
-  [finishLanding, takeOut, land, replaceDeadCar, actOnRedCar, formCar].some((rule) => rule(v));
+  [finishLanding, takeOut, land, replaceDeadCar, actOnRedCar, landOwn, formCar].some((rule) => rule(v));
   for (const { car, reading } of v.line) for (const { signature, repeats } of reading?.over ?? []) if (!repeats) tellOutside(v, car, signature);
   clearByRerun(v);
   clearByOtherCars(v);
@@ -428,6 +430,43 @@ function readProbes(v: View): void {
   }
 }
 
+// ---- without a car ----
+
+type OwnCar = { car: Car; rule: Extract<Landing, { is: "yes" | "stale" }>; why: string };
+
+/** The car of one that lands this entry on its own CI (own.ts), and whether its PR has to be read again first. Null: it goes by car. */
+function ownCar(v: View, entry: Entry): OwnCar | null {
+  const { s, now } = v, own = s.own?.[entry.id], said = ownLanding(s, entry, now);
+  if (said.is === "car" || own?.is !== "known") return null;
+  const tip = tipOfOwn(own.value, s.train), { from } = own.value;
+  const car: Car = {
+    id: `${s.train.version}.${v.made + 1}`, kind: "train", parent: null, members: [entry.id], tip: { sha: tip.sha, tree: tip.tree }, createdAt: now, replaces: null, on: from.sha, sync: null, pin: null, base: from,
+    state: "landing", endCause: null,
+  };
+  // What a car must hold in its last second holds here too.
+  const rule = mayLand({ ...look({ ...s, cars: [car], tips: [...s.tips.filter(({ sha }) => sha !== tip.sha), tip] }, now), acts: v.acts }, 0);
+  if (rule.is === "stale") return { car, rule, why: "" };
+  return rule.is === "yes" && said.is === "yes" ? { car, rule, why: said.why } : null;
+}
+
+/**
+ * The first PR in line whose own CI is enough lands on it, as a car of one at its own commit that is made as "landing": so it ends as every
+ * landing does, whenever this process stops, and nothing else lands beside it. One that needs a car and has waited long gets
+ * its build first: approvals that keep coming would hold it back for ever.
+ */
+function landOwn(v: View): boolean {
+  if (!v.s.own || v.line.length) return false;
+  const met = metOnHead(v), line = inTurn(v, inLine(v, v.s.entries.filter((entry) => mayRide(v, entry, met)))), all = line.map((entry) => ({ entry, own: ownCar(v, entry) }));
+  const { entry, own } = all.find((one) => one.own) ?? {};
+  if (!entry || !own || waitedLong(all.flatMap((one) => (one.own ? [] : [one.entry])), v.now)) return false;
+  const { car, rule, why } = own;
+  if (rule.is === "stale") return readAgain(v, `${OWN_READ}${entry.id}`, `the CI of #${entry.pr}`, rule.entries);
+  v.made++;
+  v.acts.push({ do: "cars", retire: [], insert: [car], waiting: [], losses: 0, why: `#${entry.pr} lands on its own CI: ${why}` });
+  merge(v, car, rule, why);
+  return true;
+}
+
 // ---- new cars ----
 
 /** All entries that can ride form one car on top, or a car of only a sync merge when the line needs the default branch's commits. */
@@ -444,7 +483,7 @@ function formCar(v: View): boolean {
   const alone = sync !== null && headFirst(v, v.line);
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
-  const met = eachOnce(usedNow(v).flatMap(({ input, result }) => (input.on === on ? result.conflicts : [])));
+  const met = metOn(v, on);
   const able = entries.filter((entry) => mayRide(v, entry, met)), ready = inTurn(v, inLine(v, able));
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
@@ -486,6 +525,9 @@ function mayRide(v: View, entry: Entry, met: Built["conflicts"]): boolean {
   return met.every((one) => one.entry !== entry.id || resolutionOf(v.s.jobs, one) !== null);
 }
 
+/** The conflicts that builds on this commit met. */
+const metOn = (v: View, on: string): Built["conflicts"] => eachOnce(usedNow(v).flatMap(({ input, result }) => (input.on === on ? result.conflicts : [])));
+const metOnHead = (v: View): Built["conflicts"] => (v.s.head.is === "known" ? metOn(v, v.s.head.value.sha) : []);
 const eachOnce = (conflicts: Built["conflicts"]) => [...new Map(conflicts.map((one) => [`${one.entry}:${one.key}:${one.personOnly}`, one])).values()];
 
 /** The resolutions of the conflicts that builds met with these entries, on any commit. */
@@ -499,7 +541,7 @@ function startRuns(v: View): void {
   const end = Math.min(deadCar(v)?.at ?? Infinity, heldFrom(v));
   const ending = v.acts.flatMap((act) => (act.do === "cars" ? act.retire.map(({ car }) => car) : act.do === "landed" ? act.cars : []));
   const unstarted = ({ car, tip }: Placed) =>
-    tip?.pull.is === "known" && tip.pull.value?.state !== "open" && tip.pull.value?.state !== "merged" && !ending.includes(car.id);
+    !isDirect(car, v.s.entries) && tip?.pull.is === "known" && tip.pull.value?.state !== "open" && tip.pull.value?.state !== "merged" && !ending.includes(car.id);
   const open = ({ car }: Placed) => {
     const wait = `open:${car.tip.sha}`;
     if (mayTry(v, wait)) v.acts.push({ do: "open", car: car.id, sha: car.tip.sha, wait, why: "it has no open pull request" });

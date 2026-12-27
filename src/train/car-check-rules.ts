@@ -3,6 +3,7 @@
 import type { Action, Car, CarChecked, Entry, Exit, Job, Snapshot, Verdict } from "./types.ts";
 import { brokenIn, failuresIn } from "./checks.ts";
 import { culpritExit } from "./eligible.ts";
+import { isDirect } from "./io.ts";
 import { overdue } from "./retry.ts";
 import { ask, baseTrees, CONFIDENT, excused, jobKey, look, pullOf, runIsOver, type View } from "./view.ts";
 
@@ -101,7 +102,7 @@ export function askCarChecks(v: View, end: number): void {
   const ending = new Set(v.acts.flatMap((act) => (act.do === "cars" ? act.retire.map(({ car }) => car) : act.do === "landed" ? act.cars : [])));
   for (const [at, one] of v.line.entries()) {
     const { car, tip } = one, input = { sha: car.tip.sha, on: car.base.sha };
-    if (!car.members.length) continue;
+    if (!car.members.length || isDirect(car, v.s.entries)) continue;
     const isOver = at >= end || ending.has(car.id) || runIsOver(one), blame = isOver && carCheck === "on" ? null : blameOf(v, at);
     if (isOver && !blame) continue;
     if (blame) ask(v, blame, `the check of ${input.sha} in the build pods found a failure`);

@@ -29,8 +29,8 @@ import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
 import { pinOnlyOf, pinsOf, setByCar } from "../src/train/pins.ts";
-import { ownLanding } from "../src/train/own.ts";
-import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
+import { ownLanding, tipOfOwn } from "../src/train/own.ts";
+import type { Action, Answer, Car, Entry, Job, Own, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
 
@@ -114,7 +114,7 @@ async function setup() {
       const parts: Record<string, unknown> = {};
       for (const [, alias, kind, arg] of text.matchAll(/(\w+): (pullRequest|pullRequests|object)\(\w+: "?([^",)]+)/g)) {
         if (kind === "pullRequest" && text.includes("REOPENED_EVENT")) parts[alias!] = { timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({ __typename: "ReopenedEvent" })) } };
-        else if (kind === "pullRequest" && alias!.startsWith("o")) { const pull = github.pulls.find(({ number }) => number === Number(arg))!; parts[alias!] = { headRefOid: pull.head, baseRefName: pull.into ?? "main", turns: { nodes: pull.turns ? [{}] : [] } }; }
+        else if (kind === "pullRequest" && (alias!.startsWith("o") || alias!.length > 40)) { const pull = github.pulls.find(({ number }) => number === Number(arg))!; parts[alias!] = { number: pull.number, state: pull.state, createdAt: iso(NOW), mergeable: "MERGEABLE", isCrossRepository: true, headRefOid: pull.head, baseRefName: pull.into ?? "main", turns: { nodes: pull.turns ? [{}] : [] } }; }
         else if (kind === "object") parts[alias!] = { status: null };
         else if (kind === "pullRequests") parts[alias!] = { nodes: github.pulls.filter((pull) => pull.ref === arg).map((pull) => ({ number: pull.number, state: pull.state, createdAt: iso(NOW), headRefOid: pull.head, baseRefName: pull.into ?? "main", isCrossRepository: false, mergeable: "MERGEABLE", baseRefOid: pull.base, timelineItems: { nodes: Array.from({ length: github.reopened }, () => ({})) }, turns: { nodes: pull.turns ? [{}] : [] } })) };
         else if (github.reads.has(Number(arg))) parts[alias!] = { state: "OPEN", isDraft: false, baseRefName: "main", headRefOid: github.reads.get(Number(arg)), updatedAt: iso(NOW), asked: { nodes: [], pageInfo: { hasNextPage: false } } };
@@ -793,24 +793,25 @@ test("a PR lands on its own CI only when every check succeeded for the pull requ
   const before = s.commit("refs/heads/main", { "early.txt": "1\n" }, s.base), tested = s.commit("refs/heads/main", { "between.txt": "1\n" }, before), stranger = s.commit("refs/heads/other", { "x.txt": "1\n" }, s.base);
   s.commit("refs/heads/main", { "late.txt": "1\n", "sub/Cargo.lock": "1\n" }, tested);
   type Case = {
-    files?: string[]; runs?: { name?: string; conclusion?: string | null; event?: string; tested?: string | null }[]; pull?: Partial<Pull>; shared?: boolean; maySkip?: boolean; rode?: boolean; others?: number; paths?: string[]; readAt?: number;
+    files?: string[]; runs?: { name?: string; conclusion?: string | null; event?: string; tested?: string | null; /** The head that its log names. */ of?: string }[]; pull?: Partial<Pull>; shared?: boolean; maySkip?: boolean; rode?: boolean; others?: number; paths?: string[]; readAt?: number;
   };
-  let id = 0;
+  let id = 0, seenLast: { rows: Rows; entry: Entry; own: Own } | null = null;
   const said = async (o: Case): Promise<string> => {
     const entry: Entry = { ...s.entry(++id, Object.fromEntries((o.files ?? ["own.txt"]).map((path) => [path, "mine\n"]))), state: "waiting", carId: null, rode: !!o.rode };
     s.github.pulls = [{ number: entry.pr, ref: "topic", head: entry.sha, state: "OPEN", ...o.pull }];
     s.github.reads.set(entry.pr, entry.sha);
-    const runs = (o.runs ?? [{}]).map((run, i) => ({ name: "test", conclusion: "success" as string | null, event: "pull_request", tested: tested as string | null, ...run, id: 1000 * id + i }));
+    const runs = (o.runs ?? [{}]).map((run, i) => ({ name: "test", conclusion: "success" as string | null, event: "pull_request", tested: tested as string | null, of: entry.sha, ...run, id: 1000 * id + i }));
     s.github.runs = runs.map((run) => ({ id: run.id, name: run.name, conclusion: run.conclusion, started: NOW - 600_000 + run.id, suite: run.id }));
     s.github.workflows = runs.map((run) => ({ id: run.id, status: "completed", head_sha: entry.sha, run_attempt: 1, event: run.event, check_suite_id: run.id }));
     s.github.break = (what) => {
       const run = runs.find((one) => what.includes(`actions/jobs/${one.id}/logs`));
-      return run ? ok(run.tested ? `2026-01-01T00:00:00Z HEAD is now at 1234567 Merge ${entry.sha} into ${run.tested}\n2026-01-01T00:00:01Z HEAD is now at 7654321 Merge ${entry.sha} into ${s.main()}\n` : "2026-01-01T00:00:00Z nothing\n") : null;
+      return run ? ok(run.tested ? `2026-01-01T00:00:00Z HEAD is now at 1234567 Merge ${run.of} into ${run.tested}\n2026-01-01T00:00:01Z HEAD is now at 7654321 Merge ${entry.sha} into ${s.main()}\n` : "2026-01-01T00:00:00Z nothing\n") : null;
     };
     const others = Array.from({ length: o.others ?? 0 }, (_, i): Entry => ({ ...entry, id: 1000 + i, pr: 2000 + i }));
     const rows: Rows = { ...s.rowsOf([entry, ...others]), asksOwn: [{ entry: entry.id, shared: !!o.shared }] };
     rows.train.expected = [{ name: "test", app: "github-actions", usualMs: 60_000, ...(o.maySkip && { maySkip: true }) }, ...(o.paths ? [{ name: "docs", app: "github-actions", usualMs: 60_000, paths: o.paths }] : [])];
     const seen = await worldOf(s.reach).read(rows, NOW), answer = ownLanding({ ...rows, ...seen }, entry, o.readAt ?? NOW);
+    seenLast = { rows, entry, own: value(seen.own![entry.id]) };
     return answer.is === "car" ? answer.why : answer.is;
   };
   const cases: [string, Case, RegExp][] = [
@@ -837,7 +838,9 @@ test("a PR lands on its own CI only when every check succeeded for the pull requ
     ["its file changed after it", { files: ["late.txt"] }, /changed late\.txt/],
     ["both changed a manifest or lockfile", { files: ["Cargo.toml"] }, /changed sub\/Cargo\.lock/],
     ["the log does not say what was tested", { files: ["between.txt"], runs: [{ tested: null }] }, /changed between\.txt since it left/],
-    ["the log names a commit that is not on the default branch", { files: ["between.txt"], runs: [{ tested: stranger }] }, /changed between\.txt since it left/],
+    ["the log names a commit that is not on the default branch", { files: ["between.txt"], runs: [{ tested: stranger }] }, /the default branch does not have/],
+    ["one of two logs names such a commit, and the other says nothing", { runs: [{ tested: null }, { tested: stranger }] }, /the default branch does not have/],
+    ["the log names another commit of the pull request", { runs: [{ of: s.base }] }, /tested the commit/],
     ["two runs tested different commits", { files: ["between.txt"], runs: [{}, { tested: before }] }, new RegExp(`changed between\\.txt since ${before}`)],
   ];
   for (const [name, o, expected] of cases) assert.match(await said(o), expected, name);
@@ -845,4 +848,21 @@ test("a PR lands on its own CI only when every check succeeded for the pull requ
   s.commit("refs/heads/main", { ".github/workflows/ci.yml": "on: push\n" }, last);
   assert.match(await said({}), /changed \.github\/workflows\/ci\.yml/);
   assert.equal(await said({ runs: [{ tested: s.main() }] }), "yes");
+
+  // It lands: from now on its pull request and commit are read as a car's are, and GitHub merges it while it is at that commit.
+  const { rows, entry, own } = seenLast! as { rows: Rows; entry: Entry; own: Own }, { sha } = entry, [pull] = s.github.pulls, riding: Entry = { ...entry, state: "riding", carId: "c1" };
+  const car: Car = { id: "c1", kind: "train", parent: null, members: [entry.id], tip: { sha, tree: own.tip.tree }, createdAt: NOW, replaces: null, on: own.from.sha, sync: null, pin: null, base: own.from, state: "landing", endCause: null };
+  assert.equal(own.from.sha, s.base);
+  const { asksOwn: _, ...landing } = { ...rows, entries: [riding], cars: [car], tips: [tipOfOwn(own, rows.train)] };
+  const state = async () => { const { pull: found } = value({ is: "known", value: (await worldOf(s.reach).read(landing, NOW)).tips.find((tip) => tip.sha === sha)! }); return [value(found)!.number, value(found)!.state]; };
+  const merge = () => new TrainWrites(s.reach, landing, { mint: async () => "t" }).merge({ do: "merge", why: "", car: "c1", pull: entry.pr, sha, over: [], onto: null, wait: "w" });
+  assert.deepEqual(await state(), [entry.pr, "open"]);
+  pull!.head = s.base;
+  assert.deepEqual([await state(), (await merge()).is], [[entry.pr, "closed"], "refused"], "a push is seen");
+  pull!.head = sha;
+  await approve(s.w, entry.pr);
+  s.github.calls.length = 0;
+  assert.equal((await merge()).is, "known");
+  assert.deepEqual([pull!.state, await state(), s.github.calls.filter((what) => /-X |git push|pr create|run (rerun|cancel)/.test(what)).length], ["MERGED", [entry.pr, "merged"], 1], "the merge is all that is written");
+  assert.equal((await merge()).is, "known", "a merge whose answer was lost is found done");
 });

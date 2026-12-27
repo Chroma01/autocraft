@@ -3,7 +3,7 @@ import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { carBranch, type Rows } from "../../train/io.ts";
+import { carBranch, isDirect, type Rows } from "../../train/io.ts";
 import type { Action, Tip } from "../../train/types.ts";
 
 type Values = Parameters<typeof kx.valuesTable>[1];
@@ -51,8 +51,8 @@ export function carStatements(m: ReturnType<typeof maker>, rows: Rows, actions: 
       id: "text", kind: "text", parent: "text", members: "text", tip_sha: "text", tip_tree: "text", built_on: "text", sync_sha: "text", sync_tree: "text",
       pin: "text", base_sha: "text", base_tree: "text", replaces: "text", created_at: "bigint", state: "text",
     }, (oc) => oc.columns(["repo", "id"]).doNothing()),
-    // Its branch is there, or is pushed again with its pull request when a deleted one's commit becomes a car.
-    ...insert("train_tips", [...new Map(cars.map((c) => [c.tip.sha, c.tip])).values()].map(({ sha, tree }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch: 1 })), { sha: "text", tree: "text", answers: "text", branch: "bigint" },
+    // Its branch is there, or is pushed again with its pull request when a deleted one's commit becomes a car. A contributor's commit has none of ours.
+    ...insert("train_tips", [...new Map(cars.filter((c) => !isDirect(c, rows.entries)).map((c) => [c.tip.sha, c.tip])).values()].map(({ sha, tree }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch: 1 })), { sha: "text", tree: "text", answers: "text", branch: "bigint" },
       (oc) => oc.columns(["repo", "sha"]).doUpdateSet({ branch: 1 })),
     ...update("train_entries", "id", moves.flatMap((a) => a.waiting).map((key) => ({ key })), { key: "bigint" }, () => ({ state: "waiting", car_id: null }), (q) => q.where("train_entries.state", "=", "riding")),
     // A member that is out or landed stays a member; only a live one rides.
@@ -62,6 +62,8 @@ export function carStatements(m: ReturnType<typeof maker>, rows: Rows, actions: 
     })),
     ...the(actions, "car state").map((a) => k.updateTable("train_cars").set({ state: a.to }).where("repo", "=", repo).where("id", "=", a.car).where("state", "in", ["testing", "landing"])),
     ...update("merge_batches", "train_car", retired.map((r) => ({ key: r.car, cause: `Ended: ${r.cause}` })), { key: "text", cause: "text" }, (eb) => ({ state: "superseded", summary: eb.ref("v.cause"), updated_at: at })),
+    // An older version of the service may have written the contributor's pull request there, as it does for one opened for a car.
+    ...retired.filter((r) => r.cause === "not landed").map((r) => k.updateTable("merge_batches").set({ pr_number: null, pr_at: null }).where("repo", "=", repo).where("train_car", "=", r.car)),
     // The old train's sweep has nothing to clean up of these cars (pr_retired, branch_gone, runs_ended).
     ...insert("merge_batches", cars.map((c) => ({
       train_car: c.id, branch: carBranch(c.tip.sha), state: "checking", base_sha: c.on, commit_sha: c.tip.sha, root_sha: c.parent === null ? c.on : null, side: c.kind === "probe" ? 1 : 0, created_at: at, updated_at: at, pr_retired: 1, branch_gone: 1, runs_ended: 1,

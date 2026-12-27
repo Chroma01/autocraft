@@ -81,6 +81,16 @@ export class TrainGit {
     }
   }
 
+  /** The newest commit that both histories have. */
+  async parted(a: string, b: string): Promise<Answer<Commit>> {
+    try {
+      for (const answer of (await this.have([a, b])).values()) if (answer.is !== "known") return answer;
+      return await this.commitOf((await this.git.must(["merge-base", a, b])).trim());
+    } catch (error) {
+      return unknown(error);
+    }
+  }
+
   /** Which of `shas` are in the history of `sha`, with one walk. All must be in the clone. */
   async containedIn(sha: string, shas: readonly string[]): Promise<Set<string>> {
     if (!shas.length) return new Set();

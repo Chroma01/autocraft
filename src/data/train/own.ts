@@ -9,6 +9,16 @@ export const SHADOW_ACTION = "merge-train-shadow";
 export const atHead = ({ pr, sha }: { pr: number; sha: string }): string => `${pr}@${sha}`;
 export type LandedAlone = { pr: number; sha: string; /** The default branch's head that it landed on. */ onto: string; at: number; shared: boolean };
 
+const headsOf = (eb: any, repo: string) => eb.selectFrom("items as o").where("o.repo", "=", repo).where("o.kind", "=", "pr");
+const sameHead = (db: Db, repo: string, of: readonly { sha: string }[]) => queryDb(db).all(headsOf(queryDb(db).k as any, repo).select(["o.number", "o.head_oid"]).where("o.state", "=", "OPEN")
+  .where(kx.inList(db, "o.head_oid", of.map(({ sha }) => sha))), { label: "train.sameHead" }) as Promise<Record<string, any>[]>;
+const isTwin = (twins: readonly Record<string, any>[]) => ({ pr, sha }: { pr: number; sha: string }) => twins.some((r) => r.head_oid === sha && Number(r.number) !== pr);
+
+/** Which of these entries, by id, share their commit with a second open PR. */
+export async function sharedHeads(db: Db, repo: string, entries: readonly { id: number; pr: number; sha: string }[]): Promise<Set<number>> {
+  return new Set(entries.filter(isTwin(await sameHead(db, repo, entries))).map(({ id }) => id));
+}
+
 /**
  * The PRs that the old train landed without a car since `since` and that no row of the audit log judges at that commit, oldest first; and by
  * `atHead` which of `waiting` have such a row, and which share their commit with a second open PR. 3 statements in one wave.
@@ -17,7 +27,7 @@ export async function loadOwnWork(db: Db, repo: string, waiting: readonly { pr: 
   const q = queryDb(db), k = q.k as any, from = new Date(since).toISOString();
   type R = Record<string, any>;
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
-  const heads = (eb: any) => eb.selectFrom("items as o").where("o.repo", "=", repo).where("o.kind", "=", "pr");
+  const heads = (eb: any) => headsOf(eb, repo);
   const [landed, rows, twins] = await db.together(() => Promise.all([
     // Its commit is the head of its only PR: what a car lands is a commit of its own.
     all(k.selectFrom("merge_batches as b").innerJoin("merge_batch_prs as p", "p.batch_id", "b.id").select(["p.number", "b.commit_sha", "b.base_sha", "b.updated_at"])
@@ -30,11 +40,11 @@ export async function loadOwnWork(db: Db, repo: string, waiting: readonly { pr: 
         .where(kx.like(db, "a.details", kx.concat(kx.concat(eb.val('%"head":"'), "b.commit_sha"), eb.val('"%')))))))
       .orderBy("b.updated_at").orderBy("b.id").limit(limit), "landedAlone"),
     waiting.length ? all(k.selectFrom("audit").select(["target", "details"]).where("action", "=", SHADOW_ACTION).where(kx.inList(db, "target", waiting.map(({ pr }) => itemId({ repo, number: pr })))), "judged") : [],
-    waiting.length ? all(heads(k).select(["o.number", "o.head_oid"]).where("o.state", "=", "OPEN").where(kx.inList(db, "o.head_oid", waiting.map(({ sha }) => sha))), "sameHead") : [],
+    waiting.length ? sameHead(db, repo, waiting) : [],
   ]));
   return {
     landed: landed.map((r) => ({ pr: Number(r.number), sha: r.commit_sha, onto: r.base_sha, at: Date.parse(r.updated_at), shared: !!Number(r.shared) })),
     judged: new Set(waiting.filter(({ pr, sha }) => rows.some((r) => r.target === itemId({ repo, number: pr }) && String(r.details).includes(`"head":"${sha}"`))).map(atHead)),
-    shared: new Set(waiting.filter(({ pr, sha }) => twins.some((r) => r.head_oid === sha && Number(r.number) !== pr)).map(atHead)),
+    shared: new Set(waiting.filter(isTwin(twins)).map(atHead)),
   };
 }

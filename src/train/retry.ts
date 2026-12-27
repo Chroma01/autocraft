@@ -67,8 +67,10 @@ export function overdue(job: Job, now: number): boolean {
   return now - job.requestedAt >= JOB_DEADLINE_MS;
 }
 
-/** Approvals come in bursts: wait until none came for 2 min, but let nobody wait more than 10. */
+/** Whether one of them has waited for as long as a burst of approvals may keep anybody waiting. */
+export const waitedLong = (entries: Entry[], now: number): boolean => entries.some((entry) => now - entry.admittedAt >= 10 * 60_000);
+
+/** Approvals come in bursts: wait until none came for 2 min, but let nobody wait too long. */
 export function settled(entries: Entry[], now: number): boolean {
-  const times = entries.map((entry) => entry.admittedAt);
-  return times.length > 0 && (now - Math.max(...times) >= 2 * 60_000 || now - Math.min(...times) >= 10 * 60_000);
+  return entries.length > 0 && (now - Math.max(...entries.map((entry) => entry.admittedAt)) >= 2 * 60_000 || waitedLong(entries, now));
 }

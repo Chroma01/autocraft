@@ -15,7 +15,7 @@ import { build } from "./build.ts";
 import { finished } from "./attempts.ts";
 import { readAttempts, runsOf } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
-import { carBranch, type Rows } from "./io.ts";
+import { carBranch, isDirect, type Rows } from "./io.ts";
 import { isProbe, startProbe } from "./probe.ts";
 import { FOR_GOOD, MISSING } from "./retry.ts";
 import { helpFor } from "./judge.ts";
@@ -164,6 +164,14 @@ export class TrainWrites {
     return new Map(shas.map((sha, i) => [sha, read(sha, i)]));
   }
 
+  /** The pull request with this number. Refused: its head is not this commit. */
+  private async pullAt(number: number, sha: string): Promise<Answer<Pull[]>> {
+    const found = (await graph<Pull>(this.reach, new Map([["own", `pullRequest(number: ${number}) { number state headRefOid baseRefName isCrossRepository }`]]))).get("own")!;
+    if (found.is !== "known") return found;
+    if (!found.value.state || !found.value.headRefOid || !found.value.baseRefName) return unknown("GitHub's answer on the PR is not complete");
+    return found.value.headRefOid === sha ? known([found.value]) : refused(`the head of PR ${number} is ${found.value.headRefOid}, not ${sha}`);
+  }
+
   private isOnDefault(pull: Pull): boolean {
     return pull.baseRefName === this.rows.train.branch;
   }
@@ -238,7 +246,11 @@ export class TrainWrites {
   async merge({ sha, pull, over, onto }: Of<"merge">): Promise<Answer<null>> {
     const { db, exec } = this.reach;
     const { repo } = this.rows, entries = this.chain(sha);
-    const now = await this.pulls(sha);
+    // The pull request of a contributor is read by its number: its branch is not ours, and has another name.
+    const own = this.rows.cars.some((car) => car.tip.sha === sha && isDirect(car, this.rows.entries));
+    // What failed there as the default branch does needs a car: only GitHub's own merge lands it.
+    if (own && over.length) return refused(`${over.join(", ")} failed on it`);
+    const now = own ? await this.pullAt(pull, sha) : await this.pulls(sha);
     if (now.is !== "known") return now;
     const found = now.value.find((one) => one.number === pull), state = found?.state;
     if (found && !this.isOnDefault(found)) return refused(`PR ${pull} is for ${found.baseRefName}, not for ${this.rows.train.branch}`);

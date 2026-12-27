@@ -21,7 +21,8 @@ export type Entry = {
   cleared: string[];
 };
 
-export type RetireCause = "member out" | "car below replaced" | "split" | "conflict" | "probe read";
+/** "Not landed": the car was one PR at its own commit (io.ts isDirect), and did not land. */
+export type RetireCause = "member out" | "car below replaced" | "split" | "conflict" | "probe read" | "not landed";
 export type Commit = { sha: string; tree: string };
 
 /** A fixed list of entries merged in order. Only state and endCause ever change. A probe is no part of the line and its parent is null. */
@@ -62,8 +63,10 @@ export type Check = { name: string; app: string; attempts: Attempt[]; workflow?:
  * What a commit is tested by. A probe has no pull request: its number is 0, and it is open from its first run on.
  * `lacked`: what the default branch had when the pull request was opened and the commit lacks. GitHub tests the two merged.
  * `turned`: somebody turned one of its pull requests to another branch, so its runs may have tested it merged with that one.
+ * `theirs`: it is the pull request of an entry that lands at its own commit (io.ts isDirect), not one opened for a car: only its merge is ours.
+ * It counts as closed when it is at another commit or for another branch.
  */
-export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content">; turned?: true };
+export type Pull = { number: number; state: "open" | "merged" | "closed"; openedAt: number; lacked: Answer<"nothing" | "commits" | "content">; turned?: true; theirs?: true };
 
 /** What is known about one commit. Cars with the same tip share it. */
 export type Tip = Commit & {
@@ -88,6 +91,10 @@ export type Own = {
   pulled: string[];
   /** The commit of the default branch it is judged against, and the one that its CI tested it merged with; null: not known. */
   onto: string; tested: string | null;
+  /** What a log of its CI says it tested, where that is not this commit merged with one of the default branch. */
+  strange?: string;
+  /** Its commit as a car of one would have it, and the commit where it left the default branch. */
+  tip: Omit<Tip, "checks" | "touches">; from: Commit;
   /** The files it changes, and those that the default branch changed up to `onto`: since `tested`, or if that is null since the two parted. */
   files: string[]; since: string[];
 };
