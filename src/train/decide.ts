@@ -461,15 +461,17 @@ function formCar(v: View): boolean {
 }
 
 /**
- * Those whose car was replaced first, then the heaviest, then the oldest. The versions of one PR stay in the order of their approvals: they
- * have one weight, and an older one goes along with a newer one that rode.
+ * Those whose car was replaced first, then the heaviest, then the oldest. Of the versions of one PR only the newest that can ride goes, in the
+ * place of the oldest: it contains the others, and what it repairs would break the car of an older one. Those land with it.
  */
 function inLine(v: View, ready: Entry[]): Entry[] {
-  const rode = ready.filter((entry) => entry.rode);
-  const placed = ready.map((entry) => ({
-    entry, again: Number(rode.some(({ pr, seq }) => pr === entry.pr && seq >= entry.seq)), weight: v.s.weights[entry.pr] ?? WEIGHT_DEFAULT,
-  }));
-  return placed.toSorted((a, b) => b.again - a.again || b.weight - a.weight || a.entry.seq - b.entry.seq).map(({ entry }) => entry);
+  const newer = (entry: Entry) => (one: Entry) => one.pr === entry.pr && one.seq > entry.seq;
+  const riding = v.s.entries.filter((entry) => entry.state === "riding");
+  const placed = ready.filter((entry) => ![...ready, ...riding].some(newer(entry))).map((entry) => {
+    const versions = ready.filter(({ pr }) => pr === entry.pr);
+    return { entry, again: Number(versions.some(({ rode }) => rode)), weight: v.s.weights[entry.pr] ?? WEIGHT_DEFAULT, seq: Math.min(...versions.map(({ seq }) => seq)) };
+  });
+  return placed.toSorted((a, b) => b.again - a.again || b.weight - a.weight || a.seq - b.seq).map(({ entry }) => entry);
 }
 
 const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));
