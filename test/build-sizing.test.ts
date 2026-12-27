@@ -124,6 +124,20 @@ test("a step's CPU request is the median of the cores its measured runs used, be
   await db.close();
 });
 
+test("a step that bursts uses more of the free CPU, and its task reserves no more for it", () => {
+  const s = parseSettings({ cpuRequest: "3", cpuLimit: "16", toolchainImages: { "rust-stable": "rust-stable:test" } });
+  const step: TaskStep = { name: "lint", cmd: ["true"], network: "none", timeoutSec: 600 }, cpu = { lint: 11_000 };
+  const containerOf = (one: TaskStep, learned?: typeof cpu) => {
+    const pod = stepPod({ s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600, node: "node-a", ...(learned && { cpu: learned }) }, "rust-stable:test", "autocraft:test", [one], groupsOf([one])[0]!, { env: {}, mounts: [], packages: [], checkouts: [] }, false, "app") as { spec: Record<string, any> };
+    const { resources, env } = [...pod.spec.initContainers, ...pod.spec.containers].find((c: { name: string }) => c.name === stepContainer(0));
+    return { request: quantity(resources.requests.cpu), limit: quantity(resources.limits.cpu), jobs: Number(env.find((e: { name: string }) => e.name === "CARGO_BUILD_JOBS").value) };
+  };
+  const plain = containerOf(step), burst = containerOf({ ...step, cpuBurst: true }, cpu);
+  assert.equal(burst.request, plain.request, "also after runs that used much");
+  assert.equal(planCpu(s, cpu, [{ ...step, cpuBurst: true }]), planCpu(s, null, [step]));
+  assert.ok(burst.limit > plain.limit && burst.limit <= quantity(s.cpuLimit) && burst.jobs > plain.jobs && burst.jobs <= burst.limit);
+});
+
 test("a run held to its job count asks for more next time; one that does not use its jobs settles near its use", () => {
   const run = (step: string, cores: number, jobs: number) => ({ step, exitCode: 0, durationMs: 600_000, timedOut: false, cpuMs: cores * 600_000, jobs });
   const rows = [0, 1, 2].map(() => ({ results: JSON.stringify([run("build", 3.9, 4), run("clippy", 1.5, 4)]) }));
