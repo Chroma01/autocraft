@@ -494,6 +494,17 @@ Whoever runs the repo controls what merges next from the Work queue, the CLI or 
 - With `watch` each cause and its next step go to the log in one line, and the answer is stored with the car's commit (`train_jobs`, kind `car read`), where nothing deletes it. The train does not wait for it, does not use it, and tells nobody when none comes. A car that is replaced meanwhile is read all the same; a read without an answer after 3 hours is given up, and so is one whose information could not be read in 3 tries. The model call is noted in the job, so that after a restart the next process waits for it and does not ask again. The per-check question for whose failure it is goes on beside it.
 - `on` is refused: the train cannot act on the answers yet.
 
+**Looking at the whole line.** Per repo, off by default (`autocraft-server merge line-look --repo R off|watch`, audited as `merge-line-look`; setting `merge_line_look:<repo>`), one model call says what holds landings up in a repo that the new merge engine runs, and which few steps would help most (`src/train/line-look.ts`, prompt `merge.line-look`, Opus, no tools). With `off` nothing is read and nothing is asked.
+
+- With `watch` AutoCraft looks when one of these happens (`src/train/line-look-rules.ts`). There is no timer: a pass that runs anyway notices it.
+  - A car's CI ended with failures. Where the repo has the reading of red cars, the look waits for that to end, with or without an answer. A test that an earlier car of the last day failed with too is named.
+  - A car was formed with fewer than half of the PRs it may hold although approved PRs wait, are on hold or have an open question.
+  - Approved PRs wait, and nothing has landed for three times the repo's usual time between landings (the median over the last landed cars, at least 1 hour). Once until something lands.
+- The call gets the line in the order it would ride, the approved PRs that are not in it with their holds, questions and exits, the cars of the last 24 hours with their failures, the PRs that need a newer version of a tracked dependency than the default branch has and the commits in between, what waits for what, and the last three answers with what became of the PRs they named (`src/train/line-look-info.ts`). Where there is no room for all of it, the titles at the end of the line are left out; the numbers of the PRs and the counts are always whole.
+- The answer has the causes with evidence and confidence, at most six steps (`first`, `after`, `repair`, `ask`, `report`, `none`) and notes for the next look. A part that cannot be done, such as a step for a PR that the call was not shown or that is not approved, is stored as dropped, with the reason.
+- **Nothing acts on an answer.** It changes no order, hold, question or comment, and no car waits for it. It goes to the log and is stored (`train_jobs`, kind `line look`), where nothing deletes it. `merge line-look --repo R show [n]` prints the last n (5).
+- One look runs at a time. What happens meanwhile is asked about after it, in one look, and nothing is asked about twice in a week. A look without an answer after 3 hours is given up, and so is one whose information could not be read in 3 tries. After a restart the next process waits for the call that was made.
+
 **Landing without a car.** The new merge engine lands a PR on its own CI (`src/train/own.ts`) when all of this holds:
 
 - No car is under way or being built, and at most 3 PRs wait. With more, one car tests them together.

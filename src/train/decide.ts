@@ -5,6 +5,7 @@ import { WEIGHT_DEFAULT } from "../item/contract.ts";
 import { neededOn } from "./attempts.ts";
 import { askCarChecks, heldFrom, isCarCheck, outByCheck } from "./car-check-rules.ts";
 import { askCarReads } from "./car-read-rules.ts";
+import { askLineLook } from "./line-look-rules.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
@@ -40,6 +41,7 @@ export function decide(s: Snapshot, now: number): Action[] {
   keepHouse(v, (at) => mayLand(v, at).is === "stale");
   // After every rule, so that none of them sees it.
   askCarReads(v);
+  askLineLook(v);
   return v.acts;
 }
 
@@ -519,7 +521,7 @@ function formCar(v: View): boolean {
  * oldest: it contains the others, and what it repairs would break the car of an older one. Those land with it. A version that a build could
  * not place, on whatever commit, goes along but holds no older one back: nobody may ever resolve its conflict.
  */
-function inLine(v: View, ready: Entry[]): Entry[] {
+export function inLine(v: View, ready: Entry[]): Entry[] {
   const met = eachOnce(v.s.jobs.flatMap((job) => (job.kind === "build" ? (job.result?.conflicts ?? []) : [])));
   const unplaced = new Set(met.filter((one) => resolutionOf(v.s.jobs, one) === null).map((one) => one.entry));
   const ahead = [...ready.filter(({ id }) => !unplaced.has(id)), ...v.s.entries.filter(({ state }) => state === "riding")];

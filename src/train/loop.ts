@@ -2,7 +2,7 @@
 // that a later one needs, so it may die anywhere. It runs under the repo's merge lane (src/data/merge/lanes.ts), which only saves work:
 // what makes two steps safe is the version each write names.
 import type { Db } from "../db/index.ts";
-import { admit, cleared, MERGE_OFF, deliver, load, sharedHeads, store, type Loaded } from "../data/train/index.ts";
+import { admit, cleared, MERGE_OFF, deliver, load, loadLineFacts, sharedHeads, store, type Loaded } from "../data/train/index.ts";
 import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { notAsked } from "./car-check-rules.ts";
@@ -50,7 +50,10 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
     const shared = await sharedHeads(db, repo, rows.entries.filter(({ id }) => asked.includes(id)));
     rows = { ...rows, asksOwn: asked.map((entry) => ({ entry, shared: shared.get(entry) ?? false })) };
   }
-  const { outside, snapshot, expected } = await look(db, rows, o);
+  // Without these the line is not looked at in this step, and nothing else changes.
+  const facts = rows.train.lineLook && !rows.train.paused ? loadLineFacts(db, repo, started).catch((e: unknown) => o.log(`merge train ${repo}: whether to look at the line is not known: ${String(e)}`)) : undefined;
+  const [{ outside, snapshot, expected }, line] = await Promise.all([look(db, rows, o), facts]);
+  if (line) snapshot.line = line;
   const reads = { ...rows.reads, ...knownReads(outside.prs) };
   const seen: Result[] = [
     ...newTips(rows, outside), ...Object.entries(knownReads(outside.prs)).flatMap(([id, read]) => (rows!.reads[Number(id)]?.at === read.at ? [] : [{ is: "read", entry: Number(id), read } as const])),
@@ -157,8 +160,8 @@ export function brokenBy(s: Snapshot, actions: readonly Action[], now: number): 
 function nextAt(rows: Rows, actions: readonly Action[], now: number): number | null {
   const waiting = rows.entries.filter((e) => e.state === "waiting").map((e) => e.admittedAt);
   const times = [
-    // The read of a red car changes nothing here: the hold on it, which another process may take over, brings no step on.
-    ...rows.waits.filter(({ what }) => !what.startsWith("job:car read:")).map((w) => w.nextAt), ...(actions.some((a) => "wait" in a && a.wait !== null) ? [now + 30_000] : []),
+    // The read of a red car and the look at the line change nothing here: the hold on them, which another process may take over, brings no step on.
+    ...rows.waits.filter(({ what }) => !what.startsWith("job:car read:") && !what.startsWith("job:line look:")).map((w) => w.nextAt), ...(actions.some((a) => "wait" in a && a.wait !== null) ? [now + 30_000] : []),
     ...(waiting.length ? [Math.max(...waiting) + SETTLE_MS[0], Math.min(...waiting) + SETTLE_MS[1]] : []),
   ].filter((at) => at > now);
   return times.length ? Math.min(...times) : null;

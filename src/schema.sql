@@ -4406,7 +4406,7 @@ CREATE INDEX IF NOT EXISTS train_verdicts_at ON train_verdicts(repo, at);
 CREATE TABLE IF NOT EXISTS train_jobs (
   repo TEXT NOT NULL,
   key TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('build', 'resolution', 'diagnosis', 'car check', 'car read')),
+  kind TEXT NOT NULL CHECK (kind IN ('build', 'resolution', 'diagnosis', 'car check', 'car read', 'line look')),
   input TEXT NOT NULL,
   requested_at INTEGER NOT NULL,
   result TEXT,

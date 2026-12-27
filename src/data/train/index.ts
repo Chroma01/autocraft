@@ -5,4 +5,5 @@ export { admit, deliver, retireAll, setEngine, store } from "./store.ts";
 export { loadTrainHealth, type TrainHealth } from "./health.ts";
 export { loadBlames } from "./blames.ts";
 export { atHead, loadOwnWork, sharedHeads, SHADOW_ACTION } from "./own.ts";
+export { carDetails, lastLooks, lineRows, loadLineFacts, type DayCar, type DayExit, type LineRows, type StoredLook } from "./line-look.ts";
 export { claimWaits, holdJobs, jobWait, keepResults, noteCall, waitedFor } from "./jobs.ts";

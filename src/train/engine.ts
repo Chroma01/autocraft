@@ -237,6 +237,15 @@ export async function setCarCheck(db: Db, repo: string, mode: "off" | "watch" | 
 export async function carReadOf(db: Db, repo: string): Promise<"off" | "watch" | "on"> {
   return (await storedConfig(db, [settingKey(REPO_SETTINGS.mergeCarRead.name, repo)])).repo(repo).mergeCarRead;
 }
+/** Whether a model looks at the repo's whole merge line when a car fails or landings slow down (src/train/line-look.ts). */
+export async function lineLookOf(db: Db, repo: string): Promise<"off" | "watch"> {
+  return (await storedConfig(db, [settingKey(REPO_SETTINGS.mergeLineLook.name, repo)])).repo(repo).mergeLineLook;
+}
+export async function setLineLook(db: Db, repo: string, mode: "off" | "watch", by: string): Promise<void> {
+  const was = await lineLookOf(db, repo);
+  await saveSettings(db, [{ key: REPO_SETTINGS.mergeLineLook.name, repo, value: mode === "off" ? null : mode }], by, { action: "merge-line-look", target: repo, details: { was, mode } });
+  await wakeMergeLane(db, repo, iso(Date.now()));
+}
 export async function setCarRead(db: Db, repo: string, mode: "off" | "watch" | "on", by: string): Promise<void> {
   if (mode === "on") throw new Error("the merge train cannot act on what the car read says yet: use watch, which stores and logs its answers");
   const was = await carReadOf(db, repo);

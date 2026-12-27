@@ -1,7 +1,7 @@
 // Dependencies between tracked repos and items (src/deps): `repo_deps` (a default branch's pins on tracked repos), `pr_deps`
 // (an open PR head's manifests), `item_links` (the mirror found that an item waits on another one) and the live autorepins
 // whose task names its upstream (`tasks.trigger.upstream`).
-// reads: mirror.repos, mirror.main_ci (through mirror.fragments.mainHeadsOf), for loadConsumers
+// reads: mirror.repos, mirror.main_ci (through mirror.fragments.mainHeadsOf), for loadConsumers; mirror.items (through mirror.fragments.openItem), for openPrPins
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -9,7 +9,7 @@ import { itemDomain } from "../../db/domains.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import type { DepPin } from "../../deps/reader.ts";
 import { pinsInherited } from "../../deps/policy.ts";
-import { mainHeadsOf } from "../mirror/fragments.ts";
+import { mainHeadsOf, openItem } from "../mirror/fragments.ts";
 
 type Key = { repo: string; number: number };
 const refOf = (repo: string, number: number): string => `${repo}#${number}`;
@@ -90,6 +90,13 @@ export async function loadPrDeps(db: Db, keys: readonly Key[]): Promise<Map<stri
 
 /** loadPrDeps' statement. */
 export const prDepsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) => queryDb(db).k.selectFrom("pr_deps as d").select(kx.cols("pr_deps", "d")).where(kx.refIn(db, "d", pairs));
+
+/** What the open PRs of a repo pin, by number, as last read of each. 1 statement. */
+export async function openPrPins(db: Db, repo: string): Promise<Map<number, DepPin[]>> {
+  const rows = await queryDb(db).all(queryDb(db).k.selectFrom("pr_deps as d").select(["d.number", "d.pins"]).where("d.repo", "=", repo).where("d.pins", "<>", "[]")
+    .where((eb) => openItem(eb, "d.repo", "d.number", { kind: "pr" })), { label: "deps.openPrPins" });
+  return new Map(rows.map((r) => [Number(r.number), parse<DepPin[]>(r.pins, [])]));
+}
 
 /** Adds the rows of prDepsQuery to `out`, by ref. */
 export function prDepsFrom(rows: readonly { repo: string; number: number; head: string | null; ecosystems: string; pins: string; note: string | null; read_at: string | null; fail_head: string | null; fails: number; failed_since: string | null; failed_at: string | null }[], out = new Map<string, PrDeps>()): Map<string, PrDeps> {

@@ -316,6 +316,8 @@ export const REPO_SETTINGS = {
   mergeCarCheck: reg<"off" | "watch" | "on">("merge_car_check", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
   /** Whether a model says why a red car of the new train failed: `watch` stores and logs its answer, and the train does not use it. `on` is not built yet and counts as `watch`. */
   mergeCarRead: reg<"off" | "watch" | "on">("merge_car_read", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
+  /** Whether a model looks at the repo's whole merge line when a car of the new train fails or landings slow down: `watch` stores its answer, and nothing uses it. */
+  mergeLineLook: reg<"off" | "watch">("merge_line_look", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" ? r : "off")),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /**
@@ -387,6 +389,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeExpected() { return at(REPO_SETTINGS.mergeExpected) as ExpectedCheck[]; },
     get mergeCarCheck() { return at(REPO_SETTINGS.mergeCarCheck) as "off" | "watch" | "on"; },
     get mergeCarRead() { return at(REPO_SETTINGS.mergeCarRead) as "off" | "watch" | "on"; },
+    get mergeLineLook() { return at(REPO_SETTINGS.mergeLineLook) as "off" | "watch"; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get reviewTakeoverHours() { return at(REPO_SETTINGS.reviewTakeoverHours) as number; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },

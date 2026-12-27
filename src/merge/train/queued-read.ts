@@ -1,5 +1,5 @@
 // A model call without tools that a merge train queues and looks at until it ends: who broke a car (culprit.ts), why a car failed
-// (src/train/car-read.ts).
+// (src/train/car-read.ts), what holds the whole line up (src/train/line-look.ts).
 import { callQueue } from "../../agents/call.ts";
 import { finishCallRun } from "../../agents/runs.ts";
 import { ensurePrompts } from "../../data/prompts/index.ts";
@@ -10,7 +10,7 @@ import { peekCall } from "../../remote/calls.ts";
 import { callLevel } from "../../remote/level.ts";
 import { tierOfModel } from "../../remote/mode.ts";
 
-type ReadPrompt = "merge.culprit" | "merge.car-read";
+type ReadPrompt = "merge.culprit" | "merge.car-read" | "merge.line-look";
 
 /**
  * Queued for the item core's merge step, not for the job that queues it: the job ends with its pass and the call outlives it. The PRs route
@@ -44,4 +44,14 @@ export async function lookAtRead<T>(db: Db, id: number, parse: (text: string) =>
   await finishCallRun(db, o);
   if (o.state === "failed") return { state: "failed", error: o.error };
   return { state: "done", answer: parse(o.text) ?? null };
+}
+
+/** Looks at a queued read every `every` ms until it ends, or until `stop`. A string: why there is no answer. */
+export async function waitForRead<T>(look: () => Promise<QueuedRead<T>>, stop: number, every: number): Promise<{ answer: T } | string> {
+  for (;; await new Promise((next) => setTimeout(next, every))) {
+    const read = await look();
+    if (read.state === "failed") return `the call failed: ${read.error.slice(0, 300)}`;
+    if (read.state === "done") return read.answer === null ? "the reply could not be read" : { answer: read.answer };
+    if (Date.now() >= stop) return "the call did not end in time";
+  }
 }
