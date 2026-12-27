@@ -138,7 +138,7 @@ function apply(old: Snapshot, acts: Action[]): Snapshot {
 /** The same rows with no answer from outside to anything. */
 function blind(s: Snapshot): Snapshot {
   const none = (record: object) => Object.fromEntries(Object.keys(record).map((key) => [key, unknown]));
-  const tips = s.tips.map((one) => ({ ...one, pull: unknown, checks: unknown, conflict: unknown, behind: unknown }));
+  const tips = s.tips.map((one) => ({ ...one, pull: unknown, checks: unknown, conflict: unknown, behind: unknown, inDefault: unknown }));
   return { ...s, train: { ...s.train, strict: unknown }, tips, prs: none(s.prs), head: unknown, rooted: unknown };
 }
 
@@ -1498,16 +1498,24 @@ test("a PR that lands on its own CI has one try: what keeps it from landing then
   for (const more of [{ own: { 1: known(own({ tip: { ...own().tip, conflict: known(true) } })) } }, { train: { ...s.train, strict: known(true) } }, { train: { ...s.train, paused: true } }])
     assert.deepEqual(pick(step({ ...s, ...more }), "merge"), []);
 
-  const landing = (more: { checks?: Check[]; pull?: Tip["pull"]; last?: Wait["last"]; due?: boolean; own?: Snapshot["own"] }): Snapshot => {
+  const landing = (more: { checks?: Check[]; pull?: Tip["pull"]; last?: Wait["last"]; due?: boolean; own?: Snapshot["own"]; there?: Tip["inDefault"]; hidden?: number }): Snapshot => {
     const now = apply(s, acts);
-    return { ...now, own: more.own, tips: [tip("sha1", more.checks ?? ran("ok"), { pull: more.pull ?? theirs })], waits: now.waits.map((wait) => ({ ...wait, last: more.last ?? null, nextAt: more.due ? NOW : wait.nextAt })) };
+    const waits = now.waits.map((wait) => ({ ...wait, last: more.last ?? null, nextAt: more.due ? NOW : wait.nextAt }));
+    if (more.hidden) waits.push({ ...tried(undefined, "pull:sha1", NOW - more.hidden * MIN), toldAt: NOW });
+    return { ...now, own: more.own, tips: [tip("sha1", more.checks ?? ran("ok"), { pull: more.hidden ? unknown : more.pull ?? theirs, inDefault: more.there ?? known(false) })], waits };
   };
   const cases: [string, Parameters<typeof landing>[0], string[]][] = [
     ["the merge is under way", {}, []],
     ["GitHub refused it", { last: { is: "refused", text: "a review is missing" } }, ["cars"]],
-    ["it has newer commits", { pull: pullIn("closed") }, ["cars"]],
-    ["its CI ran again and failed", { checks: ran("ok", ["t1"]) }, ["cars"]],
-    ["its CI hangs", { checks: ran("runs") }, ["cars"]],
+    ["it has newer commits", { due: true, pull: pullIn("closed") }, ["cars"]],
+    ["its CI ran again and failed", { due: true, checks: ran("ok", ["t1"]) }, ["cars"]],
+    ["its CI hangs", { due: true, checks: ran("runs") }, ["cars"]],
+    ["it may not land any more, and GitHub may still carry out the merge", { checks: ran("runs"), last: { is: "unknown", text: "502" } }, []],
+    ["GitHub still shows it open, and the default branch has it", { due: true, checks: ran("runs"), there: known(true) }, ["landed"]],
+    ["GitHub has not shown it for a while", { due: true, hidden: 10 }, []],
+    ["GitHub has not shown it for long, and the default branch lacks it", { due: true, hidden: 40 }, ["cars"]],
+    ["GitHub has not shown it for long, and the default branch has it", { due: true, hidden: 40, there: known(true) }, ["landed"]],
+    ["GitHub has not shown it for long, and the default branch cannot be read", { due: true, hidden: 40, there: unknown }, []],
     ["GitHub did not answer, and nothing has changed", { due: true, own: { 1: known(own()) } }, ["merge"]],
     ["its CI was not read yet", { due: true }, []],
     ["the default branch changed its file meanwhile", { due: true, own: { 1: known(own({ since: ["a"] })) } }, ["cars"]],

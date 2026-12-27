@@ -81,6 +81,13 @@ function pullOf(tip: Tip, answer: Answer<Pulls>, branch: string): Found {
   return { pull: known({ number: node.number, state, openedAt: Date.parse(node.createdAt), lacked, ...(turned ? { turned } : {}) }), clashes: node.mergeable === "CONFLICTING", node };
 }
 
+/** Whether the default branch has this commit. One that GitHub does not have is in the history of no commit that GitHub has. */
+async function inDefault({ git }: Reach, sha: string, head: Answer<Commit>): Promise<Answer<boolean>> {
+  if (head.is !== "known") return head;
+  const holds = await git.contains(head.value.sha, sha);
+  return holds.is === "refused" && (await git.have([sha])).get(sha)?.is === "refused" ? known(false) : holds;
+}
+
 /** The same for a commit that lands without a car: its pull request is read by number, since many branches may have the commit. */
 function foundOwn(tip: Tip, answer: Answer<OwnPull>, branch: string): Found {
   const pull = pullOfOwn(answer, tip.sha, branch), before = tip.pull.is === "known" ? tip.pull.value : null;
@@ -188,7 +195,7 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>, now: num
     const pull = await withLacked(reach, tip, found, state.behind, rows.train.branch);
     // A run that has ended keeps its result, also while GitHub does not answer.
     const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;
-    return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state, ...(touches?.length && { touches }) }];
+    return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state, ...(touches?.length && { touches }), ...(theirs(tip) !== null && { inDefault: await inDefault(reach, tip.sha, head) }) }];
   })));
   return tips.map((tip) => read.get(tip.sha) ?? tip);
 }

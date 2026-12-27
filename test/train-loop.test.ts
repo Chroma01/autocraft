@@ -213,7 +213,7 @@ test("a process that dies after the intents, at any step, changes nothing about 
 
 /** The world as `outside` has it with fresh reads of the PRs, and what is read of those whose own CI passed. */
 const withOwn = (parts: Parts): Parts["world"] => ({ read: async (rows, now) => ({
-  ...await parts.world.read(rows, now), prs: Object.fromEntries(rows.entries.map((e) => [e.id, known({ ...prRead(e, now), hold: rows.standing[e.id]?.hold ?? null, approval: rows.standing[e.id]?.approval ?? "stands" as const })])), ...(rows.asksOwn && { own: Object.fromEntries(rows.asksOwn.map(({ entry, shared }) => { const { pr, sha } = rows.entries.find(({ id }) => id === entry)!; return [entry, known(ownOf(sha, pr, { shared }))]; })) }),
+  ...await parts.world.read(rows, now), prs: Object.fromEntries(rows.entries.map((e) => [e.id, known({ ...prRead(e, now), hold: rows.standing[e.id]?.hold ?? null, approval: rows.standing[e.id]?.approval ?? "stands" as const })])), ...(rows.asksOwn && { own: Object.fromEntries(rows.asksOwn.map(({ entry, shared }) => { const { pr, sha } = rows.entries.find(({ id }) => id === entry)!; return [entry, known(ownOf(sha, pr, { shared: shared === true }))]; })) }),
 }) });
 
 test("a PR that lands on its own CI lands once, wherever the process stops", async () => {
@@ -243,12 +243,13 @@ test("a push, a hold or a withdrawn approval in the last second keeps a PR from 
   ];
   for (const { name, reads, writes, puts, lands } of cases) {
     current?.close();
-    const w = await setup([1], "new"), { gh, parts } = outside(), sha = hash("pr"), pull = { head: sha, state: "OPEN" }, sent: string[] = [];
+    const w = await setup([1], "new"), { gh, parts } = outside(), sha = hash("pr"), head = hash("main"), pull = { head: sha, state: "OPEN" }, sent: string[] = [];
     await w.db.prepare("UPDATE item_state SET merge_head = ?, accepted_head = ?, wait_detail = ?").run(sha, sha, JSON.stringify({ head: sha, running: [], failed: [] }));
     await w.db.prepare("UPDATE items SET head_oid = ?").run(sha);
     await w.db.prepare("UPDATE outside_reads SET head = ?").run(sha);
     const exec: Reach["exec"] = async (cmd, args) => {
       const what = `${cmd} ${args.join(" ")}`;
+      if (/git\/ref\/heads\/main$/.test(what)) return { code: 0, stdout: JSON.stringify({ object: { sha: head } }), stderr: "" };
       sent.push(what);
       if (!/-X PUT .*pulls\/1\/merge/.test(what)) return { code: 0, stdout: "{}", stderr: "" };
       await writes?.(w, pull);
@@ -261,10 +262,10 @@ test("a push, a hold or a withdrawn approval in the last second keeps a PR from 
       await reads?.(w, pull);
       return { repository: { own: { number: 1, state: pull.state, headRefOid: pull.head, baseRefName: "main", isCrossRepository: true } } };
     } };
-    const reach = { db: w.db, exec, querier, git: { repo: "app" }, log: () => {} } as unknown as Reach, own = withOwn(parts), others: string[] = [];
+    const reach = { db: w.db, exec, querier, git: { repo: "app", contains: async () => known(true), commitOf: async (at: string) => known({ sha: at, tree: "t" }), keepHead: async () => {} }, log: () => {} } as unknown as Reach, own = withOwn(parts), others: string[] = [];
     const world = { read: async (rows: Rows, now: number) => {
       const seen = await own.read(rows, now), state = pull.head !== sha ? "closed" as const : pull.state === "MERGED" ? "merged" as const : "open" as const;
-      return { ...seen, tips: seen.tips.map((tip) => (tip.sha === sha ? { ...ownOf(sha, 1).tip, checks: known(ownOf(sha, 1).checks), pull: known({ number: 1, state, openedAt: 1, lacked: known("content" as const), theirs: true as const }) } : tip)) };
+      return { ...seen, head: known({ sha: head, tree: "t" }), tips: seen.tips.map((tip) => (tip.sha === sha ? { ...ownOf(sha, 1).tip, checks: known(ownOf(sha, 1).checks), pull: known({ number: 1, state, openedAt: 1, lacked: known("content" as const), theirs: true as const }) } : tip)) };
     } };
     const real = actOf({ reach, writer: { mint: async () => "ghs_app" } });
     const act: Act = { perform: async (actions, rows, now, wake) => {
@@ -379,7 +380,7 @@ test("the shadow judges once whether a PR that landed alone, or one that waits, 
     asked.push(rows.asksOwn);
     return { ...await read(rows, now), own: Object.fromEntries((rows.asksOwn ?? []).map(({ entry, shared, onto }) => {
       const { sha } = rows.entries.find(({ id }) => id === entry)!;
-      return [entry, known(ownOf(sha, entry, { shared, onto: onto ?? "main1", since: late.has(sha) ? [sha] : [] }))];
+      return [entry, known(ownOf(sha, entry, { shared: shared === true, onto: onto ?? "main1", since: late.has(sha) ? [sha] : [] }))];
     })) };
   } };
   const own = async () => (await w.db.prepare("SELECT target, details FROM audit WHERE action = 'merge-train-shadow' AND target <> 'app' ORDER BY target").all<{ target: string; details: string }>())

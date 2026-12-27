@@ -5,7 +5,7 @@ import { graph, type Reach } from "./ask.ts";
 import { checksOf, readAttempts, statusPart, type Ran, type Statuses } from "./checks-read.ts";
 import { withRequired } from "./expected.ts";
 import { known, unknown } from "./git.ts";
-import type { Rows } from "./io.ts";
+import type { Rows, Shared } from "./io.ts";
 import { testedOnto } from "./logs.ts";
 import { notPassed } from "./own.ts";
 import type { Answer, Commit, Own, Pull, Tip } from "./types.ts";
@@ -42,7 +42,7 @@ export async function readOwn(reach: Reach, rows: Rows, asked: NonNullable<Rows[
   })));
 }
 
-async function readOne(reach: Reach, rows: Rows, { sha, shared }: { sha: string; shared: boolean }, base: Answer<string>, said: Answer<OwnPull>, statuses: Answer<Statuses>, against: Against): Promise<Answer<Own>> {
+async function readOne(reach: Reach, rows: Rows, { sha, shared }: { sha: string; shared: Shared }, base: Answer<string>, said: Answer<OwnPull>, statuses: Answer<Statuses>, against: Against): Promise<Answer<Own>> {
   if (base.is !== "known") return base;
   const pull = pullOfOwn(said, sha, rows.train.branch), onto = base.value;
   if (said.is !== "known" || pull.is !== "known") return pull as Answer<never>;
@@ -58,7 +58,7 @@ async function readOne(reach: Reach, rows: Rows, { sha, shared }: { sha: string;
     const ran = app === "github-actions" ? attempts.filter(({ attempt, event }) => event === "pull_request" && attempt.state === "success") : [];
     return ran.length ? [{ name, app, ran }] : [];
   });
-  const own = { head: headRefOid, base: baseRefName, turned: !!pull.value.turned, shared, checks, pulled: passed.map(({ name }) => name), onto, files: files.value };
+  const own = { head: headRefOid, base: baseRefName, turned: !!pull.value.turned, shared: shared === true, checks, pulled: passed.map(({ name }) => name), onto, files: files.value };
   const required = recalledRequired(rows.repo)?.names ?? rows.expected.required ?? [];
   const train = { ...rows.train, expected: withRequired(rows.train.expected, [...required], [{ checks: known(checks) }]) };
   // The logs are long: they are read only where the answer turns on them.
@@ -66,7 +66,7 @@ async function readOne(reach: Reach, rows: Rows, { sha, shared }: { sha: string;
   const tested = isWanted ? await oldestTested(reach, sha, onto, passed.filter((check) => train.expected.some((want) => want.name === check.name && want.app === check.app)).flatMap(({ ran }) => ran)) : known({ tested: null });
   if (tested.is !== "known") return tested;
   const [since, stands] = await Promise.all([reach.git.changed(tested.value.tested ?? sha, onto), against(commit.value, onto, mergeable === "CONFLICTING")]);
-  return since.is === "known" ? known({ ...own, ...tested.value, since: since.value, tip: { ...commit.value, pull, ...stands }, from: from.value }) : since;
+  return since.is === "known" ? known({ ...own, ...tested.value, shared: shared === true || (isWanted && shared === "closed" && !tested.value.tested), since: since.value, tip: { ...commit.value, pull, ...stands }, from: from.value }) : since;
 }
 
 /**

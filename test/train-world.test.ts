@@ -13,7 +13,7 @@ import type { Reach } from "../src/train/ask.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { addResolution } from "../src/data/landing/index.ts";
 import { loadOwnIntegration } from "../src/data/merge/index.ts";
-import { admit, claimWaits, jobWait, load, setEngine, store } from "../src/data/train/index.ts";
+import { admit, claimWaits, jobWait, load, setEngine, sharedHeads, store } from "../src/data/train/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { idlePrs } from "../src/item/auto-rule.ts";
 import { planLabels } from "../src/labels/plan.ts";
@@ -25,7 +25,7 @@ import { decide } from "../src/train/decide.ts";
 import { anyPathFits } from "../src/core/path-globs.ts";
 import { mergeCommitsAllowed } from "../src/train/parts.ts";
 import { attemptsOf } from "../src/train/checks-read.ts";
-import { carBranch, type Rows } from "../src/train/io.ts";
+import { carBranch, type Rows, type Shared } from "../src/train/io.ts";
 import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
 import { pinOnlyOf, pinsOf, setByCar } from "../src/train/pins.ts";
@@ -793,7 +793,7 @@ test("a PR lands on its own CI only when every check succeeded for the pull requ
   const before = s.commit("refs/heads/main", { "early.txt": "1\n" }, s.base), tested = s.commit("refs/heads/main", { "between.txt": "1\n" }, before), stranger = s.commit("refs/heads/other", { "x.txt": "1\n" }, s.base);
   s.commit("refs/heads/main", { "late.txt": "1\n", "sub/Cargo.lock": "1\n" }, tested);
   type Case = {
-    files?: string[]; runs?: { name?: string; conclusion?: string | null; event?: string; tested?: string | null; /** The head that its log names. */ of?: string }[]; pull?: Partial<Pull>; shared?: boolean; maySkip?: boolean; rode?: boolean; others?: number; paths?: string[]; readAt?: number;
+    files?: string[]; runs?: { name?: string; conclusion?: string | null; event?: string; tested?: string | null; /** The head that its log names. */ of?: string }[]; pull?: Partial<Pull>; shared?: Shared; maySkip?: boolean; rode?: boolean; others?: number; paths?: string[]; readAt?: number;
   };
   let id = 0, seenLast: { rows: Rows; entry: Entry; own: Own } | null = null;
   const said = async (o: Case): Promise<string> => {
@@ -808,7 +808,7 @@ test("a PR lands on its own CI only when every check succeeded for the pull requ
       return run ? ok(run.tested ? `2026-01-01T00:00:00Z HEAD is now at 1234567 Merge ${run.of} into ${run.tested}\n2026-01-01T00:00:01Z HEAD is now at 7654321 Merge ${entry.sha} into ${s.main()}\n` : "2026-01-01T00:00:00Z nothing\n") : null;
     };
     const others = Array.from({ length: o.others ?? 0 }, (_, i): Entry => ({ ...entry, id: 1000 + i, pr: 2000 + i }));
-    const rows: Rows = { ...s.rowsOf([entry, ...others]), asksOwn: [{ entry: entry.id, shared: !!o.shared }] };
+    const rows: Rows = { ...s.rowsOf([entry, ...others]), asksOwn: [{ entry: entry.id, shared: o.shared ?? false }] };
     rows.train.expected = [{ name: "test", app: "github-actions", usualMs: 60_000, ...(o.maySkip && { maySkip: true }) }, ...(o.paths ? [{ name: "docs", app: "github-actions", usualMs: 60_000, paths: o.paths }] : [])];
     const seen = await worldOf(s.reach).read(rows, NOW), answer = ownLanding({ ...rows, ...seen }, entry, o.readAt ?? NOW);
     seenLast = { rows, entry, own: value(seen.own![entry.id]) };
@@ -828,6 +828,8 @@ test("a PR lands on its own CI only when every check succeeded for the pull requ
     ["a check for its files is not there", { paths: ["own.*"] }, /no success of docs/],
     ["it was for another branch for a while", { pull: { turns: true } }, /another branch/],
     ["a second PR has the same commit", { shared: true }, /another pull request/],
+    ["a closed PR had the same commit, and the log says what was tested", { shared: "closed" }, /^yes$/],
+    ["a closed PR had the same commit, and the log does not say what was tested", { shared: "closed", runs: [{ tested: null }] }, /another pull request/],
     ["it has newer commits", { pull: { head: s.base } }, /not the approved commit/],
     ["it was in a car", { rode: true }, /in a car before/],
     ["three wait", { others: 2 }, /^yes$/],
@@ -854,15 +856,23 @@ test("a PR lands on its own CI only when every check succeeded for the pull requ
   const car: Car = { id: "c1", kind: "train", parent: null, members: [entry.id], tip: { sha, tree: own.tip.tree }, createdAt: NOW, replaces: null, on: own.from.sha, sync: null, pin: null, base: own.from, state: "landing", endCause: null };
   assert.equal(own.from.sha, s.base);
   const { asksOwn: _, ...landing } = { ...rows, entries: [riding], cars: [car], tips: [tipOfOwn(own, rows.train)] };
-  const state = async () => { const { pull: found } = value({ is: "known", value: (await worldOf(s.reach).read(landing, NOW)).tips.find((tip) => tip.sha === sha)! }); return [value(found)!.number, value(found)!.state]; };
-  const merge = () => new TrainWrites(s.reach, landing, { mint: async () => "t" }).merge({ do: "merge", why: "", car: "c1", pull: entry.pr, sha, over: [], onto: null, wait: "w" });
-  assert.deepEqual(await state(), [entry.pr, "open"]);
+  const seen = async () => (await worldOf(s.reach).read(landing, NOW)).tips.find((tip) => tip.sha === sha)!;
+  const state = async () => { const found = value((await seen()).pull)!; return [found.number, found.state]; };
+  const merge = (onto = s.main()) => new TrainWrites(s.reach, landing, { mint: async () => "t" }).merge({ do: "merge", why: "", car: "c1", pull: entry.pr, sha, over: [], onto, wait: "w" });
+  assert.deepEqual([await state(), (await seen()).inDefault], [[entry.pr, "open"], known(false)]);
   pull!.head = s.base;
   assert.deepEqual([await state(), (await merge()).is], [[entry.pr, "closed"], "refused"], "a push is seen");
   pull!.head = sha;
   await approve(s.w, entry.pr);
   s.github.calls.length = 0;
+  assert.deepEqual([(await merge(last)).is, pull!.state], ["unknown", "OPEN"], "the default branch moved after it was judged");
   assert.equal((await merge()).is, "known");
   assert.deepEqual([pull!.state, await state(), s.github.calls.filter((what) => /-X |git push|pr create|run (rerun|cancel)/.test(what)).length], ["MERGED", [entry.pr, "merged"], 1], "the merge is all that is written");
   assert.equal((await merge()).is, "known", "a merge whose answer was lost is found done");
+  s.github.pulls = [];
+  assert.deepEqual([(await seen()).pull.is, (await seen()).inDefault], ["unknown", known(true)], "the default branch tells when GitHub does not show the pull request");
+  await s.w.pr(entry.pr, { head: sha });
+  await s.w.pr(778, { head: sha });
+  await s.w.db.prepare("UPDATE items SET state = 'CLOSED' WHERE number = 778").run();
+  assert.deepEqual(await sharedHeads(s.w.db, "app", [entry]), new Map([[entry.id, "closed"]]));
 });

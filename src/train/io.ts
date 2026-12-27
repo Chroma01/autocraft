@@ -5,6 +5,9 @@ import type { Expected } from "./expected.ts";
 import type { Told } from "./told.ts";
 import type { Action, Answer, Car, Entry, Job, OutboxRow, PrRead, Snapshot, Tip, Verdict } from "./types.ts";
 
+/** Whether a commit is the head of a second PR of the repo. "Closed": all others are closed. */
+export type Shared = boolean | "closed";
+
 /** What the rows say, read in one wave. `tips` are as last stored: every commit the snapshot is to have, with the last answers. */
 export type Rows = Pick<Snapshot, "train" | "entries" | "weights" | "culprits" | "cars" | "tips" | "verdicts" | "jobs" | "waits" | "told" | "landedToday" | "leftovers"> & {
   repo: string;
@@ -31,10 +34,10 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "weights" | "culprits" |
   /** The step only ends what is under way: no job is started. */
   cleaning?: true;
   /**
-   * The entries whose own commit is read too (Snapshot.own). `shared`: it is the head of a second open PR. `onto`: the commit of the default
+   * The entries whose own commit is read too (Snapshot.own). `shared`: it is the head of a second PR, open or "closed". `onto`: the commit of the default
    * branch it is judged against; missing: the head.
    */
-  asksOwn?: { entry: number; shared: boolean; onto?: string }[];
+  asksOwn?: { entry: number; shared: Shared; onto?: string }[];
 };
 
 /** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was, and the head when it has the tree that a live car stands on. */

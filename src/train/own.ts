@@ -44,7 +44,7 @@ export function ownAlone(s: Pick<Snapshot, "train" | "prs" | "own">, entry: Entr
   const own = answer.value;
   if (own.head !== entry.sha) return car(`its head is ${own.head}, not the approved commit`);
   if (own.base !== branch || own.turned) return car("it was for another branch, which its CI may have tested it with");
-  if (own.shared) return car("its commit is the head of another pull request too");
+  if (own.shared) return car("its commit is or was the head of another pull request too");
   const why = notPassed(own, s.train);
   if (why) return car(why);
   if (entry.state !== "landed" && read?.is === "known" && mergedOutside(read.value, branch)) return car("it is merged already");

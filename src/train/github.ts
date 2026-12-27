@@ -270,6 +270,12 @@ export class TrainWrites {
     };
     const land = async (): Promise<Answer<null>> => {
       if (over.length) return this.landOver(sha, onto, entries, send);
+      if (own) {
+        // It was judged by what the default branch changed up to `onto`. GitHub's merge cannot name that head, so it is read once more.
+        const head = await readHead(this.reach, this.rows);
+        if (head.is !== "known") return unknown(`the default branch could not be read before the merge: ${head.is === "refused" ? head.reason : head.why}`);
+        if (head.value.sha !== onto) return unknown("the default branch moved after the pull request was judged");
+      }
       const result = await send((still) => ghMergeTrain(this.w, still, exec, { repo, number: pull, sha }));
       return result.is === "known" ? this.said(result.value) : result;
     };

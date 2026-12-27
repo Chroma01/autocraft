@@ -4,14 +4,21 @@ import { stillFails } from "./checks.ts";
 import { landingBar } from "./eligible.ts";
 import { isDirect } from "./io.ts";
 import { ownAlone } from "./own.ts";
+import { isLong } from "./retry.ts";
 import { baseUnknown, entryOf, isOut, mayTry, no, pullOf, readOf, riders, tell, yes, type View } from "./view.ts";
 
-/** A merge was asked for: did it happen? The pull request's own state is the only proof. */
+/** Whether the default branch has the commit of a car that lands without being one: GitHub may still show its pull request open. */
+function isThere(v: View, { car, tip }: View["line"][number]): boolean {
+  if (!isDirect(car, v.s.entries)) return false;
+  return yes(tip?.inDefault) || yes(readOf(v, car.members[0]!)?.inDefault);
+}
+
+/** A merge was asked for: did it happen? The pull request's own state is the proof, and for a contributor's commit the default branch too. */
 export function finishLanding(v: View): boolean {
-  const merged = v.line.findLastIndex(({ tip }) => pullOf(tip)?.state === "merged");
+  const merged = v.line.findLastIndex((one) => pullOf(one.tip)?.state === "merged" || isThere(v, one));
   if (merged >= 0) {
     const cars = v.line.slice(0, merged + 1).map(({ car }) => car);
-    v.acts.push({ do: "landed", cars: cars.map((car) => car.id), why: `the pull request of ${cars.at(-1)?.tip.sha} is merged` });
+    v.acts.push({ do: "landed", cars: cars.map((car) => car.id), why: `${cars.at(-1)?.tip.sha} is merged` });
     for (const id of cars.flatMap((car) => riders(v, car))) {
       const [entry, read] = [entryOf(v, id), readOf(v, id)];
       if (!entry || !read || read.state === "merged" || read.head === entry.sha) continue;
@@ -22,15 +29,21 @@ export function finishLanding(v: View): boolean {
   const at = v.line.findIndex(({ car }) => car.state === "landing" || isDirect(car, v.s.entries));
   const landing = v.line[at];
   if (!landing) return false;
-  if (landing.tip?.pull.is !== "known") return true;
   // One that lands on a PR's own CI is never tested here: it ends, and its PR goes by car.
   const own = isDirect(landing.car, v.s.entries) ? entryOf(v, landing.car.members[0]!) : undefined;
-  const back = (why: string) => v.acts.push(own
-    ? { do: "cars", retire: [{ car: landing.car.id, cause: "not landed" }], insert: [], waiting: riders(v, landing.car), losses: 0, why }
-    : { do: "car state", car: landing.car.id, to: "testing", why });
   const last = v.s.waits.find((one) => one.what === `merge:${landing.car.id}`)?.last;
-  const rule = mayLand(v, at);
   const due = mayTry(v, `merge:${landing.car.id}`);
+  const back = (why: string) => {
+    if (!own) v.acts.push({ do: "car state", car: landing.car.id, to: "testing", why });
+    // GitHub may still carry out a merge whose answer nobody has. Once the merge is due again, this step's read of the pull request shows it.
+    else if (due || last?.is === "refused") v.acts.push({ do: "cars", retire: [{ car: landing.car.id, cause: "not landed" }], insert: [], waiting: riders(v, landing.car), losses: 0, why });
+  };
+  if (landing.tip?.pull.is !== "known") {
+    // GitHub may never show it again, as when its author's account is gone. Then only the default branch can tell.
+    if (own && no(landing.tip?.inDefault) && isLong(v.s.waits.find(({ what }) => what === `pull:${landing.car.tip.sha}`), v.now)) back("GitHub has not shown its pull request for long, and the default branch does not have its commit");
+    return true;
+  }
+  const rule = mayLand(v, at);
   if (last?.is === "refused") back(`GitHub refused the merge: ${last.text}`);
   else if (rule.is === "no") back(own && pullOf(landing.tip)?.state === "closed" ? "its pull request is closed or no longer at the approved commit" : rule.why);
   else if (rule.is === "stale") readAgain(v, `read:${landing.car.id}`, `car ${landing.car.id}`, rule.entries);

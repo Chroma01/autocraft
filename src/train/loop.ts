@@ -48,7 +48,7 @@ export async function step(db: Db, repo: string, o: StepOptions): Promise<Step |
   const isNext = asked.length > 0 && ready.length > 0;
   if (asked.length && !isNext) {
     const shared = await sharedHeads(db, repo, rows.entries.filter(({ id }) => asked.includes(id)));
-    rows = { ...rows, asksOwn: asked.map((entry) => ({ entry, shared: shared.has(entry) })) };
+    rows = { ...rows, asksOwn: asked.map((entry) => ({ entry, shared: shared.get(entry) ?? false })) };
   }
   const { outside, snapshot, expected } = await look(db, rows, o);
   const reads = { ...rows.reads, ...knownReads(outside.prs) };

@@ -11,6 +11,7 @@ import { trainPass } from "../merge/train/pass.ts";
 import { itemId } from "../item/contract.ts";
 import { shownRepo } from "../owners.ts";
 import { decide } from "./decide.ts";
+import type { Shared } from "./io.ts";
 import { lineOf, look, step } from "./loop.ts";
 import { ownLanding, WAITING_MAX, type OwnLanding } from "./own.ts";
 import { mergeCommitsAllowed, serviceParts, type Parts } from "./parts.ts";
@@ -155,7 +156,7 @@ async function shadow(db: Db, repo: string, parts: Parts, log: (line: string) =>
   if (!loaded || (!own && !loaded.candidates.length)) return;
   const [candidates, { landed, judged, shared }] = await db.together(() => Promise.all([
     cleared(db, repo, loaded.candidates, parts.now(), false),
-    own ? loadOwnWork(db, repo, loaded.candidates, parts.now() - LANDED_MS, JUDGED_MAX) : { landed: [], judged: new Set<string>(), shared: new Set<string>() },
+    own ? loadOwnWork(db, repo, loaded.candidates, parts.now() - LANDED_MS, JUDGED_MAX) : { landed: [], judged: new Set<string>(), shared: new Map<string, Shared>() },
   ]));
   if (!candidates.length && !landed.length) return;
   const known = shadowReads.get(repo) ?? new Map<string, PrRead>();
@@ -168,7 +169,7 @@ async function shadow(db: Db, repo: string, parts: Parts, log: (line: string) =>
     ...loaded, entries: [...entries, ...alone.map(({ entry }) => entry)], train: { ...loaded.train, version: 1 },
     standing: Object.fromEntries(entries.map((e) => [e.id, { hold: null, approval: "stands" as const, newer: null }])),
     reads: Object.fromEntries(entries.flatMap((e) => { const read = known.get(atHead(e)); return read ? [[e.id, read]] : []; })),
-    asksOwn: [...alone.map(({ entry, onto, shared }) => ({ entry: entry.id, shared, onto })), ...asked.map((e) => ({ entry: e.id, shared: shared.has(atHead(e)) }))],
+    asksOwn: [...alone.map(({ entry, onto, shared }) => ({ entry: entry.id, shared, onto })), ...asked.map((e) => ({ entry: e.id, shared: shared.get(atHead(e)) ?? false }))],
   };
   const { snapshot } = await look(db, rows, parts), now = parts.now();
   const judge = (e: Entry, others: Entry[]) => ownLanding({ ...snapshot, entries: others }, e, now);

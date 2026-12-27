@@ -355,7 +355,7 @@ export class Sim {
     if (own) {
       const pull = this.ownPull(own, at), isOld = pull.state === "merged" ? 0 : (this.seenPull.get(sha) ?? 0);
       if (pull.state === "merged") this.seenPull.set(sha, 1);
-      return { sha, tree, behind, pull: isOld ? unknown("older than what we know") : known(pull), checks: known(this.world.checks(sha, at)), conflict: known(this.world.apart(commit.has, this.world.head(at).has)) };
+      return { sha, tree, behind, pull: isOld ? unknown("older than what we know") : known(pull), checks: known(this.world.checks(sha, at)), conflict: known(this.world.apart(commit.has, this.world.head(at).has)), inDefault: head.is === "known" ? known(this.world.contains(head.value, sha)) : head };
     }
     const [found, run] = [this.world.pull(sha, at), this.world.runs.get(sha)];
     const lacked: Pull["lacked"] = this.faults.hits("clone", this.faults.nth("clone"), this.now) ? unknown("not in this clone") : known(this.world.lacked(sha, at));

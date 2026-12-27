@@ -78,13 +78,15 @@ export type Tip = Commit & {
   behind: Answer<"nothing" | "commits" | "content">;
   /** For each list of `paths` in Train.expected: whether the car changes a file that fits, against the default branch when that was at `head`. None: not known. */
   touches?: { paths: string[]; head: string; any: boolean }[];
+  /** Whether the default branch has it, as read in this step. Only of a commit that lands without a car (Pull.theirs), and never stored. */
+  inDefault?: Answer<boolean>;
 };
 
 /** What is known of an entry's own commit and its pull request, for a landing without a car (own.ts). */
 export type Own = {
   /** The PR now: its head, the branch it is for, and whether it was ever for another one. */
   head: string; base: string; turned: boolean;
-  /** The commit is the head of a second open PR too: a run may be of that one. */
+  /** The commit is the head of a second PR too, and a run may be of that one: it is open, or it was and no log says what was tested. */
   shared: boolean;
   checks: Check[];
   /** The names of the Actions checks that succeeded in a run for the event `pull_request`. */

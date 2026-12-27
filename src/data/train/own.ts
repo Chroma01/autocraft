@@ -3,6 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemId } from "../../item/contract.ts";
+import type { Shared } from "../../train/io.ts";
 
 export const SHADOW_ACTION = "merge-train-shadow";
 /** The key of a PR at one commit. */
@@ -10,20 +11,24 @@ export const atHead = ({ pr, sha }: { pr: number; sha: string }): string => `${p
 export type LandedAlone = { pr: number; sha: string; /** The default branch's head that it landed on. */ onto: string; at: number; shared: boolean };
 
 const headsOf = (eb: any, repo: string) => eb.selectFrom("items as o").where("o.repo", "=", repo).where("o.kind", "=", "pr");
-const sameHead = (db: Db, repo: string, of: readonly { sha: string }[]) => queryDb(db).all(headsOf(queryDb(db).k as any, repo).select(["o.number", "o.head_oid"]).where("o.state", "=", "OPEN")
+const sameHead = (db: Db, repo: string, of: readonly { sha: string }[]) => queryDb(db).all(headsOf(queryDb(db).k as any, repo).select(["o.number", "o.head_oid", "o.state"])
   .where(kx.inList(db, "o.head_oid", of.map(({ sha }) => sha))), { label: "train.sameHead" }) as Promise<Record<string, any>[]>;
-const isTwin = (twins: readonly Record<string, any>[]) => ({ pr, sha }: { pr: number; sha: string }) => twins.some((r) => r.head_oid === sha && Number(r.number) !== pr);
+const twinOf = (all: readonly Record<string, any>[], { pr, sha }: { pr: number; sha: string }): Shared => {
+  const twins = all.filter((r) => r.head_oid === sha && Number(r.number) !== pr);
+  return twins.some((r) => r.state === "OPEN") || (twins.length > 0 && "closed");
+};
 
-/** Which of these entries, by id, share their commit with a second open PR. */
-export async function sharedHeads(db: Db, repo: string, entries: readonly { id: number; pr: number; sha: string }[]): Promise<Set<number>> {
-  return new Set(entries.filter(isTwin(await sameHead(db, repo, entries))).map(({ id }) => id));
+/** Whether these entries, by id, share their commit with a second PR. */
+export async function sharedHeads(db: Db, repo: string, entries: readonly { id: number; pr: number; sha: string }[]): Promise<Map<number, Shared>> {
+  const twins = await sameHead(db, repo, entries);
+  return new Map(entries.map((entry) => [entry.id, twinOf(twins, entry)]));
 }
 
 /**
  * The PRs that the old train landed without a car since `since` and that no row of the audit log judges at that commit, oldest first; and by
- * `atHead` which of `waiting` have such a row, and which share their commit with a second open PR. 3 statements in one wave.
+ * `atHead` which of `waiting` have such a row, and whether they share their commit with a second PR. 3 statements in one wave.
  */
-export async function loadOwnWork(db: Db, repo: string, waiting: readonly { pr: number; sha: string }[], since: number, limit: number): Promise<{ landed: LandedAlone[]; judged: Set<string>; shared: Set<string> }> {
+export async function loadOwnWork(db: Db, repo: string, waiting: readonly { pr: number; sha: string }[], since: number, limit: number): Promise<{ landed: LandedAlone[]; judged: Set<string>; shared: Map<string, Shared> }> {
   const q = queryDb(db), k = q.k as any, from = new Date(since).toISOString();
   type R = Record<string, any>;
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
@@ -45,6 +50,6 @@ export async function loadOwnWork(db: Db, repo: string, waiting: readonly { pr: 
   return {
     landed: landed.map((r) => ({ pr: Number(r.number), sha: r.commit_sha, onto: r.base_sha, at: Date.parse(r.updated_at), shared: !!Number(r.shared) })),
     judged: new Set(waiting.filter(({ pr, sha }) => rows.some((r) => r.target === itemId({ repo, number: pr }) && String(r.details).includes(`"head":"${sha}"`))).map(atHead)),
-    shared: new Set(waiting.filter(isTwin(twins)).map(atHead)),
+    shared: new Map(waiting.map((one) => [atHead(one), twinOf(twins, one)])),
   };
 }
