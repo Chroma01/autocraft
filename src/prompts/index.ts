@@ -940,7 +940,7 @@ Reply with ONLY one JSON object, no Markdown:
 {{information}}
 </information>`,
   output: `One JSON object: {"causes": [{"failures", "cause", "prs", "commits", "why", "evidence": [{"at", "shows"}], "confidence", "next_step": {"action", "pr", "instruction"}, "step_confidence", "missing"}]}.`,
-  validation: `${CLAUDE_RESULT} The reply must be exactly one JSON object with a list of causes (src/merge/train/car-read-ask.ts). A cause that names a failure, a pull request or a commit that the call was not shown, or that has no kind of the list or no confidence from 0 to 1, counts as unknown; no other pull request takes the place of a wrong one.`,
+  validation: `${CLAUDE_RESULT} The reply must be exactly one JSON object with a list of causes (src/merge/train/car-read-ask.ts). A cause that names a failure, a pull request or a commit that the call was not shown, that names no failure, that blames a pull request of the train and names none of its own, or that has no kind of the list or no confidence from 0 to 1, counts as unknown; no other pull request takes the place of a wrong one.`,
   limits: { perCall: 1, attempts: 2, timeoutSeconds: 600 },
   extra: [{ label: "Run", value: "Queued by the merge train, once per car whose CI ended with failures, in a repo whose car read is on (merge car-read); the train does not wait for it; on any Task Runner that takes it; no tools" }],
 };

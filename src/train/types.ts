@@ -1,5 +1,5 @@
 // The objects of the merge train, what one step knows, and what it can do. All rows belong to one repository; times are ms.
-import type { CarReadAnswer, CarReadFailure } from "../merge/train/car-read-ask.ts";
+import type { CarReadAnswer, CarReadFailure, CarReadNames } from "../merge/train/car-read-ask.ts";
 
 /** What the outside said. Unknown is every answer that is not a complete yes or no, also one older than what we know. */
 export type Answer<T> = { is: "known"; value: T } | { is: "refused"; reason: string } | { is: "unknown"; why: string };
@@ -96,6 +96,8 @@ export type CarChecked = {
   task: number;
 };
 
+/** The model call that a read of a red car has made, and what its reply is read against: another process goes on with it (car-read.ts). */
+export type CarReadCall = { call: number } & CarReadNames;
 /**
  * What the read of a red car came to (car-read.ts). `failures`: what the ids in the answer stand for. `answer` null: there is none, for the
  * reason in `why`. `call`: the model call (remote_calls.id), null when none was made.
@@ -140,8 +142,8 @@ export type Job = { key: string; requestedAt: number } & (
   | { kind: "diagnosis"; input: { sha: string; signature: string; check: string }; result: "verdict written" | null }
   /** `on`: the commit the car's entries stand on, so the files they change are on..sha. */
   | { kind: "car check"; input: { sha: string; on: string }; result: CarChecked | null }
-  /** Why the car with this tip failed. It stays wanted when the car is gone. */
-  | { kind: "car read"; input: { sha: string }; result: CarRead | null }
+  /** Why the car with this tip failed. It stays wanted when the car is gone. `asked` is no part of its key. */
+  | { kind: "car read"; input: { sha: string; asked?: CarReadCall }; result: CarRead | null }
 );
 
 /** Comments (`pr` set) and notices to the maintainers. The key is unique, so each is sent once. */

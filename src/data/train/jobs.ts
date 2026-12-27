@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
 import type { Result } from "../../train/io.ts";
+import type { CarReadCall, Job } from "../../train/types.ts";
 import { maker } from "./cars.ts";
 import { load } from "./load.ts";
 import { store } from "./store.ts";
@@ -38,6 +39,12 @@ export async function waitedFor(db: Db, repo: string, keys: readonly string[]): 
   const q = queryDb(db);
   const rows = await q.all((q.k as any).selectFrom("train_waits").select("what").where("repo", "=", repo).where("what", "in", keys.map(jobWait)), { label: "train.waited-for" });
   return new Set(rows.map((row: any) => String(row.what).slice(JOB.length)));
+}
+
+/** Notes the model call of a car's read in its job while that is open. 1 statement. */
+export async function noteCall(db: Db, repo: string, { key, input }: Extract<Job, { kind: "car read" }>, asked: CarReadCall): Promise<void> {
+  const note = maker(db, repo).update("train_jobs", "key", [{ key, input: JSON.stringify({ ...input, asked }) }], { key: "text", input: "text" }, (eb) => ({ input: eb.ref("v.input") }), (q) => q.where("train_jobs.result", "is", null));
+  await retryRows(db, () => queryDb(db).batch(note));
 }
 
 /** Writes what a job came to, whichever step runs beside it. The first result stands. False: other steps were first each time, so its tries are not written. */

@@ -7,8 +7,8 @@ import { scrub } from "../runner/scrub.ts";
 import { plain } from "./car-logs.ts";
 import { buildErrors } from "./logs.ts";
 
-/** A failed attempt of a check. `names`: what failed in it, empty when the log names nothing. `log`: of its failed steps, or why there is none. */
-export type FailedJob = { check: string; attempt: number; state: string; names: string[]; log: { text: string } | { missing: string }; startedAt: number | null; endedAt: number | null };
+/** A failed attempt of a check. `names`: what failed in it, empty when the log names nothing. `log`: of its failed steps (`cut`: only their end), or why there is none. */
+export type FailedJob = { check: string; attempt: number; state: string; names: string[]; log: { text: string; cut?: boolean } | { missing: string }; startedAt: number | null; endedAt: number | null };
 export type Place = { file: string; line: number | null };
 /** `jobs`: the attempts that show it. `check`: of the first. */
 export type Seen = { check: string; test: string | null; checks: string[]; jobs: string[]; text: string; places: Place[] };
@@ -17,8 +17,11 @@ export type Seen = { check: string; test: string | null; checks: string[]; jobs:
 export const FAILURES_MAX = 60;
 /** Characters of all the failures' texts together, and of one at most and at least. */
 const TEXTS = 40_000, TEXT_MAX = 2600, TEXT_MIN = 500;
-/** Characters of a line that are looked at for what it is, and that are kept of one and of a whole failure: the two values of an assertion can be long. */
+/** Characters of a line that are looked at for what it is, and that are read of the lines of one failure together: the two values of an assertion can be long. */
 const HEAD = 500, OWN = 100_000;
+/** Characters of one credential at most. */
+const SECRET = 4000;
+const LINE_CUT = " [the rest of this line is cut]";
 /** Mentions of one name that are compared, and lines after each. */
 const MENTIONS = 20, BLOCK = 80;
 /** Errors of a build that are looked at in one log. */
@@ -36,7 +39,25 @@ export const leafOf = (name: string): string => (/^[\w:]+$/.test(name) ? name.sp
 /** The file that a name begins with, as node:test's and those of a build's errors do. */
 const fileIn = (name: string): string | null => repoPath(/^(\S+?): /.exec(name)?.[1] ?? "");
 
-const linesOf = (text: string): string[] => plain(text).split("\n").map((line) => line.slice(0, OWN));
+const linesOf = (text: string): string[] => plain(text).split("\n").map((line) => line.slice(0, OWN + 1));
+
+/**
+ * At most the first `max` characters, without credentials. They are looked for before the text is cut, since one that was cut does not
+ * look like one: the word that the end cuts goes, or as much of it as a credential may have.
+ */
+export function clean(text: string, max: number, rest: string): string {
+  if (text.length <= max) return scrub(text);
+  const some = scrub(text.slice(0, max)), word = Math.max(some.lastIndexOf(" "), some.lastIndexOf("\n"));
+  return `${some.slice(0, Math.max(word, some.length - SECRET, 0))}${rest}`;
+}
+/** What a log or GitHub calls a test or a job. */
+export const cleanName = (name: string): string => clean(name, 2000, "…");
+
+/** These lines without credentials. Long ones share what the others leave, so that none takes the room of those after it. */
+function cleanLines(lines: readonly string[]): string {
+  const long = lines.filter((line) => line.length > HEAD).length, max = Math.max(HEAD, Math.floor((OWN - (lines.length - long) * HEAD) / Math.max(1, long)));
+  return scrub(lines.map((line) => (line.length > max ? clean(line, max, LINE_CUT) : line)).join("\n"));
+}
 
 /** A long text keeps its start and its end; of an assertion's two values it keeps the part around their first difference. */
 export function shorten(text: string, max: number): string {
@@ -49,14 +70,8 @@ export function shorten(text: string, max: number): string {
   while (at < a.length && a[at] === b[at]) at++;
   const room = Math.floor(max * 0.35), from = Math.max(0, at - Math.floor(room / 3));
   const near = (value: string) => `${from > 0 ? `${value.slice(0, 100)} [...] ` : ""}${value.slice(from, from + room)}${value.length > from + room ? " [...]" : ""}`;
-  return `${cut(lines.slice(0, left).join("\n"), Math.floor(max * 0.25))}\n left (length ${a.length}): ${near(a)}\nright (length ${b.length}): ${near(b)}\n(both are cut around their first difference, at character ${at})`;
-}
-
-/** Credentials are looked for before a text is cut, since one that was cut does not look like one: a word that is cut here goes. */
-function clean(text: string): string {
-  if (text.length < OWN) return scrub(text);
-  const cut = text.slice(0, OWN);
-  return scrub(cut.slice(0, Math.max(cut.lastIndexOf(" "), cut.lastIndexOf("\n"), 0)));
+  const where = a !== b ? `both are cut around their first difference, at character ${at}` : "both are the same as far as they were read";
+  return `${cut(lines.slice(0, left).join("\n"), Math.floor(max * 0.25))}\n left (length ${a.length}): ${near(a)}\nright (length ${b.length}): ${near(b)}\n(${where})`;
 }
 
 /** The lines that begin at `from`, up to where the runner goes on. */
@@ -101,7 +116,7 @@ function errorsOf(lines: readonly string[], names: ReadonlySet<string>): Map<str
 }
 
 /** `gate: failure`, `"result": "failure"`, `gate=failure`: how a job was found to have ended. */
-const ENDED = /^\W*([\w.-]+)"?\s*[:=]\s*"?(\w+)"?,?$/, HOW = /^(?:result|conclusion|outcome|status)$/i;
+const ENDED = /^\W*(\w[\w.-]*)"?\s*[:=]\s*"?(\w+)"?,?$/, HOW = /^(?:result|conclusion|outcome|status)$/i;
 /**
  * Whether a job without a failure of its own only says how the jobs before it ended: it names jobs that failed, all of them are among these
  * failures and had ended when it began, and its one error is its exit code. What names something else may be a failure that nobody else shows.
@@ -120,7 +135,7 @@ export function onlyRepeats(job: FailedJob, jobs: readonly FailedJob[]): boolean
 /** The end of a log is the runner's own clean-up: what failed stands before its first error line. */
 function bareText(lines: readonly string[]): string {
   const at = lines.findIndex((line) => line.startsWith("##[error]")), end = at < 0 ? lines.length : at + 3;
-  return lines.slice(Math.max(0, end - 3 - BARE_LINES), end).filter((line) => line.trim() && !/^##\[(?:end)?group/.test(line)).map((line) => line.slice(0, 300)).join("\n").slice(-BARE_CHARS);
+  return cleanLines(lines.slice(Math.max(0, end - 3 - BARE_LINES), end)).split("\n").filter((line) => line.trim() && !/^##\[(?:end)?group/.test(line)).map((line) => (line.length > 300 ? `${line.slice(0, 300)} [...]` : line)).join("\n").slice(-BARE_CHARS);
 }
 
 /** The places that these lines name, first named first. `x/../` is how Rust names a file that another one mounts. */
@@ -135,6 +150,8 @@ export function placesIn(lines: readonly string[]): Place[] {
   }
   return [...found.values()];
 }
+
+const isCut = (jobs: readonly FailedJob[]): boolean => jobs.some(({ log }) => "cut" in log && log.cut);
 
 /** Every failure of these jobs once, with the jobs that show it; and the names of those over FAILURES_MAX. Each job's first ones come first, so that no job hides another's. */
 export function failuresOf(jobs: readonly FailedJob[]): { seen: Seen[]; more: string[] } {
@@ -156,10 +173,10 @@ export function failuresOf(jobs: readonly FailedJob[]): { seen: Seen[]; more: st
     for (const [name, text] of [...errors, ...blocksOf(lines, open.filter((name) => !errors.has(name)))]) said.set(name, text);
   }
   const textOf = (one: (typeof order)[number]): string => {
-    const own = one.test === null ? one.jobs.map((job) => bare.get(job)).find(Boolean) : said.get(one.test)?.filter((line) => !NOISE.test(line.slice(0, HEAD))).join("\n");
-    if (own?.trim()) return shorten(clean(own), max).toWellFormed().trim();
+    const own = one.test === null ? one.jobs.map((job) => bare.get(job)).find(Boolean) : cleanLines((said.get(one.test) ?? []).filter((line) => !NOISE.test(line.slice(0, HEAD))));
+    if (own?.trim()) return `${shorten(own, max).toWellFormed().trim()}${one.test === null && isCut(one.jobs) ? "\n[this log is too long: only its end was read]" : ""}`;
     const missing = one.jobs.flatMap(({ log }) => ("missing" in log ? [log.missing] : []));
-    return missing.length === one.jobs.length ? `(log not available: ${missing[0]})` : "(the log says nothing more)";
+    return missing.length === one.jobs.length ? `(log not available: ${clean(missing[0]!, 300, "…")})` : isCut(one.jobs) ? "(the log is too long: its end, which was read, says nothing more)" : "(the log says nothing more)";
   };
   return {
     seen: asked.map((one) => {

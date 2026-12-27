@@ -13,6 +13,8 @@ export type CarReadFailure = { id: string; check: string; test: string | null; t
  * shown. `information`: everything else the model sees, cut to the budget and fenced.
  */
 export type CarReadAsk = { ref: string; repo: string; sha: string; failures: CarReadFailure[]; members: number[]; related: number[]; commits: string[]; information: string };
+/** What a reply is read against, without the texts: kept with the call, so that whoever finds it can read its reply. */
+export type CarReadNames = Pick<CarReadAsk, "members" | "related" | "commits"> & { failures: Pick<CarReadFailure, "id" | "check" | "test">[] };
 export type CarReadCause = {
   failures: string[]; cause: "car_pr" | "train_commit" | "incompatible_changes" | "default_branch" | "random" | "unknown"; prs: number[]; commits: string[]; why: string;
   evidence: { at: string; shows: string }[]; confidence: number;
@@ -33,14 +35,19 @@ export const carReadFailures = ({ repo, sha, failures }: CarReadAsk): string => 
   failures: failures.map(({ id, check, test, text, onDefault, below }) => ({ id, job: check, test, text, on_the_default_branch_too: onDefault, in_the_car_below_too: below })),
 }, null, 1).replace(/</g, "\\u003c");
 /** The information as the prompt has it: nothing in it ends its block. */
-export const carReadInformation = ({ information }: CarReadAsk): string => information.replace(/<(?=\s*\/?\s*information\b)/gi, "&lt;");
+export const carReadInformation = ({ information }: CarReadAsk): string => information.replace(/<(?=\s*(?:\/\s*)?information\b)/gi, "&lt;");
+
+// The same answer written differently: "#41" or "41" for 41, "f1" for "F1", "0.9" for 0.9, a commit that ends in "…".
+const numberIn = (v: unknown): unknown => (typeof v === "string" && /^\s*#?\d{1,9}\s*$/.test(v) ? Number(v.replace("#", "")) : v);
+const shareIn = (v: unknown): unknown => (typeof v === "string" && /^\s*(?:0|1|[01]?\.\d+)\s*$/.test(v) ? Number(v) : v);
+const shaIn = (v: unknown): string => (typeof v === "string" ? v.trim().replace(/(?:…|\.{3})$/, "").toLowerCase() : "");
 
 type Raw = Record<string, unknown>;
 const isObject = (v: unknown): v is Raw => typeof v === "object" && v !== null && !Array.isArray(v);
 const listOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 
 /** One cause, held to what the call was asked and shown: a cause that names anything else is unknown, and never another pull request's. */
-function causeOf(raw: Raw, ask: CarReadAsk): CarReadCause {
+function causeOf(raw: Raw, ask: CarReadNames): CarReadCause {
   const strange: string[] = [];
   const kept = <T>(given: unknown, what: string, find: (one: unknown) => T[]): T[] => [...new Set(listOf(given).flatMap((one) => {
     const found = find(one);
@@ -48,35 +55,38 @@ function causeOf(raw: Raw, ask: CarReadAsk): CarReadCause {
     return found;
   }))];
   const shown = new Set([...ask.members, ...ask.related]);
+  const known = (one: unknown) => { const pr = numberIn(one); return isShown(pr) ? [pr] : []; };
   const isShown = (one: unknown): one is number => typeof one === "number" && shown.has(one);
   // The job or the test may stand for the failure's id.
   const failures = kept(raw.failures, "the failure", (one) => {
-    const byId = ask.failures.filter(({ id }) => id === one);
+    const byId = ask.failures.filter(({ id }) => typeof one === "string" && id === one.trim().toUpperCase());
     return (byId.length ? byId : ask.failures.filter(({ check, test }) => one === check || (test !== null && one === test))).map(({ id }) => id);
   });
-  const prs = kept(raw.prs, "the pull request", (one) => (isShown(one) ? [one] : []));
+  const prs = kept(raw.prs, "the pull request", known);
   const commits = kept(raw.commits, "the commit", (one) => {
-    const found = typeof one === "string" && one.length >= SHA_CHARS ? ask.commits.filter((sha) => sha.startsWith(one.toLowerCase())) : [];
+    const name = shaIn(one), found = name.length >= SHA_CHARS ? ask.commits.filter((sha) => sha.startsWith(name)) : [];
     return found.length === 1 ? found : [];
   });
   const next = isObject(raw.next_step) && ACTIONS.includes(raw.next_step.action as string) ? raw.next_step : null;
-  const pr = next?.pr ?? null;
+  const pr = numberIn(next?.pr ?? null);
   if (pr !== null && !isShown(pr)) strange.push(`the pull request ${oneLine(String(pr), 80)}`);
-  const cause = CAUSES.includes(raw.cause as string) ? (raw.cause as CarReadCause["cause"]) : null, confidence = confidenceOf(raw.confidence);
+  const cause = CAUSES.includes(raw.cause as string) ? (raw.cause as CarReadCause["cause"]) : null, confidence = confidenceOf(shareIn(raw.confidence));
   const why = oneLine(raw.why, WHY_CHARS), missing = oneLine(raw.missing, SHORT_CHARS);
   const evidence = listOf(raw.evidence).filter(isObject).slice(0, EVIDENCE_MAX).map(({ at, shows }) => ({ at: oneLine(at, SHORT_CHARS), shows: oneLine(shows, SHORT_CHARS) }));
-  const wrong = strange.length ? `The answer names what it was not shown: ${strange.slice(0, 5).join(", ")}.` : cause === null || confidence === undefined ? "The answer gives no cause or no confidence that can be read." : null;
+  const wrong = strange.length ? `The answer names what it was not shown: ${strange.slice(0, 5).join(", ")}.` : cause === null || confidence === undefined ? "The answer gives no cause or no confidence that can be read."
+    : cause !== "unknown" && !failures.length ? "The answer names no failure."
+    : cause === "car_pr" && !(prs.length && prs.every((one) => ask.members.includes(one))) ? "The answer blames a pull request of the train and names none, or another one." : null;
   if (wrong || cause === null || confidence === undefined) return { failures, cause: "unknown", prs: [], commits: [], why, evidence, confidence: 0, step: null, stepConfidence: 0, missing: `${wrong} ${missing}`.trim() };
   const names = cause !== "random" && cause !== "unknown";
   return {
     failures, cause, prs: names ? prs : [], commits: names ? commits : [], why, evidence, confidence,
     step: next && { action: next.action as NonNullable<CarReadCause["step"]>["action"], pr: isShown(pr) ? pr : null, instruction: oneLine(next.instruction, STEP_CHARS) },
-    stepConfidence: next ? (confidenceOf(raw.step_confidence) ?? 0) : 0, missing,
+    stepConfidence: next ? (confidenceOf(shareIn(raw.step_confidence)) ?? 0) : 0, missing,
   };
 }
 
 /** The reply, or undefined when it is not one JSON object with a list of causes. */
-export function parseCarRead(text: string, ask: CarReadAsk): CarReadAnswer | undefined {
+export function parseCarRead(text: string, ask: CarReadNames): CarReadAnswer | undefined {
   const reply = wholeReplyJson(text) as unknown;
   if (!isObject(reply) || !Array.isArray(reply.causes) || reply.causes.length > CAUSES_MAX || !reply.causes.every(isObject)) return undefined;
   return { causes: reply.causes.map((one) => causeOf(one, ask)) };
