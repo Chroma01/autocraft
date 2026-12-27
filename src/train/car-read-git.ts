@@ -13,12 +13,14 @@ export type Change = {
   hunks: Hunk[] | null;
   /** The diff is too long: `hunks` are those of the closest files alone, or null when these are too long too. */
   partly?: true;
+  /** Hunks that keepHunks left out of `hunks`. */
+  dropped?: number;
   /** Of the pull request that it merged, where the mirror has it: a merge commit may name only the number. */
   title?: string;
 };
 /** What a merge commit has that the automatic merge of its parents has not; null: too long to read. */
 export type Resolution = Hunk[] | null;
-export type Diff = Pick<Change, "hunks" | "partly">;
+export type Diff = Pick<Change, "hunks" | "partly" | "dropped">;
 /** Bytes of diffs that may still be read: of whole ones, and of the closest files of those that are too long. */
 export type Room = { whole: { left: number }; close: { left: number } };
 export const roomOf = (whole: number): Room => ({ whole: { left: whole }, close: { left: whole / 2 } });
@@ -110,6 +112,24 @@ export async function readHunks(git: Git, changes: readonly Change[], room: Room
   }
 }
 const closest = (paths: readonly string[], close: ReadonlySet<string>, only = false): string[] => [...new Set(paths)].filter((path) => close.has(path) || (!only && DEPENDENCIES.test(path) && !LOCK.test(path))).slice(0, 500);
+
+/**
+ * Leaves at most `max` hunks in all of these changes together: first those of the files in `close` and of the manifests, then the others,
+ * and the lockfiles last. Where not all of a kind fit, each change keeps as many as another, or all that it has.
+ */
+export function keepHunks(changes: readonly Diff[], close: ReadonlySet<string>, max: number): void {
+  if (changes.reduce((sum, { hunks }) => sum + (hunks?.length ?? 0), 0) <= max) return;
+  const kindOf = ({ path }: Hunk) => (LOCK.test(path) ? 2 : close.has(path) || DEPENDENCIES.test(path) ? 0 : 1), kept = new Set<Hunk>();
+  const kinds = changes.map(({ hunks }) => { const of: Hunk[][] = [[], [], []]; for (const hunk of hunks ?? []) of[kindOf(hunk)]!.push(hunk); return of; });
+  for (const kind of [0, 1, 2]) for (const [i, own] of kinds.map((of) => of[kind]!).toSorted((a, b) => a.length - b.length).entries()) {
+    for (const hunk of own.slice(0, Math.floor((max - kept.size) / (changes.length - i)))) kept.add(hunk);
+  }
+  for (const one of changes) {
+    const all = one.hunks?.length ?? 0;
+    if (one.hunks) one.hunks = one.hunks.filter((hunk) => kept.has(hunk));
+    if (one.hunks && one.hunks.length < all) one.dropped = all - one.hunks.length;
+  }
+}
 
 /** The hunks between two commits, in `paths` only if given; of a diff that is too long those of the files in `close` and of the manifests. */
 export async function diffOf(git: Git, range: readonly string[], room: Room, close: ReadonlySet<string>, paths: readonly string[] | null = null): Promise<Diff> {

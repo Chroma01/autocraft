@@ -113,6 +113,8 @@ test("the read of a car that is gone goes on, and its answer is stored and logge
   assert.equal(await none({ look: async () => ({ state: "failed", error: "refused" }) }), null);
   assert.equal(await none({ about: async () => ({ is: "unknown", why: "GitHub is away" }) }), "unknown", "it is tried again");
   assert.equal(await none({ about: async () => ({ is: "unknown", why: "GitHub is away" }) }, { ...job, requestedAt: at - 24 * 60 * MIN }), null, "but not for ever");
+  asked.waits = [{ what: "job:read", firstAt: at, tries: 2, nextAt: at, toldAt: null, last: null }];
+  assert.equal(await none({ about: async () => ({ is: "unknown", why: "git fails" }) }), null, "nor more than three times");
 });
 
 test("the call is queued for the car's PRs, with the instructions apart from the data, and its reply is read against what it was asked", async () => {

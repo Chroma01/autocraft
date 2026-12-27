@@ -1,7 +1,7 @@
 // Why a red car failed: one model call for the car with all of its failures (src/merge/train/car-read-ask.ts), keyed by its tip. The answer,
 // or why there is none, is the job's result: it is not asked twice, and the car may be gone by then. The call outlives the process that
 // queued it, so the job notes it, and the process that takes the job up next waits for it.
-import { noteCall } from "../data/train/index.ts";
+import { jobWait, noteCall } from "../data/train/index.ts";
 import { carReadLine, parseCarRead, type CarReadAnswer, type CarReadAsk } from "../merge/train/car-read-ask.ts";
 import { lookAtRead, queueRead, type QueuedRead } from "../merge/train/queued-read.ts";
 import type { Db } from "../db/index.ts";
@@ -15,6 +15,8 @@ import type { Answer, CarRead, CarReadCall, Job } from "./types.ts";
 const LOOK_EVERY_MS = 30_000;
 /** So long after it was asked for, the car's answer is of no use any more. */
 const WAIT_MS = 3 * 60 * 60_000;
+/** Tries to find out about the car. Each may read all of its logs again. */
+const TRIES = 3;
 
 /** What the read needs from outside; tests replace it. */
 export type CarReads = {
@@ -45,8 +47,11 @@ export async function readCar(reach: Reach, rows: Rows, job: Extract<Job, { kind
   let { asked } = job.input;
   if (!asked) {
     const about = await reads.about(reach, rows, sha);
-    // Tried again by the retry rule.
-    if (about.is !== "known") return about;
+    if (about.is !== "known") {
+      // The retry rule counts the tries before this one.
+      const tries = rows.waits.find(({ what }) => what === jobWait(job.key))?.tries ?? 0;
+      return tries + 1 < TRIES ? about : none(`what is known of the car could not be read in ${TRIES} tries: ${about.is === "refused" ? about.reason : about.why}`);
+    }
     if (!about.value) return none("the car is gone, or nothing is known of its failure");
     if (Date.now() >= stop) return none("it could not be asked in time");
     const { members, related, commits, failures } = about.value;

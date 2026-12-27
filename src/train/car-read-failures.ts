@@ -3,6 +3,7 @@
 // name does not grow with how often the log repeats it.
 import { posix } from "node:path";
 import { repoPath } from "../core/failure-locations.ts";
+import { pacer, type Pace } from "../loop-sections.ts";
 import { scrub } from "../runner/scrub.ts";
 import { plain } from "./car-logs.ts";
 import { buildErrors } from "./logs.ts";
@@ -26,6 +27,8 @@ const LINE_CUT = " [the rest of this line is cut]";
 const MENTIONS = 20, BLOCK = 80;
 /** Errors of a build that are looked at in one log. */
 const ERRORS = 5000;
+/** Lines after which the event loop may turn. */
+const PACED = 1000;
 const BARE_LINES = 60, BARE_CHARS = 1500;
 
 /** Where the output of one test ends: a result line of the runner, or the head of the next part. */
@@ -82,11 +85,12 @@ function block(lines: readonly string[], from: number): string[] {
 }
 
 /** What the log says of each of these tests: the part under a line with its name that looks most like the failure. */
-function blocksOf(lines: readonly string[], names: readonly string[]): Map<string, string[]> {
+async function blocksOf(lines: readonly string[], names: readonly string[], pace: Pace): Promise<Map<string, string[]>> {
   // Each line is taken apart once. The longest word of a name leads to the names that have it.
   const byWord = Map.groupBy(names.map((name) => ({ name, leaf: leafOf(name) })), ({ leaf }) => (leaf.match(/\w+/g) ?? []).toSorted((a, b) => b.length - a.length)[0] ?? "");
   const best = new Map<string, { score: number; lines: string[] }>(), mentions = new Map<string, number>();
   for (const [i, line] of lines.entries()) {
+    if (i % PACED === 0) await pace();
     const head = line.slice(0, HEAD);
     for (const word of new Set(head.match(/\w+/g))) for (const { name, leaf } of byWord.get(word) ?? []) {
       const times = mentions.get(name) ?? 0;
@@ -103,11 +107,15 @@ function blocksOf(lines: readonly string[], names: readonly string[]): Map<strin
 }
 
 /** The errors of a build with these names, as compilers and formatters print them. */
-function errorsOf(lines: readonly string[], names: ReadonlySet<string>): Map<string, string[]> {
+async function errorsOf(lines: readonly string[], names: ReadonlySet<string>, pace: Pace): Promise<Map<string, string[]>> {
   const found = new Map<string, string[]>(), isHead = (line: string) => BUILD_ERROR.test(line.slice(0, HEAD));
   const heads: number[] = [];
-  for (let i = 0; i < lines.length && heads.length < ERRORS; i++) if (isHead(lines[i]!)) heads.push(i);
-  for (const at of heads) {
+  for (let i = 0; i < lines.length && heads.length < ERRORS; i++) {
+    if (i % PACED === 0) await pace();
+    if (isHead(lines[i]!)) heads.push(i);
+  }
+  for (const [i, at] of heads.entries()) {
+    if (i % 50 === 0) await pace();
     const end = lines.slice(at + 1, at + 40).findIndex((line) => !line.trim() || isHead(line) || /^\s*warning(?:\[|:)/.test(line));
     const own = lines.slice(at, end < 0 ? at + 40 : at + 1 + end);
     for (const name of buildErrors(own.slice(0, 8).map((line) => line.slice(0, HEAD)).join("\n"))) if (names.has(name) && !found.has(name)) found.set(name, own);
@@ -154,7 +162,7 @@ export function placesIn(lines: readonly string[]): Place[] {
 const isCut = (jobs: readonly FailedJob[]): boolean => jobs.some(({ log }) => "cut" in log && log.cut);
 
 /** Every failure of these jobs once, with the jobs that show it; and the names of those over FAILURES_MAX. Each job's first ones come first, so that no job hides another's. */
-export function failuresOf(jobs: readonly FailedJob[]): { seen: Seen[]; more: string[] } {
+export async function failuresOf(jobs: readonly FailedJob[], pace: Pace = pacer()): Promise<{ seen: Seen[]; more: string[] }> {
   const all = new Map<string, { test: string | null; at: number; jobs: FailedJob[] }>();
   for (const job of jobs) for (const [at, test] of (job.names.length ? job.names : [null]).entries()) {
     const key = test === null ? `\n${job.check}` : test, had = all.get(key);
@@ -166,11 +174,12 @@ export function failuresOf(jobs: readonly FailedJob[]): { seen: Seen[]; more: st
   const said = new Map<string, string[]>(), bare = new Map<FailedJob, string>();
   for (const job of jobs) {
     if (!("text" in job.log)) continue;
+    await pace();
     const lines = linesOf(job.log.text), open = asked.filter((one) => one.test !== null && one.jobs.includes(job) && !said.has(one.test)).map((one) => one.test!);
     if (!job.names.length) bare.set(job, bareText(lines));
     if (!open.length) continue;
-    const errors = errorsOf(lines, new Set(open));
-    for (const [name, text] of [...errors, ...blocksOf(lines, open.filter((name) => !errors.has(name)))]) said.set(name, text);
+    const errors = await errorsOf(lines, new Set(open), pace);
+    for (const [name, text] of [...errors, ...await blocksOf(lines, open.filter((name) => !errors.has(name)), pace)]) said.set(name, text);
   }
   const textOf = (one: (typeof order)[number]): string => {
     const own = one.test === null ? one.jobs.map((job) => bare.get(job)).find(Boolean) : cleanLines((said.get(one.test) ?? []).filter((line) => !NOISE.test(line.slice(0, HEAD))));
@@ -178,15 +187,15 @@ export function failuresOf(jobs: readonly FailedJob[]): { seen: Seen[]; more: st
     const missing = one.jobs.flatMap(({ log }) => ("missing" in log ? [log.missing] : []));
     return missing.length === one.jobs.length ? `(log not available: ${clean(missing[0]!, 300, "…")})` : isCut(one.jobs) ? "(the log is too long: its end, which was read, says nothing more)" : "(the log says nothing more)";
   };
-  return {
-    seen: asked.map((one) => {
-      const file = one.test === null ? null : fileIn(one.test), lines = one.test === null ? [] : said.get(one.test) ?? [];
-      const places = placesIn(lines);
-      return {
-        check: one.jobs[0]!.check, test: one.test, checks: [...new Set(one.jobs.map(({ check }) => check))], jobs: one.jobs.map((job) => `${job.check} (attempt ${job.attempt}, ${job.state})`), text: textOf(one),
-        places: file ? [places.find((place) => place.file === file) ?? { file, line: null }, ...places.filter((place) => place.file !== file)] : places,
-      };
-    }),
-    more: order.slice(FAILURES_MAX).map((one) => one.test ?? one.jobs[0]!.check),
-  };
+  const seen: Seen[] = [];
+  for (const one of asked) {
+    const file = one.test === null ? null : fileIn(one.test), lines = one.test === null ? [] : said.get(one.test) ?? [];
+    const places = placesIn(lines);
+    seen.push({
+      check: one.jobs[0]!.check, test: one.test, checks: [...new Set(one.jobs.map(({ check }) => check))], jobs: one.jobs.map((job) => `${job.check} (attempt ${job.attempt}, ${job.state})`), text: textOf(one),
+      places: file ? [places.find((place) => place.file === file) ?? { file, line: null }, ...places.filter((place) => place.file !== file)] : places,
+    });
+    await pace();
+  }
+  return { seen, more: order.slice(FAILURES_MAX).map((one) => one.test ?? one.jobs[0]!.check) };
 }

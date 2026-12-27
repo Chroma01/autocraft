@@ -10,6 +10,7 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { parseCarRead } from "../src/merge/train/car-read-ask.ts";
 import { failuresOf, onlyRepeats, type FailedJob } from "../src/train/car-read-failures.ts";
+import { keepHunks, type Diff, type Hunk } from "../src/train/car-read-git.ts";
 import { carReadAsk } from "../src/train/car-read-info.ts";
 import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
@@ -114,12 +115,22 @@ test("a job that only says how the jobs before it ended is told from one that ma
   assert.ok(!is(says(), 3) && !is("##[error]Process completed with exit code 1."), "it did not wait for that job, or names none");
 });
 
-test("no log line holds the service up, and a credential in it is hidden wherever the line is cut", () => {
-  const one = (line: string) => failuresOf([{ check: `build ${KEY}`, attempt: 1, state: "failed", names: [`a::${KEY}`], log: { text: `FAIL a::${KEY}\nthread panicked at src/a.rs:1:1:\n${line}\nassertion failed: drag` }, startedAt: 0, endedAt: 1 }]).seen[0]!.text;
-  for (const part of ["secret-", "eyJ-", "a."]) assert.match(one(part.repeat(300_000 / part.length)), /assertion failed: drag/);
+test("no log line holds the service up, and a credential in it is hidden wherever the line is cut", async () => {
+  const one = async (line: string) => (await failuresOf([{ check: `build ${KEY}`, attempt: 1, state: "failed", names: [`a::${KEY}`], log: { text: `FAIL a::${KEY}\nthread panicked at src/a.rs:1:1:\n${line}\nassertion failed: drag` }, startedAt: 0, endedAt: 1 }])).seen[0]!.text;
+  for (const part of ["secret-", "eyJ-", "a."]) assert.match(await one(part.repeat(300_000 / part.length)), /assertion failed: drag/);
   // Wherever the read ends, it cuts one of these.
-  for (const between of [" ", ","]) assert.doesNotMatch(one(`${KEY}${between}`.repeat(5000)), /ghp|a1B2/);
+  for (const between of [" ", ","]) assert.doesNotMatch(await one(`${KEY}${between}`.repeat(5000)), /ghp|a1B2/);
   assert.ok(!onlyRepeats({ check: "c", attempt: 1, state: "failed", names: [], log: { text: `${"-".repeat(499)}\n`.repeat(20_000) }, startedAt: 1, endedAt: 2 }, []));
+});
+
+test("of too many hunks those of the closest files stay, and then as many of one commit as of another", () => {
+  const hunks = (path: string, count: number) => Array.from({ length: count }, (): Hunk => ({ path, text: "@@", isNew: false }));
+  const changes: Diff[] = [{ hunks: [...hunks("a.rs", 5000), ...hunks(SHAPE, 3), ...hunks("Cargo.toml", 1)] }, { hunks: hunks("b.rs", 10) }, { hunks: hunks("c.rs", 5000) }, { hunks: null }];
+  keepHunks(changes, new Set([SHAPE]), 1000);
+  const [first, second, third] = changes.map((one) => one.hunks?.length ?? 0) as [number, number, number], of = (path: string) => changes[0]!.hunks!.filter((one) => one.path === path).length;
+  assert.deepEqual([of(SHAPE), of("Cargo.toml"), second], [3, 1, 10]);
+  assert.ok(first + second + third <= 1000 && first + second + third > 990 && Math.abs(of("a.rs") - third) < 10, `${first} ${third}`);
+  assert.deepEqual(changes.map(({ dropped }) => dropped), [5004 - first, undefined, 5000 - third, undefined]);
 });
 
 test("an open pull request with a huge diff is read where the car failed, and no more than a few processes run at once", async () => {

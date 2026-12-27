@@ -12,13 +12,14 @@ import { consumerVisible } from "../deps/consumers.ts";
 import { mergeApproved } from "../item/contract.ts";
 import { checkFamily } from "../mainci/no-new.ts";
 import type { Exec } from "../github/exec.ts";
+import { nextTurn, pacer } from "../loop-sections.ts";
 import { BatchGit } from "../merge/batch-git.ts";
 import type { CarReadAsk, CarReadFailure } from "../merge/train/car-read-ask.ts";
 import { keyOf, slugOf } from "../owners.ts";
 import type { Reach } from "./ask.ts";
 import { finished, isOnOwnMachine } from "./attempts.ts";
 import { cleanName, failuresOf, onlyRepeats, type FailedJob, type Seen } from "./car-read-failures.ts";
-import { changesOf, DEPENDENCIES, diffOf, literal, LOCK, movesIn, readHunks, resolutionsIn, roomOf, sourcesOf, type Change, type Hunk, type Move, type Room } from "./car-read-git.ts";
+import { changesOf, DEPENDENCIES, diffOf, keepHunks, literal, LOCK, movesIn, readHunks, resolutionsIn, roomOf, sourcesOf, type Change, type Hunk, type Move, type Room } from "./car-read-git.ts";
 import { layout, mergedBy, Rank, said, type Facts, type Item, type Related, type TrainChange, type Upstream } from "./car-read-text.ts";
 import { baseTrees } from "./view.ts";
 import { chainOf } from "./chain.ts";
@@ -43,13 +44,22 @@ const CANDIDATES = 24, SHOWN = 8;
 const REFS = 20;
 /** Bytes of whole diffs: of the train with what the default branch brings, of the dependencies, and of the pull requests outside the car. */
 const TRAIN_DIFFS = 24 * 1024 * 1024, UPSTREAM_DIFFS = 16 * 1024 * 1024, RELATED_DIFFS = 12 * 1024 * 1024;
+/** Hunks that are compared with the failures: of the commits, and of the pull requests outside the car. */
+const RANKED = 12_000, RELATED_RANKED = 3000;
 
 /** Processes that the reads of all cars run at once in this process of the service, and bytes that one of them may write. */
 const PROCESSES = 4, MAX_OUT = 64 * 1024 * 1024;
-const slots = limiter(PROCESSES), turns = limiter(1);
-/** GitHub and git for the read of a car: every process that it starts goes through here. */
+const slots = limiter(PROCESSES), turns = limiter(1), results = limiter(1);
+/**
+ * GitHub and git for the read of a car: every process that it starts goes through here. Each gives its result in a turn of the event loop of
+ * its own, since to take a long one apart is a long piece of work.
+ */
 function bounded(reach: Reach): Reach {
-  const exec: Exec = (cmd, args, opts) => slots(() => reach.exec(cmd, args, { ...opts, maxOut: opts?.maxOut ?? MAX_OUT })), { git } = reach;
+  const { git } = reach, exec: Exec = async (cmd, args, opts) => {
+    const result = await slots(() => reach.exec(cmd, args, { ...opts, maxOut: opts?.maxOut ?? MAX_OUT }));
+    await results(nextTurn);
+    return result;
+  };
   return { ...reach, exec, git: new TrainGit(new BatchGit(exec, dirname(git.git.dir), git.repo), git.repo, git.who, git.command) };
 }
 
@@ -76,13 +86,22 @@ async function failedJobs(reach: Reach, rows: Rows, sha: string): Promise<Answer
     const before = stored.find((check) => check.name === name && check.app === app)?.attempts.find((one) => one.startedAt === attempt.startedAt && one.endedAt === attempt.endedAt)?.failure;
     const log = run ? await failedSteps(reach, sha, run, cap) : unknown(now.is === "known" ? "GitHub has no log of it" : now.is === "refused" ? now.reason : now.why);
     const text = log.is === "known" ? log.value.steps.map(({ tail }) => tail).join("\n") : "", isCut = (log.is === "known" && log.value.cut) || text.length > cap;
-    // A credential may be cut in the first line of an end. The train read the log whole, so its word counts more than that of an end.
-    const had = before?.is === "known" ? before.value : null, failure = log.is === "known" && attempt.state === "failed" && !(isCut && had) ? failureOf(name, log.value) : had;
+    // The train has read the whole log before.
+    let failure = before?.is === "known" ? before.value : null;
+    if (!failure && log.is === "known" && attempt.state === "failed") {
+      await results(nextTurn);
+      failure = failureOf(name, log.value);
+    }
+    // A credential may be cut in the first line of an end.
     const job: FailedJob = { check: name, attempt: attempt.n, state: attempt.state, startedAt: attempt.startedAt, endedAt: attempt.endedAt, names: failure?.tests ?? [], log: log.is === "known" ? isCut ? { text: text.slice(-cap).replace(/^[^\n]*\n/, ""), cut: true } : { text } : { missing: log.is === "refused" ? log.reason : log.why } };
     return { job, isSummary: !!failure?.repeats?.length };
   });
   // A job that only says how others ended is no failure of its own.
-  const every = jobs.map(({ job }) => job), own = jobs.filter(({ job, isSummary }) => !isSummary && !onlyRepeats(job, every));
+  const every = jobs.map(({ job }) => job), own: typeof jobs = [];
+  for (const one of jobs) {
+    if (!one.isSummary && !onlyRepeats(one.job, every)) own.push(one);
+    await nextTurn();
+  }
   return known({ jobs: (own.length ? own : jobs).map(({ job }) => job), unread: found.slice(CHECKS).map(({ name }) => name) });
 }
 
@@ -103,7 +122,7 @@ function stateOf(tips: readonly Tip[], rows: Rows): string {
   return failed.length ? `failed checks: ${failed.slice(0, 8).map((one) => said(cleanName(one))).join("; ")}${failed.length > 8 ? ` and ${failed.length - 8} more` : ""}` : open ? `no check has failed, and ${open} have not ended` : "all its checks passed";
 }
 
-const allHunks = (changes: readonly Change[]): Hunk[] => changes.flatMap(({ hunks }) => hunks ?? []);
+const allHunks = (changes: readonly Pick<Change, "hunks">[]): Hunk[] => changes.flatMap(({ hunks }) => hunks ?? []);
 /** Null: git or GitHub gave no answer. */
 const orNull = <T>(work: Promise<T>): Promise<T | null> => work.catch(() => null);
 
@@ -173,7 +192,7 @@ async function read(reach: Reach, live: Rows, sha: string): Promise<Answer<CarRe
 
 async function ask(reach: Reach, rows: Rows, sha: string, { on, cars, entries }: { on: string; cars: Car[]; entries: Rows["entries"] }, { jobs, unread }: { jobs: readonly FailedJob[]; unread: readonly string[] }): Promise<CarReadAsk> {
   const { db } = reach, { repo } = rows, git = reach.git.git;
-  const { seen, more } = failuresOf(jobs), { sources, searched } = await sourcesOf(git, sha, seen);
+  const pace = pacer(), { seen, more } = await failuresOf(jobs, pace), { sources, searched } = await sourcesOf(git, sha, seen);
   const near = new Set(sources.flatMap((source) => (source ? [source.path] : [])));
 
   const commits = await changesOf(git, ["--reverse", `${on}..${sha}`]);
@@ -208,7 +227,10 @@ async function ask(reach: Reach, rows: Rows, sha: string, { on, cars, entries }:
   const upstreams = await Promise.all(moves.map(({ key, ...move }): Promise<Upstream> | Upstream =>
     !key ? { ...move, missing: "AutoCraft does not know this repository" } : !consumerVisible(repos.get(repo)?.visibility, repos.get(key)?.visibility) ? { ...move, missing: "it is private" }
       : reads++ >= UPSTREAMS ? { ...move, missing: "too many dependencies move" } : upstreamOf(reach, move, key, upstreamRoom, near)));
-  const rank = new Rank(seen, sources, near, [...allHunks(commits), ...upstreams.flatMap((one) => ("missing" in one ? [] : allHunks(one.changes)))]);
+  const movesOf = new Map<string, Move[]>();
+  for (const { sha: one, hunks } of commits) { movesOf.set(one, movesIn(hunks ?? [])); await pace(); }
+  keepHunks([...commits, ...main ?? [], ...upstreams.flatMap((one) => ("missing" in one ? [] : one.changes))], near, RANKED);
+  const rank = await Rank.of(seen, sources, near, [...allHunks(commits), ...upstreams.flatMap((one) => ("missing" in one ? [] : allHunks(one.changes)))], pace);
   const merged = [
     ...[...last.flatMap((one) => one.changes), ...main ?? [], ...[...brought.values()].flat()].map((one) => ({ repo, one })),
     ...upstreams.flatMap((upstream, i) => ("missing" in upstream ? [] : upstream.changes.map((one) => ({ repo: moves[i]!.key!, one })))),
@@ -224,7 +246,7 @@ async function ask(reach: Reach, rows: Rows, sha: string, { on, cars, entries }:
   const changes: TrainChange[] = commits.map((one) => {
     const entry = one.parents.length > 1 ? entryOf.get(one.parents[1]!) : undefined, item = entry && items.get(refKey(repo, entry.pr)), at = car + 1;
     if (one.sha === cars[car]?.tip.sha) car++;
-    return { ...one, car: Math.min(at, cars.length), pr: entry ? (item ? itemOf(item) : { number: entry.pr, title: "", body: "", author: "?" }) : null, moves: movesIn(one.hunks ?? []), resolution: resolutions?.has(one.sha) ? resolutions.get(one.sha)! : [], ...(!isOwn(one) && { brought: brought.get(one.sha) ?? null, isBroughtCut: brought.get(one.sha)?.length === SYNC_COMMITS }) };
+    return { ...one, car: Math.min(at, cars.length), pr: entry ? (item ? itemOf(item) : { number: entry.pr, title: "", body: "", author: "?" }) : null, moves: movesOf.get(one.sha)!, resolution: resolutions?.has(one.sha) ? resolutions.get(one.sha)! : [], ...(!isOwn(one) && { brought: brought.get(one.sha) ?? null, isBroughtCut: brought.get(one.sha)?.length === SYNC_COMMITS }) };
   });
   const base = rows.tips.filter(({ tree }) => baseTrees(cars).includes(tree)), below = cars.slice(0, -1).flatMap(({ tip }) => rows.tips.filter((one) => one.sha === tip.sha));
   const failures: CarReadFailure[] = seen.map((one, i) => ({ id: `F${i + 1}`, check: cleanName(one.check), test: one.test === null ? null : cleanName(one.test), text: one.text, onDefault: failsIn(base, one), below: failsIn(below, one) }));
@@ -233,7 +255,7 @@ async function ask(reach: Reach, rows: Rows, sha: string, { on, cars, entries }:
     cars: cars.map((one) => ({ sha: one.tip.sha, prs: one.members.flatMap((id) => entries.find((entry) => entry.id === id)?.pr ?? []), state: stateOf(rows.tips.filter((tip) => tip.sha === one.tip.sha), rows) })),
     contained: entries.filter((entry) => !first.includes(entry.sha)).map(({ pr }) => pr),
   };
-  const numbers = [...members], { information, commits: shown, landed } = layout(facts, rank);
+  const numbers = [...members], { information, commits: shown, landed } = await layout(facts, rank);
   return { ref: `${repo}#${numbers.join("+")}`, repo, sha, failures, members: numbers, related: [...new Set([...related.map(({ number }) => number), ...landed])].filter((number) => !members.has(number)), commits: shown, information };
 }
 
@@ -261,10 +283,13 @@ async function relatedTo(reach: Reach, rows: Rows, on: string, members: Readonly
   const inLine = new Set(rows.entries.filter(({ state }) => state === "waiting" || state === "riding").map(({ pr }) => pr));
   const room = roomOf(RELATED_DIFFS), scoreOf = (item: { number: number }) => found.get(Number(item.number))!.score;
   // The closest first, while there is room.
-  const all = await mapLimit(open.toSorted((a, b) => scoreOf(b) - scoreOf(a)), PROCESSES, async (item) => {
+  const all: Related[] = await mapLimit(open.toSorted((a, b) => scoreOf(b) - scoreOf(a)), PROCESSES, async (item) => {
     const { hunks, partly } = (have.get(item.head_oid!)?.is === "known" ? await orNull(diffOf(git.git, [`${on}...${item.head_oid}`], room, near)) : null) ?? { hunks: null };
-    const { score, why } = found.get(Number(item.number))!, row = states.get(refKey(repo, Number(item.number)));
-    return { score: score + rank.top({ hunks, title: item.title ?? "", subject: "" }), pr: { ...itemOf(item), approved: inLine.has(Number(item.number)) || (!!row && mergeApproved(row)), inLine: inLine.has(Number(item.number)), why: [...why], moves: movesIn(hunks ?? []), hunks, ...(partly && { partly }) } };
+    const { why } = found.get(Number(item.number))!, row = states.get(refKey(repo, Number(item.number)));
+    return { ...itemOf(item), approved: inLine.has(Number(item.number)) || (!!row && mergeApproved(row)), inLine: inLine.has(Number(item.number)), why: [...why], moves: movesIn(hunks ?? []), hunks, ...(partly && { partly }) };
   });
-  return { related: all.toSorted((a, b) => b.score - a.score).slice(0, SHOWN).map(({ pr }) => pr), hidden: Math.max(0, all.length - SHOWN) + Math.max(0, found.size - CANDIDATES) };
+  keepHunks(all, near, RELATED_RANKED);
+  await rank.weigh(allHunks(all));
+  const scored = all.map((pr) => ({ pr, score: scoreOf(pr) + rank.top({ ...pr, subject: "" }) }));
+  return { related: scored.toSorted((a, b) => b.score - a.score).slice(0, SHOWN).map(({ pr }) => pr), hidden: Math.max(0, all.length - SHOWN) + Math.max(0, found.size - CANDIDATES) };
 }
