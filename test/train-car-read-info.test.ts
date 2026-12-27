@@ -107,5 +107,5 @@ test("a train too large for the budget keeps every commit's files, and the diff 
   assert.ok(ask.information.length + ask.failures[0]!.text.length < 320_000, String(ask.information.length));
   for (const [n, { pr }] of prs.entries()) assert.match(ask.information, new RegExp(`merge of pull request #${pr} .*\nfiles: .*part_${n}\\.rs`));
   assert.match(ask.information, /^ \+ {4}canvas\.drag\(2\);/m);
-  assert.match(ask.information, /more hunks of this diff are not shown/);
+  assert.match(ask.information, /hunk cut, \d+ more characters/);
 });

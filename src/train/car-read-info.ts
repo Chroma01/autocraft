@@ -105,7 +105,7 @@ async function upstreamOf(reach: Reach, move: Move, key: string): Promise<Upstre
 async function readMessages(reach: Reach, upstream: Upstream, key: string | null, rank: Rank, items: ReadonlyMap<string, { body: string | null }>): Promise<void> {
   if ("missing" in upstream || !key) return;
   const git = new BatchGit(reach.exec, dirname(reach.git.git.dir), key);
-  const close = upstream.changes.map((one) => ({ one, score: rank.top(one.hunks) })).filter(({ score }) => score > 0).toSorted((a, b) => b.score - a.score).slice(0, UPSTREAM_CLOSE);
+  const close = upstream.changes.map((one) => ({ one, score: rank.top(one) })).filter(({ score }) => score > 0).toSorted((a, b) => b.score - a.score).slice(0, UPSTREAM_CLOSE);
   for (const { one } of close) {
     const said = await orNull(git.must(["log", "-n", "50", "--format=%B", ...(one.parents[0] ? [`${one.parents[0]}..${one.sha}`] : [one.sha])])) ?? one.body;
     upstream.messages.set(one.sha, `${items.get(refKey(key, mergedBy(one.subject) ?? 0))?.body ?? ""}\n${said}`.trim());
@@ -240,7 +240,7 @@ async function relatedTo(reach: Reach, rows: Rows, on: string, members: Readonly
   const all = await Promise.all(open.map(async (item) => {
     const hunks = have.get(item.head_oid!)?.is === "known" ? await orNull(git.git.must(["-c", "core.bigFileThreshold=4m", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", `${on}...${item.head_oid}`]).then(hunksOf)) : null;
     const { score, why } = found.get(Number(item.number))!, row = states.get(refKey(repo, Number(item.number)));
-    return { score: score + rank.top(hunks), pr: { ...itemOf(item), approved: inLine.has(Number(item.number)) || (!!row && mergeApproved(row)), inLine: inLine.has(Number(item.number)), why: [...why], moves: movesIn(hunks ?? []), hunks } };
+    return { score: score + rank.top({ hunks, title: item.title ?? "", subject: "" }), pr: { ...itemOf(item), approved: inLine.has(Number(item.number)) || (!!row && mergeApproved(row)), inLine: inLine.has(Number(item.number)), why: [...why], moves: movesIn(hunks ?? []), hunks } };
   }));
   return all.toSorted((a, b) => b.score - a.score).slice(0, SHOWN).map(({ pr }) => pr);
 }

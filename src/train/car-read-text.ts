@@ -8,13 +8,13 @@ import type { Seen } from "./car-read-failures.ts";
 import { LOCK, type Change, type Hunk, type Move, type Resolution, type Source } from "./car-read-git.ts";
 
 /** Characters of the whole text with the prompt's list of the failures, about 90,000 tokens, and of its parts. What the other parts leave is for the train's diffs. */
-const TOTAL = 300_000, DIFFS = [30_000, 110_000] as const, SOURCES = 45_000, FILES = 40_000, UPSTREAM = 20_000, UPSTREAM_TITLES = 20_000, RELATED = 16_000, MAIN = 10_000, RESOLUTIONS = 8000;
-/** Of one commit's or pull request's diff, of one hunk, and of a description. */
-const OF_CAR = 24_000, OF_UPSTREAM = 12_000, OF_RELATED = 8000, OF_HUNK = 6000, DESCRIPTION = 1200;
+const TOTAL = 300_000, DIFFS = [30_000, 160_000] as const, SOURCES = 45_000, FILES = 40_000, UPSTREAM = 20_000, UPSTREAM_TITLES = 20_000, RELATED = 16_000, MAIN = 10_000, RESOLUTIONS = 8000;
+/** Of one commit's or pull request's diff, of one hunk (in a file that failed, and in another), and of a description. */
+const OF_CAR = 24_000, OF_UPSTREAM = 12_000, OF_RELATED = 8000, OF_NEAR = 6000, OF_HUNK = 3000, DESCRIPTION = 1200;
 /** Commits whose description is shown. */
 const LEADERS = 8;
-/** The score from which a hunk goes before a first hunk of every other commit: one in a file that failed has it. */
-const CLOSE = 40;
+/** What a hunk in a file that failed scores at least: these go before the best hunk of every other commit. */
+const NEAR = 60;
 
 export type Item = { number: number; title: string; body: string; author: string };
 export type TrainChange = Change & {
@@ -61,7 +61,8 @@ const TESTS = /(?:^|\/)(?:tests?|__tests__|spec)\/|(?:_|\.|-)(?:tests?|spec)\.\w
 /** How much a hunk may have to do with the failures: by the rare words it shares with them and their code, and by its file. */
 export class Rank {
   private readonly weights = new Map<string, number>();
-  private readonly near: ReadonlySet<string>;
+  /** The files that failed. */
+  readonly near: ReadonlySet<string>;
   private readonly dirs: ReadonlySet<string>;
   constructor(seen: readonly Seen[], sources: readonly (Source | null)[], near: ReadonlySet<string>, hunks: readonly Hunk[]) {
     this.near = near;
@@ -80,26 +81,29 @@ export class Rank {
       if (source) { add(2, source.own); add(0.7, source.shown); add(1.5, source.path); }
     }
   }
-  score({ path, text, isNew }: Hunk): number {
+  /** `about`: the title of the hunk's change. */
+  score({ path, text, isNew }: Hunk, about = ""): number {
     if (LOCK.test(path)) return 0;
     const sum = (some: string) => [...wordsOf(some)].reduce((all, word) => all + (this.weights.get(word) ?? 0), 0), all = text.slice(0, 20_000);
-    const words = (sum(all.split("\n").filter((line) => /^[+-]/.test(line)).join("\n")) + 0.3 * sum(all) + 0.5 * sum(path)) / Math.sqrt(1 + all.length / 1500);
-    if (this.near.has(path)) return words + 60;
+    const words = (sum(all.split("\n").filter((line) => /^[+-]/.test(line)).join("\n")) + 0.3 * sum(all) + 0.5 * sum(path)) / Math.sqrt(1 + all.length / 1500) + 0.5 * sum(about);
+    if (this.near.has(path)) return words + NEAR;
     // A new test shows what a change is for, and the product's code how it breaks another test.
     return (words + (this.dirs.has(posix.dirname(path)) ? 12 : 0)) * (isNew && TESTS.test(path) ? 0.4 : 1);
   }
-  top(hunks: readonly Hunk[] | null): number {
-    return (hunks ?? []).reduce((best, hunk) => Math.max(best, this.score(hunk)), 0);
+  top({ hunks, title, subject }: Pick<Change, "hunks" | "title" | "subject">): number {
+    return (hunks ?? []).reduce((best, hunk) => Math.max(best, this.score(hunk, title ?? subject)), 0);
   }
 }
 
-/** Of each group the hunks that fit into `room`: those close to the failures, then the best of every group, then by score. */
-function select(groups: readonly (readonly Hunk[] | null)[], rank: Rank, room: number, each: number): string[] {
-  const all = groups.flatMap((hunks, group) => (hunks ?? []).flatMap((hunk, i) => (LOCK.test(hunk.path) ? [] : [{ group, i, score: rank.score(hunk), size: Math.min(hunk.text.length, OF_HUNK) + hunk.path.length }]))).toSorted((a, b) => b.score - a.score);
+/** Of each change the hunks that fit into `room`: those of files that failed, then the best of every change, then by score. */
+function select(changes: readonly Pick<Change, "hunks" | "title" | "subject">[], rank: Rank, room: number, each: number): string[] {
+  const groups = changes.map(({ hunks }) => hunks);
+  const most = ({ path }: Hunk) => (rank.near.has(path) ? OF_NEAR : OF_HUNK);
+  const all = changes.flatMap(({ hunks, title, subject }, group) => (hunks ?? []).flatMap((hunk, i) => (LOCK.test(hunk.path) ? [] : [{ group, i, score: rank.score(hunk, title ?? subject), size: Math.min(hunk.text.length, most(hunk)) + hunk.path.length }]))).toSorted((a, b) => b.score - a.score);
   const firsts = new Set<number>(), first = all.filter(({ group }) => !firsts.has(group) && firsts.add(group)), isFirst = new Set(first);
   const took = groups.map(() => new Set<number>()), used = groups.map(() => 0);
   let left = room;
-  for (const one of [...all.filter(({ score }) => score >= CLOSE), ...first.filter(({ score }) => score < CLOSE), ...all.filter((each) => each.score < CLOSE && !isFirst.has(each))]) {
+  for (const one of [...all.filter(({ score }) => score >= NEAR), ...first.filter(({ score }) => score < NEAR), ...all.filter((each) => each.score < NEAR && !isFirst.has(each))]) {
     if (one.size > left || used[one.group]! + one.size > each) continue;
     took[one.group]!.add(one.i);
     used[one.group]! += one.size;
@@ -108,7 +112,7 @@ function select(groups: readonly (readonly Hunk[] | null)[], rank: Rank, room: n
   return groups.map((hunks, group) => {
     if (!hunks) return "(diff not available)";
     let last = "";
-    const lines = hunks.flatMap(({ path, text }, i) => { if (!took[group]!.has(i)) return []; const head = path === last ? [] : [`--- ${name(path)}`]; last = path; return [...head, quoted(cut(text, OF_HUNK, "hunk"))]; });
+    const lines = hunks.flatMap((hunk, i) => { const { path, text } = hunk; if (!took[group]!.has(i)) return []; const head = path === last ? [] : [`--- ${name(path)}`]; last = path; return [...head, quoted(cut(text, most(hunk), "hunk"))]; });
     const rest = hunks.filter(({ path }, i) => !took[group]!.has(i) && !LOCK.test(path)).length;
     return [...lines, ...(rest ? [`[${rest} more hunks of this diff are not shown]`] : [])].join("\n");
   });
@@ -170,7 +174,7 @@ export function layout(facts: Facts, rank: Rank): { information: string; commits
   const inTrain = new Map(facts.changes.map(({ sha, car }) => [sha, car]));
   const last = ["===== LAST CHANGES TO THE FILES THAT FAILED, newest first =====", ...facts.last.map(({ path, changes }) => [name(path), ...changes.map((one) => `  ${showOwn(one)} ${one.at} by ${name(one.author)}: ${said(one.subject)} ${titleOf(one)}[${inTrain.has(one.sha) ? `car ${inTrain.get(one.sha)}` : "default branch"}]`)].join("\n"))].join("\n");
 
-  const mainHunks = facts.main && select(facts.main.map(({ hunks }) => hunks), rank, MAIN, OF_RELATED);
+  const mainHunks = facts.main && select(facts.main, rank, MAIN, OF_RELATED);
   const main = ["===== WHAT THE DEFAULT BRANCH CHANGED IN THESE FILES since the oldest pull request of the train left it =====", ...(!facts.main ? ["not available"] : facts.main.length ? facts.main.map((one, i) => `${showOwn(one)} ${one.at}: ${said(one.subject)} ${titleOf(one)}\n${mainHunks![i]}`) : ["nothing"])].join("\n\n");
 
   // A lockfile names a dependency's commit once for each package that comes from it.
@@ -183,10 +187,10 @@ export function layout(facts: Facts, rank: Rank): { information: string; commits
     ...(facts.moves.length ? facts.moves.map((move) => {
       const title = `${name(move.slug)}: ${show(move.from)} -> ${show(move.to)}`;
       if ("missing" in move) return `${title}\nits commits: not available (${name(move.missing)})`;
-      const hunks = select(move.changes.map((one) => one.hunks), rank, Math.floor(UPSTREAM / facts.moves.length), OF_UPSTREAM), scores = move.changes.map((one) => rank.top(one.hunks));
+      const hunks = select(move.changes, rank, Math.floor(UPSTREAM / facts.moves.length), OF_UPSTREAM);
       let titles = Math.floor(UPSTREAM_TITLES / facts.moves.length), unnamed = 0;
       const rows = move.changes.toReversed().flatMap((one, back) => {
-        const i = move.changes.length - 1 - back, isClose = (scores[i]! >= CLOSE && hunks[i]!.startsWith("--- ")) || move.messages.has(one.sha);
+        const i = move.changes.length - 1 - back, isClose = hunks[i]!.startsWith("--- ") || move.messages.has(one.sha);
         if (titles <= 0 && !isClose) { unnamed++; return []; }
         const row = `- ${show(one.sha)} ${said(one.subject, 120)} ${titleOf(one)}`;
         titles -= row.length;
@@ -195,13 +199,14 @@ export function layout(facts: Facts, rank: Rank): { information: string; commits
       return `${title}\nthe ${move.changes.length} changes between the two, newest first${move.lost ? `; ${move.lost} commits of the old version are not in the new one` : ""}; with a diff where it may touch the failures\n${rows.join("\n")}${unnamed ? `\n[${unnamed} older ones are not shown]` : ""}`;
     }) : ["No git dependency moves."])].join("\n\n");
 
-  const relatedHunks = select(facts.related.map(({ hunks }) => hunks), rank, RELATED, OF_RELATED);
+  const relatedHunks = select(facts.related.map((pr) => ({ ...pr, subject: "" })), rank, RELATED, OF_RELATED);
   const related = ["===== OPEN PULL REQUESTS THAT ARE NOT IN THE CAR, and change a file that failed or belong to one of the changes in a dependency =====", ...(facts.related.length ? facts.related.map((pr, i) => [
     `#${pr.number} ${said(pr.title)} by ${name(pr.author)}: open, ${pr.approved ? "approved for merge" : "not approved for merge"}${pr.inLine ? ", waiting in the merge train" : ""}; it ${pr.why.map(name).join(", and ")}`,
     ...pr.moves.map(moved), ...(pr.body ? [`description:\n${quoted(described(pr.body).slice(0, DESCRIPTION))}`] : []), relatedHunks[i]!,
   ].join("\n")) : ["none"])].join("\n\n");
 
-  const scores = facts.changes.map(({ hunks }) => rank.top(hunks)), order = facts.changes.map((_, i) => i).toSorted((a, b) => scores[b]! - scores[a]!), leaders = new Set(order.slice(0, LEADERS));
+  const changes = facts.changes.map((one) => ({ ...one, title: one.pr?.title ?? one.title }));
+  const scores = changes.map((one) => rank.top(one)), order = facts.changes.map((_, i) => i).toSorted((a, b) => scores[b]! - scores[a]!), leaders = new Set(order.slice(0, LEADERS));
   const resolutions = new Map<number, string>();
   let left = RESOLUTIONS;
   for (const i of order) {
@@ -222,7 +227,7 @@ export function layout(facts: Facts, rank: Rank): { information: string; commits
   ].join("\n"));
   const title = `===== COMMITS OF THE TRAIN, in order, the lowest car first =====${facts.resolved ? "" : "\nWhich merges had conflicts: not available."}${facts.contained.length ? `\nTheir commits came with those of others: ${facts.contained.map((pr) => `#${pr}`).join(", ")}.` : ""}`;
   const others = carReadFailures({ ref: "", repo: "", sha: "", failures: facts.failures, members: [], related: [], commits: [], information: "" }).length + [head, failures, code, last, main, upstream, related, title, ...heads].reduce((sum, part) => sum + part.length + 2, 0);
-  const diffs = select(facts.changes.map(({ hunks }) => hunks), rank, Math.min(DIFFS[1], Math.max(DIFFS[0], TOTAL - others)), OF_CAR);
+  const diffs = select(changes, rank, Math.min(DIFFS[1], Math.max(DIFFS[0], TOTAL - others)), OF_CAR);
   const train = [title, ...heads.map((one, i) => (diffs[i] ? `${one}\n${diffs[i]}` : one))].join("\n\n");
   return { information: [head, failures, code, last, train, upstream, main, related].join("\n\n"), commits: [...commits], landed: [...landed] };
 }
