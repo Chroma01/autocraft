@@ -285,6 +285,8 @@ test("a yes to a refused push on a fork PR accepts the question's head and carri
   const answer = (r: ItemRow, f: Facts, q: Question = asked) =>
     applyIntent(r, { item: key(7), at: T0, key: "discord:yes", kind: "answer", by: lee, questionId: 11, text: "yes", commands: [{ word: "yes" }] }, { facts: { ...f, question: q, asker: done } as Facts, causeTask: done });
   const yes = (r: ItemRow, f: Facts): ItemRow => answer(r, f).row;
+  const urgent = applyIntent(ended.row, { item: key(7), at: T0, key: "discord:urgent", kind: "answer", by: lee, questionId: 11, text: "yes, urgent", commands: [{ word: "yes" }, { word: "weight", weight: 8 }] }, { facts: { ...factsOf(ended.row, null), question: asked, asker: done } as Facts, causeTask: done }).row;
+  assert.deepEqual([urgent.carry?.head, urgent.weight], [HEAD, 8], "a yes with a weight carries too, and keeps the weight");
   const carried = yes(ended.row, factsOf(ended.row, null));
   assert.equal(carried.carry?.head, HEAD, "the yes carries the PR at the question's head");
   assert.deepEqual([carried.approved?.login, carried.approved?.head], ["lee", HEAD], "the approval names the person whose yes accepted the head, and that head");
@@ -603,7 +605,7 @@ test("a yes to work dropped by a push the fork refuses for good carries the PR w
 
   const offered = q.options.find((o) => /carry/i.test(o.label))!;
   // The offered option, and the same work sent in the recommendation's own words, do what the yes does.
-  for (const commands of [[{ word: "yes" }], offered.commands, q.recommendation] as Command[][]) {
+  for (const commands of [[{ word: "yes" }], [{ word: "yes" }, { word: "weight", weight: 8 }], offered.commands, q.recommendation] as Command[][]) {
     const out = reply12(row, q, { commands });
     assert.equal(out.row.carry?.head, HEAD, "the PR is carried at the question's head");
     assert.equal(out.row.approved?.head, HEAD, "the approval names the head the yes accepted");
@@ -611,6 +613,7 @@ test("a yes to work dropped by a push the fork refuses for good carries the PR w
     assert.deepEqual(out.row.requests.map((s) => s.kind), ["conflict", "do"], "the update and the work after it go to the carrying PR");
     assert.equal(out.row.requests[1]!.trigger.afterUpdate, out.row.requests[0]!.trigger.update);
     assert.ok(!out.row.droppedWork, "the work is no longer dropped");
+    assert.equal(out.row.weight, commands.some((c) => c.word === "weight") ? 8 : row.weight, "a weight beside the yes is kept");
     assert.ok(carrySend(out.row), "next() sends the carry");
   }
 });
@@ -635,14 +638,54 @@ test("a yes to dropped work carries no head a person cannot accept with it", () 
   assert.doesNotMatch(yesText(plain), /carry/);
   assert.deepEqual(plain.recommendation, []);
   assert.ok(!plain.options.some((o) => o.commands.some((c) => c.word === "yes" || c.word === "update" || c.word === "do")), "the refused push is not offered again");
-  const yes = reply12(outsider, plain);
-  assert.equal(yes.row.carry, null);
-  assert.ok(yes.row.droppedWork?.length, "a yes that runs nothing does not let the merge go on without the work");
+  for (const commands of [[{ word: "yes" }], [{ word: "yes" }, { word: "weight", weight: 8 }]] as Command[][]) {
+    const yes = reply12(outsider, plain, { commands });
+    assert.equal(yes.row.carry, null);
+    assert.ok(yes.row.droppedWork?.length, "a yes that runs nothing does not let the merge go on without the work");
+  }
   // Once the branch is at another head the push may go through: the work can be sent again there.
   const there = factsOf(outsider, null);
   const later = { ...there, github: { ...there.github, head: "e".repeat(40) } } as Facts;
   assert.equal(causeHolds(plain, later), false);
   assert.ok(askedFor(outsider, later).recommendation.length > 0);
+});
+
+test("an offered carry that cannot go on at the refused head sends nothing there and keeps the merge waiting", () => {
+  const row = updateRefusedOn(approvedBefore());
+  const q = askedFor(row);
+  // The head is no longer the accepted one, though the question's offer is still open.
+  const undone = { ...row, acceptedHead: BEFORE };
+  // The automatic rule accepts no head, also where a person started at it and a full review read it.
+  const read = factsOf({ ...row, started: miraAt }, null);
+  const reviewed = { ...read, review: { ...read.review, fullHeads: [HEAD] } } as Facts;
+  for (const out of [reply12(undone, q), reply12({ ...row, started: miraAt }, q, { by: { login: AUTO_RULE, at: T0, via: "auto" }, f: reviewed })]) {
+    assert.equal(out.row.carry, null);
+    assert.deepEqual([out.tasks.length, out.row.requests.length], [0, 0], "nothing goes into the same refusal");
+    assert.ok(out.row.droppedWork?.length, "the merge still waits for the work");
+    assert.equal(out.row.approved?.login, "mira", "the person's approval stays");
+  }
+  // Once GitHub takes the push, the work runs as it was sent.
+  const legacy = reply12(row, q, { f: factsOf(row, null, { app: false }) });
+  assert.ok(legacy.tasks.length > 0 && !legacy.row.droppedWork);
+});
+
+test("the question of refused work follows the head's acceptance, and a yes still sends the work nothing refused", () => {
+  const row = updateRefusedOn(approvedBefore({ acceptedHead: BEFORE }));
+  const plain = askedFor(row);
+  const accepted = { ...row, acceptedHead: HEAD };
+  assert.equal(causeHolds(plain, factsOf(row, null)), true);
+  assert.equal(causeHolds(plain, factsOf(accepted, null)), false, "the head was accepted since: it is asked again");
+  assert.match(yesText(askedFor(accepted)), /carry/);
+
+  const other = { by: "lee", words: "rename it", why: "it was dropped before it ran", at: T0 };
+  const mixed = { ...row, droppedWork: [...row.droppedWork!, other] };
+  const q = askedFor(mixed);
+  assert.deepEqual(q.recommendation.map((c) => (c.word === "do" ? c.instructions : c.word)), ["rename it"], "only the work nothing refused is sent again");
+  const out = reply12(mixed, q);
+  assert.ok(out.tasks.length + out.row.requests.length > 0);
+  assert.deepEqual(out.row.droppedWork?.map((d) => d.by), ["mira"], "the refused work still holds the merge");
+  // On a pull request AutoCraft can push to, such as the carrying one, no refusal holds.
+  assert.equal(askedFor(row, factsOf(row, null, { ownHead: true })).recommendation.length > 0, true);
 });
 
 test("a carry of dropped work the writer refuses for the author's workflow changes is not offered again, nor is a plain resend", async () => {
@@ -677,6 +720,7 @@ test("a refused `do` a yes carries is not asked about again as dropped work on t
   const q = { id: 12, item: key(7), kind: ask.kind, text: ask.text, recommendation: [], options: [], cause: ask.cause, taskId: push.id, askedAt: T0, inbox: [], state: "open" } as Question;
   const open = factsOf(row, null, { maintainerCanModify: false });
   const yes = applyIntent(row, { item: key(7), at: T0, key: "agent:yes", kind: "answer", by: mira, questionId: 12, text: "yes", commands: [{ word: "yes" }] }, { facts: { ...open, question: q } as Facts, causeTask: { ...push, state: "done", outcome: "failed" } as Task }).row;
+  assert.equal(yes.carry?.head, HEAD, "the yes carries the PR at the refused head");
   assert.deepEqual(yes.requests.map((s) => s.kind), ["do"]);
   assert.ok(!yes.droppedWork?.length, "the work runs on the carrying PR, so nothing is left to send again");
 });

@@ -910,11 +910,14 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (approved !== r.approved && !sameApproval(approved, r.approved) && !(approved?.login === AUTO_RULE && r.approved)) stands = false;
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
-  // its question. A yes that runs nothing (the question recommended nothing) ends no hold.
-  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands) && list.length > 0;
+  // its question. A yes that runs nothing (the question recommended nothing), alone or with a weight, ends no hold.
+  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(list);
   if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
-    r.droppedWork = null;
-    lines.push(t("The merge no longer waits for the work that did not run."));
+    // A yes to a question that offers no carry sends only the work no refused push stopped: the refused work still holds the merge.
+    const cause = answersDropped && o.question?.cause.kind === "decision" ? o.question.cause : null;
+    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? r.droppedWork.filter((d) => d.refused?.head === cause.head) : [];
+    r.droppedWork = kept.length ? kept : null;
+    lines.push(kept.length ? t("The merge still waits for the work whose push GitHub refused.") : t("The merge no longer waits for the work that did not run."));
   }
   // A merge in answer to a stop's question accepts the stopping parts it leaves listed (Part.accepted), so the question does not come
   // back for them; a later review's new stop asks again. A part the answer plans for fixing is not accepted.

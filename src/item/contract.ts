@@ -110,9 +110,9 @@ export type UpdateFirst = { key: string; by: string; why?: string; at?: string }
 export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true; refused?: DroppedRefusal };
 /**
  * The refusal that dropped work (src/item/reduce.ts refusalDropping): of task `taskId`, which started at `head`. The same work sent
- * again there meets it again, so next() offers that no more. `carry`: a person's yes carries the PR instead (carryDropped).
+ * again there meets it again, so next() offers that no more, but a carry when a person's yes can (src/item/carry-accept.ts).
  */
-export type DroppedRefusal = { head: string; taskId: number; why: "fork-workflows" | "push-denied"; detail: string; carry?: true };
+export type DroppedRefusal = { head: string; taskId: number; why: "fork-workflows" | "push-denied"; detail: string };
 
 // ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
 
