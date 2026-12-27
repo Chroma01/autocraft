@@ -445,7 +445,7 @@ function formCar(v: View): boolean {
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
   const met = eachOnce(usedNow(v).flatMap(({ input, result }) => (input.on === on ? result.conflicts : [])));
-  const ready = inTurn(v, inLine(v, entries.filter((entry) => mayRide(v, entry, met))));
+  const able = entries.filter((entry) => mayRide(v, entry, met)), ready = inTurn(v, inLine(v, able));
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
     if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null || (alone && job.input.entries.length)) continue;
@@ -453,7 +453,7 @@ function formCar(v: View): boolean {
     // A build of an entry that rides or went out meanwhile is of no use, and may never end.
     if (job.input.entries.some((id) => entryOf(v, id)?.state === "riding") || (!built && !stillWait(v, job.input.entries))) continue;
     if (!built) return false;
-    if (!built.placed.every((id) => ready.some((entry) => entry.id === id)) || !(built.placed.length || (built.sync && syncAlone))) continue;
+    if (!built.placed.every((id) => able.some((entry) => entry.id === id)) || !(built.placed.length || (built.sync && syncAlone))) continue;
     const why = `${built.placed.length} entries could be placed`;
     v.acts.push({ do: "cars", retire: [], insert: [newCar(v, built, on, top?.car.id ?? null, null)], waiting: [], losses: 0, why });
     return true;
@@ -464,17 +464,19 @@ function formCar(v: View): boolean {
 }
 
 /**
- * Those whose car was replaced first, then the heaviest, then the oldest. Of the versions of one PR only the newest that can ride goes, in the
- * place of the oldest: it contains the others, and what it repairs would break the car of an older one. Those land with it.
+ * Those whose car was replaced first, then the heaviest, then the oldest. Of the versions of one PR only the newest goes, in the place of the
+ * oldest: it contains the others, and what it repairs would break the car of an older one. Those land with it. A version that a build could
+ * not place, on whatever commit, goes along but holds no older one back: nobody may ever resolve its conflict.
  */
 function inLine(v: View, ready: Entry[]): Entry[] {
-  const newer = (entry: Entry) => (one: Entry) => one.pr === entry.pr && one.seq > entry.seq;
-  const riding = v.s.entries.filter((entry) => entry.state === "riding");
-  const placed = ready.filter((entry) => ![...ready, ...riding].some(newer(entry))).map((entry) => {
+  const met = eachOnce(v.s.jobs.flatMap((job) => (job.kind === "build" ? (job.result?.conflicts ?? []) : [])));
+  const unplaced = new Set(met.filter((one) => resolutionOf(v.s.jobs, one) === null).map((one) => one.entry));
+  const ahead = [...ready.filter(({ id }) => !unplaced.has(id)), ...v.s.entries.filter(({ state }) => state === "riding")];
+  const placed = ready.filter((entry) => !ahead.some((one) => one.pr === entry.pr && one.seq > entry.seq)).map((entry) => {
     const versions = ready.filter(({ pr }) => pr === entry.pr);
-    return { entry, again: Number(versions.some(({ rode }) => rode)), weight: v.s.weights[entry.pr] ?? WEIGHT_DEFAULT, seq: Math.min(...versions.map(({ seq }) => seq)) };
+    return { entry, again: Number(versions.some(({ rode }) => rode)), weight: v.s.weights[entry.pr] ?? WEIGHT_DEFAULT, first: Math.min(...versions.map(({ seq }) => seq)) };
   });
-  return placed.toSorted((a, b) => b.again - a.again || b.weight - a.weight || a.seq - b.seq).map(({ entry }) => entry);
+  return placed.toSorted((a, b) => b.again - a.again || b.weight - a.weight || a.first - b.first || a.entry.seq - b.entry.seq).map(({ entry }) => entry);
 }
 
 const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));

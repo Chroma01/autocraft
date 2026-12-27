@@ -1383,6 +1383,19 @@ test("the next car takes the heaviest first, and of the versions of one PR the n
   assert.deepEqual(next({ 104: 10 }, { entries: line.map((one) => (one.id === 3 ? { ...one, rode: true } : one)) }), [[5, 4]], "it keeps the place of an older version that rode");
   const unread = Object.fromEntries([1, 2, 3, 4].map((id) => [id, known(read(id))]));
   assert.deepEqual(next({ 103: 8 }, { prs: unread }), [[3, 1]], "a newer version that cannot ride yet holds no older one back");
+  const input = { on: "before", sync: null, entries: [5], probe: null, resolutions: [] };
+  const result: Built = { tip: commit("before"), base: commit("before"), sync: null, pin: null, placed: [], contained: [], conflicts: [{ entry: 5, key: "k", personOnly: false }] };
+  const jobs: Job[] = [{ key: jobKey({ kind: "build", input }), requestedAt: NOW - 60 * MIN, kind: "build", input, result }];
+  assert.deepEqual(next({ 103: 8 }, { jobs }), [[3, 5]], "nor does one whose conflict on an earlier commit nobody resolved");
+});
+
+test("a build that ran while a newer version of one of its PRs was approved is used", () => {
+  const waiting = (id: number, more: Partial<Entry> = {}) => entry(id, { state: "waiting", carId: null, ...more });
+  let s = snapshot({ entries: [waiting(1), waiting(2)] });
+  s = apply(s, step(s));
+  s.entries.push(waiting(3, { pr: 101 }));
+  s.prs[3] = known(read(3));
+  assert.deepEqual(members(untilCars(finishJobs(s))), [[1, 2]]);
 });
 
 test("a weight that changes during a build loses no car: that build is used, and the car after it goes by the new weights", () => {
