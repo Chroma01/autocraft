@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import "./scratch.ts";
+import { diffSize } from "../src/core/diff-size.ts";
 import { sensitiveReasons } from "../src/core/sensitive.ts";
 import { sensitiveReader } from "../src/core/sensitive-read.ts";
 import { loadOwners } from "../src/owners.ts";
@@ -47,4 +48,45 @@ test("an oversize change and a whole-file line-ending rewrite are off the merge 
   assert.ok(reasons.some((r) => r.includes("rewrites the line endings or formatting") && r.includes("src/big.rs")), "a CRLF conversion is churn");
   assert.ok(!reasons.some((r) => r.includes("cap")), "a line-ending change is no size");
   assert.deepEqual(sensitiveReasons(diff("src/lib.rs", ...lines(40, (i) => `x${i}();`)), "home-org"), [], "a small fix passes");
+});
+
+test("a line moved across unchanged context counts as a removal and an addition", () => {
+  const header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+  const count = (body: string, n = 2) => diffSize(header + `@@ -1,${n} +1,${n} @@\n` + body).lines;
+  assert.equal(count("-start();\n finish();\n+start();\n"), 2);
+  assert.equal(count("-start();\n-finish();\n+  finish();\n+  start();\n"), 2);
+  assert.equal(count("-start();\n+  start();\n finish();\n"), 0);
+  assert.equal(count("-start();\n \n+start();\n"), 0);
+
+  // Git can align the unindented copy as context even though only indentation changed.
+  assert.equal(count("-  start();\n start();\n+  start();\n"), 0);
+  assert.equal(count("-  start();\n start();\n-finish();\n+  start();\n+return;\n", 3), 2);
+});
+
+test("repeated reindentation between two edits is churn even in a large hunk", () => {
+  const header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+  const old = "-before();\n" + "-run();\n".repeat(8000) + "-quit();\n";
+  const next = "+after();\n" + "+  run();\n".repeat(8000) + "+exit();\n";
+  assert.deepEqual(diffSize(header + "@@ -1,8002 +1,8002 @@\n" + old + next), { lines: 4, churn: ["src/lib.rs"] });
+});
+
+test("the merge cap ignores whitespace before counting moved blocks", () => {
+  const header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+  const moved = (n: number) => {
+    const groups = Array.from({ length: n }, (_, i) => {
+      const calls = i < 25 ? [`first${i}();`, `second${i}();`] : [`call${i}();`];
+      return [...calls.map((s) => "-" + s), ` anchor${i}();`, ...calls.map((s) => "+  " + s)].join("\n");
+    });
+    const length = n * 2 + 25;
+    return header + `@@ -1,${length} +1,${length} @@\n` + groups.join("\n") + "\n";
+  };
+  // Ignoring indentation, the single anchor moves in each group, even beside two calls.
+  assert.equal(diffSize(moved(200)).lines, 400);
+  assert.equal(diffSize(moved(201)).lines, 402);
+  assert.deepEqual(sensitiveReasons(moved(200), "home-org"), []);
+  assert.ok(sensitiveReasons(moved(201), "home-org").some((r) => r.includes("changes 402 lines")));
+  const large = moved(500);
+  assert.ok(sensitiveReasons(large, "home-org").some((r) => r.includes("changes at least") && r.includes("over the automatic rule's cap")));
+  const formatted = "@@ -2000,2000 +2000,2000 @@\n" + "-run();\n".repeat(2000) + "+  run();\n".repeat(2000);
+  assert.deepEqual(diffSize(large + formatted).churn, ["src/lib.rs"]);
 });
