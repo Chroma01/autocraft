@@ -22,8 +22,11 @@ import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
 import { branchOf, defaultIdentity, harnessError, landsOwnSide, lintUnclean, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, pushTarget, reportEnd, upToDate, type MergeDeps, type MergeSide } from "./update.ts";
+import { REPO_SETTINGS, settingKey, storedConfig } from "../../data/control/index.ts";
 import { addResolution } from "../../data/landing/index.ts";
+import { exec, fixupDir } from "../../github/git.ts";
 import { shownRef, slugOf } from "../../owners.ts";
+import { setByCar } from "../../train/pins.ts";
 import { loadTrain } from "../../data/merge/index.ts";
 import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
@@ -64,6 +67,8 @@ export type ConflictContext = {
   car?: true;
   /** The merge is clean but its tree fails the lint checks with these problems (`files` is empty): the session fixes them. */
   lint?: string[];
+  /** The dependencies whose version the merge train sets for this resolution, whatever it pins (setByCar in src/train/pins.ts). */
+  pins?: string[];
 };
 
 /** The turn message of a conflict task (task.conflict); `c` names the merge when the harness made it. */
@@ -84,6 +89,11 @@ export function conflictPrompt(input: SessionInput, c: ConflictContext | null): 
     "",
     `The pull request's diff before the merge is ${input.diff !== null ? "/work/inputs/pr.diff" : "not available; read it with git in /work/src (first parent of HEAD)"}.`,
   ];
+  if (c?.pins?.length) lines.push("",
+    `The merge train sets the version of these dependencies itself, from the pull request's own commit, when it puts the pull request into a car: ${c.pins.join(", ")}. It then makes the lockfile again.`,
+    `- In every manifest and lockfile, take the pins of these dependencies as ${c.defaultBranch}'s side has them, and set no other version: the checks refuse one. No version is lost by that.`,
+    "- An instruction or an earlier answer that asks for another version of them is met this way. It is no reason to fail or to ask again.",
+    "- Code and tests of the pull request that need the newer version may fail here. Leave them as they are, and name them in your summary.");
   if (input.instruction) lines.push("", "## Instruction", input.instruction);
   if (input.earlier) lines.push("", "## Earlier", input.earlier);
   return turnText("task.conflict", input.task.item, lines.join("\n"));
@@ -106,9 +116,16 @@ export type ConflictDeps = MergeDeps & {
   resolutionPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
   /** Whether GitHub has a commit (`commitOnGitHub`). */
   onGitHub?: CommitRead;
+  /** The dependencies whose version the merge train sets for a resolution on its side (`pinsOfTrain`). */
+  pins?: (db: Db, repo: string, side: MergeSide, files: string[]) => Promise<string[]>;
   /** The review of a resolution kept for a merge batch that adds lines beyond taking one side (`resolutionReview`). */
   resolutionReview?: ResolutionReviewer;
 };
+
+/** Only the new train repins for a resolved pull request: in the old one it joins the car after the repin. */
+const pinsOfTrain: NonNullable<ConflictDeps["pins"]> = async (db, repo, side, files) =>
+  (await storedConfig(db, [settingKey(REPO_SETTINGS.mergeEngine.name, repo)])).repo(repo).mergeEngine === "new"
+    ? await setByCar({ db, exec, root: fixupDir(), git: side.git }, side.defaultHead, side.head, files) : [];
 
 /** Whether GitHub has commit `sha` in `repo` (its forks included); null when GitHub could not be read now. */
 export type CommitRead = (repo: string, sha: string) => Promise<boolean | null>;
@@ -220,6 +237,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   let side: MergeSide, seed: string, files: string[], before: string, mergeBase: string, own: boolean;
   /** The lint problems of a clean merge the gate refused, which the session fixes in place of conflict markers. */
   let lint: string[] | null = null;
+  let pins: string[] = [];
   const now = deps.now ?? (() => new Date().toISOString());
   const head = task.headAtStart;
   const car = task.trigger.batchResolve ? task.trigger.base : undefined;
@@ -262,12 +280,13 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     await keepUnpushed(db, side.git, task.item.repo, seed);
     mergeBase = m.base;
     before = await side.git.diffText(m.base, side.head);
+    if (own && !lint) pins = await (deps.pins ?? pinsOfTrain)(db, task.item.repo, side, files);
   } catch (e) {
     return harnessError(e, task);
   }
   const s = side;
   const problems = lint as string[] | null;
-  const context: ConflictContext = { number: task.item.number, defaultBranch: s.defaultBranch, head: s.head, defaultHead: s.defaultHead, files, ...(car ? { car: true as const } : {}), ...(problems ? { lint: problems } : {}) };
+  const context: ConflictContext = { number: task.item.number, defaultBranch: s.defaultBranch, head: s.head, defaultHead: s.defaultHead, files, ...(car ? { car: true as const } : {}), ...(problems ? { lint: problems } : {}), ...(pins.length ? { pins } : {}) };
   const kind: KindModule = {
     ...conflictKind,
     seed: () => ({ at: "merge-commit", ref: seed, parents: [s.defaultHead] }),

@@ -3,11 +3,12 @@
 // that nothing is to do.
 import { createTaskOnce } from "../build/tasks.ts";
 import type { BatchGit } from "../merge/batch-git.ts";
-import { defaultRepinEnv, jobInput, locksOf, pinnedTree, pinOnlyMerge, planRepin, readLockTask, REPIN_STEP, type RepinEnv } from "../merge/train/repin.ts";
+import { defaultRepinEnv, jobInput, locksOf, pinnedTree, pinOnlyMerge, planRepin, readLockTask, REPIN_STEP, serverUpstreams, type RepinEnv } from "../merge/train/repin.ts";
 import type { PassCtx } from "../merge/train/types.ts";
 import type { RepinTarget } from "../data/merge/index.ts";
 import { READERS } from "../deps/reader.ts";
-import { fixupDir } from "../github/git.ts";
+import type { Db } from "../db/index.ts";
+import { fixupDir, type Exec, type Git } from "../github/git.ts";
 import type { Reach } from "./ask.ts";
 import type { Line, PinStep } from "./build.ts";
 import { hash } from "./merge-tree.ts";
@@ -152,3 +153,14 @@ export function pinsOf(reach: Reach, { key: name }: Pick<Job, "key">, run: LockR
 }
 const holdsPins = (path: string): boolean => READERS.some(({ repin }) => repin && (repin.lock === path || repin.manifest(path)));
 export const pinOnlyOf = (reach: Reach) => async (onto: string, sha: string, paths: string[]): Promise<string | null> => (paths.every(holdsPins) ? pinOnlyMerge(reach.git.git, onto, sha) : null);
+
+/**
+ * The dependencies whose version a car on `base` would set for the commit `head` alone, each with the oldest version that would do: what a
+ * resolution of its conflicts in `paths` need not choose. Empty when no pin conflicts, and for a pin the train cannot move.
+ */
+export async function setByCar(reach: { db: Db; exec: Exec; root: string; git: Git }, base: string, head: string, paths: readonly string[]): Promise<string[]> {
+  if (!paths.some(holdsPins)) return [];
+  const upstreams = await serverUpstreams({ db: reach.db, deps: { exec: reach.exec, root: reach.root }, log: () => {} });
+  const { targets } = await planRepin(reach.git, { base, tip: base, members: [{ number: 0, head }], carSide: new Set([0]) }, upstreams);
+  return targets.map((one) => `${one.slug} at ${one.commit.slice(0, 12)} or later`);
+}

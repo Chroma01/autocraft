@@ -28,7 +28,7 @@ import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
-import { pinOnlyOf, pinsOf } from "../src/train/pins.ts";
+import { pinOnlyOf, pinsOf, setByCar } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
@@ -633,6 +633,9 @@ test("a resolution that takes the car's side of the dependency pins does not los
   assert.match(await s.reach.git.git.must(["show", `${car.tip.sha}:Cargo.toml`]), new RegExp(versions[2]!));
   assert.equal(await s.reach.git.git.must(["show", `${car.tip.sha}:b.txt`]), "both\n");
   assert.equal(again.tip.sha, car.tip.sha);
+  // The session that makes such a resolution is told so.
+  const told = await setByCar({ db: s.reach.db, exec: s.reach.exec, root: process.env.AUTOCRAFT_FIXUP_DIR!, git: s.reach.git.git }, base, entry.sha, ["Cargo.toml", "b.txt"]);
+  assert.deepEqual([told.length, told[0]?.includes(versions[2]!.slice(0, 12))], [1, true]);
 });
 
 test("a build that goes on after it was stopped tells an entry that waits for a lockfile from a conflict", async () => {
