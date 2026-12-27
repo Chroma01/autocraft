@@ -153,15 +153,16 @@ const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new S
  * commit of the upstream's default branch, the target its highest needed commit, when the tip does not already pin exactly
  * that. `movers`: the members that
  * change a moved pin. `uncovered`: car-side members (merged with the car's side of their pin conflicts) whose own pins the plan
- * does not move, so their pins would be lost.
+ * does not move, so their pins would be lost. `resolved`: some members merged with a conflict resolution, which may have taken the car's
+ * side of their pins, so the tip does not show whether a member changed one.
  */
-export async function planRepin(git: BatchGit, car: { base: string; tip: string; members: readonly BuildPr[]; carSide: ReadonlySet<number> }, up: Upstreams): Promise<RepinPlan & { uncovered: number[] }> {
+export async function planRepin(git: BatchGit, car: { base: string; tip: string; members: readonly BuildPr[]; carSide: ReadonlySet<number>; resolved?: boolean }, up: Upstreams): Promise<RepinPlan & { uncovered: number[] }> {
   const targets: RepinTarget[] = [];
   const moved = new Set<number>();
   const uncovered = new Set<number>();
   for (const reader of movers()) {
-    // One read per car when no member touched the reader's files or manifests: a car-side merge may leave them as the base has them.
-    if (!car.carSide.size && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
+    // One read per car when no member touched the reader's files or manifests: a car-side or resolved merge may leave them as the base has them.
+    if (!car.carSide.size && !car.resolved && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
     const covered = new Set<string>();
     const members: { number: number; pins: DepPin[]; changes: Set<string> }[] = [];
     // Every manifest a member changed, nested ones included: their pins are read at the base and the tip as well.

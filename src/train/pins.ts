@@ -65,24 +65,38 @@ export function pinsOf(reach: Reach, { key: name }: Pick<Job, "key">, run: LockR
     log: (line: string) => { unread.push(line); },
   } as unknown as PassCtx, root, reach.git.who);
 
-  /** The lockfile of the first `count` entries. */
-  async function lockAt(car: Line, count: number): Promise<Lock> {
+  /**
+   * The line with the manifests and lockfiles that each resolved entry changes itself among its paths. A resolution may take the car's side of
+   * its pins, and then its merge does not show that the entry needs another version.
+   */
+  async function withOwnPins(car: Line): Promise<Line> {
+    const placed = await Promise.all(car.placed.map(async (one) => {
+      if (!one.resolved) return one;
+      const own = (await git.must(["diff", "--name-only", "--no-renames", "-z", `${car.base}...${one.entry.sha}`])).split("\0").filter(isPart);
+      return { ...one, paths: [...new Set([...one.paths, ...own])] };
+    }));
+    return { ...car, placed };
+  }
+
+  /** The lockfile of the first `count` entries. `asIs`: no manifest changed, so without a pin to move the lockfile fits. */
+  async function lockAt(car: Line, count: number, asIs = false): Promise<Lock> {
     const since = Date.now();
-    const said = await askAt(car, count);
+    const said = await askAt(car, count, asIs);
     if (said.is !== "unknown") silent.delete(name);
     else if (!silent.has(name)) silent.set(name, since);
     return said;
   }
-  async function askAt(car: Line, count: number): Promise<Lock> {
+  async function askAt(car: Line, count: number, asIs: boolean): Promise<Lock> {
     if (!firstAsked.has(name)) firstAsked.set(name, Date.now());
     const some = car.placed.slice(0, count);
     const tip = count === car.placed.length ? car.tip : some.at(-1)?.commit ?? car.base;
     const unread: string[] = [];
     const seams = await env(car.on, unread);
-    const movers = some.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => ({ number: one.entry.id, head: one.entry.sha, carSide: one.carSide }));
-    const plan = movers.length ? await planRepin(git, { base: car.base, tip, members: movers, carSide: new Set(movers.filter((one) => one.carSide).map((one) => one.number)) }, seams.upstreams) : { targets: [], uncovered: [] };
+    const movers = some.filter((one) => one.carSide || one.paths.some(isPart)).map((one) => ({ number: one.entry.id, head: one.entry.sha, carSide: one.carSide, resolved: one.resolved }));
+    const plan = movers.length ? await planRepin(git, { base: car.base, tip, members: movers, carSide: new Set(movers.filter((one) => one.carSide).map((one) => one.number)), resolved: movers.some((one) => one.resolved) }, seams.upstreams) : { targets: [], uncovered: [] };
     if (unread.length) return { is: "unknown", why: unread[0]! };
     if (plan.uncovered.length) return { is: "uncovered", entries: plan.uncovered };
+    if (asIs && !plan.targets.length) return { is: "same" };
     if (Date.now() > last()) return { is: "unknown", why: "the lockfile jobs of this car took too long" };
     const made = await run(seams, tip, plan.targets.length ? plan.targets : [NO_MOVE], Date.now() + patienceMs);
     if ("unknown" in made) return { is: "unknown", why: made.unknown };
@@ -95,9 +109,10 @@ export function pinsOf(reach: Reach, { key: name }: Pick<Job, "key">, run: LockR
   const settle = async (car: Line): Promise<PinStep> => {
     if (car.tip === car.on) return { is: "none" };
     const changed = (await git.must(["diff", "--name-only", "--no-renames", "-z", car.on, car.tip])).split("\0").filter(Boolean);
-    if (!changed.some(isPart) && !car.placed.some((one) => one.carSide)) return { is: "none" };
+    const asIs = !changed.some(isPart) && !car.placed.some((one) => one.carSide);
+    if (asIs && !car.placed.some((one) => one.paths.some(isPart))) return { is: "none" };
     if (!(await git.must(["ls-tree", "--name-only", car.tip, "--", cargo.lock])).trim()) return { is: "none" };
-    const whole = await lockAt(car, car.placed.length);
+    const whole = await lockAt(car, car.placed.length, asIs);
     if (whole.is === "same") return { is: "none" };
     if (whole.is === "unknown") return whole;
     if (whole.is === "uncovered") return { is: "conflict", entries: whole.entries };
@@ -123,7 +138,8 @@ export function pinsOf(reach: Reach, { key: name }: Pick<Job, "key">, run: LockR
     reasons.set(key, `No Cargo.lock can be made for its manifests together with those of the PRs before it: ${why}`);
     return { is: "broken", entry: entry.id, key };
   };
-  return async (car: Line): Promise<PinStep> => {
+  return async (line: Line): Promise<PinStep> => {
+    const car = await withOwnPins(line);
     const step = await settle(car);
     if (step.is === "none" || step.is === "commit") for (const known of [firstAsked, silent]) known.delete(name);
     if (step.is !== "unknown" || Date.now() < patient()) return step;

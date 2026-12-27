@@ -28,7 +28,7 @@ import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
 import { failureOf, ranAll, readFailure, repeatsOthers } from "../src/train/logs.ts";
 import { helpFor, resolve, verdictOf, type Done } from "../src/train/judge.ts";
-import { pinsOf } from "../src/train/pins.ts";
+import { pinOnlyOf, pinsOf } from "../src/train/pins.ts";
 import type { Action, Answer, Car, Entry, Job, Tip } from "../src/train/types.ts";
 import { worldOf } from "../src/train/world.ts";
 import { world, type World } from "./world-db.ts";
@@ -604,6 +604,35 @@ test("the lockfile is made again when a manifest changed, and the entry whose ma
   const has3 = async (tip: string) => (await s.reach.git.git.must(["ls-tree", "-r", "--name-only", tip])).includes("crates/c3/");
   const broken = value(await made(async (_env, tip) => (await has3(tip) ? { broken: "failed to select a version" } : lock("0\n"))));
   assert.deepEqual([broken.placed, broken.conflicts.map((one) => one.entry)], [[1, 2, 4], [3]]);
+});
+
+test("a resolution that takes the car's side of the dependency pins does not lose the newer version that the entry needs", async () => {
+  const s = await setup();
+  const before = process.env.AUTOCRAFT_FIXUP_DIR;
+  process.env.AUTOCRAFT_FIXUP_DIR = mkdtempSync(join(tmpdir(), "train-upstream-"));
+  close.push(() => { rmSync(process.env.AUTOCRAFT_FIXUP_DIR!, { recursive: true, force: true }); if (before === undefined) delete process.env.AUTOCRAFT_FIXUP_DIR; else process.env.AUTOCRAFT_FIXUP_DIR = before; });
+  const { slugOf } = await import("../src/owners.ts");
+  // The repository is its own upstream, so that the fake GitHub has the history of the versions.
+  const versions: string[] = [];
+  for (const text of ["0", "1", "2"]) versions.push(s.commit("refs/heads/main", { "version.txt": text }, versions.at(-1) ?? s.base));
+  const files = (version: number, b: string) => ({ "Cargo.toml": `[dependencies]\nlib = { git = "https://github.com/${slugOf("app")}", rev = "${versions[version]}" }\n`, "Cargo.lock": `${version}\n`, "b.txt": b });
+  const old = s.commit("refs/heads/main", files(0, "old\n"), versions[2]);
+  const base = s.commit("refs/heads/main", files(1, "main\n"), old);
+  const entry = { ...s.entry(1, {}), sha: s.commit("refs/pull/1/head", files(2, "pull\n"), old) };
+  const resolution = { base, commit: s.commit("refs/resolved/1", { "b.txt": "both\n" }, base) };
+  await s.reach.git.git.must(["fetch", "--quiet", "--no-tags", `https://github.com/${slugOf("app")}.git`, "+refs/resolved/1:refs/resolved/1"]);
+  const built = async (key: string) => {
+    const help: BuildHelp = {
+      mark: () => "", resolutions: async () => known([resolution]), personOnly: () => false, author: () => undefined, pinOnly: pinOnlyOf(s.reach),
+      pins: pinsOf(s.reach, { key }, async () => ({ locks: new Map([["Cargo.lock", "made\n"]]) })),
+    };
+    return value(await build(s.reach.git, { on: base, sync: null, entries: [1], probe: null, resolutions: [] }, [entry], help));
+  };
+  const car = await built("first"), again = await built("goes on from the saved merges");
+  assert.deepEqual([car.placed, car.pin], [[1], versions[2]]);
+  assert.match(await s.reach.git.git.must(["show", `${car.tip.sha}:Cargo.toml`]), new RegExp(versions[2]!));
+  assert.equal(await s.reach.git.git.must(["show", `${car.tip.sha}:b.txt`]), "both\n");
+  assert.equal(again.tip.sha, car.tip.sha);
 });
 
 test("a build that goes on after it was stopped tells an entry that waits for a lockfile from a conflict", async () => {
