@@ -10,6 +10,8 @@ export type Change = {
   files: { path: string; added: string; deleted: string }[];
   /** Null: not read. */
   hunks: Hunk[] | null;
+  /** Of the pull request that it merged, where the mirror has it: a merge commit may name only the number. */
+  title?: string;
 };
 /** What a merge commit has that the automatic merge of its parents has not. */
 export type Resolution = Hunk[];

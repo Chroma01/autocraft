@@ -1,5 +1,5 @@
 // What one model call gets to say why a car failed: every failure with its code, every commit of the train, what a moved dependency brings,
-// and what the default branch and the open pull requests have to do with it. This file reads it (GitHub's logs, git, at most three waves of
+// and what the default branch and the open pull requests have to do with it. This file reads it (GitHub's logs, git, at most four waves of
 // rows, two more for a car that is gone, and those of AutoCraft's own CI log); car-read-text.ts puts it into the budget. The commits of the car must be here. Any other answer
 // that is missing leaves its part "not available".
 import { dirname } from "node:path";
@@ -101,12 +101,15 @@ async function upstreamOf(reach: Reach, move: Move, key: string): Promise<Upstre
     return { ...move, missing: String((error as Error).message).slice(0, 200) };
   }
 }
-/** Reads what the commits behind the changes closest to the failures say. */
-async function readMessages(reach: Reach, upstream: Upstream, key: string, rank: Rank): Promise<void> {
-  if ("missing" in upstream) return;
+/** Reads what the commits and the pull requests behind the changes closest to the failures say. */
+async function readMessages(reach: Reach, upstream: Upstream, key: string | null, rank: Rank, items: ReadonlyMap<string, { body: string | null }>): Promise<void> {
+  if ("missing" in upstream || !key) return;
   const git = new BatchGit(reach.exec, dirname(reach.git.git.dir), key);
   const close = upstream.changes.map((one) => ({ one, score: rank.top(one.hunks) })).filter(({ score }) => score > 0).toSorted((a, b) => b.score - a.score).slice(0, UPSTREAM_CLOSE);
-  for (const { one } of close) upstream.messages.set(one.sha, await orNull(git.must(["log", "-n", "50", "--format=%B", ...(one.parents[0] ? [`${one.parents[0]}..${one.sha}`] : [one.sha])])) ?? one.body);
+  for (const { one } of close) {
+    const said = await orNull(git.must(["log", "-n", "50", "--format=%B", ...(one.parents[0] ? [`${one.parents[0]}..${one.sha}`] : [one.sha])])) ?? one.body;
+    upstream.messages.set(one.sha, `${items.get(refKey(key, mergedBy(one.subject) ?? 0))?.body ?? ""}\n${said}`.trim());
+  }
 }
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -184,7 +187,13 @@ async function ask(reach: Reach, rows: Rows, sha: string, { on, cars, entries }:
     !key ? { ...move, missing: "AutoCraft does not know this repository" } : !consumerVisible(repos.get(repo)?.visibility, repos.get(key)?.visibility) ? { ...move, missing: "it is private" }
       : reads++ >= UPSTREAMS ? { ...move, missing: "too many dependencies move" } : upstreamOf(reach, move, key)));
   const rank = new Rank(seen, sources, near, [...allHunks(commits), ...upstreams.flatMap((one) => ("missing" in one ? [] : allHunks(one.changes)))]);
-  for (const [i, upstream] of upstreams.entries()) if (moves[i]!.key) await readMessages(reach, upstream, moves[i]!.key!, rank);
+  const merged = [
+    ...[...last.flatMap((one) => one.changes), ...main ?? [], ...[...brought.values()].flat()].map((one) => ({ repo, one })),
+    ...upstreams.flatMap((upstream, i) => ("missing" in upstream ? [] : upstream.changes.map((one) => ({ repo: moves[i]!.key!, one })))),
+  ].flatMap(({ repo, one }) => { const number = mergedBy(one.subject); return number ? [{ repo, number, one }] : []; });
+  const behind = await loadItems(db, [...new Map(merged.map(({ repo, number }) => [refKey(repo, number), { repo, number }])).values()], "text");
+  for (const { repo, number, one } of merged) one.title = behind.get(refKey(repo, number))?.title ?? undefined;
+  await Promise.all(upstreams.map((upstream, i) => readMessages(reach, upstream, moves[i]!.key, rank, behind)));
 
   const members = new Set(entries.map(({ pr }) => pr));
   const related = await relatedTo(reach, rows, on, members, changing, belongsTo(repo, upstreams), rank);

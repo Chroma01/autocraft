@@ -186,7 +186,7 @@ export function layout(facts: Facts, rank: Rank): { information: string; commits
       const hunks = select(move.changes.map((one) => one.hunks), rank, Math.floor(UPSTREAM / facts.moves.length), OF_UPSTREAM), scores = move.changes.map((one) => rank.top(one.hunks));
       let titles = Math.floor(UPSTREAM_TITLES / facts.moves.length), unnamed = 0;
       const rows = move.changes.toReversed().flatMap((one, back) => {
-        const i = move.changes.length - 1 - back, isClose = scores[i]! >= CLOSE || move.messages.has(one.sha);
+        const i = move.changes.length - 1 - back, isClose = (scores[i]! >= CLOSE && hunks[i]!.startsWith("--- ")) || move.messages.has(one.sha);
         if (titles <= 0 && !isClose) { unnamed++; return []; }
         const row = `- ${show(one.sha)} ${said(one.subject, 120)} ${titleOf(one)}`;
         titles -= row.length;
@@ -227,5 +227,8 @@ export function layout(facts: Facts, rank: Rank): { information: string; commits
   return { information: [head, failures, code, last, train, upstream, main, related].join("\n\n"), commits: [...commits], landed: [...landed] };
 }
 
-/** GitHub's own merge commits name the pull request only in their text. */
-const titleOf = ({ subject, body }: Change): string => (/^Merge pull request #\d+/.test(subject) && body ? `${said(body.split("\n")[0]!, 120)} ` : "");
+/** GitHub's own merge commits name the pull request only by its number, or in their text. */
+function titleOf({ subject, body, title }: Change): string {
+  const own = title ?? (/^Merge pull request #\d+/.test(subject) ? body.split("\n")[0]! : "");
+  return own && !/^[\w-]+-by: /i.test(own) ? `${said(own, 120)} ` : "";
+}
