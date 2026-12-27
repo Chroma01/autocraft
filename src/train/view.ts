@@ -6,6 +6,8 @@ import { neededOn } from "./attempts.ts";
 import { FOR_GOOD, due, isLong, isMissing } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
+/** How sure a verdict must be to take an entry out. */
+export const CONFIDENT = 0.8;
 
 export type Placed = { car: Car; tip: Tip | undefined; reading: Reading | null };
 export type View = {

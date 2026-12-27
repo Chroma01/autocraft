@@ -36,6 +36,7 @@ import { inboxKeysSqlite } from "./db/inbox-keys.ts";
 import { outsideBudgetOnlySqlite } from "./db/outside-budget-only.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
+import { widenTrainKinds } from "./db/train-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
 import { backfillItemSessionsSqlite } from "./db/item-session-flags.ts";
@@ -1313,6 +1314,7 @@ function open(path: string): DatabaseSync {
   }
   db.exec(schema);
   widenTaskKinds(db);
+  widenTrainKinds(db);
   addColumns(db);
   dropColumns(db);
   for (const ix of ADDED_INDEXES) if (!builtAfterCopy(ix)) db.exec(ix);

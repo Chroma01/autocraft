@@ -10,7 +10,7 @@ import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
 import { guardTrain } from "../src/github/guard.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
-import { EngineRefused, engineAdapter, engineText, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
+import { carCheckOf, EngineRefused, engineAdapter, engineText, expectedText, mergeEngineOf, setCarCheck, setExpected, setMergeEngine } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
 import type { Act, Result, Rows } from "../src/train/io.ts";
 import { learned, withRequired, type Ran } from "../src/train/expected.ts";
@@ -696,4 +696,26 @@ test("while the item core is off, health does not report that nothing lands", as
   assert.equal(await said(), 2);
   await w.db.prepare("UPDATE settings SET value = '0' WHERE key = 'core_v2'").run();
   assert.equal(await said(), 0);
+});
+
+test("a repo's cars are checked in the build pods only when its setting says so, and what that finds is stored", async () => {
+  const w = await setup([1, 2], "new");
+  const { gh, parts } = outside();
+  const asked = () => count(w, "SELECT COUNT(*) AS n FROM train_jobs WHERE kind = 'car check'");
+  await setCarCheck(w.db, "app", "on", "test");
+  await setCarCheck(w.db, "app", "off", "test");
+  await passes(w, parts, gh, 3);
+  assert.equal(await asked(), 0);
+  await setCarCheck(w.db, "app", "on", "test");
+  assert.equal(await carCheckOf(w.db, "app"), "on");
+  await w.db.prepare("UPDATE train_cars SET state = 'testing', ended_at = NULL").run();
+  const rows = (await load(w.db, "app", gh.now))!;
+  assert.equal(rows.train.carCheck, "on");
+  const { sha } = rows.cars[0]!.tip, job = { key: "check", requestedAt: gh.now, kind: "car check", input: { sha, on: "base" }, result: null } as const;
+  assert.ok(await store.intents(w.db, rows, [{ do: "job", job, why: "" }], gh.now));
+  const checked = { ran: ["fmt" as const], failed: [{ step: "fmt" as const, file: "a.rs", line: 1, name: "", text: "-a" }], task: 1 };
+  const verdict = { sha, signature: "\nfmt: a.rs", cause: "entry" as const, entries: [1], confidence: 1, reason: "r", source: "check" as const, at: gh.now };
+  assert.ok(await store.results(w.db, (await load(w.db, "app", gh.now))!, [{ is: "job", key: "check", result: checked }, { is: "verdict", verdict }], gh.now));
+  const after = (await load(w.db, "app", gh.now))!;
+  assert.deepEqual([after.jobs.find((one) => one.kind === "car check")?.result, after.verdicts.at(-1)], [checked, verdict]);
 });

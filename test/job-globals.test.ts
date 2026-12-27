@@ -355,6 +355,7 @@ const ALLOWED: Record<string, string> = {
   "train/engine.ts:shadowReads": "per repo: the PR reads of the last shadow step, a cache; a shadow writes nothing",
   "train/parts.ts:people": "per repo: the name and address the train's commits carry, the same for every job",
   "train/parts.ts:runs": "the train jobs this process runs now, by job key: one run per key in a process",
+  "train/loop.ts:watched": "per database and repo: what the last step has logged of the car check; lost with the process, a line is logged again",
   "train/running.ts:under": "per repo: the train jobs under way in this process share one hold and one write of their results",
   "train/judge.ts:waiting": "per database and repo: the resolution jobs that wait in this process share one round of reads",
   "train/pins.ts:reasons": "by lockfile job key: why no lockfile can be made, a text for the comment",

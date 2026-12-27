@@ -85,7 +85,7 @@ export async function deliver(db: Db, repo: string, now: number): Promise<void> 
   }, { locks: [mergeDomain(repo)], pipeline: true });
 }
 
-const EJECTED_BY = { model: "model", elimination: "split", probe: "split" } as const;
+const EJECTED_BY = { model: "model", elimination: "split", probe: "split", check: "trace" } as const;
 
 async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>[2], now: number, told?: Told, seen: readonly Result[] = []): Promise<boolean> {
   const m = maker(db, rows.repo);

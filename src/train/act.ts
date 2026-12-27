@@ -6,6 +6,7 @@ import { GITHUB_IDENTITY_KEY, identityOf } from "../github/identity.ts";
 import type { Writer } from "../github/write.ts";
 import type { Reach } from "./ask.ts";
 import { build } from "./build.ts";
+import { checkJob } from "./car-blame.ts";
 import { known, unknown } from "./git.ts";
 import { TrainWrites } from "./github.ts";
 import type { Act, Result, Rows } from "./io.ts";
@@ -49,6 +50,7 @@ async function buildJob(reach: Reach, rows: Rows, job: Extract<Job, { kind: "bui
 export async function workOn(reach: Reach, rows: Rows, job: Job): Promise<Done> {
   if (job.kind === "build") return buildJob(reach, rows, job);
   if (job.kind === "resolution") return resolve(reach, rows, job);
+  if (job.kind === "car check") return checkJob(reach, rows, job);
   const said = await diagnose(reach, rows, job);
   return said.is === "known" ? known([...said.value, { is: "job", key: job.key, result: "verdict written" }]) : said;
 }

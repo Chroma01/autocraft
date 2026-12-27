@@ -19,7 +19,7 @@ import { tierOfModel } from "../../remote/mode.ts";
 import type { CiFailure } from "../../task/ci-logs.ts";
 import type { BatchGit } from "../batch-git.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "../batch-blame.ts";
-import { parseCulpritReply, sureFlake, sureSuspects, type CulpritAnswer, type CulpritAsk, type CulpritCheck, type CulpritPr } from "./culprit-ask.ts";
+import { FORGEABLE_NOTE, parseCulpritReply, sureFlake, sureSuspects, type CulpritAnswer, type CulpritAsk, type CulpritCheck, type CulpritPr } from "./culprit-ask.ts";
 import type { Car, Culprit } from "./types.ts";
 
 export const CULPRIT_PROMPT = "merge.culprit";
@@ -42,16 +42,17 @@ async function queueCulprit(db: Db, ask: CulpritAsk): Promise<number> {
   await ensurePrompts(db);
   const p = claudePromptOf(CULPRIT_PROMPT);
   const model = p.models[0]!;
-  const parts = claudeParts(CULPRIT_PROMPT, [ask], false, true);
+  const { system, ...parts } = claudeParts(CULPRIT_PROMPT, [ask], false, true);
+  const rules = ask.forgeable ? `${system}\n\n${FORGEABLE_NOTE}` : system;
   const items = ask.prs.map((x) => ({ repo: ask.repo, number: x.number }));
   const tier = tierOfModel(model);
-  const args = claudeArgs(CULPRIT_PROMPT, model, false, undefined, parts.system);
+  const args = claudeArgs(CULPRIT_PROMPT, model, false, undefined, rules);
   return await runners.enqueueCall(db, {
     promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, askedModel: model, items, level: await callLevel(db, items[0]!),
     maxAttempts: p.limits.attempts, job: { jobId: null, step: "merge", stage: 6, cls: callQueue(CULPRIT_PROMPT).cls, repo: ask.repo },
     bundle: {
       promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, timeoutSeconds: p.limits.timeoutSeconds, maxTurns: null,
-      stdin: parts.stdin, system: parts.system, mounts: [], mcpServers: [], keepSession: false,
+      stdin: parts.stdin, system: rules, mounts: [], mcpServers: [], keepSession: false,
       hints: { claude: { args: withoutTaskBudget(args) } },
     },
   });

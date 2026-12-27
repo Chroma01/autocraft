@@ -1,6 +1,8 @@
 // What a step tells the item core: the same events the old train sends (src/merge/train/events.ts), from the actions that were written.
 import type { FailingTest } from "../item/contract.ts";
 import type { CarChange, MergeEvent } from "../merge/train/events.ts";
+import { CAR_CHECK, crateless, isCarCheck } from "./car-check-rules.ts";
+import { failuresIn } from "./checks.ts";
 import type { Rows } from "./io.ts";
 import type { Action, Car, Entry, PrRead } from "./types.ts";
 
@@ -21,6 +23,7 @@ export const PERSON_ONLY = /only a person may write/;
 
 /** The tests a signature names, on its check (src/train/checks.ts signatureOf). */
 function failing(signature: string): FailingTest[] {
+  if (isCarCheck(signature)) return [...new Set(failuresIn(signature).map((one) => crateless(one).replace(/^\n(tests: )?/, "")))].map((id) => ({ id, check: CAR_CHECK }));
   const [check = "", ...tests] = signature.split("\n");
   return tests.map((id) => ({ id: id.startsWith("(") ? check : id, check }));
 }
@@ -57,7 +60,7 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
       if (!e) continue;
       const { reason, evidence, failure } = a.exit;
       if (failure) events.push({
-        kind: "ejected", item: item(e), head: e.sha, car: numbers[e.carId ?? ""] ?? 0, source: failure.source === "model" ? "model" : "split",
+        kind: "ejected", item: item(e), head: e.sha, car: numbers[e.carId ?? ""] ?? 0, source: failure.source === "model" ? "model" : failure.source === "check" ? "trace" : "split",
         reason: evidence.split("\n").at(-1) ?? evidence, failing: failing(failure.signature),
       });
       else left(e, `${reason}: ${evidence}`);

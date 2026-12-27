@@ -1,8 +1,9 @@
 // The loop around decide: reads the world into a snapshot, writes intents in one guarded transaction, acts outside, writes the answers; and
 // runs the jobs. Everything here is what a pod may do and know. Each `yield` is a boundary at which the pod can die.
 import type {
-  Action, Answer, BuildInput, Car, Check, Entry, Job, OutboxRow, PrRead, Pull, Snapshot, Tip, Train, Verdict, Wait,
+  Action, Answer, BuildInput, Car, CarChecked, Check, Entry, Job, OutboxRow, PrRead, Pull, Snapshot, Tip, Train, Verdict, Wait,
 } from "../../../src/train/types.ts";
+import { isCarCheck, signatureOf } from "../../../src/train/car-check-rules.ts";
 import { tried, unanswered } from "../../../src/train/retry.ts";
 import { look } from "../../../src/train/view.ts";
 import { Checker } from "./check.ts";
@@ -16,7 +17,7 @@ export type SimOptions = {
   until: number; log?: (line: string) => void;
   /** What the model says instead of the right answer; null: it never answers. */
   model?: (right: Verdict) => Verdict | null;
-  depth?: number;
+  depth?: number; carCheck?: Train["carCheck"];
   /** The one boundary, counted over all pods, at which the pod is killed. */
   killAt?: number;
 };
@@ -66,6 +67,8 @@ export class Sim {
   /** Tips of finished builds: a branch that only a running build knows is nobody's leftover yet. */
   private readonly stored = new Set<string>();
   private readonly mergedBefore = new Set<string>();
+  /** Commits of which the build pods found something that is not there, or the model gave a wrong answer about what they found. */
+  readonly misjudged = new Set<string>();
   private readonly pods: Pod[];
   private readonly events: Event[] = [];
   private seq = 0;
@@ -78,6 +81,7 @@ export class Sim {
     this.seenHead = this.world.head();
     this.train = {
       version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: options.depth ?? 2, carSize: 1000, expected: EXPECTED, strict: known(options.world.strict), dailyLimit: null,
+      ...(options.carCheck && { carCheck: options.carCheck }),
     };
     this.world.infra = this.faults.infra;
     this.world.foreign = this.faults.foreign;
@@ -435,6 +439,13 @@ export class Sim {
         if (this.faults.hits("gitkilled", nth, this.now)) again("the sandbox was killed");
         else finish({ resolved: clash.resolvable && !clash.personOnly, why: clash.resolvable ? "resolved" : "both change the same rule" });
       });
+    } else if (job.kind === "car check") {
+      if (this.faults.hits("podlost", nth, this.now)) { this.at(this.now + 40 * MIN, () => again("the pod is gone")); return; }
+      this.at(this.now + (this.faults.hits("podslow", nth, this.now) ? 100 : 6) * MIN + roll * 14 * MIN, () => {
+        const { verdicts, ...checked } = this.podCheck(job.input);
+        this.verdicts.push(...verdicts.map(freeze));
+        finish(checked);
+      });
     } else if (this.faults.hits("silent", nth, this.now)) this.at(this.now + 30 * MIN, () => again("the model did not answer"));
     else {
       this.at(this.now + (this.faults.hits("slow", nth, this.now) ? 30 : 4) * MIN + roll * 6 * MIN, () => {
@@ -465,16 +476,47 @@ export class Sim {
       out.unshift(...car.members.map((id) => this.entries.get(id)!));
     return out;
   }
+  /**
+   * The check in the build pods. It sees some of what breaks: half of the failures in what the car changes, as tests it runs, errors of the
+   * build, and files that are not formatted. Those of the last kind git blames on the one entry that has a part in them.
+   */
+  private podCheck({ sha, on }: Extract<Job, { kind: "car check" }>["input"]): CarChecked & { verdicts: Verdict[] } {
+    const { world } = this, tip = world.get(sha), changes = tip.has & ~world.get(on).has;
+    const own = this.members(sha);
+    const found = world.broken(tip.has).filter((d) => (d.needs & changes) !== 0n && this.faults.roll(`pod sees ${d.test}`) < 0.5);
+    const isBuild = found.some((d) => d.build);
+    const failed = found.filter((d) => d.build === isBuild).map((d): CarChecked["failed"][number] => {
+      const step = d.build ? "lint" : this.faults.roll(`pod step ${d.test}`) < 0.3 ? "fmt" : "tests";
+      return { step, file: `src/${d.test}rs`, line: 3, name: step === "fmt" ? "" : d.test, text: `${d.test} fails` };
+    });
+    const step = (["fmt", "lint", "tests"] as const)[Math.floor(this.faults.roll(`pod wrong step ${sha}`) * 3)]!;
+    if (this.faults.hits("podwrong", sha, this.now)) {
+      this.misjudged.add(sha);
+      failed.push({ step, file: `src/phantom-${sha}.rs`, line: 1, name: step === "fmt" ? "" : `phantom-${sha}.`, text: "it is not there" });
+    }
+    const verdicts = failed.filter((one) => one.step === "fmt").flatMap((one): Verdict[] => {
+      const defect = found.find((d) => one.file === `src/${d.test}rs`);
+      const named = defect ? own.filter((e) => this.check.guilty(e, defect)) : own.slice(0, 1);
+      return named.length === 1 ? [{ sha, signature: signatureOf([one]), cause: "entry", entries: [named[0]!.id], confidence: 1, reason: "it alone changes the file", source: "check", at: this.now }] : [];
+    });
+    return { ran: ["fmt", "lint", "tests"], failed, task: 1, verdicts };
+  }
+  private members(sha: string): Entry[] {
+    return [...this.cars.values()].findLast((c) => c.tip.sha === sha)?.members.map((id) => this.entries.get(id)!) ?? [];
+  }
   private judge({ sha, signature, check }: Extract<Job, { kind: "diagnosis" }>["input"]): Verdict {
-    const chain = this.chain(sha);
+    const ofPods = isCarCheck(signature);
+    const chain = ofPods ? this.members(sha) : this.chain(sha);
     const key = `${sha} ${signature}`;
     const say = (cause: Verdict["cause"], entries: number[], confidence: number, reason: string): Verdict =>
       ({ sha, signature, cause, entries, confidence, reason, source: "model", at: this.now });
     if (this.faults.hits("unsure", key, this.now)) return say("unknown", [], 0.4, "cannot say");
     if (this.faults.hits("wrongoutside", key, this.now)) return say("outside", [], 0.9, "looks like the machine");
     if (this.faults.hits("strayentry", key, this.now)) return say("entry", [this.lastEntry + 50], 0.95, "names one that is not here");
-    if (chain.length && this.faults.hits("wrongentry", key, this.now)) return say("entry", [chain[Math.floor(this.faults.roll(key) * chain.length)]!.id], 0.9, "a wrong name");
-    const guilty = this.world.broken(this.world.runs.get(sha)?.has ?? this.world.get(sha).has).filter((d) => d.check === check && signature.includes(d.test))
+    const errs = (fault: string) => chain.length > 0 && this.faults.hits(fault, key, this.now) && (ofPods ? !!this.misjudged.add(sha) : true);
+    if (errs("wrongentry")) return say("entry", [chain[Math.floor(this.faults.roll(key) * chain.length)]!.id], 0.9, "a wrong name");
+    if (ofPods && errs("podwrong")) return say("entry", [chain[0]!.id], 0.5, "perhaps this one");
+    const guilty = this.world.broken(ofPods ? this.world.get(sha).has : this.world.runs.get(sha)?.has ?? this.world.get(sha).has).filter((d) => (ofPods || d.check === check) && signature.includes(d.test))
       // Everybody who needs a broken pin is named, otherwise the last one it takes.
       .flatMap((d) => (this.world.pins.some((pin) => this.world.get(pin).bit === d.needs) ? chain.filter((e) => this.check.guilty(e, d)) : chain.findLast((e) => this.check.guilty(e, d)) ?? []));
     return guilty.length ? say("entry", [...new Set(guilty.map((e) => e.id))], 0.95, "its change broke it") : say("outside", [], 0.9, "no pull request here did it");

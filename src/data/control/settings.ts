@@ -312,6 +312,8 @@ export const REPO_SETTINGS = {
   mergeEngine: reg<"old" | "shadow" | "new">("merge_engine", "text", "old", { owner: "merge", scope: "repo" }, (r) => (r === "new" || r === "shadow" ? r : "old")),
   /** The checks a car of the new train must pass: JSON [{name, app, usualMs, maySkip?, paths?}]. Without a list the new train does not run the repo. */
   mergeExpected: reg<ExpectedCheck[]>("merge_expected", "json", [], { owner: "merge", scope: "repo" }, expectedChecks),
+  /** Whether the new train checks its cars in the build pods too: `watch` only logs what that finds, `on` takes out whom it is blamed on (src/train/car-check-rules.ts). */
+  mergeCarCheck: reg<"off" | "watch" | "on">("merge_car_check", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /**
@@ -381,6 +383,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeEngine() { return at(REPO_SETTINGS.mergeEngine) as "old" | "shadow" | "new"; },
     get mergeExpected() { return at(REPO_SETTINGS.mergeExpected) as ExpectedCheck[]; },
+    get mergeCarCheck() { return at(REPO_SETTINGS.mergeCarCheck) as "off" | "watch" | "on"; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get reviewTakeoverHours() { return at(REPO_SETTINGS.reviewTakeoverHours) as number; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },

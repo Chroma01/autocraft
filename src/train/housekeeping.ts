@@ -1,5 +1,6 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
 import type { Answer, Job, Tip, Wait } from "./types.ts";
+import { isOfCheck } from "./car-check-rules.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
 import { hasNoSessionLeft, isBaseRefused, isMissing, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
@@ -17,14 +18,17 @@ export function keepHouse(v: View, isStale: (at: number) => boolean): void {
   tellOfStandstill(v);
 }
 
+/** The train goes on without the check of the build pods, so nobody needs to hear that it takes long, and one that is only watched ends no standstill. */
+const isCheckWait = (v: View, what: string) => what.startsWith("job:car check:") || v.s.jobs.some((job) => what === `job:${job.key}` && isOfCheck(job));
+
 /**
  * A red car without a known reason, while nothing runs, nothing is waited for and nothing is done: no rule has a next step for it. An
  * open conflict of a waiting entry is no such step: its resolution only lets the entry into a later car.
  */
 function tellOfStandstill(v: View): void {
   const answered = v.acts.flatMap((act) => (act.do === "answered" ? [act.wait] : []));
-  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what) && !what.startsWith("job:resolution:"))
-    || v.s.jobs.some((job) => job.kind !== "resolution" && !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver);
+  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what) && !what.startsWith("job:resolution:") && !isCheckWait(v, what))
+    || v.s.jobs.some((job) => job.kind !== "resolution" && !(isOfCheck(job) && v.s.train.carCheck !== "on") && !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver);
   const at = v.line.findIndex((_, i) => unexplained(v, i));
   const sha = v.line[at]?.car.tip.sha;
   if (goesOn || !sha || v.s.train.paused) return;
@@ -201,7 +205,7 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
     const isProbe = v.probes.some(({ car }) => wait.what === `open:${car.tip.sha}`);
     // The default branch's run takes its time, and the train goes on without it.
     if (open !== false && wait.toldAt === null && isMissing(wait) && tellOfMissing(v, wait)) continue;
-    if (open === false || !shouldTell(wait, v.now) || isNotAsked(wait) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
+    if (open === false || !shouldTell(wait, v.now) || isNotAsked(wait) || isCheckWait(v, wait.what) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
     const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
     const since = new Date(wait.firstAt).toISOString();
     const body = `The merge train has waited for ${wait.what} since ${since}. Last answer: ${last}. It goes on trying.`;
