@@ -108,11 +108,23 @@ function named(v: View, entry: Entry): Exit | null {
     }
     const cleared = entry.cleared.flatMap(failuresIn);
     const open = failuresIn(verdict.signature).filter((one) => !cleared.includes(one));
-    if (!stands(v, verdict, open, entry)) continue;
+    if (!stands(v, verdict, open, entry) || onlyBelow(v, verdict, entry)) continue;
     const { sha, signature, source } = verdict;
     return culpritExit(`${signature}\n${verdict.reason} (confidence ${verdict.confidence})`, { sha, signature, source });
   }
   return null;
+}
+
+/**
+ * The verdict also names an entry of the failed car itself, and this one rode in a car below. Two changes that fail only together fail
+ * where the later one joins: without that one the car below is fine, and its own CI says so if it is not.
+ */
+function onlyBelow(v: View, verdict: Verdict, entry: Entry): boolean {
+  if (verdict.entries.length < 2) return false;
+  const car = v.line.find(({ car }) => car.tip.sha === verdict.sha)?.car.members;
+  const built = v.s.jobs.flatMap((job) => (job.kind === "build" && job.result?.tip.sha === verdict.sha ? [job.result.placed] : []))[0];
+  const own = car ?? built ?? [];
+  return !own.includes(entry.id) && verdict.entries.some((id) => own.includes(id));
 }
 
 /**
