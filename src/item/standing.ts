@@ -11,9 +11,8 @@ import type { Db } from "../db/index.ts";
 import type { Command } from "../commands/contract.ts";
 import { answersQuestion } from "../commands/apply.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
-import { itemsInStates, loadItemRows, questionsFrom, questionsQuery } from "../data/item/index.ts";
-import { queryDb } from "../db/query-db.ts";
-import { AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Question } from "./contract.ts";
+import { itemsInStates, loadItemRows, questionsOfMany } from "../data/item/index.ts";
+import { AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemRow, type Question } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
@@ -82,8 +81,4 @@ export async function emitStandingAnswers(db: Db, now: string, o: { limit?: numb
   }));
   if (events.length) await emit(db, ...events);
   return events.length;
-}
-
-async function questionsOfMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, Question[]>> {
-  return questionsFrom(await queryDb(db).all(questionsQuery(db, items.map((i): [string, number] => [i.repo, i.number]))));
 }
