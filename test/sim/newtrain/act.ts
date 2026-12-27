@@ -446,7 +446,8 @@ export class Sim {
         this.verdicts.push(...verdicts.map(freeze));
         finish(checked);
       });
-    } else if (this.faults.hits("silent", nth, this.now)) this.at(this.now + 30 * MIN, () => again("the model did not answer"));
+    } else if (job.kind === "car read") again("this world has no read of a red car");
+    else if (this.faults.hits("silent", nth, this.now)) this.at(this.now + 30 * MIN, () => again("the model did not answer"));
     else {
       this.at(this.now + (this.faults.hits("slow", nth, this.now) ? 30 : 4) * MIN + roll * 6 * MIN, () => {
         const right = this.judge(job.input);

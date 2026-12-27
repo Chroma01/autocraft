@@ -196,3 +196,14 @@ export async function setCarCheck(db: Db, repo: string, mode: "off" | "watch" | 
   await saveSettings(db, [{ key: REPO_SETTINGS.mergeCarCheck.name, repo, value: mode === "off" ? null : mode }], by, { action: "merge-car-check", target: repo, details: { was, mode } });
   await wakeMergeLane(db, repo, iso(Date.now()));
 }
+
+/** Whether a model says why a red car of the repo failed (src/train/car-read.ts). */
+export async function carReadOf(db: Db, repo: string): Promise<"off" | "watch" | "on"> {
+  return (await storedConfig(db, [settingKey(REPO_SETTINGS.mergeCarRead.name, repo)])).repo(repo).mergeCarRead;
+}
+export async function setCarRead(db: Db, repo: string, mode: "off" | "watch" | "on", by: string): Promise<void> {
+  if (mode === "on") throw new Error("the merge train cannot act on what the car read says yet: use watch, which stores and logs its answers");
+  const was = await carReadOf(db, repo);
+  await saveSettings(db, [{ key: REPO_SETTINGS.mergeCarRead.name, repo, value: mode === "off" ? null : mode }], by, { action: "merge-car-read", target: repo, details: { was, mode } });
+  await wakeMergeLane(db, repo, iso(Date.now()));
+}

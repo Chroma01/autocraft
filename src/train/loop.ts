@@ -143,7 +143,8 @@ export function brokenBy(s: Snapshot, actions: readonly Action[], now: number): 
 function nextAt(rows: Rows, actions: readonly Action[], now: number): number | null {
   const waiting = rows.entries.filter((e) => e.state === "waiting").map((e) => e.admittedAt);
   const times = [
-    ...rows.waits.map((w) => w.nextAt), ...(actions.some((a) => "wait" in a && a.wait !== null) ? [now + 30_000] : []),
+    // The read of a red car changes nothing here: the hold on it, which another process may take over, brings no step on.
+    ...rows.waits.filter(({ what }) => !what.startsWith("job:car read:")).map((w) => w.nextAt), ...(actions.some((a) => "wait" in a && a.wait !== null) ? [now + 30_000] : []),
     ...(waiting.length ? [Math.max(...waiting) + SETTLE_MS[0], Math.min(...waiting) + SETTLE_MS[1]] : []),
   ].filter((at) => at > now);
   return times.length ? Math.min(...times) : null;

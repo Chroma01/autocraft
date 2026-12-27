@@ -115,7 +115,7 @@ export class GitKilledError extends Error {
   }
 }
 
-type GitOpts = { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number };
+type GitOpts = { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number; maxOut?: number };
 
 export class Git {
   readonly dir: string;
@@ -134,13 +134,13 @@ export class Git {
 
   /**
    * git in the bare repository; `env` adds to the locked-down environment. With `app` the credentials are
-   * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` replaces the
-   * command's time limit.
+   * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` and `maxOut` replace the
+   * command's limits of time and output.
    */
   private async command(args: string[], opts: GitOpts = {}): Promise<ExecResult> {
     const app = opts.app;
     const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
-    const start: Exec = (...a) => { this.processes++; return this.run(...a); };
+    const start: Exec = (cmd, all, o) => { this.processes++; return this.run(cmd, all, { ...o, ...(opts.maxOut !== undefined && { maxOut: opts.maxOut }) }); };
     const go = () => app
       ? start("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
       : start("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });

@@ -33,7 +33,7 @@ export type CulpritSuspect = { number: number; confidence: number; why: string }
 /** The reply: the suspects it named, and its flake verdict (null when it gave none). */
 export type CulpritAnswer = { suspects: CulpritSuspect[]; flake: { confidence: number; why: string } | null };
 
-const oneLine = (s: unknown, n: number): string => (typeof s === "string" ? s.replace(/\s+/g, " ").trim().slice(0, n) : "");
+export const oneLine = (s: unknown, n: number): string => (typeof s === "string" ? s.replace(/\s+/g, " ").trim().slice(0, n) : "");
 
 /** The ask with every PR's text cut to its caps: the diffs share CULPRIT_DIFFS_CAP. */
 export function cutAsk(a: CulpritAsk): CulpritAsk {
@@ -53,7 +53,7 @@ export const culpritState = (a: CulpritAsk): string => {
   return JSON.stringify({ repo: shownRepo(c.repo), failed_checks: c.checks, pull_requests: c.prs }, null, 1).replace(/</g, "\\u003c");
 };
 
-const confidenceOf = (v: unknown): number | undefined => (typeof v === "number" && v >= 0 && v <= 1 ? v : undefined);
+export const confidenceOf = (v: unknown): number | undefined => (typeof v === "number" && v >= 0 && v <= 1 ? v : undefined);
 
 /**
  * The reply `{"flake": {"confidence", "why"} | null, "suspects": [{"number", "confidence", "why"}]}`, or undefined when it is not that

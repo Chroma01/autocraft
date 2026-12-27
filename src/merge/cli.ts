@@ -18,7 +18,7 @@ import { loadMergeReport, reportText } from "./report.ts";
 import { mergeSettingsOf, mergeSettingsText, saveMergeSettings, type MergeSettingsPatch } from "./settings.ts";
 
 const USAGE = "usage: merge queue --repo R | merge report --repo R [--days N] [--json] | merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]"
-  + " | merge dry-run --repo R [on|off] | merge engine --repo R [old|shadow|new] | merge expected --repo R [list|learn|set <json>] | merge car-check --repo R [off|watch|on] | merge flakes --repo R forget <test or location>";
+  + " | merge dry-run --repo R [on|off] | merge engine --repo R [old|shadow|new] | merge expected --repo R [list|learn|set <json>] | merge car-check --repo R [off|watch|on] | merge car-read --repo R [off|watch|on] | merge flakes --repo R forget <test or location>";
 
 type Args = { sub: string; repo: string; days: number; json: boolean; settings: MergeSettingsPatch; rest: string[] };
 
@@ -48,7 +48,7 @@ export const commands = {
     summary: "merge queue --repo R: the repo's queued PRs in merge order, its cars (car n, its integration PR, CI minutes left) and what the next car waits for; "
       + "merge report --repo R [--days N] [--json]: its merge report per day with the merge train's CI time, approval rate, ejection share, runner queue time, CI minutes, culprit accuracy and known flakes; "
       + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]: show or set its merge train settings and the hours after which AutoCraft takes over a standing changes-requested review (0: off); "
-      + "merge dry-run --repo R [on|off]: show or set its dry run; merge engine --repo R [old|shadow|new]: show or set which merge train lands its PRs (shadow: the old one, with the new one's decisions logged); merge expected --repo R [list|learn|set <json>]: the checks a car of the new train must pass, shown, proposed from the newest landed cars (learn sets nothing), or set; merge car-check --repo R [off|watch|on]: show or set whether the new train checks its cars in the build pods too (watch: what that finds is only logged); merge flakes --repo R forget E: forget one known flake",
+      + "merge dry-run --repo R [on|off]: show or set its dry run; merge engine --repo R [old|shadow|new]: show or set which merge train lands its PRs (shadow: the old one, with the new one's decisions logged); merge expected --repo R [list|learn|set <json>]: the checks a car of the new train must pass, shown, proposed from the newest landed cars (learn sets nothing), or set; merge car-check --repo R [off|watch|on]: show or set whether the new train checks its cars in the build pods too (watch: what that finds is only logged); merge car-read --repo R [off|watch|on]: show or set whether a model says why a red car of the new train failed (watch: its answers are only stored and logged; on: not built yet); merge flakes --repo R forget E: forget one known flake",
     async run(args: string[]): Promise<void> {
       const a = parse(args);
       const db = await openDb();
@@ -98,6 +98,12 @@ export const commands = {
         const { carCheckOf, setCarCheck } = await import("../train/engine.ts");
         if (a.rest[0]) await setCarCheck(db, a.repo, a.rest[0] as "off" | "watch" | "on", "cli");
         console.log(`${shown}: car check ${await carCheckOf(db, a.repo)}`);
+        return;
+      }
+      if (a.sub === "car-read" && a.rest.length <= 1 && ["off", "watch", "on", undefined].includes(a.rest[0])) {
+        const { carReadOf, setCarRead } = await import("../train/engine.ts");
+        if (a.rest[0]) await setCarRead(db, a.repo, a.rest[0] as "off" | "watch" | "on", "cli");
+        console.log(`${shown}: car read ${await carReadOf(db, a.repo)}`);
         return;
       }
       if (a.sub === "engine" && a.rest.length <= 1 && ["old", "shadow", "new", undefined].includes(a.rest[0])) {
