@@ -1079,6 +1079,9 @@ test("a rerun that was started is left to finish after its PR went out, and brin
   // A rerun whose setup failed proves nothing: it runs once more, from the attempt it is at now.
   assert.deepEqual(acts(NOW, ["t1"], "setup"), ["rerun"]);
   assert.deepEqual(acts(NOW, ["t1"], "setup", "ok"), ["admit again", "tell", "delete branch"]);
+  // Neither does one that was broken off, unless that happens again; and one that hung until it was cancelled is over.
+  for (const off of ["cancelled", "skipped"] as const) assert.deepEqual([acts(NOW, ["t1"], off), acts(NOW, ["t1"], off, off), acts(NOW, ["t1"], off, "ok")], [["rerun"], ["delete branch"], ["admit again", "tell", "delete branch"]]);
+  assert.deepEqual(acts(NOW - 200 * MIN, ["t1"], "cancelled"), ["delete branch"]);
   const refused = snapshot({ culprits: [entry(9, { state: "out", carId: null, out })], leftovers: ["old"], tips: [tip("old", check("test", ["t1"]))] });
   refused.waits = [tried(undefined, "rerun:old", NOW - 5 * MIN)];
   assert.deepEqual(step(refused).map((act) => act.do), ["rerun"]);
@@ -1229,6 +1232,10 @@ test("a wrongly named PR comes back when the failure happens without it", () => 
   const redMain = oneCar(2, ["runs"], { culprits, tips: [probed(["t1"])] });
   assert.deepEqual(pick(step(redMain), "admit again").map((act) => act.culprit), [9]);
   assert.deepEqual(pick(step(oneCar(2, [["t1"]], { culprits })), "admit again").map((act) => act.culprit), [9]);
+  // So it does when the build of the default branch breaks by the same error.
+  const brokenBuild = oneCar(2, ["runs"], { culprits, tips: [probed(["t1"])] });
+  for (const { checks } of brokenBuild.tips) if (checks.is === "known") for (const { failure } of checks.value[0]!.attempts) if (failure?.is === "known") failure.value.stage = "build";
+  assert.deepEqual(pick(step(brokenBuild), "admit again").map((act) => act.culprit), [9]);
   // Another PR breaks one of its two tests, or a car with the pin it needs fails: that says nothing about it.
   const [ninth] = structuredClone(culprits) as Entry[];
   const both = [{ ...ninth!, out: { ...out, failure: { ...out.failure, signature: "test\nt1\nt2" } } }];

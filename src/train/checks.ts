@@ -82,6 +82,16 @@ const isOfTree = (tip: Tip) => (attempt: Attempt) => finished(attempt) && (attem
 /** A rerun whose setup failed says nothing about the failure before it. */
 const provesNothing = (attempt: Attempt) => attempt.state === "failed" && result(attempt)?.stage === "setup";
 
+/**
+ * A rerun that something cancelled, or skipped behind another job, says nothing either. Twice in a row somebody means it, and one that hung
+ * would hang again.
+ */
+function brokenOff(attempts: Attempt[], hangMs: number): boolean {
+  const [before, last] = attempts.slice(-2);
+  const isOff = (attempt: Attempt | undefined) => attempt?.state === "cancelled" || attempt?.state === "skipped";
+  return isOff(last) && !isOff(before) && (last!.startedAt === null || last!.endedAt === null || last!.endedAt - last!.startedAt < hangMs);
+}
+
 /** Whether this attempt has every failure of a signature. It may have more: a signature leaves out what the default branch fails too. */
 export function hasFailure(signature: string, check: string, attempt: Attempt): boolean {
   const all = failuresIn(signatureOf(check, attempt, result(attempt)?.tests ?? []));
@@ -147,6 +157,12 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline
     }
   }
   return failures;
+}
+
+/** Every failure with a name in the last run of each commit with one of these trees, of a build too, which no car is passed over for. */
+export function namedIn(tips: Tip[], trees: string[], train: Train): string[] {
+  return trees.flatMap((tree) => train.expected.flatMap((want) => tips.flatMap((tip) => lastRuns([tip], tree, want, train, isOfTree))
+    .flatMap((attempt) => (result(attempt)?.tests ?? []).map((test) => `${want.name}\n${test}`))));
 }
 
 /** The files with an error in the last runs of these trees whose build failed (logs.ts buildErrors). */
@@ -361,8 +377,8 @@ export function rerunOf(signature: string, checks: Check[], train: Train, now: n
   const attempts = all.slice(Math.max(all.findIndex((attempt) => want && finished(attempt) && hasFailure(signature, want.name, attempt)), 0));
   const last = attempts.at(-1);
   if (!want || !last) return null;
-  const recent = (since: number) => now - since < 3 * want.usualMs;
-  const failedAgain = !provesNothing(last) || sameFailure(signature, signatureOf(want.name, last, []));
+  const hangMs = 3 * want.usualMs, recent = (since: number) => now - since < hangMs;
+  const failedAgain = !brokenOff(attempts, hangMs) && (!provesNothing(last) || sameFailure(signature, signatureOf(want.name, last, [])));
   if (attempts.length > 1 && failedAgain) {
     if (last.state === "success") return "passed";
     // One that waits for a machine does not hang.

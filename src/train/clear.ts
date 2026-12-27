@@ -1,7 +1,7 @@
 // PRs that went out for a failure and turn out not to have caused it: they come back.
 import type { Entry } from "./types.ts";
 import { asCarCheck, checkedFailures, code, crateless, isAmong } from "./car-check-rules.ts";
-import { baselineOf, failedOnce, failuresIn, goneSince, lastIsOwn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
+import { failedOnce, failuresIn, goneSince, lastIsOwn, namedIn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
 
 /**
@@ -10,7 +10,7 @@ import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
  */
 export function clearByOtherCars(v: View): void {
   // Also what was repaired since, or passed in a later run: it failed without them all the same.
-  const base = baseTrees(v.line.map(({ car }) => car)).flatMap((tree) => v.s.tips.flatMap((tip) => [...baselineOf([tip], [tree], v.s.train).keys()]));
+  const base = namedIn(v.s.tips, baseTrees(v.line.map(({ car }) => car)), v.s.train);
   const outside = [...base, ...base.map(asCarCheck)];
   for (const culprit of v.s.culprits) {
     const failure = culprit.out?.failure;
