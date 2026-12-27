@@ -59,6 +59,7 @@ test("a question that comes back reaches a person: the same kind once, any kind 
   const before = Array.from({ length: STANDING_ANSWERS_MAX }, (_, i) => taken(own, i + 1));
   assert.notEqual(standingAnswer(facts(own), before.slice(1)), null);
   assert.equal(standingAnswer(facts(own), before), null);
+  assert.notEqual(standingAnswer(facts(own, { approved: { ...MIRA, at: "2026-11-29T11:00:00.000Z" } }), before), null, "a person who took the approval back and approved again decided anew");
   const elsewhere = before.map((x) => ({ ...x, cause: { ...x.cause, head: "h0" } as Cause }));
   assert.notEqual(standingAnswer(facts(own), elsewhere), null, "another head's answers do not count");
   const dropped = question({ rule: "dropped-work", head: null } as Partial<Cause>, [{ word: "do", instructions: "rename it", form: "push" }]);
@@ -109,11 +110,14 @@ test("the pass answers through the core: the part is planned, the approval and t
   const again = answer(question({ rule: "dropped-work", head: null } as Partial<Cause>, []), [{ word: "do", instructions: "rename it", form: "push", chosen: true }]);
   assert.deepEqual([again.tasks.map((x) => x.trigger.owed), again.row.droppedWork], [dropped, null], "the record moves to the task that runs the work again");
   const asker = { id: 41, item: ITEM, kind: "do", scope: "push", pushes: true, instruction: "rename it", trigger: {}, requestedBy: MIRA } as unknown as Task;
-  for (const option of [{ ...KEEP, chosen: true }, { word: "do", instructions: "Rename it everywhere.", form: "push", chosen: true }] as Command[]) {
+  for (const option of [{ ...KEEP, chosen: true }, { word: "do", instructions: "Rename it everywhere.", form: "push", chosen: true }, { word: "update" }] as Command[]) {
     const rerun = applyCommands(row, [option], { login: AUTO_RULE, at: NOW, via: "auto" },
       { question: question({}, [option]), asker, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
     assert.deepEqual(rerun.tasks.map((x) => [askedByPerson(x), x.trigger.owed?.by, x.trigger.owed?.words]), [[false, "mira", "rename it"]], `work of theirs that asked a question stays theirs: ${option.word}`);
   }
+  const after = applyCommands(row, [{ word: "update" }, { word: "do", instructions: "Then rename it.", form: "push", chosen: true }], { login: AUTO_RULE, at: NOW, via: "auto" },
+    { question: question({}, []), asker, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
+  assert.deepEqual([...after.tasks, ...after.row.requests].map((x) => [x.kind, x.trigger.owed?.words]), [["conflict", undefined], ["do", "rename it"]], "the work after an update owes it, not the update");
   assert.deepEqual([row.approved?.login, row.approved?.head, row.seenHead], ["mira", "h0", "h0"], "nobody saw a newer head");
   const lines = await w.rows("SELECT actor, line FROM item_events WHERE number = 1 AND kind = 'answer'") as { actor: string | null; line: string }[];
   assert.equal(lines[0]?.actor ?? null, null, "the history shows AutoCraft's act, not the approver's");

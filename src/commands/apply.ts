@@ -479,10 +479,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /**
    * The person's work AutoCraft's own answer goes on with (TaskTrigger.owed), so the hold comes back when the task ends without running
    * it: the work of the task that asked, whatever the option's words, owed by the answer's first task alone; else the dropped work with
-   * these words. A record of it on the row moves to the task.
+   * these words (null: none). A record of it on the row moves to the task.
    */
   let askersWork = by.login === AUTO_RULE ? taskAgain(o.question, o.asker) : null;
-  const owedFor = (words: string): TaskTrigger => {
+  const owedFor = (words: string | null): TaskTrigger => {
     if (by.login !== AUTO_RULE) return {};
     const asked = askersWork && askedWork(askersWork) ? droppedOf(askersWork, "", by.at) : undefined;
     askersWork = null;
@@ -804,7 +804,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The conflict kind is the whole merge of the default branch: nothing to do when the branch holds it, a clean merge pushed
         // with no model, or conflicts a model resolves. Its key ties the work after it to this update, not to another message's.
         const key = `${by.via}:${by.login}:${by.at}:${++updates}`;
-        placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key }, requestedBy: by, headAtStart: o.head },
+        // Work after the update in the same answer owes the asker's work itself.
+        const owed = list.some((x) => x.word === "answer" || (x.word === "do" && x.form === "push")) ? {} : owedFor(null);
+        placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key, ...owed }, requestedBy: by, headAtStart: o.head },
           t("update {ref} with its default branch", { ref: refText(row) }));
         updating = key;
         if (heldFirst) r.updateFirst = { key, by: by.login };

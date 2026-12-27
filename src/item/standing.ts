@@ -5,8 +5,8 @@
 // sends the answers, so a person has until then to answer first.
 //
 // It never decides what the approval did not cover: it takes work, never a merge past a finding, a close, a hold or a question to the
-// author; never at a head the approval's review did not accept; and at most STANDING_ANSWERS_MAX times at one head, a repeated kind of
-// question once, so work that does not get further reaches a person.
+// author; never at a head the approval's review did not accept; and at most STANDING_ANSWERS_MAX times at one head under one approval, a
+// repeated kind of question once, so work that does not get further reaches a person.
 import type { Db } from "../db/index.ts";
 import type { Command } from "../commands/contract.ts";
 import { answersQuestion } from "../commands/apply.ts";
@@ -16,7 +16,10 @@ import { approverConfirmed, AUTO_RULE, itemId, type Facts, type ItemEvent, type 
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
-/** The standing answers one head of a pull request gets; the next question there is a person's. */
+/**
+ * The standing answers one head of a pull request gets under one approval; the next question there is a person's. A repeated merge command
+ * keeps the approval; one a person took back and gave again is a new decision, and counts from the start.
+ */
 export const STANDING_ANSWERS_MAX = 3;
 /** The answers one pass sends, oldest question first; the rest go in the next pass, so a backlog does not start all its work at once. */
 export const STANDING_PER_PASS = 25;
