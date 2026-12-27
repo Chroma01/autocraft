@@ -2,7 +2,7 @@
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
   AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
-  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type DroppedRefusal, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -270,7 +270,9 @@ export function afterUpdateHeld(f: Facts): { tie: UpdateFirst; why: string } | n
 /**
  * The question an item approved for merge asks while work a person asked for did not run (ItemRow.droppedWork): it does not merge
  * without that work unless a person says so. A yes sends the work again as it was asked (after an update when it was asked after
- * one); `merge` merges without it. Null: nothing dropped, or no merge approval (the item comes back to a person anyway).
+ * one); `merge` merges without it. Work a push refused for good at this head dropped (refusedHere) is not offered again as it was,
+ * since it would meet the same refusal: a yes carries the PR and runs it there, or, when no carry can, nothing is recommended. Null:
+ * nothing dropped, or no merge approval (the item comes back to a person anyway).
  */
 function droppedWorkAsk(f: Facts): Ask | null {
   const dropped = f.row.droppedWork ?? [];
@@ -281,18 +283,37 @@ function droppedWorkAsk(f: Facts): Ask | null {
   };
   const lines = dropped.map((d) => `The work ${d.by} asked for did not run ("${quote(d.words)}"): ${d.why}.`);
   const again: Command[] = dropped.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push" }]);
+  const inbox = [...new Set(dropped.map((d) => d.by))];
+  const others: QuestionOption[] = [{ label: "Merge without it", commands: [{ word: "merge", fullReview: f.row.fullReview }] }, { label: "Hold", commands: [{ word: "hold" }] }];
+  const refusals = refusedHere(f);
+  if (refusals.length) {
+    const carry = refusals.some((r) => r.carry);
+    return {
+      kind: "decision",
+      text: carry
+        ? `${lines.join(" ")} Sent again as it was, it would be refused again. The merge waits: answer yes to accept the commits at ${short(refusals[0]!.head)} and carry the pull request to one of AutoCraft's own, which keeps the author's commits and credits them, and do the work there; or reply merge to merge without it.`
+        : `${lines.join(" ")} Sent again as it was, it would be refused again. The merge waits: the author or a maintainer pushes the change or merges the default branch into the branch, and the work can be sent again at the new head; or reply merge to merge without it.`,
+      recommendation: carry ? again : [],
+      options: [...(carry ? [{ label: "Carry it to AutoCraft's own pull request", commands: [{ word: "yes" } as Command] }] : []), ...others],
+      cause: { kind: "decision", head: refusals[0]!.head, taskId: null, rule: "dropped-work", ...(carry && { carry: true as const }) },
+      inbox,
+    };
+  }
   return {
     kind: "decision",
     text: `${lines.join(" ")} The merge waits: send it again (a yes sends it as it was asked), or reply merge to merge without it.`,
     recommendation: again,
     options: [
-      { label: "Send it again", commands: again }, { label: "Merge without it", commands: [{ word: "merge", fullReview: f.row.fullReview }] },
-      { label: "Hold", commands: [{ word: "hold" }] },
+      { label: "Send it again", commands: again }, ...others,
     ],
     cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" },
-    inbox: [...new Set(dropped.map((d) => d.by))],
+    inbox,
   };
 }
+
+/** The refusals that dropped work (DroppedWork.refused) and still hold: the PR is at the refused head, and a fork that allowed no edits still allows none. */
+const refusedHere = (f: Facts): DroppedRefusal[] =>
+  f.kind !== "pr" ? [] : (f.row.droppedWork ?? []).flatMap((d) => (d.refused && d.refused.head === f.github.head && (d.refused.why === "fork-workflows" || !f.github.maintainerCanModify) ? [d.refused] : []));
 
 /** The requests next() leaves out because their head will not hold their update's merge, each with why (afterUpdateOf). */
 export function afterUpdateDropped(f: Facts): { request: TaskSpec; why: string }[] {
@@ -1284,7 +1305,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until each regression it names, or found since, is fixed, dropped or accepted (src/commands/apply.ts), or a person's approval goes.
         case "regression": return personApproved(f.row) && regressionParts(f.row.parts).length > 0;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
-        case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
+        // One a refused push asked also ends once that refusal no longer holds, and the work can be sent again.
+        case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null && (c.head === null || refusedHere(f).some((r) => r.head === c.head));
         // Until none of the reviews the takeover read holds the PR any more: approved, dismissed, or overruled by the reviewer's
         // own instruction.
         case "review-objection": case "takeover-unproven": {

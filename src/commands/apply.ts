@@ -910,8 +910,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (approved !== r.approved && !sameApproval(approved, r.approved) && !(approved?.login === AUTO_RULE && r.approved)) stands = false;
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
-  // its question.
-  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands);
+  // its question. A yes that runs nothing (the question recommended nothing) ends no hold.
+  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands) && list.length > 0;
   if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
     r.droppedWork = null;
     lines.push(t("The merge no longer waits for the work that did not run."));
