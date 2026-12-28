@@ -673,8 +673,9 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
  * A conflict resolution is judged by the file it leaves, not by the lines it changes: git puts an attribute line both sides have once,
  * or a module or test both sides add twice, so no such line is a loss where every module, test function and configuration attribute
- * is as the merge of both sides has it (mergedMods), per declaration, in each file whose hunks show it. Each file is judged on its own
- * sides; one that could not be read leaves its own losses standing, not those of the others.
+ * is as the merge of both sides has it (mergedMods), per declaration, in every Rust file of the change, not only those whose hunks show
+ * it (a side may have moved it to another file, where the resolution drops it). Each file is judged on its own sides; one that could
+ * not be read leaves the losses its own hunks show standing, not those of the others.
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
@@ -724,11 +725,17 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
     return [f.path, { tests: new Set([...r.testsBefore, ...r.testsAfter]), mods: new Set([...r.testModsBefore, ...r.testModsAfter]) }] as const;
   }));
   /**
-   * Whether the resolution leaves `name` as the merge has it in every file whose hunks show it (`ask` reads one file's resolution of
-   * it). A file there that could not be read says no; one where no side has it says nothing.
+   * Whether the resolution leaves `name` as the merge has it in every Rust file of the change (`ask` reads one file's resolution of
+   * it): also a file whose hunks do not show it, where the resolution may have dropped what a side moved there. One where no side has
+   * it says nothing. A file that could not be read says no where its own hunks show the name, and nothing elsewhere.
    */
   const asMerged = (has: (s: { tests: Set<string>; mods: Set<string> }) => boolean, ask: (m: MergedMods) => boolean | null): boolean => {
-    const said = [...shown].filter(([, s]) => has(s)).flatMap(([p]) => mergedAt(p)?.map(ask) ?? [false]);
+    const said = [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).flatMap((p) => {
+      const sides = mergedAt(p);
+      if (sides) return sides.map(ask);
+      const own = shown.get(p);
+      return own && has(own) ? [false] : [];
+    });
     return said.includes(true) && !said.includes(false);
   };
   /** Whether the configuration attributes of a resolved file, and so the one on `target`, are as the merge has them. */

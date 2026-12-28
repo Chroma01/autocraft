@@ -353,8 +353,8 @@ test("a resolution's test modules and test functions are judged by the file it l
    * `big`: another Rust file of the change, which the clone cannot give on any side (over its size limit); `hidden`: src/lib.rs on the
    * default branch, which the clone cannot give; `kind`: the task's kind; `chose`: the words of the option a person's yes chose.
    */
-  type Row = { big?: true; hidden?: true; kind?: TaskKind; chose?: string };
-  const BIG = "src/generated.rs";
+  type Row = { big?: true; hidden?: true; kind?: TaskKind; chose?: string; moved?: { ours: string; result: string } };
+  const BIG = "src/generated.rs", MOVED = "src/moved.rs";
   /** What the gate says of a resolution whose session starts at the file git leaves, markers and all. */
   const refusals = async (fork: string, ours: string, theirs: string, result: string, o: Row = {}) => {
     const sides: Record<string, string> = { fork, ours, theirs, result };
@@ -364,11 +364,15 @@ test("a resolution's test modules and test functions are judged by the file it l
     const shas: Record<string, string> = { [BASE]: ours, [MAIN]: theirs, [FORK]: fork, [PUSHED]: result };
     // A file the clone has but cannot give is there for `cat-file -e`.
     const there = (spec: string | undefined) => !!spec && (spec.endsWith(`:${BIG}`) || (spec === `${MAIN}:src/lib.rs`));
+    // A file only the pull request has, and the resolution has or lacks: absent on the default branch and at the merge base.
+    const movedTo: Record<string, string> = o.moved ? { [BASE]: o.moved.ours, [PUSHED]: o.moved.result } : {};
     const reader: TreeReader = {
       git: async (args) => (args[0] === "merge-base" ? { code: 0, stdout: `${FORK}\n` } : args[0] === "cat-file" ? { code: there(args[2]) ? 0 : 1, stdout: "" } : { code: 0, stdout: "Cargo.toml\nsrc/lib.rs" }),
-      file: async (sha, path) => (path === "src/lib.rs" && !(o.hidden && sha === MAIN) ? { ok: true, content: shas[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
+      file: async (sha, path) => (path === "src/lib.rs" && !(o.hidden && sha === MAIN) ? { ok: true, content: shas[sha]! } : path === MOVED && movedTo[sha] !== undefined ? { ok: true, content: movedTo[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
     };
-    const diff: GateInput["diff"] = [{ path: "src/lib.rs", status: "modified", patch }, ...(o.big ? [{ path: BIG, status: "modified" as const, patch: "@@ -1 +1 @@\n-pub const N: u8 = 1;\n+pub const N: u8 = 2;" }] : [])];
+    // The hunks of that file change a line that names no test.
+    const diff: GateInput["diff"] = [{ path: "src/lib.rs", status: "modified", patch }, ...(o.big ? [{ path: BIG, status: "modified" as const, patch: "@@ -1 +1 @@\n-pub const N: u8 = 1;\n+pub const N: u8 = 2;" }] : []),
+      ...(o.moved ? [{ path: MOVED, status: "modified" as const, patch: "@@ -1 +1 @@\n-pub mod page;\n+pub mod page;" }] : [])];
     const i: GateInput = { ...input({ ...taskOf(o.kind ?? "conflict"), trigger: o.chose ? { chose: o.chose } : {} }, diff), parents: [MAIN] };
     return mechanical(i, await changeContext(reader, i)).map((p) => p.detail);
   };
@@ -403,6 +407,9 @@ test("a resolution's test modules and test functions are judged by the file it l
   const dropped = (...ours: string[]) => [tests(t("a")), tests(t("a"), ...ours), tests(t("a"), t("y", "two();")), tests(t("a"), t("y", "two();"))] as const;
   // The resolution keeps the pull request's `x` and drops the default branch's `y` (its attribute keeps the dropped one in the hunk).
   const keptX = [tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();").replace("    #[test]", "    #[should_panic]\n    #[test]")), tests(t("a"), t("x", "one();"))] as const;
+  // The pull request takes test module `tests` out of src/lib.rs into src/moved.rs while the default branch changes `t` in it; the
+  // resolution drops it from src/lib.rs, and keeps it in src/moved.rs or not. The hunks of src/moved.rs name no test.
+  const moved = (keep: boolean, o: Row = {}) => [tests(t("a"), t("t", "old();")), tests(t("a")), tests(t("a"), t("t", "new();")), tests(t("a")), { ...o, moved: { ours: tests(t("t", "old();")), result: keep ? tests(t("t", "old();")) : file() } }] as const;
   const option = "Keep the default branch's test `y` and drop the pull request's test `x`, which it replaces.";
   const cases: [what: string, passes: boolean, fork: string, ours: string, theirs: string, result: string, o?: Row][] = [
     ["one attribute line shared by two new modules", true, file(), file("#[cfg(test)]\nmod a_tests;"), file("#[cfg(test)]\nmod b_tests;"), file("#[cfg(test)]\nmod a_tests;\n#[cfg(test)]\nmod b_tests;")],
@@ -453,6 +460,10 @@ test("a resolution's test modules and test functions are judged by the file it l
     ["a test the default branch empties, kept so", true, tests(t("a", "one();")), tests(t("a", "two();")), tests(t("a", "")), tests(t("a", ""))],
     ["a test no longer marked as a test", false, tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();")), tests(t("a"), "    fn x() {\n        one();\n    }\n", t("y", "two();"))],
     ["a test ignored", false, tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();")), tests(t("a"), t("x", "one();").replace("#[test]", "#[test]\n    #[ignore]"), t("y", "two();"))],
+    // The pull request moved its test module from src/lib.rs into src/moved.rs; the default branch changed test `t` there.
+    ["a test module the pull request moved to another changed file, kept there", true, ...moved(true)],
+    ["a test module the pull request moved to another changed file, dropped there by the resolution", false, ...moved(false)],
+    ["a test module the pull request moved to another changed file, dropped there, beside a file the clone cannot give", false, ...moved(false, { big: true })],
     ["case 2, a test function twice, in a task that resolves no conflict", false, ...twice, { kind: "ci-fix" }],
     ["case 2, a test function twice, in a file the clone cannot give on the default branch", false, ...twice, { hidden: true }],
     ["case 2, a module twice in the conflict, in a task that resolves no conflict", false, file(), file(m("a_tests"), m("x_tests")), file(m("b_tests"), m("a_tests")), file(m("a_tests"), m("b_tests"), m("x_tests")), { kind: "ci-fix" }],
