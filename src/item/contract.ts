@@ -105,9 +105,14 @@ export type UpdateFirst = { key: string; by: string; why?: string; at?: string }
  * running on an item approved for merge: dropped, cancelled, withdrawn by someone else or failed (src/item/reduce.ts step). The
  * item does not merge while one is recorded: next() asks the person (Cause rule `dropped-work`). `words`: what they asked, as they
  * wrote it; `afterUpdate`: it was asked after an `update`, so sending it again updates first. A person's merge, new work or answer
- * to that question ends it (src/commands/apply.ts).
+ * to that question ends it (src/commands/apply.ts). `refused`: a push GitHub refuses for good at that head stopped it.
  */
-export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true };
+export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true; refused?: DroppedRefusal };
+/**
+ * The refusal that dropped work (src/item/reduce.ts refusalDropping): of task `taskId`, which started at `head`. The same work sent
+ * again there meets it again, so next() offers that no more, but a carry when a person's yes can (src/item/carry-accept.ts).
+ */
+export type DroppedRefusal = { head: string; taskId: number; why: "fork-workflows" | "push-denied"; detail: string };
 
 // ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
 
@@ -636,7 +641,9 @@ export type Cause =
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
    * did not read every changed file (ReviewFacts.uncovered); a later review ends it. `change-type`: a review (`taskId`) of a
    * rule-approved PR found a public API, a default change or a feature, or left the type unstated (ReviewFacts.changeType). `dropped-work`: work a person asked for did
-   * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. `review-objection`: a review
+   * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. When a push refused for good
+   * dropped it (DroppedWork.refused), `head` is the refused head, which ends it too once the PR leaves it, and `carry` says that a yes
+   * accepts that head and carries the PR to one of AutoCraft's own with the work (src/item/reduce.ts carryDropped). `review-objection`: a review
    * takeover (src/task/takeover.ts) read the standing review as an objection to the scope or design, which AutoCraft does not settle;
    * `takeover-unproven`: the takeover's proof left a requested change unproven, so nothing was dismissed. Both name the reviews'
    * node ids in `detail` (comma-separated) and end once none of them holds the PR any more. `auto-stop`: a review (`taskId`) of a
@@ -644,7 +651,7 @@ export type Cause =
    * `regression`: a review (`taskId`) of a PR a person approved found a regression (Part.stop) that is neither fixed, dropped nor
    * accepted; a person's answer that merges as is accepts those parts (Part.accepted), which ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "fixes-off" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "fixes-off" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string; carry?: true }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
@@ -818,7 +825,8 @@ export type ResolutionConflict = { main: string; commit: string | null };
  * (`why`), a person accepted that head, and work a person started or approved needs the push. AutoCraft opens a pull request
  * from its own branch in the base repository at that head, which keeps the author's commits, moves the item's work there
  * (`Carried`) and closes this one. `task`: the refused task, and whether it was put back first among the requests to run on the
- * carrying PR. `refusal`: what the refused task's end would have asked or answered without a carry (its `cannot` end, or the
+ * carrying PR. `sent`: every request a yes to dropped work put back for the carrying PR (`task` is the first of them), all of which
+ * go again when the carry ends without a carrying PR; absent when only `task` was put back. `refusal`: what the refused task's end would have asked or answered without a carry (its `cannot` end, or the
  * refused update's landing), which the reducer asks or answers when the carry ends without a carrying PR (ItemEvent
  * `carry-ended`). `off`: why it ended so; it stays at `head`, so that head is not carried again, and a new head clears it.
  * A `cannot` refusal's `onHead`: the refused ci-fix's change could not go onto the fork's own head (CannotBlock `onHead`).
@@ -828,6 +836,7 @@ export type Carry = {
   at: string;
   why: string;
   task: { id: number; kind: TaskKind; trigger: TaskTrigger; requeued: boolean };
+  sent?: { kind: TaskKind; trigger: TaskTrigger }[];
   refusal:
     | { kind: "cannot"; rule: "fork-workflows" | "cannot-push"; detail: string; triesLeft: boolean; onHead?: true }
     | { kind: "update"; landing: { why: "fork-workflows" | "push-denied"; detail: string }; model: string | null };
@@ -1282,6 +1291,11 @@ export type ReviewFacts = {
   fullCovered: boolean;
   /** The start heads of the full reviews done since the item was started (the heads a review a person started read). */
   fullHeads?: string[];
+  /**
+   * The head a person approved the merge at (`from`), when the head now (`to`) is reached from it by AutoCraft's own pushes alone:
+   * no commit of anyone else's lies between them. Absent: the approval names the head itself, or that chain is not proven.
+   */
+  approvedThrough?: { from: string; to: string };
   /** A final check (or the full review) covers the head's code. */
   finalCovered: boolean;
   /** Goal review: the review is done and its recommendation is ready to ask. */
@@ -1966,8 +1980,8 @@ export type EventKind = Event["kind"];
 /** One `item_events` row. */
 export type EventLine = { id: number; item: ItemKey; at: string; kind: EventKind; actor: string | null; via: Via | null; data: unknown; before: State | null; after: State; line: string };
 
-/** What the reducer did with one event for one item. */
-export type Reduced = { item: ItemKey; before: State | null; after: State; next: Next; changed: boolean; line: string | null };
+/** What the reducer did with one event for one item. `reply`: what the person whose answer it was is told, where the answer did something else than its commands say (src/commands/request.ts). */
+export type Reduced = { item: ItemKey; before: State | null; after: State; next: Next; changed: boolean; line: string | null; reply?: string };
 
 // ---- view (8.3) -----------------------------------------------------------------------------------------------------------
 
