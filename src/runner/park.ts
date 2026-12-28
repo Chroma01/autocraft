@@ -26,10 +26,8 @@ export { wakeKey } from "../data/jobs/index.ts";
 
 /** How long a wait runs in the job's process before it parks. */
 export const PARK_AFTER_MS = scaled(60_000);
-/** The longest a parked call wait sleeps before the tick wakes it to look again (a Task Runner that went away is noticed in memory). */
+/** The longest a parked call wait sleeps before the tick wakes it to look again (a Task Runner that went away is noticed in memory). No event wakes a parked first call when room opens on another runner (src/task/session.ts rebindsWhenFull), so it may go back about this long plus its give-back wait after the room opened. */
 export const PARK_RECHECK_MS = scaled(10 * 60_000);
-/** The same for a queued call that may go back once another Task Runner has room (src/task/session.ts rebindsWhenFull) while its own runner is full: no event wakes it for that. */
-export const PARK_ELSEWHERE_RECHECK_MS = scaled(2 * 60_000);
 /**
  * The same for a call a Task Runner runs: nothing about it is noticed in memory (a lost lease is ended by any Task Runner's claim
  * and wakes the job), so the tick looks only as a backstop, seldom.

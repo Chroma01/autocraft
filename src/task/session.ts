@@ -20,7 +20,7 @@ import {
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
-import { PARK_ELSEWHERE_RECHECK_MS, PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, loadSessionParents, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -1499,8 +1499,8 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
   // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
   // while the bound runner may be giving it back; it does while it waits for the known end of its runner's hold (giveBack.holding).
-  // Nothing wakes a parked job when room opens on another runner, so one whose call may go back for that, and whose runner
-  // was found full at the last look, looks again sooner.
+  // Nothing wakes a parked job when room opens on another runner, so one whose call may go back for that looks again at the
+  // ordinary recheck (PARK_RECHECK_MS), like any parked call.
   const wait = async (callId: number) => {
     // Read for each call waited on: the fresh call after a refused or withdrawn resume may go back where the resume could not.
     rebinds = rebindsWhenFull(o, lane, (await loadCalls(db, [callId])).get(callId), await loadFirstCallId(db, o.run.id));
@@ -1511,10 +1511,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
         if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
         // A held call wakes at its hold's end, so the give-back wait that follows counts from then, not from a later look.
         else if (!giveBack.unable() || giveBack.holding()) {
-          // Only a look that found the bound runner full can find room elsewhere later; a runner with room has yet to take the call.
-          const s = giveBack.state();
-          const recheck = rebinds && (s === "busy" || s === "at-limit") ? PARK_ELSEWHERE_RECHECK_MS : PARK_RECHECK_MS;
-          await check(Math.min(due, Date.now() + recheck, giveBack.holdEnd() ?? Infinity));
+          await check(Math.min(due, Date.now() + PARK_RECHECK_MS, giveBack.holdEnd() ?? Infinity));
         }
       } }),
     };
