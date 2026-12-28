@@ -306,6 +306,19 @@ test("a seed's size refusal ends the run on the size when the task's process can
     assert.ok(refused.bytes > refused.limitBytes && refused.setting === setting, refused.message);
     assert.equal((await s.workspaces()).length, 1, "exactly one workspace was made");
 
+    // A run that parked or restarted while that workspace started finds it failed, or sees it fail while it waits: the refusal
+    // still decides, also for a run that names no workspace of its own (one that had a model call).
+    const resumed = async (own: string | null, state: "failed" | "starting") => {
+      if (state === "starting") await s.db.run(s.db.k.updateTable("workspaces").set({ state, error: null }).where("id", "=", Number(fresh.workspaceId)));
+      const again = await workspaceFor(s.db, fresh, seed, env, { own, look: failSeed }).then(() => null, (e: unknown) => e);
+      assert.ok(again instanceof SourceTooLargeError, `${state}, own ${own}: ${String(again)}`);
+      assert.equal((await s.workspaces()).length, 1, `${state}, own ${own}: no second workspace was made`);
+    };
+    for (const own of [fresh.workspaceId, null]) {
+      await resumed(own, "failed");
+      await resumed(own, "starting");
+    }
+
     // The same refusal through a task's run: it ends on the size, and no other workspace is made.
     const on = { repo: REPO, number: 9 };
     const fix = await insertTask(s.db, { item: on, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: SHA }, NOW);
@@ -335,6 +348,10 @@ test("a seed's size refusal ends the run on the size when the task's process can
     const again = await insertSession(s.db, { item: { repo: REPO, number: 10 }, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: NOW });
     const infra = await workspaceFor(s.db, again, seed, env, { look: failSeed }).then(() => null, (e: unknown) => e);
     assert.ok(!(infra instanceof SourceTooLargeError) && infraLayerOf(infra) === "workspace", String(infra));
+    // A resumed run whose failed workspace was refused under the old limit requests another.
+    const had = (await s.workspaces()).length;
+    await workspaceFor(s.db, fresh, seed, env, { own: fresh.workspaceId, look: failSeed }).catch(() => {});
+    assert.equal((await s.workspaces()).length, had + 1, "the raised limit gets a new workspace");
   } finally {
     resetOwners();
     await s.t.close();
