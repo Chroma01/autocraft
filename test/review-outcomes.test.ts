@@ -273,7 +273,8 @@ test("a review of a PR GitHub shows on another base than the mirror holds takes 
   writeFileSync(reads, "0");
   writeFileSync(join(bin, "gh"), `#!/bin/sh
 case "$*" in
-  *pulls/7*) n=$(($(cat ${reads}) + 1)); echo $n > ${reads}; if [ -f ${flaps} ]; then b=branch-$n; else b=main; fi; echo "${LATER} ${HEAD} $b 1 1 1";;
+  *pulls/7*) n=$(($(cat ${reads}) + 1)); echo $n > ${reads}; if [ -f ${flaps} ]; then b=branch-$n; else b=main; fi; echo "${LATER} $b open ${HEAD}";;
+  *--jq*) echo "${HEAD} 1 1";;
   *) echo "diff --git a/a.ts b/a.ts";;
 esac
 `, { mode: 0o755 });

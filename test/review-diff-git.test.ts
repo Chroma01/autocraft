@@ -7,14 +7,16 @@ import { SCRATCH } from "./scratch.ts";
 import { exec } from "../src/github/exec.ts";
 import { Git } from "../src/github/git.ts";
 import { loadOwners } from "../src/owners.ts";
-import { cachedOrGit, landedVersionDiff, orGit, type gitPrDiff } from "../src/task/review/own-diffs.ts";
-import { diffCacheDir, ghDiff, type DiffResult } from "../src/task/review/diff.ts";
+import { cachedOrGit, gitPrDiff, landedVersionDiff, orGit } from "../src/task/review/own-diffs.ts";
+import { diffCacheDir, ghDiff, type DiffAt, type DiffResult } from "../src/task/review/diff.ts";
+import { diffSize, RULE_LINE_CAP } from "../src/core/diff-size.ts";
+import { sensitiveReader } from "../src/core/sensitive-read.ts";
 
 const diff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
 
 /** A git reader that records the commits it was asked for. */
-function gitStub(r: DiffResult): { fromGit: typeof gitPrDiff; asked: { head: string; base: string }[] } {
-  const asked: { head: string; base: string }[] = [];
+function gitStub(r: DiffResult): { fromGit: typeof gitPrDiff; asked: DiffAt[] } {
+  const asked: DiffAt[] = [];
   return { asked, fromGit: async (_repo, _number, at) => { asked.push(at); return r; } };
 }
 
@@ -92,12 +94,70 @@ test("a diff of a pull request GitHub shows on another base branch than the want
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const head = "a".repeat(40), bin = join(SCRATCH, "gh-bin"), path = process.env.PATH;
   mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, "gh"), `#!/bin/sh\ncase "$*" in *pulls/8*) echo "${head} ${"b".repeat(40)} release/1 1 1 1";; *) echo "diff --git a/a.ts b/a.ts";; esac\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "gh"), `#!/bin/sh\ncase "$*" in *pulls/8*) echo "${head} release/1 open ${"b".repeat(40)}";; *--jq*) echo "${"c".repeat(40)} 1 1";; *) echo "diff --git a/a.ts b/a.ts";; esac\n`, { mode: 0o755 });
   process.env.PATH = `${bin}:${path}`;
   try {
     assert.equal((await ghDiff("demo", 8, head, "release/1")).ok, true);
     const other = await ghDiff("demo", 8, head, "main");
     assert.ok(!other.ok && /base branch is release\/1, not main/.test(other.error), JSON.stringify(other));
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
+test("a pull request whose branch has the default branch merged in, and whose stored base is older, has the size of its own change", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const git = new Git(exec, join(SCRATCH, `merged-main-${process.pid}`), "demo");
+  await git.init();
+  const who = { name: "t", email: "t@example.com" };
+  const tree = async (files: Record<string, string>): Promise<string> => {
+    const blobs = await Promise.all(Object.entries(files).map(async ([f, text]) => `100644 blob ${(await git.must(["hash-object", "-w", "--stdin"], { input: text })).trim()}\t${f}`));
+    return (await git.must(["mktree"], { input: `${blobs.join("\n")}\n` })).trim();
+  };
+  const commit = async (files: Record<string, string>, ...parents: string[]): Promise<string> => await git.commitMerge(await tree(files), parents, "c", who, "1700000000 +0000");
+  const start = { "main.rs": "fn main() {}\n" }, fix = { "fix.rs": "a\nb\nc\n" };
+  const big = { "big.rs": Array.from({ length: 2 * RULE_LINE_CAP }, (_, i) => `const N${i}: u32 = ${i};`).join("\n") + "\n" };
+  // The PR forked at `stored`, the base commit GitHub keeps for it; the default branch then gained `big`, and the PR merged it in.
+  const stored = await commit(start);
+  const own = await commit({ ...start, ...fix }, stored);
+  const main = await commit({ ...start, ...big }, stored);
+  const head = await commit({ ...start, ...fix, ...big }, own, main);
+  const ownSize = diffSize(await git.diffText(stored, own)).lines;
+  assert.ok(diffSize(await git.diffText(stored, head)).lines > RULE_LINE_CAP, "against the stored base, the default branch's changes would count as the PR's");
+
+  // GitHub: the compare of the default branch with the head gives its merge base, and the diff is of that (here PR 9). For PR 10 GitHub
+  // refuses the diff, and git diffs the head against its merge base with the default branch it fetched.
+  const bin = join(SCRATCH, `gh-merged-${process.pid}`), path = process.env.PATH;
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "own.diff"), await git.diffText(main, head));
+  writeFileSync(join(bin, "stored.diff"), await git.diffText(stored, head));
+  writeFileSync(join(bin, "gh"), `#!/bin/sh
+case "$*" in
+  *pulls/9*|*pulls/10*) echo "${head} main open ${stored}";;
+  *compare/main...*) if [ -f ${bin}/refuse ]; then echo "HTTP 406: too_large" >&2; exit 1; fi; echo "${main} 1 3";;
+  *compare/${main}...*) cat ${bin}/own.diff;;
+  *compare/${stored}...*) cat ${bin}/stored.diff;;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+  class Fetched extends Git {
+    override async fetchBase(): Promise<string> { return main; }
+    override async fetchPr(): Promise<string> { return head; }
+    override async fetchCommit(): Promise<boolean> { return true; }
+  }
+  const fetched = new Fetched(exec, join(SCRATCH, `merged-main-${process.pid}`), "demo");
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    const d = await ghDiff("demo", 9, head, "main");
+    assert.ok(d.ok, JSON.stringify(d));
+    assert.equal(diffSize(d.text).lines, ownSize);
+    assert.deepEqual(await sensitiveReader()("demo", 9, head, "main"), [], "no question about the size of the default branch's changes");
+
+    writeFileSync(join(bin, "refuse"), "");
+    const g = await gitPrDiff("demo", 10, { head, branch: "main" }, fetched);
+    assert.ok(g.ok, JSON.stringify(g));
+    assert.equal(diffSize(g.text).lines, ownSize);
+    assert.deepEqual(await sensitiveReader({ git: (repo, number, at) => gitPrDiff(repo, number, at, fetched) })("demo", 10, head, "main"), []);
   } finally {
     process.env.PATH = path;
   }

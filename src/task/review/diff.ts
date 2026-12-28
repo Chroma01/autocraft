@@ -1,4 +1,4 @@
-// PR diffs: GitHub's compare at a head, cached by head commit, and cut down to
+// PR diffs: GitHub's compare at a head with its merge base, cached by head commit and base branch, and cut down to
 // the code a reviewer reads (tests and lockfiles are listed, not shown).
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -18,32 +18,55 @@ export function diffCacheDir(): string {
 }
 
 /**
+ * What git diffs when GitHub does not serve a PR's diff: `head` against its merge base with the base branch `branch` as it is now (an
+ * open PR), or against its merge base with the base commit `base` GitHub stored (a PR that is no longer open, whose head the base branch
+ * may hold by now).
+ */
+export type DiffAt = { head: string; branch: string } | { head: string; base: string };
+/**
  * `at`: on a diff GitHub does not serve after it read the pull request at the wanted head (over its size limit, `tooLarge`, or a
- * failed compare), the PR's head and base commits it would have compared, for git to diff instead. `moved`: the PR's head when it
+ * failed compare), what it would have compared, for git to diff instead. `moved`: the PR's head when it
  * is no longer the wanted one, which no later read changes. `retargeted`: the wanted base branch and the one the PR merges into, when it is
  * another.
  */
-export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: { head: string; base: string }; moved?: string; retargeted?: { from: string; to: string } };
+export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: DiffAt; moved?: string; retargeted?: { from: string; to: string } };
 /** `head`, `base`: the commit the diff must be of and the branch it must be against; the fetch fails when the PR is no longer at them. */
 export type DiffFetcher = (repo: string, number: number, head?: string, base?: string) => Promise<DiffResult>;
 
-/** The diff of a PR at one commit: GitHub's comparison of the PR's base commit with that commit, so a push after the read cannot change it. */
+const SHA = /^[0-9a-f]{40}$/;
+/** GitHub refuses diffs over 20,000 lines or 300 files with HTTP 406. */
+const TOO_LARGE = /too_large|too large|406|maximum number of (lines|files)/i;
+
+/**
+ * The diff of a PR at one commit, as GitHub shows the PR: the commit against its merge base with the base branch as it is now, so the
+ * PR's size is that of its own change. The base commit GitHub stored for the PR is not used for an open PR: it can be older than a
+ * merge of the base branch into the PR, whose changes would then count as the PR's. The merge base is read first and the diff is of
+ * it, so a push after the read cannot change it. A PR that is no longer open is compared with its stored base commit, since the base
+ * branch may hold its head by now.
+ */
 export const ghDiff: DiffFetcher = async (repo, number, head, base) => {
   const slug = slugOf(repo);
-  const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.sha, .base.ref, .changed_files, .additions, .deletions] | join(" ")']);
+  const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.ref, .state, .base.sha] | join(" ")']);
   if (view.code !== 0) return { ok: false, tooLarge: false, error: `the pull request: ${view.err.trim()}`.slice(0, 300) };
-  const [liveHead, baseSha, baseRef, changedFiles, additions, deletions] = view.out.trim().split(" ");
-  if (!liveHead || !baseSha || !baseRef) return { ok: false, tooLarge: false, error: "the pull request could not be read" };
+  const [liveHead, baseRef, state, baseSha] = view.out.trim().split(" ");
+  if (!liveHead || !baseRef || !state || !baseSha) return { ok: false, tooLarge: false, error: "the pull request could not be read" };
   if (head && liveHead !== head) return { ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}`, moved: liveHead };
   if (base !== undefined && baseRef !== base) return { ok: false, tooLarge: false, error: `the base branch is ${baseRef}, not ${base}`, retargeted: { from: base, to: baseRef } };
-  // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged from the pull request.
-  const files = Number(changedFiles), lines = Number(additions) + Number(deletions);
-  const at = { head: liveHead, base: baseSha };
-  if (files > 300 || lines > 20000) return { ok: false, tooLarge: true, error: "the diff is over GitHub's size limit", at };
-  const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slug}/compare/${baseSha}...${liveHead}`]);
-  // GitHub refuses diffs over 20,000 lines or 300 files with HTTP 406.
-  if (r.code !== 0) return { ok: false, tooLarge: /too_large|too large|406|maximum number of (lines|files)/i.test(r.err), error: r.err.trim().slice(0, 300), at };
-  if (Number.isFinite(files) && (r.out.match(/^diff --git /gm) ?? []).length < files) return { ok: false, tooLarge: true, error: `the compared diff has ${(r.out.match(/^diff --git /gm) ?? []).length} files, the pull request ${files}`, at };
+  const open = state === "open";
+  const at: DiffAt = open ? { head: liveHead, branch: baseRef } : { head: liveHead, base: baseSha };
+  // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged first,
+  // from the same compare's files (GitHub lists at most 300).
+  const from = open ? baseRef.split("/").map(encodeURIComponent).join("/") : baseSha;
+  const facts = await gh(["api", `repos/${slug}/compare/${from}...${liveHead}`, "--jq", '[.merge_base_commit.sha, (.files | length), ([.files[]? | .additions + .deletions] | add // 0)] | join(" ")']);
+  if (facts.code !== 0) return { ok: false, tooLarge: TOO_LARGE.test(facts.err), error: `the compare with the base: ${facts.err.trim()}`.slice(0, 300), at };
+  const [mergeBase, fileCount, lineCount] = facts.out.trim().split(" ");
+  if (!mergeBase || !SHA.test(mergeBase)) return { ok: false, tooLarge: false, error: "the compare with the base gave no merge base", at };
+  const files = Number(fileCount), lines = Number(lineCount);
+  if (!Number.isFinite(files) || files >= 300 || !Number.isFinite(lines) || lines > 20000) return { ok: false, tooLarge: true, error: "the diff is over GitHub's size limit", at };
+  const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slug}/compare/${mergeBase}...${liveHead}`]);
+  if (r.code !== 0) return { ok: false, tooLarge: TOO_LARGE.test(r.err), error: r.err.trim().slice(0, 300), at };
+  const shown = (r.out.match(/^diff --git /gm) ?? []).length;
+  if (shown < files) return { ok: false, tooLarge: true, error: `the compared diff has ${shown} files, the compare ${files}`, at };
   return { ok: true, text: r.out };
 };
 

@@ -5,7 +5,7 @@ import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { ghRepo, slugOf } from "../../owners.ts";
 import { sharedName } from "../../sandbox/command.ts";
-import { cachedDiff, gh, ghDiff, type DiffFetcher, type DiffResult } from "./diff.ts";
+import { cachedDiff, gh, ghDiff, type DiffAt, type DiffFetcher, type DiffResult } from "./diff.ts";
 
 /** `before`: the PR's own diff at the earlier head; `after`: at the later one. */
 export type OwnDiffs = { ok: true; before: string; after: string } | { ok: false; error: string };
@@ -67,16 +67,19 @@ export const roundOwnDiffs: OwnDiffReader = async (repo, number, baseRef, from, 
 };
 
 /**
- * The PR's diff from git when GitHub does not serve it: `head` against its merge base with `base`, as GitHub's compare of the
- * two would show it, from AutoCraft's clone of the repo. No size limit: the diff is computed locally.
+ * The PR's diff from git when GitHub does not serve it: `head` against its merge base with the base branch as it is now (`branch`,
+ * fetched now) or with the commit `base`, as GitHub's compare of the two would show it, from AutoCraft's clone of the repo. No size
+ * limit: the diff is computed locally.
  */
-export async function gitPrDiff(repo: string, number: number, at: { head: string; base: string }, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
-  if (!sharedName(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+export async function gitPrDiff(repo: string, number: number, at: DiffAt, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
+  const usable = "branch" in at ? BASE_NAME.test(at.branch) : SHA.test(at.base);
+  if (!sharedName(repo) || !SHA.test(at.head) || !usable) return { ok: false, tooLarge: false, error: "unusable repository, branch or commit name" };
   try {
     const { owner: org, name: ghName } = ghRepo(repo);
+    const base = "branch" in at ? await git.fetchBase(org, ghName, at.branch) : at.base;
     await git.fetchPr(org, ghName, number).catch(() => null);
-    for (const sha of [at.base, at.head]) if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
-    const mergeBase = (await git.must(["merge-base", at.base, at.head])).trim();
+    for (const sha of "branch" in at ? [at.head] : [base, at.head]) if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
+    const mergeBase = (await git.must(["merge-base", base, at.head])).trim();
     return { ok: true, text: await git.diffText(mergeBase, at.head) };
   } catch (e) { return { ok: false, tooLarge: false, error: errorOf(e) }; }
 }

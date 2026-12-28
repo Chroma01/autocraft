@@ -413,13 +413,14 @@ const task: Task = {
   state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at, endedAt: null,
 };
 const run: TaskRun = { id: 1, taskId: 1, try: 1, runner: { login: "replay", helper: helper.HELPER_VERSION }, callId: null, workspaceId: null, claimedAt: at, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null };
-// A head that is no longer the PR's: its diff against the base the PR has now (production reads it only at the live head).
+// A head that is no longer the PR's: its diff against its merge base with the base branch as it is now, as production reads a PR's diff
+// (only at the live head), not against the base commit GitHub stored for the PR.
 const prDiff = head === live.head ? undefined : async () => await cachedDiff(name, number, head, a.base ?? live.baseRef, async () => {
-  const base = a.base ?? live.base;
+  const base = a.base ?? live.baseRef;
   const r = sh("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${owner}/${name}/compare/${base}...${head}`], { timeoutMs: 120_000 });
   return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: /too_large|406/.test(r.err), error: r.err.trim().slice(0, 300) };
 });
-if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? "the given base" : "the PR's current base"} ${(a.base ?? live.base).slice(0, 8)}, and the discussion is read as it is now.`);
+if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? `the given base ${a.base.slice(0, 8)}` : `its merge base with ${live.baseRef} as it is now`}, and the discussion is read as it is now.`);
 const kind = { ...reviewKind, context: (d: Parameters<typeof reviewContext>[0], t: Task) => reviewContext(d, t, { ...reviewContextDeps, ...(facts && { upstreams: async () => facts.upstreams }) }) };
 const deps: import("../src/task/session.ts").SessionDeps = {
   turn, workspace, taskState: async () => "running",
