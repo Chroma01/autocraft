@@ -325,7 +325,10 @@ export type MergedMods = {
   cfg: (target: string | null) => boolean;
   /** The modules that have configuration attributes neither side has them under, or have lost theirs. */
   misplaced: string[];
-  /** The test functions the resolution leaves with an empty body where a side has it with a body. */
+  /**
+   * The test functions the resolution leaves with an empty body where a side has it with a body, unless a side emptied it (had it
+   * empty where the merge base had a body): a side that only kept an empty merge-base test did not.
+   */
   emptied: string[];
 };
 
@@ -509,16 +512,21 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
     && ![...n.under.keys()].some((name) => strays((s) => s.under.get(name)));
   /** The keys of the test functions at `place` of a side, in file order. */
   const order = (s: Side, place: number): number[] => s.tests.filter((d) => d.place === place).map((d) => d.key);
+  const names = (s: Side, place: number): Set<string> => new Set(s.tests.filter((d) => d.place === place).map((d) => d.name));
   const times = (keys: number[], key: number): number => keys.filter((k) => k === key).length;
   /**
    * Whether the test `key`, which one side added and the resolution lacks, is that side's replacement of a test of the merge base that
    * both sides took out: in the gap between the same two neighbours that the merge base and both sides have once, the merge base had a
-   * test neither side kept, and the other side has new tests there, all of which the resolution has. Those took its place. Each such
-   * test of the merge base excuses one missing test of a side, and so does each new test of the other side there: when the side has
-   * more new tests missing in that gap than either count, none of them is excused.
+   * test neither side kept (no test of its name is on either side there, whatever its attributes), and the other side has new tests
+   * there that the first side lacks, all of which the resolution has. Those took its place. Each such test of the merge base excuses
+   * one missing test of a side, and so does each new test of the other side there: when the side has more new tests missing in that
+   * gap (the resolution and the other side lack them) than either count, none of them is excused.
    */
   const replaced = (key: number, place: number): boolean => {
     const [at, so, st, sn] = [f, o, t, n].map((s) => order(s, place)) as [number[], number[], number[], number[]];
+    const [nameAt, nameSo, nameSt] = [f, o, t].map((s) => names(s, place));
+    const nameOf = new Map(all.flatMap((s) => s.tests.filter((d) => d.place === place).map((d) => [d.key, d.name] as const)));
+    const named = (k: number, of: Set<string>): boolean => of.has(nameOf.get(k) ?? "");
     const shared = new Set([...new Set(at)].filter((k) => times(at, k) === 1 && times(so, k) === 1 && times(st, k) === 1));
     /** What `keys` has between the neighbours `prev` and `next` (null: the start or the end); null when they are not in that order there. */
     const between = (keys: number[], prev: number | null, next: number | null): number[] | null => {
@@ -529,10 +537,10 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
       const i = side.indexOf(key);
       if (times(side, key) !== 1 || times(other, key)) continue;
       const prev = side.slice(0, i).findLast((k) => shared.has(k)) ?? null, next = side.slice(i + 1).find((k) => shared.has(k)) ?? null;
-      const gone = between(at, prev, next)?.filter((k) => !so.includes(k) && !st.includes(k)) ?? [];
-      const instead = between(other, prev, next)?.filter((k) => !at.includes(k)) ?? [];
-      /** The side's new tests in that gap that the resolution lacks, `key` among them. */
-      const missing = between(side, prev, next)?.filter((k) => !at.includes(k) && !sn.includes(k)) ?? [];
+      const gone = between(at, prev, next)?.filter((k) => !named(k, nameSo) && !named(k, nameSt)) ?? [];
+      const instead = between(other, prev, next)?.filter((k) => !at.includes(k) && !named(k, nameAt) && !side.includes(k)) ?? [];
+      /** The side's new tests in that gap that the other side and the resolution lack, `key` among them. */
+      const missing = between(side, prev, next)?.filter((k) => !at.includes(k) && !other.includes(k) && !sn.includes(k)) ?? [];
       if (gone.length && instead.length && instead.every((k) => sn.includes(k)) && missing.length <= Math.min(gone.length, instead.length)) return true;
     }
     return false;
@@ -554,7 +562,9 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
     cfg: (target) => kept && (!target?.startsWith("mod ") || (n.modCfgs.get(target.slice(4))?.size ?? 0) <= 1),
     emptied: [...new Set(n.tests.filter((d) => d.empty).filter((d) => {
       const there = [o, t].flatMap((s) => s.tests.filter((e) => e.key === d.key));
-      return there.some((e) => !e.empty) && !there.some((e) => e.empty);
+      // A side that has it empty excuses the result only when it emptied it: not when the merge base had it empty already.
+      const was = f.tests.filter((e) => e.key === d.key);
+      return there.some((e) => !e.empty) && (!there.some((e) => e.empty) || was.some((e) => e.empty));
     }).map((d) => d.name))],
   };
 }

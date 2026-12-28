@@ -737,6 +737,8 @@ const DELETE_VERB = /\b(delete|deletion|remove|removal|drop|rename)\b/gi;
 const CHANGE_VERB = /\b(change|edit|update|add|set|remove|rename|replace|modify)\b/gi;
 const CFG_WORD = /\bcfg\b/gi;
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Where the clause a verb applies to ends: what comes after is about something else ("... and keep `y`", "`x`, which it replaces", "rename `x` to `y`"). */
+const CLAUSE_END = /\b(?:keep(?:s|ing)?|kept|retain(?:s|ing)?|stays?|remains?|which|that|but|while|instead|in\s+favou?r|to|with|for|as|so|because|since)\b/i;
 
 /** Whether one sentence of the instruction has the verb, not negated, and names `name` exactly (not as part of a longer name or path). */
 function said(instruction: string, verb: RegExp, name: string): boolean {
@@ -747,6 +749,21 @@ function said(instruction: string, verb: RegExp, name: string): boolean {
 /** Whether one sentence of the instruction has the verb, not negated, and matches `named`. */
 function saidAs(instruction: string, verb: RegExp, named: RegExp): boolean {
   return sentences(instruction).some((s) => named.test(s) && [...s.matchAll(verb)].some((m) => !(NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index))));
+}
+
+/**
+ * Whether one sentence of the instruction has the verb, not negated, and names `name` exactly in the clause the verb applies to: after
+ * it, up to the next word that starts another clause (CLAUSE_END). "Keep `y` and drop `x`" names `x` for drop, not `y`.
+ */
+function saidOf(instruction: string, verb: RegExp, name: string): boolean {
+  if (!name) return false;
+  const named = new RegExp(`(^|[^\\w:/.-])${escape(name)}($|[^\\w:/-])`);
+  return sentences(instruction).some((s) => [...s.matchAll(verb)].some((m) => {
+    if ((NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index))) return false;
+    const rest = s.slice(m.index + m[0].length);
+    const end = rest.search(CLAUSE_END);
+    return named.test(end < 0 ? rest : rest.slice(0, end));
+  }));
 }
 
 const QUOTED = (name: string): string => `[\`'"]${escape(name)}[\`'"]`;
@@ -784,6 +801,8 @@ function asked(instruction: string | null) {
     allow: (lints: string[]): boolean => lints.length > 0 && lints.every((l) => lintNames(l).some((n) => said(t, ALLOW_VERB, n))),
     ignore: (test: string | null): boolean => test !== null && said(t, IGNORE_VERB, test),
     deletes: (...names: string[]): boolean => names.some((n) => said(t, DELETE_VERB, n)),
+    /** As `deletes`, for words that are not a person's: only a name in the clause the delete verb applies to. */
+    removes: (...names: string[]): boolean => names.some((n) => saidOf(t, DELETE_VERB, n)),
     cfg: (target: string | null): boolean => target !== null && said(t, CFG_WORD, target),
     changes: (key: string): boolean => saidAs(t, CHANGE_VERB, packageKeyNamed(key)),
     path: (p: string): boolean => said(t, CHANGE_VERB, p) || said(t, DELETE_VERB, p),
@@ -876,9 +895,10 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
   for (const { path, name } of judged.misplaced)
     if (!asks.cfg(`mod ${name}`)) add("test-deleted", `${path} has mod ${name} under other \`cfg\` attributes than either side of the merge${TEST_REFUSALS.cfg}`, { path });
   // A conflict resolution may take out or rename a test the option a person chose names to (TaskTrigger.chose): that option was the
-  // model's words, so they count for nothing else.
+  // model's words, so they count for nothing else, and only for the names its delete or rename verb applies to ("keep `y` and drop
+  // `x`" takes out `x` alone).
   const chose = input.task.kind === "conflict" ? asked(input.task.trigger.chose ?? null) : null;
-  const deletes = (name: string): boolean => asks.deletes(name) || !!chose?.deletes(name);
+  const deletes = (name: string): boolean => asks.deletes(name) || !!chose?.removes(name);
   for (const name of lost.tests) if (judged.test(name) && !deletes(name)) add("test-deleted", `test \`${name}\`${TEST_REFUSALS.test}`);
   for (const name of lost.mods) if (judged.mod(name) && !deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\`${TEST_REFUSALS.mod}`);
   for (const { path, name } of judged.emptied) if (!asks.deletes(name)) add("test-deleted", `${path} empties test \`${name}\`, which has a body on its side of the merge`, { path });
